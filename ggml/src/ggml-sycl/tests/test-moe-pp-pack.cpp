@@ -1,5 +1,6 @@
 // The packed layout of the batched MoE prompt executor's scratch (moe-pp-pack.hpp). No device, no backend.
 
+#include "dequant-q8-soa-plan.hpp"
 #include "moe-pp-pack.hpp"
 #include "moe-pp-stage-profile.hpp"
 
@@ -1287,6 +1288,54 @@ static void test_stage_real_prompt() {
           "stage real: sampled packed rows are 10240, 14208, 17152 and, for the tail, 9856");
 }
 
+// The batched Q8_0 SOA dequant's variant choice (llama.cpp-66tw): a variant launches only where every source and the
+// destination meet its alignment, the shape is whole 32-weight blocks and the device has its sub-group size.
+static void test_dequant_q8_soa_variant_plan() {
+    using ggml_sycl::q8_soa_dequant_variant;
+    using ggml_sycl::q8_soa_dequant_variant_usable;
+    using ggml_sycl::q8_soa_sub_group_bit;
+    const uint32_t both = q8_soa_sub_group_bit(16) | q8_soa_sub_group_bit(32);
+    alignas(64) static unsigned char arena[1 << 12];
+    const void * aligned[3] = { arena, arena + 64, arena + 128 };
+    const void * shifted[3] = { arena, arena + 66, arena + 128 };  // the second source is 2 bytes off 4 and 16
+    const void * off_four[3] = { arena, arena + 68, arena + 128 };  // 4-byte aligned, not 16
+    const void * with_null[3] = { arena, nullptr, arena + 128 };
+    const void * dst          = arena + 256;
+    for (int v = 1; v < static_cast<int>(q8_soa_dequant_variant::count); ++v) {
+        const auto variant = static_cast<q8_soa_dequant_variant>(v);
+        check(q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 1 << 20, both), "aligned launch refused");
+        check(q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 96, both), "a launch shorter than a step refused");
+        check(!q8_soa_dequant_variant_usable(variant, shifted, 3, dst, 1 << 20, both), "a source 2 bytes off accepted");
+        check(!q8_soa_dequant_variant_usable(variant, aligned, 3, static_cast<const char *>(dst) + 2, 1 << 20, both),
+              "a destination 2 bytes off accepted");
+        check(!q8_soa_dequant_variant_usable(variant, aligned, 3, static_cast<const char *>(dst) + 8, 1 << 20, both),
+              "a destination 8 bytes off accepted");
+        check(!q8_soa_dequant_variant_usable(variant, with_null, 3, dst, 1 << 20, both), "a null source accepted");
+        check(!q8_soa_dequant_variant_usable(variant, aligned, 0, dst, 1 << 20, both), "no experts accepted");
+        check(!q8_soa_dequant_variant_usable(variant, nullptr, 3, dst, 1 << 20, both), "a null table accepted");
+        check(!q8_soa_dequant_variant_usable(variant, aligned, 3, nullptr, 1 << 20, both), "a null destination accepted");
+        check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 0, both), "an empty expert accepted");
+        check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 40, both), "a partial block accepted");
+        // Slice e of the destination starts e * weight_elems halves in: a slice that is not 16 bytes long moves it.
+        check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 36, both), "an odd slice length accepted");
+        const int      sg   = ggml_sycl::q8_soa_variant_shape_of(variant).sub_group;
+        const uint32_t only = sg == 16 ? q8_soa_sub_group_bit(32) : q8_soa_sub_group_bit(16);
+        check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 1 << 20, only),
+              "a device without the required sub-group size accepted");
+        check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 1 << 20, 0), "an empty sub-group mask accepted");
+        const bool wants_16 = ggml_sycl::q8_soa_variant_shape_of(variant).src_align == 16;
+        check(q8_soa_dequant_variant_usable(variant, off_four, 3, dst, 1 << 20, both) == !wants_16,
+              "the quant plane alignment is not the variant's own");
+    }
+    check(!q8_soa_dequant_variant_usable(q8_soa_dequant_variant::reference, aligned, 3, dst, 1 << 20, both),
+          "the reference counted as a fast variant");
+    check(!q8_soa_dequant_variant_usable(q8_soa_dequant_variant::count, aligned, 3, dst, 1 << 20, both),
+          "an out-of-range variant accepted");
+    check(!q8_soa_dequant_variant_usable(static_cast<q8_soa_dequant_variant>(-1), aligned, 3, dst, 1 << 20, both),
+          "a negative variant accepted");
+    check(ggml_sycl::k_q8_soa_dequant_variant != q8_soa_dequant_variant::count, "the production variant is out of range");
+}
+
 int main() {
     test_even_spread();
     test_one_hot_expert();
@@ -1317,6 +1366,7 @@ int main() {
     test_stage_total();
     test_stage_classify();
     test_stage_real_prompt();
+    test_dequant_q8_soa_variant_plan();
     if (g_failures != 0) {
         std::fprintf(stderr, "FAIL: %d check(s) failed\n", g_failures);
         return 1;

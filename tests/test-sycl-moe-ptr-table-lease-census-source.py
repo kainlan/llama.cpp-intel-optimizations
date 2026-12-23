@@ -555,6 +555,9 @@ TABLE_TAKERS = {
     "repack_nvfp4_to_woq_nk_batched": 1,
     "repack_mxfp4_xmx_tiled_to_woq_coalesced_batched": 1,
     "repack_mxfp4_soa_to_woq_coalesced_batched": 1,
+    # The Q8_0 SOA dequant's host-side launch check (dequant-q8-soa-plan.hpp): reads the pointer values for their
+    # alignment only, dereferences none, and has no caller in ggml-sycl.cpp.
+    "q8_soa_dequant_variant_usable": 0,
     # The secondary card's ring table (`ring.dev_ptrs`, on the opt-in multi-GPU route): outside the census.
     "mmvq_submit_mxfp4_soa_batched": 1,
     # R3's fused XMX kernels, fed the extra's table that R3 reads, cast to their typed pointee.

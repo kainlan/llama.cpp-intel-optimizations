@@ -524,6 +524,8 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:convert.cpp:launch_dequant_elem_grid": (1, DEQUANT_HELPER),
     "submit:convert.cpp:launch_dequant_nvfp4_grid": (1, DEQUANT_HELPER),
     "submit:convert.cpp:launch_dequant_q4_k_grid": (1, DEQUANT_HELPER),
+    "submit:convert.cpp:launch_q8_soa_block": (1, DEQUANT_HELPER),
+    "submit:convert.cpp:launch_q8_soa_vec16": (1, DEQUANT_HELPER),
     "submit:convert.cpp:reorder_mxfp4_aos_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
     "submit:convert.cpp:reorder_q4_0_aos_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
     "submit:convert.cpp:reorder_q6_k_aos_to_coalesced_sycl": (1, WEIGHT_LAYOUT),

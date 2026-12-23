@@ -1281,6 +1281,7 @@ void bench_q8_windows(ggml_sycl::unified_cache & cache, int device, Alloc alloc_
 #    include "moe-pp-mixed-replay.hpp"
 #    include "moe-pp-stage-profile-replay.hpp"
 #endif
+#include "moe-pp-dequant-variants-replay.hpp"
 
 bool run_dequant_parity_checks(const std::string & types_filter,
                                bool                iq4_bench    = false,
@@ -1289,7 +1290,8 @@ bool run_dequant_parity_checks(const std::string & types_filter,
                                const char *        mixed_routes = nullptr,
                                bool                split_replay = false,
                                const char *        stage_routes = nullptr,
-                               size_t              stage_group_experts = 34) {
+                               size_t              stage_group_experts = 34,
+                               bool                dequant_variants    = false) {
     try {
         std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> sycl_backend(ggml_backend_sycl_init(0),
                                                                                  &ggml_backend_free);
@@ -1325,6 +1327,9 @@ bool run_dequant_parity_checks(const std::string & types_filter,
             ggml_sycl::mem_copy_async(dst_h, src_dev, bytes, q).wait_and_throw();
         };
 
+        if (dequant_variants) {
+            return bench_dequant_variants(*cache, alloc_dev, copy_h2d, copy_d2h);
+        }
         if (stage_routes) {
 #if GGML_SYCL_DNNL
             bench_stage_profile(*static_cast<ggml_backend_sycl_context *>(sycl_backend->context), *cache,
@@ -1751,7 +1756,9 @@ int main(int argc, char ** argv) {
         }
         stage_group = size_t(n);
     }
-    const bool   diagnostic   = iq4_bench || q8_dot || q8_windows || mixed_routes || stage_routes;
+    // --dequant-variants: the Q8_0 SOA dequant variants against the reference kernel, parity and timing, no model.
+    const bool   dequant_variants = argc == 2 && std::strcmp(argv[1], "--dequant-variants") == 0;
+    const bool   diagnostic   = iq4_bench || q8_dot || q8_windows || mixed_routes || stage_routes || dequant_variants;
     if (nargs == 3 && std::strcmp(argv[1], "--group-cap") == 0) {
         group_cap = std::atoi(argv[2]);
         if (group_cap < 1) {
@@ -1781,7 +1788,7 @@ int main(int argc, char ** argv) {
     } else if (nargs != 1 && !diagnostic) {
         std::fprintf(stderr,
                      "usage: %s --iq4-nl-bench | --q8-dot | --q8-windows | --q8-mixed PROMPT_ROUTES | "
-                     "--q8-split PROMPT_ROUTES | --stage-profile PROMPT_ROUTES [--group-experts N] | "
+                     "--q8-split PROMPT_ROUTES | --dequant-variants | --stage-profile PROMPT_ROUTES [--group-experts N] | "
                      "[--group-cap N | --skew ROWS | --wide-phase "
                      "EXPERTS | "
                      "--types NAME[,NAME...]] [--arm woq|f16]\n",
@@ -1804,7 +1811,7 @@ int main(int argc, char ** argv) {
         setenv("GGML_SYCL_MOE_EXEC_TRACE", "1", 1);
         ggml_log_set(log_callback, nullptr);
     }
-    if (stage_routes) {
+    if (stage_routes || dequant_variants) {
         // The batched Q8_0 SOA dequant is gated on this variable, which the backend reads once.
         setenv("GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED", "1", 1);
     }
@@ -1819,7 +1826,7 @@ int main(int argc, char ** argv) {
         }
         if (diagnostic) {
             return run_dequant_parity_checks({}, iq4_bench, q8_dot, q8_windows, mixed_routes, split_replay, stage_routes,
-                                             stage_group) ?
+                                             stage_group, dequant_variants) ?
                        0 :
                        1;
         }

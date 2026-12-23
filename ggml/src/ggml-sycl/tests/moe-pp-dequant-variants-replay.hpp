@@ -1,0 +1,285 @@
+// The Q8_0 SOA batched dequant variants against their reference kernel (llama.cpp-66tw, G2). Included by
+// test-moe-pp-batched-dequant for --dequant-variants. No model and no capture: the dequant's launch shape is only an
+// expert count and a weight count, so the shapes here are the executor's (a 2048 x 512 or 512 x 2048 projection, 34
+// experts a launch in the production phase, fewer in a thin one) plus tails that fill no sub-group step.
+//
+// 1. Parity. Each variant runs on an aligned layout and is compared bit for bit with the reference, over scales of
+//    every 16-bit pattern (subnormals, negative zero, infinity, NaN) and every quant byte. The variant must be
+//    admitted by the host check there, so a silent fallback to the reference cannot pass. On a misaligned layout the
+//    host check must refuse and the output must still equal the reference.
+// 2. Time. The reference and each variant are timed with the slope method of --stage-profile (k_reps_lo and
+//    k_reps_hi repetitions, the slope of the host wall time), interleaved in a rotating order per trial. A plain
+//    device copy of the same bytes and a read-only pass over the quants are timed the same way as the ceiling.
+// 3. Verdict, fixed before any run: a variant wins if its time is at most 85% of the reference's on every timing
+//    shape. The best such variant (lowest worst-case ratio) is named; if none wins the verdict is keep.
+#pragma once
+
+namespace dequant_variants {
+
+constexpr size_t k_reps_lo = 2, k_reps_hi = 8, k_trials = 7;
+constexpr double k_win_ratio = 0.85;
+
+struct shape {
+    const char * name;
+    size_t       n_experts;
+    size_t       elems;
+    bool         timed;
+};
+
+constexpr shape k_shapes[] = {
+    { "production-34x1M", 34, 2048 * 512, true  },
+    { "thin-8x1M",        8,  2048 * 512, true  },
+    { "one-1x1M",         1,  2048 * 512, true  },
+    { "tail-5x3840",      5,  96 * 40,    false },
+    { "tail-3x544",       3,  544,        false },
+    { "tail-2x96",        2,  96,         false },
+};
+
+}  // namespace dequant_variants
+
+template <typename Alloc, typename Upload, typename Download>
+bool bench_dequant_variants(ggml_sycl::unified_cache & cache, Alloc alloc_dev, Upload upload, Download download) {
+    using namespace dequant_variants;
+    using clock = std::chrono::steady_clock;
+    using ms    = std::chrono::duration<double, std::milli>;
+    using ggml_sycl::q8_soa_dequant_variant;
+    auto &           q      = cache.get_queue();
+    const int        device = ggml_sycl_get_device_id_from_queue(q);
+    const uint32_t   mask   = ggml_sycl_q8_soa_dequant_sub_group_mask(q);
+    constexpr int    n_var  = static_cast<int>(q8_soa_dequant_variant::count);
+    const auto       begin  = clock::now();
+    bool             ok     = true;
+    std::mt19937     rng(66);
+
+    // The slice of a launch: sources `stride` bytes apart from `src_off`, destination `dst_off` bytes into the buffer.
+    auto round16 = [](size_t x) { return (x + 15) / 16 * 16; };
+
+    auto run = [&](q8_soa_dequant_variant v, const std::vector<const void *> & srcs, void * dst, const shape & s) {
+        auto ev = ggml_sycl_dequant_batch_to_fp16(q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, srcs.data(), s.n_experts,
+                                                  static_cast<sycl::half *>(dst), static_cast<int64_t>(s.elems),
+                                                  static_cast<int64_t>(s.elems), 1, {}, v);
+        require(ev.has_value(), "the batched Q8_0 SOA dequant refused the launch");
+        return *ev;
+    };
+
+    // Parity on every shape, on the aligned layout and on a layout 2 bytes off.
+    for (const shape & s : k_shapes) {
+        const size_t wbytes = s.elems + s.elems / 16;
+        const size_t stride = round16(wbytes);
+        std::vector<uint8_t> host(s.n_experts * stride + 64, 0);
+        for (size_t e = 0; e < s.n_experts; ++e) {
+            uint8_t * base = host.data() + e * stride;
+            for (size_t i = 0; i < s.elems; ++i) {
+                base[i] = static_cast<uint8_t>(rng());
+            }
+            for (size_t b = 0; b < s.elems / 32; ++b) {
+                const uint16_t bits = static_cast<uint16_t>((b * 7919 + e * 31 + 13) & 0xffff);  // every pattern recurs
+                std::memcpy(base + s.elems + b * 2, &bits, 2);
+            }
+        }
+        // Force the special scales into every shape, including the small ones that do not cover all patterns.
+        const uint16_t special[] = { 0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x7bff, 0x7c00, 0xfc00, 0x7e00, 0xfe01 };
+        for (size_t e = 0; e < s.n_experts; ++e) {
+            for (size_t b = 0; b < s.elems / 32; ++b) {
+                std::memcpy(host.data() + e * stride + s.elems + b * 2, &special[(b + e) % 10], 2);
+            }
+        }
+        for (const bool aligned : { true, false }) {
+            const size_t off      = aligned ? 0 : 2;
+            const size_t src_size = host.size() + 16;
+            auto         src_h    = alloc_dev(src_size);
+            const size_t out_n    = s.n_experts * s.elems;
+            auto         ref_h    = alloc_dev(out_n * 2 + 64);
+            auto         var_h    = alloc_dev(out_n * 2 + 64);
+            upload(src_h, host.data(), host.size()).wait_and_throw();
+            auto * src_base = static_cast<uint8_t *>(src_h.resolve(device).ptr);
+            // An expert's plane at e * stride + off: moving it by 2 bytes keeps its scales readable and its address off.
+            std::vector<const void *> srcs(s.n_experts);
+            std::vector<uint8_t>      moved(host.size() + 16, 0);
+            std::memcpy(moved.data() + off, host.data(), host.size());
+            if (off != 0) {
+                upload(src_h, moved.data(), moved.size()).wait_and_throw();
+            }
+            for (size_t e = 0; e < s.n_experts; ++e) {
+                srcs[e] = src_base + e * stride + off;
+            }
+            auto * ref_dst = static_cast<uint8_t *>(ref_h.resolve(device).ptr) + (aligned ? 0 : 8);
+            auto * var_dst = static_cast<uint8_t *>(var_h.resolve(device).ptr) + (aligned ? 0 : 8);
+            const size_t         dst_off = aligned ? 0 : 8;
+            std::vector<uint8_t> ref_buf(out_n * 2 + 64), var_buf(out_n * 2 + 64);
+            ggml_sycl::mem_fill_async(ref_h, 0, out_n * 2 + 64, q).wait_and_throw();
+            run(q8_soa_dequant_variant::reference, srcs, ref_dst, s).wait_and_throw();
+            download(ref_buf.data(), ref_h, ref_buf.size());
+            for (int vi = 1; vi < n_var; ++vi) {
+                const auto v      = static_cast<q8_soa_dequant_variant>(vi);
+                const auto shp    = ggml_sycl::q8_soa_variant_shape_of(v);
+                const bool usable = ggml_sycl::q8_soa_dequant_variant_usable(
+                    v, srcs.data(), s.n_experts, var_dst, static_cast<int64_t>(s.elems), mask);
+                const bool sg_ok  = (mask & ggml_sycl::q8_soa_sub_group_bit(shp.sub_group)) != 0;
+                // The aligned layout must admit every variant the device's sub-group sizes allow; the misaligned one none.
+                const bool want = aligned && sg_ok;
+                if (usable != want) {
+                    std::fprintf(stderr, "FAIL: %s %s: the host check %s the launch\n", s.name, shp.name,
+                                 usable ? "admitted" : "refused");
+                    ok = false;
+                    continue;
+                }
+                ggml_sycl::mem_fill_async(var_h, 0x5a, out_n * 2 + 64, q).wait_and_throw();
+                run(v, srcs, var_dst, s).wait_and_throw();
+                download(var_buf.data(), var_h, var_buf.size());
+                const bool same = std::memcmp(ref_buf.data() + dst_off, var_buf.data() + dst_off, out_n * 2) == 0;
+                std::fprintf(stderr, "%s: %s %s %s %s\n", same ? "PASS" : "FAIL", s.name, aligned ? "aligned" : "off2",
+                             shp.name, usable ? "variant" : "fallback");
+                ok &= same;
+            }
+        }
+    }
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: a variant differs from the reference or the host check misjudged a layout\n");
+        return false;
+    }
+
+    // Timing.
+    struct arm_time {
+        std::vector<double> lo, hi;
+    };
+    auto median = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    const int n_arms = n_var + 2;  // the variants (0 = reference), a plain copy, a read-only pass
+    std::vector<std::vector<double>> ratio(n_var);
+    for (const shape & s : k_shapes) {
+        if (!s.timed) {
+            continue;
+        }
+        const size_t wbytes = s.elems + s.elems / 16;
+        const size_t stride = round16(wbytes);
+        std::vector<uint8_t> host(s.n_experts * stride, 0);
+        for (auto & b : host) {
+            b = static_cast<uint8_t>(rng());
+        }
+        for (size_t e = 0; e < s.n_experts; ++e) {
+            const uint16_t one = 0x3000;
+            for (size_t b = 0; b < s.elems / 32; ++b) {
+                std::memcpy(host.data() + e * stride + s.elems + b * 2, &one, 2);
+            }
+        }
+        const size_t out_bytes = s.n_experts * s.elems * 2;
+        auto         src_h     = alloc_dev(host.size());
+        auto         dst_h     = alloc_dev(out_bytes);
+        auto         cpy_h     = alloc_dev(out_bytes);
+        auto         sink_h    = alloc_dev(64);
+        upload(src_h, host.data(), host.size()).wait_and_throw();
+        const auto * src_base = static_cast<const uint8_t *>(src_h.resolve(device).ptr);
+        auto *       dst      = dst_h.resolve(device).ptr;
+        auto *       sink     = static_cast<uint32_t *>(sink_h.resolve(device).ptr);
+        std::vector<const void *> srcs(s.n_experts);
+        for (size_t e = 0; e < s.n_experts; ++e) {
+            srcs[e] = src_base + e * stride;
+        }
+        const size_t quant_vec = s.n_experts * stride / 16;
+        auto         rep       = [&](int arm) {
+            if (arm < n_var) {
+                run(static_cast<q8_soa_dequant_variant>(arm), srcs, dst, s);
+            } else if (arm == n_var) {
+                ggml_sycl::mem_copy_async(cpy_h, dst_h, out_bytes, q);
+            } else {
+                const auto * words = reinterpret_cast<const sycl::vec<uint32_t, 4> *>(src_base);
+                q.parallel_for(sycl::range<1>(quant_vec), [=](sycl::id<1> i) {
+                    const auto w = words[i[0]];
+                    if ((w[0] ^ w[1] ^ w[2] ^ w[3]) == 0x12345678u) {
+                        *sink = 1;
+                    }
+                });
+            }
+        };
+        std::vector<arm_time> times(n_arms);
+        for (int arm = 0; arm < n_arms; ++arm) {
+            if (arm >= 1 && arm < n_var) {
+                const auto shp = ggml_sycl::q8_soa_variant_shape_of(static_cast<q8_soa_dequant_variant>(arm));
+                if ((mask & ggml_sycl::q8_soa_sub_group_bit(shp.sub_group)) == 0) {
+                    continue;
+                }
+            }
+            rep(arm);
+        }
+        q.wait_and_throw();
+        for (size_t t = 0; t < k_trials; ++t) {
+            for (int k = 0; k < n_arms; ++k) {
+                const int arm = static_cast<int>((k + t) % n_arms);  // rotate the order per trial
+                if (arm >= 1 && arm < n_var) {
+                    const auto shp = ggml_sycl::q8_soa_variant_shape_of(static_cast<q8_soa_dequant_variant>(arm));
+                    if ((mask & ggml_sycl::q8_soa_sub_group_bit(shp.sub_group)) == 0) {
+                        continue;
+                    }
+                }
+                for (const size_t reps : { k_reps_lo, k_reps_hi }) {
+                    q.wait_and_throw();
+                    const auto t0 = clock::now();
+                    for (size_t r = 0; r < reps; ++r) {
+                        rep(arm);
+                    }
+                    q.wait_and_throw();
+                    (reps == k_reps_lo ? times[arm].lo : times[arm].hi).push_back(ms(clock::now() - t0).count());
+                }
+            }
+        }
+        std::vector<double> service(n_arms, -1.0);
+        for (int arm = 0; arm < n_arms; ++arm) {
+            if (times[arm].lo.empty()) {
+                continue;
+            }
+            service[arm] = (median(times[arm].hi) - median(times[arm].lo)) / static_cast<double>(k_reps_hi - k_reps_lo);
+        }
+        require(service[0] > 0, "the reference's slope is not positive");
+        const double moved_gb = static_cast<double>(s.n_experts * (wbytes + s.elems * 2)) / 1e9;
+        std::fprintf(stderr, "SHAPE %s: %zu experts x %zu weights, %.1f MB moved per launch (read %zu B + write %zu B per weight set)\n",
+                     s.name, s.n_experts, s.elems, moved_gb * 1e3, wbytes, s.elems * 2);
+        for (int arm = 0; arm < n_arms; ++arm) {
+            if (service[arm] <= 0) {
+                std::fprintf(stderr, "  %-14s not run (sub-group size missing)\n",
+                             arm < n_var ? ggml_sycl::q8_soa_variant_shape_of(static_cast<q8_soa_dequant_variant>(arm)).name :
+                                           "");
+                continue;
+            }
+            const char * name = arm < n_var ? ggml_sycl::q8_soa_variant_shape_of(static_cast<q8_soa_dequant_variant>(arm)).name :
+                                arm == n_var ? "device-copy" :
+                                               "read-only";
+            const double bytes = arm < n_var ? moved_gb * 1e9 : arm == n_var ? 2.0 * out_bytes : static_cast<double>(s.n_experts * stride);
+            std::fprintf(stderr, "  %-14s %8.3f ms  %7.1f GB/s%s\n", name, service[arm], bytes / (service[arm] * 1e6),
+                         arm < n_var && arm > 0 ? "" : "");
+            if (arm < n_var && arm > 0) {
+                ratio[arm].push_back(service[arm] / service[0]);
+                std::fprintf(stderr, "    ratio to reference %.3f\n", ratio[arm].back());
+            }
+        }
+    }
+    int    best       = -1;
+    double best_worst = 1e9;
+    size_t n_timed    = 0;
+    for (const shape & s : k_shapes) {
+        n_timed += s.timed;
+    }
+    for (int arm = 1; arm < n_var; ++arm) {
+        if (ratio[arm].size() != n_timed) {
+            continue;
+        }
+        const double worst = *std::max_element(ratio[arm].begin(), ratio[arm].end());
+        if (worst <= k_win_ratio && worst < best_worst) {
+            best       = arm;
+            best_worst = worst;
+        }
+    }
+    const double elapsed = ms(clock::now() - begin).count() / 1e3;
+    if (best > 0) {
+        std::fprintf(stderr, "VERDICT: adopt %s (worst-shape time %.3f of the reference, rule: at most %.2f on every shape); production constant is %s; %.1f s\n",
+                     ggml_sycl::q8_soa_variant_shape_of(static_cast<q8_soa_dequant_variant>(best)).name, best_worst,
+                     k_win_ratio,
+                     ggml_sycl::q8_soa_variant_shape_of(ggml_sycl::k_q8_soa_dequant_variant).name, elapsed);
+    } else {
+        std::fprintf(stderr, "VERDICT: keep (no variant is at most %.2f of the reference on every shape); production constant is %s; %.1f s\n",
+                     k_win_ratio, ggml_sycl::q8_soa_variant_shape_of(ggml_sycl::k_q8_soa_dequant_variant).name, elapsed);
+    }
+    return true;
+}
