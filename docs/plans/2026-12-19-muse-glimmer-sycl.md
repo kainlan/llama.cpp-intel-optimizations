@@ -2930,6 +2930,25 @@ TG does not change beyond the difference between two runs of one build. Output: 
 16 chunks of 512 tokens gives byte-identical files (16-bit log-probabilities) for the same three cases, with every
 attention op tiled (832, 512 and 512) and none declined. Ruling 5 of this section is met for Mistral on both cards.
 
+**Package B is in production code (3m0d).** Old is package A's build, new adds the projection kernels in their own
+library. B70, `-p 512 -n 64 -b 512 -ub 512 -t 4 -fa on -r 5`, order old new new old, no build running, host CPU 3 to
+4% busy, all 12 guards VALID, no kernel faults:
+
+| Model | PP512 old, t/s | PP512 new, t/s | Change | TG64 old / new, t/s |
+|---|---|---|---:|---|
+| Glimmer Q4 | 1233.01, 1231.14 | 1850.34, 1856.47 | +50.4% (settled 414.3 to 280.8 ms) | 33.4 / 33.4 |
+| Mistral 7B Q4_0 | 3470.81, 3474.92 | 3472.91, 3470.73 | 0.0% | 111.2 / 111.2 |
+| GPT-OSS 20B MXFP4 | 1912.26, 1908.12 | 1909.00, 1909.55 | 0.0% | 70.4 / 70.5 |
+
+Output: saved logits of 8 windows of 1300 tokens (full batches, a 276-row tail, growing KV) are byte-identical for
+Glimmer (2,098,149,588 bytes) and Mistral. The Mistral pair was taken one commit before the last fix, which only touches
+the Glimmer planners. The device test gives 0 differing elements in all five shapes, and its uncut control differs.
+
+*A path that never ran.* In the first version the O projection was declined in every layer, with all tests green and
+equal output. Its input carries the ready event of a kernel that is submitted but not finished on the same in-order
+queue, and the binding check wanted it finished. `scripts/check-q4-prompt-paths.py` now reads a run log and fails
+unless all five paths ran and none was declined: ffn 816, q 832, kv 1664, gate 816, out 816, declined 0.
+
 ### 75. A new FFN product: Q4_K with 8-bit activations (47dv, design)
 
 **Why the FP16 product cannot get there.** The three FFN products cost 51 x 832 core-panels (§39). At 8192 cycles per
@@ -2992,6 +3011,22 @@ attention). Branch glimmer/tic4-quality, parser `scripts/glimmer-act-fq/parse-ar
 - One scale per 256 is the rule of the CPU backend, one per 32 is the rule decode uses on this card. Per 32 is 3.5 times
   closer to the reference but needs one float scale per group and row in the kernel.
 - One text, one model, start position 0. A production switch needs a second text with long context as well.
+
+**Weights rounded too (9h7m).** The same test with each Q4_K block of 256 weights rounded to int8 with one scale,
+taken from the ends of the 8 group ranges (the product of §77). Text 1 is the one above, 64 windows of 512 tokens.
+Text 2 is 6 windows of 8192 tokens, `ggml.c` and then documentation; the model finds it easy (perplexity 1.59).
+
+| Rounded | Text 1: mean KL, same top token | Text 2: mean KL, same top token |
+|---|---|---|
+| FFN weights | 0.00024, 99.28% | |
+| FFN activations | 0.00111, 98.23% | |
+| FFN weights and activations | 0.00130, 98.11% | 0.00058, 99.54% |
+| FFN and attention, weights and activations | 0.00260, 97.39% | 0.00113, 99.32% |
+| 6-bit control | 0.00289 (weights), 97.27% | 0.00516 (activations), 98.51% |
+
+The true block maximum is no better than the cheap bound (0.00025). Attention doubles the error, so it stays exact. The
+error does not grow with the length of the context. This product changes answers, so it needs the user's yes before it
+becomes a default.
 
 ### 76. Int8 FFN kernel trial (2sde, design and screen)
 
