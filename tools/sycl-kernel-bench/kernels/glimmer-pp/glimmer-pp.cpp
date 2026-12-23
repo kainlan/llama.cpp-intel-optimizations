@@ -2,6 +2,7 @@
 // See README.md for the exact input contract and verification procedure.
 #include "experiment.hpp"
 #include "split.hpp"
+#include "switches.hpp"
 #include "xmx-compat.hpp"
 
 #include <algorithm>
@@ -654,14 +655,52 @@ struct Report {
 
     std::atomic<unsigned> kv{ 0 }, joint{ 0 }, norm{ 0 };
 
+    // ur0k: hinted launches (physical, already counted above as logical products), attention ops run in row
+    // tiles, masks staged and staged masks reused (switches.hpp).
+    std::atomic<unsigned> hint{ 0 }, tile{ 0 }, mask_staged{ 0 }, mask_reused{ 0 };
+
     ~Report() {
+        // The switches as the backend parsed them (same environment, same parser). The checker pairs each with
+        // its counter: a hook that is on and never ran leaves a zero.
+        fprintf(stderr, "GLIMMER switches best=%d fa_tile=%d mask_once=%d norm=%d qhint=%d hints_built=%d\n",
+                int(glimmer_switch_best()), glimmer_switch_fa_tile(), int(glimmer_switch_on("GLIMMER_MASK_ONCE")),
+                int(glimmer_switch_on("GLIMMER_NORM")), int(glimmer_switch_on("GLIMMER_QHINT")), glimmer_hints_built());
         fprintf(stderr, "JOINT ep=%u\n", joint.load());
         fprintf(stderr, "ZGAF kv=%u\n", kv.load());
         fprintf(stderr, "9IO2 norm=%u\n", norm.load());
+        fprintf(stderr, "QHINT q=%u\n", hint.load());
+        fprintf(stderr, "FATILE ops=%u\n", tile.load());
+        fprintf(stderr, "MASKONCE staged=%u reused=%u\n", mask_staged.load(), mask_reused.load());
         fprintf(stderr, "U5WR gate_up=%u down=%u qg=%u o=%u\n", up.load(), down.load(), qg.load(), o.load());
     }
 } report;
 }  // namespace
+
+extern "C" void glimmer_note_fa_tile() {
+    ++report.tile;
+}
+
+extern "C" void glimmer_note_mask(int reused) {
+    ++(reused ? report.mask_reused : report.mask_staged);
+}
+
+// Capture builds keep every projection event for the profile (glimmer_finish_events).
+static void note_event(char kind, const sycl::event & done) {
+#ifdef GLIMMER_CAPTURE_EVENTS
+    pending.push_back({ kind, done });
+#else
+    (void) kind;
+    (void) done;
+#endif
+}
+
+extern "C" int glimmer_hints_built() {
+#ifdef GLIMMER_HINTS
+    return 1;
+#else
+    return 0;
+#endif
+}
 
 static sycl::queue & checked_queue(void * queue) {
     if (!queue) {
@@ -872,6 +911,12 @@ sycl::event glimmer_project_hint(sycl::queue & queue,
                 (!(ffn || attention) || wu || up_prefix || down_input)) {
         throw std::runtime_error("unsupported Glimmer hint input");
     }
+    // The control's operand rules (glimmer_project, glimmer_joint): every view present and 64-byte aligned.
+    if (!w || !a || !out ||
+        ((uintptr_t(w) | uintptr_t(a) | uintptr_t(out) | uintptr_t(wu) | uintptr_t(up_prefix) | uintptr_t(down_input)) &
+         63)) {
+        throw std::runtime_error("unsupported Glimmer hint input");
+    }
     const auto run = [&](auto distance) {
         constexpr int d = decltype(distance)::value;
         const auto    u = static_cast<const uint32_t *>(wu), g = static_cast<const uint32_t *>(w),
@@ -880,16 +925,31 @@ sycl::event glimmer_project_hint(sycl::queue & queue,
         return joint ? hinted(q, xmx2::Hint<d, true>{ u, up_prefix, half, g, act, out, nullptr, k, n }) :
                        hinted(q, xmx2::Hint<d, false>{ g, act, out, nullptr, k, n });
     };
+    sycl::event done;
     switch (ahead) {
         case 2:
-            return run(std::integral_constant<int, 2>{});
+            done = run(std::integral_constant<int, 2>{});
+            break;
         case 4:
-            return run(std::integral_constant<int, 4>{});
+            done = run(std::integral_constant<int, 4>{});
+            break;
         case 6:
-            return run(std::integral_constant<int, 6>{});
+            done = run(std::integral_constant<int, 6>{});
+            break;
         default:
             throw std::runtime_error("unsupported Glimmer hint distance");
     }
+    // One launch, the same logical products as its control: the shape counters stay comparable across arms and
+    // `hint` says how many of them ran hinted.
+    note_event(joint ? 'J' : n == 4096 ? 'Q' : k == 4096 ? 'O' : k == 6656 ? 'U' : 'D', done);
+    if (joint) {
+        ++report.joint;
+        report.up += 2;
+    } else {
+        ++(n == 4096 ? report.qg : k == 4096 ? report.o : k == 6656 ? report.up : report.down);
+    }
+    ++report.hint;
+    return done;
 }
 
 // glimmer_project_kv with the hint `ahead` panels early (2, 4 or 6); the Fold launch is the control's.
@@ -911,6 +971,22 @@ sycl::event glimmer_project_kv_hint(sycl::queue & queue,
                                                                 static_cast<const uint32_t *>(a), leaves });
     });
     return q.parallel_for(sycl::nd_range<1>(1024, 8), xmx2::Fold<0>{ leaves, out, nullptr });
+}
+#else
+// A library without GLIMMER_HINTS still exports the entry, so a backend linked against it loads; the overlay
+// asks glimmer_hints_built() first and never calls this.
+sycl::event glimmer_project_hint(sycl::queue &,
+                                 int,
+                                 bool,
+                                 const void *,
+                                 const void *,
+                                 const void *,
+                                 float *,
+                                 float *,
+                                 void *,
+                                 int,
+                                 int) {
+    throw std::runtime_error("libexperiment.so was built without GLIMMER_HINTS");
 }
 #endif
 

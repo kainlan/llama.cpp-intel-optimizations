@@ -3,6 +3,7 @@
 
 #include "experiment.hpp"
 #include "norm-plan.hpp"
+#include "switches.hpp"
 
 // One planned projection group: every decline check, the bindings and both scratch buffers, with nothing
 // submitted. glimmer_prompt runs it after a cast of its F32 input. glimmer_prompt_norm runs it on a half
@@ -171,6 +172,21 @@ static bool glimmer_group_plan(ggml_backend_sycl_context &                     c
     return true;
 }
 
+// GLIMMER_QHINT=1 (or GLIMMER_BEST=1): the q shape (Q and the attention gate, k 6656, n 4096) runs the 6-panel
+// weight hint instead of the control. Same operands, one launch each, same logical counters; bits equal in the
+// replay (README, p1vl). Needs a library built with GLIMMER_HINTS: without one the hook stays off and says so,
+// and its QHINT counter stays zero for the checker.
+static bool glimmer_qhint_enabled() {
+    static const bool on = [] {
+        const bool asked = glimmer_switch_on("GLIMMER_QHINT");
+        if (asked && !glimmer_hints_built()) {
+            GGML_LOG_WARN("GLIMMER_QHINT: libexperiment.so lacks GLIMMER_HINTS, the Q hint stays off\n");
+        }
+        return asked && glimmer_hints_built();
+    }();
+    return on;
+}
+
 // Submits the planned group and hands its bindings to the last event. `cast_input` is false when the half
 // copy is already written. Returns the last event; the caller adds any further owners to it.
 static sycl::event glimmer_group_run(ggml_backend_sycl_context & ctx, glimmer_group & g, bool cast_input) {
@@ -184,9 +200,15 @@ static sycl::event glimmer_group_run(ggml_backend_sycl_context & ctx, glimmer_gr
         glimmer_joint_swiglu(q, g.w[g.gate], g.w[1 - g.gate], g.half, g.out[g.gate], g.out[1 - g.gate], g.side);
         done = glimmer_project(*q, g.w[2], g.side, g.out[2], 19968, 6656);
     } else {
+        const bool hint = glimmer_qhint_enabled();
         for (int j = 0; j < g.count; ++j) {
-            done = j == 1 || j == 2 ? glimmer_project_kv(*q, g.w[j], g.half, g.side, g.out[j]) :
-                                      glimmer_project(*q, g.w[j], g.half, g.out[j], k, 4096);
+            if (j == 1 || j == 2) {
+                done = glimmer_project_kv(*q, g.w[j], g.half, g.side, g.out[j]);
+            } else if (hint) {
+                done = glimmer_project_hint(*q, 6, false, nullptr, g.w[j], g.half, nullptr, g.out[j], nullptr, k, 4096);
+            } else {
+                done = glimmer_project(*q, g.w[j], g.half, g.out[j], k, 4096);
+            }
         }
     }
     return done;
