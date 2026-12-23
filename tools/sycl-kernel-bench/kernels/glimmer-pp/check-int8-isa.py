@@ -6,8 +6,9 @@ usage: check-int8-isa.py <libint8ffn.so> [--dump <kernel-substring> <out.asm>]
 Reads every uncompressed embedded GPU ELF image (as check-isa.py does), disassembles each
 glimmer_int8::Gemm text section with iga64 and prints, for the whole kernel, the counts of DPAS, send
 (by message), ALU, mad, sync and other instructions, plus the same counts inside the innermost hot loop
-(the largest basic loop body between two backward jumps). Exit 0 when the full kernels carry no scratch
-access (spill) and show the expected DPAS count per K256 block pair; use check-spill.py for grf_count.
+(the largest basic loop body between two backward jumps). Exit 0 when no Gemm kernel carries a scratch
+access (spill) and every hot loop holds exactly 64 int8 DPAS (two K256 blocks, 8 chained dpas per 16x8 tile,
+2x2 tiles per thread); use check-spill.py for grf_count.
 Requires pyelftools and iga64 (oneAPI).
 """
 import io
@@ -19,6 +20,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from elftools.elf.elffile import ELFFile
+
+DPAS_PER_LOOP = 64
 
 
 def sections(data):
@@ -120,7 +123,10 @@ def main():
         print(f"  scratch (spill) messages: {spills}")
         if spills:
             ok = False
-    print("check-int8-isa " + ("OK" if ok else "FAIL (scratch access)"))
+        if loop["dpas"] != DPAS_PER_LOOP:
+            print(f"  hot loop dpas {loop['dpas']} != {DPAS_PER_LOOP}")
+            ok = False
+    print("check-int8-isa " + ("OK" if ok else "FAIL (scratch access or dpas count)"))
     return 0 if ok else 1
 
 

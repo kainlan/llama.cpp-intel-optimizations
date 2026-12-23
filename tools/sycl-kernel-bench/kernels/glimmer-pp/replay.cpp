@@ -18,6 +18,7 @@
 #include <functional>
 #include <future>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1175,8 +1176,7 @@ struct Work {
     float * out;     // isolated down output
 
     static i8::act make(Pool & p, int k) {
-        return { p.get<int8_t>(i8::act_q_bytes(k)), p.get<float>(i8::act_d_bytes(k) / sizeof(float)),
-                 p.get<sycl::half>(i8::act_g_bytes(k) / sizeof(sycl::half)) };
+        return { p.get<int8_t>(i8::act_q_bytes(k)), p.get<float>(i8::act_d_bytes(k) / sizeof(float)) };
     }
 
     // Every buffer starts as poison, guards included, so a write past an end shows in the guard check.
@@ -1193,7 +1193,6 @@ struct Work {
             const int k = a == &a1 ? int(WIDTH) : int(FFN);
             fill(a->q, i8::act_q_bytes(k));
             fill(a->d, i8::act_d_bytes(k) / sizeof(float));
-            fill(a->g, i8::act_g_bytes(k) / sizeof(sycl::half));
         }
         fill(hin, N);
         fill(mid, N);
@@ -1259,16 +1258,14 @@ std::vector<T> fetch_guarded(sycl::queue & q, const char * what, const T * p, si
 }
 
 struct HostAct {
-    std::vector<int8_t>     q;
-    std::vector<float>      d;
-    std::vector<sycl::half> g;
+    std::vector<int8_t> q;
+    std::vector<float>  d;
 };
 
 HostAct fetch_act(sycl::queue & q, const i8::act & a, int k) {
     HostAct h;
     h.q = fetch_guarded<int8_t>(q, "act q", a.q, i8::act_q_bytes(k));
     h.d = fetch_guarded<float>(q, "act d", a.d, size_t(k / 256) * ROWS);
-    h.g = fetch_guarded<sycl::half>(q, "act g", a.g, size_t(ROWS) * (k / 32));
     return h;
 }
 
@@ -1298,15 +1295,129 @@ template <class G, class W> Diff compare_vectors(size_t n, G got, W want) {
     return r;
 }
 
+// ---- the weight rule on the real weights (host only, no device, no fixture)
+
+// Every Q4_K block of the up, gate and down tensors of the three checked layers goes through int8_ref::expand_block:
+// the int8 weights must stay in -127..127, never be NaN (a zero block gives zeros), and n * dw must stand within
+// half a step of the true weight d * sc * q - dmin * mn. Then a sample of output columns per tensor is dotted with
+// real-shaped quantised activations: the emulated chain must match ref_dot (the plain Q4_K dequantisation, double)
+// within the rounding bound int8_ref::emulate states.
+int check_int8_weights(const std::string & gguf) {
+    const Pins pins = real_pins();
+    check_gguf(gguf, pins, true);
+    std::ifstream w(gguf, std::ios::binary);
+    require(bool(w), "cannot open GGUF");
+    static const char * const names[3] = { "up", "gate", "down" };
+    std::vector<uint8_t>      raw(size_t(pins.tensor_bytes()));
+    const size_t              nblk = raw.size() / int8_ref::BYTES;
+    int                       rc   = 0;
+    for (size_t l : I8_CHECKED) {
+        for (int k = 0; k < 3; ++k) {
+            w.seekg(std::streamoff(PINNED_OFFSETS[l][k]));
+            w.read(reinterpret_cast<char *>(raw.data()), std::streamsize(raw.size()));
+            require(bool(w), "GGUF weight read failed");
+            constexpr size_t CHUNK  = 4096;
+            const size_t     chunks = (nblk + CHUNK - 1) / CHUNK;
+
+            struct Part {
+                size_t out_of_range = 0, nonfinite = 0, off_step = 0, zero = 0, ambiguous = 0;
+                double worst = 0, widest = 0;
+            };
+
+            std::vector<Part> parts(chunks);
+            parallel_for(chunks, [&](size_t c) {
+                Part &                  p = parts[c];
+                int8_ref::block_weights bw;
+                for (size_t b = c * CHUNK; b < std::min(nblk, (c + 1) * CHUNK); ++b) {
+                    const uint8_t * blk = raw.data() + b * int8_ref::BYTES;
+                    int8_ref::expand_block(blk, false, bw);
+                    uint16_t hd, hm;
+                    std::memcpy(&hd, blk, 2);
+                    std::memcpy(&hm, blk + 2, 2);
+                    const double d = int8_ref::half_to_float(hd), dmin = int8_ref::half_to_float(hm);
+                    p.nonfinite += !std::isfinite(bw.dw);
+                    p.zero += bw.dw == 0.f;
+                    for (int e = 0; e < 256; ++e) {
+                        int sc, mn;
+                        int8_ref::scale_min(blk + 4, e / 32, sc, mn);
+                        const double want = d * sc * int8_ref::nibble(blk, e) - dmin * mn;
+                        const double got  = double(bw.n[e]) * double(bw.dw);
+                        p.out_of_range += bw.n[e] < -127;
+                        p.ambiguous += bw.amb[e];
+                        if (bw.dw == 0.f) {
+                            p.off_step += want != 0.0 || bw.n[e] != 0;
+                        } else {
+                            const double r = std::fabs(got - want) / double(bw.dw);
+                            p.off_step += !(r <= 0.5005);
+                            p.worst = std::max(p.worst, r);
+                        }
+                    }
+                }
+            });
+            Part sum;
+            for (const Part & p : parts) {
+                sum.out_of_range += p.out_of_range;
+                sum.nonfinite += p.nonfinite;
+                sum.off_step += p.off_step;
+                sum.zero += p.zero;
+                sum.ambiguous += p.ambiguous;
+                sum.worst = std::max(sum.worst, p.worst);
+            }
+            const bool ok = sum.out_of_range == 0 && sum.nonfinite == 0 && sum.off_step == 0;
+            std::printf(
+                "%s int8 weights layer=%zu %s blocks=%zu out_of_range=%zu nonfinite=%zu off_step=%zu "
+                "worst_error_steps=%.4f zero_blocks=%zu tie_ambiguous=%zu\n",
+                ok ? "PASS" : "FAIL", l, names[k], nblk, sum.out_of_range, sum.nonfinite, sum.off_step, sum.worst,
+                sum.zero, sum.ambiguous);
+            if (!ok) {
+                rc = EXIT_MISMATCH;
+            }
+
+            // The dot products: 96 columns, K 6656 for up and gate (column pitch 26 blocks), K 19968 for down.
+            const int                       K       = k == 2 ? int(FFN) : int(WIDTH);
+            const int                       ncols   = k == 2 ? int(WIDTH) : int(FFN);
+            const size_t                    colbyte = size_t(K / 256) * int8_ref::BYTES;
+            std::mt19937                    rng(uint32_t(l * 3 + size_t(k)));
+            std::normal_distribution<float> nd(0.f, 1.f);
+            double                          worst_dot = 0;
+            size_t                          over      = 0;
+            for (int t = 0; t < 96; ++t) {
+                const int          c = t == 0 ? 0 : t == 1 ? ncols - 1 : int(rng() % uint32_t(ncols));
+                std::vector<float> xs(static_cast<size_t>(K));
+                for (auto & x : xs) {
+                    x = nd(rng) * (rng() % 100 == 0 ? 30.f : 1.f);
+                }
+                std::vector<int8_t> qa(static_cast<size_t>(K));
+                std::vector<float>  da(static_cast<size_t>(K / 256));
+                for (int b = 0; b < K / 256; ++b) {
+                    da[size_t(b)] = int8_ref::quantize_block(xs.data() + 256 * b, qa.data() + 256 * b);
+                }
+                const uint8_t * col = raw.data() + size_t(c) * colbyte;
+                const double    ref = int8_ref::ref_dot(col, qa.data(), da.data(), K);
+                const auto      emu = int8_ref::emulate(col, qa.data(), da.data(), K);
+                const double    r   = std::fabs(emu.value - ref) / emu.bound;
+                worst_dot           = std::max(worst_dot, r);
+                over += !(r <= 1.0);
+            }
+            std::printf("%s int8 dot layer=%zu %s columns=96 over_rounding_bound=%zu worst_error/bound=%.3f\n",
+                        over == 0 ? "PASS" : "FAIL", l, names[k], over, worst_dot);
+            if (over) {
+                rc = EXIT_MISMATCH;
+            }
+        }
+    }
+    return rc;
+}
+
 // ---- the quantiser against the host rule
 
 struct QuantStats {
-    std::atomic<size_t> values{ 0 }, ties{ 0 }, wrong_q{ 0 }, wrong_d{ 0 }, wrong_g{ 0 };
+    std::atomic<size_t> values{ 0 }, ties{ 0 }, wrong_q{ 0 }, wrong_d{ 0 };
 };
 
 // Quantise `norm` (512 x k halves) on the device and compare with int8_ref::quantize_block. A value may differ by 1
 // only where x * iscale lies within 1e-3 of a rounding tie (the device division is not required to match the host's
-// last bit); d must agree to 5e-7 relative, and g must equal half(d * sum of the 32 q) of the device's own q and d.
+// last bit); d must agree to 5e-7 relative.
 int check_quant(sycl::queue & q, const char * what, const H * norm, int k, const i8::act & a, QuantStats & s) {
     i8::quantize(q, as_half(const_cast<H *>(norm)), k, a).wait_and_throw();
     auto         x   = fetch_guarded<H>(q, what, norm, size_t(ROWS) * k, false);
@@ -1339,20 +1450,9 @@ int check_quant(sycl::queue & q, const char * what, const H * norm, int k, const
                 }
                 ++s.values;
             }
-            for (int g = 0; g < 8; ++g) {
-                int sum = 0;
-                for (int i = 0; i < 32; ++i) {
-                    sum += ha.q[r * k + size_t(b) * 256 + size_t(g) * 32 + size_t(i)];
-                }
-                const float want = int8_ref::half_round(dd * float(sum));
-                const float got  = float(ha.g[r * size_t(k / 32) + size_t(b) * 8 + size_t(g)]);
-                if (want != got) {
-                    ++s.wrong_g;
-                }
-            }
         }
     });
-    return int(s.wrong_q + s.wrong_d + s.wrong_g);
+    return int(s.wrong_q + s.wrong_d);
 }
 
 // ---- the kernels against the host reference
@@ -1793,10 +1893,10 @@ int run_int8_mode(const std::string & fixture, const std::string & gguf, int rou
         rig.q.memcpy(work.hin, rig.expected.half.data() + l * N, N * 2).wait_and_throw();
         check_quant(rig.q, "swiglu", work.hin, int(FFN), work.a2, s2);
         for (auto * s : { &s1, &s2 }) {
-            const bool ok = s->wrong_q == 0 && s->wrong_d == 0 && s->wrong_g == 0;
-            std::printf("%s quantiser %s layer=%zu values=%zu tie_flips=%zu wrong_q=%zu wrong_d=%zu wrong_g=%zu\n",
+            const bool ok = s->wrong_q == 0 && s->wrong_d == 0;
+            std::printf("%s quantiser %s layer=%zu values=%zu tie_flips=%zu wrong_q=%zu wrong_d=%zu\n",
                         ok ? "PASS" : "FAIL", s == &s1 ? "norm K=6656" : "swiglu K=19968", l, size_t(s->values),
-                        size_t(s->ties), size_t(s->wrong_q), size_t(s->wrong_d), size_t(s->wrong_g));
+                        size_t(s->ties), size_t(s->wrong_q), size_t(s->wrong_d));
             if (!ok) {
                 fail(EXIT_MISMATCH);
             }
@@ -2385,6 +2485,7 @@ int usage() {
         "       replay --all F M [--arms a,b] [--rounds n]   (parity, then timing, one load)\n"
         "       replay --shapes F M [--rounds n]   (q, o, up, down, kv: the control against itself and the hints)\n"
         "       replay --int8 F M [--rounds n]   (isolated Q4_K x int8 kernels: accuracy checks, then timing)\n"
+        "       replay --int8-weights M   (host only: the int8 weight rule on the real GGUF weights)\n"
         "       replay --self-test DIR\n"
         "arms: joint, ckpt, ckpt-restart (negative control, --parity-negative only); hint2/4/6, hintj*, hintd*,\n"
         "      ckpt2/4/6 when built with -DGLIMMER_HINTS\n"
@@ -2401,6 +2502,9 @@ int main(int argc, char ** argv) try {
     std::string mode = argv[1];
     if (mode == "--self-test" && argc == 3) {
         return run_self_test(argv[2]);
+    }
+    if (mode == "--int8-weights" && argc == 3) {
+        return check_int8_weights(argv[2]);
     }
     if (argc < 4) {
         return usage();

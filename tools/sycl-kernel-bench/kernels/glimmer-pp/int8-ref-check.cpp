@@ -1,9 +1,11 @@
 // Host-only check of int8-ref.hpp against ggml (no SYCL, no GPU). Build line in README.md section "Int8 trial".
 //  1. ref_dot (true value, double) against ggml_vec_dot_q4_K_q8_K_generic on ggml's own Q4_K and Q8_K blocks;
-//  2. the device algorithm (emulate) against ref_dot on the device quantiser's int8 values, error against its bound;
-//  3. the negative control (one scale +7 in the integer path) must leave the emulation's fp32 noise in nearly every
-//     case. Against the exact-value bound it is seen less often, because the fp16 minimum term's own error budget
-//     covers many one-group errors; the replay therefore compares against the emulation, not only the exact value.
+//  2. the weight rule (expand_block): int8 values stay in -127..127 for every extreme of scale, minimum, d and dmin
+//     and for random blocks; a zero block gives zeros, never NaN; n * dw stands within half a step of the true weight;
+//  3. the device algorithm (emulate) against ref_dot (the plain Q4_K dequantisation) on the device quantiser's int8
+//     values, error against its rounding bound;
+//  4. the negative control (one scale +7 in group 3 of block 0) must leave the emulation's fp32 budget in nearly
+//     every case. The real GGUF weights go through the same checks in `replay --int8-weights`.
 #include "int8-ref.hpp"
 
 #include <algorithm>
@@ -57,11 +59,87 @@ void expect(bool ok, const char * what, double a = 0, double b = 0) {
     }
 }
 
+// The weight rule on one block: range, zero-block behaviour, distance of n * dw from the true weight.
+void check_block(const uint8_t * blk, const char * what, double & worst_steps, size_t & zero_blocks) {
+    int8_ref::block_weights bw;
+    int8_ref::expand_block(blk, false, bw);
+    uint16_t hd, hm;
+    std::memcpy(&hd, blk, 2);
+    std::memcpy(&hm, blk + 2, 2);
+    const double d = int8_ref::half_to_float(hd), dmin = int8_ref::half_to_float(hm);
+    expect(std::isfinite(bw.dw), "dw finite", bw.dw);
+    zero_blocks += bw.dw == 0.f;
+    for (int k = 0; k < 256; ++k) {
+        int sc, mn;
+        int8_ref::scale_min(blk + 4, k / 32, sc, mn);
+        const double want = d * sc * int8_ref::nibble(blk, k) - dmin * mn;
+        expect(bw.n[k] >= -127, what, bw.n[k]);
+        if (bw.dw == 0.f) {
+            expect(want == 0.0 && bw.n[k] == 0, "zero block gives zeros", want, bw.n[k]);
+        } else {
+            const double steps = std::fabs(double(bw.n[k]) * double(bw.dw) - want) / double(bw.dw);
+            worst_steps        = std::max(worst_steps, steps);
+            expect(steps <= 0.5005, "weight within half a step", steps, bw.n[k]);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     for (int i = 0; i < 65536; ++i) {
         ggml_table_f32_f16[i] = int8_ref::half_to_float(uint16_t(i));
+    }
+    {
+        // 2. The weight rule. d and dmin from {0, -0, subnormal, small, 1, large, largest finite, both signs}, scale
+        // bytes that give the largest and smallest sc and mn per group, several nibble patterns; then random blocks.
+        const uint16_t halves[]         = { 0x0000, 0x8000, 0x0001, 0x03ff, 0x0400, 0x2e66,
+                                            0x3c00, 0x4800, 0x5640, 0x7bff, 0xfbff, 0xbc00 };
+        const uint8_t  scale_sets[][12] = {
+            { 0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0   },
+            { 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255 },
+            { 63,  63,  63,  63,  0,   0,   0,   0,   0,   0,   0,   0   },
+            { 0,   0,   0,   0,   63,  63,  63,  63,  0,   0,   0,   0   },
+            { 192, 192, 192, 192, 192, 192, 192, 192, 15,  15,  15,  15  },
+            { 192, 192, 192, 192, 192, 192, 192, 192, 240, 240, 240, 240 },
+            { 63,  0,   63,  0,   0,   63,  0,   63,  15,  240, 15,  240 },
+        };
+        const uint8_t nib[] = { 0x00, 0xff, 0x0f, 0xf0, 0x5a, 0xa5, 0x01, 0x10, 0x88 };
+        double        worst = 0;
+        size_t        zeros = 0, blocks = 0;
+        for (uint16_t hd : halves) {
+            for (uint16_t hm : halves) {
+                for (const auto & sset : scale_sets) {
+                    for (uint8_t nb : nib) {
+                        uint8_t blk[144];
+                        std::memcpy(blk, &hd, 2);
+                        std::memcpy(blk + 2, &hm, 2);
+                        std::memcpy(blk + 4, sset, 12);
+                        std::memset(blk + 16, nb, 128);
+                        check_block(blk, "extreme block in range", worst, zeros);
+                        ++blocks;
+                    }
+                }
+            }
+        }
+        std::mt19937 rr(777);
+        for (int i = 0; i < 300000; ++i) {
+            uint8_t blk[144];
+            for (auto & x : blk) {
+                x = uint8_t(rr());
+            }
+            const uint16_t hd = uint16_t(0x0400 + rr() % 0x7800) | uint16_t((rr() & 1) << 15);
+            const uint16_t hm = uint16_t(0x0400 + rr() % 0x7800) | uint16_t((rr() & 1) << 15);
+            std::memcpy(blk, &hd, 2);
+            std::memcpy(blk + 2, &hm, 2);
+            check_block(blk, "random block in range", worst, zeros);
+            ++blocks;
+            if (failures > 20) {
+                return 1;
+            }
+        }
+        std::printf("weight rule: %zu blocks (%zu zero), n in -127..127, worst |n dw - w| = %.4f steps\n", blocks,
+                    zeros, worst);
     }
     std::mt19937                          rng(12345);
     std::normal_distribution<float>       nd(0.f, 1.f);
@@ -111,7 +189,7 @@ int main() {
         worst_ggml            = std::max(worst_ggml, std::fabs(ggml_s - ref_g) / ggml_tol);
         expect(std::fabs(ggml_s - ref_g) <= ggml_tol, "ref_dot vs ggml_vec_dot_q4_K_q8_K_generic", ggml_s, ref_g);
 
-        // 2. the device quantiser, the device algorithm.
+        // 3. the device quantiser, the device algorithm.
         std::vector<int8_t> qd(K);
         std::vector<float>  dd(NB);
         for (int b = 0; b < NB; ++b) {
@@ -130,7 +208,7 @@ int main() {
         worst_emu        = std::max(worst_emu, err / emu.bound);
         expect(err <= emu.bound, "emulated device value inside its bound", err, emu.bound);
 
-        // 3. negative control.
+        // 4. negative control.
         const auto bad = int8_ref::emulate(wr, qd.data(), dd.data(), K, true);
         ++neg_total;
         neg_detected += std::fabs(bad.value - emu.value) > emu.fp32;

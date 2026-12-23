@@ -2,8 +2,8 @@
 
 // Host reference for the Q4_K x int8 trial (std only: no SYCL, no ggml). Three things live here:
 //  - ref_dot: the true value of one output, sum over K of dequantised Q4_K weight x (q * d) activation, in double;
-//  - emulate: the device algorithm in the same arithmetic (int16 products, exact int32 sums, fp16 minimum term),
-//    with the first-order error bound that arithmetic allows;
+//  - emulate: the device algorithm in the same arithmetic (weights expanded to int8 with one scale per 256 block,
+//    exact int32 chain, fp32 accumulation), with the error bounds that arithmetic allows;
 //  - quantize_block: the device quantiser's rule (iscale = 127 / amax, rne, clamp 127).
 // int8-ref-check.cpp ties ref_dot to ggml_vec_dot_q4_K_q8_K_generic; replay.cpp uses these on the real operands.
 #include <cmath>
@@ -89,46 +89,81 @@ inline double ref_dot(const uint8_t * wrow, const int8_t * qa, const float * da,
     return total;
 }
 
-// The device algorithm. neg adds 7 to the scale of block 0, group 3 in the integer path only (MODE_NEG).
-// Integer path: per group P = sum 32 (q_w - 8) * q_a fits int16 (<= 32512); scaled by sc and summed over the 8
-// groups it is exact in int32 (< 2^24, so also exact as float). The minimum term is
-// sum_g half(da * sum q_a) * half(cm_g), cm_g = 8 d sc_g - dmin mn_g, through an fp16 dpas into an fp32 accumulator.
+// The weight rule of the int8 chain. One Q4_K block of one output column becomes 256 signed bytes n[k] with ONE
+// scale dw (a float), so the dequantised weight is n * dw:
+//   ds_g = d * sc_g, dm_g = dmin * mn_g          (weight of nibble q in group g is ds_g * q - dm_g)
+//   amax = max over the 8 groups of max(|15 ds_g - dm_g|, |dm_g|)   (the two ends of every group)
+//   dw   = amax / 127,  s127 = 127 * (1 / amax),  x = q * (ds_g * s127) + (128.5 - dm_g * s127),  n = trunc(x) - 128
+// x is positive (1.5 .. 255.5) so the truncation is round-half-up of the weight in units of dw. A zero block
+// (amax == 0) gives dw = 0 and n = 0 for every element, never NaN. `neg` adds 7 to the scale of group 3 (MODE_NEG;
+// the caller says whether this is block 0). `amb[k]` marks an element whose x lies within 2e-4 of an integer: the
+// device's own last-bit rounding of x may pick the other neighbour there.
+constexpr float TIE = 2e-4f;
+
+struct block_weights {
+    float  dw;
+    int8_t n[QK];
+    bool   amb[QK];
+};
+
+inline void expand_block(const uint8_t * w, bool neg, block_weights & out) {
+    uint16_t hd, hm;
+    std::memcpy(&hd, w, 2);
+    std::memcpy(&hm, w + 2, 2);
+    const float d = half_to_float(hd), dmin = half_to_float(hm);
+    float       ds[8], dm[8], amax = 0.f;
+    for (int g = 0; g < 8; ++g) {
+        int sc, mn;
+        scale_min(w + 4, g, sc, mn);
+        if (neg && g == 3) {
+            sc += 7;
+        }
+        ds[g] = d * float(sc);
+        dm[g] = dmin * float(mn);
+        amax  = std::fmax(amax, std::fmax(std::fabs(15.f * ds[g] - dm[g]), std::fabs(dm[g])));
+    }
+    const float s127 = amax != 0.f ? 127.f * (1.f / amax) : 0.f;
+    out.dw           = amax * (1.f / 127.f);
+    for (int k = 0; k < QK; ++k) {
+        const int   g = k / 32;
+        const float x = float(nibble(w, k)) * (ds[g] * s127) + (128.5f - dm[g] * s127);
+        out.n[k]      = int8_t(int(std::floor(x)) - 128);
+        out.amb[k]    = std::fabs(x - std::nearbyint(x)) < TIE;
+    }
+}
+
+// The device algorithm of the int8 chain in the same arithmetic. Per block: the expansion above, the exact int32
+// chain I = sum n * q_a (|I| < 2^23, so also exact as float), then acc += float(I) * da * dw in fp32.
+//  value  the emulated output;
+//  bound  how far the emulation may stand from ref_dot: every weight is rounded to a multiple of dw (half a step plus
+//         the float evaluation of x), plus the fp32 accumulation noise;
+//  fp32   how far a faithful device run may stray from the emulation: the fp32 accumulation noise plus, for every
+//         element whose x is within TIE of an integer, the value of one flipped weight step (the device may round
+//         that x the other way).
 inline result emulate(const uint8_t * wrow, const int8_t * qa, const float * da, int K, bool neg = false) {
-    float  acc = 0;
-    double l1 = 0, bound = 0;
+    float         acc = 0;
+    double        l1 = 0, round_bound = 0, flip = 0;
+    block_weights bw;
     for (int b = 0; b < K / QK; ++b) {
         const uint8_t * w = wrow + size_t(b) * BYTES;
-        uint16_t        hd, hm;
-        std::memcpy(&hd, w, 2);
-        std::memcpy(&hm, w + 2, 2);
-        const float d = half_to_float(hd), dmin = half_to_float(hm);
-        int         acci  = 0;
-        float       mterm = 0;
-        for (int g = 0; g < 8; ++g) {
-            int sc, mn;
-            scale_min(w + 4, g, sc, mn);
-            int p = 0, sa = 0;
-            for (int k = 32 * g; k < 32 * g + 32; ++k) {
-                p += (nibble(w, k) - 8) * qa[size_t(b) * QK + k];
-                sa += qa[size_t(b) * QK + k];
-            }
-            const int sci = sc + ((neg && b == 0 && g == 3) ? 7 : 0);
-            acci += sci * p;
-            const float cm = d * 8.f * float(sc) - dmin * float(mn);
-            const float gh = half_round(da[b] * float(sa)), ch = half_round(cm);
-            mterm += gh * ch;
-            bound += double(std::fabs(gh) * std::fabs(ch)) * (1.01 / 1024.0);
-            l1 += double(std::fabs(gh) * std::fabs(ch));
+        expand_block(w, neg && b == 0, bw);
+        int    chain = 0;
+        double asum = 0, aflip = 0;
+        for (int k = 0; k < QK; ++k) {
+            const int a = qa[size_t(b) * QK + k];
+            chain += int(bw.n[k]) * a;
+            asum += std::abs(a);
+            aflip += bw.amb[k] ? std::abs(a) : 0;
         }
-        const float scale = d * da[b];
-        acc += float(acci) * scale + mterm;
-        l1 += std::fabs(double(acci) * double(scale));
+        const float t = float(chain) * da[b];
+        acc += t * bw.dw;
+        l1 += std::fabs(double(t) * double(bw.dw));
+        round_bound += 0.5005 * double(bw.dw) * double(std::fabs(da[b])) * asum;
+        flip += double(bw.dw) * double(std::fabs(da[b])) * aflip;
     }
-    // fp32 accumulation: the same worst-case rounding budget as `noise` below.
-    bound += (3.0 * (K / QK) + 4.0) * std::ldexp(1.0, -24) * l1;
-    // up to three fp32 roundings per block (scale mad, minimum dpas, accumulate), each half an ulp of the partial sum
+    // up to three fp32 roundings per block (the two products and the accumulate), each half an ulp of the partial sum
     const double noise = (3.0 * (K / QK) + 4.0) * std::ldexp(1.0, -24) * l1;
-    return { double(acc), bound, noise };
+    return { double(acc), round_bound + noise, noise + flip };
 }
 
 // The quantiser of the device: one 256-block. Returns d = 1 / iscale (0 for an all-zero block).

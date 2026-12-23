@@ -3032,3 +3032,15 @@ true largest weight of each block; the bound from the group ends is a little coa
 
 *Order of work.* The same two questions as in §75: the answers with rounded weights added to the rounded activations
 (fake quantization, no kernel), and the isolated train against the exact control, screen 110 ms.
+
+### 78. Int8 chain kernels for section 77 (kmr2, built, not yet run on the device)
+
+The kernels of section 77 are in `tools/sycl-kernel-bench/kernels/glimmer-pp/int8-ffn.cpp`: eight chained int8 dpas per
+K256 block, one conversion and one scaled add, no minimum term, the Q4_K block expanded to int8 with one scale from the
+ends of each group's range, shared through double-buffered SLM. The hot loop (two blocks) is 64 dpas and 585 ordinary
+instructions (217 in the arm without loop loads), against 68 and 1009 (742) in section 76. Predicted time for the 51
+FFNs, from the section 76 calibration of about 2.4 to 2.6 clocks per ordinary instruction: 109 to 117 ms at 2231 MHz
+(88 to 95 ms at 2800 MHz), 81 ms if the instructions overlap fully, 126 ms without co-issue. The 110 ms screen is
+therefore at the edge and not guaranteed. The host checks pass (the weight rule on 309,072 extreme and random blocks
+and on the real weights of layers 0, 25 and 50, the dot against ggml's own Q4_K x Q8_K, the device emulation, the
+wrong-scale control). The measured result goes below when the lead has run `replay --int8`.
