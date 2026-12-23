@@ -60,7 +60,11 @@ THE CONTRACT.  With comments and string literals blanked:
       names nothing in sycl:: and makes
       no wait, status query, submission or ze/ur call of its own, template calls such as get_info<...>() included:
       the job's one driver call is its device signal.  At least one resolve closure is read, so the scan is not
-      vacuous.
+      vacuous.  submit_batch is one function with defaults, (tasks, prologue, resolve, trace, signal), so a call that
+      stops early has no resolve step.  The pool lambda runs prologue(), then resolve(tasks), then the batched kernel;
+      a call with no tasks has a resolve step; and a call that passes only its tasks, or a prologue closure written at
+      the call site (the hybrid prompt job), passes a prologue that waits the job's inputs, since the pool lambda
+      waits nothing itself.
   W7. The marker itself (cpu-job-signal.hpp, unified-cache.cpp).  The header's wait helpers call nothing but each
       other, the pause and yield, the clock, the word's slow report, and the atomic loads and read-modify-writes;
       none sleeps, locks, ticks the watchdog or names sycl::.  The seen test counts itself in the word's readers
@@ -504,32 +508,84 @@ def lambda_body(code: str, open_bracket: int, pin: str) -> str:
     return body
 
 
-def submit_batch_resolves(code: str) -> list[tuple[int, str]]:
-    """(line, body) of every closure ggml-sycl.cpp hands to submit_batch as its resolve argument (the third), whatever
-    the receiver expression: `cpu_pool.`, `pool->`, `get_pool().` and the like."""
+def submit_batch_sites(code: str) -> list[tuple[int, int, list[str]]]:
+    """(line, offset, arguments) of every submit_batch call in ggml-sycl.cpp, whatever the receiver expression:
+    `cpu_pool.`, `pool->`, `get_pool().` and the like.  The function is one signature with defaults,
+    submit_batch(tasks, prologue = {}, resolve = {}, trace = nullptr, signal = {}), so a call that stops before the
+    third argument has no resolve step, the same as a literal `{}`."""
     out = []
     for m in re.finditer(r"(?:\.|->)\s*submit_batch\s*\(", code):
         line = code.count("\n", 0, m.start()) + 1
-        args = top_level_args(code[m.end() : matching_paren(code, m.end() - 1)])
-        if len(args) < 3:
-            fail("W6", f"ggml-sycl.cpp:{line} calls submit_batch with {len(args)} arguments, so its resolve step "
-                       "cannot be read")
-        arg = args[2]
-        if arg in ("{}", "nullptr"):
-            continue
-        named = re.fullmatch(r"std\s*::\s*move\s*\(\s*(\w+)\s*\)|(\w+)", arg)
-        if named:
-            name = named.group(1) or named.group(2)
-            defs = list(re.finditer(r"\bauto\s+" + name + r"\s*=\s*\[", code[: m.start()]))
-            if not defs:
-                fail("W6", f"ggml-sycl.cpp:{line} hands submit_batch the resolve step `{name}`, which is not an "
-                           "`auto {name} = [...](...) {{...}}` closure the pin can read")
-            out.append((line, lambda_body(code, defs[-1].end() - 1, "W6")))
-        elif arg.startswith("["):
-            out.append((line, lambda_body(code, m.end() + code[m.end() :].index(arg), "W6")))
-        else:
-            fail("W6", f"ggml-sycl.cpp:{line} hands submit_batch the resolve step `{arg}`, which the pin cannot read")
+        out.append((line, m.end(), top_level_args(code[m.end() : matching_paren(code, m.end() - 1)])))
     return out
+
+
+def closure_argument(code: str, line: int, offset: int, arg: str, what: str) -> str:
+    """The body of the closure `arg` names (`auto name = [...](...) {...}` before the call, `std::move(name)` or a
+    bare `name`) or spells out as a lambda literal."""
+    named = re.fullmatch(r"std\s*::\s*move\s*\(\s*(\w+)\s*\)|(\w+)", arg)
+    if named:
+        name = named.group(1) or named.group(2)
+        defs = list(re.finditer(r"\bauto\s+" + name + r"\s*=\s*\[", code[:offset]))
+        if not defs:
+            fail("W6", f"ggml-sycl.cpp:{line} hands submit_batch the {what} `{name}`, which is not an "
+                       f"`auto {name} = [...](...) {{...}}` closure the pin can read")
+        return lambda_body(code, defs[-1].end() - 1, "W6")
+    if arg.startswith("["):
+        return lambda_body(code, offset + code[offset:].index(arg), "W6")
+    fail("W6", f"ggml-sycl.cpp:{line} hands submit_batch the {what} `{arg}`, which the pin cannot read")
+
+
+def submit_batch_resolves(code: str) -> list[tuple[int, str]]:
+    """(line, body) of every closure ggml-sycl.cpp hands to submit_batch as its resolve argument (the third)."""
+    out = []
+    for line, offset, args in submit_batch_sites(code):
+        if len(args) < 3 or args[2] in ("{}", "nullptr"):
+            continue
+        out.append((line, closure_argument(code, line, offset, args[2], "resolve step")))
+    return out
+
+
+def check_submit_batch_inputs(code: str) -> None:
+    """A submit_batch call's job is built for the worker, which runs its prologue, then its resolve step, then the
+    kernel.  A call with no tasks has its resolve step build them, so it needs one; a call whose prologue is a closure
+    written at the call site (the hybrid prompt job) waits the job's inputs in it, since the pool lambda waits nothing."""
+    for line, offset, args in submit_batch_sites(code):
+        if not args or not args[0]:
+            fail("W6", f"ggml-sycl.cpp:{line} calls submit_batch with no tasks")
+        if args[0] == "{}" and (len(args) < 3 or args[2] in ("{}", "nullptr")):
+            fail("W6", f"ggml-sycl.cpp:{line} hands submit_batch no tasks and no resolve step: the job's task table "
+                       "is built by the resolve step, so the worker would run an empty batch")
+        if len(args) < 2 or args[1] in ("{}", "nullptr"):
+            if len(args) < 3:
+                # The short form is the hybrid prompt job's, whose tasks read host buffers a device copy fills.
+                fail("W6", f"ggml-sycl.cpp:{line} calls submit_batch with its tasks alone: no prologue waits the "
+                           "job's inputs, so the worker would read host buffers a device copy may not have filled")
+            continue
+        # `std::move(job_prologue)` is the closure moe_cpu_job_prologue returns: W1, W3, W4, W5 and W10 read it.
+        if re.fullmatch(r"std\s*::\s*move\s*\(\s*job_prologue\s*\)|job_prologue", args[1]):
+            continue
+        body = closure_argument(code, line, offset, args[1], "prologue")
+        if not re.search(r"\bmoe_cpu_job_wait_inputs(?:_native)?\s*\(", body):
+            fail("W6", f"the prologue handed to submit_batch at ggml-sycl.cpp:{line} runs on the pool worker before "
+                       "its kernel and does not wait the job's inputs (moe_cpu_job_wait_inputs_native or "
+                       "moe_cpu_job_wait_inputs): the kernel would read host buffers a device copy may not have "
+                       "filled")
+
+
+def check_pool_order(code: str) -> None:
+    """The pool worker runs the prologue, then the resolve step, then the batched kernel."""
+    m = re.search(r"work_queue_\.push\(\s*\[[^\]]*\]\s*\(\s*\)\s*mutable\s*\{", code, re.S)
+    if not m:
+        fail("W6", "no job lambda pushed onto the pool's work queue")
+    body, _ = block_at(code, code.index("{", m.end() - 1), "W6")
+    pro = re.search(r"\bif\s*\(\s*prologue\s*\)\s*\{\s*prologue\s*\(\s*\)\s*;", body)
+    res = re.search(r"\bif\s*\(\s*resolve\s*\)\s*\{\s*resolve\s*\(\s*tasks\s*\)\s*;", body)
+    ker = re.search(r"\bggml_sycl_cpu_expert_mul_mat_batched\s*\(", body)
+    if not pro or not res or not ker or not (pro.start() < res.start() < ker.start()):
+        fail("W6", "the pool's job lambda does not run `prologue()`, then `resolve(tasks)`, then the batched kernel, "
+                   "each once and in that order: the kernel or the resolve step would read inputs the prologue has "
+                   "not yet waited")
 
 
 def check_pool_lambda(s: dict[str, str]) -> None:
@@ -543,6 +599,8 @@ def check_pool_lambda(s: dict[str, str]) -> None:
         fail("W6", "the pool's job lambda makes driver-facing calls of its own: " +
                    (", ".join(bad) if bad else "something in sycl::") +
                    "; its one driver call is the job's device signal")
+    check_pool_order(code)
+    check_submit_batch_inputs(s["backend"])
     resolves = submit_batch_resolves(s["backend"])
     if not resolves:
         fail("W6", "no closure handed to submit_batch as a resolve step was found, so their scan would pass vacuously")
@@ -1308,6 +1366,31 @@ def mutants() -> list:
          sub(r"cpu_pool\.submit_batch\(std::move\(batch_tasks\), \{\}, \{\},",
              r"moe_cpu_pool_of(ctx).submit_batch(std::move(batch_tasks), {}, "
              r"[]() { (void) zeEventQueryStatus(nullptr); },")),
+        # The hybrid prompt job hands submit_batch two arguments (tasks, prologue): the prologue is a closure written at
+        # the call site and is the job's only wait for its inputs; the pool lambda waits nothing.
+        ("W6", "backend", "the hybrid prompt job's prologue is dropped",
+         sub(r"hybrid_pool\.submit_batch\(std::move\(hybrid_tasks\), std::move\(inputs_ready\)\)",
+             r"hybrid_pool.submit_batch(std::move(hybrid_tasks))")),
+        ("W6", "backend", "the hybrid prompt job's prologue is an empty closure",
+         sub(r"hybrid_pool\.submit_batch\(std::move\(hybrid_tasks\), std::move\(inputs_ready\)\)",
+             r"hybrid_pool.submit_batch(std::move(hybrid_tasks), []() {})")),
+        ("W6", "backend", "the hybrid prompt job's prologue no longer waits the inputs",
+         sub(r"\n\s*moe_cpu_job_wait_inputs_native\(events, nullptr, 0\);", "")),
+        ("W6", "backend", "the decode route hands submit_batch no resolve step",
+         sub(r"cpu_pool\.submit_batch\(\{\}, std::move\(job_prologue\), std::move\(resolve\),",
+             r"cpu_pool.submit_batch({}, std::move(job_prologue), {},")),
+        ("W6", "backend", "the decode route hands submit_batch only its tasks and prologue",
+         sub(r"cpu_pool\.submit_batch\(\{\}, std::move\(job_prologue\), std::move\(resolve\),\s*"
+             r"moe_cpu_job_trace_request\(job_trace, src0\), std::move\(job_signal\)\)",
+             r"cpu_pool.submit_batch({}, std::move(job_prologue))")),
+        ("W6", "pool", "the pool runs the resolve step before the prologue",
+         move(r"\n\s*if \(resolve\) \{\n\s*resolve\(tasks\);\n\s*\}", r"\n\s*if \(prologue\) \{")),
+        ("W6", "pool", "the pool runs the batched kernel before the prologue",
+         move(r"\n\s*ggml_sycl_cpu_expert_mul_mat_batched\([^;]*;", r"\n\s*if \(prologue\) \{")),
+        ("W6", "pool", "the pool never runs the prologue",
+         sub(r"\n\s*if \(prologue\) \{\n\s*prologue\(\);\n\s*\}", "")),
+        ("W6", "pool", "the pool runs the prologue only when tracing",
+         sub(r"if \(prologue\) \{\n(\s*)prologue\(\);", r"if (prologue && trace) {\n\1prologue();")),
         # A refused arm waits exactly the job's inputs on the submitting thread: without the leases' barrier among
         # them, the job would read host weights still being written.
         ("W9", "backend", "the decode route's job does not wait the leases' barrier",
