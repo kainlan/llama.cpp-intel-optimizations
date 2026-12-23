@@ -22,7 +22,9 @@ namespace xe = sycl::ext::intel::experimental::esimd;
 using HW     = ggml_sycl_xmx::xe2;
 using U      = uint32_t;
 using H      = sycl::half;
-static_assert(!ggml_sycl_xmx::emulated && HW::dpas_width == 16);
+// A GGML_SYCL_XMX_EMULATION build compiles these kernels too, but the backend never launches them: the 8-bit group is
+// only planned after ggml_sycl_q4_prompt_device_ok, which declines there, and the ordinary path runs.
+static_assert(HW::dpas_width == 16);
 
 constexpr int ROWS = ggml_sycl_q4_int8_rows;
 constexpr int K_UP = ggml_sycl_q4_int8_k_up;
