@@ -41240,6 +41240,53 @@ static void ggml_sycl_moe_stream_set_window(ggml_sycl::moe_stream_op & op, int d
     op.window.nvfp4_woq         = ggml_sycl_moe_stream_nvfp4_woq();
 }
 
+// llama.cpp-csxv: GGML_SYCL_MOE_Q8_SPLIT_PCT, read once. A malformed value warns once and acts as unset.
+static const ggml_sycl::moe_stream_q8_pct_list & ggml_sycl_moe_q8_split_list() {
+    static const ggml_sycl::moe_stream_q8_pct_list list = [] {
+        const char * env = std::getenv(ggml_sycl::MOE_STREAM_Q8_SPLIT_ENV);
+        auto         out = ggml_sycl::moe_stream_q8_pct_parse(env);
+        if (out.malformed) {
+            GGML_LOG_WARN(
+                "[MOE-Q8-SPLIT] %s=%s is not two to %zu comma-separated percents from %u to %u with two distinct "
+                "values; ignoring it\n",
+                ggml_sycl::MOE_STREAM_Q8_SPLIT_ENV, env, ggml_sycl::MOE_STREAM_Q8_SPLIT_LIST_MAX,
+                ggml_sycl::MOE_STREAM_Q8_SPLIT_PCT_MIN, ggml_sycl::MOE_STREAM_Q8_SPLIT_PCT_MAX);
+        }
+        return out;
+    }();
+    return list;
+}
+
+// The one place a layer-batch's GPU row percent is chosen. Every op of the layer-batch (gate, up, down) asks with the
+// same (device, layer, graph_seq) and gets the same answer; the result is kept on the op and read by the admission and
+// by the executor.
+static unsigned ggml_sycl_moe_q8_split_pct(int device, int layer, uint64_t graph_seq, uint64_t * batch) {
+    const auto & list = ggml_sycl_moe_q8_split_list();
+    *batch            = 0;
+    if (list.pct.empty()) {
+        return ggml_sycl::MOE_STREAM_Q8_GPU_PCT;
+    }
+    static std::mutex                                            m;
+    static std::map<int, ggml_sycl::moe_stream_q8_batch_counter> counters;
+    std::lock_guard<std::mutex>                                  lock(m);
+    *batch = counters[device].of(graph_seq);
+    return ggml_sycl::moe_stream_q8_pct_for(list, layer, *batch);
+}
+
+// One line per (device, layer, graph_seq): true the first time it is asked.
+static bool ggml_sycl_moe_q8_split_first_report(int device, int layer, uint64_t graph_seq) {
+    static std::mutex                              m;
+    static std::map<std::pair<int, int>, uint64_t> last;
+    std::lock_guard<std::mutex>                    lock(m);
+    const auto                                     key = std::make_pair(device, layer);
+    const auto                                     it  = last.find(key);
+    if (it != last.end() && it->second == graph_seq) {
+        return false;
+    }
+    last[key] = graph_seq;
+    return true;
+}
+
 // Fills `call` for a prompt MUL_MAT_ID of `src0` and makes ctx.moe_stream on first use. False when the op names no
 // layer the decision log can hold, the device has no cache, or no plan is published.
 static bool ggml_sycl_moe_stream_prepare(ggml_backend_sycl_context & ctx,
@@ -41289,6 +41336,9 @@ static bool ggml_sycl_moe_stream_prepare(ggml_backend_sycl_context & ctx,
                         ((src0->ne[0] == 2048 && src0->ne[1] == 512) || (src0->ne[0] == 512 && src0->ne[1] == 2048));
     if (late_claim || call.op.q8_hybrid) {
         call.op.late_plan = call.plan;
+    }
+    if (call.op.q8_hybrid) {
+        call.op.q8_pct = ggml_sycl_moe_q8_split_pct(ctx.device, call.layer, call.op.graph_seq, &call.op.q8_batch);
     }
     ggml_sycl_moe_stream_set_window(call.op, ctx.device);
     if (call.op.log->trace >= 1) {
@@ -96441,8 +96491,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         // STAGED_RING route (llama.cpp-o9uw).
         if (ids->ne[1] > 1 && ggml_sycl_moe_stream_prepare(ctx, src0, ids, stream_call)) {
             if (stream_call.op.q8_hybrid && stream_call.op.n_tokens < 512) {
-                stream_call.op.q8_tail =
-                    ggml_sycl::moe_stream_q8_tail_split(prompt_ids_snapshot, stream_call.op.n_tokens);
+                stream_call.op.q8_tail = ggml_sycl::moe_stream_q8_tail_split(
+                    prompt_ids_snapshot, stream_call.op.n_tokens, stream_call.op.q8_pct);
             }
             ctx.moe_stream->begin_layer(stream_call.layer, *stream_call.plan, ctx.device, *ctx.stream(),
                                         stream_call.op);
@@ -104209,11 +104259,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     !output_view.ptr || !output_view.on_device || output_view.extent < out_bytes) {
                     return 0;
                 }
-                size_t first = 0;
-                while (first < active_count &&
-                       pack.slot_base_row[first] < ggml_sycl::moe_stream_q8_gpu_target(row_maps_total)) {
-                    ++first;
-                }
+                const size_t first = ggml_sycl::moe_stream_q8_executor_boundary(pack.slot_base_row, active_count,
+                                                                                row_maps_total, stream_call.op.q8_pct);
                 if (!first || first == active_count) {
                     return 0;
                 }
@@ -105320,6 +105367,15 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         "[MOE-Q8-HYBRID] tensor=%s gpu_experts=%zu gpu_rows=%zu cpu_rows=%zu misses=%u tokens=%u\n",
                         src0->name, active_count, row_maps_total - pp_split_host_rows, pp_split_host_rows,
                         pp_window_misses, stream_call.op.n_tokens);
+                }
+                if (!ggml_sycl_moe_q8_split_list().pct.empty() &&
+                    ggml_sycl_moe_q8_split_first_report(ctx.device, stream_call.layer, stream_call.op.graph_seq)) {
+                    char line[256];
+                    ggml_sycl::moe_stream_q8_split_line(line, sizeof(line), stream_call.layer, stream_call.op.q8_batch,
+                                                        stream_call.op.graph_seq, stream_call.op.n_tokens,
+                                                        stream_call.op.q8_pct, stream_call.op.q8_tail, active_count,
+                                                        row_maps_total - pp_split_host_rows, row_maps_total);
+                    GGML_LOG_WARN("%s", line);
                 }
             }
             for (size_t i = 0; i < active_experts.size(); ++i) {
