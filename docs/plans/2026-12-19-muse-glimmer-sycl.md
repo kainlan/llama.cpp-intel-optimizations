@@ -2844,6 +2844,22 @@ and decode, the compute buffer now reuses its per-tensor extras. Reset plus set-
 ms (prompt after decode) and from 17.5 to 4.8 ms (decode after prompt), medians of 7, logits hash
 unchanged. A plain PP512 bench does not alternate, so it does not show this. Logs: `llama.cpp-2jim-logs`.
 
+**Review of the combined change** (f034261e1e, one tester, one reviewer). No wrong result reproduced. Two
+things changed afterwards:
+- By reading, a recycled extra could keep a copy that the earlier graph had published on another device, and a
+  consumer there would read it. Since 827c9f14c7 an extra is reused only while it names no storage outside its
+  own buffer. No run reached this case: placement keeps a model that fits on one card, so reuse in a model split
+  over two cards is untested.
+- `check-capture.py` accepted a short tile or mask counter. Both counts are exact now; the recorded capture passes.
+
+With the fix, the Glimmer logits hash is unchanged with 1913 extras reused per switch, and Mistral with both cards
+visible gives the same logits as a fresh context in 24 of 24 sequences, strict lease checks on. The bench and
+qualification figures above were taken before the fix and not repeated.
+
+The same check on GPT-OSS (B50) gives equal output with and without extra reuse, but 14 of 24 sequences differ from
+a fresh context in both: replayed command graphs give other bits than direct runs. A build of 2026-12-17 does the
+same, so it is not from this plan (llama.cpp-wz1v).
+
 **Q8 converter (hz8c), merged before this build.** Four-lane-wide Q8 SoA to FP16 converter in
 production dispatch. Device test 74 checks, 0 failed, on B70 and B50; isolated B70 2306.1 to 758.1
 us per gate/up matrix. In the model, B70 Q8 (`-p 512 -n 16 -b 512 -ub 512 -fa on -r 3`, order base
