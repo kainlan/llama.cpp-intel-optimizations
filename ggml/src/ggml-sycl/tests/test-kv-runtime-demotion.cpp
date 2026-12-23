@@ -3755,6 +3755,143 @@ static int case_mirror_h_no_rollback() {
     return 0;
 }
 
+// Where two hazards apply the class is the first in the order A, B, C, D, E, F, H, G.
+static int case_mirror_refusal_order() {
+    using namespace mirror_fixture;
+    using namespace kv_loan_test;
+    fixture f;
+    CHECK(f.ready, "the fixture fills its mirror");
+
+    mirror_step ab   = step_at(5, CAP + 1, 20);
+    ab.device_writes = { 6 };
+    CHECK_EQ(f.m->preflight(ab).refused, MIRROR_CLASS_A_NONCONTIGUOUS_EDIT, "A before B");
+    CHECK_EQ(f.m->preflight(step_at(CAP, CAP + 1, 20)).refused, MIRROR_CLASS_B_PADDED_READ, "B before D");
+
+    f.m->run_host(step_at(2, CAP, 30));
+    CHECK_EQ(f.m->preflight(step_at(CAP, CAP, 20)).refused, MIRROR_CLASS_C_REPOOL, "C before D");
+    f.m->edit_host(1, 1, 99);
+    CHECK_EQ(f.m->preflight(step_at(5, CAP, 20)).refused, MIRROR_CLASS_C_REPOOL, "C before E");
+
+    CHECK(f.m->refill(), "a refill clears both epochs");
+    f.m->edit_host(1, 1, 98);
+    mirror_step ef = step_at(5, CAP, 20);
+    ef.ordered     = false;
+    CHECK_EQ(f.m->preflight(step_at(CAP, CAP, 20)).refused, MIRROR_CLASS_D_CROSS_CHUNK, "D before E");
+    CHECK_EQ(f.m->preflight(ef).refused, MIRROR_CLASS_E_RESTORE, "E before F");
+
+    CHECK(f.m->refill(), "a refill clears the host epoch");
+    (void) f.slots.add("kv_host", LAYER, std::make_shared<int>(0), CELLS * ROW - ROW);
+    CHECK_EQ(f.m->preflight(ef).refused, MIRROR_CLASS_F_NO_DURABLE_COPY, "F before H");
+
+    const ggml_sycl::kv_claim reader = f.slots.claim("kv_mirror", LAYER, CAP * ROW);
+    CHECK(reader.result == ggml_sycl::kv_claim_result::OK, "a reader takes the mirror");
+    CHECK_EQ(f.m->preflight(step_at(5, CAP, 20)).refused, MIRROR_CLASS_H_NO_ROLLBACK, "H before G");
+    CHECK(f.slots.release_claim("kv_mirror", LAYER, reader.generation), "the reader ends");
+    CHECK(!f.slots.claimed("kv_mirror", LAYER), "no refusal above left a claim");
+    case_figure("A, B, C, D, E, F, H, G");
+    return 0;
+}
+
+// The way back from device form: after a refusal the step runs on the host tensor, which already holds every row
+// that the bound steps wrote. Nothing is copied and the host slot is the one the context opened with.
+static int case_mirror_way_back() {
+    using namespace mirror_fixture;
+    fixture f;
+    CHECK(f.ready, "the fixture fills its mirror");
+    std::vector<uint8_t> want  = f.m->host_bytes();
+    const auto           write = [&](const mirror_step & s) {
+        for (size_t i = 0; i < s.host_writes.size(); ++i) {
+            for (size_t b = 0; b < ROW; ++b) {
+                want[s.host_writes[i] * ROW + b] = static_cast<uint8_t>(s.value + i);
+            }
+        }
+    };
+    for (size_t cell = 4; cell < CAP; ++cell) {
+        const mirror_step s = step_at(cell, CAP, static_cast<uint8_t>(20 + cell));
+        if (int rc = binds(f, s)) {
+            return rc;
+        }
+        write(s);
+    }
+    const size_t                      copied = f.m->copied_bytes();
+    const ggml_sycl::kv_region_handle host   = f.slots.handle("kv_host", LAYER);
+
+    const mirror_step over = step_at(CAP, CAP + 4, 40);
+    if (int rc = refuses(f, over, kv_loan_test::MIRROR_CLASS_B_PADDED_READ)) {
+        return rc;
+    }
+    f.m->run_host(over);
+    write(over);
+    CHECK(f.m->host_bytes() == want, "the host tensor holds every row written in either form");
+    CHECK_EQ(f.m->copied_bytes(), copied, "going back copies nothing");
+    CHECK(f.slots.handle("kv_host", LAYER) == host, "going back takes no new host slot");
+    case_figure("%zu rows written on the device path are on the host, 0 B copied", CAP - 4);
+    return 0;
+}
+
+// The way into device form again after an epoch change is one refill of the whole cap.
+static int case_mirror_refill_after_epoch() {
+    using namespace mirror_fixture;
+    fixture f;
+    CHECK(f.ready, "the fixture fills its mirror");
+    f.m->edit_host(0, CELLS, 55);
+    CHECK_EQ(f.m->preflight(step_at(5, CAP, 20)).refused, kv_loan_test::MIRROR_CLASS_E_RESTORE,
+             "the stale mirror is refused");
+    const size_t copied = f.m->copied_bytes();
+    CHECK(f.m->refill(), "the refill runs with no reader");
+    CHECK_EQ(f.m->copied_bytes() - copied, CAP * ROW, "one refill copies the cap once");
+    CHECK(f.m->mirror_current(), "the mirror holds the host bytes below the cap");
+    if (int rc = binds(f, step_at(5, CAP, 20))) {
+        return rc;
+    }
+    case_figure("%zu B copied, then binds", CAP * ROW);
+    return 0;
+}
+
+// A prompt grows one cell per step with the read extent padded to 4 cells. The step whose extent crosses the cap
+// and all later steps run on the host. A later removal brings the extent back under the cap, but the mirror has
+// missed the host-form rows and binds again only after a refill.
+static int case_mirror_growth() {
+    using namespace mirror_fixture;
+    fixture f;
+    CHECK(f.ready, "the fixture fills its mirror");
+    std::vector<uint8_t> device;
+    size_t               bound = 0;
+    size_t               host  = 0;
+    for (size_t cell = 4; cell < CELLS - 4; ++cell) {
+        const size_t      extent = (cell + 4) / 4 * 4;
+        const mirror_step s      = step_at(cell, extent, static_cast<uint8_t>(20 + cell));
+        if (extent <= CAP) {
+            if (int rc = binds(f, s)) {
+                return rc;
+            }
+            device = f.m->mirror_bytes();
+            ++bound;
+        } else {
+            if (int rc = refuses(f, s, kv_loan_test::MIRROR_CLASS_B_PADDED_READ)) {
+                return rc;
+            }
+            f.m->run_host(s);
+            CHECK(f.m->mirror_bytes() == device, "a host-form step leaves the mirror alone");
+            ++host;
+        }
+        CHECK_EQ(f.m->host_bytes()[cell * ROW], 20 + cell, "the host tensor holds the step's row");
+    }
+    CHECK_EQ(bound, 4, "cells 4 to 7 run on the device");
+    CHECK_EQ(host, 4, "cells 8 to 11 run on the host");
+
+    if (int rc = refuses(f, step_at(2, 4, 90), kv_loan_test::MIRROR_CLASS_C_REPOOL)) {
+        return rc;
+    }
+    CHECK(f.m->refill(), "a refill brings the mirror back");
+    if (int rc = binds(f, step_at(2, 4, 90))) {
+        return rc;
+    }
+    CHECK_EQ(f.m->escaped(), 0, "no bound step left the cap");
+    case_figure("%zu steps bound, %zu on the host, rebound after a refill", bound, host);
+    return 0;
+}
+
 // Runs a case unless KRT_ONLY names another one (a RED capture runs one case alone).
 static int run_case(const char * name, int (*fn)()) {
     const char * only = std::getenv("KRT_ONLY");
@@ -4788,6 +4925,18 @@ int main() {
         return rc;
     }
     if (int rc = run_case("mirror_h_no_rollback", case_mirror_h_no_rollback)) {
+        return rc;
+    }
+    if (int rc = run_case("mirror_refusal_order", case_mirror_refusal_order)) {
+        return rc;
+    }
+    if (int rc = run_case("mirror_way_back", case_mirror_way_back)) {
+        return rc;
+    }
+    if (int rc = run_case("mirror_refill_after_epoch", case_mirror_refill_after_epoch)) {
+        return rc;
+    }
+    if (int rc = run_case("mirror_growth", case_mirror_growth)) {
         return rc;
     }
     if (int rc = run_case("t31b_host_room_refusal_device", case_t31b_host_room_refusal_device)) {
