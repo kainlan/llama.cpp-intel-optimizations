@@ -240,6 +240,31 @@ def test_custody(gate, tmp_path):
         file.write_text(saved)
         assert seal() == pin
 
+    # common_log writes a prefix and its message separately, so a record can land between the two.
+    log = (path / 'stderr').read_text()
+    prefix = '1.35.399.430 W '
+    ring = '[SYCL-Q4R-PLAN] ring '
+    stats = '[SCRATCH-STATS] '
+    assert log.count(ring) == log.count(stats) == 1 and log.index(ring) < log.index(stats)
+    split = log.replace(ring, prefix + ring)
+    release = '[VRAM-ARENA] last release'
+    (path / 'stderr').write_text(split)
+    assert gate.arm(path, seal()) == '-'
+    for wrong in [log.replace(ring, prefix * 2 + ring), log.replace(ring, 'W ' + ring), log.replace(ring, ' ' + ring),
+                  log.replace(ring, prefix + 'text ' + ring), log.replace(ring, prefix + ring.strip() + '  '),
+                  split.replace('slots=68', 'slots=67'),                      # the record itself stays exact
+                  split.replace(stats, prefix + stats),                       # no message lost its prefix
+                  split.replace(warmup, prefix + warmup),                     # two prefixes, one message
+                  log.replace(release, prefix + warmup + release),            # a repeat is still a repeat
+                  log.replace(warmup, '') + prefix + warmup,                  # out of order, no message after it
+                  log + prefix + gate.PLAN + 'ring']:
+        assert wrong != log
+        (path / 'stderr').write_text(wrong)
+        with pytest.raises(ValueError):
+            gate.arm(path, seal())
+    (path / 'stderr').write_text(log)
+    assert seal() == pin
+
     # A stale recovery override must not be accepted even if the producer reseals all evidence.
     instrumentation['environment'] = sorted(set(gate.ENV) | {'SYCL_PREFLIGHT_USE_RECOVERY=1'})
     (path / 'env').write_text(json.dumps(instrumentation, sort_keys=True, separators=(',', ':')))
@@ -247,3 +272,13 @@ def test_custody(gate, tmp_path):
     (path / 'evidence.json').write_text(json.dumps(evidence))
     with pytest.raises(ValueError, match='unexpected environment'):
         gate.arm(path, seal())
+
+
+def test_whole_lines(gate):
+    prefix, record = '2.27.573.474 W ', gate.PLAN + 'ring\n'
+    plain = ['0.00.000.001 I a\n', record, 'raw\n', prefix + 'b\n']
+    assert list(gate.whole_lines(plain)) == plain
+    assert list(gate.whole_lines([prefix + record, record, 'b\n', 'c\n'])) == [record, record, prefix + 'b\n', 'c\n']
+    for wrong in [[prefix + record], [prefix + record, prefix + 'b\n'], [prefix + record, prefix + record, 'b\n']]:
+        with pytest.raises(ValueError, match='log prefix'):
+            list(gate.whole_lines(wrong))

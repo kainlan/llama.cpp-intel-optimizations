@@ -22,6 +22,7 @@ ENV = sorted(['GGML_CPU_FA_F16_ROWS=1', 'GGML_SYCL_CPU_Q8_ROW_GROUPS=1', 'GGML_S
               'LLAMA_QWEN4_PLE_OVERLAP=1', 'ONEAPI_DEVICE_SELECTOR=level_zero:0', 'ZES_ENABLE_SYSMAN=1'])
 PLAN = '[SYCL-Q4R-PLAN] '
 DOT = '[SYCL-Q4R-DOT4] '
+LOG_PREFIX = re.compile(r'\d+\.\d{2}\.\d{3}\.\d{3} [DIWE] ')
 SHARDS = ['58df3f449eefddd513b383073720fd9781a3e61e78736a450ef66995537f0f50',
           '537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e']
 GEOMETRY = ('device=0 ctx=1048576 ubatch=512 kv_slots=40 ring_room=75759616 mmvq=190709760 mmid=0 '
@@ -121,6 +122,25 @@ def check_plan(lines, doc):
     require(next(lines, None) is None, 'extra plan record')
 
 
+def whole_lines(stream):
+    # common_log writes a line's prefix and its message in separate calls, and Q4R records go straight to
+    # stderr, so a record can land between the two. Give that prefix back to the message that lost it: the
+    # next line that is not a record. The record's own text is not changed, and nothing else is repaired.
+    owed = ''
+    for raw in stream:
+        match = LOG_PREFIX.match(raw)
+        if match and raw.startswith((PLAN, DOT), match.end()):
+            require(not owed, 'second log prefix before a message')
+            owed = match[0]
+            raw = raw[match.end():]
+        elif owed and not raw.startswith((PLAN, DOT)):
+            require(not match, 'log prefix without a message')
+            raw = owed + raw
+            owed = ''
+        yield raw
+    require(not owed, 'log prefix without a message')
+
+
 def check_log(path, doc):
     # Warmup runs before the private witness binds. Verify it separately from the four PP calls.
     warmup = (f"{DOT}device=0 graph=1 weight={doc['weight']} tokens=2 first=0 "
@@ -129,7 +149,7 @@ def check_log(path, doc):
     plan = []
     stats = kv = ring = released = 0
     with path.open(encoding='utf-8') as stream:
-        for raw in stream:
+        for raw in whole_lines(stream):
             line = raw.removesuffix('\n')
             if '[SYCL-Q4R-' in line:
                 require(raw.endswith('\n') and line.startswith((PLAN, DOT)), 'malformed Q4R record')

@@ -245,8 +245,11 @@ are cumulative: `scripts/check-q4r-projection.py` checks history and traced data
 `scripts/check-q4r-receipt.py` also checks the private witness, plan, raw prompt submissions,
 executor summary, scratch and guard. The live log must start its DOT4 records with the two-token
 warmup (graph 1, 8,192 channels, 131,072 bytes, not recording). This runs before witness binding:
-it is neither a prompt tile nor one of the 131 traced calls. Run the latter checker first for the
-reference alone:
+it is neither a prompt tile nor one of the 131 traced calls. The logger writes a line's prefix and its
+message separately, so a record can land between them (`1.35.399.430 W [SYCL-Q4R-PLAN] ...`). The
+checker gives that one prefix back to the next line that is not a record, which must have none of its
+own, and refuses every other text before a record. Never edit the log. Run the latter checker first for
+the reference alone:
 
 ```bash
 python3 scripts/check-q4r-receipt.py --ra16 "$RA16_JSON" --wallref "$PLAIN_ROWS" \
