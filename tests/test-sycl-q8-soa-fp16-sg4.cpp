@@ -25,7 +25,6 @@
 #include "ggml-sycl/tests/sycl-test-skip.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -89,7 +88,8 @@ std::vector<uint16_t> oracle(const int8_t * q, size_t nb, size_t shift) {
         std::memcpy(&d, q + nb * 32 + b * 2, 2);
         for (size_t j = 0; j < 32; ++j) {
             const size_t i = b * 32 + j;
-            y[i]           = std::bit_cast<uint16_t>(static_cast<_Float16>(float(d) * float(q[i])));
+            const _Float16 h = static_cast<_Float16>(float(d) * float(q[i]));
+            std::memcpy(&y[i], &h, 2);
         }
     }
     return out;
