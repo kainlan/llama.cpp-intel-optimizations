@@ -13,6 +13,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace ggml_sycl {
 
@@ -219,15 +220,18 @@ struct kv_room_cost_inputs {
     double   host_split_us   = 0.0;
     double   cpu_expert_gbps = 0.0;   // kv_room_expert_rate::gbps
     bool     priced          = true;  // kv_room_expert_rate::priced
+    // llama.cpp-idar: the room is certified to displace no expert (kv_room_credit_certified), so B is 0. Never set by
+    // the weighing itself.
+    bool     zero_displacement = false;
 };
 
 struct kv_room_cost_terms {
     double fill_us      = 0.0;  // A's read of the layer's KV at the expected fill
     double host_attn_us = 0.0;  // A: fill_us plus the splits, each host_split_us
-    double expert_us    = 0.0;  // B. It counts every room byte as a displaced expert byte, even where the experts
-                                // fit beside the room and none is displaced; weighing min(room, displaced) is a
-                                // follow-up (llama.cpp-idar).
+    double expert_us    = 0.0;  // B. It counts every room byte as a displaced expert byte, unless the room is
+                                // certified to displace none (kv_room_credit_certified), when it is 0.
     bool   held         = false;
+    bool   certified    = false;  // B was priced 0 by the certificate (llama.cpp-idar)
 };
 
 // One layer's room, weighed per decode token:
@@ -245,9 +249,88 @@ static inline kv_room_cost_terms kv_room_weigh(const kv_room_cost_inputs & in) {
     kv_room_cost_terms cost;
     cost.fill_us      = static_cast<double>(in.host_read_bytes) / (in.host_attn_gbps * 1e3);
     cost.host_attn_us = cost.fill_us + static_cast<double>(in.n_host_splits) * in.host_split_us;
-    cost.expert_us    = static_cast<double>(in.room_bytes) * p_hit / (in.cpu_expert_gbps * 1e3);
+    cost.expert_us =
+        in.zero_displacement ? 0.0 : static_cast<double>(in.room_bytes) * p_hit / (in.cpu_expert_gbps * 1e3);
+    cost.certified    = in.zero_displacement;
     cost.held         = !moe || (in.priced && cost.host_attn_us > cost.expert_us);
     return cost;
+}
+
+// llama.cpp-idar: the certified all-fit zero-cost case. B prices every room byte as a displaced expert byte, which
+// is wrong when the device has slack and nothing is displaced. It is priced 0 only when that is CERTAIN: an upper bound
+// on everything the later pack can charge (the final layouts and slot recharges, the PP alternate charges, the
+// micro-batch hold; the window ring's hold is 0 once every expert fits, since a ring is sized over host experts) plus
+// every accepted room fits the budget, so the first-fit pack places every expert whatever the rooms. That is the
+// whole certificate: a room that fits only in part is priced as before (no partial-slack pricing: 100 budget, an
+// 80-byte group, a 30-byte room displaces the group). A term with no bound, or a sum that overflows, gives no credit.
+struct kv_room_pack_bound {
+    bool   known = false;  // false: some term has no sound upper bound, so no room is credited
+    size_t bytes = 0;      // the upper bound
+};
+
+static inline bool kv_room_checked_add(size_t a, size_t b, size_t * out) {
+    if (a > std::numeric_limits<size_t>::max() - b) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+}
+
+// True iff bound + accepted + extra <= budget, every sum checked: `accepted` is the rooms already accepted, `extra`
+// the room asked for.
+static inline bool kv_room_certified_fit(const kv_room_pack_bound & bound,
+                                         size_t                     accepted,
+                                         size_t                     extra,
+                                         size_t                     budget) {
+    size_t sum = 0;
+    return bound.known && kv_room_checked_add(bound.bytes, accepted, &sum) && kv_room_checked_add(sum, extra, &sum) &&
+           sum <= budget;
+}
+
+// One layer's room as the planner weighed it, in the runtime's demotion order.
+struct kv_room_layer_decision {
+    size_t              extra = 0;  // the layer's room in bytes
+    kv_room_cost_inputs in;
+    kv_room_cost_terms  cost;       // today's price; replaced by the certified one when credited
+};
+
+// Credits the layers today's price refuses and the certificate covers, in order, and returns how many. Slack is spent
+// once and by accepted rooms only: the rooms today's price holds count first, whatever their place in the order (a
+// later one must not break an earlier credit), then each refused room in order is credited iff the bound and every
+// accepted room, itself included, fit `budget`. A refused room consumes nothing. A room that is not priced (the
+// unmeasured guard), or a dense model's, is never credited: those decisions do not move. With no known bound nothing
+// changes.
+static inline size_t kv_room_credit_certified(std::vector<kv_room_layer_decision> & layers,
+                                              const kv_room_pack_bound &            bound,
+                                              size_t                                budget) {
+    if (!bound.known) {
+        return 0;
+    }
+    size_t accepted = 0;
+    for (const kv_room_layer_decision & layer : layers) {
+        if (layer.cost.held && !kv_room_checked_add(accepted, layer.extra, &accepted)) {
+            return 0;
+        }
+    }
+    size_t credited = 0;
+    for (kv_room_layer_decision & layer : layers) {
+        if (layer.cost.held || !layer.in.priced || !(layer.in.n_experts > 0 && layer.in.n_expert_used > 0)) {
+            continue;
+        }
+        if (!kv_room_certified_fit(bound, accepted, layer.extra, budget)) {
+            continue;
+        }
+        kv_room_cost_inputs zero      = layer.in;
+        zero.zero_displacement        = true;
+        const kv_room_cost_terms cost = kv_room_weigh(zero);
+        if (!cost.held) {
+            continue;
+        }
+        layer.cost = cost;
+        accepted += layer.extra;  // cannot overflow: kv_room_certified_fit checked it
+        credited++;
+    }
+    return credited;
 }
 
 }  // namespace ggml_sycl

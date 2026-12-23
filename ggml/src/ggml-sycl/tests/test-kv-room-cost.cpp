@@ -439,6 +439,209 @@ void test_dense() {
     expect_true("a dense model's room is priced", weigh(DENSE, a).rate.priced);
 }
 
+// ---- llama.cpp-idar: the certified all-fit zero-cost case ---------------------------------------------------------
+
+// One layer of the model at the arm, as hold_kv_context_room weighs it: its inputs, its room and today's price.
+kv_room_layer_decision layer_for(const model_shape & m, const arm & a) {
+    kv_room_expert_types types;
+    for (const auto & e : m.experts) {
+        types.add(e.first, e.second);
+    }
+    const kv_room_expert_rate rate = kv_room_expert_rate_for(types, a.cpu_expert_gbps, a.cpu_expert_set, a.is_default);
+    kv_room_layer_decision    d;
+    d.in.host_read_bytes = m.kv_bytes_per_cell * kv_room_filled_cells(a.n_ctx_context, a.fill_pct);
+    d.in.n_host_splits   = placement_host_attn_splits(m.has_indexer);
+    d.in.room_bytes      = m.kv_bytes_per_cell * (a.n_ctx_context - PLANNER_N_CTX);
+    d.in.n_experts       = m.n_experts;
+    d.in.n_expert_used   = m.n_expert_used;
+    d.in.host_attn_gbps  = PLACEMENT_HOST_ATTN_GBPS_DEFAULT;
+    d.in.host_split_us   = a.host_split_us;
+    d.in.cpu_expert_gbps = rate.gbps;
+    d.in.priced          = rate.priced;
+    d.extra              = d.in.room_bytes;
+    d.cost               = kv_room_weigh(d.in);
+    return d;
+}
+
+size_t count_held(const std::vector<kv_room_layer_decision> & layers) {
+    size_t n = 0;
+    for (const auto & l : layers) {
+        n += l.cost.held ? 1 : 0;
+    }
+    return n;
+}
+
+// GPT-OSS 20B without -c: today's price refuses each layer's room (A 4723.9 us, B 5968.5 us).
+void test_certified_fit() {
+    const kv_room_layer_decision base = layer_for(GPTOSS_20B, arm_default(GPTOSS_20B));
+    expect_true("today refuses the default room", !base.cost.held && base.cost.expert_us > base.cost.host_attn_us);
+
+    const size_t extra = base.extra;
+    const size_t bound = 1000;
+    {
+        std::vector<kv_room_layer_decision> layers   = { base };
+        const size_t                        credited = kv_room_credit_certified(layers, { true, bound }, bound + extra);
+        expect_true("a certified fit credits the room", credited == 1);
+        expect_true("a certified fit prices B at 0", layers[0].cost.expert_us == 0.0 && layers[0].cost.certified);
+        expect_true("a certified fit holds the room (A > 0)", layers[0].cost.held);
+        expect_true("a certified fit leaves A as it was", layers[0].cost.host_attn_us == base.cost.host_attn_us);
+    }
+    {
+        std::vector<kv_room_layer_decision> layers = { base };
+        const size_t credited = kv_room_credit_certified(layers, { true, bound }, bound + extra - 1);
+        expect_true("one byte over keeps today's price", credited == 0 && !layers[0].cost.certified &&
+                                                             layers[0].cost.expert_us == base.cost.expert_us &&
+                                                             !layers[0].cost.held);
+    }
+    {
+        // 100 budget, an 80-byte pack, a 30-byte room: 110 > 100, so the room is priced as before (c-obkk).
+        std::vector<kv_room_layer_decision> layers = { base };
+        layers[0].extra                            = 30;
+        const size_t credited                      = kv_room_credit_certified(layers, { true, 80 }, 100);
+        expect_true("100/80/30 keeps today's price",
+                    credited == 0 && !layers[0].cost.held && layers[0].cost.expert_us == base.cost.expert_us);
+    }
+    {
+        // 20 bytes of slack for a 20-byte room: the same arithmetic is a fit, so the boundary is exact.
+        std::vector<kv_room_layer_decision> layers = { base };
+        layers[0].extra                            = 20;
+        expect_true("100/80/20 is a fit", kv_room_credit_certified(layers, { true, 80 }, 100) == 1);
+    }
+}
+
+void test_shared_slack() {
+    const kv_room_layer_decision        base  = layer_for(GPTOSS_20B, arm_default(GPTOSS_20B));
+    const size_t                        e     = 1000;
+    const size_t                        bound = 5000;
+    std::vector<kv_room_layer_decision> layers(3, base);
+    for (auto & l : layers) {
+        l.extra = e;
+    }
+    // Room for two and a half: the first two are accepted, the third finds the slack spent.
+    size_t credited = kv_room_credit_certified(layers, { true, bound }, bound + 2 * e + e / 2);
+    expect_true("shared slack credits two of three rooms",
+                credited == 2 && layers[0].cost.certified && layers[1].cost.certified && !layers[2].cost.certified);
+    expect_true("the third room keeps today's price", layers[2].cost.expert_us == base.cost.expert_us);
+
+    // A room today's price holds spends slack too, wherever it stands in the order: the held one is last here and
+    // still counts before any credit.
+    layers.assign(3, base);
+    for (auto & l : layers) {
+        l.extra = e;
+    }
+    layers[2].in.host_split_us = 1e6;  // a split cost that makes A beat B: held today
+    layers[2].cost             = kv_room_weigh(layers[2].in);
+    expect_true("one room is held today", layers[2].cost.held && !layers[2].cost.certified);
+    credited = kv_room_credit_certified(layers, { true, bound }, bound + 2 * e);
+    expect_true("a room held today consumes the slack once",
+                credited == 1 && layers[0].cost.certified && !layers[1].cost.certified);
+    expect_true("the room held today keeps its price",
+                !layers[2].cost.certified && layers[2].cost.expert_us == base.cost.expert_us);
+    expect_true("two rooms are held in all", count_held(layers) == 2);
+}
+
+void test_refused_room_consumes_nothing() {
+    const kv_room_layer_decision        base  = layer_for(GPTOSS_20B, arm_default(GPTOSS_20B));
+    const size_t                        bound = 5000;
+    std::vector<kv_room_layer_decision> layers(3, base);
+    layers[0].extra       = 10000;  // does not fit
+    layers[1].extra       = 400;
+    layers[2].extra       = 500;
+    const size_t credited = kv_room_credit_certified(layers, { true, bound }, bound + 900);
+    expect_true("a room that does not fit is not credited", !layers[0].cost.certified);
+    expect_true("it spends nothing: the two small rooms after it fit together",
+                credited == 2 && layers[1].cost.certified && layers[2].cost.certified);
+}
+
+void test_no_certificate() {
+    const kv_room_layer_decision base = layer_for(GPTOSS_20B, arm_default(GPTOSS_20B));
+    {
+        std::vector<kv_room_layer_decision> layers(2, base);
+        expect_true("an unknown term credits nothing",
+                    kv_room_credit_certified(layers, { false, 0 }, SIZE_MAX) == 0 && !layers[0].cost.certified &&
+                        layers[0].cost.expert_us == base.cost.expert_us && !layers[1].cost.held);
+    }
+    {
+        std::vector<kv_room_layer_decision> layers(1, base);
+        layers[0].extra = 1;
+        expect_true("a bound of SIZE_MAX with a 1-byte room overflows: no credit",
+                    kv_room_credit_certified(layers, { true, SIZE_MAX }, SIZE_MAX) == 0 && !layers[0].cost.held);
+        expect_true("a checked add reports the overflow", [] {
+            size_t out = 0;
+            return !kv_room_checked_add(SIZE_MAX, 1, &out) && kv_room_checked_add(SIZE_MAX - 1, 1, &out) &&
+                   out == SIZE_MAX;
+        }());
+    }
+    {
+        // The rooms today's price holds already overflow the sum: nothing is credited.
+        std::vector<kv_room_layer_decision> layers(3, base);
+        layers[0].extra            = SIZE_MAX;
+        layers[1].extra            = SIZE_MAX;
+        layers[0].in.host_split_us = layers[1].in.host_split_us = 1e6;
+        layers[0].cost                                          = kv_room_weigh(layers[0].in);
+        layers[1].cost                                          = kv_room_weigh(layers[1].in);
+        expect_true("held rooms that overflow credit nothing",
+                    kv_room_credit_certified(layers, { true, 0 }, SIZE_MAX) == 0 && !layers[2].cost.held);
+    }
+    {
+        // With no certificate (unknown bound) every measured arm keeps today's verdict and terms.
+        struct row {
+            const model_shape * m;
+            arm                 a;
+        };
+
+        const row rows[] = {
+            { &GPTOSS_20B,    arm_default(GPTOSS_20B) },
+            { &GPTOSS_20B,    arm_explicit(4096)      },
+            { &QWEN38,        arm_default(QWEN38)     },
+            { &QWEN38,        arm_explicit(4096)      },
+            { &Q8_EXPERTS,    arm_default(Q8_EXPERTS) },
+            { &DENSE,         arm_default(DENSE)      },
+            { &MIXED_EXPERTS, arm_explicit(4096)      },
+        };
+        bool same = true;
+        for (const row & r : rows) {
+            std::vector<kv_room_layer_decision> layers = { layer_for(*r.m, r.a) };
+            const kv_room_cost_terms            before = layers[0].cost;
+            kv_room_credit_certified(layers, { false, 123 }, SIZE_MAX);
+            same = same && layers[0].cost.held == before.held && layers[0].cost.expert_us == before.expert_us &&
+                   layers[0].cost.host_attn_us == before.host_attn_us && !layers[0].cost.certified;
+        }
+        expect_true("no certificate: every arm is decided as today", same);
+    }
+}
+
+void test_certificate_limits() {
+    // The unmeasured guard does not move: a default context with an unmeasured expert type is refused unweighed,
+    // and no certificate rescues it.
+    const kv_room_layer_decision        q8     = layer_for(Q8_EXPERTS, arm_default(Q8_EXPERTS));
+    std::vector<kv_room_layer_decision> layers = { q8 };
+    expect_true("the unmeasured default room is refused unweighed", !q8.in.priced && !q8.cost.held);
+    expect_true("a certificate does not credit an unpriced room",
+                kv_room_credit_certified(layers, { true, 0 }, SIZE_MAX) == 0 && !layers[0].cost.held &&
+                    !layers[0].cost.certified);
+
+    // A room today's price holds is not touched, and a dense model has nothing to credit.
+    const kv_room_layer_decision held    = layer_for(GPTOSS_20B, arm_explicit(4096));
+    layers                               = { held, layer_for(DENSE, arm_default(DENSE)) };
+    const kv_room_cost_terms held_before = layers[0].cost;
+    expect_true("held and dense rooms are not credited",
+                kv_room_credit_certified(layers, { true, 0 }, SIZE_MAX) == 0 && layers[0].cost.held &&
+                    layers[0].cost.expert_us == held_before.expert_us && !layers[0].cost.certified);
+
+    // The weighing alone never certifies: the flag comes only from the credit.
+    expect_true("kv_room_weigh does not certify by itself", !kv_room_weigh(held.in).certified);
+
+    // A credited room still needs A > 0 to be held: with no host cost the zero B does not hold it.
+    kv_room_layer_decision free_attn = layer_for(GPTOSS_20B, arm_default(GPTOSS_20B));
+    free_attn.in.host_split_us       = 0.0;
+    free_attn.in.host_read_bytes     = 0;
+    free_attn.cost                   = kv_room_weigh(free_attn.in);
+    layers                           = { free_attn };
+    expect_true("a zero A is still refused after the credit",
+                kv_room_credit_certified(layers, { true, 0 }, SIZE_MAX) == 0 && !layers[0].cost.held);
+}
+
 }  // namespace
 
 int main() {
@@ -452,6 +655,11 @@ int main() {
     test_unmeasured_type_rule();
     test_override();
     test_dense();
+    test_certified_fit();
+    test_shared_slack();
+    test_refused_room_consumes_nothing();
+    test_no_certificate();
+    test_certificate_limits();
     std::printf("test-kv-room-cost: %d case(s), %d failure(s)\n", g_cases, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
