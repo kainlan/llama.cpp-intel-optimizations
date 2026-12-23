@@ -1991,6 +1991,69 @@ def test_cpu_dispatch_recipe_job_runs_one_batch() -> None:
         assert cpu_dispatch_recipe_batch_violations(mutated), f"mutation survived: {name}"
 
 
+COMMON_HEADER = ROOT / "ggml/src/ggml-sycl/common.hpp"
+
+
+def ids_snapshot_reuse_violations(source: str, common: str) -> list[str]:
+    """The reuse decision of the graph-local ID snapshot the gate, up and down roles share (llama.cpp-0tli).
+
+    The key is the ids tensor's identity, device and view offset; a held entry answers on its element count; the graph
+    boundary waits for a pending copy and drops every entry. Shape, stride, contents, the replan epoch, the queue and a
+    replay are not in the key, so the boundary is the only thing that retires a snapshot.
+    """
+    found: list[str] = []
+    key_builder = function_definition(
+        source, "static bool ggml_sycl_make_context_moe_ids_content_cache_key(")
+    for field in ("tensor_key.tensor = ids;", "tensor_key.device = device;", "tensor_key.view_offs = view_offs;",
+                  "tensor_key.use_tensor = true;"):
+        if not has_tokens(key_builder, field):
+            found.append(f"key builder lost: {field}")
+    key = common[common.index("struct moe_ids_cache_key {"):]
+    equal = function_definition(key, "bool operator==(const moe_ids_cache_key & other) const")
+    for term in ("device != other.device", "view_offs != other.view_offs", "tensor == other.tensor"):
+        if not has_tokens(equal, term):
+            found.append(f"key equality lost: {term}")
+    hasher = function_definition(key, "size_t operator()(const moe_ids_cache_key & key) const")
+    for term in ("std::hash<int>()(key.device)", "std::hash<size_t>()(key.view_offs)"):
+        if not has_tokens(hasher, term):
+            found.append(f"key hash lost: {term}")
+    entry = function_definition(source, "bool matches(const ggml_tensor * ids) const")
+    if not has_tokens(entry, "return n_elements == expected && host_ids.size() == expected;"):
+        found.append("entry no longer answers on its element count")
+    # The forward declaration ends in `;`, the definition in `{`.
+    refresh_head = re.search(r"static bool ggml_sycl_refresh_moe_ids_cache\([^;{]*\)\s*\{", source)
+    assert refresh_head, "the snapshot refresh definition is gone"
+    refresh = function_definition(source[refresh_head.start():], refresh_head.group(0))
+    hit = refresh.find("entry.matches(ids)")
+    copy = refresh.find("ggml_sycl_copy_ids_to_host(")
+    if hit < 0 or copy < 0 or hit > copy:
+        found.append("a held snapshot is not asked before the copy")
+    boundary = function_definition(source, "static void ggml_sycl_moe_ids_cache_new_graph() {")
+    wait = boundary.find("entry.wait();")
+    clear = boundary.find("g_moe_ids_d2h_cache.clear();")
+    if wait < 0 or clear < 0 or wait > clear:
+        found.append("the graph boundary does not wait for a pending copy before it drops the snapshots")
+    return found
+
+
+def test_ids_snapshot_reuse_key_and_graph_boundary() -> None:
+    source = SOURCE.read_text()
+    common = COMMON_HEADER.read_text()
+    assert not ids_snapshot_reuse_violations(source, common)
+    mutants = {
+        "key-drops-view-offset": (source, "tensor_key.view_offs  = view_offs;", ""),
+        "equality-drops-device": (common, "if (device != other.device || ", "if ("),
+        "entry-ignores-count": (source, "return n_elements == expected && host_ids.size() == expected;",
+                                "return true;"),
+        "boundary-keeps-snapshots": (source, "g_moe_ids_d2h_cache.clear();", ""),
+    }
+    for name, (text, old, new) in mutants.items():
+        assert old in text, f"mutation changed nothing: {name}"
+        mutated = text.replace(old, new, 1)
+        args = (source, mutated) if text is common else (mutated, common)
+        assert ids_snapshot_reuse_violations(*args), f"mutation survived: {name}"
+
+
 if __name__ == "__main__":
     import sys
 
