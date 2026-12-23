@@ -825,7 +825,241 @@ static void check_decode_growth(int n_layer) {
     GGML_ASSERT(bad == 0 && "a decode step reads a device result before the device ran it");
 }
 
+// Edge census of one QSA attention layer of one decode step, the scoping probe of llama.cpp-h2gj. The graph has the
+// shape of the layer in the archived decode (ple-replay 8d264ae8b0): twelve scheduler input copies per layer, eight
+// of them on the host tier. Every op is pinned to the backend it has in the archive (the SYCL ops to the device, the
+// host cache ops to the CPU), except the k-pool reduction, which is left to the scheduler like the real graph (the
+// scheduler puts it on the device because the norm after it is a device weight). The probe only counts: it runs no
+// kernel, so it says which copies the scheduler makes, never whether the numbers stay the same.
+struct edge_opts {
+    bool pack     = false;  // LLAMA_QWEN4_PACK_KPOOL=1
+    bool cpu_mean = false;  // the reduction pinned to the CPU, where its rows are: one copy of the mean, any pool count
+    bool kv_pack  = false;  // the three host cache write sources packed on the device, one transfer, one CPU cont
+    bool reorder = false;  // the pooled key gather expanded before the indexer query, so no split is left without input
+    bool idx_cpu =
+        false;  // the indexer, its top-k and its mask on the CPU, where the pooled keys are: no keys up, no mask down
+};
+
+struct edge_census {
+    size_t                   inputs  = 0;  // copies the scheduler made for this layer
+    size_t                   bytes   = 0;
+    int                      splits  = 0;
+    int                      replans = 0;  // re-plans of the decode graph after a reserve at count_reserve pools
+    std::vector<std::string> names;
+};
+
+static edge_census run_edge_census(const edge_opts & mode, int count, int count_reserve) {
+    auto gpu                   = dummy_sched_backend::make(1 << 28);
+    auto cpu                   = dummy_sched_backend::make(1 << 28);
+    gpu->device.iface.get_type = [](ggml_backend_dev_t) {
+        return GGML_BACKEND_DEVICE_TYPE_GPU;
+    };
+    ggml_backend_t             backends[] = { &gpu->backend, &cpu->backend };
+    ggml_backend_buffer_type_t types[]    = { &gpu->buffer_type, &cpu->buffer_type };
+    ggml_backend_sched_ptr     sched(ggml_backend_sched_new(backends, types, 2, 512, false, false));
+    edge_census                res;
+    ggml_backend_sched_set_realloc_callback(
+        sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * p) { ++*static_cast<int *>(p); },
+        &res.replans);
+
+    constexpr int64_t n_cells = 2304, n_embd = 64, kv_dim = 512;
+    ggml_backend_t    dev = backends[0], host = backends[1];
+
+    auto build = [&](ggml_context * ctx, ggml_cgraph * graph, int n_pools, std::vector<ggml_tensor *> & before_nodes) {
+        auto pin = [&](ggml_tensor * t, ggml_backend_t b) {
+            ggml_backend_sched_set_tensor_backend(sched.get(), t, b);
+            return t;
+        };
+        // device: the block input and the weights. host: the caches and the index lists the host computes
+        auto * cur   = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1), dev);
+        auto * wk    = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, width), dev);
+        auto * wK    = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, kv_dim), dev);
+        auto * wV    = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, kv_dim), dev);
+        auto * wq    = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, kv_dim), dev);
+        auto * wn    = pin(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width), dev);
+        auto * cidx  = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2 * width, n_cells), host);
+        auto * ck    = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv_dim, n_cells), host);
+        auto * cv    = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv_dim, n_cells), host);
+        auto * idx   = pin(ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1), host);
+        auto * ids   = pin(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n_pools), host);
+        auto * rep   = pin(ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_pools), host);
+        auto * cells = pin(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 448), host);
+        for (auto * t : { cur, wk, wK, wV, wq, wn, cidx, ck, cv, idx, ids, rep, cells }) {
+            before_nodes.push_back(t);
+        }
+        const bool cpu_mean = mode.cpu_mean;
+        const bool kv_pack  = mode.kv_pack;
+
+        // device: the raw indexer key row, the attention key and value of the token
+        auto * k_raw  = pin(ggml_mul_mat(ctx, wk, cur), dev);
+        auto * pzero  = pin(ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 1), 0.0f), dev);
+        auto * packed = pin(ggml_concat(ctx, k_raw, pzero, 0), dev);  // [256, 1]: one cache row
+        auto * kcur   = pin(ggml_mul_mat(ctx, wK, cur), dev);         // [512, 1]
+        auto * vcur   = pin(ggml_mul_mat(ctx, wV, cur), dev);
+        auto * qcur   = pin(ggml_mul_mat(ctx, wq, cur), dev);
+        auto * wiq    = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, width), dev);
+        before_nodes.push_back(wiq);
+
+        ggml_tensor * w_idx = packed;
+        ggml_tensor * w_k   = kcur;
+        ggml_tensor * w_v   = vcur;
+        if (kv_pack) {
+            // one dense source on the device, one transfer, one CPU copy that the three writers read through views
+            auto * kv      = pin(ggml_concat(ctx, kcur, vcur, 0), dev);
+            auto * all     = pin(ggml_concat(ctx, packed, kv, 0), dev);  // [256 + 1024, 1]
+            auto * hostall = pin(ggml_cont(ctx, all), host);
+            w_idx          = ggml_view_2d(ctx, hostall, 2 * width, 1, hostall->nb[1], 0);
+            w_k = ggml_view_2d(ctx, hostall, kv_dim, 1, hostall->nb[1], ggml_row_size(GGML_TYPE_F32, 2 * width));
+            w_v =
+                ggml_view_2d(ctx, hostall, kv_dim, 1, hostall->nb[1], ggml_row_size(GGML_TYPE_F32, 2 * width + kv_dim));
+        }
+        auto build_k_write = [&]() {
+            auto * a = pin(ggml_set_rows(ctx, ck, ggml_reshape_3d(ctx, w_k, kv_dim, 1, 1), idx), host);
+            auto * b = pin(ggml_set_rows(ctx, cv, ggml_reshape_3d(ctx, w_v, kv_dim, 1, 1), idx), host);
+            ggml_build_forward_expand(graph, a);
+            ggml_build_forward_expand(graph, b);
+            return std::make_pair(a, b);
+        };
+        // the raw key write, then the pooled key chain, as build_qsa_sel does
+        auto * wr = pin(ggml_set_rows(ctx, cidx, ggml_reshape_3d(ctx, w_idx, 2 * width, 1, 1), idx), host);
+        ggml_build_forward_expand(graph, wr);
+
+        auto *        key_gate = ggml_view_2d(ctx, cidx, width, n_cells, cidx->nb[1], 0);
+        auto *        pooled_v = ggml_view_2d(ctx, cidx, width, n_cells, cidx->nb[1], ggml_row_size(cidx->type, width));
+        auto *        rows     = pin(ggml_get_rows(ctx, key_gate, ids), host);
+        ggml_tensor * mean;
+        if (cpu_mean) {
+            mean = qwen4_kpool_mean(ctx, rows, 4, false);
+            // scale, the adds and the first cont are the ops of the reduction; the slice views follow their source
+            for (ggml_tensor * t = mean; t != nullptr; t = t->op == GGML_OP_CONT ? nullptr : t->src[0]) {
+                pin(t, host);
+            }
+        } else {
+            mean = qwen4_kpool_mean(ctx, rows, 4, mode.pack);
+        }
+        auto * normed = pin(ggml_mul(ctx, pin(ggml_rms_norm(ctx, mean, 1e-6f), dev), wn), dev);
+        // the pool positions are one graph input of the step shared by every layer (leaf_98 in the archive): on the device here
+        auto * npos   = pin(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pools), dev);
+        before_nodes.push_back(npos);
+        auto * rot = pin(ggml_rope_ext(ctx, ggml_reshape_3d(ctx, normed, width, 1, n_pools), npos, nullptr, width,
+                                       GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f),
+                         dev);
+        auto * pooled_new = ggml_reshape_2d(ctx, rot, width, n_pools);
+        auto * scat       = pin(ggml_set_rows(ctx, pooled_v, pooled_new, rep), host);
+        ggml_build_forward_expand(graph, scat);
+        auto * gathered = pin(ggml_get_rows(ctx, pooled_v, cells), host);  // the indexer keys, 448 pools
+
+        if (mode.reorder) {
+            ggml_build_forward_expand(graph, gathered);
+        }
+        // the indexer query is computed on the device from the block input, its consumer reads it before the keys
+        auto * iq = pin(ggml_mul_mat(ctx, wiq, cur), dev);
+        auto * score =
+            pin(ggml_mul_mat(ctx, iq, ggml_reshape_2d(ctx, gathered, width, 448)), mode.idx_cpu ? host : dev);
+        auto * mask = pin(ggml_cast(ctx, score, GGML_TYPE_F16), mode.idx_cpu ? host : dev);
+
+        auto   kv_writes = build_k_write();
+        // the attention on the host tier: reads both caches after their writes, the query and the mask
+        auto * s_k       = pin(ggml_sum(ctx, kv_writes.first), host);
+        auto * s_v       = pin(ggml_sum(ctx, kv_writes.second), host);
+        auto * s_q       = pin(ggml_sum(ctx, qcur), host);
+        auto * s_m       = pin(ggml_sum(ctx, mask), host);
+        auto * att  = pin(ggml_add(ctx, pin(ggml_add(ctx, s_k, s_v), host), pin(ggml_add(ctx, s_q, s_m), host)), host);
+        auto * gate = pin(ggml_sum(ctx, qcur), dev);
+        auto * out  = pin(ggml_add(ctx, att, gate), dev);  // the gated output on the device
+        ggml_build_forward_expand(graph, out);
+        (void) out;
+    };
+
+    std::vector<ggml_tensor *> before_dummy;
+    // reserve at the large pool count, then plan the decode graph
+    {
+        ggml_context_ptr ctx(ggml_init({ 64 << 20, nullptr, true }));
+        auto *           graph = ggml_new_graph_custom(ctx.get(), 512, false);
+        build(ctx.get(), graph, count_reserve, before_dummy);
+        GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+        ggml_backend_sched_reset(sched.get());
+    }
+    res.replans = 0;
+    ggml_context_ptr           ctx(ggml_init({ 64 << 20, nullptr, true }));
+    auto *                     graph = ggml_new_graph_custom(ctx.get(), 512, false);
+    std::vector<ggml_tensor *> unused;
+    build(ctx.get(), graph, count, unused);
+    std::vector<ggml_tensor *> before;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        for (auto * src : ggml_graph_node(graph, i)->src) {
+            before.push_back(src);
+        }
+    }
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    res.splits = ggml_backend_sched_get_n_splits(sched.get());
+    std::vector<ggml_tensor *> seen;
+    size_t                     index = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        for (auto * src : ggml_graph_node(graph, i)->src) {
+            auto * orig = before[index++];
+            if (src != orig && std::find(seen.begin(), seen.end(), src) == seen.end()) {
+                seen.push_back(src);
+                res.bytes += ggml_nbytes(src);
+                res.names.push_back(std::string(orig->name) + ":" + std::to_string(ggml_nbytes(src)));
+            }
+        }
+    }
+    res.inputs = seen.size();
+    return res;
+}
+
+// The counts of docs/backend/data/qwen4-decode-edges.md, section 3, one attention layer of one decode step: twelve
+// copies in the archive, nine with packing, nine with the reduction on the CPU, ten with the three host cache writers
+// packed, seven with both and the pooled key gather first, eleven with the indexer on the CPU, six with all of them.
+// The splits are those of this skeleton, not of the model.
+static void check_edge_census() {
+    struct want {
+        edge_opts    opts;
+        const char * name;
+        size_t       inputs;
+    };
+
+    const want cases[] = {
+        { {},                                   "plain",                    12 },
+        { { true },                             "pack",                     9  },
+        { { false, true },                      "cpu_mean",                 9  },
+        { { false, false, true },               "kv_pack",                  10 },
+        { { false, false, false, true },        "reorder",                  12 },
+        { { false, true, true, true },          "cpu_mean+kv_pack+reorder", 7  },
+        { { false, false, false, false, true }, "idx_cpu",                  11 },
+        { { false, true, true, true, true },    "all four",                 6  },
+    };
+    const auto base = run_edge_census({}, 1, 512);
+    for (const auto & w : cases) {
+        for (int count : { 1, 129, 512 }) {
+            const auto r = run_edge_census(w.opts, count, 512);
+            std::fprintf(stderr, "census mode=%s count=%d inputs=%zu bytes=%zu splits=%d replans=%d\n", w.name, count,
+                         r.inputs, r.bytes, r.splits, r.replans);
+            // packing declines above 129 pools, so it has the plain graph at 512
+            const bool packs = !w.opts.pack || count <= 129;
+            GGML_ASSERT(r.inputs == (packs ? w.inputs : 12));
+            // a node set that differs from the reserve re-plans: only the packing, which is gated on the count
+            GGML_ASSERT(r.replans == (w.opts.pack && count <= 129 ? 1 : 0));
+            if (w.opts.cpu_mean) {
+                // one copy of the mean, not four strided views of the rows
+                const auto plain = run_edge_census({}, count, 512);
+                GGML_ASSERT(count == 1 || r.bytes < plain.bytes);
+                GGML_ASSERT(count != 512 || r.bytes * 5 < plain.bytes);
+            }
+            if (w.opts.idx_cpu) {
+                // the pooled keys never cross: the indexer_k copy (229,376 B at 448 pools) and the mask are gone
+                GGML_ASSERT(count != 1 || r.bytes + 200000 < base.bytes);
+            }
+            if (w.opts.kv_pack || w.opts.reorder) {
+                GGML_ASSERT(r.splits < base.splits);
+            }
+        }
+    }
+}
+
 int main() {
+    check_edge_census();
     for (bool pack : { false, true }) {
         check_split(pack, true, false);
         check_split(pack, false, true);
