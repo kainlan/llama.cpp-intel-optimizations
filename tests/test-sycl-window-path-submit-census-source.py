@@ -193,6 +193,9 @@ FILES = [
     # the Q4_K prompt projections: the graph walk calls ggml_sycl_q4_prompt_try (ggml-sycl.cpp, fusion site bit 9)
     # on the default route for a 512-row Q4_K group of the 6656-wide shapes it names (FFN, Q/K/V/gate, output)
     "q4-prompt.cpp",
+    # the fused post norm, residual, pre norm and half cast: the graph walk calls ggml_sycl_norm_prompt_try
+    # (ggml-sycl.cpp, fusion site bit 10) on the default route for the 512-row chain of the 6656-wide model it names
+    "norm-prompt.cpp",
     # quantized_allreduce, called by ggml_sycl_mul_mat_tp_row_parallel_post (ggml-sycl.cpp), which ggml_sycl_mul_mat
     # calls on every MUL_MAT; it runs for a TP-sharded row-parallel weight, where the quantized all-reduce is on by
     # default (GGML_SYCL_QUANT_ALLREDUCE unset reads as 1). Listed by the rule that already censuses that function's
@@ -735,6 +738,8 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:moe-xmx.hpp:preprocess_tokens_q8_async": (1, MOE_XMX),
     "submit:mul-mat-bf16.hpp:launch_skinny": (1, bf16("launch_skinny, for at most SKINNY_MAX_COLS columns")),
     "submit:mul-mat-bf16.hpp:launch_tiled": (1, bf16("launch_tiled, for more columns")),
+    "submit:norm-prompt.cpp:ggml_sycl_norm_prompt":
+        (1, kernel("the fused post norm, residual, pre norm and half cast of the 512-row prompt")),
     "submit:norm.cpp:ggml_sycl_op_rms_norm_back":
         (1, "RMS_NORM_BACK, which shares norm.cpp with RMS_NORM: " + NOT_BUILT + "; a wrap task may leave it"),
     "submit:norm.cpp:l2_norm_f32_sycl": (2, kernel("L2_NORM, one launch per work-group size branch")),
