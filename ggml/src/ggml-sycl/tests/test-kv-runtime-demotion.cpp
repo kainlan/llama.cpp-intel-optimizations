@@ -3674,6 +3674,44 @@ static int case_mirror_d_cross_chunk() {
     return 0;
 }
 
+// E: a writer outside the decode graph (a restore) changes host cells after the fill.
+static int case_mirror_e_restore() {
+    using namespace mirror_fixture;
+    fixture f;
+    CHECK(f.ready, "the fixture fills its mirror");
+    if (int rc = binds(f, step_at(5, CAP, 20))) {
+        return rc;
+    }
+    f.m->edit_host(1, 2, 99);
+    CHECK(!f.m->mirror_current(), "the restore left the mirror behind");
+    if (int rc = refuses(f, step_at(6, CAP, 30), kv_loan_test::MIRROR_CLASS_E_RESTORE)) {
+        return rc;
+    }
+    CHECK(f.m->refill(), "a refill brings the mirror back");
+    if (int rc = binds(f, step_at(6, CAP, 30))) {
+        return rc;
+    }
+    case_figure("refused after a restore, binds after a refill");
+    return 0;
+}
+
+// F: a device write that has no edge from the host write of the same row.
+static int case_mirror_f_no_durable_copy() {
+    using namespace mirror_fixture;
+    fixture f;
+    CHECK(f.ready, "the fixture fills its mirror");
+    mirror_step bad = step_at(5, CAP, 20);
+    bad.ordered     = false;
+    if (int rc = refuses(f, bad, kv_loan_test::MIRROR_CLASS_F_NO_DURABLE_COPY)) {
+        return rc;
+    }
+    if (int rc = binds(f, step_at(5, CAP, 20))) {
+        return rc;
+    }
+    case_figure("unordered twin refused, ordered twin binds");
+    return 0;
+}
+
 // Runs a case unless KRT_ONLY names another one (a RED capture runs one case alone).
 static int run_case(const char * name, int (*fn)()) {
     const char * only = std::getenv("KRT_ONLY");
@@ -4695,6 +4733,12 @@ int main() {
         return rc;
     }
     if (int rc = run_case("mirror_d_cross_chunk", case_mirror_d_cross_chunk)) {
+        return rc;
+    }
+    if (int rc = run_case("mirror_e_restore", case_mirror_e_restore)) {
+        return rc;
+    }
+    if (int rc = run_case("mirror_f_no_durable_copy", case_mirror_f_no_durable_copy)) {
         return rc;
     }
     if (int rc = run_case("t31b_host_room_refusal_device", case_t31b_host_room_refusal_device)) {
