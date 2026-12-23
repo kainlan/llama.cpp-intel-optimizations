@@ -100,6 +100,7 @@
 #include "mem-ops.hpp"
 #include "moe-planned-model-fixture.hpp"  // the planned model's shape, experts, inventory and lifecycle
 #include "moe-pp-pack.hpp"                // moe_pp_gemm_row_align, moe_pp_phase_uniform_layout
+#include "moe-pp-stage-profile.hpp"        // moe_pp_stage_shapes, moe_pp_stage_classify
 #include "moe-pp-q8-dot.hpp"
 #include "unified-cache.hpp"
 
@@ -107,6 +108,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -1277,6 +1279,7 @@ void bench_q8_windows(ggml_sycl::unified_cache & cache, int device, Alloc alloc_
 
 #if GGML_SYCL_DNNL
 #    include "moe-pp-mixed-replay.hpp"
+#    include "moe-pp-stage-profile-replay.hpp"
 #endif
 
 bool run_dequant_parity_checks(const std::string & types_filter,
@@ -1284,7 +1287,9 @@ bool run_dequant_parity_checks(const std::string & types_filter,
                                bool                q8_dot       = false,
                                bool                q8_windows   = false,
                                const char *        mixed_routes = nullptr,
-                               bool                split_replay = false) {
+                               bool                split_replay = false,
+                               const char *        stage_routes = nullptr,
+                               size_t              stage_group_experts = 34) {
     try {
         std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> sycl_backend(ggml_backend_sycl_init(0),
                                                                                  &ggml_backend_free);
@@ -1320,6 +1325,15 @@ bool run_dequant_parity_checks(const std::string & types_filter,
             ggml_sycl::mem_copy_async(dst_h, src_dev, bytes, q).wait_and_throw();
         };
 
+        if (stage_routes) {
+#if GGML_SYCL_DNNL
+            bench_stage_profile(*static_cast<ggml_backend_sycl_context *>(sycl_backend->context), *cache,
+                                stage_routes, stage_group_experts, alloc_dev, copy_h2d);
+            return true;
+#else
+            throw std::runtime_error("--stage-profile requires oneDNN");
+#endif
+        }
         if (mixed_routes) {
 #if GGML_SYCL_DNNL
             bench_q8_mixed(*static_cast<ggml_backend_sycl_context *>(sycl_backend->context), *cache, mixed_routes,
@@ -1724,7 +1738,20 @@ int main(int argc, char ** argv) {
     const bool q8_windows = argc == 2 && std::strcmp(argv[1], "--q8-windows") == 0;
     const bool split_replay = argc == 3 && std::strcmp(argv[1], "--q8-split") == 0;
     const char * mixed_routes = argc == 3 && (split_replay || std::strcmp(argv[1], "--q8-mixed") == 0) ? argv[2] : nullptr;
-    const bool   diagnostic   = iq4_bench || q8_dot || q8_windows || mixed_routes;
+    // --stage-profile ROUTES [--group-experts N]: the model-free stage profile of a resident prompt layer-batch.
+    const bool   stage_profile = (argc == 3 || argc == 5) && std::strcmp(argv[1], "--stage-profile") == 0;
+    const char * stage_routes  = stage_profile ? argv[2] : nullptr;
+    size_t       stage_group   = 34;
+    if (stage_profile && argc == 5) {
+        const int n = std::strcmp(argv[3], "--group-experts") == 0 ? std::atoi(argv[4]) : 0;
+        if (n < 1 || n > int(GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS)) {
+            std::fprintf(stderr, "FAIL: --group-experts takes a count from 1 to %zu, not %s\n",
+                         GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS, argv[4]);
+            return 1;
+        }
+        stage_group = size_t(n);
+    }
+    const bool   diagnostic   = iq4_bench || q8_dot || q8_windows || mixed_routes || stage_routes;
     if (nargs == 3 && std::strcmp(argv[1], "--group-cap") == 0) {
         group_cap = std::atoi(argv[2]);
         if (group_cap < 1) {
@@ -1754,7 +1781,7 @@ int main(int argc, char ** argv) {
     } else if (nargs != 1 && !diagnostic) {
         std::fprintf(stderr,
                      "usage: %s --iq4-nl-bench | --q8-dot | --q8-windows | --q8-mixed PROMPT_ROUTES | "
-                     "--q8-split PROMPT_ROUTES | "
+                     "--q8-split PROMPT_ROUTES | --stage-profile PROMPT_ROUTES [--group-experts N] | "
                      "[--group-cap N | --skew ROWS | --wide-phase "
                      "EXPERTS | "
                      "--types NAME[,NAME...]] [--arm woq|f16]\n",
@@ -1777,6 +1804,10 @@ int main(int argc, char ** argv) {
         setenv("GGML_SYCL_MOE_EXEC_TRACE", "1", 1);
         ggml_log_set(log_callback, nullptr);
     }
+    if (stage_routes) {
+        // The batched Q8_0 SOA dequant is gated on this variable, which the backend reads once.
+        setenv("GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED", "1", 1);
+    }
     try {
         bool have_gpu = false;
         for (const auto & device : sycl::device::get_devices()) {
@@ -1787,7 +1818,10 @@ int main(int argc, char ** argv) {
             return LLAMA_TEST_EXIT_SKIP;
         }
         if (diagnostic) {
-            return run_dequant_parity_checks({}, iq4_bench, q8_dot, q8_windows, mixed_routes, split_replay) ? 0 : 1;
+            return run_dequant_parity_checks({}, iq4_bench, q8_dot, q8_windows, mixed_routes, split_replay, stage_routes,
+                                             stage_group) ?
+                       0 :
+                       1;
         }
         if (!ggml_backend_sycl_weights_evictable()) {
             std::fprintf(stderr,

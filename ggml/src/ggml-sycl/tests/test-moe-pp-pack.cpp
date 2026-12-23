@@ -1,6 +1,7 @@
 // The packed layout of the batched MoE prompt executor's scratch (moe-pp-pack.hpp). No device, no backend.
 
 #include "moe-pp-pack.hpp"
+#include "moe-pp-stage-profile.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1053,6 +1054,239 @@ static void test_route_real_prompt() {
                 id_bytes_res, desc_min_res, desc_full_res, plans_res * n_experts * sizeof(uint32_t));
 }
 
+// ---- The resident-stage profile's host side (moe-pp-stage-profile.hpp, llama.cpp-66tw) ----
+
+// Five tokens of one layer: expert 0 on four of them, 28 other experts once each. Layer 0 is filler, so a layer
+// range that starts at 1 must skip it; micro-batch 1 is the lone token with eight experts once each.
+static std::vector<int32_t> stage_routes() {
+    constexpr size_t     ids = 8;
+    std::vector<int32_t> r(5 * 2 * ids, 0);
+    const int32_t        rows[5][8] = { { 0, 1, 2, 3, 4, 5, 6, 7 },        { 0, 8, 9, 10, 11, 12, 13, 14 },
+                                        { 0, 16, 17, 18, 19, 20, 21, 22 }, { 0, 23, 24, 25, 26, 27, 28, 29 },
+                                        { 30, 31, 15, 14, 13, 12, 11, 10 } };
+    for (size_t t = 0; t < 5; ++t) {
+        for (size_t s = 0; s < ids; ++s) {
+            r[(t * 2 + 0) * ids + s] = static_cast<int32_t>(s);  // layer 0: filler
+            r[(t * 2 + 1) * ids + s] = rows[t][s];
+        }
+    }
+    return r;
+}
+
+static void test_stage_shapes_follow_the_routes() {
+    std::vector<ggml_sycl::moe_pp_stage_shape> shapes;
+    check(ggml_sycl::moe_pp_stage_shapes(stage_routes(), 5, 2, 32, { 4, 1 }, 1, 2, &shapes), "stage shapes: accepted");
+    check(shapes.size() == 2, "stage shapes: one per micro-batch for the one layer asked for");
+    if (shapes.size() != 2) {
+        return;
+    }
+    const auto & a = shapes[0];
+    check(a.layer == 1 && a.micro == 0 && a.tokens == 4, "stage shapes: first is layer 1, micro-batch 0, 4 tokens");
+    check(a.experts == 29 && a.routed_rows == 32, "stage shapes: 29 active experts moving 32 rows");
+    check(a.counts.size() == 29 && a.counts[0] == 4 && a.counts[1] == 1 && a.counts[28] == 1,
+          "stage shapes: counts largest first");
+    check(a.groups == 2 && a.packed_rows == 64 + 28 * 64, "stage shapes: the head alone, then 28 slots of 64 rows");
+    const auto & b = shapes[1];
+    check(b.tokens == 1 && b.micro == 1 && b.experts == 8 && b.routed_rows == 8 && b.groups == 1 &&
+              b.packed_rows == 8 * 64,
+          "stage shapes: the lone token is eight experts of one row in one group");
+}
+
+static void test_stage_shapes_refuse_bad_input() {
+    std::vector<ggml_sycl::moe_pp_stage_shape> shapes;
+    auto                                       routes = stage_routes();
+    check(!ggml_sycl::moe_pp_stage_shapes(routes, 5, 2, 32, { 4, 2 }, 1, 2, &shapes),
+          "stage shapes: micro-batches summing past the tokens are refused");
+    check(!ggml_sycl::moe_pp_stage_shapes(routes, 5, 2, 32, { 4, 1 }, 1, 3, &shapes),
+          "stage shapes: a layer range past the layers is refused");
+    check(!ggml_sycl::moe_pp_stage_shapes(routes, 5, 2, 16, { 4, 1 }, 1, 2, &shapes),
+          "stage shapes: an id past the expert count is refused");
+    auto neg = routes;
+    neg[(0 * 2 + 1) * 8] = -1;
+    check(!ggml_sycl::moe_pp_stage_shapes(neg, 5, 2, 32, { 4, 1 }, 1, 2, &shapes),
+          "stage shapes: a cropped -1 id is refused");
+    auto dup = routes;
+    dup[(0 * 2 + 1) * 8 + 1] = 0;
+    check(!ggml_sycl::moe_pp_stage_shapes(dup, 5, 2, 32, { 4, 1 }, 1, 2, &shapes),
+          "stage shapes: an expert twice in one token's row is refused");
+    check(!ggml_sycl::moe_pp_stage_shapes(routes, 5, 2, 32, { 4, 1 }, 1, 2, nullptr), "stage shapes: no output");
+    check(shapes.empty(), "stage shapes: a refusal leaves the output untouched");
+}
+
+static ggml_sycl::moe_pp_stage_shape stage_fake(size_t tokens, size_t packed) {
+    ggml_sycl::moe_pp_stage_shape s;
+    s.tokens      = tokens;
+    s.packed_rows = packed;
+    return s;
+}
+
+static void test_stage_pick_shapes() {
+    std::vector<ggml_sycl::moe_pp_stage_shape> shapes = { stage_fake(512, 300), stage_fake(512, 100),
+                                                          stage_fake(230, 90),  stage_fake(512, 200),
+                                                          stage_fake(512, 100), stage_fake(230, 50),
+                                                          stage_fake(230, 70) };
+    ggml_sycl::moe_pp_stage_pick pick;
+    check(ggml_sycl::moe_pp_stage_pick_shapes(shapes, 512, &pick), "stage pick: accepted");
+    check(pick.min_i == 1, "stage pick: the smallest, the lower index on a tie");
+    check(pick.max_i == 0, "stage pick: the largest");
+    check(pick.median_i == 3, "stage pick: the median of 100, 100, 200, 300 sorted by packed rows then index");
+    check(pick.tail_i == 6, "stage pick: the median of the 230-token shapes");
+    check(!ggml_sycl::moe_pp_stage_pick_shapes({ stage_fake(512, 1) }, 512, &pick), "stage pick: no tail is refused");
+    check(!ggml_sycl::moe_pp_stage_pick_shapes({ stage_fake(230, 1) }, 512, &pick), "stage pick: no full is refused");
+}
+
+static void test_stage_slope() {
+    ggml_sycl::moe_pp_slope s;
+    check(ggml_sycl::moe_pp_stage_slope(2, 10.0, 6, 18.0, &s), "stage slope: accepted");
+    check(std::fabs(s.service_ms - 2.0) < 1e-12 && std::fabs(s.intercept_ms - 6.0) < 1e-12,
+          "stage slope: 2 ms per repetition, 6 ms fixed");
+    check(!ggml_sycl::moe_pp_stage_slope(2, 10.0, 6, 10.0, &s), "stage slope: a flat line has no service");
+    check(!ggml_sycl::moe_pp_stage_slope(2, 10.0, 6, 8.0, &s), "stage slope: a falling line has no service");
+    check(!ggml_sycl::moe_pp_stage_slope(6, 10.0, 2, 18.0, &s), "stage slope: k2 must exceed k1");
+    check(!ggml_sycl::moe_pp_stage_slope(2, 10.0, 6, 50.0, &s), "stage slope: a first point far below the line is not a slope");
+}
+
+static void test_stage_rates() {
+    moe_pp_packed_layout pack;
+    check(moe_pp_pack_gemm_groups(std::vector<size_t>(8, 3), &pack), "stage rates: layout");
+    check(ggml_sycl::moe_pp_stage_gemm_flops(pack, 512, 2048) == 2.0 * 512 * 2048 * 512,
+          "stage rates: 2 m k times the 512 packed rows");
+    check(ggml_sycl::moe_pp_stage_dequant_bytes(34, 1048576) == 34.0 * (1048576 / 32 * 34 + 1048576 * 2),
+          "stage rates: dequant reads 34 B per 32 weights and writes 2 B each");
+    check(ggml_sycl::moe_pp_stage_copy_bytes(10, 4, 4, 2) == 240.0, "stage rates: copy bytes");
+    check(std::fabs(ggml_sycl::moe_pp_stage_rate(1e9, 1.0) - 1000.0) < 1e-9, "stage rates: 1e9 B in 1 ms is 1000 GB/s");
+    check(ggml_sycl::moe_pp_stage_rate(1e9, 0.0) == 0.0, "stage rates: zero time gives zero, not infinity");
+}
+
+static void test_stage_points() {
+    // Unsorted points come back sorted by key count, and points sharing one key (every full 512-token shape moves 4096
+    // rows) collapse to their mean, so an interpolation never divides by a zero-width interval.
+    const auto pts = ggml_sycl::moe_pp_stage_points({ { 4096, 6 }, { 100, 1 }, { 4096, 2 }, { 4096, 4 } });
+    check(pts.size() == 2 && pts[0].first == 100 && pts[0].second == 1 && pts[1].first == 4096 &&
+              std::fabs(pts[1].second - 4.0) < 1e-12,
+          "stage points: sorted, ties averaged");
+}
+
+static void test_stage_total() {
+    const std::vector<std::pair<double, double>> pts = { { 100, 1 }, { 200, 3 }, { 400, 4 } };
+    const std::vector<ggml_sycl::moe_pp_stage_shape> shapes = { stage_fake(512, 100), stage_fake(512, 150),
+                                                                stage_fake(512, 300), stage_fake(512, 500),
+                                                                stage_fake(512, 50),  stage_fake(230, 100) };
+    check(std::fabs(ggml_sycl::moe_pp_stage_total(shapes, 512, pts, { 50, 2 }) - 15.5) < 1e-12,
+          "stage total: interpolates between samples, clamps outside them, scales the tail by packed rows");
+    check(ggml_sycl::moe_pp_stage_total(shapes, 512, {}, { 50, 2 }) < 0, "stage total: no samples is refused");
+    check(ggml_sycl::moe_pp_stage_total(shapes, 512, { { 100, 2 } }, { 50, 2 }) == 5 * 2.0 + 4.0,
+          "stage total: one sample stands for every full shape");
+    // Dequant follows the active experts, the copies the routed rows: the key picks which count a shape is read by.
+    std::vector<ggml_sycl::moe_pp_stage_shape> keyed = { stage_fake(512, 1000), stage_fake(512, 1000),
+                                                         stage_fake(230, 1000) };
+    keyed[0].experts = 10; keyed[0].routed_rows = 400;
+    keyed[1].experts = 30; keyed[1].routed_rows = 400;
+    keyed[2].experts = 20; keyed[2].routed_rows = 100;
+    using ggml_sycl::moe_pp_stage_key;
+    check(std::fabs(ggml_sycl::moe_pp_stage_total(keyed, 512, { { 10, 1 }, { 30, 5 } }, { 10, 1 },
+                                                  moe_pp_stage_key::experts) - (1 + 5 + 2)) < 1e-12,
+          "stage total: keyed by experts, 10 and 30 read the samples and the 20-expert tail is twice its 10");
+    check(std::fabs(ggml_sycl::moe_pp_stage_total(keyed, 512, { { 400, 3 } }, { 100, 1 },
+                                                  moe_pp_stage_key::routed_rows) - (3 + 3 + 1)) < 1e-12,
+          "stage total: keyed by routed rows");
+}
+
+static ggml_sycl::moe_pp_stage_totals stage_base() {
+    ggml_sycl::moe_pp_stage_totals t;
+    t.dequant_ms = 700; t.gemm_ms = 900; t.gather_ms = 30; t.scatter_ms = 30; t.chain_ms = 1700;
+    t.routed_rows = 40000; t.packed_rows = 60000; t.gemm_gflops_min = 40000; t.gemm_gflops_max = 60000;
+    return t;
+}
+
+static bool stage_is(const ggml_sycl::moe_pp_stage_decision & d, const char * limiting, const char * follow,
+                     bool admitted, const char * code) {
+    return d.limiting == limiting && d.follow_up == follow && d.admitted == admitted && d.reason.rfind(code, 0) == 0;
+}
+
+static void test_stage_classify() {
+    using ggml_sycl::moe_pp_stage_classify;
+    auto t = stage_base();
+    check(stage_is(moe_pp_stage_classify(t), "gemm", "less_padding", true, "padding"),
+          "stage classify: GEMM limits and a third of its rows are padding: less padding");
+    t = stage_base();
+    t.routed_rows = 58000;
+    check(stage_is(moe_pp_stage_classify(t), "gemm", "packing_change", true, "gemm_below_peak"),
+          "stage classify: GEMM limits, padding is small, GEMM is at a third of peak: a packing change");
+    t.gemm_gflops_max = 150000;
+    t.gemm_gflops_min = 120000;
+    check(stage_is(moe_pp_stage_classify(t), "gemm", "none", false, "gemm_at_peak"),
+          "stage classify: GEMM at 80% of the peak is closed");
+    t = stage_base();
+    t.dequant_ms = 900; t.gemm_ms = 500;
+    check(stage_is(moe_pp_stage_classify(t), "dequant", "dequant_kernel", true, "dequant"),
+          "stage classify: dequant limits");
+    t = stage_base();
+    t.gather_ms = 400; t.scatter_ms = 400; t.dequant_ms = 300; t.gemm_ms = 300; t.chain_ms = 1400;
+    t.dequant_traced_ms = 300;
+    check(stage_is(moe_pp_stage_classify(t), "copy", "packing_change", true, "copy"),
+          "stage classify: gather plus scatter limits");
+    t = stage_base();
+    t.chain_ms = 2300;
+    t.dequant_ms = 500; t.gemm_ms = 500; t.gather_ms = 100; t.scatter_ms = 100;
+    t.dequant_traced_ms = 500;
+    check(stage_is(moe_pp_stage_classify(t), "submission", "none", false, "not_resident_stage"),
+          "stage classify: what the chain adds over its stages limits: not a resident stage");
+    t = stage_base();
+    t.measured_ms = 600; t.chain_ms = 600; t.dequant_ms = 150; t.dequant_traced_ms = 150; t.gemm_ms = 200; t.gather_ms = 100; t.scatter_ms = 100;
+    check(stage_is(moe_pp_stage_classify(t), "none", "none", false, "below_bar"),
+          "stage classify: the largest stage under 5% of the prompt closes G2");
+    t = stage_base();
+    t.chain_ms = 2600;
+    check(stage_is(moe_pp_stage_classify(t), "none", "none", false, "reconcile_chain"),
+          "stage classify: a chain over 130% of the traced layers that contain it is refused");
+    t = stage_base();
+    t.dequant_traced_ms = 2 * t.dequant_ms;
+    check(stage_is(moe_pp_stage_classify(t), "none", "none", false, "reconcile_dequant"),
+          "stage classify: a dequant far from the traced dequant launches is refused");
+    t = stage_base();
+    t.measured_ms = 3 * t.chain_ms;
+    check(moe_pp_stage_classify(t).admitted,
+          "stage classify: a chain well below the traced layers is priced, since they hold other work");
+    t = stage_base();
+    t.dequant_ms = t.dequant_traced_ms = 1500;
+    check(stage_is(moe_pp_stage_classify(t), "none", "none", false, "overlap"),
+          "stage classify: stages summing far past the chain is refused");
+    t = stage_base();
+    t.gemm_gflops_min = 10000;
+    check(stage_is(moe_pp_stage_classify(t), "none", "none", false, "gemm_scaling"),
+          "stage classify: GEMM rate varying more than 2x across shapes is refused");
+}
+
+// The accepted Qwen4 prompt: layers 0-24 in micro-batches of 512, 512, 512 and 230 tokens are the 100 layer-batches the
+// stage profile prices. Its sampled shapes are what the device command times, so they are pinned here.
+static void test_stage_real_prompt() {
+    const char * path = std::getenv("MOE_PP_PACK_ROUTES");
+    if (path == nullptr) {
+        std::printf("SKIP: stage shapes of the real prompt (MOE_PP_PACK_ROUTES unset)\n");
+        return;
+    }
+    std::vector<int32_t> routes(1766 * 40 * 8);
+    std::FILE *          f  = std::fopen(path, "rb");
+    const size_t         rd = f ? std::fread(routes.data(), sizeof(int32_t), routes.size(), f) : 0;
+    if (f) {
+        std::fclose(f);
+    }
+    check(rd == routes.size(), "stage real: the capture holds 1766 x 40 x 8 ids");
+    std::vector<ggml_sycl::moe_pp_stage_shape> shapes;
+    check(ggml_sycl::moe_pp_stage_shapes(routes, 1766, 40, 256, { 512, 512, 512, 230 }, 0, 25, &shapes) &&
+              shapes.size() == 100,
+          "stage real: 100 layer-batches");
+    ggml_sycl::moe_pp_stage_pick pick;
+    if (shapes.size() != 100 || !ggml_sycl::moe_pp_stage_pick_shapes(shapes, 512, &pick)) {
+        check(false, "stage real: a pick");
+        return;
+    }
+    check(shapes[pick.min_i].packed_rows == 10240 && shapes[pick.median_i].packed_rows == 14208 &&
+              shapes[pick.max_i].packed_rows == 17152 && shapes[pick.tail_i].packed_rows == 9856,
+          "stage real: sampled packed rows are 10240, 14208, 17152 and, for the tail, 9856");
+}
+
 int main() {
     test_even_spread();
     test_one_hot_expert();
@@ -1074,6 +1308,15 @@ int main() {
     test_route_shapes_follow_the_ids();
     test_route_random();
     test_route_real_prompt();
+    test_stage_shapes_follow_the_routes();
+    test_stage_shapes_refuse_bad_input();
+    test_stage_pick_shapes();
+    test_stage_slope();
+    test_stage_rates();
+    test_stage_points();
+    test_stage_total();
+    test_stage_classify();
+    test_stage_real_prompt();
     if (g_failures != 0) {
         std::fprintf(stderr, "FAIL: %d check(s) failed\n", g_failures);
         return 1;
