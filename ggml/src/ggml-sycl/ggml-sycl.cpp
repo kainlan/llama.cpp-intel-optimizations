@@ -119023,60 +119023,116 @@ struct ggml_sycl_execution_dispatch_scope {
 struct ggml_sycl_q4_bindings {
     int                                device;
     std::vector<ggml_sycl::mem_handle> owners;
+    // The check that made the last bind_compute or bind_weight return null, for a planner's decline message.
+    const char *                       fail      = nullptr;
+    // Set by a planner whose kernels go to one in-order queue outside a recording (use_queue_order): an operand
+    // whose unfinished event that queue produced is then ready, as in ggml_sycl_chain_ready_event_if_needed().
+    bool                               has_queue = false;
+    size_t                             queue     = 0;
+
+    void use_queue_order(const sycl::queue & q) {
+        has_queue = ggml_sycl_chain_same_queue_identity(q, &queue) != nullptr;
+    }
 
     // Retain the compute buffer itself, not a DIRECT alias of one of its suballocations.
     float * bind_compute(const ggml_tensor * t) {
-        if (!t->buffer || !ggml_backend_buffer_is_sycl(t->buffer) || t->view_src || !ggml_is_contiguous(t) ||
-            ggml_backend_buffer_is_sycl_split(t->buffer) || ggml_backend_buffer_is_sycl_tp(t->buffer) ||
-            ggml_backend_sycl_buffer_is_lazy(t->buffer) || ggml_sycl_tensor_is_weight(t)) {
+        const auto refuse = [&](const char * why) -> float * {
+            fail = why;
             return nullptr;
+        };
+        if (!t->buffer) {
+            return refuse("no buffer");
+        }
+        if (!ggml_backend_buffer_is_sycl(t->buffer)) {
+            return refuse("buffer is not a SYCL buffer");
+        }
+        if (t->view_src) {
+            return refuse("tensor is a view");
+        }
+        if (!ggml_is_contiguous(t)) {
+            return refuse("tensor is not contiguous");
+        }
+        if (ggml_backend_buffer_is_sycl_split(t->buffer) || ggml_backend_buffer_is_sycl_tp(t->buffer) ||
+            ggml_backend_sycl_buffer_is_lazy(t->buffer)) {
+            return refuse("buffer is split, tensor-parallel or lazy");
+        }
+        if (ggml_sycl_tensor_is_weight(t)) {
+            return refuse("tensor is a weight");
         }
         auto * buf = static_cast<ggml_backend_sycl_buffer_context *>(t->buffer->context);
-        if (!buf || !buf->managed_handle.owns_allocation() || buf->managed_handle.device() != device) {
-            return nullptr;
+        if (!buf || !buf->managed_handle.owns_allocation()) {
+            return refuse("buffer has no owned allocation");
+        }
+        if (buf->managed_handle.device() != device) {
+            return refuse("buffer is on another device");
         }
         const auto base  = buf->managed_handle.resolve(device);
         const auto view  = ggml_sycl_resolve_no_materialize(t, device);
-        const auto ready = [](const ggml_sycl::resolved_ptr & p) {
+        const auto ready = [&](const ggml_sycl::resolved_ptr & p) {
             return p && p.on_device && p.layout == GGML_LAYOUT_AOS && !p.retention &&
-                   (!p.has_ready_event || !ggml_sycl_should_add_dependency(p.ready_event));
+                   (!p.has_ready_event || ggml_sycl_ready_event_from_queue(p, has_queue ? &queue : nullptr) ||
+                    !ggml_sycl_should_add_dependency(p.ready_event));
         };
-        if (!ready(base) || !ready(view) || view.ptr != t->data || view.extent < ggml_nbytes(t)) {
-            return nullptr;
+        if (!ready(base)) {
+            return refuse("buffer base is not ready on the device (layout, retention or pending event)");
+        }
+        if (!ready(view)) {
+            return refuse("tensor is not ready on the device (layout, retention or pending event)");
+        }
+        if (view.ptr != t->data || view.extent < ggml_nbytes(t)) {
+            return refuse("tensor resolves to another address or a short extent");
         }
         const auto offset = reinterpret_cast<uintptr_t>(view.ptr) - reinterpret_cast<uintptr_t>(base.ptr);
         if (offset > base.extent || ggml_nbytes(t) > base.extent - offset) {
-            return nullptr;
+            return refuse("tensor lies outside its buffer");
         }
         owners.push_back(buf->managed_handle);
         return static_cast<float *>(view.ptr);
     }
 
     const void * bind_weight(const ggml_tensor * w) {
+        const auto refuse = [&](const char * why) -> const void * {
+            fail = why;
+            return nullptr;
+        };
         auto * cache = ggml_sycl::get_unified_cache_for_device(device);
         if (!cache) {
-            return nullptr;
+            return refuse("no unified cache for the device");
         }
-        if (!w->buffer || (!ggml_backend_buffer_is_sycl(w->buffer) && !ggml_sycl_buffer_is_mapped(w->buffer)) ||
-            !ggml_sycl_tensor_is_weight(w) || w->view_src || !ggml_is_contiguous(w) ||
-            ggml_backend_buffer_is_sycl_tp(w->buffer) || ggml_backend_sycl_buffer_is_lazy(w->buffer)) {
-            return nullptr;
+        if (!w->buffer || (!ggml_backend_buffer_is_sycl(w->buffer) && !ggml_sycl_buffer_is_mapped(w->buffer))) {
+            return refuse("weight buffer is neither SYCL nor mapped");
+        }
+        if (!ggml_sycl_tensor_is_weight(w) || w->view_src || !ggml_is_contiguous(w)) {
+            return refuse("tensor is not a plain contiguous weight");
+        }
+        if (ggml_backend_buffer_is_sycl_tp(w->buffer) || ggml_backend_sycl_buffer_is_lazy(w->buffer)) {
+            return refuse("weight buffer is tensor-parallel or lazy");
         }
         const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
-        if (w->op != GGML_OP_NONE || !extra || extra->optimized_feature.is_reordered() ||
-            ggml_sycl_mul_mat_src0_is_split(w, ggml_backend_buffer_is_sycl_split) ||
+        if (w->op != GGML_OP_NONE || !extra) {
+            return refuse("weight has no extra or is not a leaf");
+        }
+        if (extra->optimized_feature.is_reordered()) {
+            return refuse("weight is reordered");
+        }
+        if (ggml_sycl_mul_mat_src0_is_split(w, ggml_backend_buffer_is_sycl_split) ||
             ggml_sycl_weight_is_planned_on_host(w, device)) {
-            return nullptr;
+            return refuse("weight is split or planned on the host");
         }
         // SYCL_Mapped describes the source, not the device placement. Only use an already resident
         // cache entry and keep its lease for the graph. Never dereference the mapped source here.
         auto lease = cache->get_weight_ptr(ggml_backend_sycl_get_weight_cache_key(w, device));
-        if (!lease || !lease.on_device || !lease.retained_handle || lease.layout != GGML_LAYOUT_AOS ||
+        if (!lease) {
+            return refuse("weight has no resident cache entry");
+        }
+        if (!lease.on_device || !lease.retained_handle || lease.layout != GGML_LAYOUT_AOS ||
             lease.byte_size < ggml_nbytes(w) || !lease.retained_handle->is_weight() ||
-            lease.retained_handle->device() != device ||
-            (lease.has_ready_event &&
-             ggml_sycl_should_add_dependency(lease.ready_event, GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT))) {
-            return nullptr;
+            lease.retained_handle->device() != device) {
+            return refuse("weight cache entry is not an AOS device-resident weight of full size");
+        }
+        if (lease.has_ready_event &&
+            ggml_sycl_should_add_dependency(lease.ready_event, GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT)) {
+            return refuse("weight cache entry has a pending ready event");
         }
         const auto * ptr = lease.ptr;
         owners.push_back(std::move(*lease.retained_handle));
@@ -119461,6 +119517,20 @@ static bool ggml_sycl_q4_prompt_matmul_ok(const ggml_tensor * dst,
            ggml_nrows(weight) == rows && std::strstr(weight->name, name);
 }
 
+// The text a planner reports for a refused operand: which operand, which check, and what the tensor is. The
+// text lives in a thread-local buffer: it is valid until the next refusal on this thread.
+static const char * ggml_sycl_q4_prompt_refusal(const char *        what,
+                                                const char *        check,
+                                                const ggml_tensor * t,
+                                                const void *        ptr) {
+    static thread_local char text[512];
+    std::snprintf(
+        text, sizeof(text), "%s: %s [tensor %s, buffer %s, view_src %s, data %p, bound %p, bound mod 64 = %u]", what,
+        check ? check : "alignment", t->name, t->buffer ? ggml_backend_buffer_name(t->buffer) : "none",
+        t->view_src ? t->view_src->name : "none", t->data, ptr, unsigned(reinterpret_cast<uintptr_t>(ptr) & 63));
+    return text;
+}
+
 // The half copy of the activation and the side buffer, both from the planned dequant slots. They must not
 // overlap each other or any output: the projections write while these are still being read.
 static bool ggml_sycl_q4_prompt_scratch(ggml_backend_sycl_context & ctx,
@@ -119576,9 +119646,10 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
         return decline("the group does not read the pre-norm product the fused norm replaces");
     }
     g.bindings.device = dev;
-    float * input     = norm_a ? nullptr : g.bindings.bind_compute(a);
+    g.bindings.use_queue_order(*ctx.stream());
+    float * input = norm_a ? nullptr : g.bindings.bind_compute(a);
     if (!norm_a && !input) {
-        return decline("activation is not a bindable compute buffer");
+        return decline(ggml_sycl_q4_prompt_refusal("input not bindable", g.bindings.fail, a, input));
     }
     const void * w[4]{};
     float *      out[4]{};
@@ -119592,10 +119663,19 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
                                            ffn ? ".ffn_" : ".attn_")) {
             return decline("projection shape, type or name does not match");
         }
-        w[j]   = g.bindings.bind_weight(dst->src[0]);
+        w[j] = g.bindings.bind_weight(dst->src[0]);
+        if (!w[j]) {
+            return decline(ggml_sycl_q4_prompt_refusal("weight not bindable", g.bindings.fail, dst->src[0], w[j]));
+        }
         out[j] = g.bindings.bind_compute(dst);
-        if (!w[j] || !out[j] || ((uintptr_t(w[j]) | uintptr_t(out[j])) & 63)) {
-            return decline("weight or output not resident, bindable and 64-byte aligned");
+        if (!out[j]) {
+            return decline(ggml_sycl_q4_prompt_refusal("output not bindable", g.bindings.fail, dst, out[j]));
+        }
+        if (uintptr_t(w[j]) & 63) {
+            return decline(ggml_sycl_q4_prompt_refusal("weight misaligned", nullptr, dst->src[0], w[j]));
+        }
+        if (uintptr_t(out[j]) & 63) {
+            return decline(ggml_sycl_q4_prompt_refusal("output misaligned", nullptr, dst, out[j]));
         }
         reads[j + 1] = { dst->src[0], w[j], false };
         writes[j]    = { dst, out[j], false };
@@ -119657,11 +119737,24 @@ static bool ggml_sycl_q4_prompt_plan_out(ggml_backend_sycl_context & ctx,
         return decline("not a G31 in-order queue with deterministic oneDNN, or the matmul does not match");
     }
     g.bindings.device = ctx.device;
-    float * input     = g.bindings.bind_compute(a);
-    g.w[0]            = g.bindings.bind_weight(w);
-    g.out[0]          = g.bindings.bind_compute(node);
-    if (!input || !g.w[0] || !g.out[0] || ((uintptr_t(g.w[0]) | uintptr_t(g.out[0])) & 63)) {
-        return decline("operands not resident, bindable and 64-byte aligned");
+    g.bindings.use_queue_order(*ctx.stream());
+    float * input = g.bindings.bind_compute(a);
+    if (!input) {
+        return decline(ggml_sycl_q4_prompt_refusal("input not bindable", g.bindings.fail, a, input));
+    }
+    g.w[0] = g.bindings.bind_weight(w);
+    if (!g.w[0]) {
+        return decline(ggml_sycl_q4_prompt_refusal("weight not bindable", g.bindings.fail, w, g.w[0]));
+    }
+    g.out[0] = g.bindings.bind_compute(node);
+    if (!g.out[0]) {
+        return decline(ggml_sycl_q4_prompt_refusal("output not bindable", g.bindings.fail, node, g.out[0]));
+    }
+    if (uintptr_t(g.w[0]) & 63) {
+        return decline(ggml_sycl_q4_prompt_refusal("weight misaligned", nullptr, w, g.w[0]));
+    }
+    if (uintptr_t(g.out[0]) & 63) {
+        return decline(ggml_sycl_q4_prompt_refusal("output misaligned", nullptr, node, g.out[0]));
     }
     const ggml_sycl_fusion_operand writes[] = {
         { node, g.out[0], false }
@@ -119896,11 +119989,24 @@ static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                
     f.group_ok = true;
 
     ggml_sycl_q4_bindings nb{ ctx.device, {} };
-    const float *         xp  = nb.bind_compute(x);
-    const float *         rp  = nb.bind_compute(res);
-    float *               out = nb.bind_compute(n[2]);
-    const float *         wpo = static_cast<const float *>(nb.bind_weight(w_post));
-    const float *         wpr = static_cast<const float *>(nb.bind_weight(w_pre));
+    nb.use_queue_order(*ctx.stream());
+    // The first binding check that failed, for the UNRESOLVED decline: the plan names the tensor class, this the check.
+    std::string bind_fail;
+    const auto  failed = [&](const char * tensor, bool ok) {
+        if (!ok && bind_fail.empty()) {
+            bind_fail = std::string(tensor) + " (" + (nb.fail ? nb.fail : "?") + ")";
+        }
+    };
+    const float * xp = nb.bind_compute(x);
+    failed(x->name, xp != nullptr);
+    const float * rp = nb.bind_compute(res);
+    failed(res->name, rp != nullptr);
+    float * out = nb.bind_compute(n[2]);
+    failed(n[2]->name, out != nullptr);
+    const float * wpo = static_cast<const float *>(nb.bind_weight(w_post));
+    failed(w_post->name, wpo != nullptr);
+    const float * wpr = static_cast<const float *>(nb.bind_weight(w_pre));
+    failed(w_pre->name, wpr != nullptr);
     f.x                       = ggml_sycl_norm_describe(x, xp);
     f.w_post                  = ggml_sycl_norm_describe(w_post, wpo);
     f.res                     = ggml_sycl_norm_describe(res, rp);
@@ -119917,6 +120023,10 @@ static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                
 
     const auto plan = ggml_sycl_norm_decide(f);
     if (plan.reason != GGML_SYCL_NORM_OK) {
+        if (plan.reason == GGML_SYCL_NORM_UNRESOLVED && !bind_fail.empty()) {
+            const std::string detail = std::string(plan.detail) + ": " + bind_fail;
+            return decline(plan.reason, detail.c_str());
+        }
         return decline(plan.reason, plan.detail);
     }
     // The graph's own alias rule, over the one tensor the kernel writes besides the scratch.
