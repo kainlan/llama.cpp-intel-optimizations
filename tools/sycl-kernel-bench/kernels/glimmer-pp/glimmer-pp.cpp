@@ -590,13 +590,13 @@ static sycl::queue & checked_queue(void * queue) {
     return q;
 }
 
-extern "C" void glimmer_joint_swiglu(void *       queue,
-                                     const void * w,
-                                     const void * wu,
-                                     const void * a,
-                                     float *      prefix,
-                                     float *      up_prefix,
-                                     void *       down_input) {
+sycl::event glimmer_joint(void *       queue,
+                          const void * w,
+                          const void * wu,
+                          const void * a,
+                          float *      prefix,
+                          float *      up_prefix,
+                          void *       down_input) {
     auto & q = checked_queue(queue);
     if (!w || !wu || !a || !prefix || !up_prefix || !down_input ||
         ((uintptr_t(w) | uintptr_t(wu) | uintptr_t(a) | uintptr_t(prefix) | uintptr_t(up_prefix) |
@@ -614,6 +614,17 @@ extern "C" void glimmer_joint_swiglu(void *       queue,
 #endif
     ++report.joint;
     report.up += 2;
+    return done;
+}
+
+extern "C" void glimmer_joint_swiglu(void *       queue,
+                                     const void * w,
+                                     const void * wu,
+                                     const void * a,
+                                     float *      prefix,
+                                     float *      up_prefix,
+                                     void *       down_input) {
+    glimmer_joint(queue, w, wu, a, prefix, up_prefix, down_input);
 }
 
 extern "C" void glimmer_gate_swiglu(void *        queue,
