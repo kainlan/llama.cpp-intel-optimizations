@@ -18,6 +18,15 @@ static constexpr uint64_t down_out   = uint64_t(512) * 6656 * 4;
 static constexpr uint64_t half_in    = uint64_t(512) * 6656 * 2;
 static constexpr uint64_t side       = uint64_t(512) * 19968 * 2;
 
+// The activation sizes as plain numbers, not as the planner computes them: int8 [512][k], then one float per 256
+// columns of each of the 512 rows. K 6656 is gate and up, K 19968 is down.
+static constexpr uint64_t up_q_bytes   = 3407872;   // 512 * 6656
+static constexpr uint64_t up_d_bytes   = 53248;     // 26 * 512 * 4
+static constexpr uint64_t down_q_bytes = 10223616;  // 512 * 19968
+static constexpr uint64_t down_d_bytes = 159744;    // 78 * 512 * 4
+static constexpr uint64_t up_bytes     = up_q_bytes + up_d_bytes;
+static constexpr uint64_t down_bytes   = down_q_bytes + down_d_bytes;
+
 // The valid case: two adjacent dead buffers, the down output apart, the half activation and side buffer apart.
 static ggml_sycl_q4_int8_facts valid_facts() {
     ggml_sycl_q4_int8_facts f;
@@ -44,12 +53,10 @@ static bool inside_dead(const ggml_sycl_q4_int8_facts & f, uint64_t lo, uint64_t
 
 // An accepted plan is a placement the kernels may use.
 static void check_placement(const ggml_sycl_q4_int8_facts & f, const ggml_sycl_q4_int8_plan & p) {
-    const uint64_t up_bytes   = ggml_sycl_q4_int8_act_bytes(ggml_sycl_q4_int8_k_up);
-    const uint64_t down_bytes = ggml_sycl_q4_int8_act_bytes(ggml_sycl_q4_int8_k_down);
     check_condition(p.up_act && p.down_act);
     check_condition(!(p.up_act & 63) && !(p.down_act & 63));
-    check_condition(!((p.up_act + ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_up)) & 63));
-    check_condition(!((p.down_act + ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_down)) & 63));
+    check_condition(!((p.up_act + up_q_bytes) & 63));
+    check_condition(!((p.down_act + down_q_bytes) & 63));
     check_condition(inside_dead(f, p.up_act, up_bytes) && inside_dead(f, p.down_act, down_bytes));
     check_condition(disjoint(p.up_act, up_bytes, p.down_act, down_bytes));
     for (const auto & k : f.keep) {
@@ -70,6 +77,28 @@ static void check_reason(const char * what, const ggml_sycl_q4_int8_facts & f, g
     } else {
         check_placement(f, p);
     }
+}
+
+// The planner's sizes are the numbers above: a halved scale count or a trimmed quantised row changes where the
+// second activation starts and what the kernels read.
+static void check_sizes() {
+    check_condition(ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_up) == up_q_bytes);
+    check_condition(ggml_sycl_q4_int8_act_d_bytes(ggml_sycl_q4_int8_k_up) == up_d_bytes);
+    check_condition(ggml_sycl_q4_int8_act_bytes(ggml_sycl_q4_int8_k_up) == up_bytes);
+    check_condition(ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_down) == down_q_bytes);
+    check_condition(ggml_sycl_q4_int8_act_d_bytes(ggml_sycl_q4_int8_k_down) == down_d_bytes);
+    check_condition(ggml_sycl_q4_int8_act_bytes(ggml_sycl_q4_int8_k_down) == down_bytes);
+    check_condition(dead_bytes == uint64_t(40894464));  // 512 * 19968 * 4
+}
+
+// An accepted plan at exactly these two addresses.
+static void check_at(const char * what, const ggml_sycl_q4_int8_facts & f, uint64_t down_want, uint64_t up_want) {
+    const ggml_sycl_q4_int8_plan p = ggml_sycl_q4_int8_decide(f);
+    printf("%-40s down %llx (want %llx) up %llx (want %llx)\n", what, (unsigned long long) p.down_act,
+           (unsigned long long) down_want, (unsigned long long) p.up_act, (unsigned long long) up_want);
+    check_condition(p.reason == GGML_SYCL_Q4_INT8_OK);
+    check_placement(f, p);
+    check_condition(p.down_act == down_want && p.up_act == up_want);
 }
 
 static void check_decisions() {
@@ -128,6 +157,47 @@ static void check_decisions() {
     f.keep[0]           = { base.dead[0].lo + five, dead_bytes - 2 * five };
     f.keep[1]           = { base.dead[1].lo + five, dead_bytes - 2 * five };
     check_reason("four pieces under the down size", f, GGML_SYCL_Q4_INT8_NO_ROOM);
+
+    // A dead buffer one byte under the size is refused; the size itself is the valid case above.
+    f               = base;
+    f.dead[0].bytes = dead_bytes - 1;
+    check_reason("first dead buffer one byte short", f, GGML_SYCL_Q4_INT8_DEAD_SHORT);
+    f               = base;
+    f.dead[1].bytes = dead_bytes - 1;
+    check_reason("second dead buffer one byte short", f, GGML_SYCL_Q4_INT8_DEAD_SHORT);
+
+    const uint64_t d0 = base.dead[0].lo;
+
+    // Both activations fit their pieces exactly: the piece is the activation, no byte over.
+    f         = base;
+    f.keep[0] = { d0 + down_bytes, 4096 };
+    f.keep[1] = { d0 + down_bytes + 4096 + up_bytes, half_in };
+    check_at("both activations fit exactly", f, d0, d0 + down_bytes + 4096);
+
+    // The kept span starts one byte inside the room the down activation would take: that piece is a byte short for
+    // it, so it goes behind the span (at the next line) and the shorter gate and up activation takes the piece.
+    f         = base;
+    f.keep[0] = { d0 + down_bytes - 1, 4096 };
+    check_at("kept span overlaps the piece by 1 byte", f, d0 + down_bytes + 4096, d0);
+
+    // A piece that starts off a 64-byte line is entered at the next line, never the previous one.
+    f         = base;
+    f.keep[0] = { d0 + down_bytes, 4096 + 1 };
+    check_at("piece start 1 past a line", f, d0, d0 + down_bytes + 4096 + 64);
+    f         = base;
+    f.keep[0] = { d0 + down_bytes, 4096 + 63 };
+    check_at("piece start 63 past a line", f, d0, d0 + down_bytes + 4096 + 64);
+
+    // Each kept span is carved out: placed at the start of the first buffer, the plan starts behind it.
+    const uint64_t keep_bytes[3] = { down_out, half_in, side };
+    for (int k = 0; k < 3; ++k) {
+        f         = base;
+        f.keep[k] = { d0, keep_bytes[k] };
+        check_at(k == 0 ? "down output kept at the start" :
+                 k == 1 ? "half activation kept at the start" :
+                          "side buffer kept at the start",
+                 f, d0 + keep_bytes[k], d0 + keep_bytes[k] + down_bytes);
+    }
 }
 
 // The down output of the allocator may sit anywhere in either dead buffer, or across their seam.
@@ -159,19 +229,28 @@ static void check_sweep() {
 // off and warned about. The verdict is of the exact text, so "01", "1 " and "true" are not "1".
 static void check_switch() {
     struct row {
-        const char *              value;
-        ggml_sycl_q4_int8_switch  want;
+        const char *             value;
+        ggml_sycl_q4_int8_switch want;
     };
+
     const row rows[] = {
-        { nullptr, GGML_SYCL_Q4_INT8_SWITCH_OFF }, { "", GGML_SYCL_Q4_INT8_SWITCH_OFF },
-        { "0", GGML_SYCL_Q4_INT8_SWITCH_OFF },     { "1", GGML_SYCL_Q4_INT8_SWITCH_ON },
-        { "2", GGML_SYCL_Q4_INT8_SWITCH_BAD },     { "yes", GGML_SYCL_Q4_INT8_SWITCH_BAD },
-        { "on", GGML_SYCL_Q4_INT8_SWITCH_BAD },    { "off", GGML_SYCL_Q4_INT8_SWITCH_BAD },
-        { "false", GGML_SYCL_Q4_INT8_SWITCH_BAD }, { "true", GGML_SYCL_Q4_INT8_SWITCH_BAD },
-        { " ", GGML_SYCL_Q4_INT8_SWITCH_BAD },     { "00", GGML_SYCL_Q4_INT8_SWITCH_BAD },
-        { "01", GGML_SYCL_Q4_INT8_SWITCH_BAD },    { "0 ", GGML_SYCL_Q4_INT8_SWITCH_BAD },
-        { "1 ", GGML_SYCL_Q4_INT8_SWITCH_BAD },    { "-1", GGML_SYCL_Q4_INT8_SWITCH_BAD },
-        { "11", GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { nullptr, GGML_SYCL_Q4_INT8_SWITCH_OFF },
+        { "",      GGML_SYCL_Q4_INT8_SWITCH_OFF },
+        { "0",     GGML_SYCL_Q4_INT8_SWITCH_OFF },
+        { "1",     GGML_SYCL_Q4_INT8_SWITCH_ON  },
+        { "2",     GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "yes",   GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "on",    GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "off",   GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "false", GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "true",  GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { " ",     GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "00",    GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "01",    GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "0 ",    GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "1 ",    GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "-1",    GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "11",    GGML_SYCL_Q4_INT8_SWITCH_BAD },
     };
     for (const row & r : rows) {
         const ggml_sycl_q4_int8_switch got = ggml_sycl_q4_int8_parse_switch(r.value);
@@ -184,6 +263,7 @@ static void check_switch() {
 int main() {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     check_switch();
+    check_sizes();
     check_decisions();
     check_sweep();
     printf("test-sycl-q4-int8-plan OK (%d reasons)\n", int(GGML_SYCL_Q4_INT8_COUNT) - 1);
