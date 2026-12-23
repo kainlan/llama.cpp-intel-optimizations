@@ -11,6 +11,12 @@
 // op runs untiled. Two sizes are measured and not taken: 32-row and 64-row tiles change the output bits on the B70
 // and are slower than 128.
 //
+// The head dimension is part of the proof. Measured on the B70 (Gemma 4 E4B, head dimension 256, 8 query heads over 2
+// KV heads), the 128-row tiles change the output against the untiled op: 1015 of 2040 scored rows differ, all in the
+// query rows 384 to 511 of each batch (the last tile), mean KL 1.8e-6, same top token everywhere. With head dimension
+// 128 the logits are byte-identical for Glimmer (32 query heads over 2 KV heads), Mistral (32 over 8) and
+// Qwen1.5-MoE (16 over 16). The cause is not established, so only the measured head dimension is taken.
+//
 // Standard headers only, so a host test pins the predicate and the arithmetic.
 //
 // MIT license
@@ -27,6 +33,7 @@ constexpr int      FATTN_CAUSAL_ROWS      = 512;  // query rows of the proven op
 constexpr int      FATTN_CAUSAL_N_KV      = 512;  // K/V columns of the proven op
 constexpr int      FATTN_CAUSAL_TILE_ROWS = 128;  // rows per tile
 constexpr int      FATTN_CAUSAL_K_ALIGN   = 64;   // granularity of a tile's K range
+constexpr int      FATTN_CAUSAL_HEAD_DIM  = 128;  // the one head dimension whose tiled output was measured equal
 constexpr int      FATTN_CAUSAL_MAX_TILES = FATTN_CAUSAL_ROWS / FATTN_CAUSAL_TILE_ROWS;
 constexpr uint16_t FATTN_F16_POS_ZERO     = 0x0000;
 constexpr uint16_t FATTN_F16_NEG_INF      = 0xFC00;
@@ -50,6 +57,11 @@ inline fattn_causal_tile_plan fattn_causal_tile_plan_make() {
         plan.k_end[c] = fattn_causal_tile_k_end((c + 1) * plan.rows, FATTN_CAUSAL_N_KV, FATTN_CAUSAL_K_ALIGN);
     }
     return plan;
+}
+
+// True when the head dimension is the one the tiles were measured bit-equal for (see the head of this file).
+inline bool fattn_causal_head_dim_ok(int64_t head_dim) {
+    return head_dim == FATTN_CAUSAL_HEAD_DIM;
 }
 
 // True when a mask tensor has the proven layout: f16 elements, 512 columns, 512 rows, one plane, dense elements

@@ -25,7 +25,9 @@ using V      = simd<U, 16>;
 using F      = simd<float, 16>;
 using Weight = simd<H, 256>;
 using Acc    = simd<float, 128>;
-static_assert(!ggml_sycl_xmx::emulated && HW::dpas_width == 16);
+// A GGML_SYCL_XMX_EMULATION build compiles these kernels too, but never launches them: their bits are those of the
+// hardware dpas, so ggml_sycl_q4_prompt_device_ok declines there and the ordinary path runs.
+static_assert(HW::dpas_width == 16);
 constexpr int bank = 2 * 32 * 256;
 
 constexpr int side(int tid) {

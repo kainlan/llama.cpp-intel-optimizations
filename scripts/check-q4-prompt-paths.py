@@ -12,7 +12,8 @@ the embeddings (no weight product follows), the first layer's attention norm (no
 last layer's attention norm, whose product the gather of the output rows also reads, with the second look at it that
 starts from its own RMS_NORM node.
 Exit 1 otherwise, naming the paths that never ran and the declined reasons with their counts. Exit 2 when the
-log holds no such line at all (wrong flag, wrong build). Pass --no-norm for a run with bit 10 cleared.
+log holds no such line at all (wrong flag, wrong build). Exit 2 as well, with one line, when a log cannot be read.
+Pass --no-norm for a run with bit 10 cleared (a bit 9 only run): it fails when the log holds a "fused norm" line.
 
 Pass --int8-ffn for a run with GGML_SYCL_PP_FFN_INT8=1: the 8-bit feed-forward product prints
 "[SYCL-GRAPH] Q4_K prompt ffn_int8: <node> n=<count>" in place of the exact "ffn" line, and one
@@ -25,6 +26,8 @@ product.
     scripts/check-q4-prompt-paths.py --self-test
 """
 import collections
+import contextlib
+import io
 import re
 import sys
 
@@ -92,6 +95,11 @@ def verdict(lines, norm=True, int8=False):
         if not ran[p]:
             out.append(f"FAIL: path {p} never ran")
             code = 1
+    if not norm and (ran["norm"] or any(r.startswith("fused norm declined") for r in declined)):
+        # A run that was meant to clear bit 10 shows the norm path: the switch did not do what the run assumed.
+        out.append(f"FAIL: --no-norm, but the log holds {ran['norm']} fused norm use(s) and "
+                   f"{sum(n for r, n in declined.items() if r.startswith('fused norm declined'))} refusal(s)")
+        code = 1
     if int8 and ran["ffn"]:
         out.append(f"FAIL: {ran['ffn']} exact ffn groups ran with GGML_SYCL_PP_FFN_INT8=1 (int8 refused or not planned)")
         code = 1
@@ -140,6 +148,8 @@ def self_test():
         ("all ran but one decline", good + [declined], 1),
         ("norm never ran", [l for l in good if "fused norm" not in l], 1),
         ("norm never ran, bit 10 off", "NONORM", 0),
+        ("norm used, bit 10 said off", "NORMUSED", 1),
+        ("norm declined, bit 10 said off", "NORMDECLINED", 1),
         ("norm declined for another reason", good + [norm_other], 1),
         ("first layer's norm declined once in a hundred", good * 100 + [norm_first], 0),
         ("the four declines of one batch", good * 101 + [norm_first, norm_first, norm_embd, norm_last], 0),
@@ -160,8 +170,14 @@ def self_test():
     ]
     failed = 0
     for name, lines, want in cases:
-        no_norm = lines == "NONORM"
-        got, _ = verdict([l for l in good if "fused norm" not in l] if no_norm else lines, norm=not no_norm)
+        no_norm = lines in ("NONORM", "NORMUSED", "NORMDECLINED")
+        if lines == "NORMUSED":
+            lines = good
+        elif lines == "NORMDECLINED":
+            lines = [l for l in good if "fused norm" not in l] + [norm_other]
+        elif no_norm:
+            lines = [l for l in good if "fused norm" not in l]
+        got, _ = verdict(lines, norm=not no_norm)
         if got != want:
             print(f"self-test FAIL {name}: exit {got}, want {want}")
             failed += 1
@@ -178,6 +194,15 @@ def self_test():
     if not any("2 declined: int8 FFN declined: dead buffers overlap" in t for t in text):
         print("self-test FAIL: int8 refusals are not grouped by reason with a count")
         failed += 1
+    for name, args, want in (("a missing log", ["x", "/nonexistent/q4-prompt.log"], 2),
+                             ("a directory as the log", ["x", "."], 2)):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            got = main(args)
+        out = buf.getvalue().strip()
+        if got != want or "\n" in out or "Traceback" in out or not out:
+            print(f"self-test FAIL {name}: exit {got}, want {want}, output {out!r}")
+            failed += 1
     _, text = verdict(good + [declined, declined])
     if not any("2 declined: input not bindable: tensor is a view" in t for t in text):
         print("self-test FAIL: declines are not grouped by reason with a count")
@@ -197,8 +222,12 @@ def main(argv):
         return 2
     lines = []
     for path in argv[1:]:
-        with open(path, errors="replace") as f:
-            lines.extend(f)
+        try:
+            with open(path, errors="replace") as f:
+                lines.extend(f)
+        except OSError as exc:
+            print(f"cannot read the log {path}: {exc.strerror or exc}")
+            return 2
     code, text = verdict(lines, norm, int8)
     print("\n".join(text))
     return code

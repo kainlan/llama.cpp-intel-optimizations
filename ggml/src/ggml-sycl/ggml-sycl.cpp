@@ -119537,6 +119537,27 @@ static bool ggml_sycl_q4_prompt_matmul_ok(const ggml_tensor * dst,
            ggml_nrows(weight) == rows && std::strstr(weight->name, name);
 }
 
+// Whether the ordinary walk would run this Q4_K MUL_MAT through oneDNN at prompt batch, asked of the shared
+// admission and not of the variables: the f16 dequant arm needs the oneDNN PP type admission, the MMQ-types
+// switch and the op's candidate (batch floor, operands, placement). False sets `why` to the one that refused.
+// With nothing set all three answer yes, so every group is taken.
+static bool ggml_sycl_q4_prompt_onednn_route(const ggml_tensor * dst, int device, const char *& why) {
+    const auto * weight = dst->src[0];
+    if (!ggml_sycl_onednn_pp_type_admitted(weight->type)) {
+        why = "oneDNN PP is off or skips the Q4_K type, so the ordinary path does not take the oneDNN route";
+        return false;
+    }
+    if (!ggml_sycl_onednn_pp_mmq_types_enabled()) {
+        why = "GGML_SYCL_ONEDNN_PP_MMQ_TYPES=0 keeps Q4_K on MMQ, so the ordinary path does not take the oneDNN route";
+        return false;
+    }
+    if (!ggml_sycl_onednn_pp_candidate(weight, dst->src[1], dst, device)) {
+        why = "the oneDNN PP candidate refuses this projection (batch floor, operands or placement)";
+        return false;
+    }
+    return true;
+}
+
 // The text a planner reports for a refused operand: which operand, which check, and what the tensor is. The
 // text lives in a thread-local buffer: it is valid until the next refusal on this thread.
 static const char * ggml_sycl_q4_prompt_refusal(const char *        what,
@@ -119571,10 +119592,12 @@ static bool ggml_sycl_q4_prompt_scratch(ggml_backend_sycl_context & ctx,
     g.side = side_bytes ?
                  ggml_sycl_dequant_f16_scratch(ctx.dequant_f16_src0_scratch, dev, *q, weight, side_bytes, false) :
                  nullptr;
-    if (!g.half || (side_bytes && !g.side) || ((uintptr_t(g.half) | uintptr_t(g.side)) & 63) ||
+    // The planned-scratch acquire aborts on a shortfall instead of returning null, so only alignment and overlap
+    // can still refuse here.
+    if (((uintptr_t(g.half) | uintptr_t(g.side)) & 63) ||
         (side_bytes && uintptr_t(g.side) < uintptr_t(g.half) + half_bytes &&
          uintptr_t(g.half) < uintptr_t(g.side) + side_bytes)) {
-        why = "scratch unavailable, unaligned or overlapping";
+        why = "scratch unaligned or overlapping";
         return false;
     }
     return true;
@@ -119598,9 +119621,14 @@ static bool ggml_sycl_q4_prompt_outputs_clear(const ggml_sycl_q4_prompt_group & 
 // The device-level facts: G31, in-order Level Zero queue, the deterministic oneDNN whose bits the kernels
 // reproduce. Neither the driver version nor the device name decides anything.
 static bool ggml_sycl_q4_prompt_device_ok(ggml_backend_sycl_context & ctx) {
+#    if defined(GGML_SYCL_XMX_EMULATION)
+    (void) ctx;
+    return false;  // the kernels reproduce the hardware dpas, not its software emulation
+#    else
     auto * q = ctx.stream();
     return q->is_in_order() && q->get_backend() == sycl::backend::ext_oneapi_level_zero && ggml_sycl_q4_g31(*q) &&
            ggml_sycl_onednn_deterministic_enabled();
+#    endif
 }
 
 // FFN and attention groups, starting at graph->nodes[index]. Returns false with `why` null when the node is
@@ -119682,6 +119710,9 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
         if (!ggml_sycl_q4_prompt_matmul_ok(dst, down ? nodes[2] : a, down ? 19968 : k, rows,
                                            ffn ? ".ffn_" : ".attn_")) {
             return decline("projection shape, type or name does not match");
+        }
+        if (!ggml_sycl_q4_prompt_onednn_route(dst, dev, why)) {
+            return false;
         }
         w[j] = g.bindings.bind_weight(dst->src[0]);
         if (!w[j]) {
@@ -119780,6 +119811,9 @@ static bool ggml_sycl_q4_prompt_plan_out(ggml_backend_sycl_context & ctx,
     };
     if (!ggml_sycl_q4_prompt_device_ok(ctx) || !ggml_sycl_q4_prompt_matmul_ok(node, a, 4096, 6656, ".attn_output.")) {
         return decline("not a G31 in-order queue with deterministic oneDNN, or the matmul does not match");
+    }
+    if (!ggml_sycl_q4_prompt_onednn_route(node, ctx.device, why)) {
+        return false;
     }
     g.bindings.device = ctx.device;
     g.bindings.use_queue_order(*ctx.stream());
@@ -120734,7 +120768,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     //   bit7 FFN/GLU (gate+up+SwiGLU)          (only live when GGML_SYCL_FFN_FUSION=1 anyway)
     //   bit8 adjacent decode projections in a recorded graph
     //   bit9 512-row Q4_K prompt projections (q4-prompt.hpp) in an eager graph
-    //   bit10 fused post norm, residual, pre norm and half cast ahead of those projections (norm-prompt.hpp)
+    //   bit10 fused post norm, residual, pre norm and half cast ahead of those projections (norm-prompt.hpp);
+    //         needs bits 9, 1 and 4 on too, the sites whose kernels the chain reproduces
     static const unsigned fusion_site_mask = [] {
         const char * env = getenv("GGML_SYCL_FUSION_MASK");
         return env ? (unsigned) strtoul(env, nullptr, 0) : ~0u;
@@ -121207,8 +121242,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                        !ggml_sycl_mul_mat_route_trace_enabled() && !ggml_sycl_tensor_trace_pattern() &&
                        !ggml_sycl_debug_sync_any_enabled();
             };
-            // The norm feeds a bit 9 group, so it needs bit 9 on as well.
-            if (prompt_walk_ok(GGML_OP_RMS_NORM, 10) && fusion_site_on(9)) {
+            // The norm feeds a bit 9 group, so it needs bit 9 on as well. It reproduces the two kernels the ordinary
+            // walk runs on this chain, the fused RMS_NORM + MUL + ADD (bit 1) and the fused RMS_NORM + MUL (bit 4):
+            // with either site off the ordinary chain is another sequence of roundings, so the norm declines.
+            if (prompt_walk_ok(GGML_OP_RMS_NORM, 10) && fusion_site_on(9) && fusion_site_on(1) && fusion_site_on(4)) {
                 const int consumed = ggml_sycl_norm_prompt_try(*sycl_ctx, cgraph, i, fused_nodes);
                 if (consumed) {
                     gpu_queue_dirty = true;

@@ -2897,6 +2897,8 @@ last measurement of a normal build before this section is §34 (1197.70 PP512, 4
    §57. Owners are held until the last event. Anything that does not fit declines before the first submission.
 5. *Other models.* The 128-row attention tiles and the mask staged once are not specific to Glimmer. They stay on for
    another model only where a run on that card shows the same tokens and no loss of speed.
+   *Amended 2026-12-23:* the tiles are taken only at head dimension 128, the one whose output was measured equal; see
+   the review round at the end of this section.
 6. *Exactness.* The §13 capture must give the same 40 rows, and the run must show that each path was used.
 
 **Packages.** A: attention tiles and mask staged once (`fattn*`). B: projection kernels with the 6-panel Q hint. C:
@@ -2968,6 +2970,26 @@ reads. `scripts/check-q4-prompt-paths.py` accepts these up to that rate and noth
 With C the normal build runs at the speed of the overlay's best arm (1887.73 to 1893.17 t/s, another day): the exact
 prompt path of sections 45 to 73 is fully in production code. From the normal build before package A it is 1232 to
 1894 t/s against a target of 2957 (173.15 ms).
+
+**Gates on the merged tip (A, B and C, 55e35c11b9).** Ruling 6 is met: the section 13 capture gives the same 40 rows
+(SHA256 `ccac730b7dc7...`), and its log shows every path: ffn 153, q 156, kv 312, gate 153, out 153, norm 303, only the
+expected declines. Mistral stops at 10 and GPT-OSS returns the exact count line on the B70 and on the B50. The B70
+Glimmer chat answers 42 to its final recipient. No kernel faults. A first set of B70 runs was thrown away: it had
+started before the build was linked and used the library of 20 December. The path check found it, not the output, which
+was equal.
+
+**Review round (45gg).** Package A as merged changed one model it was never measured on. Gemma 4 E4B (head dimension
+256, 8 query heads over 2 K/V heads) gave other logits with the tiles: 1015 of 2040 scored rows differ, all in the last
+tile of a batch (query rows 384 to 511), mean KL 1.8e-6, the same top token in every row. At head dimension 128 the
+logits are byte-identical for Glimmer, Mistral 7B and Qwen1.5-MoE. The cause is not established, so the tiles now
+require head dimension 128, and Gemma's logits are again byte-identical to those of the build before package A.
+
+Two switches did not do what their description said, and both are fixed. With fusion bit 1 off the fused norm still
+reproduced the bit 1 kernels; it now needs bits 1 and 4 on as well as bit 9. `GGML_SYCL_ONEDNN_PP_MIN_BATCH=1024` sent
+the ordinary path away from oneDNN but not the prompt projections; every projection group now asks the same admission as
+the ordinary path. Checked on the B70 by capture: bit 1 off equals bits 1 and 10 off, and `GGML_SYCL_ONEDNN_PP=0`,
+`GGML_SYCL_ONEDNN_PP_MMQ_TYPES=0` and the batch floor of 1024 each equal the runs with bits 9 and 10 off. The default
+capture did not change.
 
 ### 75. A new FFN product: Q4_K with 8-bit activations (47dv, design)
 
