@@ -86,9 +86,10 @@ endif()
 file(GLOB   GGML_SOURCES_SYCL "*.cpp")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_joint_matrix.*\\.cpp$")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_tensor_parallel\\.cpp$")
-# q4-prompt.cpp is the Q4_K prompt projection kernels: its own shared library when the AOT large-GRF link is
-# available (ggml-sycl-prompt, below), else compiled into ggml-sycl there.
-list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "/q4-prompt\\.cpp$")
+# q4-prompt.cpp is the Q4_K prompt projection kernels and norm-prompt.cpp the fused norm kernel that feeds them: their
+# own shared library when the AOT large-GRF link is available (ggml-sycl-prompt, below), else compiled into ggml-sycl
+# there.
+list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "/(q4|norm)-prompt\\.cpp$")
 
 if (GGML_SYCL_MMQ_XMX)
     message(STATUS "Compiling with experimental GGML_SYCL_MMQ_XMX kernels.")
@@ -251,6 +252,16 @@ if (BUILD_TESTING)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_test(NAME test-sycl-q4-prompt-split COMMAND test-sycl-q4-prompt-split)
     set_tests_properties(test-sycl-q4-prompt-split PROPERTIES LABELS "sycl;fusion;host")
+
+    # The fused post norm, residual, pre norm and half cast decision (norm-prompt-plan.hpp, llama.cpp-2anq): a header
+    # with no dependency, so host-only.
+    add_executable(test-sycl-norm-prompt-plan
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-norm-prompt-plan.cpp)
+    target_include_directories(test-sycl-norm-prompt-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    set_target_properties(test-sycl-norm-prompt-plan PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME test-sycl-norm-prompt-plan COMMAND test-sycl-norm-prompt-plan)
+    set_tests_properties(test-sycl-norm-prompt-plan PROPERTIES LABELS "sycl;fusion;host")
 
     # The FILE_MAPPED tier's raw file-mapping primitives (llama.cpp-5efe C2). file-mapping.cpp includes no SYCL
     # header, so this target links it alone: no device, no model, no ggml. The test needs POSIX (mmap, /proc/self/maps),
@@ -1244,9 +1255,9 @@ if (GGML_SYCL_ASAN_PARTIAL)
 endif()
 
 # The Glimmer Q4_K prompt projections (q4-prompt.cpp) must match the deterministic oneDNN result bit for bit, so the
-# translation unit is compiled with -fp-model=precise; icpx defaults to fast, which contracts and reassociates.
+# translation unit is compiled with -fp-model=precise (so is norm-prompt.cpp, the fused norm kernel); icpx defaults to fast, which contracts and reassociates.
 # No other file in this target changes its flags.
-set_source_files_properties(q4-prompt.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+set_source_files_properties(q4-prompt.cpp norm-prompt.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 
 if (WIN32)
     # To generate a Visual Studio solution, using Intel C++ Compiler for ggml-sycl is mandatory
@@ -1443,7 +1454,8 @@ target_link_options(ggml-sycl PRIVATE ${_ggml_sycl_device_link_options})
 # symbol visibility, with no dllexport). Without them q4-prompt.cpp is compiled into ggml-sycl and the kernels run at
 # 128 registers, as the other ESIMD kernels do.
 if (GGML_SYCL_BMG_AOT_ENABLED AND GGML_SYCL_TARGET STREQUAL "INTEL" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_library(ggml-sycl-prompt SHARED q4-prompt.cpp q4-prompt.hpp q4-prompt-split.hpp xmx-compat.hpp)
+    add_library(ggml-sycl-prompt SHARED q4-prompt.cpp q4-prompt.hpp q4-prompt-split.hpp xmx-compat.hpp
+                                        norm-prompt.cpp norm-prompt.hpp norm-prompt-plan.hpp)
     set_target_properties(ggml-sycl-prompt PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         VERSION ${GGML_VERSION}
@@ -1489,7 +1501,7 @@ if (GGML_SYCL_BMG_AOT_ENABLED AND GGML_SYCL_TARGET STREQUAL "INTEL" AND CMAKE_SY
     endif()
     target_link_libraries(ggml-sycl PRIVATE ggml-sycl-prompt)
 else()
-    target_sources(ggml-sycl PRIVATE q4-prompt.cpp)
+    target_sources(ggml-sycl PRIVATE q4-prompt.cpp norm-prompt.cpp)
 endif()
 
 # Link against oneDNN (primary math backend for Intel targets)
@@ -6842,6 +6854,43 @@ endif()
 set_target_properties(test-sycl-q4-prompt-device PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_test(NAME test-sycl-q4-prompt-device COMMAND test-sycl-q4-prompt-device)
 set_tests_properties(test-sycl-q4-prompt-device PROPERTIES
+    LABELS "sycl;fusion;device;B70;model"
+    SKIP_RETURN_CODE 77
+    RUN_SERIAL TRUE
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 600
+)
+
+# The fused post norm, residual, pre norm and half cast kernel on the B70 (llama.cpp-2anq): its residual and half output
+# against the backend's own chain in bits, over small, large and denormal magnitudes and the in-place forms, and
+# negative controls that must differ. Allocates device buffers through the unified cache and runs the backend's own
+# graph on the card, so it carries the model label, which keeps it out of the unattended ctest sweep. Pinned to the
+# B70; a run with no G31 exits 77.
+add_executable(test-sycl-norm-prompt-device
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-norm-prompt-device.cpp
+)
+target_include_directories(test-sycl-norm-prompt-device PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-sycl-norm-prompt-device PRIVATE "-fsycl" "-Wno-narrowing")
+target_link_options(test-sycl-norm-prompt-device PRIVATE "-fsycl")
+target_link_libraries(test-sycl-norm-prompt-device PRIVATE ggml-base ggml ggml-cpu ggml-sycl)
+if (TARGET ggml-sycl-prompt)
+    target_link_libraries(test-sycl-norm-prompt-device PRIVATE ggml-sycl-prompt)
+endif()
+if (GGML_SYCL_DNNL)
+    target_compile_definitions(test-sycl-norm-prompt-device PRIVATE GGML_SYCL_DNNL=1)
+    target_link_libraries(test-sycl-norm-prompt-device PRIVATE DNNL::dnnl)
+endif()
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-norm-prompt-device PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+set_target_properties(test-sycl-norm-prompt-device PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME test-sycl-norm-prompt-device COMMAND test-sycl-norm-prompt-device)
+set_tests_properties(test-sycl-norm-prompt-device PROPERTIES
     LABELS "sycl;fusion;device;B70;model"
     SKIP_RETURN_CODE 77
     RUN_SERIAL TRUE

@@ -153,6 +153,8 @@
 #include "ggml-sycl/pool-legacy-release.hpp"
 #include "ggml-sycl/presets.hpp"
 #include "ggml-sycl/prestage-class.hpp"
+#include "ggml-sycl/norm-prompt-plan.hpp"
+#include "ggml-sycl/norm-prompt.hpp"
 #include "ggml-sycl/q4-prompt.hpp"
 #include "ggml-sycl/quantize.hpp"
 #include "ggml-sycl/queue-profiling.hpp"
@@ -119484,15 +119486,16 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
 enum ggml_sycl_q4_prompt_kind { GGML_SYCL_Q4_PROMPT_FFN, GGML_SYCL_Q4_PROMPT_ATTN, GGML_SYCL_Q4_PROMPT_OUT };
 
 struct ggml_sycl_q4_prompt_group {
-    ggml_sycl_q4_prompt_kind kind   = GGML_SYCL_Q4_PROMPT_FFN;
-    int                      count  = 0;        // graph nodes the group consumes
-    int                      gate   = 0;        // ffn: which of the first two nodes is the gate
-    to_fp16_sycl_t           cast   = nullptr;
-    float *                  input  = nullptr;  // F32 activation, cast to `half`
-    const void *             w[4]   = {};
-    float *                  out[4] = {};
-    sycl::half *             half   = nullptr;  // the shared F16 activation, source 1 slot
-    void *                   side   = nullptr;  // ffn: F16 input of down. attn: K and V leaves. Source 0 slot
+    ggml_sycl_q4_prompt_kind kind       = GGML_SYCL_Q4_PROMPT_FFN;
+    int                      count      = 0;        // graph nodes the group consumes
+    int                      gate       = 0;        // ffn: which of the first two nodes is the gate
+    to_fp16_sycl_t           cast       = nullptr;
+    float *                  input      = nullptr;  // F32 activation, cast to `half`
+    const void *             w[4]       = {};
+    float *                  out[4]     = {};
+    sycl::half *             half       = nullptr;  // the shared F16 activation, source 1 slot
+    bool                     half_ready = false;    // the fused norm already wrote `half`: no input, no cast
+    void *                   side       = nullptr;  // ffn: F16 input of down. attn: K and V leaves. Source 0 slot
     ggml_sycl_q4_bindings    bindings{ 0, {} };
 };
 
@@ -119587,7 +119590,8 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
                                      int                                             index,
                                      const std::unordered_set<const ggml_tensor *> & fused,
                                      ggml_sycl_q4_prompt_group &                     g,
-                                     const char *&                                   why) {
+                                     const char *&                                   why,
+                                     const ggml_tensor *                             norm_a = nullptr) {
     const int     dev   = ctx.device;
     auto **       nodes = graph->nodes + index;
     auto *        first = nodes[0];
@@ -119637,10 +119641,14 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
         }
     }
 
+    // Behind the fused norm the activation is never written as F32: the norm leaves the half the group reads.
+    if (norm_a && a != norm_a) {
+        return decline("the group does not read the pre-norm product the fused norm replaces");
+    }
     g.bindings.device = dev;
     g.bindings.use_queue_order(*ctx.stream());
-    float * input = g.bindings.bind_compute(a);
-    if (!input) {
+    float * input = norm_a ? nullptr : g.bindings.bind_compute(a);
+    if (!norm_a && !input) {
         return decline(ggml_sycl_q4_prompt_refusal("input not bindable", g.bindings.fail, a, input));
     }
     const void * w[4]{};
@@ -119672,7 +119680,9 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
         reads[j + 1] = { dst->src[0], w[j], false };
         writes[j]    = { dst, out[j], false };
     }
-    if (ggml_sycl_fusion_alias_check(writes, ffn ? 2 : count, reads, matrices + 1).verdict !=
+    const ggml_sycl_fusion_operand * group_reads = norm_a ? reads + 1 : reads;
+    const int                        n_reads     = norm_a ? matrices : matrices + 1;
+    if (ggml_sycl_fusion_alias_check(writes, ffn ? 2 : count, group_reads, n_reads).verdict !=
             GGML_SYCL_FUSION_ALIAS_SAFE ||
         (ffn &&
          ggml_sycl_fusion_alias_check(writes + 2, 1, reads + 1, matrices).verdict != GGML_SYCL_FUSION_ALIAS_SAFE)) {
@@ -119683,8 +119693,8 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
     // reads and writes these concurrently.
     const size_t half_bytes = size_t(512) * k * sizeof(sycl::half);
     const size_t side_bytes = ffn ? size_t(512) * 19968 * sizeof(sycl::half) : ggml_sycl_q4_prompt_leaf_bytes;
-    g.cast                  = ggml_get_to_fp16_sycl(a->type, first);
-    if (!g.cast) {
+    g.cast                  = norm_a ? nullptr : ggml_get_to_fp16_sycl(a->type, first);
+    if (!norm_a && !g.cast) {
         return decline("no F32 to F16 cast");
     }
     if (!ggml_sycl_q4_prompt_scratch(ctx, g, first->src[0], half_bytes, side_bytes, why)) {
@@ -119694,10 +119704,11 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
         return decline("an output overlaps the scratch buffers");
     }
 
-    g.kind  = ffn ? GGML_SYCL_Q4_PROMPT_FFN : GGML_SYCL_Q4_PROMPT_ATTN;
-    g.count = count;
-    g.gate  = gate;
-    g.input = input;
+    g.kind       = ffn ? GGML_SYCL_Q4_PROMPT_FFN : GGML_SYCL_Q4_PROMPT_ATTN;
+    g.count      = count;
+    g.gate       = gate;
+    g.input      = input;
+    g.half_ready = norm_a != nullptr;
     for (int j = 0; j < 4; ++j) {
         g.w[j]   = w[j];
         g.out[j] = out[j];
@@ -119792,16 +119803,18 @@ static void ggml_sycl_q4_prompt_note(const char * path, const char * name) {
     }
 }
 
-// Submits the planned group and hands its bindings to the last event.
-static void ggml_sycl_q4_prompt_run(ggml_backend_sycl_context & ctx,
-                                    ggml_cgraph *               graph,
-                                    int                         index,
-                                    ggml_sycl_q4_prompt_group & g) {
+// Submits the planned group and hands its bindings to the last event, which it returns.
+static sycl::event ggml_sycl_q4_prompt_run(ggml_backend_sycl_context & ctx,
+                                           ggml_cgraph *               graph,
+                                           int                         index,
+                                           ggml_sycl_q4_prompt_group & g) {
     auto *        q     = ctx.stream();
     auto **       nodes = graph->nodes + index;
     constexpr int k     = 6656;
     split_merge_drain();
-    g.cast(g.input, g.half, g.kind == GGML_SYCL_Q4_PROMPT_OUT ? 512 * 4096 : 512 * k, q);
+    if (!g.half_ready) {
+        g.cast(g.input, g.half, g.kind == GGML_SYCL_Q4_PROMPT_OUT ? 512 * 4096 : 512 * k, q);
+    }
     sycl::event done;
     if (g.kind == GGML_SYCL_Q4_PROMPT_FFN) {
         ggml_sycl_q4_prompt_joint(*q, g.w[g.gate], g.w[1 - g.gate], g.half, g.out[g.gate], g.out[1 - g.gate], g.side);
@@ -119821,7 +119834,8 @@ static void ggml_sycl_q4_prompt_run(ggml_backend_sycl_context & ctx,
         done = ggml_sycl_q4_prompt_project(*q, g.w[0], g.half, g.out[0], 4096, 6656);
         ggml_sycl_q4_prompt_note("out", nodes[0]->name);
     }
-    ggml_sycl::retain_handles_until_event(std::move(g.bindings.owners), std::move(done));
+    ggml_sycl::retain_handles_until_event(std::move(g.bindings.owners), done);
+    return done;
 }
 
 // Tries the group that starts at graph->nodes[index]. Returns the nodes consumed, or 0 with nothing submitted.
@@ -119843,6 +119857,201 @@ static int ggml_sycl_q4_prompt_try(ggml_backend_sycl_context &                  
     }
     ggml_sycl_q4_prompt_run(ctx, graph, index, g);
     return g.count;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Fused post norm, residual add, pre norm and F32 -> F16 cast ahead of a Q4_K prompt projection group
+// (norm-prompt.hpp, decided by norm-prompt-plan.hpp). The chain at graph->nodes[index] is
+//   n0 RMS_NORM(x)   n1 MUL(w_post)   n2 ADD(res) = r   n3 RMS_NORM(r)   n4 MUL(w_pre) = a
+// and the group that starts right after it reads `a`. One kernel writes r (F32, the next layer reads it) and the
+// half copy the group reads from its source 1 slot; the four F32 intermediates and the separate cast never exist.
+// Everything is decided before the first submission, so a decline leaves the nodes to the ordinary path. Each
+// decline counts under its own reason: the first of each prints at WARN with the node and the condition, and
+// GGML_SYCL_GRAPH_DIAG=1 prints one line per decline and per use with its running count.
+static void ggml_sycl_norm_prompt_decline(ggml_sycl_norm_decline why, const char * detail, const char * node) {
+    static std::atomic<unsigned> counts[GGML_SYCL_NORM_COUNT];
+    const unsigned               n = counts[why].fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1) {
+        GGML_LOG_WARN("fused post norm, residual, pre norm and half cast declined (%s): %s (first at %s)\n",
+                      ggml_sycl_norm_decline_name(why), detail, node);
+    }
+    if (ggml_sycl_graph_diag_enabled()) {
+        fprintf(stderr, "[SYCL-GRAPH] fused norm declined (%s) at %s: %s n=%u\n", ggml_sycl_norm_decline_name(why), node,
+                detail, n);
+    }
+}
+
+static void ggml_sycl_norm_prompt_note(const char * node) {
+    static std::atomic<unsigned> uses{ 0 };
+    const unsigned               n = uses.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n == 1) {
+        GGML_LOG_WARN("fused post norm, residual, pre norm and half cast: path active (first at %s)\n", node);
+    }
+    if (ggml_sycl_graph_diag_enabled()) {
+        fprintf(stderr, "[SYCL-GRAPH] fused norm: %s n=%u\n", node, n);
+    }
+}
+
+static ggml_sycl_norm_tensor ggml_sycl_norm_describe(const ggml_tensor * t, const void * p) {
+    ggml_sycl_norm_tensor d;
+    d.f32        = t->type == GGML_TYPE_F32;
+    d.view       = t->view_src != nullptr;
+    d.contiguous = ggml_is_contiguous(t);
+    d.ne0        = t->ne[0];
+    d.ne1        = t->ne[1];
+    d.rows       = ggml_nrows(t);
+    d.lo         = uint64_t(uintptr_t(p));
+    d.bytes      = ggml_nbytes(t);
+    return d;
+}
+
+// Returns the nodes consumed (the five of the chain and the group's), or 0 with nothing submitted. A node that
+// is not a 6656 x 512 F32 RMS_NORM is not this site's business and is left silently. The caller has already
+// decided that the walk is eager, single-device and unobserved.
+static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                     ctx,
+                                     ggml_cgraph *                                   graph,
+                                     int                                             index,
+                                     const std::unordered_set<const ggml_tensor *> & fused) {
+    constexpr int chain = 5;
+    auto **       n     = graph->nodes + index;
+    if (n[0]->op != GGML_OP_RMS_NORM || n[0]->type != GGML_TYPE_F32 || n[0]->ne[0] != ggml_sycl_norm_cols ||
+        n[0]->ne[1] != ggml_sycl_norm_rows) {
+        return 0;
+    }
+    const char * const name    = n[0]->name;
+    const auto         decline = [&](ggml_sycl_norm_decline why, const char * detail) {
+        ggml_sycl_norm_prompt_decline(why, detail, name);
+        return 0;
+    };
+    if (graph->n_nodes - index <= chain) {
+        return decline(GGML_SYCL_NORM_CHAIN, "fewer than six nodes left in the graph");
+    }
+    const ggml_op      ops[chain]       = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    static const char * const ops_text[chain] = {
+        "chain node 0 is not RMS_NORM",
+        "chain node 1 (after the first norm) is not MUL",
+        "chain node 2 (after the weight product) is not the ADD of the residual",
+        "chain node 3 (after the residual) is not the second RMS_NORM",
+        "chain node 4 (after the second norm) is not the MUL by the pre-norm weight",
+    };
+    for (int j = 0; j < chain; ++j) {
+        if (!n[j] || fused.count(n[j]) || ggml_sycl_is_noop(n[j])) {
+            return decline(GGML_SYCL_NORM_CHAIN, "a chain node is already fused or not computed");
+        }
+        if (n[j]->op != ops[j]) {
+            return decline(GGML_SYCL_NORM_CHAIN, ops_text[j]);
+        }
+    }
+    if (n[1]->src[0] != n[0] || n[3]->src[0] != n[2] || n[4]->src[0] != n[3]) {
+        return decline(GGML_SYCL_NORM_CHAIN, "a chain node is not fed by the previous one through source 0");
+    }
+    // Use counts alone do not identify the edges of a subgraph: the residual must come from outside the chain.
+    const ggml_tensor * x      = n[0]->src[0];
+    const ggml_tensor * w_post = n[1]->src[1];
+    const ggml_tensor * res    = nullptr;
+    if ((n[2]->src[0] == n[1]) != (n[2]->src[1] == n[1])) {
+        res = n[2]->src[n[2]->src[0] == n[1] ? 1 : 0];
+    }
+    const ggml_tensor * w_pre = n[4]->src[1];
+    for (const auto * t : { x, w_post, res, w_pre }) {
+        if (!t || t == n[0] || t == n[1] || t == n[2] || t == n[3] || t == n[4]) {
+            return decline(GGML_SYCL_NORM_CHAIN, "an operand is missing or is itself a chain node");
+        }
+    }
+    if (!ggml_sycl_fusion_chain_accessible_on_device(graph, index, chain, ctx.device)) {
+        return decline(GGML_SYCL_NORM_CHAIN, "chain nodes not accessible on the device");
+    }
+
+    // The group that reads the half: the same plan the group would run, with the norm product as its input.
+    ggml_sycl_q4_prompt_group g;
+    const char *              why = nullptr;
+    if (!ggml_sycl_q4_prompt_plan(ctx, graph, index + chain, fused, g, why, n[4])) {
+        return decline(GGML_SYCL_NORM_GROUP,
+                       why ? why : "the node after the chain does not start a Q4_K prompt projection group");
+    }
+
+    ggml_sycl_norm_facts f;
+    f.chain = true;
+    for (int j = 0; j < chain; ++j) {
+        f.uses[j]   = ggml_node_get_use_count(graph, index + j);
+        f.output[j] = (n[j]->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || n[j]->view_src;
+        for (int m = j + 1; m < chain; ++m) {
+            for (const auto * src : n[m]->src) {
+                f.chain_uses[j] += src == n[j];
+            }
+        }
+    }
+    for (int m = chain; m < chain + g.count; ++m) {
+        for (const auto * src : n[m]->src) {
+            f.group_reads_of_a += src == n[4];
+        }
+    }
+    f.group_ok = true;
+
+    ggml_sycl_q4_bindings nb{ ctx.device, {} };
+    nb.use_queue_order(*ctx.stream());
+    // The first binding check that failed, for the UNRESOLVED decline: the plan names the tensor class, this the check.
+    std::string bind_fail;
+    const auto  failed = [&](const char * tensor, bool ok) {
+        if (!ok && bind_fail.empty()) {
+            bind_fail = std::string(tensor) + " (" + (nb.fail ? nb.fail : "?") + ")";
+        }
+    };
+    const float * xp = nb.bind_compute(x);
+    failed(x->name, xp != nullptr);
+    const float * rp = nb.bind_compute(res);
+    failed(res->name, rp != nullptr);
+    float * out = nb.bind_compute(n[2]);
+    failed(n[2]->name, out != nullptr);
+    const float * wpo = static_cast<const float *>(nb.bind_weight(w_post));
+    failed(w_post->name, wpo != nullptr);
+    const float * wpr = static_cast<const float *>(nb.bind_weight(w_pre));
+    failed(w_pre->name, wpr != nullptr);
+    f.x                       = ggml_sycl_norm_describe(x, xp);
+    f.w_post                  = ggml_sycl_norm_describe(w_post, wpo);
+    f.res                     = ggml_sycl_norm_describe(res, rp);
+    f.r                       = ggml_sycl_norm_describe(n[2], out);
+    f.w_pre                   = ggml_sycl_norm_describe(w_pre, wpr);
+    f.a                       = ggml_sycl_norm_describe(n[4], nullptr);
+    f.eps_post                = ggml_get_op_params_f32(n[0], 0);
+    f.eps_pre                 = ggml_get_op_params_f32(n[3], 0);
+    f.half_lo                 = uint64_t(uintptr_t(g.half));
+    f.half_bytes              = uint64_t(ggml_sycl_norm_cols) * ggml_sycl_norm_rows * sizeof(sycl::half);
+    f.side_lo                 = uint64_t(uintptr_t(g.side));
+    f.side_bytes              = g.kind == GGML_SYCL_Q4_PROMPT_FFN ? size_t(512) * 19968 * sizeof(sycl::half) :
+                                                                    ggml_sycl_q4_prompt_leaf_bytes;
+
+    const auto plan = ggml_sycl_norm_decide(f);
+    if (plan.reason != GGML_SYCL_NORM_OK) {
+        if (plan.reason == GGML_SYCL_NORM_UNRESOLVED && !bind_fail.empty()) {
+            const std::string detail = std::string(plan.detail) + ": " + bind_fail;
+            return decline(plan.reason, detail.c_str());
+        }
+        return decline(plan.reason, plan.detail);
+    }
+    // The graph's own alias rule, over the one tensor the kernel writes besides the scratch.
+    const ggml_sycl_fusion_operand writes[] = {
+        { n[2], out, true }
+    };
+    const ggml_sycl_fusion_operand reads[] = {
+        { x,      xp,  true  },
+        { res,    rp,  true  },
+        { w_post, wpo, false },
+        { w_pre,  wpr, false }
+    };
+    if (ggml_sycl_fusion_alias_check(writes, 1, reads, 4).verdict != GGML_SYCL_FUSION_ALIAS_SAFE) {
+        return decline(GGML_SYCL_NORM_ALIAS, "the graph's alias rule refuses r against x, res or a weight");
+    }
+
+    auto * q = ctx.stream();
+    split_merge_drain();
+    // The kernel's own event is not kept: the queue is in order, so the group's last event covers it, and the
+    // norm bindings are released with that one.
+    ggml_sycl_norm_prompt(*q, xp, wpo, rp, wpr, out, g.half, plan.eps_post, plan.eps_pre);
+    const sycl::event done = ggml_sycl_q4_prompt_run(ctx, graph, index + chain, g);
+    ggml_sycl::retain_handles_until_event(std::move(nb.owners), done);
+    ggml_sycl_norm_prompt_note(name);
+    return chain + g.count;
 }
 #endif
 
@@ -120468,6 +120677,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     //   bit7 FFN/GLU (gate+up+SwiGLU)          (only live when GGML_SYCL_FFN_FUSION=1 anyway)
     //   bit8 adjacent decode projections in a recorded graph
     //   bit9 512-row Q4_K prompt projections (q4-prompt.hpp) in an eager graph
+    //   bit10 fused post norm, residual, pre norm and half cast ahead of those projections (norm-prompt.hpp)
     static const unsigned fusion_site_mask = [] {
         const char * env = getenv("GGML_SYCL_FUSION_MASK");
         return env ? (unsigned) strtoul(env, nullptr, 0) : ~0u;
@@ -120923,11 +121133,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 }
             }
 #ifdef GGML_SYCL_GRAPH
-            // Bit 9: the 512-row Q4_K prompt projections (ggml_sycl_q4_prompt_try). Eager, single-device and
-            // unobserved only: a recorded graph, an offload or split, a NaN check, a trace or any profiler
-            // leaves the nodes to the ordinary path.
-            const auto q4_prompt_walk_ok = [&]() {
-                return node->op == GGML_OP_MUL_MAT && node->ne[1] == 512 && fusion_site_on(9) && !cpu_offload_active &&
+            // Bit 9: the 512-row Q4_K prompt projections (ggml_sycl_q4_prompt_try). Bit 10: the fused post norm,
+            // residual, pre norm and half cast that feeds them (ggml_sycl_norm_prompt_try), tried first because
+            // it consumes the projections' own cast. Eager, single-device and unobserved only: a recorded
+            // graph, an offload or split, a NaN check, a trace or any profiler leaves the nodes to the
+            // ordinary path.
+            const auto prompt_walk_ok = [&](ggml_op op, unsigned bit) {
+                return node->op == op && node->ne[1] == 512 && fusion_site_on(bit) && !cpu_offload_active &&
                        !host_compute_enabled && !dense_run.ranges_active() && !sycl_ctx->graph_recording_dispatch &&
                        !ggml_sycl_graph_recording_this_thread() && !g_sycl_tp_config.enabled &&
                        !g_sycl_tp_config.is_multiprocess && ggml_sycl_info().total_gpu_count == 1 &&
@@ -120938,7 +121150,16 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                        !ggml_sycl_mul_mat_route_trace_enabled() && !ggml_sycl_tensor_trace_pattern() &&
                        !ggml_sycl_debug_sync_any_enabled();
             };
-            if (q4_prompt_walk_ok()) {
+            // The norm feeds a bit 9 group, so it needs bit 9 on as well.
+            if (prompt_walk_ok(GGML_OP_RMS_NORM, 10) && fusion_site_on(9)) {
+                const int consumed = ggml_sycl_norm_prompt_try(*sycl_ctx, cgraph, i, fused_nodes);
+                if (consumed) {
+                    gpu_queue_dirty = true;
+                    i += consumed - 1;
+                    continue;
+                }
+            }
+            if (prompt_walk_ok(GGML_OP_MUL_MAT, 9)) {
                 const int consumed = ggml_sycl_q4_prompt_try(*sycl_ctx, cgraph, i, fused_nodes);
                 if (consumed) {
                     gpu_queue_dirty = true;
