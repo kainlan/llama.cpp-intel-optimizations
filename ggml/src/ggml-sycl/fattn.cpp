@@ -8,6 +8,7 @@
 
 #include "common.hpp"
 #include "e2e-profile.hpp"
+#include "fattn-causal-tile.hpp"
 #include "fattn-debug.hpp"
 #include "fattn-dpas.hpp"
 #include "fattn-esimd-f16.hpp"
@@ -926,6 +927,8 @@ static void ggml_sycl_fattn_operand_stage_free_all(ggml_backend_sycl_context::fa
     ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.sinks.dev, stage.sinks.capacity,
                                  stage.sinks.owner);
     ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.mask.dev, stage.mask.capacity, stage.mask.owner);
+    ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.mask_alt.dev, stage.mask_alt.capacity,
+                                 stage.mask_alt.owner);
     ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.rel_table.dev, stage.rel_table.capacity,
                                  stage.rel_table.owner);
     ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.rel_q_pos.dev, stage.rel_q_pos.capacity,
@@ -956,6 +959,8 @@ static void ggml_sycl_fattn_operand_stage_retire(ggml_backend_sycl_context::fatt
 static void ggml_sycl_fattn_operand_stage_retire_all(ggml_backend_sycl_context::fattn_operand_stage & stage) {
     ggml_sycl_fattn_operand_stage_retire(stage, stage.sinks);
     ggml_sycl_fattn_operand_stage_retire(stage, stage.mask);
+    ggml_sycl_fattn_operand_stage_retire(stage, stage.mask_alt);
+    stage.mask_reuse[0] = stage.mask_reuse[1] = {};
     ggml_sycl_fattn_operand_stage_retire(stage, stage.rel_table);
     ggml_sycl_fattn_operand_stage_retire(stage, stage.rel_q_pos);
     ggml_sycl_fattn_operand_stage_retire(stage, stage.rel_kv_pos);
@@ -1145,6 +1150,124 @@ static const char * ggml_sycl_fattn_operand_stage_src(ggml_backend_sycl_context:
     }
     return ggml_sycl_fattn_operand_stage_copy(stage, slot, resolved, alloc_kind, bytes, device, stream, role,
                                               src->name[0] ? src->name : "?");
+}
+
+// The FlashAttention mask paths trace under GGML_SYCL_FA_DISPATCH_DEBUG, limited by GGML_SYCL_FA_DISPATCH_DEBUG_LIMIT
+// (default 32 lines; raise it to see every op of a prompt). One line per decision, so a log proves which path ran:
+//   "[SYCL] fattn: mask staged"  the op copied its mask to the device
+//   "[SYCL] fattn: mask reused"  the op reused the copy an earlier op of the same graph_compute made
+//   "[SYCL] fattn: causal tile verdict"  the mask was read and judged (causal=1: tiles are allowed)
+// and the oneDNN route prints "tiled=1 tiles=4 rows=128" on its DIRECT line when it ran the op as tiles.
+static std::atomic<uint64_t> g_fattn_mask_staged{ 0 };
+static std::atomic<uint64_t> g_fattn_mask_reused{ 0 };
+
+static bool ggml_sycl_fattn_mask_trace() {
+    static std::atomic<int> lines{ 0 };
+    return ggml_sycl_fattn_dispatch_debug_env() &&
+           lines.fetch_add(1, std::memory_order_relaxed) < ggml_sycl_fattn_dispatch_debug_limit();
+}
+
+// Stages `mask` into one of the stage's two mask slots, once per distinct mask tensor of one graph_compute instead of
+// once per FlashAttention op. The slots own their allocations through the stage's mem_handles, like every other slot.
+// A slot is reused only when it was filled in this graph_compute_seq from this tensor and still sits at the address it
+// was filled at (a slot that grew or retired has moved). The tensor pointer is a key only inside that one compute: the
+// scheduler writes a graph input before the compute that reads it, and nothing in a compute writes it, so the staged
+// bytes cannot go stale within one graph_compute; the next compute starts from empty keys. Returns nullptr to decline
+// (the caller stages through the single-slot path) while a command graph records, since a recording bakes the address,
+// and for a mask that needs no copy (device-resident).
+static const char * ggml_sycl_fattn_mask_stage_once(ggml_backend_sycl_context & ctx,
+                                                    const ggml_tensor *         mask,
+                                                    int                         device,
+                                                    sycl::queue *               stream) {
+    if (!mask || !stream || ggml_sycl_graph_recording_this_thread()) {
+        return nullptr;
+    }
+    auto & stage = ctx.fattn_buffers.operand_stage;
+    ggml_backend_sycl_context::fattn_operand_stage::slot * slots[2] = { &stage.mask, &stage.mask_alt };
+    if (stage.mask_seq != ctx.graph_compute_seq) {
+        stage.mask_reuse[0] = stage.mask_reuse[1] = {};
+        stage.mask_seq                            = ctx.graph_compute_seq;
+    }
+    int pick = -1;
+    for (int i = 0; i < 2; ++i) {
+        const auto & e = stage.mask_reuse[i];
+        if (e.tensor == mask && slots[i]->dev && e.dev == slots[i]->dev) {
+            const uint64_t n = g_fattn_mask_reused.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (ggml_sycl_fattn_mask_trace()) {
+                fprintf(stderr, "[SYCL] fattn: mask reused mask=%s slot=%d reused=%llu staged=%llu\n", mask->name, i,
+                        (unsigned long long) n, (unsigned long long) g_fattn_mask_staged.load());
+            }
+            return static_cast<const char *>(slots[i]->dev);
+        }
+        if (pick < 0 && !e.tensor) {
+            pick = i;
+        }
+    }
+    if (pick < 0) {
+        pick = 0;
+    }
+    const char * dev = ggml_sycl_fattn_operand_stage_src(stage, *slots[pick], mask, device, stream, "mask");
+    if (dev && dev == static_cast<const char *>(slots[pick]->dev)) {
+        stage.mask_reuse[pick] = { mask, dev };
+        const uint64_t n       = g_fattn_mask_staged.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (ggml_sycl_fattn_mask_trace()) {
+            fprintf(stderr, "[SYCL] fattn: mask staged mask=%s slot=%d staged=%llu reused=%llu\n", mask->name, pick,
+                    (unsigned long long) n, (unsigned long long) g_fattn_mask_reused.load());
+        }
+    } else {
+        stage.mask_reuse[pick] = {};  // device-resident, or no slot: nothing to reuse
+    }
+    return dev;
+}
+
+// Returns the row-tile size the oneDNN route may run this op with, each tile against its own K/V prefix, or 0 to
+// decline. The decision reads the mask: it must be host-readable, f16, 512 x 512 and equal bit for bit to the start-0
+// causal mask (fattn-causal-tile.hpp), so a tile of rows [t0, t1) attends the columns [0, t1) only. A mask that cannot
+// be read (device-resident) declines: the proof is never assumed. The verdict is kept per mask tensor and
+// graph_compute_seq in the stage, never across computes, and nothing is written here. A recording declines.
+static int ggml_sycl_fattn_causal_tile_rows(ggml_backend_sycl_context & ctx, const ggml_tensor * dst, int device) {
+    if (ggml_sycl_graph_recording_this_thread()) {
+        return 0;
+    }
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * mask = dst->src[3];
+    if (!mask || dst->src[4] || Q->ne[1] != ggml_sycl::FATTN_CAUSAL_ROWS || Q->ne[3] != 1 ||
+        K->ne[1] != ggml_sycl::FATTN_CAUSAL_N_KV || K->ne[3] != 1 ||
+        !ggml_sycl::fattn_causal_mask_layout_ok(mask->type == GGML_TYPE_F16, mask->ne[0], mask->ne[1], mask->ne[2],
+                                                mask->ne[3], mask->nb[0], mask->nb[1])) {
+        return 0;
+    }
+    auto & stage = ctx.fattn_buffers.operand_stage;
+    if (stage.causal_seq != ctx.graph_compute_seq) {
+        stage.causal_verdicts[0] = stage.causal_verdicts[1] = {};
+        stage.causal_next                                   = 0;
+        stage.causal_seq                                    = ctx.graph_compute_seq;
+    }
+    for (const auto & v : stage.causal_verdicts) {
+        if (v.tensor == mask) {
+            return v.causal ? ggml_sycl::FATTN_CAUSAL_TILE_ROWS : 0;
+        }
+    }
+    bool   causal   = false;
+    void * resolved = ggml_sycl_resolve_tensor_ptr(const_cast<ggml_tensor *>(mask), device);
+    // The registry does not know the scheduler's input copies, so ask the driver. A pointer it does not know either is
+    // readable only when it is the tensor's own data in a host buffer. A null pointer reads as device: not readable.
+    const sycl::usm::alloc kind =
+        resolved ? ggml_sycl_probe_alloc_type_any_context(resolved) : sycl::usm::alloc::device;
+    const bool             readable = kind == sycl::usm::alloc::host ||
+                          (kind == sycl::usm::alloc::unknown && resolved == mask->data && mask->buffer &&
+                           ggml_backend_buffer_is_host(mask->buffer));
+    if (readable) {
+        causal = ggml_sycl::fattn_causal_mask_is_start0(static_cast<const uint16_t *>(resolved), mask->nb[1] / 2);
+    }
+    if (ggml_sycl_fattn_mask_trace()) {
+        fprintf(stderr, "[SYCL] fattn: causal tile verdict mask=%s kind=%d readable=%d causal=%d\n", mask->name,
+                (int) kind, (int) readable, (int) causal);
+    }
+    stage.causal_verdicts[stage.causal_next] = { mask, causal };
+    stage.causal_next                        = (stage.causal_next + 1) % 2;
+    return causal ? ggml_sycl::FATTN_CAUSAL_TILE_ROWS : 0;
 }
 
 // Releases every FlashAttention buffer the context owns. The context's destructor calls it once its queues are
@@ -3899,8 +4022,10 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
     sycl::queue * stream_ptr = ctx.stream();
     const char *  graph_mask = graph_input_device_ptr(mask);
     auto &        operand_stage = ctx.fattn_buffers.operand_stage;
+    const char * once_mask = graph_mask ? nullptr : ggml_sycl_fattn_mask_stage_once(ctx, mask, device, stream_ptr);
     params.mask =
         graph_mask ? graph_mask :
+        once_mask  ? once_mask :
         mask ? ggml_sycl_fattn_operand_stage_src(operand_stage, operand_stage.mask, mask, device, stream_ptr, "mask") :
                nullptr;
     params.sinks = sinks ? ggml_sycl_fattn_operand_stage_src(operand_stage, operand_stage.sinks, sinks, device,
@@ -3952,6 +4077,8 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
     // PREC_F32; the spec names the accumulator only, so a leaf may still feed
     // the matrix engine half operands (the ne01 > 16 f32_sv leaf does).
     params.prec = ggml_flash_attn_ext_get_prec(dst);
+
+    params.causal_tile_rows = ggml_sycl_fattn_causal_tile_rows(ctx, dst, device);
 
     // Q dimensions: [batch, n_heads, n_queries, head_dim]
     params.ne00 = Q->ne[0];  // head_dim

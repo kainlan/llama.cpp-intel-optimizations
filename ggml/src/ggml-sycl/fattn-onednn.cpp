@@ -10,6 +10,7 @@
 
 #    include "common.hpp"
 #    include "fattn-common.hpp"
+#    include "fattn-causal-tile.hpp"
 #    include "fattn-onednn-chunk.hpp"
 
 #    include <cmath>
@@ -1220,8 +1221,25 @@ bool ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, const fatt
     // row, so the chunks reproduce the single execute exactly. An op that already fits stays one
     // execute.
     const size_t chunk_budget = ggml_sycl::unified_cache_onednn_graph_scratch_direct_cap_bytes(ctx.device) / 2;
-    const ggml_sycl::onednn_fa_row_chunks chunks = ggml_sycl::onednn_fa_plan_row_chunks(
+    ggml_sycl::onednn_fa_row_chunks chunks = ggml_sycl::onednn_fa_plan_row_chunks(
         active_params.ne01, active_params.ne11, H_q, ggml_type_size(active_params.Q_type), chunk_budget);
+
+    // Causal tiles: params.causal_tile_rows is set only after the caller read the mask and proved it is the start-0
+    // causal mask of a 512 x 512 op (fattn-causal-tile.hpp). Run the rows as that many tiles, each against the K/V
+    // columns [0, k_end) its rows can attend: a column the mask sets to -inf adds exactly zero to the softmax, so the
+    // result is unchanged. This is decided here, before the first execute, so a decline writes nothing and any other
+    // shape runs as above.
+    const bool tiled = params.causal_tile_rows == ggml_sycl::FATTN_CAUSAL_TILE_ROWS &&
+                       layout_plan.kind == ggml_sycl_onednn_fa_layout_kind::DIRECT && chunks.n_chunks == 1 &&
+                       active_params.ne01 == ggml_sycl::FATTN_CAUSAL_ROWS &&
+                       active_params.ne11 == ggml_sycl::FATTN_CAUSAL_N_KV && active_params.mask != nullptr &&
+                       active_params.mask_type == GGML_TYPE_F16;
+    const ggml_sycl::fattn_causal_tile_plan tile_plan = ggml_sycl::fattn_causal_tile_plan_make();
+    if (tiled) {
+        chunks.rows      = tile_plan.rows;
+        chunks.n_chunks  = tile_plan.n_tiles;
+        chunks.tail_rows = tile_plan.rows;
+    }
 
     sdpa_shape_key key;
     key.device_id = ctx.device;
@@ -1257,12 +1275,20 @@ bool ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, const fatt
     sdpa_shape_key tail_key = key;
     tail_key.ncols          = (int) chunks.tail_rows;
 
+    // A tiled run has one key per tile, each with its own K length.
+    sdpa_shape_key tile_keys[ggml_sycl::FATTN_CAUSAL_MAX_TILES];
+    for (int c = 0; tiled && c < tile_plan.n_tiles; ++c) {
+        tile_keys[c]      = key;
+        tile_keys[c].ne11 = tile_plan.k_end[c];
+    }
+
     sdpa_partition_cache * cache = get_or_create_cache(ctx);
     if (layout_plan.kind == ggml_sycl_onednn_fa_layout_kind::DIRECT && std::getenv("GGML_SYCL_FA_DISPATCH_DEBUG")) {
         fprintf(stderr,
-                "[SYCL] fattn: oneDNN DIRECT D=%d ne01=%d ne11=%d H_q=%d H_kv=%d chunks=%lld rows=%lld tail=%lld\n", D,
-                active_params.ne01, active_params.ne11, H_q, H_kv, (long long) chunks.n_chunks, (long long) chunks.rows,
-                (long long) chunks.tail_rows);
+                "[SYCL] fattn: oneDNN DIRECT D=%d ne01=%d ne11=%d H_q=%d H_kv=%d chunks=%lld rows=%lld tail=%lld "
+                "tiled=%d\n",
+                D, active_params.ne01, active_params.ne11, H_q, H_kv, (long long) chunks.n_chunks,
+                (long long) chunks.rows, (long long) chunks.tail_rows, (int) tiled);
     }
 
     // ------------------------------------------------------------------
@@ -1286,15 +1312,21 @@ bool ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, const fatt
     // that cannot compile declines before any chunk has run.
     std::shared_ptr<sdpa_compiled_entry> entry;
     std::shared_ptr<sdpa_compiled_entry> tail_entry;
+    std::shared_ptr<sdpa_compiled_entry> tile_entries[ggml_sycl::FATTN_CAUSAL_MAX_TILES];
     {
         // lock_guard, not unique_lock: we never unlock manually, move, or wait
         // on a condition_variable. lock_guard is lighter (no owns_lock flag)
         // and makes the "scope-bound lock" intent explicit.
         std::lock_guard<std::mutex> lock(cache->m);
 
-        const sdpa_shape_key *                 keys[2]  = { &key, &tail_key };
-        std::shared_ptr<sdpa_compiled_entry> * slots[2] = { &entry, &tail_entry };
-        const int                              n_keys   = (tail_key.ncols != key.ncols) ? 2 : 1;
+        // The keys to acquire and where each entry goes: the full and tail chunk, or one per tile.
+        const int                              n_keys = tiled ? tile_plan.n_tiles : (tail_key.ncols != key.ncols) ? 2 : 1;
+        const sdpa_shape_key *                 keys[ggml_sycl::FATTN_CAUSAL_MAX_TILES];
+        std::shared_ptr<sdpa_compiled_entry> * slots[ggml_sycl::FATTN_CAUSAL_MAX_TILES];
+        for (int i = 0; i < n_keys; ++i) {
+            keys[i]  = tiled ? &tile_keys[i] : (i == 0 ? &key : &tail_key);
+            slots[i] = tiled ? &tile_entries[i] : (i == 0 ? &entry : &tail_entry);
+        }
         for (int i = 0; i < n_keys; ++i) {
             const sdpa_shape_key & k = *keys[i];
 
@@ -1337,7 +1369,10 @@ bool ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, const fatt
                 return decline("compile_failed");
             }
         }
-        if (n_keys == 1) {
+        if (tiled) {
+            entry      = tile_entries[0];  // the scale check below reads these two
+            tail_entry = tile_entries[0];
+        } else if (n_keys == 1) {
             tail_entry = entry;
         }
     }
@@ -1430,7 +1465,7 @@ bool ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, const fatt
         // to rewrites all of it on the same queue.
         for (int64_t c = 0; c < chunks.n_chunks; ++c) {
             const bool            is_tail = (c == chunks.n_chunks - 1);
-            sdpa_compiled_entry & part    = is_tail ? *tail_entry : *entry;
+            sdpa_compiled_entry & part    = tiled ? *tile_entries[c] : is_tail ? *tail_entry : *entry;
             const int64_t         r0      = c * chunks.rows;
 
             // Row r0 of each row-indexed operand: Q and the mask by their row

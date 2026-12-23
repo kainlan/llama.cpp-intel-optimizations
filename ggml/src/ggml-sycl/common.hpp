@@ -6862,6 +6862,25 @@ struct ggml_backend_sycl_context {
 
         slot                      sinks;
         slot                      mask;
+        // A second mask slot: a graph_compute holds up to two distinct masks (full and sliding-window attention),
+        // and each is staged once for the compute, not once per op. mask_reuse[i] names the tensor and the staged
+        // address slot i was filled with in graph_compute `mask_seq`; a tensor pointer is a key only inside that one
+        // compute, so a new compute clears them.
+        slot mask_alt;
+        struct mask_reuse_entry {
+            const ggml_tensor * tensor = nullptr;
+            const void *        dev    = nullptr;
+        };
+        mask_reuse_entry mask_reuse[2];
+        uint64_t         mask_seq = 0;
+        // The causal-tile verdicts of the same compute: whether a mask tensor read as the start-0 causal mask.
+        struct causal_verdict {
+            const ggml_tensor * tensor = nullptr;
+            bool                causal = false;
+        };
+        causal_verdict            causal_verdicts[2];
+        int                       causal_next = 0;
+        uint64_t                  causal_seq  = 0;
         slot                      rel_table;
         slot                      rel_q_pos;
         slot                      rel_kv_pos;

@@ -2896,3 +2896,139 @@ last measurement of a normal build before this section is §34 (1197.70 PP512, 4
 
 **Packages.** A: attention tiles and mask staged once (`fattn*`). B: projection kernels with the 6-panel Q hint. C:
 fused norm, after B.
+
+**Measured: normal build against overlay** (B70 Q4, `-p 512 -n 128 -b 512 -ub 512 -t 4 -fa on -r 5`, one load per
+run, order normal, base, BEST, BEST, base, normal; load 10 to 16, no build running; every guard VALID, rc 0, no kernel
+faults). Normal is ee8cc14410 without `graph.patch`; the overlay is the build of §73 with the review fix. Means of
+llama-bench; settled is the mean of repeats 3 to 5.
+
+| Arm | PP512, t/s | Settled, ms | TG128, t/s |
+|---|---|---|---|
+| normal build | 1209.75, 1215.29 | 422.61, 420.63 | 31.93, 33.31 |
+| overlay base (projection kernels) | 1826.11, 1822.82 (+50%) | 284.08, 285.31 | 32.76, 33.00 |
+| overlay BEST (kernels and four hooks) | 1893.17, 1887.73 (+56%) | 275.11, 276.04 | 33.01, 33.12 |
+
+The move is worth about 146 ms per 512-token prompt, and 137 ms of that is the projection kernels. TG does not
+differ: the 31.93 contains one slow first repeat (28.39), its other four are 32.8.
+
+**Package A is in production code (xmvi).** Old is the normal build, new adds 128-row causal tiles and the mask staged
+once. `-p 512 -n 64 -b 512 -ub 512 -t 4 -fa on -r 5`, order old new new old, load 8 to 15, no build running, all guards
+VALID, no kernel faults. PP512 in t/s:
+
+| Model, card | Old | New | Change |
+|---|---|---|---:|
+| Glimmer Q4, B70 | 1212.25, 1210.80 | 1230.52, 1231.31 | +1.6% (8.1 ms settled) |
+| Mistral 7B Q4_0, B70 | 3394.24, 3409.06 | 3433.00, 3461.02 | +1.3% |
+| Mistral 7B Q4_0, B50 | 1372.69, 1371.96 | 1400.30, 1399.77 | +2.0% |
+
+TG does not change beyond the difference between two runs of one build. Output: `llama-perplexity --save-all-logits` on
+16 chunks of 512 tokens gives byte-identical files (16-bit log-probabilities) for the same three cases, with every
+attention op tiled (832, 512 and 512) and none declined. Ruling 5 of this section is met for Mistral on both cards.
+
+### 75. A new FFN product: Q4_K with 8-bit activations (47dv, design)
+
+**Why the FP16 product cannot get there.** The three FFN products cost 51 x 832 core-panels (§39). At 8192 cycles per
+panel (FP16, 2048 operations per core and cycle) that is 155.8 ms at the 2231 MHz of the §72 replay and 124.1 ms at
+2800 MHz, with perfect division and nothing else in the prompt. The card does not hold 2800 MHz with real operands: it
+reaches its power limit (§41), and even a loop without operand movement fell to about 2440 MHz (§70). §40 to §67 changed
+order, sharing, hints and checkpoints of the same FP16 product; the best exact arm is still 179.02 ms.
+
+**The change.** Quantize the activation to 8 bits and use the integer systolic step. It does twice the operations per
+cycle (4096), so the same count costs 77.9 ms at 2231 MHz and 62.1 ms at 2800 MHz. These are floors, not predictions.
+One integer step covers K 32, which is exactly one Q4_K scale group; the FP16 step covers K 16.
+For one 256 block, with 4-bit q, 6-bit scale s and min m, and activation a = d_a x int8:
+
+    sum = d_a * ( d * Σ_g s_g * (Σ_{k in g} q_k a_k)  -  dmin * Σ_g m_g * (Σ_{k in g} a_k) )
+
+- The inner Σ is one systolic step per group with a 32-bit result, at most 60960 in size for a in -127..127. The sum
+  over the 8 groups times s stays below 2^25, so it is exact in int32. One conversion to float per 256 block is enough.
+- The min part is a separate product with inner size K / 32 over the group sums of a.
+- With one d_a per 256 columns this is the arithmetic of `ggml_vec_dot_q4_K_q8_K`, the CPU reference.
+- The scale step costs one integer multiply-add per output and group. Whether that fits beside the systolic pipe is the
+  main speed risk: at one SIMD16 instruction per cycle it needs the same 8 cycles as the systolic step it follows.
+
+**This changes the bits.** The plan so far asked for unchanged logits. That rule was right while the arithmetic stayed
+the same, and it cannot hold for this change. It is not a new class of arithmetic here: decode already quantizes its
+activations to 8 bits for every generated token (Q8_1, one scale per 32), and the GPT-OSS prompt path already runs
+int8 x int8 systolic products. The rule for this path is therefore a measured quality limit against the FP16 path.
+
+**Order of work, cheapest answer first.**
+1. *Quality, no new kernel (tic4).* In a diagnostic build, round the activation to 8 bits and back before the FP16 cast
+   of the ordinary path. Arms: one scale per 256 columns, one scale per 32. Measure KL divergence and top-1 agreement
+   against the unrounded path on long text at 512-row batches, separately for up/gate, down, and the attention products.
+   The floor is the same comparison with the deterministic attribute off. Down reads the SwiGLU output, whose outliers
+   are the largest risk.
+2. *Speed, no model (2sde).* An isolated kernel for the 512 x 64 x K tile on real operands: J and D trains as in §59,
+   against the exact control in the same process. A screen of 110 ms for the 51 FFNs is needed to be worth integrating.
+3. Only if both hold: a production package behind an opt-in switch, then the decision on the default.
+
+**Step 1 measured: answer quality (tic4, B70 Q4).** `llama-perplexity --kl-divergence`, 64 chunks of 512 tokens (16384
+scored positions) of documentation prose from this repository, 512-row batches, flash attention, reference = the
+ordinary path. The rounding counters of every arm equal the number of products (6656 up/gate, 3328 down, 16640
+attention). Branch glimmer/tic4-quality, parser `scripts/glimmer-act-fq/parse-arms.py`.
+
+| Arm | Mean KL | Same top token |
+|---|---:|---:|
+| reference repeated | 0.000000 | 100.000% |
+| deterministic attribute off, no rounding | 0.000021 | 99.877% |
+| scale per 256: up and gate | 0.000466 | 98.891% |
+| scale per 256: down | 0.000740 | 98.719% |
+| scale per 256: whole FFN | 0.001112 | 98.229% |
+| scale per 256: FFN and attention | 0.002431 | 97.531% |
+| scale per 32: up and gate | 0.000171 | 99.363% |
+| scale per 32: down | 0.000220 | 99.412% |
+| scale per 32: whole FFN | 0.000314 | 99.173% |
+| scale per 32: FFN and attention | 0.000570 | 98.848% |
+| control, 6 bits per 256: whole FFN | 0.013717 | 93.805% |
+
+- The perplexity ratios are no use at this size: the reference repeated already gives 1.00089, because the stored
+  reference is rounded to 16 bits. Against that, the whole FFN is +0.07% (per 256) and -0.02% (per 32), within the error.
+- The control is 12 times worse than the 8-bit arm, so the test sees damage.
+- One scale per 256 is the rule of the CPU backend, one per 32 is the rule decode uses on this card. Per 32 is 3.5 times
+  closer to the reference but needs one float scale per group and row in the kernel.
+- One text, one model, start position 0. A production switch needs a second text with long context as well.
+
+### 76. Int8 FFN kernel trial (2sde, design and screen)
+
+The isolated kernel pair, its instruction budget, the predicted time at 2231 and 2800 MHz (87 and 69 ms with full
+overlap, 126 and 100 ms with a half-rate integer multiply-add, 169 and 135 ms without co-issue) and the reason the
+one-scale-per-32 arm is left out (about 31 ALU per int8 dpas, about 160 ms at 2231 MHz even with perfect overlap) are in
+`tools/sycl-kernel-bench/kernels/glimmer-pp/README.md`, section "Int8 trial". The measured result goes below when the
+lead has run the arms.
+
+**Measured (B70, one process, three interleaved rounds, guard VALID, no kernel faults; log int8-r1.log).** The
+kernel is right and it is not faster.
+- *Correct.* Quantizer, joint and down stay inside the per-element budget on layers 0, 25 and 50 (110,568 samples, none
+  over). The wrong-scale control is caught in every detectable sample. Over all 51 FFNs the down output differs from the
+  FP16 product by 1.15e-2 relative L2.
+- *Time for the 51 FFNs, ms:*
+
+| Arm | Round 1 | Round 2 | Round 3 | Mean clock, MHz |
+|---|---:|---:|---:|---|
+| FP16 control | 179.54 | 179.94 | 179.37 | 2225 to 2233 |
+| int8, one scale step per group | 175.69 | 192.37 | 175.26 | 2080 to 2342 |
+| the same without the loop's memory loads (upper bound) | 127.22 | 135.70 | 127.31 | 2118 to 2282 |
+
+- *Why.* The arm without loads already misses the 110 ms screen, so operand supply is not the first limit. The hot loop
+  has 68 systolic steps and 1009 ordinary instructions (742 without loads). The systolic work halved and the scale step
+  took its place. The scenario "half-rate multiply-add" (126 ms) is the one the control arm matches.
+
+### 77. Fold the group scales into the weights (47dv, next variant)
+
+Expand each Q4_K block of 256 weights to int8 with **one** scale per block and output column, instead of applying 8
+group scales and 8 minima to partial sums. Then
+
+    sum over K 256 = d_a * d_w * Σ_k (w8_k * a8_k)
+
+is a chain of 8 systolic steps in int32 with nothing between them (at most 256 x 127 x 127, below 2^23), one conversion
+and one multiply-add per block, and no minimum part. The instructions that filled the loop of §76 are gone. The expanded
+weights are half the size of today's FP16 ones, so the shared-memory traffic halves too. The expansion itself must also
+find each block's largest weight: from the 8 scales and minima alone (the ends of each group's range), a bound that does
+not need the 256 weights.
+
+*Cost in accuracy, on the real weights* (512 rows each of gate, up and down in layers 0, 25 and 50): the extra rounding
+is 0.71 to 0.77% of the weights' rms. Q4_K's own rounding, taken from its step size, is 11.1 to 12.0%. These use the
+true largest weight of each block; the bound from the group ends is a little coarser.
+
+*Order of work.* The same two questions as in §75: the answers with rounded weights added to the rounded activations
+(fake quantization, no kernel), and the isolated train against the exact control, screen 110 ms.

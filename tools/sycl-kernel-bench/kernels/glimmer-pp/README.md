@@ -450,3 +450,129 @@ the five unchanged controls and, in each variant, exactly one block load to the
 null register with every other send, DPAS and barrier count equal to its control.
 The `project` template gained a parameter; the control device text did not change.
 No speed has been measured. Section 36 lost time with *activation* prefetch.
+
+## Int8 trial: Q4_K x 8-bit activations (2sde)
+
+`int8-ffn.cpp` is an isolated kernel pair for the 51 FFNs of the replay: the same operands as the FP16 control
+(512 rows, raw AOS Q4_K weights, joint K 6656 N 19968 with SwiGLU to half, down K 19968 N 6656) but the activation is
+quantised to int8 (one scale per 256 columns, the Q8_K rule) and every K32 group is one integer systolic step. It is
+not a backend path and not in `libexperiment.so` (`check-isa.py` pins that library's five sections). Plan section 75
+gives the arithmetic; this section is the design note written before any timing.
+
+### Kernel, in one paragraph
+
+32 threads per work-group own 512 rows (16 rows each, TM 2 x 8); a joint work-group covers 16 outputs of gate and up
+(TJ 2), a down work-group 32. Threads 0..15 stage the weight payload to SLM (the nibbles centred to q - 8, so they fit
+int8), threads 16..31 decode the 12 scale bytes and the d/dmin pair of each block. Per K32 group: one int8 dpas
+(`P`, int32), then `accI += P * sc` (one integer multiply-add per output element and group). Per K256 block:
+`accF += float(accI) * (d * da)` with `da` the activation scale of the block. After each odd block one FP16 K16 dpas
+adds the minimum term: A is `g = da * Σ32 q` (half, K/32 columns), B is `8 * d * sc - dmin * mn` per group, so the
+centring offset and the minimum fold into one small product over K/32. The result is exact in the integer part (the
+sum over 8 groups of sc * P stays below 2^25); the only roundings are the float accumulation per block and the half
+operands of the minimum term. Mode `reg` replaces every weight, header and SLM feed with registers (no loads, no
+barriers; wrong results; timing only, an upper bound). Mode `neg` adds 7 to one scale (block 0, group 3) in the
+integer path only: the negative control of the accuracy check.
+
+### Instruction budget per K32 step (measured on the device text)
+
+`check-int8-isa.py` reads the dumped GEN assembly of the joint kernel and counts the hot loop (two K256 blocks = 64
+int8 dpas + 4 FP16 dpas = 68 dpas; no spill message, 256 GRF, no scratch in all six Gemm variants):
+
+| variant | ALU per 68 dpas | per dpas | send | sync |
+|---|---|---|---|---|
+| full | 1009 (mad 514, mov 243, mul 151) | 14.8 (15.8 per int8 dpas) | 73 | 57 |
+| reg  | 742 | 10.9 (11.6 per int8 dpas) | 11 | 0 |
+
+### Predicted time, before measuring
+
+Model per execution unit: an int8 or FP16 K16 dpas of this shape is 4096 multiply-accumulates at 256 per clock = 16
+cycles; a SIMD16 ALU instruction is one cycle. Systolic floor for the 51 FFNs: 51 x 832 core-panels x 4096 cycles
+= 77.9 ms at 2231 MHz, 62.1 ms at 2800 MHz; plus the 4 FP16 dpas per 64 (6.25 %): 82.8 / 66.0 ms.
+
+| scenario | what it assumes | 2231 MHz | 2800 MHz |
+|---|---|---|---|
+| a | ALU fully overlaps the systolic pipe, int32 mad full rate | about 87 ms | about 69 ms |
+| c | int32 mad at half rate (7.6 extra cycles per dpas), overlapped | about 126 ms | about 100 ms |
+| b | no ALU/XMX co-issue (16 + 16.75 cycles per dpas) | about 169 ms | about 135 ms |
+
+Plus the quantiser and requantiser (about 40 MB moved per FFN, 3 to 4 ms over 51 FFNs, measured as part of the timed
+four-launch train). The 110 ms screen is therefore not excluded by the budget (a and c fit, b does not at either
+clock), and it is not guaranteed. The unknowns that decide it: the int32 multiply-add rate, co-issue between the
+four threads of an execution unit, and the L1/L2 feed. The `int8-reg` arm separates the first two from the feed. The
+card also does not hold 2800 MHz with real operands (about 2231 to 2440 measured earlier), so the 2231 column is the
+one to read.
+
+### One scale per 32 columns (the second arm the lead offered): left out
+
+Plan section 75 measured the whole-FFN quality: one scale per 256 gives mean KL 0.0011 and 98.2 % same top token, one
+scale per 32 gives 0.0003 and 99.2 %; both acceptable, so scale per 256 is the main arm. With one scale per 32 the
+integer accumulation across groups is no longer possible: each group result needs its own conversion and multiply by
+the group's activation scale, `cvt + mul + mad` per output element and group (3 SIMD16 ops x 8 rows = about 24 per
+dpas) instead of the single integer mad (8 per dpas). That is about 31 ALU per int8 dpas against 15.8 here, about
+twice the ALU-bound time. Even with perfect overlap and a full-rate multiply-add it is ALU-bound at about 31 cycles
+per 16-cycle dpas, about 160 ms at 2231 MHz and 128 ms at 2800 MHz, so it does not fit the 110 ms screen in any
+scenario above; the arm is not built.
+
+### Building and running
+
+```sh
+src=tools/sycl-kernel-bench/kernels/glimmer-pp
+source /opt/intel/oneapi/setvars.sh --force
+# host reference check (no device): the reference against ggml's own Q4_K x Q8_K dot, the device emulation and the
+# wrong-scale control; needs a built libggml-base.so (BIN) and two ggml sources compiled as plain C
+mkdir -p "$D/q"
+cc -O2 -std=gnu11 -c ggml/src/ggml-cpu/quants.c -Iggml/src -Iggml/include -Iggml/src/ggml-cpu -o "$D/q/quants.o"
+cc -O2 -std=gnu11 -c ggml/src/ggml-quants.c -Iggml/src -Iggml/include -o "$D/q/ggml-quants.o"
+g++ -std=c++17 -O2 -Wall -I"$src" "$src/int8-ref-check.cpp" "$D/q/quants.o" "$D/q/ggml-quants.o" \
+    -L"$BIN" -lggml-base -Wl,-rpath,"$BIN" -o "$D/int8-ref-check" && "$D/int8-ref-check"
+# the kernel library, same flags as libexperiment.so
+TMPDIR="$D" icpx -std=c++17 -O3 -fp-model=precise -fPIC -shared -fsycl -fsycl-targets=spir64_gen \
+    -Xsycl-target-backend '-device bmg-g31 -options "-ze-opt-enable-auto-large-GRF-mode"' \
+    -Iggml/src/ggml-sycl -I"$src" "$src/int8-ffn.cpp" -o "$D/libint8ffn.so"
+python3 "$src/check-spill.py" "$D/libint8ffn.so" 'int8|Gemm|Quantize'   # 256 GRF, no scratch
+python3 "$src/check-int8-isa.py" "$D/libint8ffn.so"                      # the table above, 0 spill messages
+# replay is linked with both libraries
+TMPDIR="$D" icpx -std=c++17 -O3 -fsycl -Iggml/src/ggml-sycl -I"$src" "$src/replay.cpp" \
+    "$D/libexperiment.so" "$D/libint8ffn.so" -Wl,-rpath,"$D" -o "$D/replay"
+```
+
+`check-int8-isa.py` needs pyelftools and the Intel GPU disassembler (`iga64`) from the oneAPI environment.
+
+`replay --int8 F M [--rounds n]` (device mode, the lead's GPU protocol; default 3 rounds) runs these phases in
+order; a failed check sets the exit code and the later phases still run, except that a control parity failure ends
+the run:
+
+1. Control parity: the FP16 train on the 51 FFNs must still equal the fixture bit for bit (exit 3 if not).
+2. Quantiser check on layers 0, 25 and 50, both shapes (the norm output K 6656 and the captured SwiGLU K 19968): the
+   device `q`, `d` and `g` against the host Q8_K rule. Ties of `rne` that fall on the other side are counted
+   (`tie_flips`) and are not errors; any other difference is.
+3. Joint and down against the host reference (`int8-ref.hpp`) on the same three layers, at a sampled grid plus the
+   edge and spot columns. Each sample has two budgets: the exact one (the reference with exact arithmetic, plus the
+   documented roundings: float accumulation per block, half operands of the minimum term, the half result, 2^-18 for
+   the fast exp2 and reciprocal of SwiGLU) and the emulation one (the reference that rounds the way the kernel does).
+   The tolerance is therefore a bound derived per element, not a global epsilon. `MODE_NEG` (one scale of block 0
+   group 3 changed by 7) is the negative control: every sample where the emulated wrong scale moves the value by
+   more than four emulation budgets must leave the emulation budget on the device (at least 20 such samples are
+   required) and every wrong-scale output must stay inside the budget of the wrong-scale emulation; otherwise exit 3.
+   The difference from the FP16 control on the same layer is printed as relative L2 and max |diff|.
+4. Timing, interleaved, `rounds` rounds of three trains in an alternating order: `joint` (the FP16 control, 2 events
+   per FFN), `int8` (4 events per FFN: quantiser, joint, quantiser, down) and `int8-reg` (the upper bound; its results
+   are wrong by construction and are not compared). The train verdict is the replay's own (gaps and inner time under
+   5 %, quantiser events at least 2 us, GEMM events at least 0.5 ms). After every `int8` train the whole-FFN output of
+   all 51 layers is compared with the control (`half_rel_l2`, `down_rel_l2` on every row; sanity limits 0.05 for the
+   SwiGLU half and 0.10 for the down output, exit 3 above them or on a non-finite value).
+
+Exit codes as the replay above: 0 pass, 1 refused, 2 error, 3 mismatch (or a control parity, quantiser, sanity limit
+or negative control failure), 77 fixture or GGUF missing. This session ran only the host side: `--self-test` and the
+fixture-missing refusal; the device path has not run.
+
+GPU run list (lead, one run, no repeat):
+
+```sh
+GLIMMER_R0NK=guarded GLIMMER_FREQ_DIR=<dir> ONEAPI_DEVICE_SELECTOR=level_zero:0 "$D/replay" --int8 "$F" "$M" --rounds 3
+```
+
+### Open follow-ups
+
+4-bit dense systolic (u4/s4 dpas) would halve the weight feed and the centring; a 7-bit activation variant was
+rejected for accuracy.
