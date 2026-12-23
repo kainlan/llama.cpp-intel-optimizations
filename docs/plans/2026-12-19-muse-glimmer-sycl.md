@@ -2947,3 +2947,29 @@ int8 x int8 systolic products. The rule for this path is therefore a measured qu
 2. *Speed, no model (2sde).* An isolated kernel for the 512 x 64 x K tile on real operands: J and D trains as in §59,
    against the exact control in the same process. A screen of 110 ms for the 51 FFNs is needed to be worth integrating.
 3. Only if both hold: a production package behind an opt-in switch, then the decision on the default.
+
+**Step 1 measured: answer quality (tic4, B70 Q4).** `llama-perplexity --kl-divergence`, 64 chunks of 512 tokens (16384
+scored positions) of documentation prose from this repository, 512-row batches, flash attention, reference = the
+ordinary path. The rounding counters of every arm equal the number of products (6656 up/gate, 3328 down, 16640
+attention). Branch glimmer/tic4-quality, parser `scripts/glimmer-act-fq/parse-arms.py`.
+
+| Arm | Mean KL | Same top token |
+|---|---:|---:|
+| reference repeated | 0.000000 | 100.000% |
+| deterministic attribute off, no rounding | 0.000021 | 99.877% |
+| scale per 256: up and gate | 0.000466 | 98.891% |
+| scale per 256: down | 0.000740 | 98.719% |
+| scale per 256: whole FFN | 0.001112 | 98.229% |
+| scale per 256: FFN and attention | 0.002431 | 97.531% |
+| scale per 32: up and gate | 0.000171 | 99.363% |
+| scale per 32: down | 0.000220 | 99.412% |
+| scale per 32: whole FFN | 0.000314 | 99.173% |
+| scale per 32: FFN and attention | 0.000570 | 98.848% |
+| control, 6 bits per 256: whole FFN | 0.013717 | 93.805% |
+
+- The perplexity ratios are no use at this size: the reference repeated already gives 1.00089, because the stored
+  reference is rounded to 16 bits. Against that, the whole FFN is +0.07% (per 256) and -0.02% (per 32), within the error.
+- The control is 12 times worse than the 8-bit arm, so the test sees damage.
+- One scale per 256 is the rule of the CPU backend, one per 32 is the rule decode uses on this card. Per 32 is 3.5 times
+  closer to the reference but needs one float scale per group and row in the kernel.
+- One text, one model, start position 0. A production switch needs a second text with long context as well.
