@@ -2541,6 +2541,34 @@ set_tests_properties(sycl-dsv4-hc-kernels PROPERTIES
     TIMEOUT 300
 )
 
+# llama.cpp-f04t: the linear kernel ggml_sycl_op_unary uses for a contiguous src and dst gives the same bits as the
+# strided generic kernel, for every op that goes through it, F32 and F16. The kernels and functors are header-only
+# (unary-op-kernels.hpp), so the test compiles the SAME code element_wise.cpp launches. It allocates a few MB of USM on
+# one device and loads no model; no ggml library is linked. Pinned to the B50 like the other device tests here; exit 77
+# (ctest SKIP) when no GPU is visible. `test-sycl-unary-contiguous --timing` is the manual A/B, not a ctest.
+add_executable(test-sycl-unary-contiguous
+    tests/test-unary-contiguous.cpp
+)
+target_include_directories(test-sycl-unary-contiguous PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+target_compile_options(test-sycl-unary-contiguous PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+target_link_options(test-sycl-unary-contiguous PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-unary-contiguous PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+set_target_properties(test-sycl-unary-contiguous PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME sycl-unary-contiguous COMMAND test-sycl-unary-contiguous)
+set_tests_properties(sycl-unary-contiguous PROPERTIES
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    SKIP_RETURN_CODE 77
+    LABELS "sycl;elementwise;device"
+    TIMEOUT 600
+)
+
 # llama.cpp-3aos: per-layer KV sizing (placement_kv_info::kv_bytes_for_layer(),
 # placement_plan::kv_size_for_layer()) -- Gemma 4 E4B's heterogeneous SWA/
 # full/shared-KV layers and n_seq_max scaling for --parallel > 1. Same shape
