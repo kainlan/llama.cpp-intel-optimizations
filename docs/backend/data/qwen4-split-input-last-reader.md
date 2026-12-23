@@ -6,7 +6,7 @@ marked **code** (read from source at the file:line given), **archive** (seen in
 `.codescout/measurements/q4r-c1-join-8d264ae8b0.json` keeps `last_use_ns`, `producer_completion_ns` and
 `device_ns` null: the archive has no stamp of the last read or of the producer's completion, so those stay
 UNKNOWN. Wall figures are upper bounds from the C1 comments (`llama.cpp-9u0w` c-gx1q, c-j0rg), trace overhead
-included, never savings.
+included, never savings. Line numbers are those of `ad5cbb6e10`.
 
 ## How the scheduler makes and guards a copy
 
@@ -69,7 +69,28 @@ Wall figures are upper bounds (trace overhead included), not savings. Prompt sha
 | `indexer_pool_k_new` | needs an event | Same shape: SYCL producer, CPU scatter, single reader. | 96.7 ms |
 | `kq_mask_qsa` | needs an event | Same shape into the CPU attention. | 81.3 ms |
 | k-pool member views (4 x 512 B) | **elision possible in principle** | One CPU source, four read-once views of one dense buffer. The packed path (`qwen4_pack_kpool`, `count <= 129`) sends one transfer in place of four; the archive shows four, so it was not on. Removing the transfer itself needs an addressable CPU buffer for the device, which placement forbids (no GPU reads of host memory). | 344.6 ms |
-| `indexer_k`, `attn_pregate` | **leave alone** (host-to-device, large) | Real bytes (229,376 B and 16,384 B) from a CPU producer; the cost is the transfer, not a redundant wait. | 131.3 and 100.6 ms |
+| `indexer_k`, `attn_pregate` | **leave alone** until the per-edge host cost is priced | Real bytes (229,376 or 262,144 B, and 16,384 B) from a CPU producer, so there is no producer event to wait for. The time is mostly neither a recorded wait nor explained by the bytes, see below. | 131.3 and 100.6 ms |
+
+## What an event could reach, and what it could not
+
+Host edge time of the traced decode (**archive**, 127 steps, 16,764 edges, 7,424.4 ms of decode):
+
+| Part | ms | Share of the edges | Share of decode |
+| --- | --- | --- | --- |
+| All edges | 1,249.9 | 100% | 16.8% |
+| Inside any recorded wait | 424.8 | 34.0% | 5.7% |
+| of which `copy_src`, the wait for the producer | 198.7 | 15.9% | 2.7% |
+| Outside every recorded wait | 825.1 | 66.0% | 11.1% |
+
+The time per edge hardly follows the bytes: 104.5 us for 4 B (`inp_tokens`), 67.8 for 512 B (k-pool view), 79.2 for
+16,384 B (`attn_pregate`), 104.4 for 262,144 B (`indexer_k`). About 49 us per edge lies outside every recorded wait.
+This run had `GGML_SYCL_MOE_IDS_COPY_TRACE=5`, which prints several lines per edge, so an unknown part of it is the
+trace itself. Consequences for C2:
+
+- Replacing the producer wait with an event can reach at most the 198.7 ms of `copy_src`, and only where the CPU split
+  has other work to do in the meantime.
+- Fewer edges removes the fixed cost as well. That favours packing the k-pool views (three of four edges).
+- Price the fixed cost per edge without the per-edge trace before changing any wait.
 
 Held back from every row: `last_use_ns`, `producer_completion_ns` (UNKNOWN), and any claim about the DMA cost
 (`copy_src` is host time inside the wait, not DMA time).
