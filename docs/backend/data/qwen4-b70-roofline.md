@@ -524,6 +524,11 @@ at that prediction, mean 0.03, growing to about 1.1 and 0.13). Host evidence, `t
   value of a pooled key decides nothing: a NaN key scores 0 (the ReLU of the indexer), only the mask drops a pool. No
   pooled key, however wrong, can change the logits of these steps on the host tier layers. The logits changed through
   something the re-plan moved, not through the packed data.
+- `LLAMA_QWEN4_KPOOL_CPU=1` (`llama.cpp-26ub`, opt-in, off by default, not yet run on the device): on a layer whose key cache is
+  host data, the cont, the three adds and the scale of the k-pool mean run on the CPU backend, so the scheduler copies
+  one mean (128 x pools floats) instead of four strided views. Same nodes at every pool count: no decode re-plan.
+  It wins over `LLAMA_QWEN4_PACK_KPOOL=1` on those layers; a device-KV layer ignores it. The host test pins the nine
+  copies a layer against twelve and the bytes of the chain against the plain one; the logits are for the lead to run.
 - `LLAMA_QWEN4_PACK_KPOOL=2` is the probe: the plain reduction plus the dense copy that nothing reads. It re-plans like
   the packed graph (the host test pins this) and has the plain bytes on the host.
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ggml-backend.h"
 #include "ggml.h"
 
 // Whether the packed graph copies the gathered keys to one dense tensor before slicing them. Bound to one 512-token
@@ -35,4 +36,43 @@ static inline ggml_tensor * qwen4_kpool_mean(ggml_context * ctx, ggml_tensor * r
         sum                 = sum ? ggml_add(ctx, sum, slice) : ggml_cont(ctx, slice);
     }
     return ggml_scale(ctx, sum, 1.0f / (float) kpool);
+}
+
+// Whether the rows a gather reads sit in host memory: the buffer of the cache tensor the get_rows reads decides, as
+// the placement of the attention does, not the environment, a layer number or a context size. A cache tensor without
+// a buffer (a graph that is only measured) is not host data.
+static inline bool qwen4_kpool_rows_on_host(const ggml_tensor * rows) {
+    if (rows == nullptr || rows->op != GGML_OP_GET_ROWS || rows->src[0] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * cache = rows->src[0]->view_src ? rows->src[0]->view_src : rows->src[0];
+    return cache->buffer != nullptr && ggml_backend_buffer_is_host(cache->buffer);
+}
+
+// The k-pool reduction of one layer: qwen4_kpool_mean, and with `cpu` set on a layer whose gathered rows are host data
+// (LLAMA_QWEN4_KPOOL_CPU=1) the five ops of the reduction handed to `pin`, which places them on the CPU backend. The
+// nodes are the same whether or not they are pinned and whatever the pool count, so the graph never re-plans. A layer
+// whose rows are not host data gets the graph of `pack` alone. The pin wins over the packing: rows that are already
+// on the CPU gain nothing from a dense copy on the device.
+template <class Pin>
+static inline ggml_tensor * qwen4_kpool_reduce(ggml_context * ctx,
+                                               ggml_tensor *  rows,
+                                               int64_t        kpool,
+                                               bool           pack,
+                                               bool           cpu,
+                                               Pin &&         pin) {
+    const bool    pinned = cpu && qwen4_kpool_rows_on_host(rows);
+    ggml_tensor * mean   = qwen4_kpool_mean(ctx, rows, kpool, pack && !pinned);
+    if (pinned) {
+        // scale, the additions from the last to the first, then the cont of the first slice
+        GGML_ASSERT(mean->op == GGML_OP_SCALE);
+        pin(mean);
+        ggml_tensor * t = mean->src[0];
+        for (; t->op == GGML_OP_ADD; t = t->src[0]) {
+            pin(t);
+        }
+        GGML_ASSERT(t->op == GGML_OP_CONT);
+        pin(t);
+    }
+    return mean;
 }
