@@ -189,6 +189,76 @@ device span. The host queries events after ordinary logits readback.
 These instrumented batches include cold costs and different KV
 lengths; they do not replace the unprofiled PP512 benchmark.
 
+## Model-free replay of the 51 real FFNs (fvwu)
+
+`replay.cpp` rebuilds the dependent train of sections 42 and 59 without a model:
+51 layers of real norm, SwiGLU and down data (the section 42 fixture `F`, one
+file of 51 × 11 × 512 × 6656 FP32, 7,647,264,768 bytes, SHA256
+`5b8bf064c501878dc2e77c18981e519d56b99cd5a57090939cc640c98b0ee4bf`) and the 153
+raw Q4_K weights read from the pinned GGUF `M`
+(`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`). It calls the committed
+`glimmer_joint_swiglu` and `glimmer_project` from `libexperiment.so` through
+`experiment.hpp`; the pinned device text is unchanged. The fixture is streamed
+one layer at a time; only the expected half and down outputs (1.7 GB) stay in host memory.
+`replay-offsets.inc` holds the pinned absolute offsets of each layer's `ffn_up`,
+`ffn_gate` and `ffn_down` tensors.
+
+```sh
+src=tools/sycl-kernel-bench/kernels/glimmer-pp
+F=<repo>/.codescout/scratch/llama.cpp-5umx-logs/realCapture70.bin.ffn   # read only, never copy
+M=/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
+source /opt/intel/oneapi/setvars.sh --force
+# libexperiment.so as in the offline checks above, then:
+TMPDIR="$D" icpx -std=c++17 -O3 -fsycl -Iggml/src/ggml-sycl -I"$src" "$src/replay.cpp" \
+    "$D/libexperiment.so" -Wl,-rpath,"$D" -o "$D/replay"
+"$D/replay" --self-test "$D/selftest"     # host only: synthetic refusals, D an empty directory
+"$D/replay" --check-fixture "$F" "$M"     # host only, no SYCL queue
+```
+
+`--check-fixture` checks the file size and SHA256, then reads tensor names,
+shapes, type (Q4_K), extents and data offsets out of the GGUF metadata and compares
+them with the pins. It refuses a wrong size, hash, name, shape, type or offset, and a
+tensor that ends beyond the file. Exit codes: 0 pass, **77 fixture or GGUF missing
+(not a pass)**, 1 refused, 2 error, 3 wrong bits, 4 negative control matched, 5 usage.
+
+Device modes need the lead's GPU protocol (GPU.lock, host-backing guard,
+`ONEAPI_DEVICE_SELECTOR=level_zero:0`, `GLIMMER_R0NK=guarded`; the library
+refuses any other device or driver). Each runs `--check-fixture` first.
+
+- `--parity [--arms a,b]`: 24 warm FFNs, poison every output and guard, then the 51
+  dependent FFNs on one in-order queue. Every half input to down and every down
+  output must match the fixture bit for bit, the 128-element guards must stay
+  poison and the F32 SwiGLU storage (`mid`) must stay untouched. It also audits
+  the float to half expansion of every norm and SwiGLU value against an independent
+  software conversion and the Q4_K scales of the first up and down weights.
+- `--parity-negative`: the same run on a build whose K cuts are removed. It must
+  differ in both half inputs and down outputs, else exit 4. Build it from the same
+  sources with the cuts forced off (`check-isa.py` rejects this library: the joint
+  section changes, which is the point):
+
+  ```sh
+  TMPDIR="$D" icpx -std=c++17 -O3 -fp-model=precise -fPIC -shared -fsycl \
+      -fsycl-targets=spir64_gen -Xsycl-target-backend \
+      '-device bmg-g31 -options "-ze-opt-enable-auto-large-GRF-mode"' \
+      -Iggml/src/ggml-sycl -include "$PWD/$src/replay-nocut.hpp" \
+      "$src/glimmer-pp.cpp" -o "$D/libnocut.so"
+  TMPDIR="$D" icpx -std=c++17 -O3 -fsycl -Iggml/src/ggml-sycl -I"$src" "$src/replay.cpp" \
+      "$D/libnocut.so" -Wl,-rpath,"$D" -o "$D/replay-nocut"
+  ```
+
+- `--time [--arms a,b] [--rounds n]`: first one verified (untimed) control-parity
+  train per arm, then timed rounds (default 1; 2 when several arms) that each warm 24 FFNs,
+  poison, run the train with a frequency sampler and verify again. Odd rounds run
+  the arms in reverse order. It needs `GLIMMER_FREQ_DIR` (the i915/xe `gt` frequency
+  directory with `max_freq`, `act_freq` and `throttle/status`). One line per round:
+  `ns` is first start to last end of the 102 ordered events, including gaps, `joint`,
+  `down` and `gap` are their sums in ns, `host` is the submit-to-wait wall time and
+  `samples`/`sum_mhz`/`flags` are the interior frequency samples. Events that overlap
+  or run out of order, fewer than 32 samples or any wrong bit fail the run.
+
+Arms are rows of `ARMS` in `replay.cpp`: a function that submits one FFN for a
+`Job` (joint or equivalent, then down into `b.down`) and returns its two events.
+`joint` is the control. A new variant adds one row; the harness, parity and timing stay.
 ## Optional node trace and warm repeats (section 71)
 
 Apply `trace.patch` after `graph.patch` in the same disposable checkout, for a
