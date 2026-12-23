@@ -12,7 +12,9 @@
 //    k_reps_hi repetitions, the slope of the host wall time), interleaved in a rotating order per trial. A plain
 //    device copy of the same bytes and a read-only pass over the quants are timed the same way as the ceiling.
 // 3. Verdict, fixed before any run: a variant wins if its time is at most 85% of the reference's on every timing
-//    shape. The best such variant (lowest worst-case ratio) is named; if none wins the verdict is keep.
+//    shape. The best such variant (lowest worst-case ratio) is named; if none wins the verdict is keep. The run
+//    fails if the variant production launches does not win: parity alone cannot tell a dispatch that always runs the
+//    reference.
 #pragma once
 
 namespace dequant_variants {
@@ -299,6 +301,12 @@ bool bench_dequant_variants(ggml_sycl::unified_cache & cache, Alloc alloc_dev, U
     } else {
         std::fprintf(stderr, "VERDICT: keep (no variant is at most %.2f of the reference on every shape); production constant is %s; %.1f s\n",
                      k_win_ratio, ggml_sycl::q8_soa_variant_shape_of(ggml_sycl::k_q8_soa_dequant_variant).name, elapsed);
+    }
+    const int prod = static_cast<int>(ggml_sycl::k_q8_soa_dequant_variant);
+    if (prod != 0 &&
+        (ratio[prod].size() != n_timed || *std::max_element(ratio[prod].begin(), ratio[prod].end()) > k_win_ratio)) {
+        std::fprintf(stderr, "FAIL: the production kernel is not faster than the reference on every shape\n");
+        return false;
     }
     return true;
 }

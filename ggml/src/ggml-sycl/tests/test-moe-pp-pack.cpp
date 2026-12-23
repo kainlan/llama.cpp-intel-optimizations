@@ -1306,6 +1306,9 @@ static void test_dequant_q8_soa_variant_plan() {
         check(q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 1 << 20, both), "aligned launch refused");
         check(q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 96, both), "a launch shorter than a step refused");
         check(!q8_soa_dequant_variant_usable(variant, shifted, 3, dst, 1 << 20, both), "a source 2 bytes off accepted");
+        check(!q8_soa_dequant_variant_usable(variant, shifted + 1, 1, dst, 1 << 20, both),
+              "a first source off accepted");
+        check(!q8_soa_dequant_variant_usable(variant, shifted, 2, dst, 1 << 20, both), "a last source off accepted");
         check(!q8_soa_dequant_variant_usable(variant, aligned, 3, static_cast<const char *>(dst) + 2, 1 << 20, both),
               "a destination 2 bytes off accepted");
         check(!q8_soa_dequant_variant_usable(variant, aligned, 3, static_cast<const char *>(dst) + 8, 1 << 20, both),
@@ -1316,6 +1319,7 @@ static void test_dequant_q8_soa_variant_plan() {
         check(!q8_soa_dequant_variant_usable(variant, aligned, 3, nullptr, 1 << 20, both), "a null destination accepted");
         check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 0, both), "an empty expert accepted");
         check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 40, both), "a partial block accepted");
+        check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 48, both), "a block and a half accepted");
         const int      sg   = ggml_sycl::q8_soa_variant_shape_of(variant).sub_group;
         const uint32_t only = sg == 16 ? q8_soa_sub_group_bit(32) : q8_soa_sub_group_bit(16);
         check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 1 << 20, only),
