@@ -55,13 +55,13 @@ struct refusing_buft {
     ggml_backend_buffer_type_t inner = nullptr;
     ggml_backend_buffer_type   self  = {};
 
-    bool    armed      = false;  // while armed the requests are counted, and refused from refuse_at on
-    int64_t refuse_at  = -1;  // refuse every request from this index on, among those made while armed; -1 refuses none
-    int     n_requests = 0;   // requests made while armed
-    int     n_refused  = 0;
-    int     n_requests_all = 0;  // requests ever, armed or not (the on-path control)
+    bool    armed          = false;  // while armed the requests are counted, and refused from refuse_at on
+    int64_t refuse_at      = -1;     // refuse every armed request from this index on; -1 refuses none
+    int     n_requests     = 0;      // requests made while armed
+    int     n_refused      = 0;
+    int     n_requests_all = 0;      // requests ever, armed or not (the on-path control)
 
-    bool pad_inputs = false;  // add input_pad bytes to each graph input; set by arm, cleared per fixture
+    bool pad_inputs = false;         // add input_pad bytes to each graph input; set by arm, cleared per fixture
 
     void arm(int64_t refuse_index) {
         armed      = true;
