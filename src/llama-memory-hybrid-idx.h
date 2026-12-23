@@ -101,6 +101,9 @@ public:
     // (seq_cp in a unified cache, tokens of several sequences) each list the shared pools: then it is per sequence.
     uint32_t kpool_n_max() const;
 
+    // The same bound for a reserve over n_streams streams of the cache's own, 1 <= n_streams <= n_stream.
+    uint32_t kpool_n_max(uint32_t n_streams) const;
+
     // Set when kpool_n_max() grew: the context must reserve its worst-case graph again.
     bool kpool_reserve_stale() const { return kpool_stale; }
     void kpool_reserve_done() { kpool_stale = false; }
@@ -247,6 +250,7 @@ private:
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;
     kpool_state kpool_build_sizes() const;
+    void kpool_init_reserve(uint32_t n_streams);
     void kpool_build_state(const llama_ubatch & ubatch);
     const kpool_state & kpool_cur() const;
 

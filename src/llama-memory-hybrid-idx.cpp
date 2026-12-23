@@ -477,10 +477,16 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
 }
 
 uint32_t llama_memory_hybrid_idx::kpool_n_max() const {
+    return kpool_n_max(mem_idx->get_n_stream());
+}
+
+uint32_t llama_memory_hybrid_idx::kpool_n_max(uint32_t n_streams) const {
+    GGML_ASSERT(n_streams >= 1 && n_streams <= mem_idx->get_n_stream());
+
     const uint64_t n_pool_stream = mem_idx->get_size() / get_kpool();
     GGML_ASSERT(n_pool_stream * mem_idx->get_n_seq_max() <= UINT32_MAX - 64);
 
-    return (uint32_t) (n_pool_stream * (kpool_shared ? mem_idx->get_n_seq_max() : mem_idx->get_n_stream()));
+    return (uint32_t) (n_pool_stream * (kpool_shared ? mem_idx->get_n_seq_max() : n_streams));
 }
 
 bool llama_memory_hybrid_idx::kpool_shared_update(const std::vector<llama_ubatch> & ubatches) {
@@ -544,16 +550,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         std::vector<uint32_t>() : std::vector<uint32_t>{ mem->get_mem_idx()->get_n_stream() }),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
         new llama_kv_cache_context(mem->get_mem_idx())) {
-    if (kpool_track()) {
-        mem->kpool_layout_update();
-        auto st = kpool_build_sizes();
-        st.n_pool_real = std::max(st.n_pool_real, mem->kpool_n_max());
-        st.n_pool_ub   = st.n_pool_real;
-        st.n_new   = st.n_pool_real;
-        st.n_new_g = std::max(st.n_new, 1u);
-        kpool_st = std::make_unique<kpool_state>(std::move(st));
-        i_kpool  = 0;
-    }
+    kpool_init_reserve(mem->get_mem_idx() == nullptr ? 0 : mem->get_mem_idx()->get_n_stream());
 }
 
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
@@ -565,7 +562,9 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
     ns_ubatch(mem->get_mem_idx() == nullptr ?
         std::vector<uint32_t>() : std::vector<uint32_t>{ n_streams }),
     ctx_idx(mem->get_mem_idx() == nullptr ? nullptr :
-        new llama_kv_cache_context(mem->get_mem_idx(), n_streams)) {}
+        new llama_kv_cache_context(mem->get_mem_idx(), n_streams)) {
+    kpool_init_reserve(n_streams);
+}
 
 llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
         llama_memory_hybrid_idx * mem,
@@ -644,6 +643,22 @@ llama_memory_status llama_memory_hybrid_idx_context::get_status() const {
     }
 
     return res;
+}
+
+// The pool sizes of a worst-case reserve over n_streams streams, which the graph reads before any ubatch is applied.
+void llama_memory_hybrid_idx_context::kpool_init_reserve(uint32_t n_streams) {
+    if (!kpool_track()) {
+        return;
+    }
+
+    mem->kpool_layout_update();
+    auto st = kpool_build_sizes();
+    st.n_pool_real = std::max(st.n_pool_real, mem->kpool_n_max(n_streams));
+    st.n_pool_ub   = st.n_pool_real;
+    st.n_new   = st.n_pool_real;
+    st.n_new_g = std::max(st.n_new, 1u);
+    kpool_st = std::make_unique<kpool_state>(std::move(st));
+    i_kpool  = 0;
 }
 
 bool llama_memory_hybrid_idx_context::kpool_track() const {
