@@ -2869,3 +2869,30 @@ new new base, complete arm folders, all rc 0, no kernel faults): PP512 76.78 to 
 overlap, 6669 to 6376 ms per 512 tokens); TG not slower (base 8.17 and 7.76, new 8.44 and 8.28; no
 gain claimed, the base runs differ by 5%); long-prompt greedy text identical with both converters.
 Details: comments on llama.cpp-hz8c, logs in `llama.cpp-hz8c-logs/q8-ab2-*.log`.
+
+### 74. Moving the exact prompt path into production (rmfe)
+
+**Correction to §73.** Every arm of §73 ran the diagnostic overlay, base included: its base already used
+the overlay's joint gate/up SwiGLU, down, K/V and Q/gate/O kernels (§45 to §57). The +3.8% is the gain of the four
+hooks over that base. It is not a gain over a normal build, and 1914 t/s is not the speed of a normal build. The
+last measurement of a normal build before this section is §34 (1197.70 PP512, 427.48 ms).
+
+**Rulings for the move.**
+1. *Kernels.* The projection kernels move into their own translation unit in `ggml/src/ggml-sycl/`, compiled with
+   `-fp-model=precise`, and are reached from the ordinary graph walk. No separate library, no `GLIMMER_*` variable,
+   no include from `tools/`. The files under `tools/sycl-kernel-bench/kernels/glimmer-pp/` stay the measurement
+   harness.
+2. *Gate.* Dispatch checks the G31 architecture (`ggml_sycl_q4_g31`), deterministic oneDNN, the shapes, the layout and
+   the buffers. It does not check the driver version or the device name. The cut map only reproduces the order in which
+   oneDNN adds partial sums; with another order the product is still correct and only its rounding differs. A device
+   test compares the bits with oneDNN and names the driver when they part.
+3. *Off switch.* New bits in the existing `GGML_SYCL_FUSION_MASK`: 9 for the prompt projections, 10 for the fused norm.
+   No new environment variable.
+4. *Memory.* No new allocation: the planned src0 and src1 dequantization slots and dead graph buffers, as in §54 to
+   §57. Owners are held until the last event. Anything that does not fit declines before the first submission.
+5. *Other models.* The 128-row attention tiles and the mask staged once are not specific to Glimmer. They stay on for
+   another model only where a run on that card shows the same tokens and no loss of speed.
+6. *Exactness.* The §13 capture must give the same 40 rows, and the run must show that each path was used.
+
+**Packages.** A: attention tiles and mask staged once (`fattn*`). B: projection kernels with the 6-panel Q hint. C:
+fused norm, after B.
