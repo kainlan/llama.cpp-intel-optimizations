@@ -744,9 +744,8 @@ static int test_decode_census() {
     CHECK(!c.periodic_due(200), "eight entries do not reach the periodic block");
     CHECK(c.final_due(), "the closing block is due");
     char buf[512];
-    CHECK(c.format_total(buf, sizeof buf, true) > 0 &&
-              std::strstr(buf, "decode=6 prompt=2 unclassified=2") && std::strstr(buf, "consistent=0") &&
-              std::strstr(buf, "nodes_without_entry=4 entries_without_node=0"),
+    CHECK(c.format_total(buf, sizeof buf, true) > 0 && std::strstr(buf, "decode=6 prompt=2 unclassified=2") &&
+              std::strstr(buf, "consistent=0") && std::strstr(buf, "nodes_without_entry=4 entries_without_node=0"),
           "the totals line carries both phases and the reconciliation");
     CHECK(c.format_row(buf, sizeof buf, 0, MOE_DECODE_CENSUS_HYBRID_CHAINED, true) > 0 &&
               std::strstr(buf, "submit_us=5 wait_us=4 job_block_us=2"),
