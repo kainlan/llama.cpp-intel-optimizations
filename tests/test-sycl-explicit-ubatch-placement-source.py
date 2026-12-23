@@ -321,7 +321,7 @@ ROOM_ZONE_CALL = ("return zone_runtime_reserved_bytes(in.runtime_floor_bytes, "
 # The planner: a named hold on the expert budget, after the KV context room and before the pack's stats (where a
 # second hold term composes); the pack predicate is the budget less the hold; what it moved is the difference between
 # the pack with the hold added back and the real one, as the KV context room counts its cost.
-KV_ROOM = "room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining);"
+KV_ROOM = "room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining, [&]() { return planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope); });"
 HOLD_CALL = "const size_t ubatch_hold_bytes = hold_explicit_ubatch_room(plan, kv_info, remaining);"
 STATS_DECL = "moe_triplet_pack_stats stats;"
 WITHOUT_ROOM = "size_t without_ubatch_room = remaining + ubatch_hold_bytes;"

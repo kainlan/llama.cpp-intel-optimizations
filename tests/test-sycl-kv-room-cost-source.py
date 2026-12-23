@@ -165,7 +165,7 @@ FILL_SIG = ("static void ggml_sycl_inventory_fill_kv_info(ggml_sycl::placement_k
 INTAKE_CALL = "ggml_sycl_inventory_fill_kv_info(g_placement_kv_info, inventory);"
 PARAM_SIG = "static double ggml_sycl_plan_cost_param(const char * name, double def, double max, bool * set = nullptr)"
 
-ROOM_CALL = "room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining);"
+ROOM_CALL = "room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining, [&]() { return planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope); });"
 COPY_CTX = "kv.n_ctx_context = inventory->n_ctx_context;"
 NO_DOUBLE_MAX = "std::numeric_limits<double>::max()"
 
@@ -280,7 +280,8 @@ MOE = "const bool moe = in.n_experts > 0 && in.n_expert_used > 0;"
 P_HIT = "const double p_hit = moe ? std::min(1.0, static_cast<double>(in.n_expert_used) / in.n_experts) : 0.0;"
 FILL_US = "cost.fill_us = static_cast<double>(in.host_read_bytes) / (in.host_attn_gbps * 1e3);"
 A_US = "cost.host_attn_us = cost.fill_us + static_cast<double>(in.n_host_splits) * in.host_split_us;"
-B_US = "cost.expert_us = static_cast<double>(in.room_bytes) * p_hit / (in.cpu_expert_gbps * 1e3);"
+B_US = ("cost.expert_us = in.zero_displacement ? 0.0 : static_cast<double>(in.room_bytes) * p_hit / "
+        "(in.cpu_expert_gbps * 1e3);")
 HOLD_IFF = "cost.held = !moe || (in.priced && cost.host_attn_us > cost.expert_us);"
 # The planner's weigh, in unified-cache.cpp: the guards, then the inputs.
 HOST_GUARD = "GGML_ASSERT(std::isfinite(kv_info.host_attn_gbps) && kv_info.host_attn_gbps > 0.0);"
@@ -292,7 +293,7 @@ SPLITS = "in.n_host_splits = placement_host_attn_splits(kv_info.idx_k_width(stat
 INPUTS = ("in.room_bytes = extra; in.n_experts = n_experts; in.n_expert_used = kv_info.n_expert_used; "
           "in.host_attn_gbps = kv_info.host_attn_gbps; in.host_split_us = kv_info.host_split_us; "
           "in.cpu_expert_gbps = rate.gbps; in.priced = rate.priced;")
-WEIGH_RETURN = "return { kv_room_weigh(in), slot, in.n_host_splits };"
+WEIGH_RETURN = "return { kv_room_weigh(in), slot, in.n_host_splits, in };"
 
 
 def claim_room_weighs_attention_against_experts(cache: str, room_cost: str) -> bool:
@@ -417,7 +418,8 @@ def claim_planner_reads_the_rate_once(cache: str) -> bool:
 
 WEIGH_CALL = ("const kv_context_room_cost cost = weigh_kv_context_room(kv_info, slot, extra, n_experts, "
               "room.expert_rate);")
-COUNT_HELD = ("if (cost.held) { room.wanted += std::min(extra, SIZE_MAX - room.wanted); room.n_held++; } else { "
+COUNT_HELD = ("if (cost.held) { room.wanted += std::min(extra, SIZE_MAX - room.wanted); room.n_held++; "
+              "room.n_certified += cost.certified ? 1 : 0; } else { "
               "room.refused += std::min(extra, SIZE_MAX - room.refused); room.n_refused++; }")
 DECIDER = "if (room.decision.layer_id < 0 || (room.decision.held && !cost.held)) { room.decision = cost; }"
 BOUND = ("room.held = std::min(room.wanted, remaining); remaining -= room.held; "
@@ -432,7 +434,7 @@ def claim_room_holds_only_the_layers_that_pass(cache: str) -> bool:
             and ROOM_CALL in body(norm(cache), PLAN_SIG))
 
 
-SWA_COUNT = "if (swa_pass) { room.n_swa_layers++; room.n_swa_held += cost.held ? 1 : 0; }"
+SWA_COUNT = "if (layer.swa) { room.n_swa_layers++; room.n_swa_held += cost.held ? 1 : 0; }"
 
 
 def claim_room_counts_each_attention_class(cache: str) -> bool:
@@ -1328,6 +1330,119 @@ def test_mutant_summary_hides_a_full_refusal_fails():
 
 def test_mutant_swa_not_counted_fails():
     assert not claim_room_counts_each_attention_class(_once(CACHE, SWA_COUNT, ""))
+
+
+# ---- the certified all-fit zero-cost case (llama.cpp-idar) ---------------------------------------------------------
+
+BOUND_SIG = "static kv_room_pack_bound planner_kv_room_pack_bound(const placement_plan & plan,"
+BOUND_DRY = "placement_plan dry = plan;"
+BOUND_CALLS = ("prepare_single_moe_pp_gate_up_primary_layouts_for_pack(dry, device_id, kv_info, envelope, false);",
+               "placement_entries_charge_expert_slots(dry.entries);",
+               "const auto groups = build_moe_triplet_groups(dry, moe_indices, nullptr);",
+               "planner_moe_group_pp_soa_alternate_charge(dry, group, device_id, kv_info, envelope, nullptr);",
+               "kv_room_checked_add(total, group.charge_bytes, &total)")
+BOUND_UBATCH = "size_t total = kv_info.explicit_ubatch.valid ? kv_info.explicit_ubatch.room_bytes : 0;"
+CREDIT_CALL = "if (kv_room_credit_certified(decisions, bound, remaining) > 0) {"
+CREDIT_ORDER_BEFORE_HOLD = "room.held = std::min(room.wanted, remaining);"
+CREDIT_SIG = "static inline size_t kv_room_credit_certified(std::vector<kv_room_layer_decision> & layers,"
+CREDIT_HELD_FIRST = "if (layer.cost.held && !kv_room_checked_add(accepted, layer.extra, &accepted)) { return 0; }"
+CREDIT_UNPRICED = "if (layer.cost.held || !layer.in.priced || !(layer.in.n_experts > 0 && layer.in.n_expert_used > 0)) {"
+CREDIT_FIT = "if (!kv_room_certified_fit(bound, accepted, layer.extra, budget)) { continue; }"
+CREDIT_SPEND = "accepted += layer.extra;"
+FIT_SIG = "static inline bool kv_room_certified_fit(const kv_room_pack_bound & bound,"
+FIT_BODY = ("return bound.known && kv_room_checked_add(bound.bytes, accepted, &sum) && "
+            "kv_room_checked_add(sum, extra, &sum) && sum <= budget;")
+PREPARE_LOG_GUARD = "if (log && (promoted > 0 || single_xmx_gateup > 0)) {"
+PACK_PREPARE_CALL = "prepare_single_moe_pp_gate_up_primary_layouts_for_pack(plan, device_id, kv_info, envelope); }"
+
+
+def claim_certificate_bound_runs_the_packs_own_charges(cache: str) -> bool:
+    """The bound is the packs own functions run on a copy of the plan (so each charge is exact, not re-derived), plus
+    the explicit micro-batch's room as an upper bound of its hold, with every sum checked; the real pack still calls
+    prepare with its default (logging) arguments."""
+    n = norm(cache)
+    b = body(n, BOUND_SIG)
+    return (bool(b) and ordered(b, BOUND_DRY, *BOUND_CALLS) and BOUND_UBATCH in b and "bound.known = true;" in b
+            and PREPARE_LOG_GUARD in n and PACK_PREPARE_CALL in body(n, PLAN_SIG))
+
+
+def claim_certificate_is_read_before_the_room_is_bounded(cache: str) -> bool:
+    """The room asks the certificate after every layer is weighed and before the held room is bounded and subtracted,
+    against the budget the room is held from (`remaining`)."""
+    b = body(norm(cache), ROOM_SIG)
+    return bool(b) and ordered(b, WEIGH_CALL, CREDIT_CALL, COUNT_HELD, CREDIT_ORDER_BEFORE_HOLD)
+
+
+def claim_certificate_spends_slack_once(room_cost: str) -> bool:
+    """Rooms held today count first and whatever their place, a refused room is credited only if the bound and every
+    accepted room (itself included) fit with checked sums, unpriced and dense rooms are never credited, and only a
+    credited room spends slack."""
+    r = norm(room_cost)
+    b = body(r, CREDIT_SIG)
+    f = body(r, FIT_SIG)
+    return (bool(b) and bool(f) and FIT_BODY in f
+            and ordered(b, "if (!bound.known) { return 0; }", CREDIT_HELD_FIRST, CREDIT_UNPRICED, CREDIT_FIT,
+                        "zero.zero_displacement = true;", CREDIT_SPEND)
+            and b.count("accepted +=") == 1)
+
+
+def test_certificate_bound_runs_the_packs_own_charges():
+    assert claim_certificate_bound_runs_the_packs_own_charges(CACHE)
+
+
+def test_certificate_is_read_before_the_room_is_bounded():
+    assert claim_certificate_is_read_before_the_room_is_bounded(CACHE)
+
+
+def test_certificate_spends_slack_once():
+    assert claim_certificate_spends_slack_once(ROOM_COST)
+
+
+def test_mutant_bound_skips_the_alternate_charges_fails():
+    assert not claim_certificate_bound_runs_the_packs_own_charges(
+        _once(CACHE, BOUND_CALLS[3], "0;"))
+
+
+def test_mutant_bound_skips_the_slot_recharge_fails():
+    assert not claim_certificate_bound_runs_the_packs_own_charges(_once(CACHE, BOUND_CALLS[1], ""))
+
+
+def test_mutant_bound_drops_the_microbatch_hold_fails():
+    assert not claim_certificate_bound_runs_the_packs_own_charges(
+        _once(CACHE, BOUND_UBATCH, "size_t total = 0;"))
+
+
+def test_mutant_bound_sum_unchecked_fails():
+    assert not claim_certificate_bound_runs_the_packs_own_charges(
+        _once(CACHE, BOUND_CALLS[4], "(total += group.charge_bytes, true)"))
+
+
+def test_mutant_certificate_read_after_the_hold_fails():
+    n = _once(CACHE, CREDIT_ORDER_BEFORE_HOLD, "room.held = std::min(room.wanted, remaining); "
+              "if (kv_room_credit_certified(decisions, bound, remaining) > 0) {")
+    assert not claim_certificate_is_read_before_the_room_is_bounded(n.replace(CREDIT_CALL, "if (false) {", 1))
+
+
+def test_mutant_credit_ignores_the_rooms_held_today_fails():
+    assert not claim_certificate_spends_slack_once(_once(ROOM_COST, CREDIT_HELD_FIRST, ""))
+
+
+def test_mutant_credit_credits_an_unpriced_room_fails():
+    assert not claim_certificate_spends_slack_once(
+        _once(ROOM_COST, CREDIT_UNPRICED, "if (layer.cost.held) {"))
+
+
+def test_mutant_credit_without_the_fit_fails():
+    assert not claim_certificate_spends_slack_once(_once(ROOM_COST, CREDIT_FIT, ""))
+
+
+def test_mutant_credit_spends_nothing_fails():
+    assert not claim_certificate_spends_slack_once(_once(ROOM_COST, CREDIT_SPEND, ""))
+
+
+def test_mutant_fit_sum_unchecked_fails():
+    assert not claim_certificate_spends_slack_once(
+        _once(ROOM_COST, FIT_BODY, "return bound.known && bound.bytes + accepted + extra <= budget;"))
 
 
 if __name__ == "__main__":

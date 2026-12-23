@@ -36086,7 +36086,8 @@ static size_t planner_moe_pp_soa_charge_for_entry(const placement_entry & entry,
 static size_t prepare_single_moe_pp_gate_up_primary_layouts_for_pack(placement_plan &                     plan,
                                                                      int                                  device_id,
                                                                      const placement_kv_info &            kv_info,
-                                                                     const ggml_sycl_placement_envelope * envelope) {
+                                                                     const ggml_sycl_placement_envelope * envelope,
+                                                                     bool                                 log = true) {
     if (device_id < 0 || device_id >= ggml_sycl_info().device_count) {
         return 0;
     }
@@ -36100,11 +36101,13 @@ static size_t prepare_single_moe_pp_gate_up_primary_layouts_for_pack(placement_p
         }
         if (planner_single_xmx_gateup_selected_on_device(entry, entry.layout, device_id, kv_info, envelope, true)) {
             single_xmx_gateup++;
-            GGML_LOG_INFO(
-                "[PLACEMENT-MOE] single_xmx_gateup=1 tensor=%s layer=%d expert=%d role=%s device=%d "
-                "layout=%s soa_alternate=0\n",
-                entry.name.c_str(), entry.layer_id, entry.expert_id, expert_tensor_role_name(entry.expert_role),
-                device_id, scratch_layout_name(entry.layout));
+            if (log) {
+                GGML_LOG_INFO(
+                    "[PLACEMENT-MOE] single_xmx_gateup=1 tensor=%s layer=%d expert=%d role=%s device=%d "
+                    "layout=%s soa_alternate=0\n",
+                    entry.name.c_str(), entry.layer_id, entry.expert_id, expert_tensor_role_name(entry.expert_role),
+                    device_id, scratch_layout_name(entry.layout));
+            }
             continue;
         }
         if (!planner_moe_layout_needs_pp_soa_on_device(entry, entry.layout, device_id, kv_info, envelope)) {
@@ -36126,7 +36129,7 @@ static size_t prepare_single_moe_pp_gate_up_primary_layouts_for_pack(placement_p
     if (promoted > 0) {
         plan.moe_pp_soa_promoted = true;
     }
-    if (promoted > 0 || single_xmx_gateup > 0) {
+    if (log && (promoted > 0 || single_xmx_gateup > 0)) {
         GGML_LOG_INFO(
             "[PLACEMENT-MOE] PP primary gate/up layouts prepared before packing: device=%d promoted_soa=%zu "
             "single_xmx_gateup=%zu no_layout_bytes=%zu\n",
@@ -40292,6 +40295,7 @@ static void plan_single_device_layer_kv(placement_plan &            plan,
 struct kv_context_room_cost : kv_room_cost_terms {
     int      layer_id = -1;
     uint32_t n_splits = 0;  // the CPU splits A charged the layer (placement_host_attn_splits)
+    kv_room_cost_inputs inputs;        // what the terms were weighed from, so a certificate can weigh the room again
 };
 
 struct kv_context_room {
@@ -40304,6 +40308,8 @@ struct kv_context_room {
     // The SWA layers among n_layers and n_held; the rest are full-attention layers.
     size_t n_swa_layers = 0;
     size_t n_swa_held   = 0;
+    // llama.cpp-idar: the rooms among n_held whose B the certificate priced 0 (kv_room_credit_certified).
+    size_t n_certified  = 0;
 
     // The rate every layer's B was read at, and whether the room was weighed at all (llama.cpp-7fmt).
     kv_room_expert_rate expert_rate;
@@ -40359,15 +40365,53 @@ static kv_context_room_cost weigh_kv_context_room(const placement_kv_info &   kv
     in.host_split_us   = kv_info.host_split_us;
     in.cpu_expert_gbps = rate.gbps;
     in.priced          = rate.priced;
-    return { kv_room_weigh(in), slot, in.n_host_splits };
+    return { kv_room_weigh(in), slot, in.n_host_splits, in };
 }
 
-static kv_context_room hold_kv_context_room(placement_plan &            plan,
-                                            const placement_kv_info &   kv_info,
-                                            int                         device_id,
-                                            int                         n_experts,
-                                            const kv_room_expert_rate & expert_rate,
-                                            size_t &                    remaining) {
+// llama.cpp-idar: an upper bound on everything the routed-expert pack will charge against the budget the room is held
+// from, read in the KV phase, where the pack has not run. Every charge the pack reads is a function of the plan's
+// entries, the kv_info, the envelope and the device, never of `remaining` or of the rooms (those only order the groups
+// or gate a hold), and the entries do not change between here and the pack. So the same functions the pack calls, run
+// on a copy of the plan, give each charge exactly: the final primary layouts (gate/up promoted to SOA), the slot
+// recharges, each group's charge and its PP alternate charge. The explicit micro-batch's hold is bounded by its room
+// (hold_explicit_ubatch_room deducts at most room_bytes). The window ring's hold is 0 when every expert fits, which
+// is the only case the bound is used for (kv_room_credit_certified): with no host expert the ring has no slot.
+// Unknown (no credit) with no routed expert, or when a sum overflows.
+static kv_room_pack_bound planner_kv_room_pack_bound(const placement_plan &               plan,
+                                                     const std::vector<size_t> &          moe_indices,
+                                                     int                                  device_id,
+                                                     const placement_kv_info &            kv_info,
+                                                     const ggml_sycl_placement_envelope * envelope) {
+    kv_room_pack_bound bound;
+    if (moe_indices.empty()) {
+        return bound;
+    }
+    placement_plan dry = plan;
+    if (!planner_xmx_moe_forced()) {
+        prepare_single_moe_pp_gate_up_primary_layouts_for_pack(dry, device_id, kv_info, envelope, /*log=*/false);
+    }
+    placement_entries_charge_expert_slots(dry.entries);
+    const auto groups = build_moe_triplet_groups(dry, moe_indices, nullptr);
+    size_t     total  = kv_info.explicit_ubatch.valid ? kv_info.explicit_ubatch.room_bytes : 0;
+    for (const moe_triplet_group & group : groups) {
+        const size_t alternate =
+            planner_moe_group_pp_soa_alternate_charge(dry, group, device_id, kv_info, envelope, nullptr);
+        if (!kv_room_checked_add(total, group.charge_bytes, &total) || !kv_room_checked_add(total, alternate, &total)) {
+            return bound;
+        }
+    }
+    bound.known = true;
+    bound.bytes = total;
+    return bound;
+}
+
+static kv_context_room hold_kv_context_room(placement_plan &                            plan,
+                                            const placement_kv_info &                   kv_info,
+                                            int                                         device_id,
+                                            int                                         n_experts,
+                                            const kv_room_expert_rate &                 expert_rate,
+                                            size_t &                                    remaining,
+                                            const std::function<kv_room_pack_bound()> & pack_bound) {
     kv_context_room room;
     if (kv_info.n_ctx_context == 0) {
         return room;
@@ -40387,6 +40431,14 @@ static kv_context_room hold_kv_context_room(placement_plan &            plan,
         }
     }
     std::sort(slots.begin(), slots.end());
+
+    struct weighed_layer {
+        bool                 swa   = false;
+        size_t               extra = 0;
+        kv_context_room_cost cost;
+    };
+
+    std::vector<weighed_layer> layers;
     for (const bool swa_pass : { false, true }) {
         for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
             const int slot = *it;
@@ -40398,21 +40450,47 @@ static kv_context_room hold_kv_context_room(placement_plan &            plan,
                 continue;
             }
             const kv_context_room_cost cost = weigh_kv_context_room(kv_info, slot, extra, n_experts, room.expert_rate);
-            room.n_layers++;
-            if (swa_pass) {
-                room.n_swa_layers++;
-                room.n_swa_held += cost.held ? 1 : 0;
+            layers.push_back({ swa_pass, extra, cost });
+        }
+    }
+    // llama.cpp-idar: the certified all-fit case. A room today's price refuses is priced at B = 0 when the pack's
+    // charge bound and every accepted room fit what is left (kv_room_credit_certified); otherwise the price is today's.
+    // The bound is read only when a priced MoE room was refused, since it costs a dry run of the pack's charges.
+    const bool any_refused = std::any_of(layers.begin(), layers.end(), [](const weighed_layer & l) {
+        return !l.cost.held && l.cost.inputs.priced && l.cost.inputs.n_experts > 0 && l.cost.inputs.n_expert_used > 0;
+    });
+    if (any_refused && pack_bound) {
+        const kv_room_pack_bound bound = pack_bound();
+        if (bound.known) {
+            std::vector<kv_room_layer_decision> decisions;
+            for (const weighed_layer & l : layers) {
+                decisions.push_back({ l.extra, l.cost.inputs, l.cost });
             }
-            if (cost.held) {
-                room.wanted += std::min(extra, SIZE_MAX - room.wanted);
-                room.n_held++;
-            } else {
-                room.refused += std::min(extra, SIZE_MAX - room.refused);
-                room.n_refused++;
+            if (kv_room_credit_certified(decisions, bound, remaining) > 0) {
+                for (size_t i = 0; i < layers.size(); ++i) {
+                    static_cast<kv_room_cost_terms &>(layers[i].cost) = decisions[i].cost;
+                }
             }
-            if (room.decision.layer_id < 0 || (room.decision.held && !cost.held)) {
-                room.decision = cost;
-            }
+        }
+    }
+    for (const weighed_layer & layer : layers) {
+        const size_t                 extra = layer.extra;
+        const kv_context_room_cost & cost  = layer.cost;
+        room.n_layers++;
+        if (layer.swa) {
+            room.n_swa_layers++;
+            room.n_swa_held += cost.held ? 1 : 0;
+        }
+        if (cost.held) {
+            room.wanted += std::min(extra, SIZE_MAX - room.wanted);
+            room.n_held++;
+            room.n_certified += cost.certified ? 1 : 0;
+        } else {
+            room.refused += std::min(extra, SIZE_MAX - room.refused);
+            room.n_refused++;
+        }
+        if (room.decision.layer_id < 0 || (room.decision.held && !cost.held)) {
+            room.decision = cost;
         }
     }
     room.held = std::min(room.wanted, remaining);
@@ -40493,6 +40571,12 @@ static void log_kv_context_room(const kv_context_room & room, const placement_kv
             room.expert_rate.gbps, rate_source.c_str());
         return;
     }
+    char certified_note[192] = "";  // llama.cpp-idar: only when the certificate priced a room's B at 0
+    if (room.n_certified > 0) {
+        snprintf(certified_note, sizeof(certified_note),
+                 "; B priced 0 for %zu layer(s): the pack's charges and every accepted room fit, so no expert moves",
+                 room.n_certified);
+    }
     char refused_note[64] = "";  // the refused bytes only when a layer was refused
     if (room.refused > 0) {
         snprintf(refused_note, sizeof(refused_note), " (%.1f MB refused by cost)", room.refused / mb);
@@ -40506,16 +40590,16 @@ static void log_kv_context_room(const kv_context_room & room, const placement_kv
                       "held %.1f MB of %.1f MB for n_ctx_context=%u over planner n_ctx=%u%s, before the "
                       "routed experts%s; deciding layer %d %s: host attention %.1f us/token (%.1f fill at %.4g%% "
                       "and host-attn %.4g GB/s + %u split(s) x %.4g us) vs displaced experts %.1f us/token "
-                      "(cpu-expert %.4g GB/s, %s); it cost %.1f MB of "
+                      "(cpu-expert %.4g GB/s, %s)%s; it cost %.1f MB of "
                       "device-resident routed experts: %.1f MB (%zu triplet(s)) on the device, against %.1f MB (%zu) "
                       "with the room added back. n_ctx_context is the requested n_ctx.\n",
                       device_id, full.c_str(), swa.c_str(), refused_note, room.held / mb, room.wanted / mb,
                       kv_info.n_ctx_context, kv_info.n_ctx, ctx_source, short_note, room.decision.layer_id,
                       room.decision.held ? "held" : "refused", room.decision.host_attn_us, room.decision.fill_us,
                       kv_info.ctx_fill_pct, kv_info.host_attn_gbps, room.decision.n_splits, kv_info.host_split_us,
-                      room.decision.expert_us, room.expert_rate.gbps, rate_source.c_str(), room.displaced_bytes() / mb,
-                      room.expert_bytes / mb, room.expert_groups, room.expert_bytes_without / mb,
-                      room.expert_groups_without);
+                      room.decision.expert_us, room.expert_rate.gbps, rate_source.c_str(), certified_note,
+                      room.displaced_bytes() / mb, room.expert_bytes / mb, room.expert_groups,
+                      room.expert_bytes_without / mb, room.expert_groups_without);
 }
 
 // The compute room a placed explicit micro-batch gives the hold-spill fit; unified-cache.hpp describes it.
@@ -41220,7 +41304,9 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
     kv_context_room room;
     if (!planner_kv_pin_device_enabled()) {
         plan_single_device_layer_kv(plan, kv_info, layer_has_attention, device_id, remaining);
-        room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining);
+        room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining, [&]() {
+            return planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope);
+        });
     }
 
     // MoE expert entries: budget-aware placement at (layer, expert) triplet
