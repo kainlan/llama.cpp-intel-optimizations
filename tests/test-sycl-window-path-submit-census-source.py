@@ -368,7 +368,7 @@ ALLOW: dict[str, tuple[int, str]] = {
         (1, "the Xe2 Q4_K AOS conversion returns its event to dequantize_row_q4_K_sycl for "
             "dense_f16_record_conversion; a wrap task leaves it to avoid double counting the dense path"),
     "shortcut:convert.cpp:dequantize_block_sycl": (1, shortcut(DEQUANT)),
-    "shortcut:convert.cpp:dequantize_q8_0_soa_to_fp16_sg4": (1, shortcut(DEQUANT)),
+    "shortcut:convert.cpp:dequantize_q8_0_soa_kbn_to_fp16_sg4": (1, shortcut(DEQUANT)),
     "shortcut:convert.cpp:dequantize_row_mxfp4_soa_to_fp16_rowmajor":
         (1, shortcut("an MXFP4 dequantize to f16; " + NO_MXFP4)),
     "shortcut:convert.cpp:dequantize_row_mxfp4_sycl": (1, shortcut("an MXFP4 dequantize to f16; " + NO_MXFP4)),
@@ -385,7 +385,7 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:convert.cpp:dequantize_row_q6_K_sycl": (2, shortcut(DEQUANT_QK_K)),
     "shortcut:convert.cpp:dequantize_row_q6_K_sycl_reorder_event": (1, shortcut(DEQUANT)),
     "shortcut:convert.cpp:dequantize_row_q8_0_coalesced_rowmajor": (1, shortcut(DEQUANT)),
-    "shortcut:convert.cpp:dequantize_row_q8_0_soa_to_fp16_rowmajor": (1, shortcut(DEQUANT)),
+    "shortcut:convert.cpp:dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor": (1, shortcut(DEQUANT)),
     "shortcut:convert.cpp:ggml_sycl_dequant_q8_0_window_to_fp16":
         (1, "the Q8_0 SOA window helper records its own dense_f16_record_conversion event; " + TEST_ENTRY),
     "shortcut:convert.cpp:reorder_mxfp4_aos_to_soa_sycl":
@@ -398,7 +398,7 @@ ALLOW: dict[str, tuple[int, str]] = {
         (1, "an AOS to SOA weight reorder (reorder_aos_to_soa_device); " + WEIGHT_LAYOUT),
     "shortcut:convert.cpp:reorder_q6_k_aos_to_soa_sycl":
         (1, "an AOS to SOA weight reorder (reorder_aos_to_soa_device); " + WEIGHT_LAYOUT),
-    "shortcut:convert.cpp:reorder_q8_0_aos_to_soa_sycl":
+    "shortcut:convert.cpp:reorder_q8_0_aos_to_soa_kbn_sycl":
         (1, "an AOS to SOA weight reorder (reorder_aos_to_soa_device); " + WEIGHT_LAYOUT),
     "shortcut:convert.cpp:repack_mxfp4_soa_to_woq":
         (2, shortcut("an MXFP4 repack to the oneDNN WOQ layout; " + NO_MXFP4)),
@@ -520,7 +520,6 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:moe-sort.hpp:moe_scatter_results": (1, MOE_XMX),
     "shortcut:moe-sort.hpp:moe_scatter_results_f16_to_f32": (1, MOE_XMX),
     "shortcut:moe-sort.hpp:moe_sort_tokens_by_expert": (1, MOE_XMX),
-    "shortcut:moe-xmx-fused.hpp:fused_xmx_moe_gemm_q8_0": (1, MOE_XMX),
     "shortcut:moe-xmx.hpp:extract_q8_0_scales": (1, MOE_XMX),
     "shortcut:pad.cpp:pad_f32_sycl": (1, shortcut("PAD")),
     "shortcut:q4-int8-prompt.cpp:ggml_sycl_q4_int8_quantize": (1, shortcut("the activation rounding to int8")),
@@ -659,7 +658,7 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:mmvq.cpp:convert_mxfp4_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
     "submit:mmvq.cpp:convert_q4_0_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
     "submit:mmvq.cpp:convert_q6_k_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
-    "submit:mmvq.cpp:convert_q8_0_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
+    "submit:mmvq.cpp:convert_q8_0_to_coalesced_sycl": (2, WEIGHT_LAYOUT),
     "submit:mmvq.cpp:ggml_sycl_build_moe_compact_list": (2, kernel("builds the MoE compact expert list, two launches")),
     "submit:mmvq.cpp:mmvq_q4_split_down": (1, kernel(VECTOR)),
     "submit:mmvq.cpp:mmvq_submit_aos_impl": (1, kernel(VECTOR)),
@@ -732,14 +731,12 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:moe-sort.hpp:moe_sort_tokens_by_expert_async": (1, MOE_XMX),
     "submit:moe-xmx-fused.hpp:fused_xmx_moe_gemm_mxfp4_soa": (1, MOE_XMX),
     "submit:moe-xmx-fused.hpp:fused_xmx_moe_gemm_mxfp4_tiled": (1, MOE_XMX),
-    "submit:moe-xmx-fused.hpp:fused_xmx_moe_gemm_q8_0": (1, MOE_XMX),
-    "submit:moe-xmx.hpp:launch_fused_xmx_moe_q8_0_soa": (1, MOE_XMX),
+    "submit:moe-xmx.hpp:launch_fused_xmx_moe_q8_0_soa_kbn": (1, MOE_XMX),
     "submit:moe-xmx.hpp:launch_xmx_moe_gemm_mxfp4": (1, MOE_XMX),
     "submit:moe-xmx.hpp:launch_xmx_moe_gemm_mxfp4_coalesced": (1, MOE_XMX),
     "submit:moe-xmx.hpp:launch_xmx_moe_gemm_mxfp4_soa": (1, MOE_XMX),
     "submit:moe-xmx.hpp:launch_xmx_moe_gemm_q8_0": (1, MOE_XMX),
     "submit:moe-xmx.hpp:launch_xmx_moe_gemm_q8_0_coalesced": (1, MOE_XMX),
-    "submit:moe-xmx.hpp:launch_xmx_moe_gemm_q8_0_soa": (1, MOE_XMX),
     "submit:moe-xmx.hpp:preprocess_tokens_q8_async": (1, MOE_XMX),
     "submit:mul-mat-bf16.hpp:launch_skinny": (1, bf16("launch_skinny, for at most SKINNY_MAX_COLS columns")),
     "submit:mul-mat-bf16.hpp:launch_tiled": (1, bf16("launch_tiled, for more columns")),

@@ -5,8 +5,10 @@
 // (tests/test-sycl-q8-soa-fp16-sg4-eligible.cpp) can check it without a device.
 //
 // The sg4 kernel runs one work-group of 256 lanes per 32 blocks: each lane loads four adjacent int8 quants and
-// stores four halves, and a lane's scale is d[lane / 8]. It beat the scalar kernel in every paired round from one
-// group (32 blocks) to 4 M blocks on the Arc Pro B70 and B50, so there is no size threshold.
+// stores four halves. A lane's block is lane / 8, and its scale is that block's element of the [K/32][N] d plane
+// (ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer), so a sub-group's four blocks read four scale lines, not one.
+// It beat the scalar kernel in every paired round from one group (32 blocks) to 4 M blocks on the Arc Pro B70 and
+// B50 with the old row-major plane, so there is no size threshold; the kbn order has not been re-measured.
 //
 #pragma once
 

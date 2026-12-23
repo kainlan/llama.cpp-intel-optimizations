@@ -2668,8 +2668,10 @@ static bool pp_pipeline_submit_prefetch(pp_pipeline_state & pipe, int buf_idx) {
         dequantize_row_q8_0_coalesced_to_fp16_rowmajor(entry.src0_data, dst, entry.blocks_per_row, entry.nrows,
                                                        pipe.dma_queue.get());
     } else if (entry.use_q8_0_soa_rowmajor) {
-        dequantize_row_q8_0_soa_to_fp16_rowmajor(entry.src0_data, dst, entry.blocks_per_row, entry.nrows,
-                                                 pipe.dma_queue.get());
+        // entry.src0_data is the whole resolved weight, one matrix of entry.nrows rows (the schedule admits no
+        // other): its scale plane has entry.nrows rows.
+        dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(entry.src0_data, dst, entry.blocks_per_row, entry.nrows,
+                                                     entry.nrows, pipe.dma_queue.get());
     } else {
         entry.dequant_fn(entry.src0_data, dst, entry.n_elems, pipe.dma_queue.get());
     }
@@ -4391,6 +4393,9 @@ struct ggml_sycl_reorder_fill_ctx {
 
     int64_t ncols;
     int64_t nrows;
+    // Rows of one matrix of the source: nrows for a 2-D weight or one expert, ne[1] when nrows spans the
+    // matrices of a 3-D tensor. The Q8_0 SOA scale plane is laid out per matrix, so the producer needs it.
+    int64_t matrix_rows = 0;
 
     size_t      nbytes;
     size_t      dst_bytes;
@@ -5220,6 +5225,7 @@ static bool ggml_sycl_materialize_planned_expert_layout(const ggml_tensor * src0
         reorder_ctx.type             = meta->type;
         reorder_ctx.ncols            = meta->ne0;
         reorder_ctx.nrows            = meta->ne1;
+        reorder_ctx.matrix_rows      = meta->ne1;
         reorder_ctx.nbytes           = meta->bytes;
         reorder_ctx.dst_bytes        = dst_bytes;
         reorder_ctx.layout           = layout;
@@ -6227,6 +6233,7 @@ sycl::event fill_reordered_host(sycl::queue &                    queue,
     internal_ctx.type             = ctx->type;
     internal_ctx.ncols            = ctx->ncols;
     internal_ctx.nrows            = ctx->nrows;
+    internal_ctx.matrix_rows      = ctx->nrows;
     internal_ctx.nbytes           = ctx->nbytes;
     internal_ctx.dst_bytes        = ctx->dst_bytes;
     internal_ctx.layout           = ctx->layout;
@@ -7169,6 +7176,7 @@ static void moe_hybrid_init_once(ggml_backend_sycl_context & ctx, ggml_cgraph * 
                     reorder_ctx.type          = info.tensor->type;
                     reorder_ctx.ncols         = ncols;
                     reorder_ctx.nrows         = nrows;
+                    reorder_ctx.matrix_rows   = nrows;
                     reorder_ctx.nbytes        = info.bytes;
                     reorder_ctx.dst_bytes     = dst_bytes;
                     reorder_ctx.layout        = GGML_LAYOUT_SOA;
@@ -7329,6 +7337,7 @@ static void moe_hybrid_init_once(ggml_backend_sycl_context & ctx, ggml_cgraph * 
                     reorder_ctx.type          = info.tensor->type;
                     reorder_ctx.ncols         = ncols;
                     reorder_ctx.nrows         = nrows;
+                    reorder_ctx.matrix_rows   = nrows;
                     reorder_ctx.nbytes        = info.bytes;
                     reorder_ctx.dst_bytes     = dst_bytes;
                     reorder_ctx.layout        = GGML_LAYOUT_SOA;
@@ -42882,7 +42891,6 @@ static enum ggml_status ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer
 // Forward declarations for CPU-side SoA reorder functions (defined later in file)
 static void reorder_q4_0_cpu(void * dst_soa, const void * src_aos, int ncols, int nrows);
 static bool reorder_q4_0_coalesced_cpu(void * dst_coalesced, const void * src_aos, int ncols, int nrows);
-static void reorder_q8_0_cpu(void * dst_soa, const void * src_aos, int ncols, int nrows);
 static bool reorder_q8_0_coalesced_cpu(void * dst_coalesced, const void * src_aos, int ncols, int nrows);
 static void reorder_q4_k_cpu(void * dst_soa, const void * src_aos, size_t nblocks);
 static void reorder_q6_k_cpu(void * dst_soa, const void * src_aos, size_t nblocks);
@@ -47575,8 +47583,12 @@ static bool ggml_sycl_reorder_weight_cpu(void * dst, const void * src, const ggm
             if (ctx.layout == GGML_LAYOUT_COALESCED) {
                 return reorder_q8_0_coalesced_cpu(dst, src, ctx.ncols, ctx.nrows);
             }
-
-            reorder_q8_0_cpu(dst, src, ctx.ncols, ctx.nrows);
+            if (ctx.matrix_rows <= 0 || ctx.nrows % ctx.matrix_rows != 0) {
+                GGML_LOG_ERROR("[SYCL] Q8_0 SOA reorder without a matrix row count: nrows=%lld matrix_rows=%lld\n",
+                               (long long) ctx.nrows, (long long) ctx.matrix_rows);
+                return false;
+            }
+            ggml_sycl_q8_0_aos_to_soa_kbn_host(dst, src, ctx.ncols, ctx.nrows, ctx.matrix_rows);
             return true;
         case GGML_TYPE_Q4_K:
             {
@@ -49995,6 +50007,7 @@ static void ggml_sycl_preload_model_weights() {
                         reorder_ctx.type          = tensor->type;
                         reorder_ctx.ncols         = ncols;
                         reorder_ctx.nrows         = nrows;
+                        reorder_ctx.matrix_rows   = nrows;
                         reorder_ctx.nbytes        = expert_size;
                         reorder_ctx.dst_bytes     = expert_layout_bytes;
                         reorder_ctx.layout        = preload_layout;
@@ -50080,6 +50093,7 @@ static void ggml_sycl_preload_model_weights() {
                             out_reorder_ctx.type             = tensor->type;
                             out_reorder_ctx.ncols            = ncols;
                             out_reorder_ctx.nrows            = nrows;
+                            out_reorder_ctx.matrix_rows      = nrows;
                             out_reorder_ctx.nbytes           = expert_size;
                             out_reorder_ctx.dst_bytes        = out_bytes;
                             out_reorder_ctx.layout           = layout;
@@ -50891,6 +50905,7 @@ static void ggml_sycl_preload_model_weights() {
                         reorder_ctx.type          = tensor->type;
                         reorder_ctx.ncols         = tensor->ne[0];
                         reorder_ctx.nrows         = ggml_nrows(tensor);
+                        reorder_ctx.matrix_rows   = tensor->ne[1];
                         reorder_ctx.nbytes        = src_size;
                         reorder_ctx.dst_bytes     = dst_size;
                         reorder_ctx.layout        = preload_layout;
@@ -51237,6 +51252,7 @@ static void ggml_sycl_preload_model_weights() {
                     reorder_ctx.type          = tensor->type;
                     reorder_ctx.ncols         = ncols;
                     reorder_ctx.nrows         = nrows;
+                    reorder_ctx.matrix_rows   = nrows;
                     reorder_ctx.nbytes        = tensor->nb[2];
                     reorder_ctx.dst_bytes     = expert_dpas_bytes;
                     reorder_ctx.layout        = GGML_LAYOUT_MXFP4_DPAS;
@@ -52090,6 +52106,7 @@ void * ggml_sycl_get_weight_layout_ptr(const ggml_tensor * tensor, int device, l
                 reorder_ctx.type          = tensor->type;
                 reorder_ctx.ncols         = tensor->ne[0];
                 reorder_ctx.nrows         = ggml_nrows(tensor);
+                reorder_ctx.matrix_rows   = tensor->ne[1];
                 reorder_ctx.nbytes        = src_size;
                 reorder_ctx.dst_bytes     = dst_size;
                 reorder_ctx.layout        = resolved;
@@ -52490,13 +52507,13 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                         ncols, nrows);
                     } else {
                         // Fall back to SoA if coalesced fails (tile alignment)
-                        reorder_q8_0_cpu(reorder_buf, data, ncols, nrows);
+                        ggml_sycl_q8_0_aos_to_soa_kbn_host(reorder_buf, data, ncols, nrows, tensor->ne[1]);
                         GGML_SYCL_DEBUG(
                             "[CPU-REORDER] Q8_0 coalesced failed, falling back to SoA: %s ncols=%lld nrows=%lld\n",
                             tensor->name, ncols, nrows);
                     }
                 } else {
-                    reorder_q8_0_cpu(reorder_buf, data, ncols, nrows);
+                    ggml_sycl_q8_0_aos_to_soa_kbn_host(reorder_buf, data, ncols, nrows, tensor->ne[1]);
                     GGML_SYCL_DEBUG("[CPU-REORDER] Q8_0 AoS→SoA: %s ncols=%lld nrows=%lld\n", tensor->name, ncols,
                                     nrows);
                 }
@@ -53103,34 +53120,48 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
     GGML_ASSERT(has_table && "a tensor recorded as SOA has a plane table (soa-reorder-types.hpp)");
     const size_t root_bytes = ggml_nbytes(root);
     GGML_ASSERT(root_bytes % table.block_bytes == 0);
-    const size_t n_total   = root_bytes / table.block_bytes;
+    const size_t  n_total = root_bytes / table.block_bytes;
+    // A plane may be stored per matrix (the Q8_0 scales), so the reads go by whole rows of one matrix.
+    const int64_t blck    = ggml_blck_size(root->type);
+    GGML_ASSERT(root->ne[0] % blck == 0 && root->ne[1] > 0);
+    const size_t blocks_per_row = static_cast<size_t>(root->ne[0] / blck);
+    const size_t matrix_rows    = static_cast<size_t>(root->ne[1]);
+    GGML_ASSERT(blocks_per_row > 0 && n_total % (blocks_per_row * matrix_rows) == 0);
+    const size_t row_bytes = blocks_per_row * table.block_bytes;
     const size_t aos_begin = (tensor->view_src ? tensor->view_offs : 0) + offset;
     GGML_ASSERT(aos_begin <= root_bytes && size <= root_bytes - aos_begin);
-    const size_t aos_end      = aos_begin + size;
-    const size_t block_first  = aos_begin / table.block_bytes;
-    const size_t block_end    = (aos_end - 1) / table.block_bytes + 1;
-    const size_t chunk_blocks = std::max<size_t>(1, k_soa_readback_chunk_bytes / table.block_bytes);
+    const size_t aos_end    = aos_begin + size;
+    const size_t row_first  = aos_begin / row_bytes;
+    const size_t row_end    = (aos_end - 1) / row_bytes + 1;
+    const size_t chunk_rows = std::max<size_t>(1, k_soa_readback_chunk_bytes / row_bytes);
 
-    // Host scratch for the SOA image of one chunk of blocks. It is filled and consumed inside this call.
+    // Host scratch for the compact SOA image of one chunk of rows. It is filled and consumed inside this call.
     std::vector<uint8_t> image;
-    for (size_t c0 = block_first; c0 < block_end; c0 += chunk_blocks) {
-        const size_t n = std::min(chunk_blocks, block_end - c0);
-        image.resize(n * table.block_bytes);
+    for (size_t r0 = row_first; r0 < row_end;) {
+        const size_t            row_in = r0 % matrix_rows;
+        const size_t            n      = std::min({ chunk_rows, row_end - r0, matrix_rows - row_in });
+        ggml_sycl_soa_row_slice slice{ blocks_per_row, matrix_rows, r0 / matrix_rows, row_in, n };
+        image.resize(n * row_bytes);
         size_t plane_base = 0;  // of the plane inside the stored tensor
         size_t image_pos  = 0;  // of the plane inside the chunk's image
         for (size_t p = 0; p < table.n_planes; ++p) {
-            const size_t width = table.planes[p].width;
-            ggml_sycl_buffer_read_stored_bytes(buffer, root, image.data() + image_pos, plane_base + c0 * width,
-                                               n * width);
-            plane_base += n_total * width;
-            image_pos += n * width;
+            const ggml_sycl_soa_plane & plane = table.planes[p];
+            const size_t                runs  = ggml_sycl_soa_slice_run_count(plane, slice);
+            for (size_t run = 0; run < runs; ++run) {
+                const ggml_sycl_soa_plane_run at = ggml_sycl_soa_slice_run(plane, slice, run);
+                ggml_sycl_buffer_read_stored_bytes(buffer, root, image.data() + image_pos + at.image_offset,
+                                                   plane_base + at.stored_offset, at.bytes);
+            }
+            plane_base += n_total * plane.width;
+            image_pos += n * blocks_per_row * plane.width;
         }
-        const size_t chunk_begin = c0 * table.block_bytes;
+        const size_t chunk_begin = r0 * row_bytes;
         const size_t lo          = std::max(aos_begin, chunk_begin);
-        const size_t hi          = std::min(aos_end, chunk_begin + n * table.block_bytes);
-        const bool   rebuilt     = ggml_sycl_soa_to_aos_window(root->type, image.data(), n, lo - chunk_begin, hi - lo,
-                                                               static_cast<uint8_t *>(data) + (lo - aos_begin));
+        const size_t hi          = std::min(aos_end, chunk_begin + n * row_bytes);
+        const bool rebuilt = ggml_sycl_soa_to_aos_window(root->type, image.data(), n, blocks_per_row, lo - chunk_begin,
+                                                         hi - lo, static_cast<uint8_t *>(data) + (lo - aos_begin));
         GGML_ASSERT(rebuilt && "the window lies inside the chunk it was cut from");
+        r0 += n;
     }
 }
 
@@ -64543,16 +64574,14 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
         // the predicate accepts any layout); it is the same exposure every
         // other selection site carries. Probe llama.cpp-ovkn's V4
         // form: f16 activations x the stored int8 qs plane read as-is, K/32
-        // grouped f16 scales, f16 fpmath apply_to_int. The ONLY per-call
-        // staging is the scale-plane transpose ([N][K/32] -> [K/32][N]: 2 bytes
-        // per 32 weights, 1/32 of the 64 bytes the f16 dequant writes) into the
-        // existing oneDNN PP weights scratch (ruling 1: no new allocator; the
-        // arm uses <= 1/32 of the dequant-sized reservation the caller already
-        // made; ruling 4: transient format staging of device-resident data, not
-        // a second stored layout). Declines -- never errors -- into the SOA f16
-        // dequant + row_gemm below when the rows are partial, K is not a block
-        // multiple, the SOA plane is not resident, WoQ execute is disabled, the
-        // scratch is absent, or oneDNN refuses the primitive / throws.
+        // grouped f16 scales, f16 fpmath apply_to_int. Both planes are bound
+        // as stored: the d plane is materialized in [K/32][N] order, so the
+        // arm stages nothing per call. Declines --
+        // never errors -- into the SOA f16 dequant + row_gemm below when the
+        // rows are partial, K is not a block multiple, the SOA plane is not
+        // resident, WoQ execute is disabled, the oneDNN PP scratch is absent
+        // (the arm no longer writes it; the condition is kept unchanged in
+        // this pass), or oneDNN refuses the primitive / throws.
         // INVARIANT: q8_0_soa_ptr is non-null only when full_rows && k_blocked
         // hold, because the SOA-aware fallback dequant is full-tensor/row-0-based.
         //
@@ -64596,23 +64625,19 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                 decline = "no_pp_scratch";
             }
             if (!decline) {
-                const int    blocks_per_row = static_cast<int>(ne00 / QK8_0);
-                // The staged scales are row_diff*blocks_per_row halves -- always a
-                // sub-range of the row_diff*ne00-half weights scratch that
-                // acquire_onednn_pp_scratch sized for the dequant this replaces.
-                sycl::half * scales_kbn     = src0_pp_scratch;
+                const int64_t      blocks_per_row = ne00 / QK8_0;
+                // The stored d plane is already [K/32][N]: bind it in place. full_rows means
+                // row_diff == ggml_nrows(src0), so this is a one-matrix weight and its plane has row_diff rows.
+                const sycl::half * scales_kbn =
+                    (const sycl::half *) ((const uint8_t *) q8_0_soa_ptr +
+                                          ggml_sycl_q8_0_soa_scale_plane_offset_bytes(row_diff, blocks_per_row));
                 try {
-                    // Prepare (create/cache the primitive) ONCE, BEFORE submitting
-                    // the staging kernel, so a declining shape never pays a wasted
-                    // transpose and the execute reuses the same plan.
                     const DnnlGemmWrapper::woq_q8_0_plan plan =
                         DnnlGemmWrapper::woq_q8_0_prepare(ctx, static_cast<int>(src1_ncols), static_cast<int>(row_diff),
                                                           static_cast<int>(ne10), stream, ldc);
                     if (!plan.ready) {
                         decline = "primitive_declined";
                     } else {
-                        q8_0_soa_scale_plane_to_kbn_sycl(q8_0_soa_ptr, scales_kbn, blocks_per_row,
-                                                         static_cast<int>(row_diff), stream);
                         used_woq = DnnlGemmWrapper::woq_gemm_q8_0(ctx, plan, src1_ptr, q8_0_soa_ptr, scales_kbn,
                                                                   dst_dd_i, stream);
                         if (!used_woq) {
@@ -64687,9 +64712,11 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                     // SOA plane (ONEDNN_SOA's layout), so the AOS to_fp16 dispatch
                     // below would read scale bytes as quants -- use the SOA-aware
                     // row-major dequant (same GEMM as every other arm afterwards).
+                    // full_rows held for q8_0_soa_ptr to be set: one matrix of row_diff rows.
                     const int blocks_per_row = static_cast<int>(ne00 / QK8_0);
-                    dequantize_row_q8_0_soa_to_fp16_rowmajor(q8_0_soa_ptr, dst_f16, blocks_per_row,
-                                                             static_cast<int>(row_diff), stream);
+                    dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(q8_0_soa_ptr, dst_f16, blocks_per_row,
+                                                                 static_cast<int>(row_diff), static_cast<int>(row_diff),
+                                                                 stream);
                 } else if (q8_0_coalesced_ptr) {
                     const int blocks_per_row = static_cast<int>(ne00 / QK8_0);
                     dequantize_row_q8_0_coalesced_to_fp16_rowmajor(q8_0_coalesced_ptr, dst_f16, blocks_per_row,
@@ -64840,7 +64867,7 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
             // this lookup used to fire for any Q8_0 weight unconditionally,
             // which could hand a tile-misaligned/SOA-planned weight's SOA
             // plane to this coalesced dequant. No SOA-aware fp32 dequant
-            // kernel exists (only dequantize_row_q8_0_soa_to_fp16_rowmajor,
+            // kernel exists (only dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor,
             // no _to_fp32 sibling), so a planned-SOA weight here declines
             // and falls to the generic to_fp32_sycl() path below, same as
             // any other decline reason; that path's own correctness for a
@@ -73834,26 +73861,6 @@ static bool reorder_mxfp4_coalesced_cpu(void * dst_coalesced, const void * src_a
     return true;
 }
 
-// Q8_0: [d:2][qs:32] = 34 bytes per block
-// SoA: [all qs][all d]
-
-static void reorder_q8_0_cpu(void * dst_soa, const void * src_aos, int ncols, int nrows) {
-    const size_t blocks_per_row = ncols / QK8_0;
-    const size_t nblocks        = blocks_per_row * nrows;
-
-    const uint8_t * aos    = (const uint8_t *) src_aos;
-    uint8_t *       soa_qs = (uint8_t *) dst_soa;
-    uint8_t *       soa_d  = soa_qs + nblocks * QK8_0;  // d values start after all qs
-    for (size_t ib = 0; ib < nblocks; ib++) {
-        const uint8_t * block_aos = aos + ib * sizeof(block_q8_0);
-        // Copy qs (32 bytes at offset 2 in AoS block)
-        memcpy(soa_qs + ib * QK8_0, block_aos + sizeof(ggml_half), QK8_0);
-
-        // Copy d (2 bytes at offset 0 in AoS block)
-        memcpy(soa_d + ib * sizeof(ggml_half), block_aos, sizeof(ggml_half));
-    }
-}
-
 // Q4_K: [dm:4][scales:12][qs:128] = 144 bytes per block (QK_K=256)
 
 // SoA: [all qs][all scales][all dm]
@@ -74316,7 +74323,7 @@ static bool reorder_aos_to_soa_device(const ggml_tensor * tensor,
             reorder_q4_0_aos_to_soa_sycl(src_dev, dst_dev, ncols, nrows, stream);
             break;
         case GGML_TYPE_Q8_0:
-            reorder_q8_0_aos_to_soa_sycl(src_dev, dst_dev, ncols, nrows, stream);
+            reorder_q8_0_aos_to_soa_kbn_sycl(src_dev, dst_dev, ncols, nrows, tensor->ne[1], stream);
             break;
         case GGML_TYPE_Q4_K:
             GGML_ASSERT(size % sizeof(block_q4_K) == 0);
@@ -74343,16 +74350,21 @@ static bool reorder_aos_to_soa_device(const ggml_tensor * tensor,
 }
 
 // Q8_0: 32 int8 quants + fp16 scale = 34 bytes per block
-// Reordered layout: [qs0..qsN] [d0..dN]
+// Reordered layout: all qs in block order, then one [blocks_per_row][matrix_rows] scale plane per matrix
+// (q8-scale-plane.hpp). total_rows counts the rows of every matrix in the buffer.
 
-static bool reorder_qw_q8_0(uint8_t * data_device,
-                            const int ncols,
-                            const int nrows,
-                            size_t    size,
-
-                            size_t          offset,
-                            dpct::queue_ptr stream) {
-    if (size % sizeof(block_q8_0) != 0 || offset != 0) {
+static bool reorder_qw_q8_0_kbn(uint8_t *       data_device,
+                                const int       ncols,
+                                const int64_t   total_rows,
+                                const int64_t   matrix_rows,
+                                size_t          size,
+                                size_t          offset,
+                                dpct::queue_ptr stream) {
+    if (size % sizeof(block_q8_0) != 0 || offset != 0 || matrix_rows <= 0 || total_rows % matrix_rows != 0) {
+        return false;
+    }
+    const int64_t blocks_per_row = ncols / QK8_0;
+    if (static_cast<size_t>(total_rows) * static_cast<size_t>(blocks_per_row) != size / sizeof(block_q8_0)) {
         return false;
     }
     auto        tmp     = sycl_unified_device_temp_alloc(stream, size);
@@ -74368,10 +74380,9 @@ static bool reorder_qw_q8_0(uint8_t * data_device,
         copy_event.wait();
     }
 
-    const size_t offset_blks = offset / sizeof(block_q8_0);
-    auto         qs_ptr      = data_device + offset_blks * QK8_0;
-    const size_t d_offset    = static_cast<size_t>(ncols) * static_cast<size_t>(nrows);
-    auto         d_ptr       = (sycl::half *) (qs_ptr + d_offset) + offset_blks;
+    uint8_t *    qs_ptr = data_device;
+    sycl::half * d_ptr =
+        (sycl::half *) (qs_ptr + ggml_sycl_q8_0_soa_scale_plane_offset_bytes(total_rows, blocks_per_row));
 
     auto reorder_event = sycl_reorder_parallel_for(
         stream, copy_event, size / sizeof(block_q8_0), [=](auto i) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
@@ -74383,7 +74394,9 @@ static bool reorder_qw_q8_0(uint8_t * data_device,
                 *(qs_ptr + ib * QK8_0 + j) = x[ib].qs[j];
             }
 
-            *(d_ptr + ib) = x[ib].d;
+            const int64_t row = static_cast<int64_t>(ib) / blocks_per_row;
+            const int64_t kb  = static_cast<int64_t>(ib) % blocks_per_row;
+            d_ptr[ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer(row, kb, matrix_rows, blocks_per_row)] = x[ib].d;
         });
     if (!g_ggml_sycl_use_async_mem_op) {
         reorder_event.wait_and_throw();
@@ -74483,7 +74496,7 @@ static bool reorder_data_internal_(const ggml_tensor * src0, dpct::queue_ptr str
         case GGML_TYPE_Q6_K:
             return reorder_qw_q6_k(data_device, size, 0, stream);
         case GGML_TYPE_Q8_0:
-            return reorder_qw_q8_0(data_device, ncols, nrows, size, 0, stream);
+            return reorder_qw_q8_0_kbn(data_device, ncols, nrows, src0->ne[1], size, 0, stream);
         case GGML_TYPE_MXFP4:
             return reorder_qw_mxfp4(data_device, ncols, nrows, size, 0, stream);
         default:
@@ -74678,7 +74691,8 @@ bool reorder_rows_to_soa(uint8_t *       data_device,
         case GGML_TYPE_Q6_K:
             return reorder_qw_q6_k(data_device, size, 0, stream);
         case GGML_TYPE_Q8_0:
-            return reorder_qw_q8_0(data_device, static_cast<int>(ncols), static_cast<int>(nrows), size, 0, stream);
+            // The slice is its own one-matrix buffer: its plane rows are the slice's rows.
+            return reorder_qw_q8_0_kbn(data_device, static_cast<int>(ncols), nrows, nrows, size, 0, stream);
         case GGML_TYPE_MXFP4:
             return reorder_qw_mxfp4(data_device, static_cast<int>(ncols), static_cast<int>(nrows), size, 0, stream);
         default:
@@ -78990,8 +79004,9 @@ bool ggml_sycl_update_moe_ptr_table(ggml_backend_sycl_context &  ctx,
             reorder_ctx.type  = src0->type;
             reorder_ctx.ncols = ncols;
 
-            reorder_ctx.nrows  = nrows;
-            reorder_ctx.nbytes = expert_size;
+            reorder_ctx.nrows       = nrows;
+            reorder_ctx.matrix_rows = nrows;
+            reorder_ctx.nbytes      = expert_size;
 
             reorder_ctx.dst_bytes     = expert_layout_bytes;
             reorder_ctx.layout        = layout;
@@ -80442,6 +80457,7 @@ static bool ggml_sycl_materialize_moe_tensor_phase_layout(const ggml_tensor * sr
         reorder_ctx.type             = src0->type;
         reorder_ctx.ncols            = src0->ne[0];
         reorder_ctx.nrows            = src0->ne[1];
+        reorder_ctx.matrix_rows      = src0->ne[1];
         reorder_ctx.nbytes           = src_expert_bytes;
         reorder_ctx.dst_bytes        = dst_expert_bytes;
         reorder_ctx.layout           = target_layout;
@@ -81977,10 +81993,8 @@ static bool ggml_sycl_q8_0_onednn_coalesced_enabled() {
 // llama.cpp-nz1k (prefill L2b phase 1): opt-in oneDNN WoQ-int8 PP EXECUTE arm
 // for Q8_0 dense weights materialized SOA: f16 activations x the stored int8
 // qs plane with K/32 grouped f16 scales, no per-call weight dequant
-// (DnnlGemmWrapper::woq_gemm_q8_0). Default OFF this campaign (ruling 9 /
-// nz1k c-c4jp): the arm is a phase-1 interim that stages only the scale
-// plane per call; phase 2 (llama.cpp-2zsc) stores the d plane in oneDNN
-// order and the default is decided there with the A/B numbers.
+// (DnnlGemmWrapper::woq_gemm_q8_0). Both planes are bound as stored, so the
+// arm stages nothing per call. Default OFF (ruling 9 / nz1k c-c4jp).
 //
 // llama.cpp-pktr: this gate now controls ONLY the WoQ-int8 execute path
 // inside ggml_sycl_op_mul_mat_sycl (prepare + woq_gemm_q8_0), not whether the
@@ -88418,8 +88432,8 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
 
     int64_t num_k_blocks = in_dim / QK8_0;
     // SoA layout is FLAT across all experts:
-    //   [all qs for all experts][all scales for all experts]
-    // nblocks_per_expert = out_dim * (in_dim / 32)
+    //   [all qs for all experts][one [in_dim/32][out_dim] scale plane per expert, back to back]
+    // nblocks_per_expert = out_dim * (in_dim / 32); a per-expert pointer-table image is [qs][its plane].
 
     // total_nblocks = nblocks_per_expert * n_experts
     const int64_t nblocks_per_expert = out_dim * num_k_blocks;
@@ -88609,7 +88623,7 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
             // Extra WGs (when total_tiles < max_tiles) early-exit in kernel.
             // Note: tile_map_event dependency ensures tile offsets are ready;
             // quantization completed earlier on in-order queue
-            sycl::event gemm_event = moe_xmx::launch_fused_xmx_moe_q8_0_soa<4, 4>(
+            sycl::event gemm_event = moe_xmx::launch_fused_xmx_moe_q8_0_soa_kbn<4, 4>(
                 *stream, submit_barrier(gemm_deps), base_qs, base_d,
                 reinterpret_cast<const int8_t * const *>(expert_ptrs_device), use_ptr_table, q_tokens, token_scales,
                 sorted_output, expert_offsets, expert_tile_offsets, total_tiles_host, n_experts, out_dim, in_dim,
@@ -103743,8 +103757,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             // llama.cpp-348c, llama.cpp-3460: each expert's reader follows the layout that expert is in: a device
             // expert's is the route's (the loop above refused any other), a staged one's is its slot's, AOS. MXFP4's
             // readers, the WOQ repacks and its f16 arm's SOA row-major dequant, read the route's layout alone, and
-            // NVFP4's WOQ repack reads AOS alone. Q8_0's SOA experts take dequantize_row_q8_0_soa_to_fp16_rowmajor in
-            // the phase loop below, as the PP dequant pipeline's do: ggml_get_to_fp16_sycl_for_layout answers Q8_0
+            // NVFP4's WOQ repack reads AOS alone. Q8_0's SOA experts take dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor
+            // in the phase loop below, as the PP dequant pipeline's do: ggml_get_to_fp16_sycl_for_layout answers Q8_0
             // with the AOS kernel for every layout.
             // Every other expert takes that table's converter for its layout. An expert with no reader for its layout
             // refuses the dispatch.
@@ -104440,9 +104454,11 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 const void * expert_src  = expert.ptr;
                 (void) ggml_sycl_profile_submit(*stream, dequant_label, [&](sycl::queue & profiled_queue) {
                     if (pp_q8_0_soa(expert)) {
+                        // expert.ptr is that expert's own cache entry (a per-expert key), one matrix of ne01 rows.
                         sycl::event ev;
-                        dequantize_row_q8_0_soa_to_fp16_rowmajor(expert_src, dst, static_cast<int>(ne00 / QK8_0),
-                                                                 static_cast<int>(ne01), &profiled_queue, &ev);
+                        dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(expert_src, dst, static_cast<int>(ne00 / QK8_0),
+                                                                     static_cast<int>(ne01), static_cast<int>(ne01),
+                                                                     &profiled_queue, &ev);
                         return ev;
                     }
                     if (const std::optional<sycl::event> ev = ggml_sycl_dequant_single_to_fp16(
@@ -121067,6 +121083,12 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 entry.blocks_per_row              = static_cast<int>(K / QK8_0);
                 entry.nrows                       = static_cast<int>(N);
             } else if (resolved.layout == GGML_LAYOUT_SOA && src0->type == GGML_TYPE_Q8_0) {
+                // The reader converts a whole SOA buffer, and its scale plane follows the qs of EVERY matrix of
+                // the tensor: a 3-D weight's first matrix is not a buffer of N rows, and the scratch holds N rows.
+                // Leave such a weight to the synchronous dequant.
+                if (ggml_nrows(src0) != N) {
+                    continue;
+                }
                 entry.use_q8_0_soa_rowmajor = true;
                 entry.blocks_per_row        = static_cast<int>(K / QK8_0);
                 entry.nrows                 = static_cast<int>(N);

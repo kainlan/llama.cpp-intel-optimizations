@@ -4415,6 +4415,30 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
         TIMEOUT 300
     )
 
+    # Q8_0 SOA weights through the backend: set_tensor and get_tensor, MUL_MAT at decode and prompt batch sizes,
+    # GET_ROWS and MUL_MAT_ID, each against ggml's own Q8_0 dequantisation, with a reference built from the old
+    # row-major scale order that the device output must not match. It loads no model. The backend reads
+    # GGML_SYCL_ONEDNN_WOQ_Q8 once per process, so the binary is registered once per value.
+    add_executable(test-sycl-q8-0-soa-kbn-backend test-sycl-q8-0-soa-kbn-backend.cpp)
+    target_link_libraries(test-sycl-q8-0-soa-kbn-backend PRIVATE ggml-sycl-private-fixtures)
+    target_include_directories(test-sycl-q8-0-soa-kbn-backend PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_definitions(test-sycl-q8-0-soa-kbn-backend PRIVATE
+        GGML_SYCL_WARP_SIZE=32
+        GGML_SYCL_PRIVATE_TESTING=1)
+    target_compile_options(test-sycl-q8-0-soa-kbn-backend PRIVATE "-fsycl" "-Wno-narrowing")
+    target_link_options(test-sycl-q8-0-soa-kbn-backend PRIVATE "-fsycl")
+    foreach(woq 1 0)
+        add_test(NAME test-sycl-q8-0-soa-kbn-backend-woq${woq} COMMAND $<TARGET_FILE:test-sycl-q8-0-soa-kbn-backend>)
+        set_tests_properties(test-sycl-q8-0-soa-kbn-backend-woq${woq} PROPERTIES
+            LABELS "sycl;mmvq;quant;soa;device;gpu-serial"
+            ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_ONEDNN_WOQ_Q8=${woq};LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+            RUN_SERIAL TRUE
+            SKIP_RETURN_CODE 77
+            TIMEOUT 300
+        )
+    endforeach()
+
     # Column-split form of the Q8_0 matvec against its row form and a CPU reference, SOA and coalesced. The cases are
     # in test-sycl-mmvq-q8-0-column-split-cases.h: the decode-profile shapes with and without a fused addend, SOA row
     # slices, and row counts that leave padded rows in the last work-group of each layout. It runs the production
@@ -4433,6 +4457,29 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     add_test(NAME test-sycl-mmvq-q8-0-column-split COMMAND $<TARGET_FILE:test-sycl-mmvq-q8-0-column-split>)
     set_tests_properties(test-sycl-mmvq-q8-0-column-split PROPERTIES
         LABELS "sycl;mmvq;quant;device;gpu-serial"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77
+        TIMEOUT 300
+    )
+
+    # Q8_0 SOA kernels at their launch entries: the matvec (row and column-split forms), the tile matmul and the
+    # dequantize-matvec kernels (mmvq_test_q8_0_launch, ggml_sycl_mmq_bench_launch, dmmv_test_q8_0_soa_launch). The
+    # test builds the weights itself with the scale plane in [blocks_per_row][matrix_rows] order and compares with
+    # ggml's own Q8_0 dequantisation. Each case also runs on a buffer in the old row-major order and must then miss the
+    # reference. It loads no model. Pinned to the B70 like the column-split test, whose launch entry it shares.
+    add_executable(test-sycl-q8-0-soa-kbn-kernels test-sycl-q8-0-soa-kbn-kernels.cpp)
+    target_link_libraries(test-sycl-q8-0-soa-kbn-kernels PRIVATE ggml-sycl-private-fixtures)
+    target_include_directories(test-sycl-q8-0-soa-kbn-kernels PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_definitions(test-sycl-q8-0-soa-kbn-kernels PRIVATE
+        GGML_SYCL_WARP_SIZE=32
+        GGML_SYCL_PRIVATE_TESTING=1)
+    target_compile_options(test-sycl-q8-0-soa-kbn-kernels PRIVATE "-fsycl" "-Wno-narrowing")
+    target_link_options(test-sycl-q8-0-soa-kbn-kernels PRIVATE "-fsycl")
+    add_test(NAME test-sycl-q8-0-soa-kbn-kernels COMMAND $<TARGET_FILE:test-sycl-q8-0-soa-kbn-kernels>)
+    set_tests_properties(test-sycl-q8-0-soa-kbn-kernels PROPERTIES
+        LABELS "sycl;mmvq;mmq;dmmv;quant;soa;device;gpu-serial"
         ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
         RUN_SERIAL TRUE
         SKIP_RETURN_CODE 77
@@ -5139,11 +5186,10 @@ if (Python3_Interpreter_FOUND)
         TIMEOUT 30)
 endif()
 
-# llama.cpp-nz1k (prefill L2b phase 1): the Q8_0 SOA scale-plane index mapping
-# (ggml/src/ggml-sycl/q8-scale-plane.hpp) that the oneDNN WoQ-int8 arm's scale
-# staging kernel calls, checked against a scalar reference with a positive
-# control. Pure C++ -- no SYCL, no device, no ggml link -- so it runs in every
-# sweep at any parallelism. Labelled like the other host-only quant tests.
+# The Q8_0 SOA scale-plane layout, one [blocks_per_row][matrix_rows] d plane per matrix
+# (ggml/src/ggml-sycl/q8-scale-plane.hpp): the host producer, every index helper and the window offsets checked
+# against the test's own arithmetic, with the old row-major order as a control. Pure C++ -- no SYCL, no device, no
+# ggml link -- so it runs in every sweep at any parallelism. Labelled like the other host-only quant tests.
 llama_build_and_test(test-sycl-q8-scale-plane-index.cpp)
 target_include_directories(test-sycl-q8-scale-plane-index PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
 set_tests_properties(test-sycl-q8-scale-plane-index PROPERTIES LABELS "main;sycl;quant;soa;host")

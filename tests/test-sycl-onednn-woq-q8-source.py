@@ -14,13 +14,15 @@ checks both:
   2. WOQ-INT8 EXECUTE (llama.cpp-nz1k, unchanged): whether the int8-plane
      WoQ primitive itself runs, inside ggml_sycl_op_mul_mat_sycl, is still
      gated by ggml_sycl_onednn_woq_q8_enabled() (GGML_SYCL_ONEDNN_WOQ_Q8),
-     default OFF (ruling 9 / nz1k c-c4jp: phase 1 stages the scale plane per
-     call, an opt-in interim only; the default is decided on llama.cpp-2zsc
-     with the A/B numbers). With it off, an ONEDNN_SOA-selected batch still
+     default OFF (ruling 9 / nz1k c-c4jp: phase 1 staged the scale plane per
+     call, an opt-in interim only; llama.cpp-2zsc stores the d plane in the
+     [K/32][matrix_rows] order the primitive reads, so the arm stages nothing
+     and binds the stored plane, and the default is decided there with the A/B
+     numbers). With it off, an ONEDNN_SOA-selected batch still
      reaches oneDNN PP through the SOA-aware f16 dequant + row_gemm fallback
      in the same function -- so the SOA-plane LOOKUP (writing q8_0_soa_ptr)
      must run whenever the arm is reached, unconditional of the WoQ env; only
-     the prepare/stage/execute of the WoQ primitive is gated by it.
+     the prepare/execute of the WoQ primitive is gated by it.
 
 The lookup must apply the codebase's standard eligibility predicate
 (ggml_sycl_can_use_layout_for_kernel) before its single lookup, that lookup
@@ -538,7 +540,7 @@ def test_single_gemm_call_site_consumes_the_soa_plane_and_declines_safely():
         arm, "ggml_sycl_get_weight_layout_ptr(src0, ctx.device, GGML_LAYOUT_SOA)"
     ), "the arm must consume the SOA-materialized plane (GGML_LAYOUT_SOA lookup)"
     assert 'decline = "soa_plane_not_resident"' in arm, "a missing SOA plane must decline, not proceed"
-    assert 'decline = "no_pp_scratch"' in arm, "scales must be staged only into the existing PP scratch (ruling 1)"
+    assert 'decline = "no_pp_scratch"' in arm, "an absent PP scratch must still decline distinctly (the arm no longer writes it)"
     # llama.cpp-pktr: with the WoQ-execute env off but a resident SOA plane,
     # the arm must decline with a reason that says so -- NOT
     # "soa_plane_not_resident" (the plane WAS found) and not silent success.
@@ -570,11 +572,19 @@ def test_single_gemm_call_site_consumes_the_soa_plane_and_declines_safely():
         len(list(ws_pattern("ggml_sycl_get_weight_layout_ptr(src0, ctx.device, GGML_LAYOUT_SOA)").finditer(op_body)))
         == 1
     ), "exactly one SOA getter call is allowed, inside the guarded block"
-    # The primitive must be prepared (known good) ONCE, before the staging kernel
-    # is submitted, and that same plan is what executes.
+    # The d plane is stored in the [K/32][matrix_rows] order the primitive reads, so the arm stages nothing:
+    # it binds the stored plane (the byte offset past the qs) of the one-matrix weight, and that binding is what
+    # the execute consumes. The primitive is prepared (known good) ONCE and that same plan is what executes.
     ready = arm.find("DnnlGemmWrapper::woq_q8_0_prepare(")
-    stage = arm.find("q8_0_soa_scale_plane_to_kbn_sycl(")
-    assert 0 < ready < stage, "woq_q8_0_prepare must run before the scale staging is submitted"
+    bind = ws_find(
+        arm,
+        "((const uint8_t *) q8_0_soa_ptr + ggml_sycl_q8_0_soa_scale_plane_offset_bytes(row_diff, blocks_per_row))",
+    )
+    assert bind > 0, "the arm must bind the stored scale plane in place: q8_0_soa_ptr + the plane's byte offset"
+    assert bind < ready, "the stored scale plane must be bound before the primitive is prepared"
+    assert ws_in(
+        op_body[call : call + 160], "DnnlGemmWrapper::woq_gemm_q8_0(ctx, plan, src1_ptr, q8_0_soa_ptr, scales_kbn,"
+    ), "the execute must read the scales from the bound stored plane"
     assert arm.count("DnnlGemmWrapper::woq_q8_0_prepare(") == 1, "the arm must prepare exactly once per dispatch"
     assert op_body[call:].startswith("DnnlGemmWrapper::woq_gemm_q8_0(ctx, plan,"), "the execute must consume the prepared plan"
     after = op_body[call:]
@@ -582,7 +592,7 @@ def test_single_gemm_call_site_consumes_the_soa_plane_and_declines_safely():
     # be guarded by the pointer itself (an `if (false)`-style dead branch would
     # send the SOA plane to the AOS dispatcher).
     assert re.search(
-        r"if \(q8_0_soa_ptr\) \{[^{}]*dequantize_row_q8_0_soa_to_fp16_rowmajor\(q8_0_soa_ptr", after
+        r"if \(q8_0_soa_ptr\) \{[^{}]*dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor\(q8_0_soa_ptr", after
     ), "the SOA dequant fallback must be the body of `if (q8_0_soa_ptr) {`"
     coalesced_guard_start = ws_find(after, "if (q8_0_dense_planned_layout == GGML_LAYOUT_COALESCED")
     assert coalesced_guard_start > 0, "the COALESCED lookup must be gated by the planned layout"
@@ -597,12 +607,18 @@ def test_single_gemm_call_site_consumes_the_soa_plane_and_declines_safely():
     )
 
 
-def test_scale_staging_has_exactly_one_producer():
-    # The [N][K/32] SOA order must never reach oneDNN directly (probe V5 is
-    # accepted-but-garbage); the transpose into PP scratch is the only producer.
-    assert (
-        backend.count("q8_0_soa_scale_plane_to_kbn_sycl(") == 1
-    ), "exactly one scale-staging call (the transpose into PP scratch) is expected"
+def test_no_per_call_scale_staging_exists():
+    # The old block-order [row][K/32] plane bound directly was accepted-but-garbage (probe V5), which is why a
+    # per-call transpose into PP scratch existed. The stored plane is now [K/32][matrix_rows], so the transpose
+    # and its profiler row must not come back, in the backend or in convert.
+    convert_dir = ROOT / "ggml/src/ggml-sycl"
+    for name, text in (
+        ("ggml-sycl.cpp", backend),
+        ("convert.cpp", (convert_dir / "convert.cpp").read_text()),
+        ("convert.hpp", (convert_dir / "convert.hpp").read_text()),
+    ):
+        assert "q8_0_soa_scale_plane_to_kbn_sycl" not in text, f"{name}: the per-call scale transpose must stay deleted"
+        assert "onednn_woq_q8.stage_scales" not in text, f"{name}: the transpose's profiler row must stay deleted"
 
 
 if __name__ == "__main__":

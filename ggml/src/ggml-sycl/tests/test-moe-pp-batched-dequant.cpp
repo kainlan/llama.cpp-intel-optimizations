@@ -101,6 +101,7 @@
 #include "moe-planned-model-fixture.hpp"  // the planned model's shape, experts, inventory and lifecycle
 #include "moe-pp-pack.hpp"                // moe_pp_gemm_row_align, moe_pp_phase_uniform_layout
 #include "moe-pp-q8-dot.hpp"
+#include "q8-scale-plane.hpp"
 #include "unified-cache.hpp"
 
 #include <sys/wait.h>
@@ -1541,36 +1542,67 @@ bool run_dequant_parity_checks(const std::string & types_filter,
                         !ggml_sycl_dequant_batch_supports_layout(GGML_TYPE_Q6_K, GGML_LAYOUT_SOA),
                     "batched dequant claimed an unsupported layout");
 
-            // Independent SOA fixture: one signed byte per element, then a half per block in the same row order.
-            // Reverse the pointer table and leave gaps between experts so no two are adjacent at the dense stride.
+            // Independent SOA fixture. Each expert is AOS blocks with scales and quants that differ by row, block and
+            // expert, laid out by the host producer of q8-scale-plane.hpp (one matrix of `rows` rows: the scale of
+            // block kb of row r is element kb * rows + r of its plane); the reference is ggml's own Q8_0
+            // dequantization of those blocks, rounded to f16 to nearest even like the kernel. Reverse the pointer
+            // table and leave gaps between experts so no two are adjacent at the dense stride.
             auto check_soa = [&](int64_t k, int64_t rows) {
                 constexpr size_t cap   = GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS;
                 constexpr size_t slots = cap + 1;
                 constexpr size_t guard = 13;  // halves, not bytes
                 const size_t     elems = size_t(k * rows);
+                const size_t     nb    = elems / QK8_0;
                 const size_t     pitch = ggml_row_size(GGML_TYPE_Q8_0, k) * rows + 6;
                 const size_t     bytes = (slots * elems + 2 * guard) * sizeof(sycl::half);
-                auto             src_h = alloc_dev(slots * pitch);
-                auto             dst_h = alloc_dev(bytes);
-                auto             ref_h = alloc_dev(bytes);
-                auto *           src   = static_cast<uint8_t *>(src_h.resolve(device).ptr);
-                auto *           dst   = static_cast<sycl::half *>(dst_h.resolve(device).ptr) + guard;
-                auto *           ref   = static_cast<sycl::half *>(ref_h.resolve(device).ptr) + guard;
+                require(k / QK8_0 > 1 && rows > 1, "the Q8_0 SOA fixture cannot tell the scale orders apart");
+                auto   src_h = alloc_dev(slots * pitch);
+                auto   old_h = alloc_dev(slots * pitch);
+                auto   dst_h = alloc_dev(bytes);
+                auto   ref_h = alloc_dev(bytes);
+                auto * src   = static_cast<uint8_t *>(src_h.resolve(device).ptr);
+                auto * old   = static_cast<uint8_t *>(old_h.resolve(device).ptr);
+                auto * dst   = static_cast<sycl::half *>(dst_h.resolve(device).ptr) + guard;
+                auto * ref   = static_cast<sycl::half *>(ref_h.resolve(device).ptr) + guard;
 
                 std::vector<uint8_t>      host(slots * pitch, 0xCC);
-                std::vector<const void *> ptrs(slots);
+                std::vector<uint8_t>      host_old(slots * pitch, 0xCC);  // the scale plane in block order
+                std::vector<const void *> ptrs(slots), old_ptrs(slots);
+                std::vector<uint16_t>     expected(bytes / sizeof(sycl::half), 0x5A5A);
+                const auto                to_float = ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float;
+                std::vector<block_q8_0>   aos(nb);
                 for (size_t e = 0; e < slots; ++e) {
                     const size_t off = (slots - 1 - e) * pitch + 2;
                     ptrs[e]          = src + off;
-                    for (size_t i = 0; i < elems; ++i) {
-                        host[off + i] = uint8_t(i * 53 + e * 31);
+                    old_ptrs[e]      = old + off;
+                    for (size_t row = 0; row < size_t(rows); ++row) {
+                        for (size_t kb = 0; kb < size_t(k / QK8_0); ++kb) {
+                            const size_t b     = row * size_t(k / QK8_0) + kb;
+                            const float  sign  = (row + kb + e) % 5 == 0 ? -1.0f : 1.0f;
+                            const float  scale = sign * (1.0f + float((row * 7 + kb * 3 + e) % 8) / 8.0f) *
+                                                std::ldexp(1.0f, int((row + 2 * kb + e) % 7) - 3);
+                            const ggml_fp16_t d = ggml_fp32_to_fp16(scale);
+                            std::memcpy(&aos[b].d, &d, sizeof(d));
+                            for (size_t j = 0; j < QK8_0; ++j) {
+                                aos[b].qs[j] = int8_t(b * 53 + j * 29 + e * 31);
+                            }
+                        }
                     }
-                    for (size_t b = 0; b < elems / QK8_0; ++b) {
-                        const ggml_fp16_t scale = ggml_fp32_to_fp16(float(int((b + e) % 51) - 25) / 32.0f);
-                        std::memcpy(host.data() + off + elems + b * sizeof(scale), &scale, sizeof(scale));
+                    ggml_sycl_q8_0_aos_to_soa_kbn_host(host.data() + off, aos.data(), k, rows, rows);
+                    std::memcpy(host_old.data() + off, host.data() + off, elems);
+                    for (size_t b = 0; b < nb; ++b) {
+                        std::memcpy(host_old.data() + off + elems + b * 2, &aos[b].d, 2);
+                    }
+                    for (size_t b = 0; b < nb; ++b) {
+                        float f[QK8_0];
+                        to_float(&aos[b], f, QK8_0);
+                        for (size_t j = 0; j < QK8_0; ++j) {
+                            expected[guard + e * elems + b * QK8_0 + j] = ggml_fp32_to_fp16(f[j]);
+                        }
                     }
                 }
                 copy_h2d(src_h, host.data(), host.size()).wait_and_throw();
+                copy_h2d(old_h, host_old.data(), host_old.size()).wait_and_throw();
                 auto rejected = [&](size_t count, sycl::half * out, int64_t len, int64_t width, int64_t height) {
                     return !ggml_sycl_dequant_batch_to_fp16(q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, ptrs.data(), count, out,
                                                             len, width, height, {});
@@ -1589,6 +1621,7 @@ bool run_dequant_parity_checks(const std::string & types_filter,
                     require(rejected(1, dst, elems, k, rows), "Q8_0 SOA launched without opt-in");
                     return;
                 }
+                // The single-expert path against the same reference, guards included.
                 ggml_sycl::mem_fill_async(ref_h, 0x5A, bytes, q).wait_and_throw();
                 for (size_t e = 0; e < slots; ++e) {
                     auto ev = ggml_sycl_dequant_single_to_fp16(q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, ptrs[e],
@@ -1596,9 +1629,18 @@ bool run_dequant_parity_checks(const std::string & types_filter,
                     require(ev.has_value(), "Q8_0 SOA single dequant refused");
                 }
                 q.wait_and_throw();
-                std::vector<uint16_t> expected(bytes / sizeof(sycl::half));
                 std::vector<uint16_t> got(expected.size());
-                copy_d2h(expected.data(), ref_h, bytes);
+                copy_d2h(got.data(), ref_h, bytes);
+                {
+                    size_t mismatches = 0;
+                    for (size_t i = 0; i < got.size(); ++i) {
+                        mismatches += got[i] != expected[i];
+                    }
+                    std::fprintf(stderr,
+                                 "DEQUANT_PARITY Q8_0 SOA single experts=%zu ne00=%lld ne01=%lld mismatches=%zu\n",
+                                 slots, (long long) k, (long long) rows, mismatches);
+                    require(mismatches == 0, "Q8_0 SOA single dequant differs from ggml's dequantization");
+                }
                 for (size_t count : { size_t(1), cap - 1, cap, slots }) {
                     const auto fill = ggml_sycl::mem_fill_async(dst_h, 0xA5, bytes, q);
                     for (size_t first = 0; first < count; first += cap) {
@@ -1618,10 +1660,33 @@ bool run_dequant_parity_checks(const std::string & types_filter,
                                  count, (long long) k, (long long) rows, mismatches);
                     require(mismatches == 0, "Q8_0 SOA mismatch or guard overwritten");
                 }
+                // Control: the same blocks with the scale plane in block order. Every expert's output must differ
+                // from the reference, or the fixture cannot tell the two orders apart.
+                {
+                    const auto fill = ggml_sycl::mem_fill_async(dst_h, 0xA5, bytes, q);
+                    auto ev = ggml_sycl_dequant_batch_to_fp16(q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, old_ptrs.data(), cap,
+                                                              dst, elems, k, rows, { fill });
+                    require(ev.has_value(), "Q8_0 SOA batch refused the old-order control");
+                    ev->wait_and_throw();
+                    copy_d2h(got.data(), dst_h, bytes);
+                    size_t same = 0;
+                    for (size_t e = 0; e < cap; ++e) {
+                        same += std::equal(got.begin() + guard + e * elems, got.begin() + guard + (e + 1) * elems,
+                                           expected.begin() + guard + e * elems);
+                    }
+                    std::fprintf(stderr,
+                                 "DEQUANT_PARITY Q8_0 SOA old-order control experts=%zu ne00=%lld ne01=%lld "
+                                 "experts_matching_reference=%zu\n",
+                                 cap, (long long) k, (long long) rows, same);
+                    require(same == 0,
+                            "the old-order control matches the reference: the fixture cannot tell the "
+                            "scale orders apart");
+                }
             };
             check_soa(160, 96);
             check_soa(96, 160);
-            check_soa(32, 9);  // one complete group and a one-block tail
+            check_soa(160, 9);  // an odd block count per row and a row count no group of 4 divides
+            check_soa(64, 37);
 
             constexpr int64_t n_mix          = 2;
             const size_t      q8_expert_size = ggml_row_size(GGML_TYPE_Q8_0, ne00) * static_cast<size_t>(ne01);
@@ -1644,7 +1709,7 @@ bool run_dequant_parity_checks(const std::string & types_filter,
             copy_h2d(mix_aos_dev_h, mix_aos_host.data(), mix_aos_host.size()).wait_and_throw();
             auto * mix_aos_ptr  = static_cast<uint8_t *>(mix_aos_dev_h.resolve(device).ptr);
             void * exp1_soa_ptr = exp1_soa_dev_h.resolve(device).ptr;
-            reorder_q8_0_aos_to_soa_sycl(mix_aos_ptr + q8_expert_size, exp1_soa_ptr, ne00, ne01, &q);
+            reorder_q8_0_aos_to_soa_kbn_sycl(mix_aos_ptr + q8_expert_size, exp1_soa_ptr, ne00, ne01, ne01, &q);
             q.wait_and_throw();
 
             std::vector<const void *> mix_ptrs = { mix_aos_ptr, exp1_soa_ptr };

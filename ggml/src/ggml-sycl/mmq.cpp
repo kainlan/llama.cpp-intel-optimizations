@@ -17,6 +17,7 @@
 #include "mem-ops.hpp"
 #include "mmq-esimd.hpp"
 #include "mmq-xmx.hpp"
+#include "q8-scale-plane.hpp"
 #include "vecdotq.hpp"
 
 #include <cctype>
@@ -51,6 +52,7 @@ static void ggml_sycl_mmq_dispatch(const ggml_tensor *     src0,
                                    int                     device_id,
                                    int64_t                 ne00,
                                    int64_t                 layout_rows,
+                                   int64_t                 layout_total_rows,
                                    int64_t                 ne10,
                                    int64_t                 row_low,
                                    int64_t                 row_high,
@@ -1121,8 +1123,10 @@ static __dpct_inline__ float vec_dot_q8_0_q8_1_mul_mat(const int * __restrict__ 
 }
 
 // Q8_0 SoA (Structure of Arrays) tile loading
-// Loads quantized data from SoA layout where all qs bytes come first, then all d values.
-// d_offset is the byte offset from qs_base to the start of d values.
+// Loads quantized data from SoA layout where all qs bytes come first, then the scale planes of q8-scale-plane.hpp.
+// d_offset is the byte offset from qs_base to the scale plane of the matrix the rows belong to. That plane is
+// stored [blocks_per_row][plane_rows]. row_low is the first row counted over the whole buffer (it addresses the
+// qs), plane_row_low the same row counted inside its matrix (it addresses the plane).
 // Uses MMQ_TILE_NE_K stride to match AoS load_tiles_q8_0 and vec_dot patterns.
 template <int mmq_y, int nwarps, bool need_check>
 static __dpct_inline__ void load_tiles_q8_0_soa(const int8_t * __restrict__ qs_base,
@@ -1136,6 +1140,8 @@ static __dpct_inline__ void load_tiles_q8_0_soa(const int8_t * __restrict__ qs_b
                                                 const int &          row_offset,
                                                 const int &          block_offset,
                                                 const int &          row_low,
+                                                const int &          plane_rows,
+                                                const int &          plane_row_low,
                                                 const sycl::stream * debug_stream  = nullptr,
                                                 int *                debug_counter = nullptr) {
     // Use MMQ_TILE_NE_K (32) for tile indexing to match CUDA tile sizing
@@ -1179,6 +1185,11 @@ static __dpct_inline__ void load_tiles_q8_0_soa(const int8_t * __restrict__ qs_b
     const int blocks_per_tile_x_row = MMQ_TILE_NE_K / QI8_0;  // 4 blocks per tile row
     const int kbxd                  = k % blocks_per_tile_x_row;
 
+    // The plane is stored [blocks_per_row][plane_rows], so the scales this call loads (one block, every row of
+    // the tile) are one run of the plane: the block term is fixed here and the loop adds only the tile row.
+    const int64_t d_block_row0 =
+        ggml_sycl_q8_0_soa_scale_kbn_index(plane_row_low + row_offset, block_offset + kbxd, plane_rows);
+
 #pragma unroll
     for (int i0 = 0; i0 < mmq_y; i0 += nwarps * QI8_0) {
         int i = i0 + i_offset * QI8_0 + k / blocks_per_tile_x_row;
@@ -1187,14 +1198,10 @@ static __dpct_inline__ void load_tiles_q8_0_soa(const int8_t * __restrict__ qs_b
             i = sycl::min(i, i_max);
         }
 
-        // In SoA: d values are at d_base + (row * blocks_per_row + block)
-        // row_low converts local row indices to absolute indices for SoA addressing
-        const int global_row   = row_low + row_offset + i;
-        const int global_block = global_row * blocks_per_row + block_offset + kbxd;
         if (block_offset + kbxd >= blocks_per_row) {
             x_df[i * (MMQ_TILE_NE_K / QI8_0) + i / QI8_0 + kbxd] = 0.0f;
         } else {
-            const sycl::half d_val                               = d_base[global_block];
+            const sycl::half d_val                               = d_base[d_block_row0 + i];
             // Store d as float directly - half->float conversion
             x_df[i * (MMQ_TILE_NE_K / QI8_0) + i / QI8_0 + kbxd] = d_val;
         }
@@ -4107,6 +4114,8 @@ static void mul_mat_q8_0_soa(const int8_t * __restrict__ qs_base,
                              const int                nrows_y_unpadded,
                              const int                nrows_dst,
                              const int                row_low,
+                             const int                plane_rows,
+                             const int                plane_row_low,
                              const sycl::nd_item<3> & item_ct1,
                              int *                    tile_x_qs_q8_0,
                              float *                  tile_x_d_q8_0,
@@ -4148,10 +4157,11 @@ static void mul_mat_q8_0_soa(const int8_t * __restrict__ qs_base,
 
     for (int ib0 = 0; ib0 < blocks_per_row_x; ib0 += blocks_per_iter) {
         // SoA loader - pass d_offset instead of d_base to avoid graph capture issues
-        // row_low converts local row indices to absolute indices for SoA addressing
-        load_tiles_q8_0_soa<mmq_y, nwarps, need_check>(
-            qs_base, d_offset, tile_x_ql, tile_x_df, item_ct1.get_local_id(1), nrows_x - row_x_0 - 1,
-            item_ct1.get_local_id(2), blocks_per_row_x, row_x_0, ib0, row_low, debug_stream, debug_counter);
+        // row_low addresses the qs of the whole buffer, plane_row_low the scale plane of the rows' matrix
+        load_tiles_q8_0_soa<mmq_y, nwarps, need_check>(qs_base, d_offset, tile_x_ql, tile_x_df,
+                                                       item_ct1.get_local_id(1), nrows_x - row_x_0 - 1,
+                                                       item_ct1.get_local_id(2), blocks_per_row_x, row_x_0, ib0,
+                                                       row_low, plane_rows, plane_row_low, debug_stream, debug_counter);
 
         // Y tile loading - Use MMQ_TILE_NE_K stride to match vec_dot_q8_0_q8_1_mul_mat
         // vec_dot reads: y_qs[j * MMQ_TILE_NE_K + k], y_df[j * (MMQ_TILE_NE_K/QI8_1) + k/QI8_1]
@@ -4801,7 +4811,7 @@ bool ggml_sycl_mmq_bench_launch(const mmq_bench_args & args, std::vector<sycl::e
 
     mmq_bench_event_scope scope(events);
     ::ggml_sycl_mmq_dispatch(&fake, static_cast<const char *>(args.weights), layout_base, use_layout, device_id,
-                             args.ncols, args.nrows, args.ncols, args.row_low, args.row_high, args.batch,
+                             args.ncols, args.nrows, args.nrows, args.ncols, args.row_low, args.row_high, args.batch,
                              args.src1_padded_row_size, static_cast<const char *>(args.activations), args.output,
                              args.dst_row_stride, 0, args.stream);
 
@@ -5777,8 +5787,10 @@ static void ggml_mul_mat_q8_0_q8_1_sycl(const void *    vx,
 }
 
 // SoA version of Q8_0 MMQ dispatch function
-// vx points to SoA layout: all qs first, then all d values
-// d_offset = nrows_x * ncols_x (size of qs section in bytes for Q8_0)
+// vx points to SoA layout: all qs first, then the scale planes (q8-scale-plane.hpp)
+// d_offset = bytes from vx to the scale plane of the matrix the rows belong to; that plane is stored
+// [blocks_per_row][plane_rows]. row_low = first row counted over the whole buffer (qs), plane_row_low = the same
+// row counted inside its matrix (plane)
 // nrows_y = padded Y dimension (for stride), nrows_y_unpadded = actual Y dimension (for ds offset)
 static void ggml_mul_mat_q8_0_q8_1_sycl_soa(const void *    vx,
                                             const void *    vy,
@@ -5791,6 +5803,8 @@ static void ggml_mul_mat_q8_0_q8_1_sycl_soa(const void *    vx,
                                             const int       nrows_dst,
                                             const size_t    d_offset,
                                             const int       row_low,
+                                            const int       plane_rows,
+                                            const int       plane_row_low,
                                             dpct::queue_ptr stream) try {
     int id;
     id                           = ggml_sycl_get_device_id_from_queue(*stream);
@@ -5803,48 +5817,48 @@ static void ggml_mul_mat_q8_0_q8_1_sycl_soa(const void *    vx,
     // Dispatch to architecture-specific kernel instantiation
     // Template parameters must be compile-time constants, so we use separate branches
 
-#define LAUNCH_Q8_0_SOA_KERNEL(MMQ_X, MMQ_Y, NWARPS)                                                              \
-    do {                                                                                                          \
-        constexpr int        mmq_x       = MMQ_X;                                                                 \
-        constexpr int        mmq_y       = MMQ_Y;                                                                 \
-        constexpr int        nwarps      = NWARPS;                                                                \
-        const int            block_num_x = (nrows_x + mmq_y - 1) / mmq_y;                                         \
-        const int            block_num_y = (ncols_y + mmq_x - 1) / mmq_x;                                         \
-        const sycl::range<3> block_nums(1, block_num_y, block_num_x);                                             \
-        const sycl::range<3> block_dims(1, nwarps, WARP_SIZE);                                                    \
-        const bool           need_check = (nrows_x % mmq_y != 0);                                                 \
-        dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });                               \
-        if (!need_check) {                                                                                        \
-            mmq_submit(stream, [&](sycl::handler & cgh) {                                                         \
-                sycl::local_accessor<int, 1>   tile_x_qs(sycl::range<1>(mmq_y * MMQ_TILE_NE_K + mmq_y), cgh);     \
-                sycl::local_accessor<float, 1> tile_x_d(                                                          \
-                    sycl::range<1>(mmq_y * (MMQ_TILE_NE_K / QI8_0) + mmq_y / QI8_0), cgh);                        \
-                sycl::local_accessor<int, 1>   tile_y_qs(sycl::range<1>(mmq_x * MMQ_TILE_NE_K), cgh);             \
-                sycl::local_accessor<float, 1> tile_y_df(sycl::range<1>(mmq_x * MMQ_TILE_NE_K / QI8_1), cgh);     \
-                ggml_sycl_parallel_for_grf<mmq_q8_0_soa_kernel<mmq_x, mmq_y, nwarps, false>>(                     \
-                    cgh, sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) { \
-                        mul_mat_q8_0_soa<mmq_x, mmq_y, nwarps, false>(                                            \
-                            qs_base, d_offset, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_y_unpadded,     \
-                            nrows_dst, row_low, item_ct1, get_pointer(tile_x_qs), get_pointer(tile_x_d),          \
-                            get_pointer(tile_y_qs), get_pointer(tile_y_df), nullptr, nullptr);                    \
-                    });                                                                                           \
-            });                                                                                                   \
-        } else {                                                                                                  \
-            mmq_submit(stream, [&](sycl::handler & cgh) {                                                         \
-                sycl::local_accessor<int, 1>   tile_x_qs(sycl::range<1>(mmq_y * MMQ_TILE_NE_K + mmq_y), cgh);     \
-                sycl::local_accessor<float, 1> tile_x_d(                                                          \
-                    sycl::range<1>(mmq_y * (MMQ_TILE_NE_K / QI8_0) + mmq_y / QI8_0), cgh);                        \
-                sycl::local_accessor<int, 1>   tile_y_qs(sycl::range<1>(mmq_x * MMQ_TILE_NE_K), cgh);             \
-                sycl::local_accessor<float, 1> tile_y_df(sycl::range<1>(mmq_x * MMQ_TILE_NE_K / QI8_1), cgh);     \
-                ggml_sycl_parallel_for_grf<mmq_q8_0_soa_kernel<mmq_x, mmq_y, nwarps, true>>(                      \
-                    cgh, sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) { \
-                        mul_mat_q8_0_soa<mmq_x, mmq_y, nwarps, true>(                                             \
-                            qs_base, d_offset, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_y_unpadded,     \
-                            nrows_dst, row_low, item_ct1, get_pointer(tile_x_qs), get_pointer(tile_x_d),          \
-                            get_pointer(tile_y_qs), get_pointer(tile_y_df), nullptr, nullptr);                    \
-                    });                                                                                           \
-            });                                                                                                   \
-        }                                                                                                         \
+#define LAUNCH_Q8_0_SOA_KERNEL(MMQ_X, MMQ_Y, NWARPS)                                                                  \
+    do {                                                                                                              \
+        constexpr int        mmq_x       = MMQ_X;                                                                     \
+        constexpr int        mmq_y       = MMQ_Y;                                                                     \
+        constexpr int        nwarps      = NWARPS;                                                                    \
+        const int            block_num_x = (nrows_x + mmq_y - 1) / mmq_y;                                             \
+        const int            block_num_y = (ncols_y + mmq_x - 1) / mmq_x;                                             \
+        const sycl::range<3> block_nums(1, block_num_y, block_num_x);                                                 \
+        const sycl::range<3> block_dims(1, nwarps, WARP_SIZE);                                                        \
+        const bool           need_check = (nrows_x % mmq_y != 0);                                                     \
+        dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });                                   \
+        if (!need_check) {                                                                                            \
+            mmq_submit(stream, [&](sycl::handler & cgh) {                                                             \
+                sycl::local_accessor<int, 1>   tile_x_qs(sycl::range<1>(mmq_y * MMQ_TILE_NE_K + mmq_y), cgh);         \
+                sycl::local_accessor<float, 1> tile_x_d(                                                              \
+                    sycl::range<1>(mmq_y * (MMQ_TILE_NE_K / QI8_0) + mmq_y / QI8_0), cgh);                            \
+                sycl::local_accessor<int, 1>   tile_y_qs(sycl::range<1>(mmq_x * MMQ_TILE_NE_K), cgh);                 \
+                sycl::local_accessor<float, 1> tile_y_df(sycl::range<1>(mmq_x * MMQ_TILE_NE_K / QI8_1), cgh);         \
+                ggml_sycl_parallel_for_grf<mmq_q8_0_soa_kernel<mmq_x, mmq_y, nwarps, false>>(                         \
+                    cgh, sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {     \
+                        mul_mat_q8_0_soa<mmq_x, mmq_y, nwarps, false>(                                                \
+                            qs_base, d_offset, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_y_unpadded,         \
+                            nrows_dst, row_low, plane_rows, plane_row_low, item_ct1, get_pointer(tile_x_qs),          \
+                            get_pointer(tile_x_d), get_pointer(tile_y_qs), get_pointer(tile_y_df), nullptr, nullptr); \
+                    });                                                                                               \
+            });                                                                                                       \
+        } else {                                                                                                      \
+            mmq_submit(stream, [&](sycl::handler & cgh) {                                                             \
+                sycl::local_accessor<int, 1>   tile_x_qs(sycl::range<1>(mmq_y * MMQ_TILE_NE_K + mmq_y), cgh);         \
+                sycl::local_accessor<float, 1> tile_x_d(                                                              \
+                    sycl::range<1>(mmq_y * (MMQ_TILE_NE_K / QI8_0) + mmq_y / QI8_0), cgh);                            \
+                sycl::local_accessor<int, 1>   tile_y_qs(sycl::range<1>(mmq_x * MMQ_TILE_NE_K), cgh);                 \
+                sycl::local_accessor<float, 1> tile_y_df(sycl::range<1>(mmq_x * MMQ_TILE_NE_K / QI8_1), cgh);         \
+                ggml_sycl_parallel_for_grf<mmq_q8_0_soa_kernel<mmq_x, mmq_y, nwarps, true>>(                          \
+                    cgh, sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {     \
+                        mul_mat_q8_0_soa<mmq_x, mmq_y, nwarps, true>(                                                 \
+                            qs_base, d_offset, vy, dst, ncols_x, nrows_x, ncols_y, nrows_y, nrows_y_unpadded,         \
+                            nrows_dst, row_low, plane_rows, plane_row_low, item_ct1, get_pointer(tile_x_qs),          \
+                            get_pointer(tile_x_d), get_pointer(tile_y_qs), get_pointer(tile_y_df), nullptr, nullptr); \
+                    });                                                                                               \
+            });                                                                                                       \
+        }                                                                                                             \
     } while (0)
 
     // Use same tile config as Q4_0 SoA - works well on Intel Arc
@@ -6805,6 +6819,8 @@ static const ggml_tensor * get_storage_tensor(const ggml_tensor * t) {
 struct mmq_stream_segment {
     size_t src_base      = 0;
     size_t bytes_per_row = 0;
+    // Runs the bytes of one row are stored in (ggml_sycl_soa_stream_run_offset_bytes); 1 = contiguous.
+    size_t run_count     = 1;
 };
 
 struct mmq_stream_ctx {
@@ -6818,6 +6834,8 @@ struct mmq_stream_ctx {
     int64_t             src1_ncols           = 0;
     int64_t             src1_padded_row_size = 0;
     int64_t             row_base             = 0;
+    // Rows of the source buffer the segments were laid out for.
+    int64_t             total_rows           = 0;
     layout_mode         layout               = GGML_LAYOUT_AOS;
     const uint8_t *     src_base             = nullptr;
     size_t              row_total_bytes      = 0;
@@ -6965,6 +6983,7 @@ static bool mmq_build_stream_segments(const ggml_tensor * src0,
                                       mmq_stream_ctx &    ctx) {
     ctx.segment_count   = 0;
     ctx.row_total_bytes = 0;
+    ctx.total_rows      = total_rows;
 
     if (layout == GGML_LAYOUT_AOS) {
         ctx.row_total_bytes = ggml_row_size(src0->type, ncols);
@@ -6973,10 +6992,11 @@ static bool mmq_build_stream_segments(const ggml_tensor * src0,
 
     const size_t blocks_per_row = static_cast<size_t>(ncols) / ggml_blck_size(src0->type);
     size_t       src_base       = 0;
-    auto         add_segment    = [&](size_t bytes_per_row) {
+    auto         add_segment    = [&](size_t bytes_per_row, size_t run_count = 1) {
         GGML_ASSERT(ctx.segment_count < 4);
         ctx.segments[ctx.segment_count].src_base      = src_base;
         ctx.segments[ctx.segment_count].bytes_per_row = bytes_per_row;
+        ctx.segments[ctx.segment_count].run_count     = run_count;
         ctx.segment_count++;
         src_base += static_cast<size_t>(total_rows) * bytes_per_row;
         ctx.row_total_bytes += bytes_per_row;
@@ -6996,7 +7016,8 @@ static bool mmq_build_stream_segments(const ggml_tensor * src0,
                 const size_t q_bytes = static_cast<size_t>(ncols);
                 const size_t d_bytes = blocks_per_row * sizeof(ggml_half);
                 add_segment(q_bytes);
-                add_segment(d_bytes);
+                // The SOA scale plane is stored [blocks_per_row][rows]; the COALESCED one is row-major.
+                add_segment(d_bytes, layout == GGML_LAYOUT_SOA ? blocks_per_row : 1);
             }
             break;
         case GGML_TYPE_Q4_K:
@@ -7035,6 +7056,9 @@ static bool mmq_build_stream_segments(const ggml_tensor * src0,
     return true;
 }
 
+// layout_rows counts the rows of one matrix of the SOA or COALESCED buffer at layout_base, layout_total_rows
+// those of all its matrices (equal for a dense weight); layout_row_low is the first row, counted over the
+// whole buffer.
 static void ggml_sycl_mmq_dispatch(const ggml_tensor *     src0,
                                    const char *            src0_dd_i,
                                    const void *            layout_base,
@@ -7042,6 +7066,7 @@ static void ggml_sycl_mmq_dispatch(const ggml_tensor *     src0,
                                    int                     device_id,
                                    int64_t                 ne00,
                                    int64_t                 layout_rows,
+                                   int64_t                 layout_total_rows,
                                    int64_t                 ne10,
                                    int64_t                 row_low,
                                    int64_t                 row_high,
@@ -7157,9 +7182,15 @@ static void ggml_sycl_mmq_dispatch(const ggml_tensor *     src0,
                                                       src1_padded_row_size, ne10, nrows_dst, d_offset,
                                                       static_cast<int>(layout_row_low), stream);
             } else if (use_layout == GGML_LAYOUT_SOA) {
-                const size_t nblocks        = static_cast<size_t>(layout_rows) * static_cast<size_t>(ne00 / QK8_0);
-                const size_t total_qs_bytes = nblocks * QK8_0;
-                const size_t d_offset       = total_qs_bytes;
+                // One scale plane per matrix, each stored [blocks_per_row][layout_rows] (q8-scale-plane.hpp).
+                const int64_t blocks_per_row = ne00 / QK8_0;
+                GGML_ASSERT(layout_rows > 0 && layout_total_rows % layout_rows == 0);
+                const int64_t matrix        = layout_row_low / layout_rows;
+                const int64_t plane_row_low = layout_row_low - matrix * layout_rows;
+                GGML_ASSERT(layout_row_low >= 0 && layout_row_low < layout_total_rows);
+                GGML_ASSERT(plane_row_low + row_diff <= layout_rows);
+                const size_t d_offset = ggml_sycl_q8_0_soa_scale_plane_offset_bytes(layout_total_rows, blocks_per_row) +
+                                        static_cast<size_t>(matrix * layout_rows * blocks_per_row) * sizeof(ggml_half);
 
                 GGML_SYCL_KTRACE("mmq_q8_0_soa",
                                  " ne00=%lld row_low=%lld row_diff=%lld ncols=%lld d_offset=%zu global_row=%lld",
@@ -7168,7 +7199,8 @@ static void ggml_sycl_mmq_dispatch(const ggml_tensor *     src0,
 
                 ggml_mul_mat_q8_0_q8_1_sycl_soa(layout_base, src1_ddq_i, dst_dd_i, ne00, row_diff, src1_ncols,
                                                 src1_padded_row_size, ne10, nrows_dst, d_offset,
-                                                static_cast<int>(layout_row_low), stream);
+                                                static_cast<int>(layout_row_low), static_cast<int>(layout_rows),
+                                                static_cast<int>(plane_row_low), stream);
             } else {
                 GGML_SYCL_KTRACE("mmq_q8_0_aos", " ne00=%lld row_diff=%lld ncols=%lld", (long long) ne00,
                                  (long long) row_diff, (long long) src1_ncols);
@@ -7292,14 +7324,20 @@ static sycl::event mmq_stream_copy(sycl::queue &                    queue,
         }
         size_t dst_offset = 0;
         for (int i = 0; i < ctx->segment_count; ++i) {
-            const auto & seg   = ctx->segments[i];
-            const size_t bytes = row_count * seg.bytes_per_row;
+            const auto & seg       = ctx->segments[i];
+            const size_t run_bytes = seg.bytes_per_row / seg.run_count;
+            const size_t bytes     = row_count * run_bytes;
             if (bytes == 0) {
                 continue;
             }
-            const uint8_t * src = ctx->src_base + seg.src_base + src_row * seg.bytes_per_row;
-            std::memcpy(host_slice + dst_offset, src, bytes);
-            dst_offset += bytes;
+            // The slice is a compact buffer of row_count rows: its runs follow each other.
+            for (size_t run = 0; run < seg.run_count; ++run) {
+                const uint8_t * src = ctx->src_base + seg.src_base +
+                                      ggml_sycl_soa_stream_run_offset_bytes(
+                                          run, src_row, static_cast<size_t>(ctx->total_rows), run_bytes);
+                std::memcpy(host_slice + dst_offset, src, bytes);
+                dst_offset += bytes;
+            }
         }
         GGML_ASSERT(dst_offset == slice_bytes);
         auto dst_handle =
@@ -7328,15 +7366,20 @@ static sycl::event mmq_stream_copy(sycl::queue &                    queue,
     GGML_ASSERT(src_handle.valid() && dst_handle.valid());
 
     for (int i = 0; i < ctx->segment_count; ++i) {
-        const auto & seg   = ctx->segments[i];
-        const size_t bytes = row_count * seg.bytes_per_row;
+        const auto & seg       = ctx->segments[i];
+        const size_t run_bytes = seg.bytes_per_row / seg.run_count;
+        const size_t bytes     = row_count * run_bytes;
         if (bytes == 0) {
             continue;
         }
-        const size_t src_offset = seg.src_base + src_row * seg.bytes_per_row;
-        last_evt = ggml_sycl::mem_copy_async(dst_handle, dst_offset, src_handle, src_offset, bytes, queue, cur_deps);
-        cur_deps.assign(1, last_evt);
-        dst_offset += bytes;
+        for (size_t run = 0; run < seg.run_count; ++run) {
+            const size_t src_offset = seg.src_base + ggml_sycl_soa_stream_run_offset_bytes(
+                                                         run, src_row, static_cast<size_t>(ctx->total_rows), run_bytes);
+            last_evt =
+                ggml_sycl::mem_copy_async(dst_handle, dst_offset, src_handle, src_offset, bytes, queue, cur_deps);
+            cur_deps.assign(1, last_evt);
+            dst_offset += bytes;
+        }
     }
 
     GGML_ASSERT(dst_offset == slice_bytes);
@@ -7356,15 +7399,20 @@ static sycl::event mmq_stream_copy(sycl::queue &                    queue,
         size_t expected_off = 0;
         for (int i = 0; i < ctx->segment_count && remaining > 0; ++i) {
             const auto & seg       = ctx->segments[i];
-            const size_t seg_bytes = row_count * seg.bytes_per_row;
-            if (seg_bytes == 0) {
+            const size_t run_bytes = seg.bytes_per_row / seg.run_count;
+            const size_t bytes     = row_count * run_bytes;
+            if (bytes == 0) {
                 continue;
             }
-            const uint8_t * src        = ctx->src_base + seg.src_base + src_row * seg.bytes_per_row;
-            const size_t    copy_bytes = std::min(seg_bytes, remaining);
-            std::memcpy(expected.data() + expected_off, src, copy_bytes);
-            expected_off += copy_bytes;
-            remaining -= copy_bytes;
+            for (size_t run = 0; run < seg.run_count && remaining > 0; ++run) {
+                const uint8_t * src = ctx->src_base + seg.src_base +
+                                      ggml_sycl_soa_stream_run_offset_bytes(
+                                          run, src_row, static_cast<size_t>(ctx->total_rows), run_bytes);
+                const size_t copy_bytes = std::min(bytes, remaining);
+                std::memcpy(expected.data() + expected_off, src, copy_bytes);
+                expected_off += copy_bytes;
+                remaining -= copy_bytes;
+            }
         }
 
         std::vector<sycl::event> verify_deps = cur_deps;
@@ -7411,10 +7459,11 @@ static sycl::event mmq_stream_slice(sycl::queue &                    queue,
     const void * layout_ptr =
         (ctx->layout == GGML_LAYOUT_SOA || ctx->layout == GGML_LAYOUT_COALESCED) ? device_slice : nullptr;
 
+    // The slice is a compact one-matrix buffer of row_count rows.
     ggml_sycl_mmq_dispatch(ctx->src0, static_cast<const char *>(device_slice), layout_ptr, ctx->layout, ctx->device_id,
-                           ctx->ne00, static_cast<int64_t>(row_count), ctx->ne10, 0, static_cast<int64_t>(row_count),
-                           ctx->src1_ncols, ctx->src1_padded_row_size, ctx->src1_ddq_i, dst_ptr, ctx->dst_row_stride, 0,
-                           &queue);
+                           ctx->ne00, static_cast<int64_t>(row_count), static_cast<int64_t>(row_count), ctx->ne10, 0,
+                           static_cast<int64_t>(row_count), ctx->src1_ncols, ctx->src1_padded_row_size, ctx->src1_ddq_i,
+                           dst_ptr, ctx->dst_row_stride, 0, &queue);
 
     // Ensure the returned event only completes after the MMQ kernel finishes,
     // even on out-of-order queues, so staging buffers are not reused early.
@@ -7472,6 +7521,8 @@ void ggml_sycl_op_mul_mat_q(ggml_backend_sycl_context & ctx,
     const ggml_tensor * storage        = src0;
     const void *        layout_base    = nullptr;
     int64_t             layout_rows    = src0->ne[1];
+    // Rows of every matrix of the layout buffer; layout_rows counts one matrix.
+    int64_t             layout_total_rows = src0->ne[1];
     int64_t             layout_row_low = 0;
 
     layout_mode chosen      = GGML_LAYOUT_AOS;
@@ -7519,6 +7570,7 @@ void ggml_sycl_op_mul_mat_q(ggml_backend_sycl_context & ctx,
             dispatch_resolved = resolved;
             mode        = (layout == GGML_LAYOUT_SOA) ? reorder_mode::SOA : reorder_mode::COALESCED;
             layout_rows = storage->ne[1];
+            layout_total_rows = ggml_nrows(storage);
             if (src0->view_src != nullptr) {
                 layout_row_low = row_low + src0->view_offs / src0->nb[1];
             } else {
@@ -7603,6 +7655,7 @@ void ggml_sycl_op_mul_mat_q(ggml_backend_sycl_context & ctx,
             mode                = reorder_mode::NONE;
             layout_base         = nullptr;
             layout_rows         = src0->ne[1];
+            layout_total_rows   = src0->ne[1];
             layout_row_low      = 0;
             view                = {};
             continue;
@@ -7728,9 +7781,9 @@ void ggml_sycl_op_mul_mat_q(ggml_backend_sycl_context & ctx,
         }
     }
 
-    ggml_sycl_mmq_dispatch(src0, dispatch_ptr, dispatch_base, dispatch_layout, device_id, ne00, build_rows, ne10,
-                           row_low, row_high, src1_ncols, src1_padded_row_size, src1_ddq_i, dst_dd_i, nrows_dst,
-                           layout_row_low, stream);
+    ggml_sycl_mmq_dispatch(src0, dispatch_ptr, dispatch_base, dispatch_layout, device_id, ne00, build_rows,
+                           layout_total_rows, ne10, row_low, row_high, src1_ncols, src1_padded_row_size, src1_ddq_i,
+                           dst_dd_i, nrows_dst, layout_row_low, stream);
     commit_terminal();
 
     GGML_UNUSED(src1);

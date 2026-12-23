@@ -3,6 +3,7 @@
 
 #include "common.hpp"
 #include "moe-sort.hpp"
+#include "q8-scale-plane.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -477,259 +478,6 @@ void launch_xmx_moe_gemm_q8_0(const void *       weights_qs,  // [in_dim/32, out
 
 }  // end launch_xmx_moe_gemm_q8_0
 
-// Q8_0 SoA XMX GEMM for a single expert's token batch
-// Same as launch_xmx_moe_gemm_q8_0 but reads from SoA-formatted weights
-//
-// SoA layout (per expert):
-//   - qs: [nblocks * 32] int8 values contiguously
-//   - d:  [nblocks * 2] fp16 scales contiguously
-// Where nblocks = out_dim * (in_dim / 32)
-//
-// Block indexing: block_idx = out_col * num_k_blocks + k_block
-//   - qs offset: block_idx * 32
-//   - d offset: block_idx
-//
-template <int TILES_M = 4, int TILES_N = 4>
-void launch_xmx_moe_gemm_q8_0_soa(const int8_t *       weights_qs,    // [out_dim * in_dim] SoA quantized values
-                                  const sycl::half *   weights_d,     // [out_dim * in_dim/32] SoA scales
-                                  const int8_t *       q_tokens,      // [batch, in_dim] pre-quantized int8
-                                  const sycl::half *   token_scales,  // [batch, in_dim/32] token scales
-                                  sycl::half *         output,        // [batch, out_dim]
-                                  int64_t              batch,
-                                  int64_t              out_dim,
-                                  int64_t              in_dim,
-                                  const MoEXMXConfig & cfg,
-                                  sycl::queue &        queue) {
-    constexpr int XMX_M   = 8;
-    constexpr int XMX_N   = 16;
-    constexpr int XMX_K   = 32;
-    constexpr int SG_SIZE = 16;
-
-    // Work-group grid
-    int wg_out_rows = TILES_M * XMX_M;  // 32 output rows per WG
-    int wg_out_cols = TILES_N * XMX_N;  // 64 output cols per WG
-
-    sycl::range<2> global{ static_cast<size_t>((batch + wg_out_rows - 1) / wg_out_rows * cfg.wg_size),
-                           static_cast<size_t>((out_dim + wg_out_cols - 1) / wg_out_cols) };
-    sycl::range<2> local{ static_cast<size_t>(cfg.wg_size), 1 };
-
-    // Compute num_sgs for per-sub-group SLM allocation
-    const int num_sgs = cfg.wg_size / SG_SIZE;
-
-    queue
-        .submit([&](sycl::handler & cgh) {
-            // SLM for unpacked weight tiles
-            constexpr int                   slm_weights_size = TILES_N * XMX_N * XMX_K;
-            sycl::local_accessor<int8_t, 1> slm_weights(sycl::range<1>(slm_weights_size), cgh);
-
-            // Per-sub-group SLM for accumulator extraction
-            constexpr int                   slm_acc_per_sg = XMX_M * XMX_N * sizeof(int32_t);
-            const int                       slm_acc_size   = num_sgs * slm_acc_per_sg;
-            sycl::local_accessor<int8_t, 1> slm_acc(sycl::range<1>(slm_acc_size), cgh);
-
-            // SLM for token tiles
-            sycl::local_accessor<int8_t, 1> slm_tokens(sycl::range<1>(TILES_M * XMX_M * XMX_K), cgh);
-
-            // SLM for scales
-            sycl::local_accessor<float, 1> slm_token_scales(sycl::range<1>(TILES_M * XMX_M), cgh);
-            sycl::local_accessor<float, 1> slm_weight_scales(sycl::range<1>(TILES_N * XMX_N), cgh);
-
-            cgh.parallel_for(
-                sycl::nd_range<2>(global, local), [=](sycl::nd_item<2> item) [[intel::reqd_sub_group_size(SG_SIZE)]] {
-                    auto sg    = item.get_sub_group();
-                    int  sg_id = sg.get_group_linear_id();
-
-                    int wg_row = item.get_group(0) * wg_out_rows;
-                    int wg_col = item.get_group(1) * wg_out_cols;
-
-                    if (wg_row >= batch) {
-                        return;
-                    }
-
-                    // Initialize accumulators
-                    joint_matrix<sycl::sub_group, int32_t, use::accumulator, XMX_M, XMX_N> acc[TILES_M][TILES_N];
-
-                    for (int tm = 0; tm < TILES_M; tm++) {
-                        for (int tn = 0; tn < TILES_N; tn++) {
-                            joint_matrix_fill(sg, acc[tm][tn], 0);
-                        }
-                    }
-
-                    float float_acc[TILES_M][TILES_N][XMX_M * XMX_N] = { { { 0.0f } } };
-
-                    const int64_t num_k_blocks  = in_dim / XMX_K;
-                    int           lane          = sg.get_local_linear_id();
-                    int           num_sgs_local = cfg.wg_size / SG_SIZE;
-
-                    for (int64_t k_block = 0; k_block < num_k_blocks; k_block++) {
-                        int64_t k = k_block * XMX_K;
-
-                        // === Cooperative token loading to SLM ===
-                        constexpr int slm_tokens_size = TILES_M * XMX_M * XMX_K;
-                        int           items_per_sg    = slm_tokens_size / num_sgs_local;
-                        int           sg_offset       = sg_id * items_per_sg;
-                        for (int i = 0; i < items_per_sg; i += SG_SIZE) {
-                            int idx = sg_offset + i + lane;
-                            if (idx < slm_tokens_size) {
-                                int     tile_row   = idx / XMX_K;
-                                int     tile_k     = idx % XMX_K;
-                                int     global_row = wg_row + tile_row;
-                                int64_t global_k   = k + tile_k;
-                                if (global_row < batch && global_k < in_dim) {
-                                    slm_tokens[idx] = q_tokens[global_row * in_dim + global_k];
-                                } else {
-                                    slm_tokens[idx] = 0;
-                                }
-                            }
-                        }
-
-                        // === Load token scales for this K-block ===
-                        if (sg_id < (TILES_M * XMX_M + SG_SIZE - 1) / SG_SIZE) {
-                            int row_idx = sg_id * SG_SIZE + lane;
-                            if (row_idx < TILES_M * XMX_M) {
-                                int global_row = wg_row + row_idx;
-                                if (global_row < batch) {
-                                    slm_token_scales[row_idx] =
-                                        static_cast<float>(token_scales[global_row * num_k_blocks + k_block]);
-                                } else {
-                                    slm_token_scales[row_idx] = 0.0f;
-                                }
-                            }
-                        }
-
-                        // === SoA Weight Loading to SLM ===
-                        // SoA layout: qs values are contiguous, 32 bytes per block
-                        // Block index = out_col * num_k_blocks + k_block
-                        int weights_per_sg = slm_weights_size / num_sgs_local;
-                        int w_sg_offset    = sg_id * weights_per_sg;
-
-                        for (int i = 0; i < weights_per_sg; i += SG_SIZE) {
-                            int idx = w_sg_offset + i + lane;
-                            if (idx < slm_weights_size) {
-                                int out_col_local = idx / XMX_K;
-                                int k_elem        = idx % XMX_K;
-
-                                int global_col = wg_col + out_col_local;
-
-                                int8_t val = 0;
-                                if (global_col < out_dim) {
-                                    // SoA: block_idx * 32 + k_elem
-                                    int64_t block_idx = global_col * num_k_blocks + k_block;
-                                    val               = weights_qs[block_idx * QK8_0 + k_elem];
-                                }
-                                slm_weights[k_elem + out_col_local * XMX_K] = val;
-                            }
-                        }
-
-                        // === Load SoA scales for weight columns ===
-                        if (sg_id < (TILES_N * XMX_N + SG_SIZE - 1) / SG_SIZE) {
-                            int col_idx = sg_id * SG_SIZE + lane;
-                            if (col_idx < TILES_N * XMX_N) {
-                                int global_col = wg_col + col_idx;
-                                if (global_col < out_dim) {
-                                    // SoA: scales are at block_idx directly
-                                    int64_t block_idx          = global_col * num_k_blocks + k_block;
-                                    slm_weight_scales[col_idx] = static_cast<float>(weights_d[block_idx]);
-                                } else {
-                                    slm_weight_scales[col_idx] = 0.0f;
-                                }
-                            }
-                        }
-
-                        item.barrier(sycl::access::fence_space::local_space);
-
-                        // === XMX Computation (only sub-group 0 computes) ===
-                        // FIX: Only sg_id == 0 performs computation to avoid race conditions
-                        // where all sub-groups would write to same output locations.
-                        // Other sub-groups helped with cooperative data loading above.
-                        if (sg_id == 0) {
-                            joint_matrix<sycl::sub_group, int8_t, use::a, XMX_M, XMX_K, layout::row_major> mat_a;
-                            joint_matrix<sycl::sub_group, int8_t, use::b, XMX_K, XMX_N, layout::col_major> mat_b;
-
-                            for (int tm = 0; tm < TILES_M; tm++) {
-                                // Load mat_a PER TILE (each tm processes different row)
-                                // FIX: Was loading once before loop, causing wrong tokens for rows > 0
-                                // SLM layout: [TILES_M * XMX_M * XMX_K], so tile tm starts at offset tm * XMX_M * XMX_K
-                                auto slm_tokens_ptr = sycl::address_space_cast<sycl::access::address_space::local_space,
-                                                                               sycl::access::decorated::no>(
-                                    &slm_tokens[tm * XMX_M * XMX_K]);
-                                joint_matrix_load(sg, mat_a, slm_tokens_ptr, XMX_K);
-
-                                for (int tn = 0; tn < TILES_N; tn++) {
-                                    int row = wg_row + tm * XMX_M;
-                                    int col = wg_col + tn * XMX_N;
-
-                                    if (row < batch && col < out_dim) {
-                                        auto slm_weights_ptr =
-                                            sycl::address_space_cast<sycl::access::address_space::local_space,
-                                                                     sycl::access::decorated::no>(
-                                                &slm_weights[tn * XMX_N * XMX_K]);
-                                        joint_matrix_load(sg, mat_b, slm_weights_ptr, XMX_K);
-
-                                        joint_matrix_mad(sg, acc[tm][tn], mat_a, mat_b, acc[tm][tn]);
-
-                                        constexpr int acc_elements = XMX_M * XMX_N;
-                                        int32_t *     acc_slm_raw =
-                                            reinterpret_cast<int32_t *>(&slm_acc[0]);  // sg_id == 0, use offset 0
-                                        auto acc_slm_ptr =
-                                            sycl::address_space_cast<sycl::access::address_space::local_space,
-                                                                     sycl::access::decorated::no>(acc_slm_raw);
-                                        joint_matrix_store(sg, acc[tm][tn], acc_slm_ptr, XMX_N, layout::row_major);
-
-                                        sycl::group_barrier(sg);
-
-                                        for (int i = lane; i < XMX_M * XMX_N; i += SG_SIZE) {
-                                            int tile_row   = i / XMX_N;
-                                            int tile_col   = i % XMX_N;
-                                            int global_row = row + tile_row;
-                                            int global_col = col + tile_col;
-                                            if (global_row < batch && global_col < out_dim) {
-                                                float   t_scale = slm_token_scales[tm * XMX_M + tile_row];
-                                                float   w_scale = slm_weight_scales[tn * XMX_N + tile_col];
-                                                int32_t raw     = acc_slm_raw[i];
-                                                float_acc[tm][tn][i] += raw * t_scale * w_scale;
-                                            }
-                                        }
-
-                                        joint_matrix_fill(sg, acc[tm][tn], 0);
-                                    }
-                                }
-                            }
-                        }
-
-                        item.barrier(sycl::access::fence_space::local_space);
-                    }  // end K-loop
-
-                    // === Final output store (only sub-group 0 writes) ===
-                    if (sg_id == 0) {
-                        for (int tm = 0; tm < TILES_M; tm++) {
-                            for (int tn = 0; tn < TILES_N; tn++) {
-                                int row = wg_row + tm * XMX_M;
-                                int col = wg_col + tn * XMX_N;
-
-                                if (row < batch && col < out_dim) {
-                                    // Extract all XMX_M * XMX_N elements from accumulator (8x16 output, FP16)
-                                    for (int i = lane; i < XMX_M * XMX_N; i += SG_SIZE) {
-                                        int tile_row = i / XMX_N;
-                                        int tile_col = i % XMX_N;
-                                        int out_row  = row + tile_row;
-                                        int out_col  = col + tile_col;
-                                        if (out_row < batch && out_col < out_dim) {
-                                            output[out_row * out_dim + out_col] = sycl::half(float_acc[tm][tn][i]);
-                                        }
-                                    }
-                                }
-
-                                (void) acc[tm][tn];
-                            }
-                        }
-                    }
-                });
-        })
-        .wait();
-
-}  // end launch_xmx_moe_gemm_q8_0_soa
-
 // Fused XMX MoE kernel - GPU-side expert assignment for graph compatibility
 // Each work-group determines its expert via binary search, eliminating host iteration
 //
@@ -742,12 +490,16 @@ void launch_xmx_moe_gemm_q8_0_soa(const int8_t *       weights_qs,    // [out_di
 //   expert_offsets: [n_experts + 1] token offsets (cumulative sum of counts)
 //   expert_tile_offsets: [n_experts + 1] tile offsets (cumulative sum of ceil(count/tile_M))
 //   total_tiles: total work-groups to launch
+//
+// Weights are Q8_0 SoA as stored (q8-scale-plane.hpp): an expert is one matrix of out_dim rows, its qs row-major
+// and its scales one [in_dim/32][out_dim] plane. The plane rows are out_dim both for a per-expert image of the
+// pointer table ([qs][plane]) and for one buffer over all experts ([qs of all experts][planes back to back]).
 template <int TILES_M = 4, int TILES_N = 4>
-sycl::event launch_fused_xmx_moe_q8_0_soa(
+sycl::event launch_fused_xmx_moe_q8_0_soa_kbn(
     sycl::queue &          queue,
     sycl::event            dep_event,
     const int8_t *         all_expert_qs,        // [n_experts * out_dim * in_dim] SoA qs
-    const sycl::half *     all_expert_d,         // [n_experts * out_dim * in_dim/32] SoA scales
+    const sycl::half *     all_expert_d,         // [n_experts][in_dim/32][out_dim] SoA scale planes
     const int8_t * const * expert_ptrs,          // Optional pointer table (SoA per expert)
     bool                   use_ptr_table,
     const int8_t *         q_tokens,             // [total_pairs, in_dim] pre-quantized
@@ -916,14 +668,15 @@ sycl::event launch_fused_xmx_moe_q8_0_soa(
                         }
                     }
 
-                    // Load weight scales
+                    // Load weight scales: the plane is [num_k_blocks][out_dim], so the scales this K-block needs
+                    // for consecutive output rows are adjacent.
                     if (sg_id < (TILES_N * XMX_N + SG_SIZE - 1) / SG_SIZE) {
                         int col_idx = sg_id * SG_SIZE + lane;
                         if (col_idx < TILES_N * XMX_N) {
                             int global_col = wg_col + col_idx;
                             if (global_col < out_dim) {
-                                int64_t block_idx          = global_col * num_k_blocks + k_block;
-                                slm_weight_scales[col_idx] = static_cast<float>(expert_d[block_idx]);
+                                slm_weight_scales[col_idx] = static_cast<float>(
+                                    expert_d[ggml_sycl_q8_0_soa_scale_kbn_index(global_col, k_block, out_dim)]);
                             } else {
                                 slm_weight_scales[col_idx] = 0.0f;
                             }
@@ -1010,7 +763,7 @@ sycl::event launch_fused_xmx_moe_q8_0_soa(
 }
 
 // Q8_0 Coalesced XMX GEMM for a single expert's token batch
-// Same as launch_xmx_moe_gemm_q8_0_soa but reads from coalesced-formatted weights
+// Same as launch_xmx_moe_gemm_q8_0 but reads from coalesced-formatted weights
 //
 // Coalesced layout (per expert):
 //   Weights are organized in tiles of TILE_BLOCKS=16 blocks.

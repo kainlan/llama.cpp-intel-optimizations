@@ -79,9 +79,12 @@ ROOT_EXTRA = "static_cast<const ggml_tensor_extra_gpu *>(root->extra)"
 WRITE_FORM = re.compile(r"\bextra->own_data_layout\s*=(?!=)\s*[^;]*;")
 READ_FORM = re.compile(r"\bextra\s*\?\s*extra->own_data_layout\s*:\s*GGML_LAYOUT_AOS\s*;")
 SEAM_FORM = re.compile(r"\brecords\.own_range_layout\s*=\s*extra->own_data_layout\s*;")
-# The calls the reader may make (C). Member calls are on the scratch vector only.
+# The calls the reader may make (C). Member calls are on the scratch vector only. ggml_blck_size and the two
+# ggml_sycl_soa_slice_run* helpers (soa-readback.hpp) are pure geometry: they read the tensor type, the plane table and
+# the row slice the reader built, never a layout record (the Q8_0 d plane is stored per matrix).
 READER_CALLS = {"ggml_sycl_buffer_read_stored_bytes", "ggml_sycl_warn_stored_order_read",
                 "ggml_sycl_soa_plane_table_for_type", "ggml_sycl_soa_to_aos_window", "ggml_nbytes", "GGML_ASSERT",
+                "ggml_blck_size", "ggml_sycl_soa_slice_run_count", "ggml_sycl_soa_slice_run",
                 "static_cast", "std::max", "std::min"}
 READER_MEMBER_CALLS = {"resize", "data"}
 KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof"}

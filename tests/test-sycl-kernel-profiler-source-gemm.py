@@ -146,7 +146,7 @@ def test_dense_f16_conversion_events_share_the_gemm_shape() -> None:
     sink = (GEMM.parent / "dense-f16-profile.hpp").read_text(encoding="utf-8")
     assert "sink && sink->queue == queue" in sink and "active = previous" in sink
     for name in ("dequantize_row_q4_K_sycl(", "convert_unary_nc_sycl(",
-                 "dequantize_row_q8_0_coalesced_rowmajor(", "dequantize_row_q8_0_soa_to_fp16_rowmajor("):
+                 "dequantize_row_q8_0_coalesced_rowmajor(", "dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor("):
         body = slice_between(convert, name, "\n}")
         assert "dense_f16_record_conversion(" in body
         assert "wait(" not in body and "ext_oneapi_get_last_event" not in body
