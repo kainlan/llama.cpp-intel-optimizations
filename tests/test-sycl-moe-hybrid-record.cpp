@@ -719,7 +719,7 @@ static int test_decode_census() {
     c.record(census_entry(-5, true));  // a path out of range is a gap in the markers, not a lost entry
 
     CHECK(c.entries[0] == 6 && c.entries[1] == 2, "decode and prompt entries are kept apart");
-    CHECK(c.consistent(), "the paths add up to the entries");
+    CHECK(c.unclassified() == 2 && !c.consistent(), "an entry no marker claims makes the census inconsistent");
     CHECK(c.rows[0][MOE_DECODE_CENSUS_UNCLASSIFIED].entries == 2, "an unclaimed entry shows as unclassified");
     CHECK(c.rows[1][MOE_DECODE_CENSUS_RETAINED].entries == 1 && c.rows[0][MOE_DECODE_CENSUS_RETAINED].entries == 1,
           "the same path in prompt and decode is two rows");
@@ -745,8 +745,8 @@ static int test_decode_census() {
     CHECK(c.final_due(), "the closing block is due");
     char buf[512];
     CHECK(c.format_total(buf, sizeof buf, true) > 0 &&
-              std::strstr(buf, "decode=6 decode_paths=6 prompt=2 prompt_paths=2") && std::strstr(buf, "consistent=1") &&
-              std::strstr(buf, "nodes_without_entry=4"),
+              std::strstr(buf, "decode=6 prompt=2 unclassified=2") && std::strstr(buf, "consistent=0") &&
+              std::strstr(buf, "nodes_without_entry=4 entries_without_node=0"),
           "the totals line carries both phases and the reconciliation");
     CHECK(c.format_row(buf, sizeof buf, 0, MOE_DECODE_CENSUS_HYBRID_CHAINED, true) > 0 &&
               std::strstr(buf, "submit_us=5 wait_us=4 job_block_us=2"),
@@ -761,6 +761,17 @@ static int test_decode_census() {
         c.record(census_entry(MOE_DECODE_CENSUS_DIRECT_RESIDENT, true));
     }
     CHECK(c.periodic_due(200) && c.final_due(), "200 further entries make a periodic block due");
+
+    // Claimed entries over as many graph nodes are consistent, also with nodes a replay ran; one counted twice is not.
+    moe_decode_census d;
+    d.graph_moe_nodes = 3;
+    d.record(census_entry(MOE_DECODE_CENSUS_DIRECT_RESIDENT, true));
+    d.record(census_entry(MOE_DECODE_CENSUS_HYBRID_CHAINED, true));
+    CHECK(d.consistent() && d.moe_nodes_without_entry() == 1, "a node a replay ran is no fault");
+    d.record(census_entry(MOE_DECODE_CENSUS_HYBRID_CHAINED, true));
+    CHECK(d.consistent() && d.moe_nodes_without_entry() == 0, "every node counted once");
+    d.record(census_entry(MOE_DECODE_CENSUS_HYBRID_CHAINED, true));
+    CHECK(!d.consistent() && d.entries_without_node() == 1, "a decode node counted twice is a fault");
     return 0;
 }
 

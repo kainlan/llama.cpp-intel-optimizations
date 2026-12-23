@@ -16,7 +16,7 @@ census. It is a timing run. The split changes output bits by design, so its logi
 `GGML_SYCL_MOE_Q8_SPLIT_PCT=50,67,80` rotated the GPU share of the rows over layers 26-38 and the four micro-batches, so
 52 layer-batches ran, 48 of them with an end stamp, at three shares. All 52 boundaries equal the ones the archived route
 capture predicts, and the gate, up and down projections of each layer-batch used the same one. Data: [`qwen4-b70-split-sweep.tsv`](qwen4-b70-split-sweep.tsv), from the log through
-[`qwen4-b70-split-sweep-parse.py`](qwen4-b70-split-sweep-parse.py).
+[`qwen4-b70-split-sweep-parse.py`](qwen4-b70-split-sweep-parse.py) `--split-ordinal`.
 
 Two limits of this run. At `92dad2ddb1` the rotation counted scheduler splits, not micro-batches, so the `batch` column
 is a split ordinal; the shares still came out as 17, 17 and 18 layer-batches. And the census ran in the same process,
