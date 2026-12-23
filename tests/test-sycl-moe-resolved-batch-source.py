@@ -350,11 +350,9 @@ def dispatch_reject_violations(mmvq: str, mmvq_header: str, sycl: str, seam: str
 
 
 def stable_lease_guards(header_tokens: list[str]) -> bool:
-    # A hash hit is not an identity match. The linear fallback must also
-    # compare before sharing, independently of what the indexed arm does.
+    # Sharing a lease requires a full stable-identity comparison, never a pointer or hash match alone.
     guard = 'if (retained.stable_identity_equal(route.lease)) { route.lease = retained;'
-    return (contains_tokens(header_tokens, 'const mem_handle & retained = out.batch.operands[it->second].lease(); ' + guard)
-            and contains_tokens(header_tokens, 'for (const mem_handle & retained : canonical_leases) { ' + guard))
+    return contains_tokens(header_tokens, 'for (const mem_handle & retained : canonical_leases) { ' + guard)
 
 
 def violations(header: str, source: str, host_test: str, mem_handle_source: str) -> list[str]:
@@ -1348,10 +1346,9 @@ def test_refusal_behavior_never_publishes_ready_or_reports_success() -> None:
 def test_each_lease_lookup_requires_identity_equality() -> None:
     header = HEADER.read_text()
     guard = 'if (retained.stable_identity_equal(route.lease))'
-    indexed, between, linear = header.split(guard)
+    before, after = header.split(guard)
     assert stable_lease_guards(tokens(header))
-    assert not stable_lease_guards(tokens(indexed + 'if (true)' + between + guard + linear))
-    assert not stable_lease_guards(tokens(indexed + guard + between + 'if (true)' + linear))
+    assert not stable_lease_guards(tokens(before + 'if (true)' + after))
 
 
 def test_contract_and_mutation_witnesses() -> None:

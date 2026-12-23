@@ -15,9 +15,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <memory>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1007,27 +1005,15 @@ inline std::atomic<int64_t> & memo_hit_calls_accum() {
 }
 }  // namespace ggml_sycl_resolve_batch_profile
 
-namespace detail {
-
-// Qualification only. Keep decode and tiny batches on the original linear path.
-inline bool use_indexed_moe_leases(size_t count, size_t slots_per_token) {
-    if (count <= 8 || count <= slots_per_token) {
-        return false;
-    }
-    static const bool enabled = [] {
-        const char * value = std::getenv("GGML_SYCL_MOE_INDEXED_LEASES");
-        return value && value[0] == '1' && value[1] == '\0';
-    }();
-    return enabled;
-}
-
-template <typename Resolver, typename Hash>
-moe_resolved_batch_result build_moe_resolved_batch_impl(const int32_t * ids,
-                                                        size_t          count,
-                                                        size_t          slots_per_token,
-                                                        int             submit_device,
-                                                        Resolver &&     resolver,
-                                                        Hash            hash) {
+// Every occurrence is resolved and produces one operand with its original
+// token and slot.  Retained handles may be canonicalized only by stable owner
+// identity; expert IDs and raw pointers are never identity keys.
+template <typename Resolver>
+moe_resolved_batch_result build_moe_resolved_batch(const int32_t * ids,
+                                                   size_t          count,
+                                                   size_t          slots_per_token,
+                                                   int             submit_device,
+                                                   Resolver &&     resolver) {
     moe_resolved_batch_result out;
     out.batch.submit_device   = submit_device;
     out.batch.slots_per_token = slots_per_token;
@@ -1041,8 +1027,7 @@ moe_resolved_batch_result build_moe_resolved_batch_impl(const int32_t * ids,
         out.batch.expert_ids.assign(ids, ids + count);
     }
     out.batch.operands.reserve(count);
-    constexpr bool indexed = !std::is_same_v<Hash, std::nullptr_t>;
-    std::conditional_t<indexed, std::unordered_multimap<size_t, size_t>, std::vector<mem_handle>> canonical_leases;
+    std::vector<mem_handle> canonical_leases;
 
     // resolver(expert_id) depends only on expert_id (plus the fixed src0/device/
     // layout/count captured by the caller's closure) -- it is not a function of
@@ -1121,34 +1106,16 @@ moe_resolved_batch_result build_moe_resolved_batch_impl(const int32_t * ids,
             return out;
         }
 
-        if constexpr (indexed) {
-            // Validation above excludes unstable handles. Index only the first
-            // operand of each identity, never a pointer or a second lease copy.
-            const size_t key = hash(route.lease);
-            const auto range = canonical_leases.equal_range(key);
-            auto it = range.first;
-            for (; it != range.second; ++it) {
-                const mem_handle & retained = out.batch.operands[it->second].lease();
-                if (retained.stable_identity_equal(route.lease)) {
-                    route.lease = retained;
-                    break;
-                }
+        bool known_identity = false;
+        for (const mem_handle & retained : canonical_leases) {
+            if (retained.stable_identity_equal(route.lease)) {
+                route.lease    = retained;
+                known_identity = true;
+                break;
             }
-            if (it == range.second) {
-                canonical_leases.emplace(key, i);
-            }
-        } else {
-            bool known_identity = false;
-            for (const mem_handle & retained : canonical_leases) {
-                if (retained.stable_identity_equal(route.lease)) {
-                    route.lease    = retained;
-                    known_identity = true;
-                    break;
-                }
-            }
-            if (!known_identity) {
-                canonical_leases.push_back(route.lease);
-            }
+        }
+        if (!known_identity) {
+            canonical_leases.push_back(route.lease);
         }
 
         // llama.cpp-iikr (memo_hit fix): built ONCE per unique expert_id here
@@ -1206,23 +1173,6 @@ moe_resolved_batch_result build_moe_resolved_batch_impl(const int32_t * ids,
         ggml_sycl_resolve_batch_profile::outer_stamp_calls_accum().fetch_add(1, std::memory_order_relaxed);
     }
     return out;
-}
-
-}  // namespace detail
-
-// Every occurrence produces one operand with its original token and slot.
-// Expert IDs memoize routes, but only stable owner identity may share leases.
-template <typename Resolver>
-moe_resolved_batch_result build_moe_resolved_batch(const int32_t * ids,
-                                                   size_t          count,
-                                                   size_t          slots_per_token,
-                                                   int             submit_device,
-                                                   Resolver &&     resolver) {
-    if (detail::use_indexed_moe_leases(count, slots_per_token)) {
-        return detail::build_moe_resolved_batch_impl(ids, count, slots_per_token, submit_device, resolver,
-                [](const mem_handle & lease) { return lease.stable_identity_hash(); });
-    }
-    return detail::build_moe_resolved_batch_impl(ids, count, slots_per_token, submit_device, resolver, nullptr);
 }
 
 moe_resolved_batch_result ggml_sycl_build_moe_resolved_batch(const ggml_tensor * src0,
