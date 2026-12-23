@@ -2896,3 +2896,40 @@ last measurement of a normal build before this section is §34 (1197.70 PP512, 4
 
 **Packages.** A: attention tiles and mask staged once (`fattn*`). B: projection kernels with the 6-panel Q hint. C:
 fused norm, after B.
+
+### 75. A new FFN product: Q4_K with 8-bit activations (47dv, design)
+
+**Why the FP16 product cannot get there.** The three FFN products cost 51 x 832 core-panels (§39). At 8192 cycles per
+panel (FP16, 2048 operations per core and cycle) that is 155.8 ms at the 2231 MHz of the §72 replay and 124.1 ms at
+2800 MHz, with perfect division and nothing else in the prompt. The card does not hold 2800 MHz with real operands: it
+reaches its power limit (§41), and even a loop without operand movement fell to about 2440 MHz (§70). §40 to §67 changed
+order, sharing, hints and checkpoints of the same FP16 product; the best exact arm is still 179.02 ms.
+
+**The change.** Quantize the activation to 8 bits and use the integer systolic step. It does twice the operations per
+cycle (4096), so the same count costs 77.9 ms at 2231 MHz and 62.1 ms at 2800 MHz. These are floors, not predictions.
+One integer step covers K 32, which is exactly one Q4_K scale group; the FP16 step covers K 16.
+For one 256 block, with 4-bit q, 6-bit scale s and min m, and activation a = d_a x int8:
+
+    sum = d_a * ( d * Σ_g s_g * (Σ_{k in g} q_k a_k)  -  dmin * Σ_g m_g * (Σ_{k in g} a_k) )
+
+- The inner Σ is one systolic step per group with a 32-bit result, at most 60960 in size for a in -127..127. The sum
+  over the 8 groups times s stays below 2^25, so it is exact in int32. One conversion to float per 256 block is enough.
+- The min part is a separate product with inner size K / 32 over the group sums of a.
+- With one d_a per 256 columns this is the arithmetic of `ggml_vec_dot_q4_K_q8_K`, the CPU reference.
+- The scale step costs one integer multiply-add per output and group. Whether that fits beside the systolic pipe is the
+  main speed risk: at one SIMD16 instruction per cycle it needs the same 8 cycles as the systolic step it follows.
+
+**This changes the bits.** The plan so far asked for unchanged logits. That rule was right while the arithmetic stayed
+the same, and it cannot hold for this change. It is not a new class of arithmetic here: decode already quantizes its
+activations to 8 bits for every generated token (Q8_1, one scale per 32), and the GPT-OSS prompt path already runs
+int8 x int8 systolic products. The rule for this path is therefore a measured quality limit against the FP16 path.
+
+**Order of work, cheapest answer first.**
+1. *Quality, no new kernel (tic4).* In a diagnostic build, round the activation to 8 bits and back before the FP16 cast
+   of the ordinary path. Arms: one scale per 256 columns, one scale per 32. Measure KL divergence and top-1 agreement
+   against the unrounded path on long text at 512-row batches, separately for up/gate, down, and the attention products.
+   The floor is the same comparison with the deterministic attribute off. Down reads the SwiGLU output, whose outliers
+   are the largest risk.
+2. *Speed, no model (2sde).* An isolated kernel for the 512 x 64 x K tile on real operands: J and D trains as in §59,
+   against the exact control in the same process. A screen of 110 ms for the 51 FFNs is needed to be worth integrating.
+3. Only if both hold: a production package behind an opt-in switch, then the decision on the default.
