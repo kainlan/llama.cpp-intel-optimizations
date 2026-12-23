@@ -200,3 +200,84 @@ establishes equivalent physical backing. Do not unlock, discard or lend guarante
 - Mistral gate unchanged (no host KV).
 - Under policy 2: a fault-injection unit test (the existing `HOST_CPU_MLOCK_FAIL` hook style) where growth fails
   returns a full-cache error from decode, not an abort.
+
+## 6. K1: does the GPU attention match the CPU attention the model uses today (`xtyg`)
+
+Question: can the CPU attention island of the Q4R model be moved to the GPU at unchanged capacity (1,048,576
+tokens)? Two things decide it. First, do the GPU numbers agree with the CPU numbers? Second, does the removed
+CPU time pay for the copies, the transition and the displaced experts? This section covers the fixture and the
+decision table, then the one GPU run.
+
+### The fixture
+
+`tests/test-sycl-fattn-cpu-gpu-parity.cpp`. It feeds the same inputs to the CPU path used today
+(`GGML_CPU_FA_F16_ROWS=1`, `LLAMA_KV_ROWS_DISABLE=1`), to a CPU reference path, and to the GPU path (run twice
+for repeatability). Stages, in order: K write, V write, indexer score, top-k, mask, attention, downstream
+projection. Shapes: F16, head size 256, 16 query heads over 2 KV heads, 512, 1024, 1536 and 1792 columns, the
+230-token tail, one-token decode, plus one synthetic shape with a selection. It prints one `K1_JSON` line per
+stage and shape with the first differing element, its two bit patterns and the op that made it, then one
+`K1_VERDICT` line per shape and `K1_DONE`.
+
+Modes: `--self-test` (comparator and decision rule, no tensors, 8 planted-broken variants each fail it),
+`--cpu-pair` (CPU today against CPU reference, host only), default (the GPU, SYCL build only). The first two are
+ctests (`test-sycl-fattn-cpu-gpu-parity-self-test`, `-cpu-pair`). The GPU mode is a binary, not a ctest.
+
+### Decision table
+
+| Result | Verdict |
+|---|---|
+| no GPU result | INCONCLUSIVE |
+| GPU not repeatable, or masked-column invariance fails, or NaN/Inf differ | NO-GO |
+| drift before attention (K/V write, indexer score, top-k, mask) | NO-GO |
+| attention drift above 2x the spread between the two CPU paths | NO-GO |
+| all stages bit-exact, or equal to the CPU reference, or signed-zero drift only with exact propagation, or attention drift within 2x that spread | SHADOW-WORTHY |
+
+SHADOW-WORTHY only asks for a shadow run in the real model. A synthetic exact result alone cannot lift the static
+KV policy of section 4.
+
+### What the host-only run already shows
+
+The CPU path used today and the CPU reference agree bit for bit on K write, V write, indexer score, top-k and mask
+on every shape. Attention is where they first differ: 91 to 96 percent of elements differ, by at most about
+1.2e-7 to 2.1e-7 against values of 0.05 to 1.0. That is rounding-order drift. So a bit-exact GPU match against
+today's CPU is not the realistic bar, and the rule above compares the GPU drift with that CPU-to-CPU spread.
+Masked-column invariance holds on all CPU paths, but it is only a real test on the shapes that have dead columns
+(tail, padding, selection).
+
+### Economics (ledger arithmetic, not a measurement)
+
+Ledger ceilings from A2: prompt 641.0 ms (12.4 percent of the 5,157.7 ms prompt wall), decode 2,119.4 ms (28.5
+percent of the 7,424.4 ms decode wall). The bar is more than 10 percent net, so 515.8 ms (prompt) and 742.4 ms
+(decode). Overhead that fits before the bar fails: 125.2 ms prompt (about 3.1 ms per layer batch) and 1,376.9 ms
+decode (about 10.8 ms per step). Removing only the prompt CPU split compute (492.3 ms) is 9.5 percent, below the
+bar. A shorter context is not a control. The cost of the experts displaced from VRAM is not priced anywhere yet;
+attention layers 27, 31, 35 and 39 sit in host-expert layers. It needs a shadow measurement by the lead.
+
+### Not known
+
+The real indexer head count (the fixture assumes 4), real activations, the real cache layout, graph replay,
+and what makes the prompt path less exact.
+
+### GPU result (B70, one run, 2026-12-23)
+
+**NO-GO on all six shapes under the table above.** The bits first differ at the indexer score. The GPU repeats
+itself exactly, K and V writes match, and the top-k picks and the mask match on every shape, so the score drift
+(at most 4.8e-7 against values up to 3.3) changed no selection here. The largest attention differences:
+
+| Shape | GPU against today's CPU | Today's CPU against the CPU reference | Largest value |
+|---|---:|---:|---:|
+| 512 tokens, 512 columns | 3.1e-4 | 2.1e-7 | 1.0 |
+| 512 tokens, 1024 columns | 2.7e-5 | 2.1e-7 | 0.12 |
+| 512 tokens, 1536 columns | 1.9e-5 | 1.3e-7 | 0.075 |
+| 230-token tail, 1792 columns | 1.7e-5 | 1.2e-7 | 0.083 |
+| 512 tokens, 1536 columns, synthetic selection | 3.3e-5 | 1.5e-7 | 0.15 |
+| One-token decode, 1792 columns | 3.0e-8 | 1.5e-7 | 0.052 |
+
+- **Prompt:** the GPU differs by 130 to 1,500 times the spread between the two CPU paths. That size fits
+  half-precision arithmetic, but the cause was not isolated. Moving prompt attention stays NO-GO.
+- **Decode:** the GPU differs from today's CPU by less than the CPU paths differ from each other. It is still not
+  bit-exact, so the table says NO-GO. Whether decode may use a tolerance instead of exact bits is a separate decision,
+  and synthetic inputs alone cannot make it: a shadow run in the real model is still needed.
+
+Run it again with `ONEAPI_DEVICE_SELECTOR=level_zero:0 GGML_CPU_FA_F16_ROWS=1 LLAMA_KV_ROWS_DISABLE=1` and
+`test-sycl-fattn-cpu-gpu-parity`, under `GPU.lock`, by hand.
