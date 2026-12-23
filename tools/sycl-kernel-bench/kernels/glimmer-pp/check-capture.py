@@ -11,15 +11,18 @@ from typing import Any
 EXPECTED = 'ccac730b7dc72db0f55e01980ab2b1e0ee9aa8b05492abc08999ea5753e1711e'
 
 
-def check(data: bytes, log: str) -> None:
+def check(data: bytes, log: str, warm: int = 0) -> None:
     if not log.startswith('# bench-guard: VALID pci=0000:04:00.0 '):
         raise ValueError('missing B70 bench guard')
     if hashlib.sha256(data).hexdigest() != EXPECTED:
         raise ValueError('capture does not match section 13')
     lines = log.splitlines()
+    full = 3 + warm  # 512-token batches, each with every full-prompt projection
     for expected in (
         'captured=40 n_vocab=202048 n_swa=2048 n_layer_swa=39 input_tokens=2066 finite=1',
-        'JOINT ep=153', 'ZGAF kv=312', 'U5WR gate_up=306 down=153 qg=309 o=153',
+        f'JOINT ep={51 * full}', f'ZGAF kv={104 * full}',
+        f'U5WR gate_up={102 * full} down={51 * full} qg={103 * full} o={51 * full}',
+        *([f'warm={warm} rows identical to the first'] if warm else []),
     ):
         if lines.count(expected) != 1:
             raise ValueError(f'expected once: {expected}')
@@ -29,8 +32,9 @@ def check(data: bytes, log: str) -> None:
     for name in ('libllama.so.1', 'libggml-sycl.so.1', 'libexperiment.so'):
         if sum(line.startswith('loaded=') and Path(line[7:]).name == name for line in lines) != 1:
             raise ValueError(f'expected one loaded {name}')
-    final = [line for line in lines if line.startswith('[GRAPH-DIAG] phase=final') and 'calls=40 ' in line]
-    if len(final) != 1 or 'calls=40 pp=4 tg=36' not in final[0] or not re.search(
+    calls = f'calls={40 + warm} '
+    final = [line for line in lines if line.startswith('[GRAPH-DIAG] phase=final') and calls in line]
+    if len(final) != 1 or f'{calls}pp={4 + warm} tg=36' not in final[0] or not re.search(
         r'full_record=3/3 fail=0 full_replay=30\b', final[0]
     ):
         raise ValueError('unexpected graph record/replay counts')
@@ -67,17 +71,20 @@ def check(data: bytes, log: str) -> None:
 # The last layer keeps only its Q/K/V batched: the rest follows the one-row gather.
 LAYER = 'QLFLFQOJD'
 ORDER = LAYER * 51 + 'QLFLF'
+COLD = (0, 528, 1040)
+# Empty prefix again, after a context reset in the same process.
+WARM = ('warm1', 'warm2', 'warm3')
 
 
-def projection_events(log: str) -> list[dict[str, Any]]:
+def projection_events(log: str, batches: tuple[int | str, ...] = COLD) -> list[dict[str, Any]]:
     """Return start, host wall and ordered (kind, begin, end) device events of each batch, in ns."""
     records = [line.split() for line in log.splitlines() if line.startswith(('PP_WALL', 'PP_EVENT'))]
-    if len(records) != 3 * (1 + len(ORDER)):
+    if len(records) != len(batches) * (1 + len(ORDER)):
         raise ValueError('wrong number of profiling records')
     rows = iter(records)
     result = []
     last = 0
-    for start in (0, 528, 1040):
+    for start in batches:
         tag, pos, duration, *extra = next(rows)
         if (tag, pos, extra) != ('PP_WALL', str(start), []):
             raise ValueError(f'wrong profiling batch at {start}')
@@ -97,10 +104,10 @@ def projection_events(log: str) -> list[dict[str, Any]]:
     return result
 
 
-def projection_times(log: str) -> list[dict[str, int]]:
+def projection_times(log: str, batches: tuple[int | str, ...] = COLD) -> list[dict[str, Any]]:
     """Partition each process-to-logits interval, without comparing host and device epochs."""
     result = []
-    for row in projection_events(log):
+    for row in projection_events(log, batches):
         totals: Counter[str] = Counter()
         prev, last = '', 0
         for kind, begin, end in row['events']:
@@ -134,18 +141,112 @@ def steady_layers(row: dict[str, Any]) -> dict[str, Any]:
     return dict(periods=50, ns=dict(ns), median_gate_to_o_ns=attention)
 
 
+def trace_charges(log: str, row: dict[str, Any]) -> dict[str, Any]:
+    """Charge every device nanosecond of one batch to the graph node that submitted it.
+
+    A mark holds the queue's last event after its node. The queue is in order, so
+    a node owns the time from the previous mark's end to its own end, gaps included.
+    oneAPI 2026.2 answers with a new marker command when the node's own command has
+    no event. Nodes that only view a tensor submit nothing else: their median is the
+    cost of one marker, already included in every charge. Subtract it only to report.
+    """
+    batch = str(row['start'])
+    hosts = [line.split()[2:] for line in log.splitlines() if line.startswith(f'PP_HOST {batch} ')]
+    if len(hosts) != 1 or len(hosts[0]) != 3:
+        raise ValueError(f'expected one host record at {batch}')
+    first, graph_end, graphs = map(int, hosts[0])
+    if not 0 <= first < graph_end <= row['wall'] or graphs != 1:
+        raise ValueError(f'wrong host interval at {batch}')
+    marks = [line.split()[2:] for line in log.splitlines() if line.startswith(f'PP_MARK {batch} ')]
+    if len(marks) < 2 or any(len(m) != 6 for m in marks):
+        raise ValueError(f'wrong marks at {batch}')
+    # The first batch of a process finds no earlier event. Start at its first node instead.
+    if marks[0][0] != 'base' and (row['start'] != 0 or marks[0][:2] != ['GET_ROWS', 'embd']):
+        raise ValueError(f'missing base mark at {batch}')
+    pending = list(row['events'])
+    last = base = int(marks[0][5])
+    host = 0
+    layer = -1
+    charges: list[dict[str, Any]] = []
+    for label, name, host_ns, _, begin, end in marks[1:]:
+        t = int(begin), int(end)
+        if not 0 < last <= t[0] <= t[1] or int(host_ns) < host:
+            raise ValueError(f'mark without ordered timestamps at {batch}: {label} {name}')
+        host = int(host_ns)
+        if found := re.search(r'-(\d+)(?:_|$)', name):
+            layer = int(found[1])
+        inside = 0
+        kinds = ''
+        while pending and pending[0][1] < t[1]:
+            kind, start, stop = pending.pop(0)
+            if start < last or stop > t[1]:
+                raise ValueError(f'projection {kind} crosses a mark at {batch}: {label} {name}')
+            inside += stop - start
+            kinds += kind
+        charges.append(dict(label=label, name=name, layer=layer, kinds=kinds, projection=inside,
+                            other=t[1] - last - inside))
+        last = t[1]
+    if pending:
+        raise ValueError(f'projection outside the marks at {batch}')
+    if sum(c['label'] == 'fa-sdpa' for c in charges) != 52:
+        raise ValueError(f'expected oneDNN attention on 52 layers at {batch}')
+    span = last - base
+    if sum(c['projection'] + c['other'] for c in charges) != span:
+        raise ValueError(f'charges do not add up at {batch}')
+    empty = [c['other'] for c in charges if c['label'] in ('RESHAPE', 'VIEW', 'PERMUTE')]
+    if len(empty) < 52:
+        raise ValueError(f'too few empty nodes to price a mark at {batch}')
+    return dict(start=row['start'], wall=row['wall'], span=span, marker=int(median(empty)), before_nodes=first, dispatch=graph_end - first,
+                after_nodes=row['wall'] - graph_end, charges=charges)
+
+
+def steady_roles(trace: dict[str, Any]) -> Counter[str]:
+    """Sum non-projection ns by role over layers 1..50, less one marker per mark.
+
+    Layer 0 and layer 51 with the head keep their own rows. A projection's row is
+    the time its interval spends outside the projection kernels: casts and gaps.
+    """
+    groups = {'QLFLFQ': 'Q group', 'QLFLF': 'Q group', 'O': 'O', 'JD': 'FFN'}
+    roles: Counter[str] = Counter()
+    for c in trace['charges']:
+        name = re.sub(r'-?\d+', '', c['name'])
+        if not 1 <= c['layer'] <= 50:
+            key = 'layer 0 and input' if c['layer'] < 1 else 'layer 51 and head'
+        elif c['label'] in ('RESHAPE', 'VIEW', 'PERMUTE'):
+            key = 'views'
+        elif c['kinds']:
+            key = 'casts of ' + groups[c['kinds']]
+        elif c['label'] == 'RMS_NORM' and name == 'node_':
+            key = 'RMS_NORM post, residual'
+        else:
+            key = c['label'] if c['label'].startswith('fa-') else f'{c["label"]} {name}'
+        roles[key] += c['other'] - trace['marker']
+    return roles
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('capture', type=Path)
     parser.add_argument('log', type=Path)
     parser.add_argument('--events', action='store_true', help='require the optional queue profiling records')
+    parser.add_argument('--warm', action='store_true', help='require warm batches and node marks (trace.patch)')
     args = parser.parse_args()
     try:
         log = args.log.read_text(errors='replace')
-        check(args.capture.read_bytes(), log)
-        if args.events:
-            for row in projection_times(log):
+        check(args.capture.read_bytes(), log, len(WARM) if args.warm else 0)
+        batches = COLD + WARM if args.warm else COLD
+        if args.events or args.warm:
+            for row in projection_times(log, batches):
                 print('ns:', ' '.join(f'{key}={value}' for key, value in row.items()))
+        if args.warm:
+            for row in projection_events(log, batches):
+                trace = trace_charges(log, row)
+                roles = steady_roles(trace)
+                del trace['charges']
+                print('trace:', ' '.join(f'{key}={value}' for key, value in trace.items()))
+                for key, value in roles.most_common():
+                    print(f'  {value / 1e6:8.3f} ms  {key}')
+                print(f'  {sum(roles.values()) / 1e6:8.3f} ms  total outside projections, less markers')
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print('40 exact rows; joint, K/V, graph replay, scratch and alias checks passed')

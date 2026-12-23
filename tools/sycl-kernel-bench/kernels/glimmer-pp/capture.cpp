@@ -30,7 +30,7 @@ static void require(bool ok, const std::string & message) {
 
 #ifdef GLIMMER_CAPTURE_EVENTS
 extern "C" void glimmer_start_events();
-extern "C" void glimmer_finish_events(int start, long long wall_ns);
+extern "C" void glimmer_finish_events(const char * batch, long long wall_ns);
 #endif
 
 static int capture(const char * prompt_path, const char * output_path) {
@@ -108,17 +108,19 @@ static int capture(const char * prompt_path, const char * output_path) {
     out.write(reinterpret_cast<const char *>(header.data()), 4 * header.size());
     out.write(reinterpret_cast<const char *>(&bytes), 8);
     out.write(reinterpret_cast<const char *>(ids.data()), 4 * ids.size());
-    bool finite   = true;
-    int  start    = 0;
-    int  captured = 0;
-    auto step     = [&](int n) {
+    bool               finite   = true;
+    int                start    = 0;
+    int                captured = 0;
+    // The empty-prefix row, to compare warm repeats after a context reset.
+    std::vector<float> cold;
+    auto               step = [&](int n, const char * warm = nullptr) {
         llama_batch_ext_clear(batch.get());
         for (int i = 0; i < n; ++i) {
             const llama_pos pos = start + i;
             const int       idx = llama_batch_ext_add_token(batch.get(), 0, ids.at(pos));
             require(idx == i && llama_batch_ext_set_pos(batch.get(), idx, &pos) &&
-                            llama_batch_ext_set_output_logits(batch.get(), idx, i == n - 1),
-                        "cannot populate batch");
+                                      llama_batch_ext_set_output_logits(batch.get(), idx, i == n - 1),
+                                  "cannot populate batch");
         }
 #ifdef GLIMMER_CAPTURE_EVENTS
         if (n == 512) {
@@ -132,8 +134,10 @@ static int capture(const char * prompt_path, const char * output_path) {
         require(logits, "missing logits");
 #ifdef GLIMMER_CAPTURE_EVENTS
         if (n == 512) {
-            const auto wall = std::chrono::steady_clock::now() - begin;
-            glimmer_finish_events(start, std::chrono::duration_cast<std::chrono::nanoseconds>(wall).count());
+            const auto        wall       = std::chrono::steady_clock::now() - begin;
+            const std::string batch_name = warm ? warm : std::to_string(start);
+            glimmer_finish_events(batch_name.c_str(),
+                                  std::chrono::duration_cast<std::chrono::nanoseconds>(wall).count());
         }
 #endif
         start += n;
@@ -144,6 +148,14 @@ static int capture(const char * prompt_path, const char * output_path) {
                 finite = false;
                 break;
             }
+        }
+        if (warm) {
+            require(finite && !std::memcmp(logits, cold.data(), sizeof(float) * nv),
+                    std::string(warm) + " logits differ from the first row");
+            return;
+        }
+        if (captured == 0) {
+            cold.assign(logits, logits + nv);
         }
         out.write(reinterpret_cast<const char *>(&pos), 4);
         out.write(reinterpret_cast<const char *>(logits), 4 * nv);
@@ -163,6 +175,16 @@ static int capture(const char * prompt_path, const char * output_path) {
     out.close();
     std::cerr << "captured=" << captured << " n_vocab=" << nv << " n_swa=" << window << " n_layer_swa=" << local
               << " input_tokens=" << start << " finite=" << finite << '\n';
+#ifdef GLIMMER_CAPTURE_EVENTS
+    // Same process and weights, empty prefix again. Not part of the 40-row file.
+    for (const char * warm : { "warm1", "warm2", "warm3" }) {
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        llama_synchronize(ctx.get());
+        start = 0;
+        step(512, warm);
+    }
+    std::cerr << "warm=3 rows identical to the first\n";
+#endif
     return finite ? 0 : 1;
 }
 

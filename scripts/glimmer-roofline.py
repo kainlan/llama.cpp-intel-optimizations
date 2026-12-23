@@ -54,6 +54,7 @@ LAYERS, EMBED, FFN, VOCAB = 52, 6656, 19968, 202048
 HEADS, KV_HEADS, DIM = 32, 2, 128
 # Device records behind the 80% plan, 2026-12-21.
 PROFILE = ROOT / 'docs/plans/2026-12-21-glimmer-b70-profile.txt'
+WARM_PROFILE = ROOT / 'docs/plans/2026-12-22-glimmer-b70-warm-profile.txt'
 
 
 def shapes():
@@ -708,6 +709,70 @@ class LedgerTest(unittest.TestCase):
         for name, text in wrong.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 self.capture.projection_events(''.join(text))
+
+    def marked(self):
+        """The archived cold batch with made-up marks: norm, Q group, attention, O and FFN per layer."""
+        row = self.capture.projection_events(self.profile)[0]
+        events = row['events']
+        marks = [('base', '-', 0, events[0][1] - 1000)]
+        for i in range(52):
+            layer = events[9 * i:9 * i + 9]
+            marks.append(('RMS_NORM', f'attn_norm-{i}', layer[0][1] - 1, layer[0][1] - 200))
+            marks.append(('MUL_MAT', f'Qcur-{i}', layer[0][1], layer[-1 if i == 51 else 5][2]))
+            after = marks[-1][3]
+            marks.append(('VIEW', f'Qcur-{i}', after + 10, after + 10))
+            marks.append(('fa-sdpa', '-', after + 50, after + 50))
+            if i < 51:
+                marks.append(('MUL_MAT', f'attn_o_proj-{i}', layer[6][1], layer[6][2]))
+                marks.append(('MUL_MAT', f'ffn_up-{i}', layer[7][1], layer[8][2]))
+        lines = [f'PP_MARK 0 {label} {name} {n} {end - 5} {end - 5} {end}'
+                 for n, (label, name, _, end) in enumerate(marks)]
+        return row, ['PP_HOST 0 10 90000 1', *lines]
+
+    def test_marks(self):
+        row, lines = self.marked()
+        t = self.capture.trace_charges('\n'.join(lines), row)
+        self.assertEqual(sum(c['projection'] for c in t['charges']), sum(e - b for _, b, e in row['events']))
+        self.assertEqual(sum(c['projection'] + c['other'] for c in t['charges']), t['span'])
+        self.assertEqual((t['before_nodes'], t['dispatch'], t['after_nodes']), (10, 89_990, row['wall'] - 90_000))
+        self.assertEqual(''.join(c['kinds'] for c in t['charges']), self.capture.ORDER)
+        # The unnamed attention marks inherit their layer from the projections before them.
+        self.assertEqual([c['layer'] for c in t['charges'] if c['label'] == 'fa-sdpa'], list(range(52)))
+
+    def test_bad_marks(self):
+        row, lines = self.marked()
+        q = next(i for i, line in enumerate(lines) if ' Qcur-7 ' in line)
+        base, view, sdpa = 1, q + 1, q + 2
+        late = str(row['events'][63][1] + 5)  # inside the first projection of layer 7
+        for name, error, bad in (
+            ('no host record', 'one host record', lines[1:]),
+            ('two graphs', 'host interval', ['PP_HOST 0 10 90000 2', *lines[1:]]),
+            ('no base', 'missing base', lines[:base] + lines[base + 1:]),
+            ('lost attention', '52 layers', lines[:sdpa] + lines[sdpa + 1:]),
+            ('lost view', 'empty nodes', lines[:view] + lines[view + 1:]),
+            ('no timestamps', 'ordered', lines[:q] + [' '.join(lines[q].split()[:5] + ['0'] * 3)] + lines[q + 1:]),
+            ('swapped marks', 'ordered', lines[:q] + [lines[q + 1], lines[q]] + lines[q + 2:]),
+            ('lost tail', 'outside the marks', lines[:-3]),
+            ('split projection', 'crosses', lines[:q] + [' '.join(lines[q].split()[:5] + [late] * 3)] + lines[q + 1:]),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, error):
+                self.capture.trace_charges('\n'.join(bad), row)
+
+    def test_warm_roles(self):
+        log = WARM_PROFILE.read_text()
+        row, = self.capture.projection_events(log, ('warm2',))
+        trace = self.capture.trace_charges(log, row)
+        roles = self.capture.steady_roles(trace)
+        self.assertEqual(sum(roles.values()) + trace['marker'] * len(trace['charges'])
+                         + sum(c['projection'] for c in trace['charges']), trace['span'])
+        self.assertAlmostEqual(sum(roles.values()) / 1e6, 47.031, places=3)
+        for key, ms in (('fa-sdpa', 9.705), ('RMS_NORM post, residual', 8.569), ('UNARY attn_gate_sig', 6.893),
+                        ('RMS_NORM norm', 6.812), ('CPY Qcur_rope_(view)_(permuted)_(copy)', 2.416),
+                        ('FLASH_ATTN_EXT node_', 1.106)):
+            with self.subTest(key=key):
+                self.assertAlmostEqual(roles[key] / 1e6, ms, places=3)
+        # Nodes without work must price out at zero, or the marker estimate is wrong.
+        self.assertLess(abs(roles['views']), 100_000)
 
     def test_trains(self):
         s = ffn_trains(self.profile)

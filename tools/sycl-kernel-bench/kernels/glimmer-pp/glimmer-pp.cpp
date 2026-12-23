@@ -4,11 +4,15 @@
 #include "split.hpp"
 #include "xmx-compat.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <vector>
@@ -386,25 +390,103 @@ struct Projection {
 
 constexpr size_t        projections = 51 * 9 + 5;
 std::vector<Projection> pending;
+
+// One entry per mark. Reading the last event is not free on oneAPI 2026.2: when that
+// command has no event, the runtime submits a marker (about 3 us). Never time this build.
+struct Mark {
+    std::string label, name;
+    long long   host_ns;
+    sycl::event event;
+};
+
+struct Trace {
+    bool                                  open  = false;
+    sycl::queue *                         queue = nullptr;
+    std::chrono::steady_clock::time_point start;
+    std::string                           label, name;
+    long long                             host_ns = 0, first_ns = 0, end_ns = 0;
+    int                                   graphs = 0;
+    std::optional<sycl::event>            last;
+    std::vector<Mark>                     marks;
+} trace;
 }  // namespace
+
+extern "C" void glimmer_mark(void * queue, const char * label, const char * name) {
+    if (!trace.open) {
+        return;
+    }
+    auto * q = static_cast<sycl::queue *>(queue);
+    if (!q || !q->is_in_order() || (trace.queue && *trace.queue != *q)) {
+        throw std::runtime_error("Glimmer marks need one in-order queue");
+    }
+    const auto now  = std::chrono::steady_clock::now() - trace.start;
+    const auto ns   = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+    auto       tail = q->ext_oneapi_get_last_event();
+    if (!trace.queue) {
+        // Work before the first node: input uploads, or an earlier batch.
+        trace.queue    = q;
+        trace.first_ns = ns;
+        trace.label    = "base";
+        trace.name     = "-";
+    }
+    if (tail && (!trace.last || *tail != *trace.last)) {
+        trace.marks.push_back({ trace.label, trace.name, trace.host_ns, *tail });
+        trace.last = tail;
+    }
+    trace.label   = label;
+    trace.name    = name && *name ? name : "-";
+    trace.host_ns = ns;
+    if (!std::strcmp(label, "graph-end")) {
+        trace.end_ns = ns;
+        ++trace.graphs;
+    }
+}
 
 extern "C" void glimmer_start_events() {
     pending.reserve(projections);
+    trace = {};
+    trace.marks.reserve(4096);
+    trace.start = std::chrono::steady_clock::now();
+    trace.open  = true;
 }
 
-extern "C" void glimmer_finish_events(int start, long long wall_ns) {
+// Call after ordinary logits readback. Queries events only; every one of them has completed.
+extern "C" void glimmer_finish_events(const char * batch, long long wall_ns) {
+    using namespace sycl::info::event_profiling;
+    if (trace.queue) {
+        glimmer_mark(trace.queue, "done", "-");
+    }
+    trace.open = false;
     if (pending.size() != projections) {
         throw std::runtime_error("unexpected Glimmer event count");
     }
-    fprintf(stderr, "PP_WALL %d %lld\n", start, wall_ns);
+    fprintf(stderr, "PP_WALL %s %lld\n", batch, wall_ns);
     for (const auto & p : pending) {
-        using namespace sycl::info::event_profiling;
         const auto begin = p.event.get_profiling_info<command_start>();
         const auto end   = p.event.get_profiling_info<command_end>();
-        fprintf(stderr, "PP_EVENT %d %c %llu %llu\n", start, p.kind, (unsigned long long) begin,
+        fprintf(stderr, "PP_EVENT %s %c %llu %llu\n", batch, p.kind, (unsigned long long) begin,
                 (unsigned long long) end);
     }
     pending.clear();
+    if (trace.queue) {
+        fprintf(stderr, "PP_HOST %s %lld %lld %d\n", batch, trace.first_ns, trace.end_ns, trace.graphs);
+    }
+    for (const auto & m : trace.marks) {
+        // Zeros report an event without timestamps. The checker decides, not this process.
+        unsigned long long t[3] = {};
+        try {
+            t[0] = m.event.get_profiling_info<command_submit>();
+            t[1] = m.event.get_profiling_info<command_start>();
+            t[2] = m.event.get_profiling_info<command_end>();
+        } catch (const sycl::exception &) {
+            t[0] = t[1] = t[2] = 0;
+        }
+        std::string name = m.name;
+        std::replace(name.begin(), name.end(), ' ', '_');
+        fprintf(stderr, "PP_MARK %s %s %s %lld %llu %llu %llu\n", batch, m.label.c_str(), name.c_str(), m.host_ns, t[0],
+                t[1], t[2]);
+    }
+    trace = {};
 }
 #endif
 

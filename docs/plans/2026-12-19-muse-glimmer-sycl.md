@@ -2608,3 +2608,61 @@ elementwise kernels and any losses outside the FFN. In §69 even the
 two residual/norm intervals totalled over 15 ms. A viable experiment
 must address operand supply, group balance and non-GEMM cost together.
 No change to the target or production dispatch.
+
+### 71. Warm empty-prefix time outside the projections (xyms, B70 Q4)
+
+One guarded model load, 2026-12-22, VALID, throttle flag 0 before and 1 after,
+peak backing 11.14 GiB, no kernel faults. The section 57 overlay plus `trace.patch`,
+all five device text hashes unchanged. The 40-row file has the section 13 digest.
+Then three PP512 repeats, each after `llama_memory_clear`, in the same process:
+all three output rows match the first row bit for bit.
+
+Read the in-order queue's last event at every graph node. Charge the time from one
+mark to the next to that node, so the charges add up to the device span exactly.
+Reading the event is **not** free: oneAPI 2026.2 submits a marker when the last
+command has no event. View-only nodes measure it: median 3.02 us, p10 to p90 2.81
+to 3.33 us, 1872 samples. Subtract one per mark, 4.9 ms per batch. That spread is
+about 0.5 ms per batch if it were all one-sided. Do not read these walls (294.67,
+283.11, 286.14 ms) as a benchmark; section 57's PP512 is still 270.34 ms.
+
+Milliseconds in layers 1 to 50, middle batch (warm2), archived in
+[the warm profile](2026-12-22-glimmer-b70-warm-profile.txt):
+
+| Work outside the projection kernels | ms | us per layer |
+|---|---:|---:|
+| oneDNN attention | 9.71 | 194 |
+| Post norms with residual, two per layer | 8.57 | 171 |
+| Attention gate sigmoid | 6.89 | 138 |
+| Pre norms and the Q and K norms | 6.81 | 136 |
+| Q permute to half | 2.42 | 48 |
+| Gate product | 1.90 | 38 |
+| Casts before Q group, FFN and O, with gaps | 2.93 | 59 |
+| Q and K rope | 1.65 | 33 |
+| K and V cache writes | 1.27 | 25 |
+| Mask staging, one copy per layer | 1.11 | 22 |
+| Layer 0 and input / layer 51 and head | 1.08 / 2.66 | — |
+| **Total** | **47.03** | |
+
+The three warm totals are 45.32, 47.03 and 47.29 ms. The cold first batch has
+310.84 ms: section 69's 26.69 ms gate-to-O figure left out its first layer, and
+its 42.17 ms outside the device span was host work on a new graph. Host time
+before the first node is 2.2 to 2.4 ms when the graph is reused and 22.8 to
+24.9 ms when the previous batch had another shape. A benchmark does not see the
+latter; a prompt after a decode does.
+
+**Consequence for 80%.** The section 57 schedule leaves 22.80 ms at perfect issue
+and 2800 MHz, or 31.45 ms with section 67's ideal checkpoints. The measured
+remainder is 47.0 + 2.4 ms. Matrix work alone cannot close the gap: section 67's
+floor would need 3206 MHz. Suppose instead that every batched product ran at
+section 70's register-only rates with free loads: 159.0 ms, which leaves 14.2 ms.
+Attention as it is now, both residual paths streamed at 608 GB/s and the host
+take 10.1 + 8.0 + 2.4 = 20.5 ms. So 80% needs an exact attention kernel several
+times faster than oneDNN's **and** matrix loads that cost nothing. Neither exists.
+This is a conditional result from measured rates, not a hardware limit.
+
+**What can be recovered.** The sigmoid, gate product and O cast take 183 us per
+layer; one pass over the same bytes takes 35 us at peak bandwidth. The generic
+unary kernel (`element_wise.cpp`, `ggml_sycl_op_unary`) derives four 64-bit indices
+per element, also for contiguous tensors. Norm, residual and cast fusion can save
+up to about 8 ms, the gate path about 7.5 ms, Q norm, rope and permute about 3.5 ms
+and mask staging about 1 ms. These are streaming estimates, not measured savings.

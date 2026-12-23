@@ -188,3 +188,17 @@ time**. Outside is process-to-logits wall time minus the first-to-last
 device span. The host queries events after ordinary logits readback.
 These instrumented batches include cold costs and different KV
 lengths; they do not replace the unprofiled PP512 benchmark.
+
+## Optional node trace and warm repeats (section 71)
+
+Apply `trace.patch` after `graph.patch` in the same disposable checkout, for a
+capture build only. It marks the head of the eager node loop and three points
+in the attention path. The capture then also runs three empty-prefix PP512
+batches after a context reset and compares each output row with the first.
+Use `--warm` instead of `--events` in the offline check. It requires all six
+batches, one oneDNN attention call per layer, projections that do not cross a
+mark and charges that add up to the device span.
+
+A mark is not free: the runtime may submit a marker command of about 3 us to
+answer it. The checker prices it from the nodes that only view a tensor and
+subtracts it in the role table. Never benchmark a build with this patch.
