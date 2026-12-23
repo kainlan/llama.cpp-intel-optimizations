@@ -135,6 +135,7 @@
 #include "ggml-sycl/model-lifecycle-probe.hpp"
 #include "ggml-sycl/moe-bf16-direct.hpp"
 #include "ggml-sycl/moe-bf16-grouped.hpp"
+#include "ggml-sycl/moe-decode-census.hpp"
 #include "ggml-sycl/moe-exec-cost.hpp"
 #include "ggml-sycl/moe-host-island.hpp"
 #include "ggml-sycl/moe-hybrid-record.hpp"
@@ -35215,6 +35216,98 @@ static bool moe_hostpath_waits_enabled() {
     return enabled;
 }
 
+// The MUL_MAT_ID per-path census (moe-decode-census.hpp), on the wait census's switch: one predictable branch per
+// entry when it is off. Counters are cumulative and read under a mutex; the entry's own flags are set through a
+// thread-local pointer that is null whenever the census is off or no entry is running.
+static ggml_sycl::moe_decode_census                      g_moe_decode_census;
+static std::mutex                                        g_moe_decode_census_mutex;
+static thread_local ggml_sycl::moe_decode_census_entry * g_moe_decode_census_cur  = nullptr;
+// Recorded waits and gate sleeps this thread has accumulated, so an entry reads its own share as a difference.
+static thread_local int64_t                              g_moe_census_wait_ns_tls = 0;
+static thread_local int64_t                              g_moe_census_gate_ns_tls = 0;
+
+// Every block of the census prints at WARN, in one place.
+static void moe_decode_census_print(bool final_line) {
+    std::lock_guard<std::mutex> lock(g_moe_decode_census_mutex);
+    if (!g_moe_decode_census.final_due() && final_line) {
+        return;
+    }
+    char buf[640];
+    for (int ph = 0; ph < 2; ++ph) {
+        for (int p = 0; p < ggml_sycl::MOE_DECODE_CENSUS_PATH_COUNT; ++p) {
+            if (g_moe_decode_census.format_row(buf, sizeof buf, ph, p, final_line) > 0) {
+                GGML_LOG_WARN("%s\n", buf);
+            }
+        }
+    }
+    g_moe_decode_census.format_total(buf, sizeof buf, final_line);
+    GGML_LOG_WARN("%s\n", buf);
+    g_moe_decode_census.mark_printed();
+}
+
+static inline void moe_decode_census_note_d2h(bool async) {
+    if (ggml_sycl::moe_decode_census_entry * e = g_moe_decode_census_cur) {
+        (async ? e->async_d2h : e->sync_d2h) += 1;
+    }
+}
+
+static inline void moe_decode_census_note_host_job() {
+    if (g_moe_decode_census_cur != nullptr) {
+        g_moe_decode_census_cur->host_job = true;
+    }
+}
+
+// A segmented replay of a decode graph: it dispatches none of its captured MUL_MAT_ID nodes through
+// ggml_sycl_mul_mat_id, so the nodes it holds are counted here and reconciled against the entries at print time.
+static void moe_decode_census_note_replay(const ggml_cgraph * cgraph) {
+    if (!moe_hostpath_waits_enabled() || cgraph == nullptr) {
+        return;
+    }
+    uint64_t nodes = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op == GGML_OP_MUL_MAT_ID && n->src[1] != nullptr && n->src[1]->ne[2] == 1) {
+            ++nodes;
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_moe_decode_census_mutex);
+    g_moe_decode_census.replays += 1;
+    g_moe_decode_census.graph_moe_nodes += nodes;
+}
+
+// A sleep on the CPU expert job gates, the time this thread was blocked on expert jobs.
+static void moe_decode_census_note_gate_sleep(std::chrono::steady_clock::duration d) {
+    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
+    g_moe_census_gate_ns_tls += ns;
+    std::lock_guard<std::mutex> lock(g_moe_decode_census_mutex);
+    g_moe_decode_census.gate_sleep_ns_total += ns;
+}
+
+// A CPU expert job joined back into the stream, and whether it had not finished by then (a join the device may have
+// to wait for). A zero-timeout status poll: it blocks on nothing and never runs a deferred job.
+template <typename Future> static void moe_decode_census_note_join(const Future & f) {
+    if (!moe_hostpath_waits_enabled()) {
+        return;
+    }
+    const bool                  exposed = f.valid() && f.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+    std::lock_guard<std::mutex> lock(g_moe_decode_census_mutex);
+    g_moe_decode_census.joins += 1;
+    g_moe_decode_census.exposed_joins += exposed ? 1 : 0;
+}
+
+// The closing block, for a run too short to reach a periodic one.
+static void moe_decode_census_atexit() {
+    moe_decode_census_print(/*final_line=*/true);
+}
+
+// Marks the running entry's route at the point the route returns. A route that declines and falls through marks
+// nothing, so the route that finally returns is the one recorded.
+static inline void moe_decode_census_mark(int path) {
+    if (g_moe_decode_census_cur != nullptr) {
+        g_moe_decode_census_cur->path = path;
+    }
+}
+
 // GGML_SYCL_MOE_IDS_COPY_TRACE's value: 2 and above also print one line per pool job (llama.cpp-j6jf).
 static int moe_hostpath_trace_level() {
     static const int level = [] {
@@ -35241,6 +35334,12 @@ static void moe_hostpath_wait_end(int natural, moe_hostpath_clock::time_point t0
     const int                  cls = ggml_sycl::moe_hostpath_wait_classify(natural, nullptr, w.context);
     w.count[cls] += 1;
     w.us[cls] += std::chrono::duration<double, std::micro>(moe_hostpath_clock::now() - t0).count();
+    {
+        const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(moe_hostpath_clock::now() - t0).count();
+        g_moe_census_wait_ns_tls += ns;
+        std::lock_guard<std::mutex> lock(g_moe_decode_census_mutex);
+        g_moe_decode_census.wait_ns_total += ns;
+    }
 }
 
 struct moe_hostpath_wait_timer {
@@ -35650,6 +35749,7 @@ static void ggml_sycl_cpu_job_gates_clear(const ggml_sycl_cpu_job_gate_sleep & s
     moe_hostpath_wait_census & w = g_moe_hostpath_waits;
     w.gate_waits += sleep.waited;
     w.gate_sleep_us += std::chrono::duration<double, std::micro>(sleep.t_slept - sleep.t_begin).count();
+    moe_decode_census_note_gate_sleep(sleep.t_slept - sleep.t_begin);
     w.driver_us += std::chrono::duration<double, std::micro>(t_waited - sleep.t_slept).count();
     moe_hostpath_wait_end(MOE_WAIT_B8, sleep.t_begin);
     w.b8_end = t_waited;
@@ -35670,6 +35770,7 @@ static void ggml_sycl_cpu_job_gates_clear_queue_wait(const ggml_sycl_cpu_job_gat
     moe_hostpath_wait_census & w = g_moe_hostpath_waits;
     w.queue_gate_waits += sleep.waited;
     w.queue_gate_sleep_us += std::chrono::duration<double, std::micro>(sleep.t_slept - sleep.t_begin).count();
+    moe_decode_census_note_gate_sleep(sleep.t_slept - sleep.t_begin);
     w.queue_driver_us += std::chrono::duration<double, std::micro>(t_waited - sleep.t_slept).count();
     moe_hostpath_wait_end(MOE_WAIT_B9, sleep.t_begin);
 }
@@ -35687,6 +35788,7 @@ static void moe_hostpath_waits_drain(size_t                         gate_waits,
     moe_hostpath_wait_census & w = g_moe_hostpath_waits;
     w.drain_gate_waits += gate_waits;
     w.drain_gate_sleep_us += std::chrono::duration<double, std::micro>(t_slept - t_begin).count();
+    moe_decode_census_note_gate_sleep(t_slept - t_begin);
     w.drain_driver_us += std::chrono::duration<double, std::micro>(t_waited - t_slept).count();
 }
 
@@ -38131,6 +38233,7 @@ static void flush_pending_cpu_scatter_slot(pending_cpu_scatter & slot) {
                 native[k] = true;
                 ++n_native;
                 moe_hostpath_waits_device_signal();
+                moe_decode_census_note_join(group[k]->future);
                 // The job's future is the gate a host wait behind this job sleeps on first: the backend's synchronize,
                 // the graph code's queue waits (ggml_sycl_trace_queue_wait) and the graph boundary through the ring's
                 // gates (llama.cpp-qwn5), and the retained-handle reaper through every record published while the job
@@ -38142,6 +38245,7 @@ static void flush_pending_cpu_scatter_slot(pending_cpu_scatter & slot) {
                 joins.push_back(std::move(device_wait));
                 continue;
             }
+            moe_decode_census_note_join(group[k]->future);
             joins.push_back(moe_cpu_job_join_on_queue(*slot.stream, group[k]->future.share(), group[k]->job_stamps));
         }
 
@@ -95048,6 +95152,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     const int64_t     ids_begin_ns = moe_ids_trace_begin(src0);
     const sycl::event ids_d2h = ggml_sycl::mem_copy_async(
         pool.ids_handle(), first * sizeof(int32_t), ids_storage.handle, ids_storage.view_offset, ids_bytes, *stream);
+    moe_decode_census_note_d2h(/*async=*/true);
     const uint64_t ids_trace_id = moe_ids_trace_end(ids_begin_ns, ids, src0, "chain", device, ids_storage.owner);
     job_inputs.events.push_back(ids_d2h);
     if (record->has_ready) {
@@ -95179,6 +95284,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     moe_cpu_job_device_signal_acquire(*stream, &job_signal, &job_signal_ref);
     std::future<void> job = cpu_pool.submit_batch({}, std::move(job_prologue), std::move(resolve),
                                                   moe_cpu_job_trace_request(job_trace, src0), std::move(job_signal));
+    moe_decode_census_note_host_job();
     if (gate && gate->runs && job_trace.stamps) {
         ctx.gate_probe->bind(*gate, *job_trace.stamps);
     }
@@ -95733,12 +95839,75 @@ static sycl::event ggml_sycl_moe_direct_host_scatter(sycl::queue &              
     return last;
 }
 
+// Accounts one MUL_MAT_ID entry (a node's first pass) in the census when the wait census's switch is on: the
+// destructor runs on every way out, a return or a throw, so each entry lands in exactly one row. Off, the
+// constructor is one branch and nothing else runs.
+struct moe_decode_census_guard {
+    ggml_sycl::moe_decode_census_entry   e;
+    ggml_sycl::moe_decode_census_entry * prev = nullptr;
+    ggml_backend_sycl_context &          ctx;
+    const ggml_tensor *                  dst;
+    moe_hostpath_clock::time_point       t0;
+    int64_t                              wait0    = 0;
+    int64_t                              gate0    = 0;
+    int                                  uncaught = 0;
+    bool                                 on       = false;
+
+    moe_decode_census_guard(ggml_backend_sycl_context & ctx_, const ggml_tensor * dst_, bool second_pass) :
+        ctx(ctx_),
+        dst(dst_) {
+        if (second_pass || !moe_hostpath_waits_enabled()) {
+            return;
+        }
+        static const bool registered = [] {
+            std::atexit(moe_decode_census_atexit);
+            return true;
+        }();
+        (void) registered;
+        on                      = true;
+        e.decode                = dst->src[1] != nullptr && dst->src[1]->ne[2] == 1;
+        e.graph_recording       = ggml_sycl_graph_recording_active();
+        uncaught                = std::uncaught_exceptions();
+        wait0                   = g_moe_census_wait_ns_tls;
+        gate0                   = g_moe_census_gate_ns_tls;
+        prev                    = g_moe_decode_census_cur;
+        g_moe_decode_census_cur = &e;
+        t0                      = moe_hostpath_clock::now();
+    }
+
+    ~moe_decode_census_guard() {
+        if (!on) {
+            return;
+        }
+        g_moe_decode_census_cur = prev;
+        e.wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(moe_hostpath_clock::now() - t0).count();
+        e.recorded_wait_ns = g_moe_census_wait_ns_tls - wait0;
+        e.gate_sleep_ns    = g_moe_census_gate_ns_tls - gate0;
+        e.graph_disabled   = ctx.moe_graphs_disabled_once;
+        if (std::uncaught_exceptions() != uncaught) {
+            e.path = ggml_sycl::MOE_DECODE_CENSUS_EXCEPTION;
+        } else if (e.path == ggml_sycl::MOE_DECODE_CENSUS_UNCLASSIFIED && g_mmid_direct_reentry.requested == dst) {
+            e.path = ggml_sycl::MOE_DECODE_CENSUS_REENTRY_DEFERRED;
+        }
+        bool print_periodic = false;
+        {
+            std::lock_guard<std::mutex> lock(g_moe_decode_census_mutex);
+            g_moe_decode_census.record(e);
+            print_periodic = g_moe_decode_census.periodic_due(200);
+        }
+        if (print_periodic) {
+            moe_decode_census_print(/*final_line=*/false);
+        }
+    }
+};
+
 static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst) try {
     ggml_sycl_test_inject_device_lost("mmid");
     // A node's second pass on the direct MMID route (ggml_sycl_mul_mat_id_with_direct_reentry) is the node its first
     // pass declined: every per-call count below counts the node once, on its first pass, and every timer adds both
     // passes' time, which is the node's.
     const bool mmid_second_pass = dst->src[0] != nullptr && dst->src[0] == g_mmid_direct_reentry.suppressed_weight;
+    moe_decode_census_guard census_guard(ctx, dst, mmid_second_pass);
     // llama.cpp-1tjn (B3 rework census v2, temporary): the real function
     // entry, counted regardless of which internal branch/early-return this
     // call takes. The v1 census's print trigger sat at the ne12==1
@@ -95920,6 +96089,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
     if (src1 && src1->ne[2] != 1 &&
         ggml_sycl_moe_precomputed_skip_contains(g_moe_precomputed_mmid_skip, dst, ctx.device)) {
         GGML_SYCL_DEBUG("[MOE-PAIR] Skipping precomputed MUL_MAT_ID %s\n", src0->name ? src0->name : "?");
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_PRECOMPUTED_SKIP);
         if (g_moe_profile_enabled) {
             g_moe_profile.moe_gpu_compute_done();
             g_moe_profile.moe_compute_done(0, 0);
@@ -96020,6 +96190,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
     // asks the predicate supports_op asked again and refuses by name when the answer has become no, so no BF16 op
     // reaches a route below. A submission of the arm's that throws fails the graph by name and reaches neither.
     if (src0->type == GGML_TYPE_BF16) {
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_BF16);
         if (ggml_sycl_mul_mat_id_bf16_grouped(ctx, dst)) {
             ready_guard.published = true;
             return;
@@ -96033,12 +96204,14 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
     // no host task. The kernel's event is dst's ready event, so the guard's queue-sync event is not submitted. A node
     // the route declines takes the routes below unchanged.
     if (src0->type == GGML_TYPE_NVFP4 && ggml_sycl_mul_mat_id_nvfp4_resident_decode(ctx, dst)) {
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_NVFP4_RESIDENT);
         ready_guard.published = true;
         return;
     }
 
     // GGML_SYCL_MMID_SCHED (default 0): the device-built prompt schedule. A refusal falls through to the planned routes.
     if ((g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DEVICE) && ggml_sycl_mul_mat_id_device_sched(ctx, dst)) {
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_DEVICE_SCHED);
         return;
     }
 
@@ -96073,6 +96246,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             const void * const * direct_table =
                 ggml_sycl_moe_decode_direct_table(ctx, src0, selected_rows, &direct_layout);
             const int32_t * direct_ids = direct_table ? ggml_sycl_moe_ids_device_resident_ptr(ctx, ids) : nullptr;
+            if (g_moe_decode_census_cur != nullptr) {
+                g_moe_decode_census_cur->ids_probed     = direct_table != nullptr;
+                g_moe_decode_census_cur->ids_device_hit = direct_ids != nullptr;
+            }
             if (direct_ids) {
                 ctx.moe_graphs_disabled_once = true;
                 sycl::event               direct_event;
@@ -96105,6 +96282,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                                           (long long) selected_rows);
                         }
                     }
+                    moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_DIRECT_RESIDENT);
                     return;
                 }
             }
@@ -98103,8 +98281,11 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
     // llama.cpp-7pvo: a decode op with host experts, split with this device or all on the host, reads no expert ids
     // on this thread when the event-chained route takes it.
     if (ggml_sycl_moe_hybrid_decode_event_chained(ctx, src0, src1, dst)) {
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_HYBRID_CHAINED);
         return;
     }
+    // Whatever returns from here without a later marker went through the main body.
+    moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_RETAINED);
 
     if (ne12 == 1 && blk_layer_id >= 0 && !is_gate_subop) {
         // Decode UP or DOWN may reuse cached IDs from GATE. Prompt IDs are
@@ -98137,6 +98318,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             moe_hostpath_wait_timer wait_timer(MOE_WAIT_B1);
             ids_copied = ggml_sycl_copy_ids_to_host(ctx, ids, ids_host);
         }
+        moe_decode_census_note_d2h(/*async=*/false);
         if (!ids_copied) {
             GGML_LOG_ERROR("[MoE] Failed to copy ids to host for %s\n", src0->name ? src0->name : "?");
             throw ggml_sycl_fallback_error("MUL_MAT_ID expert ID admission failed");
@@ -98906,6 +99088,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         }
     }
     if (decode_pair_glu_dispatched) {
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_PAIR_GLU);
         // llama.cpp-1tjn (B3 rework census v3, temporary): S4 = everything
         // after the fused GLU dispatch call (including the down-projection
         // admission/dispatch that follows it in this same block) until
@@ -100759,6 +100942,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         ggml_sycl_cpu_expert_mul_mat_batched(tasks.data(), static_cast<int>(tasks.size()));
                     });
                 }
+                moe_decode_census_note_host_job();
 
                 ggml_sycl_tensor_storage_handle dst_storage{};
                 if (!ggml_sycl_ensure_tensor_storage_handle(dst, ctx.device, &dst_storage, "MUL_MAT_ID CPU dispatch",
@@ -102122,6 +102306,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         });
                 }
                 g_pending_scatter.job_stamps = std::move(job_trace.stamps);
+                moe_decode_census_note_host_job();
 
                 g_pending_scatter.out_pinned    = out_pinned;
                 g_pending_scatter.act_pinned    = act_pinned;
@@ -124865,6 +125050,7 @@ static void moe_graph_replay_segment_slot(ggml_backend_sycl_context *           
                                           const ggml_backend_sycl_context::moe_segment_slot & slot) {
     ggml_sycl_execution_dispatch_scope execution_scope(sycl_ctx);
     g_graph_diag_counters.seg_replay.fetch_add(1, std::memory_order_relaxed);
+    moe_decode_census_note_replay(cgraph);
     moe_graph_segmented_call_begin(sycl_ctx, cgraph);
     ggml_sycl_moe_precomputed_skip_new_graph();
     moe_segmented_dispatch_scope segmented_scope;
@@ -125357,6 +125543,7 @@ static bool moe_decode_segmented_graph_profitable(const ggml_cgraph * cgraph) {
 static void moe_graph_replay_segments(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_execution_dispatch_scope execution_scope(sycl_ctx);
     g_graph_diag_counters.seg_replay.fetch_add(1, std::memory_order_relaxed);
+    moe_decode_census_note_replay(cgraph);
     GGML_SYCL_DEBUG("[SYCL-SEG] Replaying %zu segments + %zu MoE ops\n", sycl_ctx->moe_segments.size(),
                     sycl_ctx->moe_node_indices.size());
 
