@@ -15,8 +15,13 @@ census. It is a timing run. The split changes output bits by design, so its logi
 
 `GGML_SYCL_MOE_Q8_SPLIT_PCT=50,67,80` rotated the GPU share of the rows over layers 26-38 and the four micro-batches, so
 52 layer-batches ran, 48 of them with an end stamp, at three shares. All 52 boundaries equal the ones the archived route
-capture predicts. Data: [`qwen4-b70-split-sweep.tsv`](qwen4-b70-split-sweep.tsv), from the log through
+capture predicts, and the gate, up and down projections of each layer-batch used the same one. Data: [`qwen4-b70-split-sweep.tsv`](qwen4-b70-split-sweep.tsv), from the log through
 [`qwen4-b70-split-sweep-parse.py`](qwen4-b70-split-sweep-parse.py).
+
+Two limits of this run. At `92dad2ddb1` the rotation counted scheduler splits, not micro-batches, so the `batch` column
+is a split ordinal; the shares still came out as 17, 17 and 18 layer-batches. And the census ran in the same process,
+which `docs/backend/sycl-env-vars.md` advises against for a timing run: its cost falls on every share alike, but the
+absolute times include it.
 
 Compared with 67%, in the 27 full layer-batches without host KV attention (layer and micro-batch effects removed):
 
@@ -57,8 +62,10 @@ Refilling earlier cannot shorten this prompt.
 
 ## The decode census (D1)
 
-`GGML_SYCL_MOE_IDS_COPY_TRACE=1`, 127 decode steps, 5,638 ms. Every decode entry is accounted for once
-(`consistent=1`, no node without an entry).
+`GGML_SYCL_MOE_IDS_COPY_TRACE=1`, 127 decode steps, 5,638 ms. The census counted
+15,246 one-row entries and the graphs held 15,246 such nodes, so none was missed or counted twice unless both errors cancel.
+(`consistent=1` in the log proves nothing: at this commit it could not read 0.) Six entries belong to the last layer of
+the warm-up and prompt graphs, which also has one row.
 
 | Path | Entries | Submit time | Expert-ID copies to the host |
 | --- | ---: | ---: | ---: |
