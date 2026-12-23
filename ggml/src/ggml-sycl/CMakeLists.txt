@@ -2480,6 +2480,26 @@ set_tests_properties(sycl-kv-slice-sizing PROPERTIES
     TIMEOUT 60
 )
 
+# llama.cpp-2jim: the compute-extra recycling pool (compute-extra-recycle.hpp) that lets a COMPUTE buffer's reset park
+# its stale per-tensor extras and the next rebuild adopt them, driven on the host with buffer_reset's generation rule:
+# key separation, adopt-once, no creation in an alternating-shape steady state, every extra released exactly once and
+# at most three graphs held. Header-only and free of SYCL: plain C++, no queue, no device, no model, so it is safe at
+# any parallelism and safe in a subagent.
+add_executable(test-sycl-compute-extra-recycle
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-compute-extra-recycle.cpp
+)
+target_include_directories(test-sycl-compute-extra-recycle PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+set_target_properties(test-sycl-compute-extra-recycle PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME sycl-compute-extra-recycle COMMAND test-sycl-compute-extra-recycle)
+set_tests_properties(sycl-compute-extra-recycle PROPERTIES
+    LABELS "sycl;alloc;hostonly"
+    TIMEOUT 60
+)
+
 # llama.cpp-9qjy: the native BF16-weight MUL_MAT kernels (mul-mat-bf16.hpp) and
 # the shape contract that admits them, checked against a double-precision
 # reference. The kernels are header-only and need no backend state, so the test
