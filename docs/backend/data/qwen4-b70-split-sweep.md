@@ -6,7 +6,7 @@ census. It is a timing run. The split changes output bits by design, so its logi
 
 | Unit | Verdict |
 | --- | --- |
-| H2 `llama.cpp-fpqc`, a better split than 67% | **Not admitted.** 67% is the best fixed split, and no layer-batch gains more than the fit's own error |
+| H2 `llama.cpp-fpqc`, a better split than 67% | **Not admitted.** 67% beat 50% and 80%, and no modelled boundary gains more than the fit's own error |
 | H3 `llama.cpp-o5mi`, smaller CPU payloads | **Not admitted**, by the rule fixed before the run: it depends on H2 |
 | H5 `llama.cpp-vj8w`, earlier window refill | **Not admitted.** No window's copy ended after its reader could start |
 | D2 `llama.cpp-9lo7`, redundant decode host work | **Admitted, small.** Two of three expert-ID copies per hybrid layer are redundant, at most 110 ms of traced decode |

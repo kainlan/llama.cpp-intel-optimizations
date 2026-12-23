@@ -568,9 +568,9 @@ outside SYCL split compute or outside the region.
   join, but it runs ahead of the device, so that is an upper bound. Settle it before any decode kernel work.
 - **Layers with host experts take twice as long in decode.** SYCL split compute is 71.0 ms per layer over
   layers 0–22 and 153 ms over the all-host layers 27–38, across the 127 steps. That includes the expert jobs.
-- **67% on the GPU is the best split for layers 26–38.** The trace could not tell, because every archived layer-batch
+- **No better CPU/GPU split than 67% was found for layers 26–38.** The trace could not tell, because every archived layer-batch
   sits at that boundary ([split oracle](qwen4-b70-split-oracle.md)). `llama.cpp-csxv` varied it inside one prompt:
-  50% and 80% are both slower, and no boundary gains more than the fit's error
+  50% and 80% are both slower, and no modelled boundary gains more than the fit's error
   ([split sweep](qwen4-b70-split-sweep.md)). H2, H3 and H5 are not admitted.
 - No candidate is a measured gain, and none changes a default.
 
