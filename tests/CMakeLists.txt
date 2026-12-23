@@ -2093,6 +2093,15 @@ if (NOT WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.21)
         TIMEOUT 60
     )
 endif()
+if (GGML_SYCL AND Python3_Interpreter_FOUND)
+    # The checker for a GGML_SYCL_GRAPH_DIAG=1 run log: every Q4_K prompt path ran, nothing was declined.
+    add_test(NAME test-sycl-q4-prompt-paths-check
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/check-q4-prompt-paths.py --self-test)
+    set_tests_properties(test-sycl-q4-prompt-paths-check PROPERTIES
+        LABELS "sycl;hostonly;python"
+        TIMEOUT 60
+    )
+endif()
 if (GGML_SYCL AND NOT WIN32 AND CMAKE_GENERATOR MATCHES "Ninja" AND Python3_Interpreter_FOUND)
     add_test(NAME test-sycl-device-link-routing
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-device-link-routing.py ${CMAKE_BINARY_DIR})

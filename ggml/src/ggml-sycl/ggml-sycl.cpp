@@ -153,6 +153,7 @@
 #include "ggml-sycl/pool-legacy-release.hpp"
 #include "ggml-sycl/presets.hpp"
 #include "ggml-sycl/prestage-class.hpp"
+#include "ggml-sycl/q4-prompt.hpp"
 #include "ggml-sycl/quantize.hpp"
 #include "ggml-sycl/queue-profiling.hpp"
 #include "ggml-sycl/repeat_back.hpp"
@@ -119020,60 +119021,116 @@ struct ggml_sycl_execution_dispatch_scope {
 struct ggml_sycl_q4_bindings {
     int                                device;
     std::vector<ggml_sycl::mem_handle> owners;
+    // The check that made the last bind_compute or bind_weight return null, for a planner's decline message.
+    const char *                       fail      = nullptr;
+    // Set by a planner whose kernels go to one in-order queue outside a recording (use_queue_order): an operand
+    // whose unfinished event that queue produced is then ready, as in ggml_sycl_chain_ready_event_if_needed().
+    bool                               has_queue = false;
+    size_t                             queue     = 0;
+
+    void use_queue_order(const sycl::queue & q) {
+        has_queue = ggml_sycl_chain_same_queue_identity(q, &queue) != nullptr;
+    }
 
     // Retain the compute buffer itself, not a DIRECT alias of one of its suballocations.
     float * bind_compute(const ggml_tensor * t) {
-        if (!t->buffer || !ggml_backend_buffer_is_sycl(t->buffer) || t->view_src || !ggml_is_contiguous(t) ||
-            ggml_backend_buffer_is_sycl_split(t->buffer) || ggml_backend_buffer_is_sycl_tp(t->buffer) ||
-            ggml_backend_sycl_buffer_is_lazy(t->buffer) || ggml_sycl_tensor_is_weight(t)) {
+        const auto refuse = [&](const char * why) -> float * {
+            fail = why;
             return nullptr;
+        };
+        if (!t->buffer) {
+            return refuse("no buffer");
+        }
+        if (!ggml_backend_buffer_is_sycl(t->buffer)) {
+            return refuse("buffer is not a SYCL buffer");
+        }
+        if (t->view_src) {
+            return refuse("tensor is a view");
+        }
+        if (!ggml_is_contiguous(t)) {
+            return refuse("tensor is not contiguous");
+        }
+        if (ggml_backend_buffer_is_sycl_split(t->buffer) || ggml_backend_buffer_is_sycl_tp(t->buffer) ||
+            ggml_backend_sycl_buffer_is_lazy(t->buffer)) {
+            return refuse("buffer is split, tensor-parallel or lazy");
+        }
+        if (ggml_sycl_tensor_is_weight(t)) {
+            return refuse("tensor is a weight");
         }
         auto * buf = static_cast<ggml_backend_sycl_buffer_context *>(t->buffer->context);
-        if (!buf || !buf->managed_handle.owns_allocation() || buf->managed_handle.device() != device) {
-            return nullptr;
+        if (!buf || !buf->managed_handle.owns_allocation()) {
+            return refuse("buffer has no owned allocation");
+        }
+        if (buf->managed_handle.device() != device) {
+            return refuse("buffer is on another device");
         }
         const auto base  = buf->managed_handle.resolve(device);
         const auto view  = ggml_sycl_resolve_no_materialize(t, device);
-        const auto ready = [](const ggml_sycl::resolved_ptr & p) {
+        const auto ready = [&](const ggml_sycl::resolved_ptr & p) {
             return p && p.on_device && p.layout == GGML_LAYOUT_AOS && !p.retention &&
-                   (!p.has_ready_event || !ggml_sycl_should_add_dependency(p.ready_event));
+                   (!p.has_ready_event || ggml_sycl_ready_event_from_queue(p, has_queue ? &queue : nullptr) ||
+                    !ggml_sycl_should_add_dependency(p.ready_event));
         };
-        if (!ready(base) || !ready(view) || view.ptr != t->data || view.extent < ggml_nbytes(t)) {
-            return nullptr;
+        if (!ready(base)) {
+            return refuse("buffer base is not ready on the device (layout, retention or pending event)");
+        }
+        if (!ready(view)) {
+            return refuse("tensor is not ready on the device (layout, retention or pending event)");
+        }
+        if (view.ptr != t->data || view.extent < ggml_nbytes(t)) {
+            return refuse("tensor resolves to another address or a short extent");
         }
         const auto offset = reinterpret_cast<uintptr_t>(view.ptr) - reinterpret_cast<uintptr_t>(base.ptr);
         if (offset > base.extent || ggml_nbytes(t) > base.extent - offset) {
-            return nullptr;
+            return refuse("tensor lies outside its buffer");
         }
         owners.push_back(buf->managed_handle);
         return static_cast<float *>(view.ptr);
     }
 
     const void * bind_weight(const ggml_tensor * w) {
+        const auto refuse = [&](const char * why) -> const void * {
+            fail = why;
+            return nullptr;
+        };
         auto * cache = ggml_sycl::get_unified_cache_for_device(device);
         if (!cache) {
-            return nullptr;
+            return refuse("no unified cache for the device");
         }
-        if (!w->buffer || (!ggml_backend_buffer_is_sycl(w->buffer) && !ggml_sycl_buffer_is_mapped(w->buffer)) ||
-            !ggml_sycl_tensor_is_weight(w) || w->view_src || !ggml_is_contiguous(w) ||
-            ggml_backend_buffer_is_sycl_tp(w->buffer) || ggml_backend_sycl_buffer_is_lazy(w->buffer)) {
-            return nullptr;
+        if (!w->buffer || (!ggml_backend_buffer_is_sycl(w->buffer) && !ggml_sycl_buffer_is_mapped(w->buffer))) {
+            return refuse("weight buffer is neither SYCL nor mapped");
+        }
+        if (!ggml_sycl_tensor_is_weight(w) || w->view_src || !ggml_is_contiguous(w)) {
+            return refuse("tensor is not a plain contiguous weight");
+        }
+        if (ggml_backend_buffer_is_sycl_tp(w->buffer) || ggml_backend_sycl_buffer_is_lazy(w->buffer)) {
+            return refuse("weight buffer is tensor-parallel or lazy");
         }
         const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
-        if (w->op != GGML_OP_NONE || !extra || extra->optimized_feature.is_reordered() ||
-            ggml_sycl_mul_mat_src0_is_split(w, ggml_backend_buffer_is_sycl_split) ||
+        if (w->op != GGML_OP_NONE || !extra) {
+            return refuse("weight has no extra or is not a leaf");
+        }
+        if (extra->optimized_feature.is_reordered()) {
+            return refuse("weight is reordered");
+        }
+        if (ggml_sycl_mul_mat_src0_is_split(w, ggml_backend_buffer_is_sycl_split) ||
             ggml_sycl_weight_is_planned_on_host(w, device)) {
-            return nullptr;
+            return refuse("weight is split or planned on the host");
         }
         // SYCL_Mapped describes the source, not the device placement. Only use an already resident
         // cache entry and keep its lease for the graph. Never dereference the mapped source here.
         auto lease = cache->get_weight_ptr(ggml_backend_sycl_get_weight_cache_key(w, device));
-        if (!lease || !lease.on_device || !lease.retained_handle || lease.layout != GGML_LAYOUT_AOS ||
+        if (!lease) {
+            return refuse("weight has no resident cache entry");
+        }
+        if (!lease.on_device || !lease.retained_handle || lease.layout != GGML_LAYOUT_AOS ||
             lease.byte_size < ggml_nbytes(w) || !lease.retained_handle->is_weight() ||
-            lease.retained_handle->device() != device ||
-            (lease.has_ready_event &&
-             ggml_sycl_should_add_dependency(lease.ready_event, GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT))) {
-            return nullptr;
+            lease.retained_handle->device() != device) {
+            return refuse("weight cache entry is not an AOS device-resident weight of full size");
+        }
+        if (lease.has_ready_event &&
+            ggml_sycl_should_add_dependency(lease.ready_event, GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT)) {
+            return refuse("weight cache entry has a pending ready event");
         }
         const auto * ptr = lease.ptr;
         owners.push_back(std::move(*lease.retained_handle));
@@ -119413,6 +119470,379 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
         fprintf(stderr, "[SYCL-GRAPH] grouped Q4_K projections: %s count=%d\n", first->name, count);
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Q4_K prompt projections at 512 rows on the G31 (q4-prompt.hpp). The kernels match the deterministic oneDNN
+// matmul in bits, so this site replaces the oneDNN call, not a fusion of other ops. Three groups:
+//   ffn   gate, up, SwiGLU, down (four nodes)           K 6656 -> N 19968, then K 19968 -> N 6656
+//   attn  Q, K, V and optionally the attention gate     K 6656 -> N 4096 / 256 / 256 / 4096
+//   out   O alone                                       K 4096 -> N 6656
+// The cast of the F32 activation to half and both scratch buffers live in the planned dequant slots: nothing
+// is allocated here. Everything is planned before the first submission, so a decline leaves the graph walk
+// to run the nodes as before.
+enum ggml_sycl_q4_prompt_kind { GGML_SYCL_Q4_PROMPT_FFN, GGML_SYCL_Q4_PROMPT_ATTN, GGML_SYCL_Q4_PROMPT_OUT };
+
+struct ggml_sycl_q4_prompt_group {
+    ggml_sycl_q4_prompt_kind kind   = GGML_SYCL_Q4_PROMPT_FFN;
+    int                      count  = 0;        // graph nodes the group consumes
+    int                      gate   = 0;        // ffn: which of the first two nodes is the gate
+    to_fp16_sycl_t           cast   = nullptr;
+    float *                  input  = nullptr;  // F32 activation, cast to `half`
+    const void *             w[4]   = {};
+    float *                  out[4] = {};
+    sycl::half *             half   = nullptr;  // the shared F16 activation, source 1 slot
+    void *                   side   = nullptr;  // ffn: F16 input of down. attn: K and V leaves. Source 0 slot
+    ggml_sycl_q4_bindings    bindings{ 0, {} };
+};
+
+static bool ggml_sycl_q4_prompt_dense(const ggml_tensor * t, int width) {
+    return t && !t->view_src && t->type == GGML_TYPE_F32 && t->ne[0] == width && t->ne[1] == 512 &&
+           ggml_nrows(t) == 512 && ggml_is_contiguous(t);
+}
+
+// One MUL_MAT of the group: a Q4_K weight of rows x k read as `act`, a dense F32 result of `rows`.
+static bool ggml_sycl_q4_prompt_matmul_ok(const ggml_tensor * dst,
+                                          const ggml_tensor * act,
+                                          int                 k,
+                                          int                 rows,
+                                          const char *        name) {
+    const auto * weight = dst->src[0];
+    return dst->op == GGML_OP_MUL_MAT && dst->src[1] == act && ggml_sycl_q4_prompt_dense(dst, rows) &&
+           !ggml_sycl_mul_mat_has_scale(dst) && ggml_get_op_params_i32(dst, 0) == GGML_PREC_UNDEFINED && weight &&
+           weight->type == GGML_TYPE_Q4_K && weight->ne[0] == k && weight->ne[1] == rows &&
+           ggml_nrows(weight) == rows && std::strstr(weight->name, name);
+}
+
+// The text a planner reports for a refused operand: which operand, which check, and what the tensor is. The
+// text lives in a thread-local buffer: it is valid until the next refusal on this thread.
+static const char * ggml_sycl_q4_prompt_refusal(const char *        what,
+                                                const char *        check,
+                                                const ggml_tensor * t,
+                                                const void *        ptr) {
+    static thread_local char text[512];
+    std::snprintf(
+        text, sizeof(text), "%s: %s [tensor %s, buffer %s, view_src %s, data %p, bound %p, bound mod 64 = %u]", what,
+        check ? check : "alignment", t->name, t->buffer ? ggml_backend_buffer_name(t->buffer) : "none",
+        t->view_src ? t->view_src->name : "none", t->data, ptr, unsigned(reinterpret_cast<uintptr_t>(ptr) & 63));
+    return text;
+}
+
+// The half copy of the activation and the side buffer, both from the planned dequant slots. They must not
+// overlap each other or any output: the projections write while these are still being read.
+static bool ggml_sycl_q4_prompt_scratch(ggml_backend_sycl_context & ctx,
+                                        ggml_sycl_q4_prompt_group & g,
+                                        const ggml_tensor *         weight,
+                                        size_t                      half_bytes,
+                                        size_t                      side_bytes,
+                                        const char *&               why) {
+    const int dev = ctx.device;
+    auto *    q   = ctx.stream();
+    if (ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(dev, true) < half_bytes ||
+        ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(dev, false) < side_bytes) {
+        why = "planned dequant slots too small";
+        return false;
+    }
+    g.half = static_cast<sycl::half *>(
+        ggml_sycl_dequant_f16_scratch(ctx.dequant_f16_src1_scratch, dev, *q, weight, half_bytes, true));
+    g.side = side_bytes ?
+                 ggml_sycl_dequant_f16_scratch(ctx.dequant_f16_src0_scratch, dev, *q, weight, side_bytes, false) :
+                 nullptr;
+    if (!g.half || (side_bytes && !g.side) || ((uintptr_t(g.half) | uintptr_t(g.side)) & 63) ||
+        (side_bytes && uintptr_t(g.side) < uintptr_t(g.half) + half_bytes &&
+         uintptr_t(g.half) < uintptr_t(g.side) + side_bytes)) {
+        why = "scratch unavailable, unaligned or overlapping";
+        return false;
+    }
+    return true;
+}
+
+static bool ggml_sycl_q4_prompt_outputs_clear(const ggml_sycl_q4_prompt_group & g,
+                                              const ggml_sycl_fusion_operand *  writes,
+                                              int                               n,
+                                              size_t                            half_bytes,
+                                              size_t                            side_bytes) {
+    for (int j = 0; j < n; ++j) {
+        const uintptr_t lo = uintptr_t(writes[j].ptr), hi = lo + ggml_nbytes(writes[j].t);
+        if ((lo < uintptr_t(g.half) + half_bytes && uintptr_t(g.half) < hi) ||
+            (side_bytes && lo < uintptr_t(g.side) + side_bytes && uintptr_t(g.side) < hi)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The device-level facts: G31, in-order Level Zero queue, the deterministic oneDNN whose bits the kernels
+// reproduce. Neither the driver version nor the device name decides anything.
+static bool ggml_sycl_q4_prompt_device_ok(ggml_backend_sycl_context & ctx) {
+    auto * q = ctx.stream();
+    return q->is_in_order() && q->get_backend() == sycl::backend::ext_oneapi_level_zero && ggml_sycl_q4_g31(*q) &&
+           ggml_sycl_onednn_deterministic_enabled();
+}
+
+// FFN and attention groups, starting at graph->nodes[index]. Returns false with `why` null when the node is
+// not the first projection of either group and with `why` set when it is but cannot run.
+static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                     ctx,
+                                     ggml_cgraph *                                   graph,
+                                     int                                             index,
+                                     const std::unordered_set<const ggml_tensor *> & fused,
+                                     ggml_sycl_q4_prompt_group &                     g,
+                                     const char *&                                   why) {
+    const int     dev   = ctx.device;
+    auto **       nodes = graph->nodes + index;
+    auto *        first = nodes[0];
+    auto *        a     = first->src[1];
+    const bool    ffn   = first->ne[0] == 19968;
+    constexpr int k     = 6656;
+    if ((!ffn && first->ne[0] != 4096) || !ggml_sycl_q4_prompt_dense(a, k) || !first->src[0] ||
+        first->src[0]->type != GGML_TYPE_Q4_K) {
+        return false;
+    }
+    const auto decline = [&](const char * reason) {
+        why = reason;
+        return false;
+    };
+    if (!ggml_sycl_q4_prompt_device_ok(ctx)) {
+        return decline("not a G31 in-order queue with deterministic oneDNN");
+    }
+
+    const int left  = graph->n_nodes - index;
+    int       count = ffn ? 4 : 3;
+    if (count == 3 && left >= 4 && nodes[3] && nodes[3]->op == GGML_OP_MUL_MAT && nodes[3]->src[1] == a &&
+        nodes[3]->ne[0] == 4096) {
+        ++count;
+    }
+    if (left < count || !ggml_sycl_fusion_chain_accessible_on_device(graph, index, count, dev)) {
+        return decline("nodes not accessible on the device");
+    }
+    for (int j = 0; j < count; ++j) {
+        if (!nodes[j] || fused.count(nodes[j]) || ggml_sycl_is_noop(nodes[j])) {
+            return decline("a node is already fused or not computed");
+        }
+    }
+
+    // Only down may escape. Its output can reuse the dead projection buffers.
+    int gate = 0;
+    if (ffn) {
+        auto * mid = nodes[2];
+        if (!ggml_can_fuse_subgraph(graph, index, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT },
+                                    { index + 3 }) ||
+            !ggml_sycl_q4_prompt_dense(mid, 19968) || ggml_get_glu_op(mid) != GGML_GLU_OP_SWIGLU ||
+            ggml_get_op_params_i32(mid, 1)) {
+            return decline("not a plain SwiGLU feed-forward block");
+        }
+        gate = mid->src[0] == first ? 0 : 1;
+        if (mid->src[0] != nodes[gate] || mid->src[1] != nodes[1 - gate]) {
+            return decline("SwiGLU operands are not the two projections");
+        }
+    }
+
+    g.bindings.device = dev;
+    g.bindings.use_queue_order(*ctx.stream());
+    float * input = g.bindings.bind_compute(a);
+    if (!input) {
+        return decline(ggml_sycl_q4_prompt_refusal("input not bindable", g.bindings.fail, a, input));
+    }
+    const void * w[4]{};
+    float *      out[4]{};
+    ggml_sycl_fusion_operand reads[5] = { { a, input, false } }, writes[4]{};
+    const int matrices = ffn ? 3 : count;
+    for (int j = 0; j < matrices; ++j) {
+        const bool down = ffn && j == 2;
+        auto *     dst  = nodes[down ? 3 : j];
+        const int  rows = down ? 6656 : ffn ? 19968 : j == 0 || j == 3 ? 4096 : 256;
+        if (!ggml_sycl_q4_prompt_matmul_ok(dst, down ? nodes[2] : a, down ? 19968 : k, rows,
+                                           ffn ? ".ffn_" : ".attn_")) {
+            return decline("projection shape, type or name does not match");
+        }
+        w[j] = g.bindings.bind_weight(dst->src[0]);
+        if (!w[j]) {
+            return decline(ggml_sycl_q4_prompt_refusal("weight not bindable", g.bindings.fail, dst->src[0], w[j]));
+        }
+        out[j] = g.bindings.bind_compute(dst);
+        if (!out[j]) {
+            return decline(ggml_sycl_q4_prompt_refusal("output not bindable", g.bindings.fail, dst, out[j]));
+        }
+        if (uintptr_t(w[j]) & 63) {
+            return decline(ggml_sycl_q4_prompt_refusal("weight misaligned", nullptr, dst->src[0], w[j]));
+        }
+        if (uintptr_t(out[j]) & 63) {
+            return decline(ggml_sycl_q4_prompt_refusal("output misaligned", nullptr, dst, out[j]));
+        }
+        reads[j + 1] = { dst->src[0], w[j], false };
+        writes[j]    = { dst, out[j], false };
+    }
+    if (ggml_sycl_fusion_alias_check(writes, ffn ? 2 : count, reads, matrices + 1).verdict !=
+            GGML_SYCL_FUSION_ALIAS_SAFE ||
+        (ffn &&
+         ggml_sycl_fusion_alias_check(writes + 2, 1, reads + 1, matrices).verdict != GGML_SYCL_FUSION_ALIAS_SAFE)) {
+        return decline("an output aliases an operand");
+    }
+
+    // Source 1 holds the shared cast. Source 0 is either eight K/V leaves or the half input to down. Joint
+    // reads and writes these concurrently.
+    const size_t half_bytes = size_t(512) * k * sizeof(sycl::half);
+    const size_t side_bytes = ffn ? size_t(512) * 19968 * sizeof(sycl::half) : ggml_sycl_q4_prompt_leaf_bytes;
+    g.cast                  = ggml_get_to_fp16_sycl(a->type, first);
+    if (!g.cast) {
+        return decline("no F32 to F16 cast");
+    }
+    if (!ggml_sycl_q4_prompt_scratch(ctx, g, first->src[0], half_bytes, side_bytes, why)) {
+        return false;
+    }
+    if (!ggml_sycl_q4_prompt_outputs_clear(g, writes, matrices, half_bytes, side_bytes)) {
+        return decline("an output overlaps the scratch buffers");
+    }
+
+    g.kind  = ffn ? GGML_SYCL_Q4_PROMPT_FFN : GGML_SYCL_Q4_PROMPT_ATTN;
+    g.count = count;
+    g.gate  = gate;
+    g.input = input;
+    for (int j = 0; j < 4; ++j) {
+        g.w[j]   = w[j];
+        g.out[j] = out[j];
+    }
+    return true;
+}
+
+// O: one projection, K 4096 -> N 6656, whose F32 input is cast into the source 1 slot.
+static bool ggml_sycl_q4_prompt_plan_out(ggml_backend_sycl_context & ctx,
+                                         ggml_cgraph *               graph,
+                                         int                         index,
+                                         ggml_sycl_q4_prompt_group & g,
+                                         const char *&               why) {
+    auto * node = graph->nodes[index];
+    auto * a    = node->src[1];
+    auto * w    = node->src[0];
+    if (!w || w->type != GGML_TYPE_Q4_K || !std::strstr(w->name, ".attn_output.") ||
+        !ggml_sycl_q4_prompt_dense(a, 4096) || !ggml_sycl_q4_prompt_dense(node, 6656)) {
+        return false;
+    }
+    const auto decline = [&](const char * reason) {
+        why = reason;
+        return false;
+    };
+    if (!ggml_sycl_q4_prompt_device_ok(ctx) || !ggml_sycl_q4_prompt_matmul_ok(node, a, 4096, 6656, ".attn_output.")) {
+        return decline("not a G31 in-order queue with deterministic oneDNN, or the matmul does not match");
+    }
+    g.bindings.device = ctx.device;
+    g.bindings.use_queue_order(*ctx.stream());
+    float * input = g.bindings.bind_compute(a);
+    if (!input) {
+        return decline(ggml_sycl_q4_prompt_refusal("input not bindable", g.bindings.fail, a, input));
+    }
+    g.w[0] = g.bindings.bind_weight(w);
+    if (!g.w[0]) {
+        return decline(ggml_sycl_q4_prompt_refusal("weight not bindable", g.bindings.fail, w, g.w[0]));
+    }
+    g.out[0] = g.bindings.bind_compute(node);
+    if (!g.out[0]) {
+        return decline(ggml_sycl_q4_prompt_refusal("output not bindable", g.bindings.fail, node, g.out[0]));
+    }
+    if (uintptr_t(g.w[0]) & 63) {
+        return decline(ggml_sycl_q4_prompt_refusal("weight misaligned", nullptr, w, g.w[0]));
+    }
+    if (uintptr_t(g.out[0]) & 63) {
+        return decline(ggml_sycl_q4_prompt_refusal("output misaligned", nullptr, node, g.out[0]));
+    }
+    const ggml_sycl_fusion_operand writes[] = {
+        { node, g.out[0], false }
+    };
+    const ggml_sycl_fusion_operand reads[] = {
+        { a, input,  false },
+        { w, g.w[0], false }
+    };
+    if (ggml_sycl_fusion_alias_check(writes, 1, reads, 2).verdict != GGML_SYCL_FUSION_ALIAS_SAFE) {
+        return decline("the output aliases an operand");
+    }
+    g.cast                  = ggml_get_to_fp16_sycl(a->type, node);
+    const size_t half_bytes = size_t(512) * 4096 * sizeof(sycl::half);
+    if (!g.cast) {
+        return decline("no F32 to F16 cast");
+    }
+    if (!ggml_sycl_q4_prompt_scratch(ctx, g, w, half_bytes, 0, why)) {
+        return false;
+    }
+    if (!ggml_sycl_q4_prompt_outputs_clear(g, writes, 1, half_bytes, 0)) {
+        return decline("the output overlaps the scratch buffer");
+    }
+    g.kind  = GGML_SYCL_Q4_PROMPT_OUT;
+    g.count = 1;
+    g.input = input;
+    return true;
+}
+
+// Every submission is counted per path. The first one of each path prints at WARN, which a run log keeps
+// (llama-cli drops it below -v); GGML_SYCL_GRAPH_DIAG=1 prints one line per submission with the running count.
+static void ggml_sycl_q4_prompt_note(const char * path, const char * name) {
+    static std::atomic<unsigned> counts[5];
+    const char * const           paths[5] = { "ffn", "q", "kv", "gate", "out" };
+    for (int i = 0; i < 5; ++i) {
+        if (std::strcmp(paths[i], path)) {
+            continue;
+        }
+        const unsigned n = counts[i].fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 1) {
+            GGML_LOG_WARN("Q4_K prompt projections: %s path active (first at %s)\n", path, name);
+        }
+        if (ggml_sycl_graph_diag_enabled()) {
+            fprintf(stderr, "[SYCL-GRAPH] Q4_K prompt %s: %s n=%u\n", path, name, n);
+        }
+        return;
+    }
+}
+
+// Submits the planned group and hands its bindings to the last event.
+static void ggml_sycl_q4_prompt_run(ggml_backend_sycl_context & ctx,
+                                    ggml_cgraph *               graph,
+                                    int                         index,
+                                    ggml_sycl_q4_prompt_group & g) {
+    auto *        q     = ctx.stream();
+    auto **       nodes = graph->nodes + index;
+    constexpr int k     = 6656;
+    split_merge_drain();
+    g.cast(g.input, g.half, g.kind == GGML_SYCL_Q4_PROMPT_OUT ? 512 * 4096 : 512 * k, q);
+    sycl::event done;
+    if (g.kind == GGML_SYCL_Q4_PROMPT_FFN) {
+        ggml_sycl_q4_prompt_joint(*q, g.w[g.gate], g.w[1 - g.gate], g.half, g.out[g.gate], g.out[1 - g.gate], g.side);
+        done = ggml_sycl_q4_prompt_project(*q, g.w[2], g.side, g.out[2], 19968, 6656);
+        ggml_sycl_q4_prompt_note("ffn", nodes[0]->name);
+    } else if (g.kind == GGML_SYCL_Q4_PROMPT_ATTN) {
+        for (int j = 0; j < g.count; ++j) {
+            if (j == 1 || j == 2) {
+                done = ggml_sycl_q4_prompt_project_kv(*q, g.w[j], g.half, g.side, g.out[j]);
+                ggml_sycl_q4_prompt_note("kv", nodes[j]->name);
+            } else {
+                done = ggml_sycl_q4_prompt_project_hint(*q, g.w[j], g.half, g.out[j]);
+                ggml_sycl_q4_prompt_note(j == 0 ? "q" : "gate", nodes[j]->name);
+            }
+        }
+    } else {
+        done = ggml_sycl_q4_prompt_project(*q, g.w[0], g.half, g.out[0], 4096, 6656);
+        ggml_sycl_q4_prompt_note("out", nodes[0]->name);
+    }
+    ggml_sycl::retain_handles_until_event(std::move(g.bindings.owners), std::move(done));
+}
+
+// Tries the group that starts at graph->nodes[index]. Returns the nodes consumed, or 0 with nothing submitted.
+// The caller has already decided that the walk is eager, single-device and unobserved.
+static int ggml_sycl_q4_prompt_try(ggml_backend_sycl_context &                     ctx,
+                                   ggml_cgraph *                                   graph,
+                                   int                                             index,
+                                   const std::unordered_set<const ggml_tensor *> & fused) {
+    ggml_sycl_q4_prompt_group g;
+    const char *              why = nullptr;
+    if (!ggml_sycl_q4_prompt_plan(ctx, graph, index, fused, g, why) && !why) {
+        ggml_sycl_q4_prompt_plan_out(ctx, graph, index, g, why);
+    }
+    if (g.count == 0) {
+        if (why && ggml_sycl_graph_diag_enabled()) {
+            fprintf(stderr, "[SYCL-GRAPH] Q4_K prompt declined at %s: %s\n", graph->nodes[index]->name, why);
+        }
+        return 0;
+    }
+    ggml_sycl_q4_prompt_run(ctx, graph, index, g);
+    return g.count;
 }
 #endif
 
@@ -120037,6 +120467,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     //   bit6 MUL + ADD                         (2-way, ggml_sycl_op_mul_add_fused)
     //   bit7 FFN/GLU (gate+up+SwiGLU)          (only live when GGML_SYCL_FFN_FUSION=1 anyway)
     //   bit8 adjacent decode projections in a recorded graph
+    //   bit9 512-row Q4_K prompt projections (q4-prompt.hpp) in an eager graph
     static const unsigned fusion_site_mask = [] {
         const char * env = getenv("GGML_SYCL_FUSION_MASK");
         return env ? (unsigned) strtoul(env, nullptr, 0) : ~0u;
@@ -120492,6 +120923,29 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 }
             }
 #ifdef GGML_SYCL_GRAPH
+            // Bit 9: the 512-row Q4_K prompt projections (ggml_sycl_q4_prompt_try). Eager, single-device and
+            // unobserved only: a recorded graph, an offload or split, a NaN check, a trace or any profiler
+            // leaves the nodes to the ordinary path.
+            const auto q4_prompt_walk_ok = [&]() {
+                return node->op == GGML_OP_MUL_MAT && node->ne[1] == 512 && fusion_site_on(9) && !cpu_offload_active &&
+                       !host_compute_enabled && !dense_run.ranges_active() && !sycl_ctx->graph_recording_dispatch &&
+                       !ggml_sycl_graph_recording_this_thread() && !g_sycl_tp_config.enabled &&
+                       !g_sycl_tp_config.is_multiprocess && ggml_sycl_info().total_gpu_count == 1 &&
+                       !g_pending_scatter.active && !g_pending_scatter_sibling.active &&
+                       !g_pending_secondary_scatter.active && !g_pending_attn_dispatch[sycl_ctx->device].active &&
+                       g_moe_precomputed_down_sum_final.empty() && !do_nan_check && !timeline_spans_enabled &&
+                       !ggml_sycl_kernel_profile_enabled() && !ggml_sycl_op_timing_mode() &&
+                       !ggml_sycl_mul_mat_route_trace_enabled() && !ggml_sycl_tensor_trace_pattern() &&
+                       !ggml_sycl_debug_sync_any_enabled();
+            };
+            if (q4_prompt_walk_ok()) {
+                const int consumed = ggml_sycl_q4_prompt_try(*sycl_ctx, cgraph, i, fused_nodes);
+                if (consumed) {
+                    gpu_queue_dirty = true;
+                    i += consumed - 1;
+                    continue;
+                }
+            }
             if (group_projections && (node->op == GGML_OP_GLU || node->op == GGML_OP_UNARY) && !g_sycl_tg_dump_mul &&
                 !ggml_sycl::e2e_tg_profile_enabled() && !g_ggml_sycl_debug &&
                 !std::getenv("GGML_SYCL_DISPATCH_TIMING") && !fusion_use_count_debug && !fusion_bit1_reach_debug &&
