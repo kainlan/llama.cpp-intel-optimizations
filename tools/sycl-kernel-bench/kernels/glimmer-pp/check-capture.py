@@ -47,7 +47,8 @@ def check_hooks(lines: list[str], full: int, warm: int = 0) -> dict[str, int]:
     if tiles != (52 * (1 + warm) if tile_on else 0):
         raise ValueError(f'attention tiles {"on" if tile_on else "off"}: FATILE ops={tiles}, '
                          f'want {52 * (1 + warm) if tile_on else 0}')
-    # Every graph has two masks for its 52 attention ops: 2 staged and 50 reused, short batches and decodes included.
+    # A graph that runs directly has two masks for its 52 attention ops: 2 staged, 50 reused, short batches and decodes
+    # included. A recorded or replayed graph counts nothing, so the number of graphs is only bounded from below here.
     if (staged < 2 * full or staged % 2 or reused != 25 * staged) if mask_once else staged + reused:
         raise ValueError(f'mask once {"on" if mask_once else "off"}: MASKONCE staged={staged} reused={reused}, '
                          f'want {f"at least {2 * full} staged and 25 reused for each" if mask_once else "0 and 0"}')

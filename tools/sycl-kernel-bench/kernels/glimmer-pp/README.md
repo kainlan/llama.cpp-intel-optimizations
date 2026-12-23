@@ -400,8 +400,8 @@ MASKONCE staged=<masks staged> reused=<staged masks reused>
 
 The hinted launches are already in `U5WR qg`: the hint replaces the control launch, it adds
 none, so the logical counts (102 up/gate, 51 down, 103 Q/gate, 51 O per batch) hold in every
-arm. `check-capture.py` refuses a hook that is on with a zero or short counter, a hook that is
-off with a nonzero one, the Q hint without a hinted library and a missing or doubled report
+arm. `check-capture.py` refuses a hook that is on with a zero or short counter (for the mask: fewer
+than two staged per batch, or not 25 reuses for each), a hook that is off with a nonzero one, the Q hint without a hinted library and a missing or doubled report
 line. `python3 -B "$src/check-capture.py" --self-test` runs those rules on synthetic reports.
 
 Build the library for the overlay with the hints and audit it:

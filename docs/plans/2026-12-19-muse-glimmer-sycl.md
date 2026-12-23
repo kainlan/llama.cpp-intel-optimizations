@@ -2795,7 +2795,8 @@ the replay, bits equal). `GLIMMER_BEST=1` turns on all four; a single switch tha
 `QHINT q`, `FATILE ops`, `MASKONCE staged reused`). The hint replaces a launch, so the logical
 counts stay 102 up/gate, 51 down, 103 Q/gate and 51 O per batch. `check-capture.py` now refuses a
 hook that is on with a zero or short counter and a hook that is off with a nonzero one: an earlier
-capture passed with a hook that never ran. Its `--self-test` covers 17 refusals.
+capture passed with a hook that never ran. The mask counter is checked for its ratio (25 reuses per staged
+mask) and a minimum of two staged per batch, not for an exact count. `--self-test` covers 20 refusals.
 
 **Qualification driver.** `qualify.cpp`: one model load, one context as llama-bench builds pp512
 for `-p 512 -n 128 -b 512 -ub 512 -t 4 -fa on`; at least 8 windows of PP512 and TG128 from an
@@ -2850,7 +2851,8 @@ things changed afterwards:
   consumer there would read it. Since 827c9f14c7 an extra is reused only while it names no storage outside its
   own buffer. No run reached this case: placement keeps a model that fits on one card, so reuse in a model split
   over two cards is untested.
-- `check-capture.py` accepted a short tile or mask counter. Both counts are exact now; the recorded capture passes.
+- `check-capture.py` accepted a short tile or mask counter. The tile count is exact now and the mask count must
+  keep its ratio; the recorded capture passes.
 
 With the fix, the Glimmer logits hash is unchanged with 1913 extras reused per switch, and Mistral with both cards
 visible gives the same logits as a fresh context in 24 of 24 sequences, strict lease checks on. The bench and
