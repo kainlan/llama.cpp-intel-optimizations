@@ -104,6 +104,7 @@
 #include "ggml-sycl/chunk-cap.hpp"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/compute-alloc-scope.hpp"
+#include "ggml-sycl/compute-extra-recycle.hpp"
 #include "ggml-sycl/compute-refusal-advice.hpp"
 #include "ggml-sycl/context-tenant-measure.hpp"
 #include "ggml-sycl/convert.hpp"
@@ -41617,6 +41618,10 @@ struct ggml_backend_sycl_buffer_context {
     // dereference a tensor to recompute them.
     ggml_sycl::lifecycle::ModelToken                               buffer_owner{};
     std::vector<ggml_sycl_cache_id>                                provenance_cache_keys;
+    // COMPUTE usage only: the extras a reset found stale, parked for the next rebuild to adopt instead of creating
+    // fresh ones, and the plan-slot key of each extra tensor_extras holds (compute-extra-recycle.hpp, llama.cpp-2jim).
+    // A parked extra keeps the reference its tensor_extras entry held; the destructor releases what is still parked.
+    ggml_sycl_compute_extra_pool<ggml_tensor_extra_gpu>            recycle_pool;
 
     // Optional CPU-offload copies belong to this buffer, indexed by the weight's byte offset.
     // Store the logical extent separately: the pinned allocation may include alignment padding.
@@ -41728,6 +41733,8 @@ struct ggml_backend_sycl_buffer_context {
             (void) tensor;  // intentionally unused — tensor may be dangling
             release_extra_gpu(extra);
         }
+        // Parked extras are owned here too (compute-extra-recycle.hpp); they name no tensor at all.
+        recycle_pool.drain([](ggml_tensor_extra_gpu * extra) { release_extra_gpu(extra); });
         if (host_owner_id != 0) {
             // The buffer-owned check: release the shared host allocation's handles (every TP device holds a copy of
             // the managed one), then no record of this owner may remain.
@@ -42476,6 +42483,58 @@ static bool ggml_sycl_register_buffer_tensor_provenance(ggml_backend_sycl_buffer
     return true;
 }
 
+// llama.cpp-2jim: whether `tensor` takes part in compute-extra recycling (compute-extra-recycle.hpp), and its key if
+// it does. Only the plain activation paths of a COMPUTE buffer take part: a cross-device control tensor and a TP compute
+// buffer keep their own extra handling, and a buffer of any other usage holds weights or KV.
+static bool ggml_sycl_compute_extra_recyclable(ggml_backend_buffer_t                    buffer,
+                                               const ggml_backend_sycl_buffer_context * ctx,
+                                               const ggml_tensor *                      tensor,
+                                               ggml_sycl_compute_extra_key *            key) {
+    if (ggml_backend_buffer_get_usage(buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
+    if (ctx->is_tp_compute_buffer && g_sycl_tp_config.enabled && g_sycl_tp_config.world_size > 1) {
+        return false;
+    }
+    if (ggml_sycl_tensor_is_cross_device_control(tensor) ||
+        ggml_sycl_tensor_uses_cross_device_control_storage(tensor)) {
+        return false;
+    }
+    const void * data = tensor->data;
+    if (tensor->view_src != nullptr) {
+        data = tensor->view_src->data != nullptr ?
+                   static_cast<const char *>(tensor->view_src->data) + tensor->view_offs :
+                   nullptr;
+    }
+    return ggml_sycl_compute_extra_key_make(tensor, data, ctx->dev_ptr, ctx->size_bytes, key);
+}
+
+// llama.cpp-2jim: give a rebuilt graph's tensor the extra the last reset parked for its key, in place of the fresh one
+// the paths below would create. The parked extra carries the reference its old tensor_extras entry held, so pushing it
+// back takes no retain: ownership returns to tensor_extras, it is not shared. What init_tensor and the provenance
+// registration set on a fresh extra is set again here or below: the generation stamp by the paths below, model_id and
+// cache_uuid cleared so the registration publishes this tensor's identity row exactly as it would for a fresh extra.
+// What the old graph's dispatch left on the extra is what graph reuse keeps for the same tensor. An extra whose storage
+// pointer is not this tensor's address is not adopted; it is released and the tensor gets a fresh extra.
+static void ggml_sycl_compute_extra_adopt(ggml_backend_sycl_buffer_context *  ctx,
+                                          ggml_tensor *                       tensor,
+                                          const ggml_sycl_compute_extra_key & key) {
+    ggml_tensor_extra_gpu * recycled = ctx->recycle_pool.adopt(key);
+    if (recycled == nullptr) {
+        return;
+    }
+    const char * data = static_cast<const char *>(ctx->dev_ptr) + key.offset;
+    if (recycled->data_device[ctx->device] != data) {
+        ctx->recycle_pool.forget(recycled);
+        release_extra_gpu(recycled);
+        return;
+    }
+    recycled->model_id   = 0;
+    recycled->cache_uuid = 0;
+    tensor->extra        = recycled;
+    ctx->tensor_extras.push_back({ tensor, recycled });
+}
+
 static enum ggml_status ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) try {
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor, "\n").c_str());
@@ -42483,6 +42542,12 @@ static enum ggml_status ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer
 
     if (ggml_sycl_tensor_is_cross_device_control(tensor)) {
         (void) ggml_sycl_init_cross_device_control_tensor(ctx, tensor);
+    }
+
+    ggml_sycl_compute_extra_key recycle_key{};
+    const bool                  recyclable = ggml_sycl_compute_extra_recyclable(buffer, ctx, tensor, &recycle_key);
+    if (recyclable && tensor->extra == nullptr && ctx->recycle_pool.parked() > 0) {
+        ggml_sycl_compute_extra_adopt(ctx, tensor, recycle_key);
     }
 
     if (tensor->view_src == NULL && ggml_sycl_tensor_is_weight(tensor) && ggml_backend_sycl_weights_evictable()) {
@@ -42562,6 +42627,9 @@ static enum ggml_status ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer
             extra->alloc_generation = ctx->alloc_generation;
             if (extra->data_device_ptr(ctx->device) == nullptr) {
                 extra->set_data_device(ctx->device, tensor->data);
+            }
+            if (recyclable) {
+                ctx->recycle_pool.note(extra, recycle_key);
             }
         }
         return GGML_STATUS_SUCCESS;
@@ -42755,6 +42823,9 @@ static enum ggml_status ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer
         extra->alloc_generation = ctx->alloc_generation;
         if (extra->data_device_ptr(ctx->device) == nullptr && !extra->data_handle[ctx->device].is_weight()) {
             extra->set_data_device(ctx->device, tensor->data);
+        }
+        if (recyclable) {
+            ctx->recycle_pool.note(extra, recycle_key);
         }
     }
     // Universal provenance: every tensor this buffer allocated gets an
@@ -53586,6 +53657,16 @@ static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {
     //       ~277 KB ggml_tensor_extra_gpu struct and its member mem_handle/vector
     //       destructors) is released.
     //
+    // A stale extra is parked rather than released when it can be recycled
+    // (llama.cpp-2jim, compute-extra-recycle.hpp): the next rebuild builds the
+    // same graph again whenever the shape alternates, and init_tensor then
+    // adopts the parked extra for the tensor with the same plan-slot key instead
+    // of creating one. Parking moves nothing: the extra keeps the reference its
+    // entry held and the buffer still owns it. The next reset releases whatever
+    // was not adopted, so (a) above holds with one generation more lag, and (b)
+    // is unchanged. Only an extra nobody else references takes part (refcount 1,
+    // no weight extension, not runtime-minted); any other is released as before.
+    //
     // Weight buffers (usage == WEIGHTS) are never reset by the allocator and are
     // untouched by this branch; they take the loop below via the ordinary
     // (non-COMPUTE) path further down this function.
@@ -53601,8 +53682,15 @@ static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {
         ggml_backend_sycl_buffer_context * ctx      = (ggml_backend_sycl_buffer_context *) buffer->context;
         size_t                             released = 0;
         size_t                             kept     = 0;
+        size_t                             parked   = 0;
         if (ctx != nullptr) {
             ctx->alloc_generation++;
+            // What the last rebuild did not adopt belongs to a graph three
+            // generations back by now.
+            ctx->recycle_pool.drain([&released](ggml_tensor_extra_gpu * extra) {
+                release_extra_gpu(extra);
+                ++released;
+            });
             auto & v = ctx->tensor_extras;
             for (size_t i = 0; i < v.size();) {
                 ggml_tensor_extra_gpu * extra = v[i].second;
@@ -53610,19 +53698,28 @@ static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {
                     // Stamped by an allocation two generations back: the graph it
                     // belonged to has since been rebuilt and its ggml_tensor struct
                     // re-initialised. Never dereference v[i].first.
-                    release_extra_gpu(extra);
+                    const bool unshared = extra->refcount.load(std::memory_order_acquire) == 1 &&
+                                          extra->weight_ext == nullptr && !extra->runtime_minted;
+                    if (unshared && ctx->recycle_pool.park(extra)) {
+                        ++parked;
+                    } else {
+                        ctx->recycle_pool.forget(extra);
+                        release_extra_gpu(extra);
+                        ++released;
+                    }
                     v[i] = v.back();
                     v.pop_back();
-                    ++released;
                 } else {
                     ++i;
                     ++kept;
                 }
             }
-            GGML_SYCL_DEBUG("[SOA-DEBUG] buffer_reset: compute buffer=%p released=%zu kept=%zu gen=%llu\n",
-                            (void *) buffer, released, kept, (unsigned long long) ctx->alloc_generation);
+            GGML_SYCL_DEBUG("[SOA-DEBUG] buffer_reset: compute buffer=%p released=%zu kept=%zu gen=%llu parked=%zu\n",
+                            (void *) buffer, released, kept, (unsigned long long) ctx->alloc_generation, parked);
 #if defined(GGML_SYCL_PRIVATE_TESTING)
-            g_sycl_debug_last_compute_buffer_extra_count.store(v.size(), std::memory_order_relaxed);
+            // Every extra the buffer holds: the ones tensor_extras keeps and the parked ones.
+            g_sycl_debug_last_compute_buffer_extra_count.store(v.size() + ctx->recycle_pool.parked(),
+                                                               std::memory_order_relaxed);
 #endif
         }
 
@@ -53668,9 +53765,9 @@ static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {
                 const size_t               total = preserved_total.fetch_add(n, std::memory_order_relaxed) + n;
                 GGML_LOG_WARN(
                     "[EXTRA-LEAK-PROBE] buf=%p kept=%zu extras this call (~%.1f MB), sum_of_sizes=%zu @ "
-                    "sizeof=%zu released=%zu gen=%llu\n",
+                    "sizeof=%zu released=%zu gen=%llu parked=%zu (held for adoption, not in kept=)\n",
                     (void *) buffer, kept, (double) n * sizeof(ggml_tensor_extra_gpu) / (1024.0 * 1024.0), total,
-                    sizeof(ggml_tensor_extra_gpu), released, (unsigned long long) ctx->alloc_generation);
+                    sizeof(ggml_tensor_extra_gpu), released, (unsigned long long) ctx->alloc_generation, parked);
             }
         }
         return;
