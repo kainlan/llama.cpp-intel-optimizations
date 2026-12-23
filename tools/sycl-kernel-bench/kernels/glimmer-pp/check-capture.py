@@ -5,6 +5,8 @@ import hashlib
 import re
 from collections import Counter
 from pathlib import Path
+from statistics import median
+from typing import Any
 
 EXPECTED = 'ccac730b7dc72db0f55e01980ab2b1e0ee9aa8b05492abc08999ea5753e1711e'
 
@@ -61,37 +63,75 @@ def check(data: bytes, log: str) -> None:
             raise ValueError(f'wrong decode coverage: {pattern}')
 
 
-def projection_times(log: str) -> list[dict[str, int]]:
-    """Partition each process-to-logits interval, without comparing host and device epochs."""
+# Q, K leaves and fold, V leaves and fold, attention gate, O, joint, down.
+# The last layer keeps only its Q/K/V batched: the rest follows the one-row gather.
+LAYER = 'QLFLFQOJD'
+ORDER = LAYER * 51 + 'QLFLF'
+
+
+def projection_events(log: str) -> list[dict[str, Any]]:
+    """Return start, host wall and ordered (kind, begin, end) device events of each batch, in ns."""
     records = [line.split() for line in log.splitlines() if line.startswith(('PP_WALL', 'PP_EVENT'))]
-    # Q, K leaves and fold, V leaves and fold, attention gate, O, joint, down.
-    order = 'QLFLFQOJD' * 51 + 'QLFLF'
-    if len(records) != 3 * (1 + len(order)):
+    if len(records) != 3 * (1 + len(ORDER)):
         raise ValueError('wrong number of profiling records')
     rows = iter(records)
     result = []
     last = 0
     for start in (0, 528, 1040):
-        tag, pos, duration = next(rows)
-        if (tag, pos) != ('PP_WALL', str(start)):
+        tag, pos, duration, *extra = next(rows)
+        if (tag, pos, extra) != ('PP_WALL', str(start), []):
             raise ValueError(f'wrong profiling batch at {start}')
+        events = []
+        for kind in ORDER:
+            row = next(rows)
+            if row[:3] != ['PP_EVENT', str(start), kind] or len(row) != 5:
+                raise ValueError(f'wrong event at {start}: {kind}')
+            begin, end = int(row[3]), int(row[4])
+            if not 0 < begin < end or begin < last:
+                raise ValueError(f'empty or overlapping event at {start}: {kind}')
+            events.append((kind, begin, end))
+            last = end
+        if int(duration) < last - events[0][1]:
+            raise ValueError(f'device span exceeds host interval at {start}')
+        result.append(dict(start=start, wall=int(duration), events=events))
+    return result
+
+
+def projection_times(log: str) -> list[dict[str, int]]:
+    """Partition each process-to-logits interval, without comparing host and device epochs."""
+    result = []
+    for row in projection_events(log):
         totals: Counter[str] = Counter()
-        prev = ''
-        for kind in order:
-            tag, pos, name, begin_ns, end_ns = next(rows)
-            begin, end = int(begin_ns), int(end_ns)
-            if (tag, pos, name) != ('PP_EVENT', str(start), kind) or not 0 < begin < end or begin < last:
-                raise ValueError(f'wrong or overlapping event at {start}: {kind}')
+        prev, last = '', 0
+        for kind, begin, end in row['events']:
             if prev:
                 totals[prev + kind] += begin - last
             totals[kind] += end - begin
             prev, last = kind, end
-        wall = int(duration)
-        outside = wall - sum(totals.values())
-        if outside < 0:
-            raise ValueError(f'device span exceeds host interval at {start}')
-        result.append(dict(start=start, wall=wall, outside=outside, **totals))
+        outside = row['wall'] - sum(totals.values())
+        result.append(dict(start=row['start'], wall=row['wall'], outside=outside, **totals))
     return result
+
+
+def steady_layers(row: dict[str, Any]) -> dict[str, Any]:
+    """Partition layers 1..50, each from its Q start to the next layer's Q start.
+
+    Layer 0 carries first-use costs. The last layer and both ends of the host
+    interval are not in here. Sums are exact; scale by 51 / periods only to report.
+    """
+    kinds = dict(zip('QLFOJD', ('q_gate', 'kv', 'kv', 'o', 'joint', 'down')))
+    # Positions inside LAYER, because both the attention gate and Q are 'Q'.
+    gaps = {5: 'gate_to_o', 6: 'o_to_joint', 8: 'down_to_q'}
+    n = len(LAYER)
+    events = row['events']
+    ns: Counter[str] = Counter()
+    for i in range(n, 51 * n):
+        kind, begin, end = events[i]
+        ns[kinds[kind]] += end - begin
+        ns[gaps.get(i % n, 'other_gaps')] += events[i + 1][1] - end
+    # Median over all 51 layers with an O product: the cold first one does not move it.
+    attention = median(events[i + 6][1] - events[i + 5][2] for i in range(0, 51 * n, n))
+    return dict(periods=50, ns=dict(ns), median_gate_to_o_ns=attention)
 
 
 def main() -> None:

@@ -25,15 +25,20 @@ Neither peak is sustained throughput or a native Q4_K/Q8_0 kernel rate.
 """
 
 import argparse
+import importlib.util
 import json
 import math
+import re
+import statistics
 import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'gguf-py'))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'gguf-py'))
 from gguf import GGML_QUANT_SIZES, GGUFReader
 from gguf import GGMLQuantizationType as Quant
 
@@ -47,6 +52,8 @@ CARDS: dict[str, tuple[float, float, int | None]] = {
 }
 LAYERS, EMBED, FFN, VOCAB = 52, 6656, 19968, 202048
 HEADS, KV_HEADS, DIM = 32, 2, 128
+# Device records behind the 80% plan, 2026-12-21.
+PROFILE = ROOT / 'docs/plans/2026-12-21-glimmer-b70-profile.txt'
 
 
 def shapes():
@@ -380,17 +387,75 @@ def report(path, cards):
     return result
 
 
+def capture_checks() -> ModuleType:
+    path = ROOT / 'tools/sycl-kernel-bench/kernels/glimmer-pp/check-capture.py'
+    spec = importlib.util.spec_from_file_location('check_capture', path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def ffn_trains(profile):
+    """Score the 16 synthetic FFN trains: native 312/104 groups against padded 320/128.
+
+    Padded groups finish whole waves but also compute columns nobody reads. Credit
+    only native groups at the padded rate, without gaps. That is the best case for
+    padding, not a measured time. Up and gate share one figure and one group count.
+    """
+    pattern = re.compile(r'TRAIN full=([01]) round=([0-3]) monitor=([01]) exact=153 guards PASS span=(\d+) '
+                         r'gate=(\d+) down=(\d+) gaps=(\d+) host=(\d+)(?: throttle=(\d+) freq=([\d,]+))?')
+    trains: dict[tuple[int, int, int], tuple[int, int, int]] = {}
+    flagged = [0, 0]
+    mhz: list[list[int]] = [[], []]
+    for line in profile.splitlines():
+        if not line.startswith('TRAIN '):
+            continue
+        m = pattern.fullmatch(line)
+        if m is None:
+            raise ValueError(f'invalid train: {line[:80]}')
+        full, order, monitor, span, gate, down, gaps, host = map(int, m.groups()[:8])
+        key = full, monitor, order
+        if key in trains:
+            raise ValueError(f'duplicate train: {line[:80]}')
+        if span != gate + down + gaps or span > host or (m[10] is not None) != bool(monitor):
+            raise ValueError(f'inconsistent train: {line[:80]}')
+        trains[key] = span, gate, down
+        flagged[full] += int(m[9] or 0)
+        mhz[full] += [int(f) for f in (m[10] or '').split(',') if f]
+    if len(trains) != 16:
+        raise ValueError(f'expected 16 trains, found {len(trains)}')
+    result: dict[str, Any] = {
+        'useful_ops': (LAYERS - 1) * 2 * 512 * 3 * EMBED * FFN,
+        'padded_pairs_won': sum(trains[1, 0, i][0] < trains[0, 0, i][0] for i in range(4))}
+    for full, name, up_groups, down_groups in ((0, 'native', 312, 104), (1, 'padded', 320, 128)):
+        quiet, sampled = ([trains[full, monitor, i] for i in range(4)] for monitor in (0, 1))
+        result[name] = {
+            'median_ms': statistics.median(t[0] for t in quiet) / 1e6,
+            'monitored_median_ms': statistics.median(t[0] for t in sampled) / 1e6,
+            'native_work_ms': statistics.median(up * 312 / up_groups + down * 104 / down_groups
+                                                for _, up, down in quiet) / 1e6,
+            'pooled_mhz': statistics.fmean(mhz[full]), 'samples': len(mhz[full]), 'flagged': flagged[full],
+        }
+    return result
+
+
+def synthetic_tensors():
+    # Metadata only. Include the singleton dimensions used by Q8_0.
+    tensors = []
+    for name, shape in shapes().items():
+        n = math.prod(shape)
+        is_norm = len(shape) == 1
+        tensors.append(SimpleNamespace(
+            name=name, shape=(*shape, 1, 1), n_elements=n,
+            tensor_type=Quant.F32 if is_norm else Quant.Q4_K,
+            n_bytes=n * 4 if is_norm else n // 256 * 144))
+    return tensors
+
+
 class SelfTest(unittest.TestCase):
     def setUp(self):
-        # Synthetic metadata only. Include the singleton dimensions used by Q8_0.
-        self.tensors = []
-        for name, shape in shapes().items():
-            n = math.prod(shape)
-            is_norm = len(shape) == 1
-            self.tensors.append(SimpleNamespace(
-                name=name, shape=(*shape, 1, 1), n_elements=n,
-                tensor_type=Quant.F32 if is_norm else Quant.Q4_K,
-                n_bytes=n * 4 if is_norm else n // 256 * 144))
+        self.tensors = synthetic_tensors()
 
     def test_accounting(self):
         weights = inventory(self.tensors)
@@ -580,6 +645,110 @@ class SelfTest(unittest.TestCase):
                 roofline(work, value, 85)
             with self.assertRaises(ValueError):
                 roofline(work, 224, value)
+
+
+class LedgerTest(unittest.TestCase):
+    """Reproduce the 80% plan's tables from its archived device records."""
+    profile: str
+    capture: ModuleType
+
+    @classmethod
+    def setUpClass(cls):
+        cls.profile = PROFILE.read_text()
+        cls.capture = capture_checks()
+
+    def swap(self, old, new):
+        self.assertEqual(self.profile.count(old), 1, old)
+        return self.profile.replace(old, new)
+
+    def test_batches(self):
+        rows = self.capture.projection_events(self.profile)
+        self.assertEqual([(r['start'], r['wall'], len(r['events'])) for r in rows],
+                         [(0, 401_958_373, 464), (528, 306_212_903, 464), (1040, 321_149_302, 464)])
+        # Every nanosecond of the host interval is a kernel, a gap or outside the device span.
+        for row in self.capture.projection_times(self.profile):
+            self.assertEqual(sum(v for k, v in row.items() if k not in ('start', 'wall')), row['wall'])
+        first = self.capture.projection_times(self.profile)[0]
+        self.assertEqual(first['J'] + first['D'], 180_694_374)
+
+    def test_steady_layers(self):
+        first, *later = self.capture.projection_events(self.profile)
+        s = self.capture.steady_layers(first)
+        self.assertEqual(s['periods'], 50)
+        events = first['events']
+        self.assertEqual(sum(s['ns'].values()), events[51 * 9][1] - events[9][1])
+        # Integers above, scale once here: 51 layers from 50 complete periods.
+        for key, ms in (('joint', 113.650), ('down', 66.821), ('q_gate', 23.629), ('kv', 2.863), ('o', 14.619),
+                        ('gate_to_o', 26.692), ('o_to_joint', 7.765), ('down_to_q', 7.804), ('other_gaps', 0.286)):
+            with self.subTest(key=key):
+                self.assertAlmostEqual(s['ns'][key] * 51 / 50 / 1e6, ms, places=3)
+        self.assertAlmostEqual(sum(s['ns'].values()) * 51 / 50 / 1e6, 264.131, places=3)
+        # The cold first layer would otherwise be booked as attention.
+        self.assertGreater(events[6][1] - events[5][2], 95_000_000)
+        gaps = [self.capture.steady_layers(r)['median_gate_to_o_ns'] for r in (first, *later)]
+        self.assertEqual([round(g / 1e3) for g in gaps], [529, 830, 1035])
+
+    def test_bad_events(self):
+        lines = self.profile.splitlines(keepends=True)
+        at = [i for i, line in enumerate(lines) if line.startswith('PP_EVENT 0 ')]
+        q = at[51 * 9]
+        swapped = lines.copy()
+        swapped[at[7]], swapped[at[8]] = swapped[at[8]], swapped[at[7]]
+        kind, begin = lines[at[8]].split()[2:4]
+        overlap = lines[at[7]].rsplit(' ', 1)[0] + f' {int(begin) + 1}\n'
+        self.assertEqual(kind, 'D')
+        wrong = {
+            'overlap': lines[:at[7]] + [overlap] + lines[at[8]:],
+            'missing final Q': lines[:q] + lines[q + 1:],
+            'renamed final Q': lines[:q] + [lines[q].replace(' Q ', ' O ')] + lines[q + 1:],
+            'altered order': swapped,
+            'duplicate event': lines[:q] + [lines[q]] + lines[q:],
+            'missing batch': [line for line in lines if ' 1040 ' not in line],
+        }
+        for name, text in wrong.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.capture.projection_events(''.join(text))
+
+    def test_trains(self):
+        s = ffn_trains(self.profile)
+        native, padded = s['native'], s['padded']
+        for row, quiet, sampled in ((native, 169.886, 170.052), (padded, 171.505, 171.838)):
+            self.assertAlmostEqual(row['median_ms'], quiet, places=3)
+            self.assertAlmostEqual(row['monitored_median_ms'], sampled, places=3)
+        self.assertEqual((native['flagged'], native['samples']), (3, 285))
+        self.assertEqual((padded['flagged'], padded['samples']), (46, 289))
+        self.assertAlmostEqual(native['pooled_mhz'], 2290.89, places=2)
+        self.assertAlmostEqual(padded['pooled_mhz'], 2291.25, places=2)
+        self.assertEqual(s['padded_pairs_won'], 0)
+
+    def test_padding_is_not_useful(self):
+        s = ffn_trains(self.profile)
+        budget = prompt_budget(inventory(synthetic_tensors()), *CARDS['B70'][:2])
+        limit = 51 * budget['full_ffn_block_budget_ms']
+        self.assertAlmostEqual(limit, 148.106, places=3)
+        # Grant padded kernels full-wave rates, but only on the 312 + 104 native groups.
+        self.assertAlmostEqual(s['padded']['native_work_ms'], 156.601, places=3)
+        self.assertLess(s['padded']['native_work_ms'], s['padded']['median_ms'])
+        self.assertEqual(s['useful_ops'], 51 * 2 * 512 * 3 * EMBED * FFN)
+        self.assertAlmostEqual(s['useful_ops'] / s['padded']['native_work_ms'] / 1e9, 132.97, places=2)
+        self.assertGreater(s['padded']['native_work_ms'], limit)
+        # A padded train posing as native work must not earn native credit.
+        with self.assertRaisesRegex(ValueError, 'train'):
+            ffn_trains(self.swap('TRAIN full=1 round=3 monitor=0', 'TRAIN full=0 round=3 monitor=0'))
+
+    def test_bad_trains(self):
+        lines = self.profile.splitlines(keepends=True)
+        at = next(i for i, line in enumerate(lines) if line.startswith('TRAIN '))
+        old = 'exact=153 guards PASS span=171652188'
+        for name, text in {
+            'duplicate': ''.join(lines[:at] + [lines[at]] + lines[at:]),
+            'missing': ''.join(lines[:at] + lines[at + 1:]),
+            'inexact': self.swap(old, old.replace('153', '152')),
+            'guard': self.swap(old, old.replace('PASS', 'FAIL')),
+            'span': self.swap(old, old.replace('188', '189')),
+        }.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, 'train'):
+                ffn_trains(text)
 
 
 def main():
