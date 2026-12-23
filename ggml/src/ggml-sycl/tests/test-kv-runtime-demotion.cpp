@@ -9,6 +9,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -3533,6 +3534,107 @@ static int case_kv_loan_preflight() {
     return 0;
 }
 
+// llama.cpp-tlsj: the mirror preflight model. 16 cells of 4 B per layer, a mirror cap of 8 cells.
+namespace mirror_fixture {
+
+using kv_loan_test::mirror;
+using kv_loan_test::mirror_answer;
+using kv_loan_test::mirror_class;
+using kv_loan_test::mirror_step;
+
+static constexpr size_t   CELLS = 16;
+static constexpr size_t   CAP   = 8;
+static constexpr size_t   ROW   = 4;
+static constexpr uint32_t LAYER = 3;
+
+struct fixture {
+    ggml_sycl::kv_tenant_slots slots;
+    std::unique_ptr<mirror>    m;
+    bool                       ready = false;
+
+    fixture() {
+        (void) slots.add("kv_mirror", LAYER, std::make_shared<int>(0), CAP * ROW);
+        (void) slots.add("kv_host", LAYER, std::make_shared<int>(0), CELLS * ROW);
+        m = std::make_unique<mirror>(slots, LAYER, CELLS, ROW);
+        // KRT_MIRROR_OFF=<check number> skips one check, to capture the RED line of its case.
+        if (const char * off = std::getenv("KRT_MIRROR_OFF")) {
+            m->disabled_check = std::atoi(off);
+        }
+        // cells 0..3 hold data before the first fill, so an unfilled mirror differs from the host
+        m->edit_host(0, 4, 7);
+        ready = m->refill();
+    }
+};
+
+// A decode step that writes `cell` in both forms and reads `extent` cells.
+static mirror_step step_at(size_t cell, size_t extent, uint8_t value) {
+    mirror_step s;
+    s.host_writes   = { cell };
+    s.device_writes = { cell };
+    s.read_extent   = extent;
+    s.value         = value;
+    return s;
+}
+
+// The preflight refuses `bad` with `want` and changes no byte of either copy, and takes no claim.
+static int refuses(fixture & f, const mirror_step & bad, mirror_class want) {
+    const std::vector<uint8_t> host   = f.m->host_bytes();
+    const std::vector<uint8_t> device = f.m->mirror_bytes();
+    const mirror_answer        answer = f.m->preflight(bad);
+    CHECK_EQ(answer.refused, want, "the hazard step is refused with its class");
+    CHECK(f.m->host_bytes() == host && f.m->mirror_bytes() == device, "a refusal changes no byte");
+    CHECK(!f.slots.claimed("kv_mirror", LAYER), "a refusal takes no claim");
+    return 0;
+}
+
+// The same step without the hazard binds, runs inside the cap and leaves the mirror equal to the host below it.
+static int binds(fixture & f, const mirror_step & good) {
+    const mirror_answer answer = f.m->preflight(good);
+    CHECK_EQ(answer.refused, kv_loan_test::MIRROR_CLASS_BIND, "the step without the hazard binds");
+    f.m->run_bound(good);
+    CHECK(f.m->release(answer, 1), "the bound step releases its claim");
+    CHECK_EQ(f.m->escaped(), 0, "a bound step stays inside the cap");
+    CHECK(f.m->mirror_current(), "a bound step leaves the mirror equal to the host");
+    return 0;
+}
+
+}  // namespace mirror_fixture
+
+// A: the device write list is not the host write list, here the same two cells in another order.
+static int case_mirror_a_noncontiguous_edit() {
+    using namespace mirror_fixture;
+    fixture f;
+    CHECK(f.ready, "the fixture fills its mirror");
+    mirror_step good   = step_at(5, 8, 20);
+    good.host_writes   = { 5, 2 };
+    good.device_writes = { 5, 2 };
+    mirror_step bad    = good;
+    bad.device_writes  = { 2, 5 };
+    if (int rc = refuses(f, bad, kv_loan_test::MIRROR_CLASS_A_NONCONTIGUOUS_EDIT)) {
+        return rc;
+    }
+    if (int rc = binds(f, good)) {
+        return rc;
+    }
+    case_figure("reordered write list refused, the same list binds");
+    return 0;
+}
+
+// B: the padded read extent is above the cap although every written cell is below it.
+static int case_mirror_b_padded_read() {
+    using namespace mirror_fixture;
+    fixture f;
+    CHECK(f.ready, "the fixture fills its mirror");
+    if (int rc = refuses(f, step_at(4, CAP + 1, 20), kv_loan_test::MIRROR_CLASS_B_PADDED_READ)) {
+        return rc;
+    }
+    if (int rc = binds(f, step_at(4, CAP, 20))) {
+        return rc;
+    }
+    case_figure("read extent %zu refused, %zu binds", CAP + 1, CAP);
+    return 0;
+}
+
 // Runs a case unless KRT_ONLY names another one (a RED capture runs one case alone).
 static int run_case(const char * name, int (*fn)()) {
     const char * only = std::getenv("KRT_ONLY");
@@ -4542,6 +4644,12 @@ int main() {
         return rc;
     }
     if (int rc = run_case("kv_loan_preflight", case_kv_loan_preflight)) {
+        return rc;
+    }
+    if (int rc = run_case("mirror_a_noncontiguous_edit", case_mirror_a_noncontiguous_edit)) {
+        return rc;
+    }
+    if (int rc = run_case("mirror_b_padded_read", case_mirror_b_padded_read)) {
         return rc;
     }
     if (int rc = run_case("t31b_host_room_refusal_device", case_t31b_host_room_refusal_device)) {
