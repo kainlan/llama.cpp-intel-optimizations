@@ -277,60 +277,46 @@ static bool check_lease_lookup(const std::vector<ggml_sycl::moe_batch_route> & r
         ids.push_back(static_cast<int32_t>(i));
         ids.push_back(0);
     }
-    auto resolve = [&](int32_t id) { return routes.at(id); };
-    auto control = detail::build_moe_resolved_batch_impl(ids.data(), ids.size(), 2, 0, resolve, nullptr);
-    CHECK(control.reject == expected);
-    if (control) {
-        CHECK(control.batch.operands.size() == ids.size());
+    size_t calls   = 0;
+    auto   counted = [&](int32_t id) {
+        ++calls;
+        return routes.at(id);
+    };
+    auto result = build_moe_resolved_batch(ids.data(), ids.size(), 2, 0, counted);
+    CHECK(result.reject == expected && result.batch.expert_ids == ids);
+    if (!result) {
+        CHECK(result.batch.operands.empty());
+        CHECK(result.expert_id == ids[result.occurrence]);
+        // Unique experts are resolved in order; every repeat is a memo hit.
+        CHECK(calls == result.occurrence / 2 + 1);
+        return true;
     }
-    for (bool collide : { false, true }) {
-        size_t probes = 0, calls = 0;
-        auto hash = [&](const mem_handle & lease) {
-            ++probes;
-            return collide ? size_t{0} : lease.stable_identity_hash();
-        };
-        auto counted = [&](int32_t id) { ++calls; return resolve(id); };
-        auto result = detail::build_moe_resolved_batch_impl(ids.data(), ids.size(), 2, 0, counted, hash);
-        CHECK(result.reject == expected && result.occurrence == control.occurrence);
-        CHECK(result.expert_id == control.expert_id && result.source_reason == control.source_reason);
-        CHECK(result.recipe_reason == control.recipe_reason && result.batch.expert_ids == ids);
-        CHECK(calls == (control ? routes.size() : control.occurrence / 2 + 1));
-        CHECK(probes == (control || expected == moe_batch_reject_reason::RECIPE_MISSING ? calls : calls - 1));
-        if (!control) {
-            CHECK(result.batch.operands.empty() && control.batch.operands.empty());
-            continue;
-        }
-        CHECK(result.batch.operands.size() == ids.size());
-        for (size_t i = 0; i < ids.size(); ++i) {
-            const auto & a = control.batch.operands[i];
-            const auto & b = result.batch.operands[i];
-            CHECK(b.occurrence == i && b.token_index == i / 2 && b.slot_index == i % 2 && b.expert_id == ids[i]);
-            CHECK(b.canonical == result.batch.operands[2 * ids[i]].canonical);
-            CHECK(a.residency() == b.residency() && a.owning_device() == b.owning_device());
-            CHECK(a.plan_found() == b.plan_found() && a.planned_device() == b.planned_device());
-            CHECK(a.requested_layout() == b.requested_layout() && a.actual_layout() == b.actual_layout());
-            CHECK(a.byte_offset() == b.byte_offset() && a.has_ready_event() == b.has_ready_event());
-            CHECK(!b.has_ready_event() || a.ready_event() == b.ready_event());
-            CHECK(a.recipe_reason() == b.recipe_reason() && a.admitted_recipe_signature() == b.admitted_recipe_signature());
-            CHECK(make_moe_admitted_recipe_ticket(b).valid());
-            CHECK(a.lease().stable_identity_equal(b.lease()) && a.lease().resolve().ptr == b.lease().resolve().ptr);
-            const auto & route = routes[ids[i]];
-            auto first = std::find_if(routes.begin(), routes.end(), [&](const moe_batch_route & prior) {
-                return prior.lease.stable_identity_equal(route.lease);
-            });
-            CHECK(first != routes.end() && b.lease().debug_info().owner_tag == first->lease.debug_info().owner_tag);
-            CHECK(b.lease().resolve().ptr == first->transient_ptr);
-            CHECK(b.byte_offset() == route.byte_offset && b.has_ready_event() == route.has_ready_event);
-            CHECK(!route.has_ready_event || b.ready_event() == route.ready_event);
-        }
+    CHECK(calls == routes.size());
+    CHECK(result.batch.operands.size() == ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const auto & b = result.batch.operands[i];
+        CHECK(b.occurrence == i && b.token_index == i / 2 && b.slot_index == i % 2 && b.expert_id == ids[i]);
+        CHECK(b.canonical == result.batch.operands[2 * ids[i]].canonical);
+        CHECK(make_moe_admitted_recipe_ticket(b).valid());
+        const auto & route = routes[ids[i]];
+        CHECK(b.residency() == route.residency && b.owning_device() == route.owning_device);
+        CHECK(b.plan_found() == route.plan_found && b.planned_device() == route.planned_device);
+        CHECK(b.requested_layout() == route.requested_layout && b.actual_layout() == route.actual_layout);
+        CHECK(b.byte_offset() == route.byte_offset && b.has_ready_event() == route.has_ready_event);
+        CHECK(!route.has_ready_event || b.ready_event() == route.ready_event);
+        CHECK(b.lease().stable_identity_equal(route.lease) && b.lease().resolve().ptr == route.lease.resolve().ptr);
+        // The retained lease is the first route with the same stable identity.
+        auto first = std::find_if(routes.begin(), routes.end(), [&](const moe_batch_route & prior) {
+            return prior.lease.stable_identity_equal(route.lease);
+        });
+        CHECK(first != routes.end() && b.lease().debug_info().owner_tag == first->lease.debug_info().owner_tag);
+        CHECK(b.lease().resolve().ptr == first->transient_ptr);
     }
     return true;
 }
 
-static bool test_indexed_lease_contract() {
+static bool test_stable_lease_lookup_contract() {
     using namespace ggml_sycl;
-    CHECK(!detail::use_indexed_moe_leases(8, 2));
-    CHECK(!detail::use_indexed_moe_leases(16, 16));
     alignas(64) int storage[8]{};
     std::vector<moe_batch_route> routes;
     auto append = [&](mem_handle lease, const char * tag) {
@@ -527,7 +513,7 @@ static bool test_owned_direct_slice_route_acceptance() {
     add(chunk.slice(64, 64), "first-chunk");
     add(chunk.slice(0, 128).slice(64, 64), "alias-chunk");
     CHECK(check_lease_lookup(routes));
-    std::puts("PASS: indexed lease DIRECT and CHUNK_LEASE controls");
+    std::puts("PASS: stable lease DIRECT and CHUNK_LEASE controls");
 
     int raw = 0;
     auto ownerless = ggml_sycl::mem_handle::from_direct(&raw, GGML_LAYOUT_AOS, false);
@@ -1752,8 +1738,9 @@ static bool test_ids_snapshot_is_shared_by_roles_and_dropped_at_the_graph_bounda
 
 int main() {
     if (!test_host_primary_secondary_mixed_and_occurrences() || !test_explicit_planned_alternate_on_submit_device() ||
-        !test_canonical_bind_is_zero_based_and_exact() || !test_identity_sharing_and_ready_event() || !test_executor_choice_is_residency_and_capability_driven() ||
-        !test_indexed_lease_contract() || !test_owned_direct_slice_route_acceptance() || !test_fail_closed_contract() ||
+        !test_canonical_bind_is_zero_based_and_exact() || !test_identity_sharing_and_ready_event() ||
+        !test_executor_choice_is_residency_and_capability_driven() || !test_stable_lease_lookup_contract() ||
+        !test_owned_direct_slice_route_acceptance() || !test_fail_closed_contract() ||
         !test_prompt_local_view_uses_exact_retained_handles() ||
         !test_planned_prompt_hybrid_identity_readiness_and_layout_miss() ||
         !test_retained_role_alignment_and_terminal_transaction() || !test_recipe_matrix_workspace_and_immutability() ||

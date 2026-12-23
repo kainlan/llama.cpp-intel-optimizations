@@ -1227,6 +1227,11 @@ slices, aliases across expert IDs and first rejection. This does not cover
 all handle kinds or predict model wall; no production change. Local fixture,
 commands and results: `.codescout/measurements/tp42-vt8t/`.
 
+Decision (`kw3u`, 2026-12-23): not admitted, and the opt-in `GGML_SYCL_MOE_INDEXED_LEASES`
+path is removed; the linear scan with full stable identity equality is the only path.
+The 4.6 ms saved per 92 builds is about 15 ms over three projections and 25 layers, 0.3% of a
+5,158 ms prompt, below the 198 ms that two prompt times of one build differed by.
+
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 
 Plain fixed-prefix replay, `code-2k.txt` (1766 tokens) + 128 predictions. One load
