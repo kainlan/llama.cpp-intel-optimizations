@@ -123,9 +123,60 @@ static void check_down_checkpoint(int slots, int checkpoint, int count, int expe
     printf("Down: %d slots, %d ordered checkpoints at K%d, reassociation differs\n", slots, count, 256 * checkpoint);
 }
 
+// Plan a checkpointed down projection and replay it: every tile must end with exactly panels 0..77, each panel
+// once, and a continuation must start exactly where its prefix stopped.
+static void check_down_plan(int mark, int count, int expected_eligible) {
+    constexpr int           panels = 19968 / 256;
+    const glimmer_down_plan plan(mark, count);
+    check_condition(plan.eligible == expected_eligible && count <= plan.eligible);
+
+    // Prefix tiles: in range, ascending, never repeated, and checkpointable before both row cuts.
+    bool seen[plan.tiles] = {};
+    for (int i = 0; i < count; ++i) {
+        const int tile = plan.prefix[i];
+        check_condition(tile >= 0 && tile < plan.tiles && !seen[tile] && (i == 0 || plan.prefix[i - 1] < tile));
+        seen[tile] = true;
+        check_condition(glimmer_split(19968, 6656, 0, tile * 64) > mark * 256 &&
+                        glimmer_split(19968, 6656, 256, tile * 64) > mark * 256);
+        check_condition(plan.rest[i] == (tile | plan.continued));
+    }
+    int next[plan.tiles] = {};
+    for (int i = 0; i < count; ++i) {
+        next[plan.prefix[i]] += mark;
+    }
+    bool reduced[plan.tiles] = {};
+    for (int i = 0; i < plan.tiles; ++i) {
+        const int tile = plan.rest[i] & (plan.continued - 1);
+        check_condition(tile < plan.tiles && !reduced[tile] && (plan.rest[i] >= plan.continued) == (i < count));
+        reduced[tile] = true;
+        check_condition(next[tile] == (i < count ? mark : 0));
+        next[tile] = panels;
+    }
+    for (int pos : next) {
+        check_condition(pos == panels);
+    }
+    printf("Down plan: mark %d, %d of %d checkpointable tiles prefixed, each of 104 tiles reduced once\n", mark, count,
+           plan.eligible);
+}
+
+// A rule that looks at one row half only would accept tiles whose other half is cut inside the prefix.
+static void check_down_plan_second_half() {
+    int accepted = 0, wrong = 0;
+    for (int tile = 0; tile < 104; ++tile) {
+        const bool first_only = glimmer_split(19968, 6656, 0, tile * 64) > 20 * 256;
+        accepted += first_only;
+        wrong += first_only && !glimmer_down_checkpointable(20, tile);
+    }
+    check_condition(wrong > 0 && accepted > glimmer_down_plan(20, 0).eligible);
+    puts("Down plan: dropping the second row half would admit wrong tiles");
+}
+
 int main() {
     check_down_checkpoint(32, 20, 32, 72);
     check_down_checkpoint(64, 26, 60, 72);
+    check_down_plan(20, 32, 72);
+    check_down_plan(26, 32, 72);
+    check_down_plan_second_half();
     check_kv();
     check<6656, 19968>(cuts6656);
     check<19968, 6656>(cuts19968);

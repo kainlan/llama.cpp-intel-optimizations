@@ -25,3 +25,33 @@ sycl::event glimmer_project_hint(sycl::queue &,
                                  void *       down_input,
                                  int          k,
                                  int          n);
+
+// Offline trials. The FFN down projection (K 19968, N 6656) as two launches: the prefix reduces panels
+// 0..mark-1 of each tile in `tiles` and leaves its FP32 accumulator in `out`, and the rest launch finishes the
+// tiles in `table`, continuing the ones flagged `1 << 16 | tile` from that accumulator. `ahead` 0 is the control
+// feed (2, 4 and 6 need GLIMMER_HINTS). `restart` runs the negative control: a continuation from zero, added after.
+sycl::event glimmer_down_prefix(sycl::queue &,
+                                int          ahead,
+                                const void * w,
+                                const void * a,
+                                float *      out,
+                                const int *  tiles,
+                                int          groups,
+                                int          mark);
+sycl::event glimmer_down_rest(sycl::queue &,
+                              int          ahead,
+                              bool         restart,
+                              const void * w,
+                              const void * a,
+                              float *      out,
+                              const int *  table,
+                              int          groups,
+                              int          mark);
+
+// Offline trials built with GLIMMER_HINTS: glimmer_project_kv with the weights hinted `ahead` panels early.
+sycl::event glimmer_project_kv_hint(sycl::queue &,
+                                    int          ahead,
+                                    const void * w,
+                                    const void * a,
+                                    void *       scratch,
+                                    float *      out);

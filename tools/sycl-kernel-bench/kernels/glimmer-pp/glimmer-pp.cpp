@@ -129,7 +129,7 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
     // Six of the eight workers that issue no demand load here cover one panel of 64
     // columns: two column halves (or matrices) x three 48-byte x 32-row strips.
     template <bool joint, int ahead, class Tile>
-    static ESIMD_INLINE void hint(const Tile & tile, int ib, int tid, int col) {
+    static ESIMD_INLINE void hint(const Tile & tile, int ib, int first, int stop, int tid, int col) {
         static_assert(ahead >= 2, "the next panel is already a demand load");
         const int strip = tid - 8, panels = tile.K / 256;
         if (strip < 0 || strip >= 6) {
@@ -142,7 +142,7 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
         }
         const int y = col + (joint ? 0 : 32 * half);
 #pragma nounroll
-        for (int p = ib ? ib + ahead : 2; p <= ib + ahead && p < panels; ++p) {
+        for (int p = ib != first ? ib + ahead : first + 2; p <= ib + ahead && p < stop; ++p) {
             prefetch_2d<U, 12, 32>(
                 weights, 144 * panels - 1, tile.N - 1, 144 * panels - 1, p * 36 + 12 * (strip % 3), y,
                 properties{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached> });
@@ -158,14 +158,20 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
         project<false>(*this, tid, row, col, cut, 0);
     }
 
+    // The down projection can run as a checkpointed pair of launches. `phase` 1 stops after panel `mark` and
+    // leaves the FP32 accumulator in `out`. Phase 2 loads that accumulator as its own and carries on from panel
+    // `mark` (`mark` 0 is a whole tile). Phase 3 is the negative control: it restarts the accumulator from zero at
+    // `mark` and adds the stored value when the segment ends, so it must differ in bits from phase 2.
+    // Phase 0 is the committed kernel and must compile to the same text.
     // Use each kernel's fields directly. Repacking Epilogue as a Reuse temporary
     // changes register allocation and duplicates math instructions on G31.
-    template <bool leaf, bool swiglu = false, bool joint = false, int ahead = 0, class Tile>
-    static ESIMD_INLINE void project(const Tile & tile, int tid, int row, int col, int cut, int index) {
+    template <bool leaf, bool swiglu = false, bool joint = false, int ahead = 0, int phase = 0, class Tile>
+    static ESIMD_INLINE void project(const Tile & tile, int tid, int row, int col, int cut, int index, int mark = 0) {
         static_assert(!leaf || !swiglu);
         static_assert(!joint || swiglu);
+        static_assert(phase == 0 || (!leaf && !joint && !swiglu));
         const glimmer_kv_leaf span(index);
-        const int             first = leaf ? span.first : 0;
+        const int             first = leaf ? span.first : (phase >= 2 ? mark : 0);
         // Keep K / 256 at the loop and producer tests. Hoisting the common
         // limit changes register allocation in the measured non-leaf kernel.
         const int             limit = span.limit;
@@ -179,8 +185,20 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
             }
         }
         fill<joint>(tile, first, tid, col);
+        if constexpr (phase == 2) {
+            if (mark) {
+#pragma unroll
+                for (int i = 0; i < M; ++i) {
+#pragma unroll
+                    for (int j = 0; j < J; ++j) {
+                        c[i][j] = load_2d<float, 16, 8>(tile.out, 4 * tile.N - 1, 511, 4 * tile.N - 1, col + 16 * j,
+                                                        row + 8 * i);
+                    }
+                }
+            }
+        }
 #pragma nounroll
-        for (int ib = first; ib < (leaf ? limit : tile.K / 256); ++ib) {
+        for (int ib = first; ib < (leaf ? limit : (phase == 1 ? mark : tile.K / 256)); ++ib) {
             constexpr int count = 2;
             Src           header[count], words[count];
             const int     pitchw = 144 * (tile.K / 256);
@@ -188,7 +206,7 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
             // Publish this bank and finish all reads before reusing the other bank.
             fence<fence_mask::global_coherent_fence | fence_mask::local_barrier>();
             xe::split_barrier<xe::split_barrier_action::signal>();
-            if (ib + 1 < (leaf ? limit : tile.K / 256) && early) {
+            if (ib + 1 < (leaf ? limit : (phase == 1 ? mark : tile.K / 256)) && early) {
 #pragma unroll
                 for (int h = 0; h < count; ++h) {
                     int       y       = col + (joint ? 0 : 32 * h) + 16 * side(tid);
@@ -203,10 +221,10 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
                 }
             }
             if constexpr (ahead > 0) {
-                hint<joint, ahead>(tile, ib, tid, col);
+                hint<joint, ahead>(tile, ib, first, (leaf ? limit : (phase == 1 ? mark : tile.K / 256)), tid, col);
             }
             xe::split_barrier<xe::split_barrier_action::wait>();
-            if (ib + 1 < (leaf ? limit : tile.K / 256) && early) {
+            if (ib + 1 < (leaf ? limit : (phase == 1 ? mark : tile.K / 256)) && early) {
 #pragma unroll
                 for (int h = 0; h < count; ++h) {
                     unpack(header[h], words[h], ib + 1, tid, h * 2 * bank);
@@ -217,7 +235,7 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
             int split = cut / 16 - ib * 16;
 #pragma nounroll
             for (int start = leaf ? span.start(ib) : 0; start < 16;) {
-                bool partial = !leaf && cut < tile.K && split > start && split <= 16;
+                bool partial = phase != 1 && !leaf && cut < tile.K && split > start && split <= 16;
                 int  end     = leaf ? span.end(ib) : (partial ? split : 16);
 #pragma nounroll
                 for (int t = start; t < end; t += Step) {
@@ -263,8 +281,16 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
                             if constexpr (joint) {
                                 prefix = j < 2 ? tile.out : tile.up_prefix;
                             }
+                            Acc head = c[i][j];
+                            if constexpr (phase == 3) {
+                                // The segment from zero meets the checkpoint here: it is read before it is overwritten.
+                                if (mark) {
+                                    head += load_2d<float, 16, 8>(prefix, 4 * tile.N - 1, 511, 4 * tile.N - 1,
+                                                                  col + 16 * j, row + 8 * i);
+                                }
+                            }
                             store_2d<float, 16, 8>(prefix, 4 * tile.N - 1, 511, 4 * tile.N - 1,
-                                                   col + 16 * (joint ? j % 2 : j), row + 8 * i, c[i][j]);
+                                                   col + 16 * (joint ? j % 2 : j), row + 8 * i, head);
                         }
                         c[i][j].template bit_cast_view<U>() &= partial ? 0u : ~0u;
                     }
@@ -274,7 +300,7 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
                 }
                 start = end;
             }
-            if (ib + 1 < (leaf ? limit : tile.K / 256) && !early) {
+            if (ib + 1 < (leaf ? limit : (phase == 1 ? mark : tile.K / 256)) && !early) {
                 fill<joint>(tile, ib + 1, tid, col);
             }
         }
@@ -282,7 +308,7 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
         for (int i = 0; i < M; ++i) {
 #pragma unroll
             for (int j = 0; j < (joint ? 2 : J); ++j) {
-                if (!leaf && !joint && cut < tile.K) {
+                if (!leaf && !joint && ((phase != 1 && cut < tile.K) || (phase == 3 && mark != 0))) {
                     c[i][j] +=
                         load_2d<float, 16, 8>(tile.out, 4 * tile.N - 1, 511, 4 * tile.N - 1, col + 16 * j, row + 8 * i);
                 }
@@ -410,6 +436,52 @@ template <int Ahead> struct Hint<Ahead, true> {
     auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
 
+// The checkpointed down projection (K 19968, N 6656), N / 64 groups of one 64-column tile each. `tiles`
+// maps a group to its tile; the argument layout keeps the control's, with the table in the unused slot.
+// Prefix reduces panels 0..mark-1 and leaves the FP32 accumulator in `out`.
+template <int Ahead> struct Prefix {
+    const U *   w, *a;
+    float *     out;
+    const int * tiles;
+    int         K, N, mark;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        slm_init<4 * bank>();
+        int tid = it.get_local_linear_id(), g = it.get_group_linear_id();
+        int col = tiles[g] * 64, row = tid * 32;
+        Reuse<4, 4, 16, 2, 3>::template project<false, false, false, Ahead, 1>(*this, tid, row, col, K, 0, mark);
+    }
+
+    auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+// One launch for the rest. An entry below 65536 is a whole tile. Entry `continued | tile` carries on from the
+// checkpoint in `out`: Variant 2 loads it as the accumulator, Variant 3 restarts from zero and adds it (negative).
+template <int Ahead, int Variant> struct Rest {
+    const U *   w, *a;
+    float *     out;
+    const int * table;
+    int         K, N, mark;
+
+    static constexpr int continued = 1 << 16;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        slm_init<4 * bank>();
+        int tid = it.get_local_linear_id(), g = it.get_group_linear_id();
+        int entry = table[g];
+        int col = (entry & (continued - 1)) * 64, row = tid * 32;
+        int cut = glimmer_split(K, N, row, col);
+        if (entry & continued) {
+            Reuse<4, 4, 16, 2, 3>::template project<false, false, false, Ahead, Variant>(*this, tid, row, col, cut, 0,
+                                                                                         mark);
+        } else {
+            Reuse<4, 4, 16, 2, 3>::template project<false, false, false, Ahead, 0>(*this, tid, row, col, cut, 0);
+        }
+    }
+
+    auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
 // One matrix per invocation, no graph or allocator assumptions. The unused
 // second pointers retain the argument offsets of the paired diagnostic.
 template <int Pair> struct KV {
@@ -423,6 +495,22 @@ template <int Pair> struct KV {
         int                   leaf = g / 4, col = (g % 4) * 64;
         Reuse<4, 4, 16, 2, 3> tile{ w, a, leaves + leaf * 512 * 256, nullptr, 6656, 256 };
         decltype(tile)::project<true>(tile, tid, tid * 32, col, 6656, leaf);
+    }
+
+    auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+// KV with the compressed-weight hint Ahead panels early, for the same paired trial as Hint.
+template <int Ahead> struct KVHint {
+    const U *w, *reserved, *a;
+    float *  leaves;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        slm_init<4 * bank>();
+        int                   tid = it.get_local_linear_id(), g = it.get_group_linear_id();
+        int                   leaf = g / 4, col = (g % 4) * 64;
+        Reuse<4, 4, 16, 2, 3> tile{ w, a, leaves + leaf * 512 * 256, nullptr, 6656, 256 };
+        decltype(tile)::project<true, false, false, Ahead>(tile, tid, tid * 32, col, 6656, leaf);
     }
 
     auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
@@ -686,6 +774,79 @@ extern "C" void glimmer_pp_experiment(void * queue, const void * w, const void *
     glimmer_project(checked_queue(queue), w, a, o, k, n);
 }
 
+// Run `f` with the hint distance as a constant. 0 is the control feed; 2, 4 and 6 need a GLIMMER_HINTS build.
+template <class F> static auto with_ahead(int ahead, F && f) {
+    switch (ahead) {
+        case 0:
+            return f(std::integral_constant<int, 0>{});
+#ifdef GLIMMER_HINTS
+        case 2:
+            return f(std::integral_constant<int, 2>{});
+        case 4:
+            return f(std::integral_constant<int, 4>{});
+        case 6:
+            return f(std::integral_constant<int, 6>{});
+#endif
+        default:
+            throw std::runtime_error("unsupported Glimmer hint distance");
+    }
+}
+
+// The FFN down projection (K 19968, N 6656) as two launches. `tiles` and `table` live on the device. Each holds
+// `groups` entries, one 64-column tile per group (at most 104). Panels 0..mark-1 come first, then the rest.
+static void down_checkpoint_check(const void *  w,
+                                  const void *  a,
+                                  const float * out,
+                                  const int *   table,
+                                  int           groups,
+                                  int           mark) {
+    if (!w || !a || !out || !table || groups < 1 || groups > 6656 / 64 || mark < 1 || mark >= 19968 / 256 ||
+        ((uintptr_t(w) | uintptr_t(a) | uintptr_t(out) | uintptr_t(table)) & 63)) {
+        throw std::runtime_error("unsupported Glimmer checkpoint input");
+    }
+}
+
+// Launch 1: reduce panels 0..mark-1 of each listed tile and store the FP32 accumulator in `out`.
+sycl::event glimmer_down_prefix(sycl::queue & queue,
+                                int           ahead,
+                                const void *  w,
+                                const void *  a,
+                                float *       out,
+                                const int *   tiles,
+                                int           groups,
+                                int           mark) {
+    auto & q = checked_queue(&queue);
+    down_checkpoint_check(w, a, out, tiles, groups, mark);
+    return with_ahead(ahead, [&](auto d) {
+        return q.parallel_for(
+            sycl::nd_range<1>(groups * 16, 16),
+            xmx2::Prefix<decltype(d)::value>{ static_cast<const uint32_t *>(w), static_cast<const uint32_t *>(a), out,
+                                              tiles, 19968, 6656, mark });
+    });
+}
+
+// Launch 2: `table` entries are a tile, or `1 << 16 | tile` to continue it from the checkpoint. With `restart` the
+// continuation starts from zero and adds the checkpoint afterwards: the negative control, not a result.
+sycl::event glimmer_down_rest(sycl::queue & queue,
+                              int           ahead,
+                              bool          restart,
+                              const void *  w,
+                              const void *  a,
+                              float *       out,
+                              const int *   table,
+                              int           groups,
+                              int           mark) {
+    auto & q = checked_queue(&queue);
+    down_checkpoint_check(w, a, out, table, groups, mark);
+    return with_ahead(ahead, [&](auto d) {
+        constexpr int ahead_panels = decltype(d)::value;
+        const auto    wp = static_cast<const uint32_t *>(w), ap = static_cast<const uint32_t *>(a);
+        const auto    range = sycl::nd_range<1>(groups * 16, 16);
+        return restart ? q.parallel_for(range, xmx2::Rest<ahead_panels, 3>{ wp, ap, out, table, 19968, 6656, mark }) :
+                         q.parallel_for(range, xmx2::Rest<ahead_panels, 2>{ wp, ap, out, table, 19968, 6656, mark });
+    });
+}
+
 #ifdef GLIMMER_HINTS
 template <int Ahead, bool joint> static sycl::event hinted(sycl::queue & q, const xmx2::Hint<Ahead, joint> & kernel) {
     return q.parallel_for(sycl::nd_range<1>((kernel.N / (joint ? 32 : 64)) * 16, 16), kernel);
@@ -703,8 +864,11 @@ sycl::event glimmer_project_hint(sycl::queue & queue,
                                  void *        down_input,
                                  int           k,
                                  int           n) {
-    auto & q = checked_queue(&queue);
-    if (joint ? k != 6656 || n != 19968 || !wu || !up_prefix || !down_input : wu || up_prefix || down_input) {
+    auto &     q         = checked_queue(&queue);
+    const bool ffn       = (k == 6656 && n == 19968) || (k == 19968 && n == 6656);
+    const bool attention = (k == 6656 && n == 4096) || (k == 4096 && n == 6656);
+    if (joint ? k != 6656 || n != 19968 || !wu || !up_prefix || !down_input :
+                (!(ffn || attention) || wu || up_prefix || down_input)) {
         throw std::runtime_error("unsupported Glimmer hint input");
     }
     const auto run = [&](auto distance) {
@@ -725,5 +889,26 @@ sycl::event glimmer_project_hint(sycl::queue & queue,
         default:
             throw std::runtime_error("unsupported Glimmer hint distance");
     }
+}
+
+// glimmer_project_kv with the hint `ahead` panels early (2, 4 or 6); the Fold launch is the control's.
+sycl::event glimmer_project_kv_hint(sycl::queue & queue,
+                                    int           ahead,
+                                    const void *  w,
+                                    const void *  a,
+                                    void *        scratch,
+                                    float *       out) {
+    auto & q = checked_queue(&queue);
+    if (!w || !a || !scratch || !out || ((uintptr_t(w) | uintptr_t(a) | uintptr_t(scratch) | uintptr_t(out)) & 63) ||
+        ahead < 2) {
+        throw std::runtime_error("unsupported Glimmer KV hint input");
+    }
+    auto * leaves = static_cast<float *>(scratch);
+    with_ahead(ahead, [&](auto d) {
+        return q.parallel_for(sycl::nd_range<1>(32 * 16, 16),
+                              xmx2::KVHint<decltype(d)::value>{ static_cast<const uint32_t *>(w), nullptr,
+                                                                static_cast<const uint32_t *>(a), leaves });
+    });
+    return q.parallel_for(sycl::nd_range<1>(1024, 8), xmx2::Fold<0>{ leaves, out, nullptr });
 }
 #endif
