@@ -33038,6 +33038,9 @@ static thread_local std::unordered_map<ggml_backend_sycl_context::moe_ids_cache_
 static bool ggml_sycl_refresh_moe_ids_cache(ggml_backend_sycl_context & ctx,
                                             const ggml_tensor *         ids,
                                             moe_ids_cache_entry &       entry);
+static moe_ids_cache_entry & ggml_sycl_get_moe_ids_d2h_cache_entry(ggml_backend_sycl_context & ctx,
+                                                                   const ggml_tensor *         ids,
+                                                                   moe_ids_cache_entry &       uncached_entry);
 
 // llama.cpp-iikr (final attribution cycle): ggml_sycl_mul_mat_id's "multi-role
 // prompt admission" block (its own comment: "Multi-role prompt admission uses
@@ -44736,6 +44739,26 @@ bool test_moe_admission_entry_reusable(bool     valid,
     entry.names_staged_ring = names_staged_ring;
     entry.graph_seq         = entry_graph_seq;
     return ::ggml_sycl_moe_admission_entry_reusable(entry, graph_seq);
+}
+
+// The graph-local ID snapshot a layer's gate, up and down share (g_moe_ids_d2h_cache): what the first call of a graph
+// copies back, and what a later call of the same graph is handed without a copy.
+bool test_moe_ids_snapshot(ggml_backend_t backend, const ggml_tensor * ids, std::vector<int32_t> * out) {
+    ggml_backend_sycl_context * ctx = test_get_backend_ctx(backend);
+    if (ctx == nullptr || out == nullptr) {
+        return false;
+    }
+    moe_ids_cache_entry   uncached_entry{};
+    moe_ids_cache_entry & entry = ggml_sycl_get_moe_ids_d2h_cache_entry(*ctx, ids, uncached_entry);
+    if (!ggml_sycl_refresh_moe_ids_cache(*ctx, ids, entry)) {
+        return false;
+    }
+    *out = entry.host_ids;
+    return true;
+}
+
+void test_moe_ids_snapshot_new_graph() {
+    ggml_sycl_moe_ids_cache_new_graph();
 }
 #endif
 

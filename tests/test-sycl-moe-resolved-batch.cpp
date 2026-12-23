@@ -1,4 +1,7 @@
 // Retained MoE route-batch contracts. The allocator and execution cases require a device.
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "ggml-sycl.h"
 #include "ggml-sycl/cpu-traits-support.hpp"
 #include "ggml-sycl/ggml-sycl-test.hpp"
 #include "ggml-sycl/moe-resolved-batch.hpp"
@@ -1666,6 +1669,87 @@ static bool test_admission_entry_reuse_is_graph_keyed_for_staged_bundles() {
     return true;
 }
 
+// The graph-local ID snapshot a layer's roles share (g_moe_ids_d2h_cache). Its key is the ids tensor's identity, device
+// and view offset, and a held entry answers when the element count matches; shape, stride, contents, the replan epoch,
+// the queue and a replay are not in the key, so the graph boundary is what drops a snapshot. A copy is counted by what
+// the snapshot reads back: the host ids buffer is rewritten between calls, so a call handed the old values was handed a
+// reused snapshot, and one handed the new values copied. The replan epoch, the queue and a replay have no host seam
+// here: the snapshot waits for its copy before it returns and holds no queue or event past the call.
+static bool test_ids_snapshot_is_shared_by_roles_and_dropped_at_the_graph_boundary() {
+    ggml_backend_t backend = ggml_backend_sycl_init(0);
+    if (!backend) {
+        std::fprintf(stderr, "SKIP: no SYCL device for the ID snapshot case\n");
+        return true;
+    }
+    ggml_init_params params{};
+    params.mem_size   = 1 << 16;
+    params.no_alloc   = true;
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor *  ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 3);
+    ggml_tensor *  other = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 3);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
+    if (!buf) {
+        ggml_free(ctx);
+        ggml_backend_free(backend);
+        return false;
+    }
+    auto put = [](ggml_tensor * t, int32_t base) {
+        auto * d = static_cast<int32_t *>(t->data);
+        for (int i = 0; i < 12; ++i) {
+            d[i] = base + i;
+        }
+    };
+    auto first = [&](ggml_tensor * t) {
+        std::vector<int32_t> v;
+        return ggml_sycl::test_moe_ids_snapshot(backend, t, &v) ? v : std::vector<int32_t>{ -1 };
+    };
+    auto seq = [](int32_t base, int n) {
+        std::vector<int32_t> v;
+        for (int i = 0; i < n; ++i) {
+            v.push_back(base + i);
+        }
+        return v;
+    };
+    // Two ids per token in a packed [2 x 3] view of a [4 x 3] buffer, so a stride change can keep the element count.
+    for (ggml_tensor * t : { ids, other }) {
+        t->ne[0] = 2;
+        t->nb[1] = 2 * sizeof(int32_t);
+    }
+    ggml_sycl::test_moe_ids_snapshot_new_graph();
+    put(ids, 10);
+    put(other, 50);
+
+    bool ok = true;
+    // Role reuse: gate copies, up and down are handed the same snapshot even though the buffer changed under it.
+    ok = ok && first(ids) == seq(10, 6);
+    put(ids, 20);
+    ok = ok && first(ids) == seq(10, 6) && first(ids) == seq(10, 6);
+    // A different ids tensor has its own key and its own copy; the first one's snapshot is untouched.
+    ok = ok && first(other) == seq(50, 6) && first(ids) == seq(10, 6);
+    // Changed shape under the same identity: the element count differs, so the held snapshot is dropped and copied again.
+    ids->ne[1] = 2;
+    ok = ok && first(ids) == seq(20, 4);
+    ids->ne[1] = 3;
+    // The graph boundary (a prompt to decode switch, a replan or the next graph) drops every snapshot: new contents at
+    // the same address are read back, and so is a stride change that keeps the element count.
+    ggml_sycl::test_moe_ids_snapshot_new_graph();
+    put(ids, 30);
+    ok = ok && first(ids) == seq(30, 6);
+    ggml_sycl::test_moe_ids_snapshot_new_graph();
+    ids->ne[1] = 1;
+    ok = ok && first(ids) == seq(30, 2);
+    ggml_sycl::test_moe_ids_snapshot_new_graph();
+    ids->ne[1] = 3;
+    ids->nb[1] = 4 * sizeof(int32_t);
+    ok = ok && first(ids) == std::vector<int32_t>({ 30, 31, 34, 35, 38, 39 });
+    ggml_sycl::test_moe_ids_snapshot_new_graph();
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+    CHECK(ok);
+    return true;
+}
+
 int main() {
     if (!test_host_primary_secondary_mixed_and_occurrences() || !test_explicit_planned_alternate_on_submit_device() ||
         !test_canonical_bind_is_zero_based_and_exact() || !test_identity_sharing_and_ready_event() || !test_executor_choice_is_residency_and_capability_driven() ||
@@ -1677,7 +1761,8 @@ int main() {
         !test_host_aos_execute_batch() || !test_decode_admission_is_route_mode_independent()) {
         return 1;
     }
-    if (!test_staged_ring_route_contract() || !test_admission_entry_reuse_is_graph_keyed_for_staged_bundles()) {
+    if (!test_staged_ring_route_contract() || !test_admission_entry_reuse_is_graph_keyed_for_staged_bundles() ||
+        !test_ids_snapshot_is_shared_by_roles_and_dropped_at_the_graph_boundary()) {
         return 1;
     }
     std::puts("PASS: retained MoE route-batch host contract");
