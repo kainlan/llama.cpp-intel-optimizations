@@ -3033,7 +3033,7 @@ true largest weight of each block; the bound from the group ends is a little coa
 *Order of work.* The same two questions as in §75: the answers with rounded weights added to the rounded activations
 (fake quantization, no kernel), and the isolated train against the exact control, screen 110 ms.
 
-### 78. Int8 chain kernels for section 77 (kmr2, built; round 4 not yet run on the device)
+### 78. Int8 chain kernels for section 77 (kmr2, rounds 1 to 4 measured)
 
 The kernels of section 77 are in `tools/sycl-kernel-bench/kernels/glimmer-pp/int8-ffn.cpp`: eight chained int8 dpas per
 K256 block, one conversion and one scaled add, no minimum term, the Q4_K block expanded to int8 with one scale from the
@@ -3085,3 +3085,25 @@ occupancy and may cancel the saved barriers); `16r-x2` 2050 (1900 to 2200; 150.3
 reference at 1737 is 127.9 and 134.8 ms by the same conversion. No arm is predicted to reach the target of about 1500;
 the best point is `32r-x2`. The device run is the lead's: `replay --int8` with `GLIMMER_I8_ARMS=int8-32r-x2,int8-32r-x4,int8-16r-x2,int8-reg,int8-feed-32r,int8-feed-32r-nobar`;
 the README of the experiment directory has the full line.
+
+**Round 4 measured (B70, three interleaved rounds, guard VALID, no kernel faults; log chain-r4.log).** The three new
+arms are right (54 PASS, 0 FAIL; the wrong-scale control caught in every detectable sample on layers 0, 25 and 50) and
+none is faster than `32r-early`. Cycles per 64 dpas and milliseconds for the 51 FFNs, by round:
+
+| Arm | Cycles | ms | Clock, MHz | Predicted cycles |
+|---|---|---|---|---|
+| exact FP16 control | 2349, 2352, 2355 | 180.4, 179.7, 179.2 | 2211 to 2230 | |
+| `32r-early` | 1769, 1743, 1771 | 130.2, 145.6, 129.5 | 2371, 2083, 2388 | reference |
+| `32r-x2` | 1778, 1796, 1776 | 148.8, 133.7, 148.7 | 2078, 2344, 2078 | 1630 |
+| `16r-x2` | 2281, 2277, 2276 | 163.2, 163.3, 163.5 | 2416 to 2425 | 2050 |
+| `32r-x4` | 2682, 2682, 2677 | 183.7, 183.7, 184.2 | 2515 to 2526 | 1750 |
+| `feed-32r` | 1611, 1612, 1611 | 120.3, 122.7, 119.8 | 2319 to 2377 | |
+| `feed-32r-nobar` | 1342, 1356, 1344 | 111.4, 106.6, 111.2 | 2136 to 2259 | |
+| `reg` | 1181, 1157, 1169 | 97.2, 97.1, 96.2 | 2127 to 2172 | |
+
+Compare the cycles, not the milliseconds: the card's clock moved between 2078 and 2388 MHz from one round to the next,
+for `32r-early` and `32r-x2` alike. Half as many barrier pairs saved nothing, so the number of barriers is not what
+separates the full kernel from `feed-32r-nobar`. A likely reading, not tested: the time at a barrier is waiting for the
+producer, and a larger bank moves that wait without shortening it. `32r-x4` also loses the second work-group per core.
+The 110 ms screen is not reached. `32r-early` stays the best exact arm: 128 to 130 ms at about 2380 MHz against 179 to
+180 for the exact FFN, about 50 ms of the prompt.

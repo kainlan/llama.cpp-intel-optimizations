@@ -680,14 +680,18 @@ GLIMMER_I8_ARMS=int8-32r-x2,int8-32r-x4,int8-16r-x2,int8-reg,int8-feed-32r,int8-
 GLIMMER_R0NK=guarded GLIMMER_FREQ_DIR=<dir> ONEAPI_DEVICE_SELECTOR=level_zero:0 "$D/replay" --int8 "$F" "$M" --rounds 3
 ```
 
+### Round 4 result
+
+Measured by the lead on the B70 (`chain-r4.log`, 54 PASS, 0 FAIL), cycles per 64 dpas over three rounds: `32r-early`
+1743 to 1771, `32r-x2` 1776 to 1796, `16r-x2` 2276 to 2281, `32r-x4` 2677 to 2682, `feed-32r` 1611 to 1612,
+`feed-32r-nobar` 1342 to 1356, `reg` 1157 to 1181, exact control 2349 to 2355. The predictions above were wrong: half
+the barrier pairs saved nothing, and four blocks per pair cost half as much again. `32r-early` stays the default.
+Table with milliseconds and clocks: plan section 78.
+
 ### Open follow-ups
 
-If `32r-x2` falls below `32r-early` and `32r-x4` does not, X = 2 becomes the default and the accuracy gates are re-run
-on it. If neither reaches about 1500, the remaining distance to `feed-32r-nobar` (1346) is the producer side with the
-barrier already cheap: more of the stage work moved behind the dpas issue, and the activation fragment loads, are the
-next candidates. If an arm hangs or fails the exact check, the bank-hazard argument of the ring above is the first
-place to look (the bank of a block is its super-step parity; the stage work of a block writes only the other bank and
-the meta banks of later super-steps).
+The distance from `32r-early` to `feed-32r-nobar` (about 400 cycles) is not the number of barriers. Two candidates are
+left, neither tested: the wait for the producer at each barrier, and the activation fragment loads.
 
 Round 2 took the byte conversions out (the 286 movs of round 1) and moved half of the expansion's second stage to a
 spare stage. 4-bit dense systolic (u4/s4 dpas) would halve the weight feed. A 7-bit activation variant was rejected
