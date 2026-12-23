@@ -844,6 +844,33 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     )
 endif()
 
+# llama.cpp-hz8c: the Q8_0 SOA -> row-major FP16 converter (ggml-sycl/convert.cpp) dispatches to the sg4 kernel for
+# eligible shapes and must stay bit-identical to the scalar kernel and a host oracle, guards and event included.
+# Model-free USM test on one device; links the real ggml-sycl library like test-sycl-mxfp4-woq-repack above. Pinned
+# to the B50; exit 77 (ctest SKIP) when no GPU is visible. `--timing [rounds]` is the manual scalar/sg4 A/B.
+if (GGML_SYCL AND NOT GGML_BACKEND_DL)
+    llama_build_and_test(test-sycl-q8-soa-fp16-sg4.cpp)
+    target_include_directories(test-sycl-q8-soa-fp16-sg4 PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+    target_link_libraries(test-sycl-q8-soa-fp16-sg4 PRIVATE ggml-sycl)
+    if (TARGET IntelSYCL::SYCL_CXX)
+        target_link_libraries(test-sycl-q8-soa-fp16-sg4 PRIVATE IntelSYCL::SYCL_CXX)
+    else()
+        target_include_directories(test-sycl-q8-soa-fp16-sg4 PRIVATE ${SYCL_INCLUDE_DIR})
+        target_compile_options(test-sycl-q8-soa-fp16-sg4 PRIVATE "-fsycl")
+        target_link_options(test-sycl-q8-soa-fp16-sg4 PRIVATE "-fsycl")
+    endif()
+    set_tests_properties(test-sycl-q8-soa-fp16-sg4 PROPERTIES
+        LABELS "sycl;quant;soa;device"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1"
+    )
+endif()
+
+# llama.cpp-hz8c: eligibility of that sg4 kernel (q8-soa-fp16-sg4.hpp), host only: the probe's shapes with their
+# off-by-one block counts and alignments. No SYCL, no device, no ggml link.
+llama_build_and_test(test-sycl-q8-soa-fp16-sg4-eligible.cpp)
+target_include_directories(test-sycl-q8-soa-fp16-sg4-eligible PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
+set_tests_properties(test-sycl-q8-soa-fp16-sg4-eligible PROPERTIES LABELS "main;sycl;quant;soa;host")
+
 # Stored NVFP4 -> stored-order WOQ repack kernel device test (Inkling Task
 # 26b-1, llama.cpp-7mub): the production repack_nvfp4_to_woq_nk_batched
 # (ggml-sycl/convert.cpp/.hpp) must write the nibble and f16 scale planes
