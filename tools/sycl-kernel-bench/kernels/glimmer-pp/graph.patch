@@ -78,3 +78,106 @@ diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
 +            if ((n_tokens == 1 || n_tokens == 512) && !model.layers[il].wqkv) {
                  const auto direct = [&](ggml_tensor * t, ggml_tensor * w) {
                      const auto * mm = t->op == GGML_OP_RESHAPE ? t->src[0] : nullptr;
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -6862,6 +6862,12 @@ struct ggml_backend_sycl_context {
+ 
+         slot                      sinks;
+         slot                      mask;
++        // GLIMMER_MASK_ONCE diagnostic: the second distinct mask of one graph_compute and which compute, tensor and
++        // staged address each of the two mask slots holds. A slot is reused only for the compute that filled it.
++        slot                mask_alt;
++        const ggml_tensor * mask_key[2] = { nullptr, nullptr };
++        const void *        mask_dev[2] = { nullptr, nullptr };
++        uint64_t            mask_seq    = 0;
+         slot                      rel_table;
+         slot                      rel_q_pos;
+         slot                      rel_kv_pos;
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -926,6 +926,8 @@ static void ggml_sycl_fattn_operand_stage_free_all(ggml_backend_sycl_context::fa
+     ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.sinks.dev, stage.sinks.capacity,
+                                  stage.sinks.owner);
+     ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.mask.dev, stage.mask.capacity, stage.mask.owner);
++    ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.mask_alt.dev, stage.mask_alt.capacity,
++                                 stage.mask_alt.owner);
+     ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.rel_table.dev, stage.rel_table.capacity,
+                                  stage.rel_table.owner);
+     ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.rel_q_pos.dev, stage.rel_q_pos.capacity,
+@@ -956,6 +958,8 @@ static void ggml_sycl_fattn_operand_stage_retire(ggml_backend_sycl_context::fatt
+ static void ggml_sycl_fattn_operand_stage_retire_all(ggml_backend_sycl_context::fattn_operand_stage & stage) {
+     ggml_sycl_fattn_operand_stage_retire(stage, stage.sinks);
+     ggml_sycl_fattn_operand_stage_retire(stage, stage.mask);
++    ggml_sycl_fattn_operand_stage_retire(stage, stage.mask_alt);
++    stage.mask_seq = 0;
+     ggml_sycl_fattn_operand_stage_retire(stage, stage.rel_table);
+     ggml_sycl_fattn_operand_stage_retire(stage, stage.rel_q_pos);
+     ggml_sycl_fattn_operand_stage_retire(stage, stage.rel_kv_pos);
+@@ -1147,6 +1151,54 @@ static const char * ggml_sycl_fattn_operand_stage_src(ggml_backend_sycl_context:
+                                               src->name[0] ? src->name : "?");
+ }
+ 
++// GLIMMER_MASK_ONCE=1 diagnostic: stage the mask once per distinct mask tensor of one graph_compute instead of once per
++// FlashAttention op. The two slots own their allocations through the stage's mem_handles; a slot is reused only when it
++// was filled for this graph_compute_seq from this tensor and still sits at the address it was filled at, so no pointer
++// outlives its compute. Declines (nullptr) while a command graph records, since the recorded graph bakes the address.
++static const char * ggml_sycl_fattn_mask_stage_once(ggml_backend_sycl_context & ctx,
++                                                    const ggml_tensor *         mask,
++                                                    int                         device,
++                                                    sycl::queue *               stream) {
++    extern "C" void glimmer_mark(void * queue, const char * label, const char * name);  // glimmer-pp library
++    static const bool enabled = [] {
++        const char * v = std::getenv("GLIMMER_MASK_ONCE");
++        return v && v[0] == '1' && !v[1];
++    }();
++    if (!enabled || !mask || !stream || ggml_sycl_graph_recording_this_thread()) {
++        return nullptr;
++    }
++    auto & stage = ctx.fattn_buffers.operand_stage;
++    ggml_backend_sycl_context::fattn_operand_stage::slot * slots[2] = { &stage.mask, &stage.mask_alt };
++    if (stage.mask_seq != ctx.graph_compute_seq) {
++        stage.mask_key[0] = stage.mask_key[1] = nullptr;
++        stage.mask_dev[0] = stage.mask_dev[1] = nullptr;
++        stage.mask_seq                        = ctx.graph_compute_seq;
++    }
++    int pick = -1;
++    for (int i = 0; i < 2; ++i) {
++        if (stage.mask_key[i] == mask && slots[i]->dev && stage.mask_dev[i] == slots[i]->dev) {
++            glimmer_mark(stream, "fa-mask", "hit");
++            return static_cast<const char *>(slots[i]->dev);
++        }
++        if (pick < 0 && !stage.mask_key[i]) {
++            pick = i;
++        }
++    }
++    if (pick < 0) {
++        pick = 0;
++    }
++    const char * dev = ggml_sycl_fattn_operand_stage_src(stage, *slots[pick], mask, device, stream, "mask");
++    if (dev && dev == static_cast<const char *>(slots[pick]->dev)) {
++        stage.mask_key[pick] = mask;
++        stage.mask_dev[pick] = dev;
++        glimmer_mark(stream, "fa-mask", "copy");
++    } else {
++        stage.mask_key[pick] = nullptr;  // device-resident operand or no slot: nothing to reuse
++        stage.mask_dev[pick] = nullptr;
++    }
++    return dev;
++}
++
+ // Releases every FlashAttention buffer the context owns. The context's destructor calls it once its queues are
+ // drained and its executable graph is gone, so no queued kernel and no recorded graph still reads them.
+ void ggml_sycl_fattn_release_context_buffers(ggml_backend_sycl_context & ctx) {
+@@ -3899,8 +3951,10 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
+     sycl::queue * stream_ptr = ctx.stream();
+     const char *  graph_mask = graph_input_device_ptr(mask);
+     auto &        operand_stage = ctx.fattn_buffers.operand_stage;
++    const char * once_mask = graph_mask ? nullptr : ggml_sycl_fattn_mask_stage_once(ctx, mask, device, stream_ptr);
+     params.mask =
+         graph_mask ? graph_mask :
++        once_mask  ? once_mask :
+         mask ? ggml_sycl_fattn_operand_stage_src(operand_stage, operand_stage.mask, mask, device, stream_ptr, "mask") :
+                nullptr;
+     params.sinks = sinks ? ggml_sycl_fattn_operand_stage_src(operand_stage, operand_stage.sinks, sinks, device,
