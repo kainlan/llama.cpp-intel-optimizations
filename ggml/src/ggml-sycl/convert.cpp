@@ -1346,15 +1346,25 @@ std::optional<sycl::event> ggml_sycl_dequant_q8_0_window_to_fp16(sycl::queue & s
         return std::nullopt;
     }
 
-    const auto *      qs = static_cast<const int8_t *>(src) + qs_offset;
-    const auto *      d  = reinterpret_cast<const sycl::half *>(static_cast<const int8_t *>(src) + d_offset);
-    const sycl::event ev = stream.parallel_for(
-        sycl::nd_range<1>(((elems + wg_size - 1) / wg_size) * wg_size, wg_size), [=](sycl::nd_item<1> item) {
-            const size_t i = item.get_global_id(0);
-            if (i < elems) {
-                dst[i] = sycl::half(static_cast<float>(d[i / QK8_0]) * static_cast<float>(qs[i]));
-            }
-        });
+    const auto * qs = static_cast<const int8_t *>(src) + qs_offset;
+    const auto * d  = reinterpret_cast<const sycl::half *>(static_cast<const int8_t *>(src) + d_offset);
+
+    ggml_sycl_profile_label label{};
+    label.name       = "moe.pp.dequant.q8_0.window";
+    label.category   = "moe.pp.dequant";
+    label.queue_kind = "compute";
+    label.device     = ggml_sycl_get_device_id_from_queue(stream);
+    label.bytes      = bytes;
+
+    const sycl::event ev = ggml_sycl_profile_submit(stream, label, [&](sycl::queue & profiled_queue) {
+        return profiled_queue.parallel_for(
+            sycl::nd_range<1>(((elems + wg_size - 1) / wg_size) * wg_size, wg_size), [=](sycl::nd_item<1> item) {
+                const size_t i = item.get_global_id(0);
+                if (i < elems) {
+                    dst[i] = sycl::half(static_cast<float>(d[i / QK8_0]) * static_cast<float>(qs[i]));
+                }
+            });
+    });
     ggml_sycl::dense_f16_record_conversion(&stream, ev, src, GGML_LAYOUT_SOA);
     return ev;
 }

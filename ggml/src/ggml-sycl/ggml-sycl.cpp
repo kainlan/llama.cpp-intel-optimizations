@@ -103460,6 +103460,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             const bool pp_stream_windowed = pp_onednn_batched_claims_staged_layer &&
                                             ggml_sycl::detail::moe_expert_role_is_streamable(pp_stream_role) &&
                                             (!pp_woq_arm || pp_woq_nvfp4);
+            // The batched dequant's profile label names a launch resident only for an op that reads no window: a
+            // windowed op is a mixed projection, whose device-resident phases the table does not count as resident.
+            const bool pp_label_resident_soa = src0->type == GGML_TYPE_Q8_0 && !pp_stream_windowed;
+
             static const bool q8_dot_enabled = [] {
                 const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_STAGED_DOT");
                 return value && std::strcmp(value, "1") == 0;
@@ -104490,8 +104494,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         if (ev) {
                             // The profiler snapshots the label after submission. Never tag the fallback barrier
                             // or the resident portion of a mixed projection as a resident SOA launch.
-                            if (src0->type == GGML_TYPE_Q8_0 && phase_layout == GGML_LAYOUT_SOA &&
-                                !pp_onednn_batched_claims_staged_layer && pp_split_host_rows == 0) {
+                            if (pp_label_resident_soa && phase_layout == GGML_LAYOUT_SOA && pp_split_host_rows == 0) {
                                 dequant_label.metadata = "phase=expert_dequant_f16;batched=1;layout=soa;resident=1";
                             }
                             batched = true;
