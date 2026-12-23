@@ -23,6 +23,9 @@ ENV = sorted(['GGML_CPU_FA_F16_ROWS=1', 'GGML_SYCL_CPU_Q8_ROW_GROUPS=1', 'GGML_S
 PLAN = '[SYCL-Q4R-PLAN] '
 DOT = '[SYCL-Q4R-DOT4] '
 LOG_PREFIX = re.compile(r'\d+\.\d{2}\.\d{3}\.\d{3} [DIWE] ')
+# A host with no inotify watches left makes UCX (loaded by oneCCL) print this once at start-up.
+UCX_WATCH = re.compile(r'\[\d+\.\d{6}\] \[[\w.-]+:\d+:\w+\] +vfs_fuse\.c:\d+ +UCX +ERROR '
+                       r'inotify_add_watch\(/run/user/\d+/ucx\) failed: No space left on device')
 SHARDS = ['58df3f449eefddd513b383073720fd9781a3e61e78736a450ef66995537f0f50',
           '537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e']
 GEOMETRY = ('device=0 ctx=1048576 ubatch=512 kv_slots=40 ring_room=75759616 mmvq=190709760 mmid=0 '
@@ -210,7 +213,8 @@ def arm(path, pin, reference=None):
             evidence['instrumentation'] == receipt['files']['env'], 'wrong build, shards or settings')
     require(evidence['placement'] == placement_digest(doc), 'wrong placement digest')
     command, output = guard_and_build(path, 'test-q4r-fixed-prefix', 'layers', ENV)
-    require(not output and len(command) == 11 and command[3] == str(path.resolve().parent) and
+    quiet = not output or (len(output) == 1 and UCX_WATCH.fullmatch(output[0]))
+    require(quiet and len(command) == 11 and command[3] == str(path.resolve().parent) and
             command[5] == doc['capture'] and command[7] == doc['role'] and
             command[8].endswith('/tp42-ra16/logs/grouped/manifest.json') and
             command[9].endswith('/tp42-capture/logs/wallref/rows.bin') and

@@ -265,6 +265,23 @@ def test_custody(gate, tmp_path):
     (path / 'stderr').write_text(log)
     assert seal() == pin
 
+    # Host inotify watches used up: UCX says so once on stdout at start-up. Nothing else may print there.
+    guard = (path / 'guard').read_text()
+    ucx = ('[1797998991.789640] [host-1:2227747:f]        vfs_fuse.c:305  UCX  ERROR '
+           'inotify_add_watch(/run/user/1000/ucx) failed: No space left on device\n')
+    for text, good in [(ucx, True), (ucx * 2, False), (ucx + 'x\n', False), ('x\n', False), ('\n', False),
+                       (ucx.replace('vfs_fuse', 'ib_device'), False), (ucx.replace('/run/user/1000/ucx', '/tmp'), False),
+                       (ucx.replace('No space left on device', 'Permission denied'), False),
+                       (ucx.replace('device\n', 'device x\n'), False), ('x ' + ucx, False)]:
+        (path / 'guard').write_text(guard.replace('\npeak_KiB', '\n' + text + 'peak_KiB'))
+        if good:
+            assert gate.arm(path, seal()) == '-'
+        else:
+            with pytest.raises(ValueError, match='guard does not identify capture'):
+                gate.arm(path, seal())
+    (path / 'guard').write_text(guard)
+    assert seal() == pin
+
     # A stale recovery override must not be accepted even if the producer reseals all evidence.
     instrumentation['environment'] = sorted(set(gate.ENV) | {'SYCL_PREFLIGHT_USE_RECOVERY=1'})
     (path / 'env').write_text(json.dumps(instrumentation, sort_keys=True, separators=(',', ':')))
