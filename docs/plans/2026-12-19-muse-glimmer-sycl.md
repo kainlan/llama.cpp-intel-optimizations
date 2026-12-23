@@ -2897,6 +2897,20 @@ last measurement of a normal build before this section is §34 (1197.70 PP512, 4
 **Packages.** A: attention tiles and mask staged once (`fattn*`). B: projection kernels with the 6-panel Q hint. C:
 fused norm, after B.
 
+**Measured: normal build against overlay** (B70 Q4, `-p 512 -n 128 -b 512 -ub 512 -t 4 -fa on -r 5`, one load per
+run, order normal, base, BEST, BEST, base, normal; load 10 to 16, no build running; every guard VALID, rc 0, no kernel
+faults). Normal is ee8cc14410 without `graph.patch`; the overlay is the build of §73 with the review fix. Means of
+llama-bench; settled is the mean of repeats 3 to 5.
+
+| Arm | PP512, t/s | Settled, ms | TG128, t/s |
+|---|---|---|---|
+| normal build | 1209.75, 1215.29 | 422.61, 420.63 | 31.93, 33.31 |
+| overlay base (projection kernels) | 1826.11, 1822.82 (+50%) | 284.08, 285.31 | 32.76, 33.00 |
+| overlay BEST (kernels and four hooks) | 1893.17, 1887.73 (+56%) | 275.11, 276.04 | 33.01, 33.12 |
+
+The move is worth about 146 ms per 512-token prompt, and 137 ms of that is the projection kernels. TG does not
+differ: the 31.93 contains one slow first repeat (28.39), its other four are 32.8.
+
 ### 75. A new FFN product: Q4_K with 8-bit activations (47dv, design)
 
 **Why the FP16 product cannot get there.** The three FFN products cost 51 x 832 core-panels (§39). At 8192 cycles per
