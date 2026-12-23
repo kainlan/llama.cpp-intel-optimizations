@@ -22,6 +22,12 @@ each). The pin acts: the waits counted under `B8` fall from 192 to 132 a step. T
 | packing, `31dae81e77` | 34.26 | 132 | 6.40 |
 | P5, `87f6604b57` | 34.32 | 132 | 6.43 |
 
+Every arm in the table ran with the same settings: `-t 4 -tb 16`, the default context, `LLAMA_KV_ROWS_DISABLE=1` (the
+masked attention form), `LLAMA_QWEN4_PLE_IM2COL=1`, `LLAMA_QWEN4_PLE_OVERLAP=1`, `GGML_SYCL_F16_DOT4=tiled`,
+`GGML_SYCL_CPU_Q8_ROW_GROUPS=1`, `GGML_CPU_FA_F16_ROWS=1`, `GGML_SYCL_MOE_PP_Q8_0_HYBRID=1`,
+`GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED=1`, `GGML_SYCL_Q4R_PLACEMENT=1`, `GGML_SYCL_MOE_IDS_COPY_TRACE=1`. None of these is a
+default, so 34.90 ms is not the step time of an unconfigured run.
+
 The default alone moves by 1.7 ms between loads, so the 2.42 ms that one pair gave to packing was mostly the slow
 default load beside it. Packing and P5 end at the same step time. The quiet pair gives 0.48/30 = 16 us an edge, and even
 that is one pair. **Every ceiling below was computed with 60 to 96 us and is about five times too high.**
