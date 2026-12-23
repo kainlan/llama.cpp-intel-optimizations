@@ -1,0 +1,27 @@
+# test-sycl-fattn-cpu-gpu-parity --time-decode at 73de8ae399, B70, 2026-12-23 18:16, one run, no model (llama.cpp-tlsj)
+# ONEAPI_DEVICE_SELECTOR=level_zero:0 GGML_CPU_FA_F16_ROWS=1 LLAMA_KV_ROWS_DISABLE=1 taskset -c 0-7; load average 4; kernel log clean
+K1_TIME_CACHE llc_bytes=37748736 evict_bytes=67108864
+K1_TIME_EXEC arms=cpu_warm,cpu_evicted backend=CPU device="Intel(R) Core(TM) Ultra 7 270K Plus" type=CPU host_tensors=30/30 OK
+K1_TIME_EXEC arms=gpu_sync,gpu_chain backend=SYCL0 device="Intel(R) Arc(TM) Pro B70 Graphics" type=GPU host_tensors=0/30 OK
+K1_TIME {"kv":1792,"arm":"cpu_warm","half":1,"n":200,"p10_us":342.14,"median_us":347.39,"p90_us":354.32}
+K1_TIME {"kv":1792,"arm":"cpu_evicted","half":1,"n":100,"p10_us":386.65,"median_us":388.40,"p90_us":393.86}
+K1_TIME {"kv":1792,"arm":"gpu_sync","half":1,"n":200,"p10_us":90.57,"median_us":93.08,"p90_us":100.79}
+K1_TIME {"kv":1792,"arm":"gpu_chain","half":1,"n":200,"p10_us":82.86,"median_us":84.57,"p90_us":86.20}
+K1_TIME {"kv":1792,"arm":"gpu_chain","half":2,"n":200,"p10_us":82.82,"median_us":84.67,"p90_us":86.69}
+K1_TIME {"kv":1792,"arm":"gpu_sync","half":2,"n":200,"p10_us":89.96,"median_us":92.12,"p90_us":95.96}
+K1_TIME {"kv":1792,"arm":"cpu_evicted","half":2,"n":100,"p10_us":384.39,"median_us":386.20,"p90_us":391.28}
+K1_TIME {"kv":1792,"arm":"cpu_warm","half":2,"n":200,"p10_us":337.78,"median_us":339.92,"p90_us":346.48}
+K1_TIME_CHECK {"kv":1792,"layers":10,"max_abs_diff":4.65661287e-08,"limit":1.5e-07,"nonfinite":0,"verdict":"PASS"}
+K1_TIME_EXEC arms=cpu_warm,cpu_evicted backend=CPU device="Intel(R) Core(TM) Ultra 7 270K Plus" type=CPU host_tensors=30/30 OK
+K1_TIME_EXEC arms=gpu_sync,gpu_chain backend=SYCL0 device="Intel(R) Arc(TM) Pro B70 Graphics" type=GPU host_tensors=0/30 OK
+K1_TIME {"kv":2048,"arm":"cpu_warm","half":1,"n":200,"p10_us":394.90,"median_us":397.91,"p90_us":404.23}
+K1_TIME {"kv":2048,"arm":"cpu_evicted","half":1,"n":100,"p10_us":441.02,"median_us":443.72,"p90_us":449.07}
+K1_TIME {"kv":2048,"arm":"gpu_sync","half":1,"n":200,"p10_us":94.01,"median_us":96.62,"p90_us":101.79}
+K1_TIME {"kv":2048,"arm":"gpu_chain","half":1,"n":200,"p10_us":86.61,"median_us":88.42,"p90_us":90.73}
+K1_TIME {"kv":2048,"arm":"gpu_chain","half":2,"n":200,"p10_us":86.20,"median_us":87.83,"p90_us":90.36}
+K1_TIME {"kv":2048,"arm":"gpu_sync","half":2,"n":200,"p10_us":94.08,"median_us":96.24,"p90_us":101.78}
+K1_TIME {"kv":2048,"arm":"cpu_evicted","half":2,"n":100,"p10_us":444.70,"median_us":447.22,"p90_us":452.09}
+K1_TIME {"kv":2048,"arm":"cpu_warm","half":2,"n":200,"p10_us":397.63,"median_us":401.63,"p90_us":407.49}
+K1_TIME_CHECK {"kv":2048,"layers":10,"max_abs_diff":5.21540642e-08,"limit":1.5e-07,"nonfinite":0,"verdict":"PASS"}
+K1_TIME_DONE
+K1_TIME_WALL seconds=16.0
