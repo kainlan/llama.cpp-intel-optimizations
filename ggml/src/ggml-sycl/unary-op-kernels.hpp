@@ -88,9 +88,10 @@ static __dpct_inline__ T op_sigmoid(T x) {
 template<typename T>
 static __dpct_inline__ T op_softplus(T x) {
     // Same formula and large-x passthrough as the CPU backend's op_softplus
-    // (ggml-cpu/unary-ops.cpp); computed in f32 so f16 inputs cannot overflow exp().
+    // (ggml-cpu/unary-ops.cpp); log1p keeps exp(x) where 1 + exp(x) rounds to 1.
+    // Computed in f32 so f16 inputs cannot overflow exp().
     const float xf = static_cast<float>(x);
-    return static_cast<T>(xf > 20.0f ? xf : sycl::log(1.0f + sycl::exp(xf)));
+    return static_cast<T>(xf > 20.0f ? xf : sycl::log1p(sycl::exp(xf)));
 }
 
 template<typename T>
