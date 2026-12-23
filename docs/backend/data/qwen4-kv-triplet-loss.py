@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Qwen4 B70: whole Q8_0 triplets a device KV region would displace, and the break-even CPU and copy rates (llama.cpp-llci).
 
-Offline arithmetic only: no model, no device. It mirrors kv_room_layer_bytes, kv_room_triplets_lost and
-kv_room_break_even in ggml/src/ggml-sycl/kv-room-cost.hpp, which test-kv-room-cost pins. It publishes NO rate:
-llama.cpp-073y owns the Q8_0 CPU expert rate. Every output is a break-even to compare with a measurement.
+Offline arithmetic only: no model, no device. It mirrors kv_room_device_layer_bytes, kv_room_triplets_lost and
+kv_room_break_even_gbps in ggml/src/ggml-sycl/kv-room-cost.hpp, which test-kv-room-cost pins. It publishes NO rate:
+llama.cpp-073y owns the Q8_0 CPU expert rate. Every output is a break-even to compare with a measurement, and charges displacement only:
+the GPU's own attention time is not in it, so "no triplet lost" is not a win.
 
     python3 -B docs/backend/data/qwen4-kv-triplet-loss.py [--slack-mib 85.9] [--scratch-mib 0]
 """
@@ -16,7 +17,7 @@ ROW = {"k": 1024, "v": 1024, "idx": 512}   # B per cell: 2 heads x 256 x f16 for
 ALIGN = 256                    # TLSF grain: every tensor extent rounds up to it
 PAD_CELLS = 256                # llama pads the cells a flash-attention read covers to 256
 DEVICE_LAYERS = 10             # attention layers with KV
-P_DECODE = 8 / 256             # experts used per token over experts per layer (uniform upper bound)
+P_DECODE = 8 / 256             # experts used per token over experts per layer (uniform average)
 P_PROMPT = sum([6723, 6955, 7342, 5784]) / 4 / 10240   # per micro-batch distinct (layer, expert) share, fayu census
 PROMPT_BATCHES = 4
 DECODE_TOKENS = 127            # decode graphs of the A2 trace
@@ -79,8 +80,8 @@ def main():
                     need = n * (layer_bytes(fill, write) + scratch)
                     t = triplets_lost(need, slack)
                     gain, r = break_even(t, p, ev, ceil, n)
-                    verdict = ("wins at any rate" if t == 0 else "no fit: loses more triplets than the device holds"
-                               if t > DEVICE_TRIPLETS else "cannot win" if r > DDR_GBPS else "may win")
+                    verdict = ("no triplet lost" if t == 0 else "no fit: loses more triplets than the device holds"
+                               if t > DEVICE_TRIPLETS else "no gain below DDR peak" if r > DDR_GBPS else "open")
                     cps = "/".join("-" if (c := copy_break_even(t, min(fill, CAPACITY), n, p, ev, ceil, rr, 2)) is None
                                    else f"{c:.2f}" for rr in a.rates) if t else "n/a"
                     print(f"{phase:6} {fill:8} {n:2} {need / 1048576:10.2f} {t:5} {gain:8.1f} {r:9.3f}  {verdict}; {cps}")

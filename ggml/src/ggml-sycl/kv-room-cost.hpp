@@ -337,12 +337,12 @@ static inline size_t kv_room_credit_certified(std::vector<kv_room_layer_decision
 // llama.cpp-llci: what a device KV region would cost in whole routed triplets, and the rates at which that loss is worth
 // it. Bounds only: no rate here is measured, and none enters placement_cpu_expert_rate_measured (llama.cpp-073y owns it).
 struct kv_room_device_geometry {
-    uint32_t capacity_cells = 0;    // the context's cells; a padded read never covers more
-    uint32_t pad_cells      = 1;    // cells a padded read covers: a multiple of this
-    size_t   k_row_bytes    = 0;    // per cell; K, V and the indexer key cache are separate tensors on their own pitch
+    uint32_t capacity_cells = 0;  // the context's cells; a padded read never covers more
+    uint32_t pad_cells      = 1;  // cells a padded read covers: a multiple of this
+    size_t   k_row_bytes    = 0;  // per cell; K, V and the indexer key cache are separate tensors on their own pitch
     size_t   v_row_bytes    = 0;
     size_t   idx_row_bytes  = 0;
-    size_t   extent_align   = 1;    // each tensor's extent, and the scratch, round up to this (the TLSF grain)
+    size_t   extent_align   = 1;  // each tensor's extent, and the scratch, round up to this (the TLSF grain)
 };
 
 static inline size_t kv_room_round_up(size_t x, size_t multiple) {
@@ -355,9 +355,10 @@ static inline size_t kv_room_device_layer_bytes(const kv_room_device_geometry & 
                                                 uint32_t                        fill_cells,
                                                 uint32_t                        next_write_cells,
                                                 size_t                          scratch_bytes) {
-    const size_t cells =
-        std::min<size_t>(g.capacity_cells, kv_room_round_up(static_cast<size_t>(fill_cells) + next_write_cells, g.pad_cells));
-    return kv_room_round_up(cells * g.k_row_bytes, g.extent_align) + kv_room_round_up(cells * g.v_row_bytes, g.extent_align) +
+    const size_t cells = std::min<size_t>(
+        g.capacity_cells, kv_room_round_up(static_cast<size_t>(fill_cells) + next_write_cells, g.pad_cells));
+    return kv_room_round_up(cells * g.k_row_bytes, g.extent_align) +
+           kv_room_round_up(cells * g.v_row_bytes, g.extent_align) +
            kv_room_round_up(cells * g.idx_row_bytes, g.extent_align) + kv_room_round_up(scratch_bytes, g.extent_align);
 }
 
@@ -370,8 +371,8 @@ static inline size_t kv_room_triplets_lost(size_t need_bytes, size_t slack_bytes
 }
 
 // The rate, in GB/s, at or above which moving `triplets_lost` triplets to the CPU costs no more than `gain_ms`: each
-// is read with probability p_hit in each of n_events (tokens or micro-batches). 0 when nothing is lost (wins at any
-// rate); infinity when there is no gain to pay with. GB/s is bytes per nanosecond.
+// is read with probability p_hit in each of n_events (tokens or micro-batches). 0 when nothing is lost (no
+// loss to repay); infinity when there is no gain to pay with. GB/s is bytes per nanosecond.
 static inline double kv_room_break_even_gbps(size_t triplets_lost,
                                              size_t triplet_bytes,
                                              double p_hit,
@@ -391,12 +392,12 @@ static inline double kv_room_break_even_gbps(size_t triplets_lost,
 enum class kv_room_evidence_verdict { ACCEPTED, NO_WORKERS, NO_COPIES, INCOMPLETE_COPIES, NO_WALL, BAD_HIT_RATE };
 
 struct kv_room_rate_evidence {
-    uint32_t n_workers       = 0;    // CPU threads that ran the expert jobs
-    uint32_t copies_expected = 0;
-    uint32_t copies_done     = 0;
+    uint32_t n_workers         = 0;  // CPU threads that ran the expert jobs
+    uint32_t copies_expected   = 0;
+    uint32_t copies_done       = 0;
     double   completed_wall_ms = 0;  // wall of the completed jobs
-    double   p_hit           = 0;    // probability a displaced expert is read per event
-    size_t   displaced_bytes = 0;
+    double   p_hit             = 0;  // probability a displaced expert is read per event
+    size_t   displaced_bytes   = 0;
 };
 
 static inline kv_room_evidence_verdict kv_room_rate_evidence_check(const kv_room_rate_evidence & e) {
