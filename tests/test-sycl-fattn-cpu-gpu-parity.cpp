@@ -38,6 +38,9 @@
 //          --self-test  host only: the comparator against planted differences; opens no backend
 //          --cpu-pair   host only: gpu := a second CPU reference executor (plumbing control, real
 //                       cpu_today~cpu_ref data)
+//          --time-decode  time one-token decode attention of one layer: the CPU as the model runs it today
+//                       against the GPU on K/V in device memory, then check the two outputs agree. The
+//                       host-only build times the CPU arms alone. Lines: `K1_TIME {...}`, `K1_TIME_DONE`.
 //
 // Built twice from this file: the SYCL binary, and with -DK1_NO_SYCL a host-only one (CPU backend only).
 
@@ -54,6 +57,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -829,13 +833,13 @@ struct inputs {
     int   n_pool = 0, n_top = 0;
 };
 
-static inputs make_inputs(const shape & s) {
+static inputs make_inputs(const shape & s, uint32_t salt = 0) {
     inputs    x;
     const int n_pool    = s.n_kv / KPOOL;
     const int filled    = s.pos0 + s.ne01;
     x.n_pool            = n_pool;
     x.n_top             = s.cut ? n_pool / 4 : n_pool;  // production: min(n_pool, top_k / kpool) = n_pool
-    const uint32_t seed = 0x4b31u ^ (uint32_t) (s.n_kv * 2654435761u) ^ (uint32_t) (s.ne01 * 40503u);
+    const uint32_t seed = 0x4b31u ^ (uint32_t) (s.n_kv * 2654435761u) ^ (uint32_t) (s.ne01 * 40503u) ^ salt;
     x.cache_k0          = to_bytes(gen_f16((size_t) H_KV * D * s.n_kv, seed + 1));
     x.cache_v0          = to_bytes(gen_f16((size_t) H_KV * D * s.n_kv, seed + 2));
     x.rows_k            = to_bytes(gen_rows_f32((size_t) H_KV * D * s.ne01, seed + 3));
@@ -904,6 +908,41 @@ static ggml_tensor * build_attn(ggml_context *             ctx,
         return nullptr;
     }
     return o;
+}
+
+static ggml_tensor * build_idx_score(ggml_context *             ctx,
+                                     std::vector<graph_input> & in,
+                                     const shape &              s,
+                                     const inputs &             x) {
+    ggml_tensor * q = add_in(ctx, in, x.iq, GGML_TYPE_F32, IDX_DIM, IDX_H, s.ne01);
+    ggml_tensor * k = add_in(ctx, in, x.ipooled, GGML_TYPE_F32, IDX_DIM, 1, x.n_pool);
+    ggml_tensor * w = add_in(ctx, in, x.iweights, GGML_TYPE_F32, IDX_H, s.ne01);
+    ggml_tensor * m = add_in(ctx, in, x.ipool_mask, GGML_TYPE_F16, x.n_pool, s.ne01);
+    return ggml_lightning_indexer(ctx, q, k, w, m);
+}
+
+static ggml_tensor * build_topk(ggml_context *             ctx,
+                                std::vector<graph_input> & in,
+                                const shape &              s,
+                                const inputs &             x,
+                                const bytes &              score) {
+    ggml_tensor * sct = add_in(ctx, in, score, GGML_TYPE_F32, x.n_pool, s.ne01);
+    return ggml_top_k(ctx, sct, x.n_top);
+}
+
+static ggml_tensor * build_mask(ggml_context *             ctx,
+                                std::vector<graph_input> & in,
+                                const shape &              s,
+                                const inputs &             x,
+                                const bytes &              topk,
+                                const bytes &              score) {
+    ggml_tensor * keep = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, s.n_kv);
+    in.push_back({ keep, &x.keep });
+    ggml_tensor * top = add_in(ctx, in, topk, GGML_TYPE_I32, x.n_top, s.ne01);
+    ggml_tensor * scr = add_in(ctx, in, score, GGML_TYPE_F32, x.n_pool, s.ne01);
+    ggml_tensor * blk = add_in(ctx, in, x.pool_idxs, GGML_TYPE_I32, KPOOL, x.n_pool);
+    ggml_tensor * tl  = add_in(ctx, in, x.tail_idxs, GGML_TYPE_I32, KPOOL - 1, s.ne01);
+    return ggml_top_k_mask(ctx, keep, top, scr, blk, tl);
 }
 
 // executors
@@ -1100,11 +1139,7 @@ static bool run_shape(const executors & ex, const shape & s) {
     // indexer score
     {
         auto b = [&](ggml_context * ctx, std::vector<graph_input> & in) {
-            ggml_tensor * q = add_in(ctx, in, x.iq, GGML_TYPE_F32, IDX_DIM, IDX_H, s.ne01);
-            ggml_tensor * k = add_in(ctx, in, x.ipooled, GGML_TYPE_F32, IDX_DIM, 1, x.n_pool);
-            ggml_tensor * w = add_in(ctx, in, x.iweights, GGML_TYPE_F32, IDX_H, s.ne01);
-            ggml_tensor * m = add_in(ctx, in, x.ipool_mask, GGML_TYPE_F16, x.n_pool, s.ne01);
-            return ggml_lightning_indexer(ctx, q, k, w, m);
+            return build_idx_score(ctx, in, s, x);
         };
         out[ST_IDX] = run_all(ex, b);
         cmp[ST_IDX] = compare_stage(s, ST_IDX, out[ST_IDX], x, nullptr);
@@ -1114,8 +1149,7 @@ static bool run_shape(const executors & ex, const shape & s) {
     // top_k
     if (sc.ok) {
         auto b = [&](ggml_context * ctx, std::vector<graph_input> & in) {
-            ggml_tensor * sct = add_in(ctx, in, sc.out, GGML_TYPE_F32, x.n_pool, s.ne01);
-            return ggml_top_k(ctx, sct, x.n_top);
+            return build_topk(ctx, in, s, x, sc.out);
         };
         out[ST_TOPK] = run_all(ex, b);
         cmp[ST_TOPK] = compare_stage(s, ST_TOPK, out[ST_TOPK], x, &sc.out);
@@ -1125,13 +1159,7 @@ static bool run_shape(const executors & ex, const shape & s) {
     // top_k_mask
     if (sc.ok && tk.ok) {
         auto b = [&](ggml_context * ctx, std::vector<graph_input> & in) {
-            ggml_tensor * keep = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, s.n_kv);
-            in.push_back({ keep, &x.keep });
-            ggml_tensor * top = add_in(ctx, in, tk.out, GGML_TYPE_I32, x.n_top, s.ne01);
-            ggml_tensor * scr = add_in(ctx, in, sc.out, GGML_TYPE_F32, x.n_pool, s.ne01);
-            ggml_tensor * blk = add_in(ctx, in, x.pool_idxs, GGML_TYPE_I32, KPOOL, x.n_pool);
-            ggml_tensor * tl  = add_in(ctx, in, x.tail_idxs, GGML_TYPE_I32, KPOOL - 1, s.ne01);
-            return ggml_top_k_mask(ctx, keep, top, scr, blk, tl);
+            return build_mask(ctx, in, s, x, tk.out, sc.out);
         };
         out[ST_MASK] = run_all(ex, b);
         cmp[ST_MASK] = compare_stage(s, ST_MASK, out[ST_MASK], x, nullptr);
@@ -1274,6 +1302,351 @@ static void usage_env() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// --time-decode: one-token decode attention of one layer, CPU today against the GPU on device K/V
+// ---------------------------------------------------------------------------------------------------------
+
+// n_kv 1792 is the dec1 shape above; 2048 is the same position within the open pool block.
+static const shape TIME_SHAPES[] = {
+    { "dec1_kv1792", 1792, 1, 1766, 4, false },
+    { "dec1_kv2048", 2048, 1, 2022, 4, false },
+};
+
+static constexpr int    T_LAYERS        = 10;
+static constexpr int    T_WARMUP        = 20;
+static constexpr int    T_STEPS         = 200;
+static constexpr int    T_STEPS_EVICTED = 100;
+static constexpr size_t T_EVICT_BYTES   = 64u * 1024 * 1024;
+static constexpr double T_MAX_ABS_DIFF  = 1.5e-7;
+static constexpr size_t T_KV_ROW_BYTES  = (size_t) H_KV * D * sizeof(ggml_fp16_t);
+
+enum time_arm { ARM_CPU_WARM, ARM_CPU_EVICTED, ARM_GPU_SYNC, ARM_GPU_CHAIN };
+
+static const char * arm_name(time_arm a) {
+    static const char * n[] = { "cpu_warm", "cpu_evicted", "gpu_sync", "gpu_chain" };
+    return n[a];
+}
+
+// One layer's attention graph with its own K, V, Q and mask buffers on one backend.
+struct time_layer {
+    ggml_context *        ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    ggml_cgraph *         gf  = nullptr;
+    ggml_tensor *         k   = nullptr;  // F16 cache [H_KV*D, n_kv]
+    ggml_tensor *         v   = nullptr;
+    ggml_tensor *         out = nullptr;
+};
+
+struct time_data {
+    inputs x;
+    bytes  mask;
+    bytes  row_k, row_v;  // the committed K/V row of column pos0, uploaded each gpu step
+};
+
+static bool make_time_data(ggml_backend_t cpu, const shape & s, int layer, time_data & d) {
+    d.x = make_inputs(s, (uint32_t) (layer + 1) * 0x9e3779b9u);
+    const stage_run sc =
+        run_stage(cpu, [&](ggml_context * c, std::vector<graph_input> & in) { return build_idx_score(c, in, s, d.x); });
+    const stage_run tk =
+        sc.ok ? run_stage(cpu, [&](ggml_context *             c,
+                                   std::vector<graph_input> & in) { return build_topk(c, in, s, d.x, sc.out); }) :
+                stage_run();
+    const stage_run mk = tk.ok ? run_stage(cpu,
+                                           [&](ggml_context * c, std::vector<graph_input> & in) {
+                                               return build_mask(c, in, s, d.x, tk.out, sc.out);
+                                           }) :
+                                 stage_run();
+    if (!mk.ok) {
+        return false;
+    }
+    d.mask          = mk.out;
+    const size_t at = (size_t) s.pos0 * T_KV_ROW_BYTES;
+    d.row_k.assign(d.x.cache_k0.begin() + at, d.x.cache_k0.begin() + at + T_KV_ROW_BYTES);
+    d.row_v.assign(d.x.cache_v0.begin() + at, d.x.cache_v0.begin() + at + T_KV_ROW_BYTES);
+    return true;
+}
+
+static void free_time_layer(time_layer & l) {
+    if (l.buf) {
+        ggml_backend_buffer_free(l.buf);
+    }
+    if (l.ctx) {
+        ggml_free(l.ctx);
+    }
+    l = time_layer();
+}
+
+static bool make_time_layer(ggml_backend_t be, const shape & s, const time_data & d, time_layer & l) {
+    ggml_init_params params = { 1024 * 1024, nullptr, true };
+    l.ctx                   = ggml_init(params);
+    std::vector<graph_input> in;
+    l.out = build_attn(l.ctx, in, s, d.x, d.x.cache_k0, d.x.cache_v0, d.mask);
+    if (!l.out) {
+        return false;
+    }
+    l.k  = in[0].t;
+    l.v  = in[1].t;
+    l.gf = ggml_new_graph(l.ctx);
+    ggml_build_forward_expand(l.gf, l.out);
+    for (int i = 0; i < ggml_graph_n_nodes(l.gf); ++i) {
+        if (!ggml_backend_supports_op(be, ggml_graph_node(l.gf, i))) {
+            return false;
+        }
+    }
+    l.buf = ggml_backend_alloc_ctx_tensors(l.ctx, be);
+    if (!l.buf) {
+        return false;
+    }
+    for (const auto & gi : in) {
+        ggml_backend_tensor_set(gi.t, gi.data->data(), 0, ggml_nbytes(gi.t));
+    }
+    return true;
+}
+
+// The executor an arm runs on. False when it is not the device type the arm claims, or when K, V or the
+// output of a layer are not in that device's kind of memory.
+static bool check_executor(ggml_backend_t be, const time_layer * layers, bool gpu) {
+    const ggml_backend_dev_t dev     = ggml_backend_get_device(be);
+    const auto               type    = ggml_backend_dev_type(dev);
+    bool                     ok      = type == (gpu ? GGML_BACKEND_DEVICE_TYPE_GPU : GGML_BACKEND_DEVICE_TYPE_CPU);
+    size_t                   on_host = 0;
+    for (int i = 0; i < T_LAYERS; ++i) {
+        for (const ggml_tensor * t : { layers[i].k, layers[i].v, layers[i].out }) {
+            on_host += ggml_backend_buffer_is_host(t->buffer) ? 1 : 0;
+        }
+    }
+    ok = ok && on_host == (gpu ? 0u : (size_t) 3 * T_LAYERS);
+    std::printf("K1_TIME_EXEC arms=%s backend=%s device=\"%s\" type=%s host_tensors=%zu/%d %s\n",
+                gpu ? "gpu_sync,gpu_chain" : "cpu_warm,cpu_evicted", ggml_backend_name(be),
+                ggml_backend_dev_description(dev),
+                type == GGML_BACKEND_DEVICE_TYPE_GPU ? "GPU" :
+                type == GGML_BACKEND_DEVICE_TYPE_CPU ? "CPU" :
+                                                       "OTHER",
+                on_host, 3 * T_LAYERS, ok ? "OK" : "WRONG");
+    return ok;
+}
+
+// Largest data or unified cache of cpu0 by level, 0 when sysfs does not say.
+static size_t llc_bytes() {
+    size_t best       = 0;
+    int    best_level = 0;
+    for (int i = 0; i < 16; ++i) {
+        const std::string dir  = "/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(i) + "/";
+        FILE *            fl   = std::fopen((dir + "level").c_str(), "r");
+        FILE *            fs   = std::fopen((dir + "size").c_str(), "r");
+        int               lvl  = 0;
+        unsigned long     size = 0;
+        char              unit = 0;
+        if (fl && fs && std::fscanf(fl, "%d", &lvl) == 1 && std::fscanf(fs, "%lu%c", &size, &unit) >= 1 &&
+            lvl > best_level) {
+            best_level = lvl;
+            best       = (size_t) size * (unit == 'K' ? 1024u : unit == 'M' ? 1024u * 1024u : 1u);
+        }
+        if (fl) {
+            std::fclose(fl);
+        }
+        if (fs) {
+            std::fclose(fs);
+        }
+    }
+    return best;
+}
+
+static double now_us() {
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static volatile uint64_t g_evict_sink = 0;
+
+// Run one arm for T_WARMUP + n_steps steps over the layers. A sample is one timed step divided by the layers.
+static bool time_arm_run(ggml_backend_t                be,
+                         const time_layer *            layers,
+                         const time_data *             data,
+                         const shape &                 s,
+                         time_arm                      arm,
+                         const std::vector<uint64_t> & evict,
+                         int                           half) {
+    const int           n_steps = arm == ARM_CPU_EVICTED ? T_STEPS_EVICTED : T_STEPS;
+    const size_t        at      = (size_t) s.pos0 * T_KV_ROW_BYTES;
+    std::vector<double> samples;
+    for (int step = 0; step < T_WARMUP + n_steps; ++step) {
+        double total = 0;
+        double t0    = arm == ARM_GPU_CHAIN ? now_us() : 0;
+        for (int i = 0; i < T_LAYERS; ++i) {
+            const time_layer & l = layers[i];
+            if (arm == ARM_CPU_EVICTED) {
+                uint64_t sum = 0;
+                for (size_t j = 0; j < evict.size(); j += 8) {  // one read per 64-byte line
+                    sum += evict[j];
+                }
+                g_evict_sink = g_evict_sink + sum;
+            }
+            if (arm != ARM_GPU_CHAIN) {
+                t0 = now_us();
+            }
+            if (arm == ARM_GPU_SYNC || arm == ARM_GPU_CHAIN) {
+                ggml_backend_tensor_set_async(be, l.k, data[i].row_k.data(), at, T_KV_ROW_BYTES);
+                ggml_backend_tensor_set_async(be, l.v, data[i].row_v.data(), at, T_KV_ROW_BYTES);
+                if (ggml_backend_graph_compute_async(be, l.gf) != GGML_STATUS_SUCCESS) {
+                    return false;
+                }
+                if (arm == ARM_GPU_SYNC) {
+                    ggml_backend_synchronize(be);
+                }
+            } else if (ggml_backend_graph_compute(be, l.gf) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            if (arm != ARM_GPU_CHAIN) {
+                total += now_us() - t0;
+            }
+        }
+        if (arm == ARM_GPU_CHAIN) {
+            ggml_backend_synchronize(be);
+            total = now_us() - t0;
+        }
+        if (step >= T_WARMUP) {
+            samples.push_back(total / T_LAYERS);
+        }
+    }
+    std::sort(samples.begin(), samples.end());
+    const size_t n      = samples.size();
+    const double median = 0.5 * (samples[(n - 1) / 2] + samples[n / 2]);
+    std::printf(
+        "K1_TIME {\"kv\":%d,\"arm\":\"%s\",\"half\":%d,\"n\":%zu,\"p10_us\":%.2f,\"median_us\":%.2f,"
+        "\"p90_us\":%.2f}\n",
+        s.n_kv, arm_name(arm), half, n, samples[n / 10], median, samples[n * 9 / 10]);
+    std::fflush(stdout);
+    return true;
+}
+
+// The gpu layers' outputs against the cpu layers', after the timed steps.
+static bool check_outputs(const shape & s, const time_layer * cpu, const time_layer * gpu) {
+    double max_abs = 0;
+    size_t n_bad   = 0;
+    for (int i = 0; i < T_LAYERS; ++i) {
+        std::vector<float> a(ggml_nelements(gpu[i].out)), b(ggml_nelements(cpu[i].out));
+        if (a.size() != b.size()) {
+            return false;
+        }
+        ggml_backend_tensor_get(gpu[i].out, a.data(), 0, a.size() * sizeof(float));
+        ggml_backend_tensor_get(cpu[i].out, b.data(), 0, b.size() * sizeof(float));
+        for (size_t j = 0; j < a.size(); ++j) {
+            if (!std::isfinite(a[j]) || !std::isfinite(b[j])) {
+                ++n_bad;
+            } else {
+                max_abs = std::max(max_abs, std::fabs((double) a[j] - (double) b[j]));
+            }
+        }
+    }
+    const bool pass = n_bad == 0 && max_abs <= T_MAX_ABS_DIFF;
+    std::printf(
+        "K1_TIME_CHECK {\"kv\":%d,\"layers\":%d,\"max_abs_diff\":%.9g,\"limit\":%.9g,\"nonfinite\":%zu,"
+        "\"verdict\":\"%s\"}\n",
+        s.n_kv, T_LAYERS, max_abs, T_MAX_ABS_DIFF, n_bad, pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+static int run_time_shape(ggml_backend_t                cpu,
+                          ggml_backend_t                gpu,
+                          const shape &                 s,
+                          const std::vector<uint64_t> & evict) {
+    ggml_backend_cpu_set_n_threads(cpu, s.threads);
+    std::vector<time_data>  data(T_LAYERS);
+    std::vector<time_layer> lc(T_LAYERS), lg(T_LAYERS);
+    int                     rc = 0;
+    for (int i = 0; i < T_LAYERS && rc == 0; ++i) {
+        if (!make_time_data(cpu, s, i, data[i]) || !make_time_layer(cpu, s, data[i], lc[i]) ||
+            (gpu && !make_time_layer(gpu, s, data[i], lg[i]))) {
+            std::printf("FAIL: kv %d layer %d: could not build the graphs\n", s.n_kv, i);
+            rc = 1;
+        }
+    }
+    if (rc == 0 && !check_executor(cpu, lc.data(), false)) {
+        rc = 1;
+    }
+    if (rc == 0 && gpu && !check_executor(gpu, lg.data(), true)) {
+        rc = 1;
+    }
+    if (rc == 0 && gpu) {
+        // The row the gpu arms upload starts as other bits, so an upload that does not arrive fails the check.
+        const bytes junk = to_bytes(gen_f16((size_t) H_KV * D, 0x5eedu));
+        for (int i = 0; i < T_LAYERS; ++i) {
+            ggml_backend_tensor_set(lg[i].k, junk.data(), (size_t) s.pos0 * T_KV_ROW_BYTES, T_KV_ROW_BYTES);
+            ggml_backend_tensor_set(lg[i].v, junk.data(), (size_t) s.pos0 * T_KV_ROW_BYTES, T_KV_ROW_BYTES);
+        }
+    }
+    // cpu, gpu, gpu, cpu: the second half mirrors the first so that slow drift shows
+    static const time_arm ORDER[2][4] = {
+        { ARM_CPU_WARM,  ARM_CPU_EVICTED, ARM_GPU_SYNC,    ARM_GPU_CHAIN },
+        { ARM_GPU_CHAIN, ARM_GPU_SYNC,    ARM_CPU_EVICTED, ARM_CPU_WARM  }
+    };
+    for (int half = 0; half < 2 && rc == 0; ++half) {
+        for (const time_arm arm : ORDER[half]) {
+            const bool on_gpu = arm == ARM_GPU_SYNC || arm == ARM_GPU_CHAIN;
+            if (on_gpu && !gpu) {
+                continue;
+            }
+            if (!time_arm_run(on_gpu ? gpu : cpu, on_gpu ? lg.data() : lc.data(), data.data(), s, arm, evict,
+                              half + 1)) {
+                std::printf("FAIL: kv %d arm %s: compute failed\n", s.n_kv, arm_name(arm));
+                rc = 1;
+                break;
+            }
+        }
+    }
+    if (rc == 0 && gpu && !check_outputs(s, lc.data(), lg.data())) {
+        rc = 1;
+    }
+    for (int i = 0; i < T_LAYERS; ++i) {
+        free_time_layer(lc[i]);
+        free_time_layer(lg[i]);
+    }
+    return rc;
+}
+
+static int run_time_decode() {
+    const char * rows = std::getenv("GGML_CPU_FA_F16_ROWS");
+    if (!rows || std::strcmp(rows, "1") != 0) {
+        std::printf("FAIL: the cpu arm is today's executor only with GGML_CPU_FA_F16_ROWS=1\n");
+        return 1;
+    }
+    const size_t llc = llc_bytes();
+    std::printf("K1_TIME_CACHE llc_bytes=%zu evict_bytes=%zu\n", llc, T_EVICT_BYTES);
+    if (llc == 0 || llc >= T_EVICT_BYTES) {
+        std::printf("FAIL: the eviction buffer is not known to be larger than the last-level cache\n");
+        return 1;
+    }
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ggml_backend_t gpu = nullptr;
+#ifndef K1_NO_SYCL
+    if (ggml_backend_sycl_get_device_count() > 0) {
+        gpu = ggml_backend_sycl_init(0);
+    }
+    if (!gpu) {
+        std::printf("SKIP: no SYCL GPU device available\n");
+        ggml_backend_free(cpu);
+        return LLAMA_TEST_EXIT_SKIP;
+    }
+#else
+    std::printf("K1_TIME_NOTE host-only build: the gpu arms and the output check are not built\n");
+#endif
+    const std::vector<uint64_t> evict(T_EVICT_BYTES / sizeof(uint64_t), 0x0101010101010101ull);
+    const double                t0 = now_us();
+    int                         rc = 0;
+    for (const shape & s : TIME_SHAPES) {
+        rc = rc ? rc : run_time_shape(cpu, gpu, s, evict);
+    }
+    if (rc == 0) {
+        std::printf("K1_TIME_DONE\n");
+    }
+    std::printf("K1_TIME_WALL seconds=%.1f\n", (now_us() - t0) * 1e-6);
+    if (gpu) {
+        ggml_backend_free(gpu);
+    }
+    ggml_backend_free(cpu);
+    return rc;
+}
+
 int main(int argc, char ** argv) {
 #ifndef K1_NO_SYCL
     // First statement: it may re-exec with the selector set (sycl-selector-fallback.hpp).
@@ -1281,17 +1654,21 @@ int main(int argc, char ** argv) {
 #endif
     const bool self_test = argc > 1 && std::strcmp(argv[1], "--self-test") == 0;
     const bool cpu_pair  = argc > 1 && std::strcmp(argv[1], "--cpu-pair") == 0;
+    const bool time_mode = argc > 1 && std::strcmp(argv[1], "--time-decode") == 0;
     if (self_test) {
         return run_self_test();
     }
 #ifdef K1_NO_SYCL
-    if (!cpu_pair) {
+    if (!cpu_pair && !time_mode) {
         std::printf("host-only build: use --self-test or --cpu-pair\n");
         return LLAMA_TEST_EXIT_SKIP;
     }
 #endif
     setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
     usage_env();
+    if (time_mode) {
+        return run_time_decode();
+    }
 
     executors ex;
     ex.be[EX_CPU_TODAY] = ggml_backend_cpu_init();
