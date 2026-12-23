@@ -82170,8 +82170,7 @@ std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_mul_mat_kernel_override(
     }
     const auto *   extra    = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
     const uint64_t model_id = extra ? extra->model_id : 0;
-    auto           tuned =
-        ggml_sycl::dispatch_tuning::lookup_kernel(model_id, src0->type, src1->ne[1], src0->ne[1], src0->ne[0]);
+    auto tuned = ggml_sycl::dispatch_tuning::lookup_kernel(model_id, src0->type, src1->ne[1], src0->ne[1], src0->ne[0]);
     if (tuned.has_value()) {
         source = "Tuned";
     }
@@ -82275,7 +82274,7 @@ std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel(
     use_mmq = use_mmq && (src1->ne[1] <= MMQ_MAX_BATCH_SIZE);
 #endif
 
-    const char *                            override_source    = nullptr;
+    const char *                            override_source = nullptr;
     std::optional<ggml_sycl_mul_mat_kernel> preferred_override =
         ggml_sycl_mul_mat_kernel_override(src0, src1, force_kernel, override_source);
     if (output_weight && src0->type == GGML_TYPE_Q6_K && src1->ne[1] == 1 && preferred_override.has_value() &&
@@ -119588,8 +119587,9 @@ static bool ggml_sycl_q4_prompt_onednn_route(const ggml_tensor * dst, int device
     }
     const char * source = nullptr;
     if (ggml_sycl_mul_mat_kernel_override(weight, dst->src[1], ggml_sycl_force_kernel_env(), source).has_value()) {
-        why = "GGML_SYCL_FORCE_KERNEL or the dispatch tuning file picks this projection's kernel, so the ordinary "
-              "path does not take the oneDNN route";
+        why =
+            "GGML_SYCL_FORCE_KERNEL or the dispatch tuning file picks this projection's kernel, so the ordinary "
+            "path does not take the oneDNN route";
         return false;
     }
     return true;
