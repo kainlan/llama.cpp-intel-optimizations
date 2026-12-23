@@ -104175,11 +104175,17 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             if (hybrid_first) {
                 hybrid_inputs.push_back(ggml_sycl::mem_copy_async(hybrid_x, 0, hybrid_src.handle,
                                                                   hybrid_src.view_offset, nb12 * ne12, *stream));
+                // The job's inputs are waited by the prologue every CPU job takes: with the input marker in play the
+                // worker polls the marker word and never waits inside the driver (llama.cpp-42zj), a refused arm is
+                // waited here, on this thread, and only with the marker off does the worker wait natively. The
+                // marker follows the activation copy just pushed, in order on *stream, and every route's ready event.
+                std::function<void()> job_prologue =
+                    moe_cpu_job_prologue(*stream, moe_cpu_job_inputs{ std::move(hybrid_inputs) }, src0);
                 // Even on a later window refusal, the worker closure owns both host buffers to job completion.
-                auto inputs_ready = [events = std::move(hybrid_inputs), x = hybrid_x, y = hybrid_y]() {
+                auto inputs_ready = [prologue = std::move(job_prologue), x = hybrid_x, y = hybrid_y]() {
                     (void) x;
                     (void) y;
-                    moe_cpu_job_wait_inputs_native(events, nullptr, 0);
+                    prologue();
                 };
                 hybrid_job = hybrid_pool.submit_batch(std::move(hybrid_tasks), std::move(inputs_ready)).share();
             }

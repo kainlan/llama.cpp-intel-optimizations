@@ -64,7 +64,10 @@ THE CONTRACT.  With comments and string literals blanked:
       stops early has no resolve step.  The pool lambda runs prologue(), then resolve(tasks), then the batched kernel;
       a call with no tasks has a resolve step; and a call that passes only its tasks, or a prologue closure written at
       the call site (the hybrid prompt job), passes a prologue that waits the job's inputs, since the pool lambda
-      waits nothing itself.
+      waits nothing itself.  A prologue closure written at the call site may only call, once and unconditionally,
+      a captured prologue that moe_cpu_job_prologue built (std::move'd into it): no sycl::, no driver call and no
+      other call of its own.  The hybrid prompt job once handed submit_batch a closure that called
+      moe_cpu_job_wait_inputs_native itself, a native driver wait on the worker whatever the knob (RED on 2c85918f91).
   W7. The marker itself (cpu-job-signal.hpp, unified-cache.cpp).  The header's wait helpers call nothing but each
       other, the pause and yield, the clock, the word's slow report, and the atomic loads and read-modify-writes;
       none sleeps, locks, ticks the watchdog or names sycl::.  The seen test counts itself in the word's readers
@@ -128,6 +131,13 @@ THE CONTRACT.  With comments and string literals blanked:
       zero_bytes), capturing in_play by copy.  moe_cpu_job_wait_inputs_native is the worker's wait from before the
       marker: it waits the events when there are any, then stamps the inputs-ready trace, then zeroes the span, and
       ticks no watchdog.
+      moe_cpu_job_wait_inputs_native is called exactly once outside its definition, there, inside the closure
+      moe_cpu_job_prologue returns: no call site waits natively on its own.
+  W11. The hybrid prompt job (ggml_sycl_mul_mat_id's Q8 prompt path) waits like every CPU job.  Its inputs are exactly
+      each host route's ready event, pushed under `if (route.has_ready_event)`, then the activation copy into
+      hybrid_x; one moe_cpu_job_prologue(*stream, moe_cpu_job_inputs{ std::move(hybrid_inputs) }, ...) follows the last
+      push and builds the prologue; and the closure handed to hybrid_pool.submit_batch(tasks, prologue) captures
+      hybrid_x and hybrid_y by copy, so both host buffers live to the job's completion even on a later window refusal.
 
 WHAT THIS DOES NOT PROVE.  It reads source text.  It does not show that zeEventHostSignal stays clear of the driver's
 device lock on another driver (that is the disassembly above, for 26.35 only), that the device writes the marker
@@ -546,10 +556,54 @@ def submit_batch_resolves(code: str) -> list[tuple[int, str]]:
     return out
 
 
+def prologue_from_helper(code: str, offset: int, name: str) -> bool:
+    """Whether `name`, as last declared before `offset`, is initialised by moe_cpu_job_prologue(...)."""
+    decls = list(re.finditer(r"\b(?:std\s*::\s*function\s*<\s*void\s*\(\s*\)\s*>|auto)\s+" + name + r"\s*=\s*",
+                             code[:offset]))
+    return bool(decls) and re.match(r"moe_cpu_job_prologue\s*\(", code[decls[-1].end() : offset]) is not None
+
+
+def closure_captures(code: str, offset: int, name: str) -> list[str]:
+    """The captures of the closure `auto name = [...]` declared last before `offset`."""
+    defs = list(re.finditer(r"\bauto\s+" + name + r"\s*=\s*\[", code[:offset]))
+    if not defs:
+        return []
+    close = code.index("]", defs[-1].end())
+    return [c.strip() for c in top_level_args(code[defs[-1].end() : close]) if c.strip()]
+
+
+def check_call_site_prologue(code: str, line: int, offset: int, arg: str) -> None:
+    """A prologue closure written at the call site may not wait for itself, natively or otherwise.  Its only wait is
+    calling, once and unconditionally, a captured prologue that moe_cpu_job_prologue built: that one waits the marker
+    while the marker is in play, so no pool worker enters the driver for the job's inputs then."""
+    name = re.fullmatch(r"std\s*::\s*move\s*\(\s*(\w+)\s*\)|(\w+)", arg)
+    name = name and (name.group(1) or name.group(2))
+    body = closure_argument(code, line, offset, arg, "prologue")
+    caps = closure_captures(code, offset, name) if name else []
+    held = {}
+    for c in caps:
+        m = re.fullmatch(r"(\w+)\s*=\s*std\s*::\s*move\s*\(\s*(\w+)\s*\)", c)
+        if m and prologue_from_helper(code, offset, m.group(2)):
+            held[m.group(1)] = m.group(2)
+    hits = [(q, n) for q, n in calls(body)]
+    waits = [q for q, n in hits if n not in held]
+    if waits or re.search(r"\bsycl\s*::", body) or driver_uses(body):
+        fail("W6", f"the prologue handed to submit_batch at ggml-sycl.cpp:{line} is a closure that does its own waiting "
+                   "or driver calls (" + (", ".join(waits) or "sycl::") + "): it runs on the pool worker before its "
+                   "kernel, so a native wait there is the 42zj cycle while the input marker is in play; it may only "
+                   "call a prologue that moe_cpu_job_prologue built")
+    starts = [m.start() for m in re.finditer(r"\b(?:" + "|".join(map(re.escape, held)) + r")\s*\(", body)] if held else []
+    if len(starts) != 1 or enclosing_brace(body, starts[0]) != -1:
+        fail("W6", f"the prologue handed to submit_batch at ggml-sycl.cpp:{line} does not call the prologue "
+                   "moe_cpu_job_prologue built, once and unconditionally: the job's inputs would not be waited "
+                   "before its kernel reads host buffers a device copy fills")
+
+
 def check_submit_batch_inputs(code: str) -> None:
     """A submit_batch call's job is built for the worker, which runs its prologue, then its resolve step, then the
-    kernel.  A call with no tasks has its resolve step build them, so it needs one; a call whose prologue is a closure
-    written at the call site (the hybrid prompt job) waits the job's inputs in it, since the pool lambda waits nothing."""
+    kernel.  A call with no tasks has its resolve step build them, so it needs one; a call with tasks and no resolve
+    step (the hybrid prompt job) needs a prologue that comes from moe_cpu_job_prologue, directly or as the one call a
+    thin closure makes; no call passes a prologue it wrote for itself, since the pool lambda waits nothing."""
     for line, offset, args in submit_batch_sites(code):
         if not args or not args[0]:
             fail("W6", f"ggml-sycl.cpp:{line} calls submit_batch with no tasks")
@@ -558,19 +612,73 @@ def check_submit_batch_inputs(code: str) -> None:
                        "is built by the resolve step, so the worker would run an empty batch")
         if len(args) < 2 or args[1] in ("{}", "nullptr"):
             if len(args) < 3:
-                # The short form is the hybrid prompt job's, whose tasks read host buffers a device copy fills.
                 fail("W6", f"ggml-sycl.cpp:{line} calls submit_batch with its tasks alone: no prologue waits the "
                            "job's inputs, so the worker would read host buffers a device copy may not have filled")
             continue
         # `std::move(job_prologue)` is the closure moe_cpu_job_prologue returns: W1, W3, W4, W5 and W10 read it.
-        if re.fullmatch(r"std\s*::\s*move\s*\(\s*job_prologue\s*\)|job_prologue", args[1]):
+        direct = re.fullmatch(r"std\s*::\s*move\s*\(\s*(\w+)\s*\)|(\w+)", args[1])
+        if direct and prologue_from_helper(code, offset, direct.group(1) or direct.group(2)):
             continue
-        body = closure_argument(code, line, offset, args[1], "prologue")
-        if not re.search(r"\bmoe_cpu_job_wait_inputs(?:_native)?\s*\(", body):
-            fail("W6", f"the prologue handed to submit_batch at ggml-sycl.cpp:{line} runs on the pool worker before "
-                       "its kernel and does not wait the job's inputs (moe_cpu_job_wait_inputs_native or "
-                       "moe_cpu_job_wait_inputs): the kernel would read host buffers a device copy may not have "
-                       "filled")
+        check_call_site_prologue(code, line, offset, args[1])
+
+
+def check_native_wait_sites(code: str) -> None:
+    """W10: moe_cpu_job_wait_inputs_native is called once in ggml-sycl.cpp, inside the closure moe_cpu_job_prologue
+    returns, and nowhere else: a worker reaches it only with the input marker not in play."""
+    pm, pbody = definition(code, PROLOGUE_SIG, "W10")
+    pstart = code.index("{", pm.end() - 1) + 1
+    lam = re.search(r"return\s*\[([^\]]*)\]\s*\(\s*\)\s*(?:mutable\s*)?\{", pbody)
+    if not lam:
+        fail("W10", "moe_cpu_job_prologue does not return a closure")
+    lbody, lstart = block_at(pbody, pbody.index("{", lam.end() - 1), "W10")
+    lo, hi = pstart + lstart, pstart + lstart + len(lbody)
+    sites = [m.start() for m in re.finditer(r"\bmoe_cpu_job_wait_inputs_native\s*\(", code)
+             if not re.search(r"\bvoid\s+$", code[max(0, m.start() - 12) : m.start()])]
+    stray = [code.count("\n", 0, at) + 1 for at in sites if not lo <= at < hi]
+    if len(sites) != 1 or stray:
+        fail("W10", f"moe_cpu_job_wait_inputs_native is called {len(sites)} time(s) outside its definition"
+                    + (f", at ggml-sycl.cpp:{', '.join(map(str, stray))}" if stray else "") +
+                    ", not once inside the closure moe_cpu_job_prologue returns: a pool worker would wait the job's "
+                    "inputs natively while the input marker is in play, and may block on the driver mutex a drain "
+                    "worker holds for device work that stands behind a later job")
+
+
+def check_hybrid_job(code: str) -> None:
+    """W11: the hybrid prompt job (ggml_sycl_mul_mat_id's Q8 prompt path) waits like every CPU job, and its host
+    buffers outlive it.  Its inputs are every host route's ready event and the activation copy, pushed last; the
+    prologue takes all of them, once, before the job is submitted; the closure it hands submit_batch holds both host
+    buffers by copy (the join's scatter copy reads hybrid_y after the submit)."""
+    sites = [(line, offset, args) for line, offset, args in submit_batch_sites(code)
+             if re.search(r"\bhybrid_pool\s*\.\s*submit_batch\s*\($", code[max(0, offset - 60) : offset])]
+    if len(sites) != 1 or len(sites[0][2]) != 2:
+        fail("W11", f"{len(sites)} hybrid_pool.submit_batch call(s), or one that is not (tasks, prologue)")
+    line, offset, args = sites[0]
+    pushes = list(re.finditer(r"\bhybrid_inputs\s*\.\s*push_back\s*\(", code[:offset]))
+    kinds = [re.match(r"\s*(route\s*\.\s*ready_event|ggml_sycl\s*::\s*mem_copy_async\s*\(\s*hybrid_x\b)", code[m.end() :])
+             for m in pushes]
+    if len(pushes) != 2 or not all(kinds) or "ready_event" not in kinds[0].group(1) or \
+            "mem_copy_async" not in kinds[1].group(1):
+        fail("W11", "the hybrid prompt job's inputs are not exactly each host route's ready event, then the activation "
+                    "copy into hybrid_x: an input left out is an input the marker (or a refused arm's wait) does not "
+                    "cover, and the job would read host buffers still being written")
+    if not nospace(code[: pushes[0].start()]).endswith("if(route.has_ready_event){"):
+        fail("W11", "a host route's ready event is not pushed under `if (route.has_ready_event)`")
+    after = code[pushes[1].end() : offset]
+    pro = list(re.finditer(r"\bmoe_cpu_job_prologue\s*\(", after))
+    uses = re.findall(r"\bhybrid_inputs\b", after)
+    if len(pro) != 1 or len(uses) != 1 or not re.match(
+            r"\s*\*\s*stream\s*,\s*moe_cpu_job_inputs\s*\{\s*std\s*::\s*move\s*\(\s*hybrid_inputs\s*\)\s*\}\s*,",
+            after[pro[0].end() :]):
+        fail("W11", "the hybrid prompt job does not build its prologue once, after its last input, from "
+                    "moe_cpu_job_prologue(*stream, moe_cpu_job_inputs{ std::move(hybrid_inputs) }, ...) before the job "
+                    "is submitted")
+    held = re.fullmatch(r"std\s*::\s*move\s*\(\s*(\w+)\s*\)|(\w+)", args[1])
+    caps = closure_captures(code, offset, held.group(1) or held.group(2)) if held else []
+    for buf in ("hybrid_x", "hybrid_y"):
+        if not any(re.fullmatch(r"\w+\s*=\s*" + buf, c) for c in caps):
+            fail("W11", f"the closure the hybrid prompt job hands submit_batch does not capture {buf} by copy: the "
+                        "pinned buffer would be released with the submitting scope while the worker or the join's "
+                        "copy still reads it")
 
 
 def check_pool_order(code: str) -> None:
@@ -601,6 +709,8 @@ def check_pool_lambda(s: dict[str, str]) -> None:
                    "; its one driver call is the job's device signal")
     check_pool_order(code)
     check_submit_batch_inputs(s["backend"])
+    check_native_wait_sites(s["backend"])
+    check_hybrid_job(s["backend"])
     resolves = submit_batch_resolves(s["backend"])
     if not resolves:
         fail("W6", "no closure handed to submit_batch as a resolve step was found, so their scan would pass vacuously")
@@ -1374,8 +1484,43 @@ def mutants() -> list:
         ("W6", "backend", "the hybrid prompt job's prologue is an empty closure",
          sub(r"hybrid_pool\.submit_batch\(std::move\(hybrid_tasks\), std::move\(inputs_ready\)\)",
              r"hybrid_pool.submit_batch(std::move(hybrid_tasks), []() {})")),
-        ("W6", "backend", "the hybrid prompt job's prologue no longer waits the inputs",
-         sub(r"\n\s*moe_cpu_job_wait_inputs_native\(events, nullptr, 0\);", "")),
+        # The hybrid prompt job's prologue is the one moe_cpu_job_prologue builds, held by a thin closure that also holds
+        # the two host buffers; the closure's only wait is calling it, once, unconditionally.
+        ("W6", "backend", "the hybrid prompt job's closure waits the inputs natively again",
+         sub(r"auto inputs_ready = \[prologue = std::move\(job_prologue\), x = hybrid_x, y = hybrid_y\]\(\) \{"
+             r"(\n\s*\(void\) x;\n\s*\(void\) y;\n\s*)prologue\(\);",
+             r"auto inputs_ready = [events = std::vector<sycl::event>{}, x = hybrid_x, y = hybrid_y]() {\1"
+             r"moe_cpu_job_wait_inputs_native(events, nullptr, 0);")),
+        ("W6", "backend", "the hybrid prompt job's closure waits an event of its own",
+         sub(r"(\n(\s*)prologue\(\);\n(\s*)\};)", r"\n\2sycl::event::wait({});\1")),
+        ("W6", "backend", "the hybrid prompt job's closure no longer calls its prologue",
+         sub(r"\n\s*prologue\(\);(\n\s*\};\n\s*hybrid_job)", r"\1")),
+        ("W6", "backend", "the hybrid prompt job's closure calls its prologue under a condition",
+         sub(r"\n(\s*)prologue\(\);(\n\s*\};\n\s*hybrid_job)", r"\n\1if (x.valid()) {\n\1    prologue();\n\1}\2")),
+        ("W6", "backend", "the hybrid prompt job's prologue is not built by moe_cpu_job_prologue",
+         sub(r"(std::function<void\(\)> job_prologue =\s*)moe_cpu_job_prologue\(\*stream, moe_cpu_job_inputs\{ "
+             r"std::move\(hybrid_inputs\) \}, src0\);", r"\1[]() {};")),
+        ("W5", "backend", "the hybrid prompt job builds its prologue without the stream",
+         sub(r"moe_cpu_job_prologue\(\*stream, moe_cpu_job_inputs\{", r"moe_cpu_job_prologue(moe_cpu_job_inputs{")),
+        ("W10", "backend", "the decode resolve step waits the job's inputs natively",
+         sub(r"(\n(\s*)if \(predictor\) \{\n\s*predictor->record_actual\(seq_layer,)",
+             r"\n\2moe_cpu_job_wait_inputs_native({}, nullptr, 0);\1")),
+        ("W11", "backend", "the hybrid prompt job leaves a host route's ready event out of its inputs",
+         sub(r"\n\s*if \(route\.has_ready_event\) \{\n\s*hybrid_inputs\.push_back\(route\.ready_event\);\n\s*\}", "")),
+        ("W11", "backend", "the hybrid prompt job pushes a host route's ready event unconditionally",
+         sub(r"if \(route\.has_ready_event\) \{(\n\s*hybrid_inputs\.push_back\(route\.ready_event\);\n\s*)\}",
+             r"{\1}")),
+        ("W11", "backend", "the hybrid prompt job leaves its activation copy out of its inputs",
+         sub(r"hybrid_inputs\.push_back\((ggml_sycl::mem_copy_async\(hybrid_x, 0, hybrid_src\.handle,\s*"
+             r"hybrid_src\.view_offset, nb12 \* ne12, \*stream\))\);", r"\1;")),
+        ("W11", "backend", "the hybrid prompt job's closure does not hold hybrid_x",
+         sub(r"prologue = std::move\(job_prologue\), x = hybrid_x, y = hybrid_y\]",
+             r"prologue = std::move(job_prologue), y = hybrid_y]")),
+        ("W11", "backend", "the hybrid prompt job's closure does not hold hybrid_y",
+         sub(r"prologue = std::move\(job_prologue\), x = hybrid_x, y = hybrid_y\]",
+             r"prologue = std::move(job_prologue), x = hybrid_x]")),
+        ("W11", "backend", "the hybrid prompt job's closure holds neither host buffer",
+         sub(r"prologue = std::move\(job_prologue\), x = hybrid_x, y = hybrid_y\]", r"prologue = std::move(job_prologue)]")),
         ("W6", "backend", "the decode route hands submit_batch no resolve step",
          sub(r"cpu_pool\.submit_batch\(\{\}, std::move\(job_prologue\), std::move\(resolve\),",
              r"cpu_pool.submit_batch({}, std::move(job_prologue), {},")),
