@@ -72,6 +72,10 @@ the warm-up and prompt graphs, which also has one row.
 | `direct_resident`: all experts on the device | 9,525 | 857.5 ms | 0 |
 | `hybrid_chained`: CPU job chained behind the device | 5,721 | 524.0 ms | 5,721, none waited for |
 
+D2 (`llama.cpp-9lo7`) now makes one copy per hybrid layer and lets the other two projections read it. The same census on
+`31dae81e77` (B70, one load) counts 5,721 entries and **1,907** copies, and the logits are byte-identical to the accepted
+run. What it saves in time was not measured on its own.
+
 - Recorded waits: 700.4 ms, 12.4% of decode, 345.4 ms of it asleep on the CPU-job gate.
 - 5,500 of the 5,721 CPU jobs were unfinished when the submitting thread queued the join. That thread runs ahead of the
   device, so this only bounds the joins the device may have waited at. It does not show that it waited. The part known to

@@ -499,6 +499,14 @@ and without a backend crossing, but no new buffer requests in this fixture. This
 full model fits. Check both graph shapes against planned chunk limits, actual placement, route and
 logit equality, and measured PP and TG costs before considering promotion.
 
+**Model check, 2026-12-23 (`llama.cpp-afvr`): not promoted, the packed graph changes the output.** One Qwen4 load per arm
+on the B70 at `31dae81e77`. With packing off the logits are byte-identical to the accepted run. With packing on they are
+identical for predictions 0-25 and differ from 26 on, where the sequence reaches 1,792 tokens and the padded pool count
+grows from 448 to 512. The cause is open (`llama.cpp-vmox`). Packed decode was faster: 2.42 ms per step (paired median of
+127 steps, 36.65 against 34.28 ms), and 2.88 ms on the 25 bit-identical decode steps. That is one pair, packing off first.
+About 30 of 132 scheduler copies per step fall away, so a copy costs up to 80-96 us of wall whatever its size. Data:
+`qwen4-b70-merged-31dae81e77.tsv`.
+
 ## Matched baseline and ranked ceilings (A2, `llama.cpp-31oy`)
 
 One traced process, `ple-replay`, supplies every figure here. Its logits match the plain control and its

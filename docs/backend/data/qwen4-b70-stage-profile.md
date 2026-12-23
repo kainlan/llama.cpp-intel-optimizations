@@ -79,8 +79,13 @@ quant bytes, and none wrote outside its output.
 
 `sg16_block` also met the rule on the 8-expert and 1-expert launches, but those outputs are small enough to stay in
 cache: some rates there exceed the card's memory bandwidth, so only the 34-expert row prices the prompt. Its
-ratio applied to the traced 774.5 ms gives a saving of about 360 ms of the 5,158 ms prompt. That is an estimate until a
-model run shows it.
+ratio applied to the traced 774.5 ms gives a saving of about 360 ms of the 5,158 ms prompt.
+
+**After the change** (`31dae81e77`, B70). The same stage profile prices dequant at 365.6 ms (was 762.5) and the whole
+chain at 613.2 ms (was 1,013.6). Its verdict line now says `reconcile_dequant`, as it must: the trace it compares with
+ran the old kernel. A Qwen4 load gave logits byte-identical to the accepted run, with no launch on the fallback kernel.
+Its prompt took 5,074 ms against 5,241 ms in the accepted run at `cc46f6db33`. Those are two processes on two trees and
+one sample each, so the 400 ms seen in the chain is **not** shown for the whole prompt.
 
 Only the reference and `sg16_block` remain in the code (`ggml/src/ggml-sycl/dequant-q8-soa-plan.hpp`). Raw figures:
 `qwen4-b70-dequant-variants-3e3c44a81c.txt`. Command, on either card: `test-moe-pp-batched-dequant --dequant-variants`.
