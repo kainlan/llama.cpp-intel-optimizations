@@ -119022,7 +119022,15 @@ struct ggml_sycl_q4_bindings {
     int                                device;
     std::vector<ggml_sycl::mem_handle> owners;
     // The check that made the last bind_compute or bind_weight return null, for a planner's decline message.
-    const char *                       fail = nullptr;
+    const char *                       fail      = nullptr;
+    // Set by a planner whose kernels go to one in-order queue outside a recording (use_queue_order): an operand
+    // whose unfinished event that queue produced is then ready, as in ggml_sycl_chain_ready_event_if_needed().
+    bool                               has_queue = false;
+    size_t                             queue     = 0;
+
+    void use_queue_order(const sycl::queue & q) {
+        has_queue = ggml_sycl_chain_same_queue_identity(q, &queue) != nullptr;
+    }
 
     // Retain the compute buffer itself, not a DIRECT alias of one of its suballocations.
     float * bind_compute(const ggml_tensor * t) {
@@ -119058,9 +119066,10 @@ struct ggml_sycl_q4_bindings {
         }
         const auto base  = buf->managed_handle.resolve(device);
         const auto view  = ggml_sycl_resolve_no_materialize(t, device);
-        const auto ready = [](const ggml_sycl::resolved_ptr & p) {
+        const auto ready = [&](const ggml_sycl::resolved_ptr & p) {
             return p && p.on_device && p.layout == GGML_LAYOUT_AOS && !p.retention &&
-                   (!p.has_ready_event || !ggml_sycl_should_add_dependency(p.ready_event));
+                   (!p.has_ready_event || ggml_sycl_ready_event_from_queue(p, has_queue ? &queue : nullptr) ||
+                    !ggml_sycl_should_add_dependency(p.ready_event));
         };
         if (!ready(base)) {
             return refuse("buffer base is not ready on the device (layout, retention or pending event)");
@@ -119629,7 +119638,8 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
     }
 
     g.bindings.device = dev;
-    float * input     = g.bindings.bind_compute(a);
+    g.bindings.use_queue_order(*ctx.stream());
+    float * input = g.bindings.bind_compute(a);
     if (!input) {
         return decline(ggml_sycl_q4_prompt_refusal("input not bindable", g.bindings.fail, a, input));
     }
@@ -119716,7 +119726,8 @@ static bool ggml_sycl_q4_prompt_plan_out(ggml_backend_sycl_context & ctx,
         return decline("not a G31 in-order queue with deterministic oneDNN, or the matmul does not match");
     }
     g.bindings.device = ctx.device;
-    float * input     = g.bindings.bind_compute(a);
+    g.bindings.use_queue_order(*ctx.stream());
+    float * input = g.bindings.bind_compute(a);
     if (!input) {
         return decline(ggml_sycl_q4_prompt_refusal("input not bindable", g.bindings.fail, a, input));
     }
