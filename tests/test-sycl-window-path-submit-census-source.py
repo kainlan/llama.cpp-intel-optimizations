@@ -359,6 +359,7 @@ ALLOW: dict[str, tuple[int, str]] = {
         (1, "the Xe2 Q4_K AOS conversion returns its event to dequantize_row_q4_K_sycl for "
             "dense_f16_record_conversion; a wrap task leaves it to avoid double counting the dense path"),
     "shortcut:convert.cpp:dequantize_block_sycl": (1, shortcut(DEQUANT)),
+    "shortcut:convert.cpp:dequantize_q8_0_soa_to_fp16_sg4": (1, shortcut(DEQUANT)),
     "shortcut:convert.cpp:dequantize_row_mxfp4_soa_to_fp16_rowmajor":
         (1, shortcut("an MXFP4 dequantize to f16; " + NO_MXFP4)),
     "shortcut:convert.cpp:dequantize_row_mxfp4_sycl": (1, shortcut("an MXFP4 dequantize to f16; " + NO_MXFP4)),
