@@ -192,6 +192,42 @@ static void check_decisions() {
     f.side_lo = base.half_lo + 64;
     check_reason("half scratch over group side", f, GGML_SYCL_NORM_ALIAS);
 
+    // The edges of the overlap test: one element (4 bytes) of overlap refuses, ranges that only touch are disjoint.
+    {
+        const uint64_t M    = uint64_t(ggml_sycl_norm_cols) * ggml_sycl_norm_rows * 4;
+        const uint64_t half = uint64_t(ggml_sycl_norm_cols) * ggml_sycl_norm_rows * 2;
+        f                   = base;
+        f.r.lo              = base.x.lo + M - 4;
+        check_reason("r overlaps the end of x by 4 bytes", f, GGML_SYCL_NORM_ALIAS);
+        f      = base;
+        f.r.lo = base.x.lo - M + 4;
+        check_reason("r overlaps the start of x by 4 bytes", f, GGML_SYCL_NORM_ALIAS);
+        f      = base;
+        f.r.lo = base.x.lo - M;
+        check_reason("r touches the start of x", f, GGML_SYCL_NORM_OK);
+        f        = base;
+        f.r.lo   = base.x.lo + M;
+        f.res.lo = f.r.lo + M;
+        check_reason("r touches the end of x", f, GGML_SYCL_NORM_OK);
+
+        f            = base;
+        f.half_bytes = half;
+        check_reason("half scratch exactly sized", f, GGML_SYCL_NORM_OK);
+        f.half_bytes = half - 1;
+        check_reason("half scratch short by 1 byte", f, GGML_SYCL_NORM_SCRATCH);
+        f.half_bytes = half - 2;
+        check_reason("half scratch short by 2 bytes", f, GGML_SYCL_NORM_SCRATCH);
+
+        f            = base;
+        f.half_bytes = half;
+        f.half_lo    = base.side_lo - half;
+        check_reason("half scratch touches the group scratch", f, GGML_SYCL_NORM_OK);
+        f.half_lo = base.side_lo - half + 64;
+        check_reason("half scratch overlaps the group scratch by 64", f, GGML_SYCL_NORM_ALIAS);
+        f.half_lo = base.side_lo + base.side_bytes - 64;
+        check_reason("half scratch overlaps the group scratch tail by 64", f, GGML_SYCL_NORM_ALIAS);
+    }
+
     f          = base;
     f.group_ok = false;
     check_reason("group would decline", f, GGML_SYCL_NORM_GROUP);
