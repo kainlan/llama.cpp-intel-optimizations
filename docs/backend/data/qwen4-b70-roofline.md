@@ -557,8 +557,9 @@ and replay off first, does not repeat that:
 | `GGML_SYCL_NO_SEG_GRAPH=1` | 4,287 | 1,957 | 2,053 | 1,005 | 45.2 |
 
 The prompt records no graph in any arm. The difference sits mostly in the four host-tier splits of each micro-batch and
-moves with the CPU expert compute, while other processes used 1 to 7 cores. A single prompt time on this host therefore
-carries about 500 ms of load noise in the default arm alone (4,500 to 5,270 ms over builds). Decode does need replay:
+moves with the CPU expert compute, while other processes used 1 to 7 cores. The replay-off arm alone took 4,340
+ms at `691572b2da` and 4,812 ms at `6b47c83032`; the only product change between them removes an opt-in that was off. So
+one prompt time on this host carries at least 470 ms of noise. Decode does need replay:
 35.9 ms per step against 45 to 60 without it. The default arm's logits are byte-identical to the accepted run.
 
 ## Matched baseline and ranked ceilings (A2, `llama.cpp-31oy`)
