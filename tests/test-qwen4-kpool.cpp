@@ -1,11 +1,18 @@
 // Host only. Exercise the real scheduler copy cut and, separately, run the arithmetic on CPU.
+#include "../ggml/src/ggml-impl.h"
 #include "../src/models/qwen4-kpool.h"
 #include "dummy-sched-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <string>
 #include <vector>
 
 static constexpr int width = 128;
@@ -135,6 +142,689 @@ static void check_math(int count, int members) {
     }
 }
 
+// A stand-in for the device: its own buffer type, so the scheduler must copy between it and the host, and it runs
+// the ops on the CPU kernels in order. Like the SYCL backend it declines an op that reads or writes a tensor of a host
+// buffer other than a compute buffer (a host tier cache), so that op goes to the CPU backend.
+struct sim_gpu {
+    ggml_backend_t                     exec         = nullptr;
+    ggml_backend_buffer_i              buffer_iface = {};
+    ggml_backend_device                device       = {};
+    ggml_backend                       backend      = {};
+    ggml_backend_buffer_type           buffer_type  = {};
+    ggml_backend_buffer_type           host_type    = {};  // a host buffer type of the same kind, for the CPU side
+    std::vector<ggml_backend_buffer_t> live;               // every buffer of both types
+    // A device runs its graphs when it is synchronized, not when they are submitted, so a reader that skips the
+    // synchronization sees the data of the previous step.
+    bool                               lazy = false;
+    bool                     zero_copy      = false;  // the device accepts the host buffer type, so no input is copied
+    std::vector<ggml_cgraph> pending;
+
+    void drain() {
+        for (ggml_cgraph & graph : pending) {
+            GGML_ASSERT(ggml_backend_graph_compute(exec, &graph) == GGML_STATUS_SUCCESS);
+        }
+        pending.clear();
+    }
+
+    static sim_gpu * of(void * ctx) { return (sim_gpu *) ctx; }
+
+    // Fill every compute buffer with noise: a result that reads memory its graph never wrote then changes with the seed.
+    size_t poisoned = 0;  // bytes the last call filled, the positive control of the noise runs
+
+    void poison(uint32_t seed) {
+        poisoned = 0;
+        for (ggml_backend_buffer_t b : live) {
+            if (ggml_backend_buffer_get_usage(b) != GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+                continue;
+            }
+            poisoned += b->size;
+            uint32_t   r = seed * 2654435761u + 1;
+            uint32_t * w = (uint32_t *) b->context;
+            for (size_t i = 0; i < b->size / 4; ++i) {
+                r    = r * 1664525u + 1013904223u;
+                w[i] = r;
+            }
+        }
+    }
+
+    static bool in_host_tier(const ggml_tensor * t) {
+        if (t == nullptr) {
+            return false;
+        }
+        ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+        return buf != nullptr && ggml_backend_buffer_is_host(buf) &&
+               ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_ANY;
+    }
+
+    static std::unique_ptr<sim_gpu> make() {
+        auto g  = std::make_unique<sim_gpu>();
+        g->exec = ggml_backend_cpu_init();
+        ggml_backend_cpu_set_n_threads(g->exec, 2);
+
+        g->buffer_iface.free_buffer = [](ggml_backend_buffer_t b) {
+            auto & live = of(b->buft->context)->live;
+            live.erase(std::remove(live.begin(), live.end(), b), live.end());
+            free(b->context);
+        };
+        g->buffer_iface.get_base = [](ggml_backend_buffer_t b) {
+            return b->context;
+        };
+        g->buffer_iface.set_tensor = [](ggml_backend_buffer_t, ggml_tensor * t, const void * d, size_t o, size_t n) {
+            memcpy((char *) t->data + o, d, n);
+        };
+        g->buffer_iface.get_tensor = [](ggml_backend_buffer_t, const ggml_tensor * t, void * d, size_t o, size_t n) {
+            memcpy(d, (const char *) t->data + o, n);
+        };
+        g->buffer_iface.clear = [](ggml_backend_buffer_t b, uint8_t v) {
+            memset(b->context, v, b->size);
+        };
+
+        g->device.context        = g.get();
+        g->device.iface.get_type = [](ggml_backend_dev_t) {
+            return GGML_BACKEND_DEVICE_TYPE_GPU;
+        };
+        g->device.iface.get_props = [](ggml_backend_dev_t, ggml_backend_dev_props * props) {
+            *props      = {};
+            props->type = GGML_BACKEND_DEVICE_TYPE_GPU;
+        };
+        g->device.iface.supports_buft = [](ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+            // like the SYCL backend, which reads and writes its host pinned buffers in place
+            return buft->context == dev->context &&
+                   (of(dev->context)->zero_copy || buft == &of(dev->context)->buffer_type);
+        };
+        g->device.iface.supports_op = [](ggml_backend_dev_t, const ggml_tensor * op) {
+            if (op->op == GGML_OP_CUSTOM || in_host_tier(op)) {
+                return false;
+            }
+            for (const ggml_tensor * src : op->src) {
+                if (in_host_tier(src)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        g->backend.context        = g.get();
+        g->backend.device         = &g->device;
+        g->backend.iface.get_name = [](ggml_backend_t) {
+            return "sim_gpu";
+        };
+        g->backend.iface.free = [](ggml_backend_t) {
+        };
+        g->backend.iface.graph_compute = [](ggml_backend_t b, ggml_cgraph * graph) {
+            sim_gpu * self = of(b->context);
+            if (self->lazy) {
+                self->pending.push_back(*graph);
+                return GGML_STATUS_SUCCESS;
+            }
+            return ggml_backend_graph_compute(self->exec, graph);
+        };
+        g->backend.iface.synchronize = [](ggml_backend_t b) {
+            of(b->context)->drain();
+        };
+
+        g->buffer_type.device         = &g->device;
+        g->buffer_type.context        = g.get();
+        g->buffer_type.iface.get_name = [](ggml_backend_buffer_type_t) {
+            return "sim_gpu_buffer";
+        };
+        g->buffer_type.iface.get_alignment = [](ggml_backend_buffer_type_t) {
+            return (size_t) 64;
+        };
+        g->buffer_type.iface.get_max_size = [](ggml_backend_buffer_type_t) {
+            return SIZE_MAX;
+        };
+        g->buffer_type.iface.is_host = [](ggml_backend_buffer_type_t) {
+            return false;
+        };
+        auto alloc = [](ggml_backend_buffer_type_t buft, size_t size) {
+            void * mem = aligned_alloc(64, (size + 63) / 64 * 64 + 64);
+            memset(mem, 0xA5, size);
+            ggml_backend_buffer_t buf = ggml_backend_buffer_init(buft, of(buft->context)->buffer_iface, mem, size);
+            of(buft->context)->live.push_back(buf);
+            return buf;
+        };
+        g->buffer_type.iface.alloc_buffer = alloc;
+
+        g->host_type                = g->buffer_type;
+        g->host_type.device         = ggml_backend_get_device(g->exec);
+        g->host_type.iface.get_name = [](ggml_backend_buffer_type_t) {
+            return "sim_host_buffer";
+        };
+        g->host_type.iface.is_host = [](ggml_backend_buffer_type_t) {
+            return true;
+        };
+        return g;
+    }
+
+    ~sim_gpu() { ggml_backend_free(exec); }
+};
+
+// the row list op of qwen4exp.cpp (qsa_top_k_rows), decode shape: one row per group
+static ggml_tensor * sim_top_k_rows(ggml_context * ctx,
+                                    ggml_tensor *  top_k,
+                                    ggml_tensor *  score,
+                                    ggml_tensor *  blocks,
+                                    ggml_tensor *  extra,
+                                    int64_t        n_kv,
+                                    int64_t        n_res,
+                                    ggml_type      type) {
+    ggml_tensor * args[] = { top_k, score, blocks, extra };
+    ggml_tensor * res    = ggml_custom_4d(ctx, type, n_res, top_k->ne[1], top_k->ne[2], top_k->ne[3], args, 4, nullptr,
+                                          GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
+    const int32_t params[2] = { (int32_t) n_kv, 1 };
+    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+    return res;
+}
+
+static uint32_t sim_rand(uint32_t & state) {
+    state = state * 1664525u + 1013904223u;
+    return state >> 8;
+}
+
+static uint64_t sim_hash(uint64_t h, const void * data, size_t n) {
+    const uint8_t * p = (const uint8_t *) data;
+    for (size_t i = 0; i < n; ++i) {
+        h = (h ^ p[i]) * 1099511628211ull;
+    }
+    return h;
+}
+
+// One QSA layer of Qwen4Exp on a host tier K cache, as build_qsa_sel builds it: the raw key write, the pooling of the
+// new blocks, the scatter of the pooled keys and the gather of all of them for the score. Per decode step the graph
+// is rebuilt only when the padded pool count or n_kv changes, like llm_graph_input_kpool::can_reuse.
+struct sim_step {
+    int64_t p;       // position of the decoded token
+    int64_t n_pool;  // padded pool count of the graph
+    int64_t n_kv;
+};
+
+struct sim_result {
+    std::vector<uint64_t>    out;    // per step, a hash of the scores
+    std::vector<uint64_t>    cache;  // per step, a hash of the whole K cache of every layer
+    std::vector<int>         replans;
+    std::vector<int>         rebuilt;
+    std::vector<int64_t>     live_cells;  // per step, the cells the row list of layer 0 attends to
+    std::vector<std::string> placement;  // per step, the executor of the pooling chain of layer 0, only when rebuilt
+};
+
+static int64_t sim_pad(int64_t n, int64_t m) {
+    return (n + m - 1) / m * m;
+}
+
+static sim_result run_decode(bool     pack,
+                             int64_t  first_step,
+                             int64_t  last_step,
+                             int      n_layer,
+                             uint32_t poison    = 0,
+                             bool     lazy      = false,
+                             bool     zero_copy = false,
+                             bool     probe     = false) {
+    constexpr int64_t n_cells     = 2304;
+    constexpr int64_t n_embd      = 64;
+    constexpr int64_t kpool       = 4;
+    constexpr int64_t p0          = 1765;  // the last token of the prompt
+    constexpr int64_t n_idx_h     = 4;
+    constexpr int64_t dk          = 64;    // attention head size, n_head query heads over n_head_kv key heads
+    constexpr int64_t n_head      = 4;
+    constexpr int64_t n_head_kv   = 2;
+    constexpr int64_t top_k_pools = 2048 / kpool;  // indexer_top_k of the model
+
+    auto gpu           = sim_gpu::make();
+    gpu->lazy          = lazy;
+    gpu->zero_copy     = zero_copy;
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(cpu, 2);
+    ggml_backend_t             backends[] = { &gpu->backend, cpu };
+    ggml_backend_buffer_type_t types[]    = { &gpu->buffer_type, &gpu->host_type };
+    ggml_backend_sched_ptr     sched(ggml_backend_sched_new(backends, types, 2, 4096, false, false));
+    int                        replans = 0;
+    ggml_backend_sched_set_realloc_callback(
+        sched.get(), [](ggml_backend_sched_t, ggml_cgraph *, bool, bool, void * p) { ++*static_cast<int *>(p); },
+        &replans);
+
+    // persistent state: the K caches on the host, the weights on the device
+    ggml_context_ptr           state_ctx(ggml_init({ 1 << 20, nullptr, true }));
+    std::vector<ggml_tensor *> kc(n_layer), kk(n_layer), kv(n_layer);
+    for (int l = 0; l < n_layer; ++l) {
+        kc[l] = ggml_new_tensor_2d(state_ctx.get(), GGML_TYPE_F16, 2 * width, n_cells);
+        kk[l] = ggml_new_tensor_2d(state_ctx.get(), GGML_TYPE_F16, dk * n_head_kv, n_cells);
+        kv[l] = ggml_new_tensor_2d(state_ctx.get(), GGML_TYPE_F16, dk * n_head_kv, n_cells);
+    }
+    ggml_backend_buffer_ptr cache_buf(ggml_backend_alloc_ctx_tensors_from_buft(state_ctx.get(), &gpu->host_type));
+    (void) cache_buf;
+    // the weights go to the device buffer, the caches stay in the host one
+    ggml_context_ptr           wctx(ggml_init({ 1 << 20, nullptr, true }));
+    std::vector<ggml_tensor *> wk2(n_layer), wn2(n_layer);
+    for (int l = 0; l < n_layer; ++l) {
+        wk2[l] = ggml_new_tensor_2d(wctx.get(), GGML_TYPE_F32, n_embd, width);
+        wn2[l] = ggml_new_tensor_1d(wctx.get(), GGML_TYPE_F32, width);
+    }
+    ggml_backend_buffer_ptr weight_buf(ggml_backend_alloc_ctx_tensors_from_buft(wctx.get(), &gpu->buffer_type));
+    ggml_backend_buffer_set_usage(weight_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    uint32_t rng = 12345;
+    for (int l = 0; l < n_layer; ++l) {
+        std::vector<float> w(n_embd * width), n(width);
+        for (auto & v : w) {
+            v = ((int) (sim_rand(rng) % 2001) - 1000) / 8000.0f;
+        }
+        for (auto & v : n) {
+            v = 0.5f + (sim_rand(rng) % 1000) / 1000.0f;
+        }
+        ggml_backend_tensor_set(wk2[l], w.data(), 0, ggml_nbytes(wk2[l]));
+        ggml_backend_tensor_set(wn2[l], n.data(), 0, ggml_nbytes(wn2[l]));
+
+        // the prompt: raw keys of every token, pooled keys in the rep rows of the complete pools
+        std::vector<ggml_fp16_t> cache(2 * width * n_cells, ggml_fp32_to_fp16(0.0f));
+        for (int64_t c = 0; c <= p0; ++c) {
+            for (int j = 0; j < 2 * width; ++j) {
+                if (j < width || (c % kpool == kpool - 1 && c / kpool < (p0 + 1) / kpool)) {
+                    cache[2 * width * c + j] = ggml_fp32_to_fp16(((int) (sim_rand(rng) % 2001) - 1000) / 500.0f);
+                }
+            }
+        }
+        ggml_backend_tensor_set(kc[l], cache.data(), 0, ggml_nbytes(kc[l]));
+        std::vector<ggml_fp16_t> att(dk * n_head_kv * n_cells, ggml_fp32_to_fp16(0.0f));
+        for (int64_t c = 0; c <= p0; ++c) {
+            for (int j = 0; j < dk * n_head_kv; ++j) {
+                att[dk * n_head_kv * c + j] = ggml_fp32_to_fp16(((int) (sim_rand(rng) % 2001) - 1000) / 700.0f);
+            }
+        }
+        ggml_backend_tensor_set(kk[l], att.data(), 0, ggml_nbytes(kk[l]));
+        for (auto & v : att) {
+            v = ggml_fp32_to_fp16(((int) (sim_rand(rng) % 2001) - 1000) / 700.0f);
+        }
+        ggml_backend_tensor_set(kv[l], att.data(), 0, ggml_nbytes(kv[l]));
+    }
+
+    auto build = [&](ggml_context * ctx, ggml_cgraph * graph, int64_t n_pool, int64_t n_new, int64_t n_kv, bool decode,
+                     std::vector<ggml_tensor *> & in, std::vector<ggml_tensor *> & chain,
+                     std::vector<ggml_tensor *> & outs) {
+        (void) decode;
+        auto * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
+        auto * q     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, n_idx_h, 1);
+        auto * pmask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_pool, 1);
+        auto * pidx  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool);
+        auto * tidx  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool - 1, 1);
+        auto * aq    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dk, 1, n_head, 1);
+        auto * ak    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dk * n_head_kv, 1);
+        auto * av    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dk * n_head_kv, 1);
+        auto * k_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+        auto * nidx  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_new);
+        auto * nrep  = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_new);
+        auto * npos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_new);
+        auto * cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        auto * mask  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_kv);
+        for (auto * t : { cur, q, k_idx, nidx, nrep, npos, cells, mask, pmask, pidx, tidx, aq, ak, av }) {
+            ggml_set_input(t);
+            ggml_build_forward_expand(graph, t);
+        }
+        auto * flat = ggml_reshape_1d(ctx, nidx, kpool * n_new);
+        in          = { cur, q, k_idx, nidx, nrep, npos, cells, mask, pmask, pidx, tidx, aq, ak, av };
+        for (int l = 0; l < n_layer; ++l) {
+            auto * k_raw  = ggml_mul_mat(ctx, wk2[l], cur);
+            auto * pzero  = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, width, 1), 0.0f);
+            auto * packed = ggml_concat(ctx, k_raw, pzero, 0);
+            ggml_build_forward_expand(graph, ggml_set_rows(ctx, kc[l], packed, k_idx));
+
+            auto * key_gate = ggml_view_2d(ctx, kc[l], width, n_cells, kc[l]->nb[1], 0);
+            auto * pooled_v = ggml_view_2d(ctx, kc[l], width, n_cells, kc[l]->nb[1], ggml_row_size(kc[l]->type, width));
+            auto * rows     = ggml_get_rows(ctx, key_gate, flat);
+            if (probe && !pack) {
+                if (ggml_tensor * copy = qwen4_kpool_probe_copy(ctx, rows, kpool)) {
+                    ggml_build_forward_expand(graph, copy);
+                }
+            }
+            auto * mean     = qwen4_kpool_mean(ctx, rows, kpool, pack);
+            auto * normed   = ggml_mul(ctx, ggml_rms_norm(ctx, mean, 1e-6f), wn2[l]);
+            auto * rot      = ggml_reshape_3d(ctx, normed, width, 1, n_new);
+            rot = ggml_rope_ext(ctx, rot, npos, nullptr, width, GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f,
+                                0.0f, 0.0f);
+            auto * pooled_new = ggml_reshape_2d(ctx, rot, width, n_new);
+            auto * scatter    = ggml_set_rows(ctx, pooled_v, pooled_new, nrep);
+            ggml_build_forward_expand(graph, scatter);
+            auto *        gathered = ggml_get_rows(ctx, pooled_v, cells);
+            auto *        pooled3  = ggml_reshape_3d(ctx, gathered, width, 1, n_pool);
+            auto *        weights  = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_idx_h, 1), 0.0883883f);
+            auto *        score    = ggml_lightning_indexer(ctx, q, pooled3, weights, pmask);
+            const int64_t n_top    = std::min<int64_t>(n_pool, top_k_pools);
+            auto *        top      = ggml_top_k(ctx, score, n_top);
+            const int64_t n_sel    = kpool * n_top + (kpool - 1);
+            auto *        lists = sim_top_k_rows(ctx, top, score, pidx, tidx, n_kv, sim_pad(n_sel, 256), GGML_TYPE_I32);
+            auto *        masks = sim_top_k_rows(ctx, top, score, pidx, tidx, n_kv, sim_pad(n_sel, 256), GGML_TYPE_F16);
+            // the attention over the listed cells of the host tier K and V, as build_attn_qsa does at decode
+            ggml_build_forward_expand(graph, ggml_set_rows(ctx, kk[l], ak, k_idx));
+            ggml_build_forward_expand(graph, ggml_set_rows(ctx, kv[l], av, k_idx));
+            auto * k3 =
+                ggml_view_3d(ctx, kk[l], dk, n_cells, n_head_kv, kk[l]->nb[1], dk * ggml_element_size(kk[l]), 0);
+            auto * v3 =
+                ggml_view_3d(ctx, kv[l], dk, n_cells, n_head_kv, kv[l]->nb[1], dk * ggml_element_size(kv[l]), 0);
+            auto * fa = ggml_flash_attn_ext_rows(ctx, aq, k3, v3, ggml_reshape_4d(ctx, masks, masks->ne[0], 1, 1, 1),
+                                                 ggml_reshape_2d(ctx, lists, lists->ne[0], 1), 0.125f, 0.0f, 0.0f);
+            ggml_prec_set_acc(fa, GGML_PREC_F32);
+            auto * guard = ggml_sum(ctx, mask);
+            auto * out   = ggml_add(ctx, ggml_sum_rows(ctx, score), guard);
+            for (auto * t : { out, lists, masks, fa }) {
+                ggml_set_output(t);
+                ggml_build_forward_expand(graph, t);
+                outs.push_back(t);
+            }
+            if (l == 0) {
+                chain = { rows, mean, normed, rot, scatter, gathered, score, top, lists };
+            }
+        }
+    };
+
+    // the reserve at the worst case, many more pools than any decode step touches
+    {
+        ggml_context_ptr           ctx(ggml_init({ 64 << 20, nullptr, true }));
+        auto *                     graph = ggml_new_graph_custom(ctx.get(), 4096, false);
+        std::vector<ggml_tensor *> in, chain, outs;
+        build(ctx.get(), graph, 576, 560, n_cells, false, in, chain, outs);
+        GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+    }
+    replans = 0;
+
+    sim_result                 res;
+    ggml_context_ptr           ctx;
+    ggml_cgraph *              graph = nullptr;
+    std::vector<ggml_tensor *> in, chain, outs;
+    int64_t                    cur_n_pool = -1, cur_n_kv = -1;
+    for (int64_t s = first_step; s <= last_step; ++s) {
+        const int64_t p       = p0 + s;
+        const int64_t n_real  = (p + 1) / kpool;
+        const int64_t n_pool  = std::max<int64_t>(64, sim_pad(n_real + 1, 64));
+        const int64_t n_kv    = sim_pad(p + 1, 256);
+        const bool    done    = (p + 1) % kpool == 0;
+        bool          rebuilt = false;
+        if (graph == nullptr || n_pool != cur_n_pool || n_kv != cur_n_kv) {
+            ggml_backend_sched_reset(sched.get());
+            in.clear();
+            chain.clear();
+            outs.clear();
+            ctx.reset(ggml_init({ 64 << 20, nullptr, true }));
+            graph = ggml_new_graph_custom(ctx.get(), 4096, false);
+            build(ctx.get(), graph, n_pool, 1, n_kv, true, in, chain, outs);
+            GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+            cur_n_pool = n_pool;
+            cur_n_kv   = n_kv;
+            rebuilt    = true;
+        }
+        if (poison != 0) {
+            gpu->poison(poison + (uint32_t) s);
+            GGML_ASSERT(gpu->poisoned > 0);
+        }
+        // inputs
+        std::vector<float> cur(n_embd), q(width * n_idx_h);
+        uint32_t           r = 777 + (uint32_t) s;
+        for (auto & v : cur) {
+            v = ((int) (sim_rand(r) % 2001) - 1000) / 500.0f;
+        }
+        for (auto & v : q) {
+            v = ((int) (sim_rand(r) % 2001) - 1000) / 500.0f;
+        }
+        const int64_t k_idx = p;
+        // a completed pool re-pools its own members, else one padded entry re-pools a cell that is not a rep
+        int32_t       nidx[kpool];
+        int64_t       nrep;
+        int32_t       npos;
+        if (done) {
+            const int64_t j = n_real - 1;
+            for (int k = 0; k < kpool; ++k) {
+                nidx[k] = (int32_t) (kpool * j + k);
+            }
+            nrep = kpool * j + kpool - 1;
+            npos = (int32_t) (kpool * j);
+        } else {
+            for (int k = 0; k < kpool; ++k) {
+                nidx[k] = 0;
+            }
+            nrep = 0;
+            npos = 0;
+        }
+        std::vector<int32_t> cells(n_pool);
+        for (int64_t i = 0; i < n_pool; ++i) {
+            cells[i] = i < n_real ? (int32_t) (kpool * i + kpool - 1) : (int32_t) p;
+        }
+        std::vector<float>       mask(n_kv, 1.0f);
+        // the pool mask: a pool is visible when it is complete, the member cells of each pool, the tail cells
+        std::vector<ggml_fp16_t> pmask(n_pool);
+        std::vector<int32_t>     pidx(kpool * n_pool);
+        for (int64_t i = 0; i < n_pool; ++i) {
+            pmask[i] = ggml_fp32_to_fp16(i < n_real ? 0.0f : -INFINITY);
+            for (int64_t k = 0; k < kpool; ++k) {
+                pidx[kpool * i + k] = i < n_real ? (int32_t) (kpool * i + k) : (int32_t) n_kv;
+            }
+        }
+        int32_t tidx[kpool - 1];
+        for (int64_t k = 0; k < kpool - 1; ++k) {
+            const int64_t cell = kpool * n_real + k;
+            tidx[k]            = cell <= p ? (int32_t) cell : (int32_t) n_kv;
+        }
+        ggml_backend_tensor_set(in[0], cur.data(), 0, ggml_nbytes(in[0]));
+        ggml_backend_tensor_set(in[1], q.data(), 0, ggml_nbytes(in[1]));
+        ggml_backend_tensor_set(in[2], &k_idx, 0, sizeof(k_idx));
+        ggml_backend_tensor_set(in[3], nidx, 0, sizeof(nidx));
+        ggml_backend_tensor_set(in[4], &nrep, 0, sizeof(nrep));
+        ggml_backend_tensor_set(in[5], &npos, 0, sizeof(npos));
+        ggml_backend_tensor_set(in[6], cells.data(), 0, ggml_nbytes(in[6]));
+        ggml_backend_tensor_set(in[7], mask.data(), 0, ggml_nbytes(in[7]));
+        ggml_backend_tensor_set(in[8], pmask.data(), 0, ggml_nbytes(in[8]));
+        ggml_backend_tensor_set(in[9], pidx.data(), 0, ggml_nbytes(in[9]));
+        ggml_backend_tensor_set(in[10], tidx, 0, sizeof(tidx));
+        std::vector<float> aq(dk * n_head), ak(dk * n_head_kv), av(dk * n_head_kv);
+        for (auto & v : aq) {
+            v = ((int) (sim_rand(r) % 2001) - 1000) / 400.0f;
+        }
+        for (auto & v : ak) {
+            v = ((int) (sim_rand(r) % 2001) - 1000) / 700.0f;
+        }
+        for (auto & v : av) {
+            v = ((int) (sim_rand(r) % 2001) - 1000) / 700.0f;
+        }
+        ggml_backend_tensor_set(in[11], aq.data(), 0, ggml_nbytes(in[11]));
+        ggml_backend_tensor_set(in[12], ak.data(), 0, ggml_nbytes(in[12]));
+        ggml_backend_tensor_set(in[13], av.data(), 0, ggml_nbytes(in[13]));
+
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
+
+        uint64_t h = 1469598103934665603ull;
+        for (auto * out : outs) {
+            std::vector<uint8_t> bytes(ggml_nbytes(out));
+            ggml_backend_tensor_get(out, bytes.data(), 0, bytes.size());
+            h = sim_hash(h, bytes.data(), bytes.size());
+        }
+        res.out.push_back(h);
+        {
+            // outs holds the score sum, the row list, its mask and the attention output of each layer
+            ggml_tensor *        lists = outs[1];
+            std::vector<int32_t> cells_attended(ggml_nelements(lists));
+            ggml_backend_tensor_get(lists, cells_attended.data(), 0, ggml_nbytes(lists));
+            res.live_cells.push_back(
+                std::count_if(cells_attended.begin(), cells_attended.end(), [](int32_t c) { return c >= 0; }));
+        }
+        uint64_t hc = 1469598103934665603ull;
+        for (int l = 0; l < n_layer; ++l) {
+            for (ggml_tensor * t : { kc[l], kk[l], kv[l] }) {
+                std::vector<uint8_t> bytes(ggml_nbytes(t));
+                ggml_backend_tensor_get(t, bytes.data(), 0, bytes.size());
+                hc = sim_hash(hc, bytes.data(), bytes.size());
+            }
+        }
+        res.cache.push_back(hc);
+        res.replans.push_back(replans);
+        res.rebuilt.push_back(rebuilt);
+        std::string where;
+        if (rebuilt) {
+            for (auto * t : chain) {
+                auto * b = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                where += std::string(ggml_op_name(t->op)) + (b == backends[0] ? ":gpu " : ":cpu ");
+            }
+        }
+        res.placement.push_back(where);
+    }
+    ggml_backend_free(cpu);
+    return res;
+}
+
+// Once the indexer keeps every complete pool, the value of a pooled key decides nothing: a NaN key scores 0 (the ReLU
+// of lightning_indexer drops it), so its pool stays in the row list. Only the mask drops a pool. A pooled key of any
+// value, written or not, then cannot change the logits of a step on this indexer, which is the CPU one on the host tier
+// layers of the Qwen4 run: the logits of the packed run changed through something else the re-plan moved.
+static void check_pooled_key_value_decides_nothing() {
+    constexpr int    n_pool = 8, members = 4;
+    ggml_context_ptr ctx(ggml_init({ 16 << 20, nullptr, false }));
+    auto *           graph  = ggml_new_graph_custom(ctx.get(), 64, false);
+    auto *           q      = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, width, 4, 1);
+    auto *           pooled = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, width, 1, n_pool);
+    auto *           w      = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 1);
+    auto *           mask   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, n_pool, 1);
+    auto *           blocks = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, members, n_pool);
+    auto *           extra  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, members - 1, 1);
+    auto *           score  = ggml_lightning_indexer(ctx.get(), q, pooled, w, mask);
+    auto *           top    = ggml_top_k(ctx.get(), score, n_pool);
+    auto * lists = sim_top_k_rows(ctx.get(), top, score, blocks, extra, members * n_pool + 8, 64, GGML_TYPE_I32);
+    ggml_build_forward_expand(graph, lists);
+    for (int variant = 0; variant < 3; ++variant) {  // plain keys, a NaN key, a huge key
+        for (int64_t i = 0; i < ggml_nelements(q); ++i) {
+            static_cast<float *>(q->data)[i] = 0.25f + 0.01f * (i % 7);
+        }
+        for (int64_t i = 0; i < ggml_nelements(pooled); ++i) {
+            static_cast<float *>(pooled->data)[i] = 0.5f + 0.001f * (i % 11);
+        }
+        for (int j = 0; j < width; ++j) {
+            static_cast<float *>(pooled->data)[width * 3 + j] = variant == 1 ? std::nanf("") :
+                                                                variant == 2 ? 3e38f :
+                                                                               0.5f;
+        }
+        for (int i = 0; i < 4; ++i) {
+            static_cast<float *>(w->data)[i] = 0.1f;
+        }
+        for (int i = 0; i < n_pool; ++i) {
+            static_cast<ggml_fp16_t *>(mask->data)[i] = ggml_fp32_to_fp16(i < 7 ? 0.0f : -INFINITY);
+        }
+        for (int i = 0; i < members * n_pool; ++i) {
+            static_cast<int32_t *>(blocks->data)[i] = i;
+        }
+        for (int i = 0; i < members - 1; ++i) {
+            static_cast<int32_t *>(extra->data)[i] = members * n_pool + i;
+        }
+        GGML_ASSERT(ggml_graph_compute_with_ctx(ctx.get(), graph, 2) == GGML_STATUS_SUCCESS);
+        int live = 0;
+        for (int i = 0; i < 64; ++i) {
+            live += static_cast<int32_t *>(lists->data)[i] >= 0;
+        }
+        GGML_ASSERT(live == members * 7 + members - 1);  // 7 visible pools and the tail, whatever pool 3 holds
+    }
+}
+
+// Positive control of the noise runs: a graph that reads an input nobody set must change with the noise, else the
+// runs above prove nothing.
+static void check_noise_control() {
+    auto                       gpu        = sim_gpu::make();
+    ggml_backend_t             cpu        = ggml_backend_cpu_init();
+    ggml_backend_t             backends[] = { &gpu->backend, cpu };
+    ggml_backend_buffer_type_t types[]    = { &gpu->buffer_type, &gpu->host_type };
+    ggml_backend_sched_ptr     sched(ggml_backend_sched_new(backends, types, 2, 64, false, false));
+    ggml_context_ptr           ctx(ggml_init({ 1 << 20, nullptr, true }));
+    auto *                     graph = ggml_new_graph_custom(ctx.get(), 64, false);
+    auto *                     x     = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 64);
+    ggml_set_input(x);
+    auto * y = ggml_scale(ctx.get(), x, 1.0f);
+    ggml_set_output(y);
+    ggml_build_forward_expand(graph, y);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    std::vector<float> a(64), b(64);
+    for (uint32_t seed : { 1u, 2u }) {
+        gpu->poison(seed);
+        GGML_ASSERT(gpu->poisoned > 0);
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), graph) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(y, seed == 1 ? a.data() : b.data(), 0, ggml_nbytes(y));
+    }
+    GGML_ASSERT(memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0);
+    ggml_backend_free(cpu);
+}
+
+static void check_decode_growth(int n_layer) {
+    // 1,766 prompt tokens, then decode steps 1..40: the pool count pads from 448 to 512 at the 26th step (1,792
+    // tokens) and pools complete at steps 2, 6, ... 22, 26, 30, 34, 38
+    const auto off = run_decode(false, 1, 40, n_layer);
+    const auto on  = run_decode(true, 1, 40, n_layer);
+    int        bad = 0;
+    for (size_t i = 0; i < off.out.size(); ++i) {
+        const bool same = off.out[i] == on.out[i] && off.cache[i] == on.cache[i];
+        if (!same || off.rebuilt[i] || on.rebuilt[i]) {
+            std::fprintf(
+                stderr,
+                "step %2zu rebuilt off=%d on=%d replans off=%d on=%d  scores %s  cache %s\n    off: %s\n    on:  %s\n",
+                i + 1, off.rebuilt[i], on.rebuilt[i], off.replans[i], on.replans[i],
+                off.out[i] == on.out[i] ? "same" : "DIFFER", off.cache[i] == on.cache[i] ? "same" : "DIFFER",
+                off.placement[i].c_str(), on.placement[i].c_str());
+        }
+        bad += !same;
+    }
+    GGML_ASSERT(bad == 0 && "packing changed the bytes of a decode step");
+
+    // Past 1,024 tokens the indexer keeps every complete pool (indexer_top_k 2,048 is 512 pools), so each step attends
+    // to every cell, and a pooled key only decides whether its pool is kept (a score that is NaN or -inf drops it).
+    // A pooled key of no importance in value but a dropped pool changes the logits, which is the effect to look for.
+    for (size_t i = 0; i < off.live_cells.size(); ++i) {
+        GGML_ASSERT(off.live_cells[i] == 1766 + (int64_t) i + 1 && on.live_cells[i] == off.live_cells[i]);
+    }
+
+    // The unpacked graph is the one the reserve planned: it never re-plans. The packed graph has CONT nodes the reserve
+    // lacks, so it re-plans on its first decode graph and again when the pool count or n_kv grow its tensors. These are
+    // the re-plans that move every tensor of the decode graph on the device, see docs/backend/data/qwen4-b70-roofline.md.
+    for (size_t i = 0; i < off.out.size(); ++i) {
+        GGML_ASSERT(off.replans[i] == 0);
+        const int before = i ? on.replans[i - 1] : 0;
+        GGML_ASSERT(on.replans[i] == before || on.rebuilt[i]);
+    }
+    GGML_ASSERT(on.replans[0] == 1 && on.replans[25] == 2 && on.replans[26] == 3 && on.replans.back() == 3);
+
+    // The probe (LLAMA_QWEN4_PACK_KPOOL=2): the plain reduction beside the dense copy that nothing reads. It re-plans
+    // exactly like the packed graph, and its bytes are the plain ones: a device run of it tells a layout sensitivity
+    // of the device from a defect of the packed arithmetic.
+    const auto probe = run_decode(false, 1, 40, n_layer, 0, false, false, true);
+    for (size_t i = 0; i < off.out.size(); ++i) {
+        GGML_ASSERT(probe.replans[i] == on.replans[i]);
+        GGML_ASSERT(probe.out[i] == off.out[i] && probe.cache[i] == off.cache[i]);
+    }
+
+    // the same with the compute buffers filled with noise before every step: a step that reads memory its graph did
+    // not write changes with the noise
+    for (bool pack : { false, true }) {
+        for (uint32_t seed : { 1u, 2u }) {
+            const auto noisy = run_decode(pack, 1, 40, n_layer, seed);
+            for (size_t i = 0; i < off.out.size(); ++i) {
+                if (noisy.out[i] != off.out[i] || noisy.cache[i] != off.cache[i]) {
+                    std::fprintf(stderr, "pack=%d noise=%u step %zu: scores %s cache %s\n", pack, seed, i + 1,
+                                 noisy.out[i] == off.out[i] ? "same" : "DIFFER",
+                                 noisy.cache[i] == off.cache[i] ? "same" : "DIFFER");
+                    ++bad;
+                }
+            }
+        }
+    }
+    GGML_ASSERT(bad == 0 && "a decode step reads memory its graph did not write");
+
+    for (bool zero_copy : { false, true }) {
+        for (bool pack : { false, true }) {
+            const auto lazy = run_decode(pack, 1, 40, n_layer, 0, true, zero_copy);
+            for (size_t i = 0; i < off.out.size(); ++i) {
+                if (lazy.out[i] != off.out[i] || lazy.cache[i] != off.cache[i]) {
+                    std::fprintf(stderr, "zero_copy=%d pack=%d lazy device step %zu: scores %s cache %s\n", zero_copy,
+                                 pack, i + 1, lazy.out[i] == off.out[i] ? "same" : "DIFFER",
+                                 lazy.cache[i] == off.cache[i] ? "same" : "DIFFER");
+                    ++bad;
+                }
+            }
+        }
+    }
+    GGML_ASSERT(bad == 0 && "a decode step reads a device result before the device ran it");
+}
+
 int main() {
     for (bool pack : { false, true }) {
         check_split(pack, true, false);
@@ -149,5 +839,8 @@ int main() {
     check_layout(GGML_TYPE_F32, width, 2, false);
     check_layout(GGML_TYPE_F16, width, 4, false);
     check_math(58, 2);
+    check_pooled_key_value_decides_nothing();
+    check_noise_control();
+    check_decode_growth(3);
     return 0;
 }
