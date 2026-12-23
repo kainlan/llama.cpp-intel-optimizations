@@ -617,4 +617,6 @@ def test_transaction_mutants():
 if __name__ == "__main__":
     import sys
 
-    sys.exit(importlib.import_module("pytest").main([__file__, "-q"]))
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-q"]))

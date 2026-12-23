@@ -41279,28 +41279,31 @@ static const ggml_sycl::moe_stream_q8_pct_list & ggml_sycl_moe_q8_split_list() {
 }
 
 // The one place a layer-batch's GPU row percent is chosen. Every op of the layer-batch (gate, up, down) asks with the
-// same (device, layer, graph_seq) and gets the same answer; the result is kept on the op and read by the admission and
-// by the executor.
-static unsigned ggml_sycl_moe_q8_split_pct(int device, int layer, uint64_t graph_seq, uint64_t * batch) {
+// same (context, layer, graph_seq) and gets the same answer; the result is kept on the op and read by the admission and
+// by the executor. graph_seq is the context's own count, so two contexts on one device rotate apart.
+static unsigned ggml_sycl_moe_q8_split_pct(const ggml_backend_sycl_context & ctx,
+                                           int                               layer,
+                                           uint64_t                          graph_seq,
+                                           uint64_t *                        batch) {
     const auto & list = ggml_sycl_moe_q8_split_list();
     *batch            = 0;
     if (list.pct.empty()) {
         return ggml_sycl::MOE_STREAM_Q8_GPU_PCT;
     }
-    static std::mutex                                            m;
-    static std::map<int, ggml_sycl::moe_stream_q8_batch_counter> counters;
-    std::lock_guard<std::mutex>                                  lock(m);
-    *batch = counters[device].of(layer, graph_seq);
+    static std::mutex                                                     m;
+    static std::map<const void *, ggml_sycl::moe_stream_q8_batch_counter> counters;
+    std::lock_guard<std::mutex>                                           lock(m);
+    *batch = counters[&ctx].of(layer, graph_seq);
     return ggml_sycl::moe_stream_q8_pct_for(list, layer, *batch);
 }
 
-// One line per (device, layer, graph_seq): true the first time it is asked.
-static bool ggml_sycl_moe_q8_split_first_report(int device, int layer, uint64_t graph_seq) {
-    static std::mutex                              m;
-    static std::map<std::pair<int, int>, uint64_t> last;
-    std::lock_guard<std::mutex>                    lock(m);
-    const auto                                     key = std::make_pair(device, layer);
-    const auto                                     it  = last.find(key);
+// One line per (context, layer, graph_seq): true the first time it is asked.
+static bool ggml_sycl_moe_q8_split_first_report(const ggml_backend_sycl_context & ctx, int layer, uint64_t graph_seq) {
+    static std::mutex                                       m;
+    static std::map<std::pair<const void *, int>, uint64_t> last;
+    std::lock_guard<std::mutex>                             lock(m);
+    const std::pair<const void *, int>                      key(&ctx, layer);
+    const auto                                              it = last.find(key);
     if (it != last.end() && it->second == graph_seq) {
         return false;
     }
@@ -41359,7 +41362,7 @@ static bool ggml_sycl_moe_stream_prepare(ggml_backend_sycl_context & ctx,
         call.op.late_plan = call.plan;
     }
     if (call.op.q8_hybrid) {
-        call.op.q8_pct = ggml_sycl_moe_q8_split_pct(ctx.device, call.layer, call.op.graph_seq, &call.op.q8_batch);
+        call.op.q8_pct = ggml_sycl_moe_q8_split_pct(ctx, call.layer, call.op.graph_seq, &call.op.q8_batch);
     }
     ggml_sycl_moe_stream_set_window(call.op, ctx.device);
     if (call.op.log->trace >= 1) {
@@ -96058,7 +96061,8 @@ struct moe_decode_census_guard {
         e.graph_disabled   = ctx.moe_graphs_disabled_once;
         if (std::uncaught_exceptions() != uncaught) {
             e.path = ggml_sycl::MOE_DECODE_CENSUS_EXCEPTION;
-        } else if (e.path == ggml_sycl::MOE_DECODE_CENSUS_UNCLASSIFIED && g_mmid_direct_reentry.requested == dst) {
+        } else if (g_mmid_direct_reentry.requested == dst) {
+            // Asked for from the main body, after that body marked the entry RETAINED.
             e.path = ggml_sycl::MOE_DECODE_CENSUS_REENTRY_DEFERRED;
         }
         bool print_periodic = false;
@@ -105475,7 +105479,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         pp_window_misses, stream_call.op.n_tokens);
                 }
                 if (!ggml_sycl_moe_q8_split_list().pct.empty() &&
-                    ggml_sycl_moe_q8_split_first_report(ctx.device, stream_call.layer, stream_call.op.graph_seq)) {
+                    ggml_sycl_moe_q8_split_first_report(ctx, stream_call.layer, stream_call.op.graph_seq)) {
                     char line[256];
                     ggml_sycl::moe_stream_q8_split_line(line, sizeof(line), stream_call.layer, stream_call.op.q8_batch,
                                                         stream_call.op.graph_seq, stream_call.op.n_tokens,

@@ -2808,6 +2808,18 @@ if (NOT WIN32)
         TIMEOUT 120
     )
 
+    # The Q4R transfer join (scripts/sycl-q4r-copy.py) on synthetic graphs: no device, model or archive.
+    llama_test_cmd(
+        ${LLAMA_PYTHON3}
+        NAME test-sycl-q4r-copy
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-q4r-copy.py
+    )
+    set_tests_properties(test-sycl-q4r-copy PROPERTIES
+        LABELS "sycl;profiling;tdd;python"
+        TIMEOUT 120
+    )
+
     # Gate for sycl-qwen4exp-vehicle-rewrite.py, which writes the census vehicle
     # whose tensor types and layouts the census cannot see. Standard-library Python
     # that runs the script through its /usr/bin/python3 shebang (this host's

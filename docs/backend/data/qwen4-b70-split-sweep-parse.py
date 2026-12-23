@@ -12,7 +12,8 @@ q4r-ple-8d264ae8b0/ple-replay it is within 0.43 ms of the gate-to-gate wall of t
 layer-batches (median difference 0.0003 ms).
 Refuses (exit 1, reason on stderr): a malformed or duplicate line, a pct that is not
 list[(layer + batch) % n], admission and executor disagreeing below 512 tokens, a
-layer-batch missing from --layers x --batches, and a split line with no index line or no time stamps.
+layer-batch missing from --layers x --batches, two batches in one micro-batch (unless --split-ordinal), impossible row
+counts, a wall that is not positive, and a split line with no index line or no time stamps.
 """
 import argparse, re, sys, tempfile, os
 
@@ -22,7 +23,7 @@ INDEX = re.compile(r"^(?:(\d+)\.(\d+)\.(\d+)\.(\d+) \S+ )?\[MOE-EXEC-TRACE\] ind
 KEYS = ("layer", "batch", "graph_seq", "tokens", "pct", "adm_experts", "adm_gpu_rows", "gpu_experts", "gpu_rows", "rows")
 
 
-def parse(lines, pcts, layers, batches):
+def parse(lines, pcts, layers, batches, split_ordinal=False):
     rows, index, order = [], {}, []
     for n, line in enumerate(lines, 1):
         m = INDEX.search(line)
@@ -49,6 +50,8 @@ def parse(lines, pcts, layers, batches):
         if r["tokens"] < 512 and (r["adm_experts"], r["adm_gpu_rows"]) != (r["gpu_experts"], r["gpu_rows"]):
             raise ValueError(f"line {n}: admission {r['adm_experts']}/{r['adm_gpu_rows']} "
                              f"!= executor {r['gpu_experts']}/{r['gpu_rows']} at {r['tokens']} tokens")
+        if not (0 < r["gpu_experts"] and 0 < r["gpu_rows"] <= r["rows"]):
+            raise ValueError(f"line {n}: {r['gpu_experts']} experts and {r['gpu_rows']} GPU rows of {r['rows']}")
         rows.append(r)
     for r in rows:
         k = (r["layer"], r["graph_seq"])
@@ -60,6 +63,13 @@ def parse(lines, pcts, layers, batches):
             if order[at + 1][1] is None or order[at][1] is None:
                 raise ValueError(f"layer {r['layer']} graph_seq {r['graph_seq']}: no time stamp for its wall")
             r["wall_ms"] = round(order[at + 1][1] - order[at][1], 3)
+            if r["wall_ms"] <= 0:
+                raise ValueError(f"layer {r['layer']} graph_seq {r['graph_seq']}: wall {r['wall_ms']} ms, the log is out of order")
+    batch_of = {}
+    for r in rows:
+        if not split_ordinal and batch_of.setdefault(r["ubatch"], r["batch"]) != r["batch"]:
+            raise ValueError(f"micro-batch {r['ubatch']} has batches {batch_of[r['ubatch']]} and {r['batch']}: the build "
+                             "counts scheduler splits (before 1018ee09a0; --split-ordinal accepts it)")
     rank = {u: i for i, u in enumerate(sorted({r["ubatch"] for r in rows}))}
     seen = set()
     for r in rows:
@@ -106,6 +116,8 @@ def self_test():
         "truncated": GOOD.replace(" rows=1024", ""),
         "no index": GOOD.splitlines()[1] + "\n",
         "no time stamp": GOOD.replace("1.02.043.750 I ", ""),
+        "cut rows": GOOD.replace(" rows=1024", " rows=10"),
+        "log backwards": GOOD.replace("1.02.043.750", "1.01.043.750"),
         "placeholder": GOOD.replace("layer=30 batch=4", "layer=%d batch=%llu"),
     }
     for name, text in bad.items():
@@ -117,6 +129,17 @@ def self_test():
     try:
         parse(GOOD.splitlines(), p, [30, 31], [0])
         raise AssertionError("accepted a missing layer-batch")
+    except ValueError:
+        pass
+    # Two layers of one micro-batch, the second from the next scheduler split: one batch, or a build that counts splits.
+    two = GOOD.replace(" layer=31 prepare=0", " layer=31 prepare=1") + GOOD.splitlines()[1].replace(
+        "layer=30 batch=4 graph_seq=77", "layer=31 batch=4 graph_seq=78").replace("pct=67", "pct=80") + "\n"
+    assert len(parse(two.splitlines(), p, [30, 31], [0])) == 2
+    splits = two.replace("layer=31 batch=4 graph_seq=78 tokens=128 pct=80", "layer=31 batch=6 graph_seq=78 tokens=128 pct=67")
+    assert len(parse(splits.splitlines(), p, [30, 31], [0], split_ordinal=True)) == 2
+    try:
+        parse(splits.splitlines(), p, [30, 31], [0])
+        raise AssertionError("accepted two batches in one micro-batch")
     except ValueError:
         pass
     # 512 tokens: admission is not computed, so adm fields differ freely.
@@ -131,6 +154,7 @@ def main():
     ap.add_argument("--pcts")
     ap.add_argument("--layers")
     ap.add_argument("--batches", type=int)
+    ap.add_argument("--split-ordinal", action="store_true", help="the build counted scheduler splits as batches")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:
@@ -139,7 +163,8 @@ def main():
         ap.error("LOG, --pcts, --layers and --batches are required")
     try:
         with open(a.log, errors="replace") as f:
-            rows = parse(f, [int(x) for x in a.pcts.split(",")], span(a.layers), range(a.batches))
+            rows = parse(f, [int(x) for x in a.pcts.split(",")], span(a.layers), range(a.batches),
+                         a.split_ordinal)
     except ValueError as e:
         print("refused:", e, file=sys.stderr)
         sys.exit(1)
