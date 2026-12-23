@@ -715,6 +715,7 @@ enum ggml_sycl_ready_query_site {
     GGML_SYCL_READY_QUERY_SITE_CPU_DISPATCH,
     GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_BATCHED,
     GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_SMALL_GEMV,
+    GGML_SYCL_READY_QUERY_SITE_Q4_BINDING,
     GGML_SYCL_READY_QUERY_SITE_COUNT,
 };
 
@@ -755,6 +756,8 @@ inline const char * ggml_sycl_ready_query_site_name(ggml_sycl_ready_query_site s
             return "mul_mat_f32_batched";
         case GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_SMALL_GEMV:
             return "mul_mat_f32_small_gemv";
+        case GGML_SYCL_READY_QUERY_SITE_Q4_BINDING:
+            return "q4_binding";
         case GGML_SYCL_READY_QUERY_SITE_OTHER:
         case GGML_SYCL_READY_QUERY_SITE_COUNT:
             break;

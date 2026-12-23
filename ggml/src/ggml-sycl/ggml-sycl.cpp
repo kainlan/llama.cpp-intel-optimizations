@@ -119071,7 +119071,7 @@ struct ggml_sycl_q4_bindings {
         const auto ready = [&](const ggml_sycl::resolved_ptr & p) {
             return p && p.on_device && p.layout == GGML_LAYOUT_AOS && !p.retention &&
                    (!p.has_ready_event || ggml_sycl_ready_event_from_queue(p, has_queue ? &queue : nullptr) ||
-                    !ggml_sycl_should_add_dependency(p.ready_event));
+                    !ggml_sycl_should_add_dependency(p.ready_event, GGML_SYCL_READY_QUERY_SITE_Q4_BINDING));
         };
         if (!ready(base)) {
             return refuse("buffer base is not ready on the device (layout, retention or pending event)");
@@ -119231,8 +119231,10 @@ static bool ggml_sycl_try_fuse_q4_heads(ggml_backend_sycl_context & ctx, const g
         const auto * index = static_cast<const int64_t *>(bind_input(dst->src[1]));
         const auto   base  = layer->zone_handle.resolve(ctx.device);
         if (!index || !base || !base.on_device || base.layout != GGML_LAYOUT_AOS || base.retention ||
-            (base.has_ready_event && ggml_sycl_should_add_dependency(base.ready_event)) || offset > base.extent ||
-            ggml_nbytes(dst) > base.extent - offset || static_cast<char *>(base.ptr) + offset != plan.dst_ptr) {
+            (base.has_ready_event &&
+             ggml_sycl_should_add_dependency(base.ready_event, GGML_SYCL_READY_QUERY_SITE_Q4_BINDING)) ||
+            offset > base.extent || ggml_nbytes(dst) > base.extent - offset ||
+            static_cast<char *>(base.ptr) + offset != plan.dst_ptr) {
             return false;
         }
         bindings.owners.push_back(layer->zone_handle);

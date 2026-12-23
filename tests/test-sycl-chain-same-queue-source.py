@@ -413,6 +413,10 @@ QUERY_CALLS = (
      ("moe-xmx.hpp", "dep_event", SITE + "MOE_XMX"))
     + (("moe-sort.hpp", "dep_event", SITE + "MOE_SORT"),) * 6
     + (("cpu-dispatch.cpp", "evt", SITE + "CPU_DISPATCH"),) * 3
+    # ggml_sycl_q4_bindings refuses an operand, a KV layer or a weight (a MUL_MAT weight read) with a pending event.
+    + (("ggml-sycl.cpp", "p.ready_event", SITE + "Q4_BINDING"),
+       ("ggml-sycl.cpp", "base.ready_event", SITE + "Q4_BINDING"),
+       ("ggml-sycl.cpp", "lease.ready_event", SITE + "MUL_MAT_WEIGHT"))
 )
 
 
