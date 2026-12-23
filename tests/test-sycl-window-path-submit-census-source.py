@@ -193,6 +193,8 @@ FILES = [
     # the Q4_K prompt projections: the graph walk calls ggml_sycl_q4_prompt_try (ggml-sycl.cpp, fusion site bit 9)
     # on the default route for a 512-row Q4_K group of the 6656-wide shapes it names (FFN, Q/K/V/gate, output)
     "q4-prompt.cpp",
+    # the 8-bit FFN product: the graph walk calls it from the same group when GGML_SYCL_PP_FFN_INT8=1 (opt-in)
+    "q4-int8-prompt.cpp",
     # the fused post norm, residual, pre norm and half cast: the graph walk calls ggml_sycl_norm_prompt_try
     # (ggml-sycl.cpp, fusion site bit 10) on the default route for the 512-row chain of the 6656-wide model it names
     "norm-prompt.cpp",
@@ -521,6 +523,9 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:moe-xmx-fused.hpp:fused_xmx_moe_gemm_q8_0": (1, MOE_XMX),
     "shortcut:moe-xmx.hpp:extract_q8_0_scales": (1, MOE_XMX),
     "shortcut:pad.cpp:pad_f32_sycl": (1, shortcut("PAD")),
+    "shortcut:q4-int8-prompt.cpp:ggml_sycl_q4_int8_quantize": (1, shortcut("the activation rounding to int8")),
+    "shortcut:q4-int8-prompt.cpp:run":
+        (1, shortcut("the 8-bit joint gate and up with the SwiGLU, and the 8-bit down")),
     "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_joint":
         (1, shortcut("the joint gate and up Q4_K projection with the SwiGLU")),
     "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project":
