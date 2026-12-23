@@ -104489,7 +104489,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                             // The profiler snapshots the label after submission. Never tag the fallback barrier
                             // or the resident portion of a mixed projection as a resident SOA launch.
                             if (src0->type == GGML_TYPE_Q8_0 && phase_layout == GGML_LAYOUT_SOA &&
-                                !pp_onednn_batched_claims_staged_layer && pp_split_host_rows == 0) {
+                                !pp_stream_windowed && pp_split_host_rows == 0) {
                                 dequant_label.metadata = "phase=expert_dequant_f16;batched=1;layout=soa;resident=1";
                             }
                             batched = true;

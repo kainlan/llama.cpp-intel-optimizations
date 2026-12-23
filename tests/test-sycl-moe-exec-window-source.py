@@ -219,6 +219,16 @@ def test_window_path_is_per_op_layer_flag_mutants(use):
     assert not claim_window_path_is_per_op(mutate(SYCL, use, use.replace("pp_stream_windowed", LAYER_FLAG)))
 
 
+# The resident-SOA dequant label is the one block after the decision that once read the layer's claim: it is keyed on
+# the op's own decision, so a windowless op of a claimed layer is labelled as on an unclaimed one.
+RESIDENT_LABEL_GUARD = "!pp_stream_windowed && pp_split_host_rows == 0) { dequant_label.metadata ="
+
+
+def test_resident_dequant_label_keys_on_the_op():
+    assert norm(SYCL).count(RESIDENT_LABEL_GUARD) == 1
+    assert not claim_window_path_is_per_op(mutate(SYCL, RESIDENT_LABEL_GUARD,
+                                                  RESIDENT_LABEL_GUARD.replace("pp_stream_windowed", LAYER_FLAG)))
+
 # ---- the expert loop defers a windowed op's host experts -------------------------------------------------------------
 
 DEFERRED_FIELD = "bool deferred = false;"
