@@ -340,8 +340,18 @@ one row; the harness, parity and timing stay. The other rows:
   arms otherwise): `hint2/4/6` (joint and down hinted), `hintj2/4/6` (joint only),
   `hintd2/4/6` (down only) and `ckpt2/4/6` (checkpointed down with hints).
 
-Never run these on a card without the lead's GPU protocol. No hint or checkpoint arm has run on a
-device yet, so their bits and times are unmeasured.
+Never run these on a card without the lead's GPU protocol.
+
+Measured on the B70: every arm above is bit exact over the 51 FFNs, and `ckpt-restart` differs in
+down as intended. None beats `joint`. Guard-valid run, 4 interleaved rounds, median span in ms and
+median paired difference: joint 179.02, hint6 179.56 (+0.75), ckpt4 183.21 (+4.18). An earlier run
+was cut by its time limit after 5 complete rounds, so take it as support only: hint2 +3.43,
+hint4 +2.75, hint6 +0.70, ckpt +4.55, ckpt2 +4.13, ckpt4 +3.60, ckpt6 +4.49. The checkpoint costs
+its time inside the two down launches, not between them (12 to 15 us of gap in the whole train).
+`--shapes`, 3 rounds, ratio of hinted to control for 2, 4 and 6 panels: q 0.936, 0.936, 0.928
+(faster in every round, 7 to 18 us of about 240 for 6 panels), o 0.998, 1.003, 1.007,
+up 1.078, 1.004, 0.991, down 1.006, 1.012, 0.995, K/V 0.996, 1.000, 1.000. All bits equal.
+Only the q shape (Q and the attention gate) has a hint worth trying in the model.
 
 `check-isa.py --checkpoint` (add `--hints` for a hinted library) audits the checkpoint kernels
 (and the hinted K/V ones) against the control: no send kind the control does not issue, no
