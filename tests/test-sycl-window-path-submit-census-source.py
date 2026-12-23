@@ -114,6 +114,7 @@ FILES = [
     "common.hpp",
     "binbcast.cpp",  # ADD, MUL, SUB, DIV, REPEAT
     "element_wise.cpp",  # UNARY (sigmoid, silu, softplus, relu, abs, sgn, sqrt, exp, neg), CLAMP, GLU (swiglu)
+    "unary-op-kernels.hpp",  # the two launches of the UNARY table that element_wise.cpp calls
     "concat.cpp",  # CONCAT
     "cpy.cpp",  # CPY, CONT
     "dsv4-hc.cpp",  # DSV4_HC_PRE (ggml_dsv4_hc_pre_gated), DSV4_HC_POST
@@ -449,7 +450,6 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:element_wise.cpp:ggml_sycl_op_sqrt": (1, shortcut("SQRT")),
     "shortcut:element_wise.cpp:ggml_sycl_op_swiglu": (1, shortcut("SWIGLU")),
     "shortcut:element_wise.cpp:ggml_sycl_op_trunc": (1, shortcut("TRUNC")),
-    "shortcut:element_wise.cpp:ggml_sycl_op_unary": (1, shortcut("UNARY (the generic table)")),
     "shortcut:element_wise.cpp:swiglu_oai_sycl": (1, shortcut("SWIGLU_OAI")),
     "shortcut:element_wise.cpp:upscale_sycl": (1, shortcut("UPSCALE")),
     "shortcut:fattn-onednn.cpp:ggml_sycl_flash_attn_ext_onednn_materialize_q_f32":
@@ -520,6 +520,8 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:sycl-q4-heads.hpp:ggml_sycl_q4_prepare_heads": (
         1, "recording-only Q/K normalization; disabled with kernel profiling and direct window execution"),
     "shortcut:top-k-mask-kernel.hpp:top_k_mask_submit": (1, shortcut("the top-k sparse attention mask kernel")),
+    "shortcut:unary-op-kernels.hpp:unary_op_launch_generic": (1, shortcut("UNARY (the generic table), strided operands")),
+    "shortcut:unary-op-kernels.hpp:unary_op_launch_linear": (1, shortcut("UNARY (the generic table), contiguous operands")),
     "shortcut:unified-kernel.cpp:UnifiedKernel::execute_deferred_copies":
         (1, "the unified kernel's deferred copies, queue.memcpy; " + WRAP_USM),
     "shortcut:unified-kernel.cpp:UnifiedKernel::reset_dag_counters":
