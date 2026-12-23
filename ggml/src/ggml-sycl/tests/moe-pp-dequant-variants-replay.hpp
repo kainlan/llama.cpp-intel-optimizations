@@ -4,7 +4,8 @@
 // experts a launch in the production phase, fewer in a thin one) plus tails that fill no sub-group step.
 //
 // 1. Parity. Each variant runs on an aligned layout and is compared bit for bit with the reference, over scales of
-//    every 16-bit pattern (subnormals, negative zero, infinity, NaN) and every quant byte. The variant must be
+//    every 16-bit pattern (subnormals, negative zero, infinity, NaN) and every quant byte, and the bytes around its
+//    output must stay untouched. The variant must be
 //    admitted by the host check there, so a silent fallback to the reference cannot pass. On a misaligned layout the
 //    host check must refuse and the output must still equal the reference.
 // 2. Time. The reference and each variant are timed with the slope method of --stage-profile (k_reps_lo and
@@ -63,6 +64,7 @@ bool bench_dequant_variants(ggml_sycl::unified_cache & cache, Alloc alloc_dev, U
     };
 
     // Parity on every shape, on the aligned layout and on a layout 2 bytes off.
+    std::vector<bool> scale_seen(65536, false);
     for (const shape & s : k_shapes) {
         const size_t wbytes = s.elems + s.elems / 16;
         const size_t stride = round16(wbytes);
@@ -77,11 +79,19 @@ bool bench_dequant_variants(ggml_sycl::unified_cache & cache, Alloc alloc_dev, U
                 std::memcpy(base + s.elems + b * 2, &bits, 2);
             }
         }
-        // Force the special scales into every shape, including the small ones that do not cover all patterns.
+        // The large shapes reach every pattern by themselves. A tail shape has few blocks, so every second one gets a
+        // special scale; the others keep their ordinary one.
         const uint16_t special[] = { 0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x7bff, 0x7c00, 0xfc00, 0x7e00, 0xfe01 };
+        for (size_t e = 0; e < s.n_experts && !s.timed; ++e) {
+            for (size_t b = 0; b < s.elems / 32; b += 2) {
+                std::memcpy(host.data() + e * stride + s.elems + b * 2, &special[(b / 2 + e) % 10], 2);
+            }
+        }
         for (size_t e = 0; e < s.n_experts; ++e) {
             for (size_t b = 0; b < s.elems / 32; ++b) {
-                std::memcpy(host.data() + e * stride + s.elems + b * 2, &special[(b + e) % 10], 2);
+                uint16_t bits;
+                std::memcpy(&bits, host.data() + e * stride + s.elems + b * 2, 2);
+                scale_seen[bits] = true;
             }
         }
         for (const bool aligned : { true, false }) {
@@ -128,12 +138,20 @@ bool bench_dequant_variants(ggml_sycl::unified_cache & cache, Alloc alloc_dev, U
                 run(v, srcs, var_dst, s).wait_and_throw();
                 download(var_buf.data(), var_h, var_buf.size());
                 const bool same = std::memcmp(ref_buf.data() + dst_off, var_buf.data() + dst_off, out_n * 2) == 0;
-                std::fprintf(stderr, "%s: %s %s %s %s\n", same ? "PASS" : "FAIL", s.name, aligned ? "aligned" : "off2",
-                             shp.name, usable ? "variant" : "fallback");
-                ok &= same;
+                // The bytes around the output still hold the fill: nothing was written outside it.
+                const auto is_fill = [](uint8_t b) { return b == 0x5a; };
+                const bool inside  = std::all_of(var_buf.begin(), var_buf.begin() + dst_off, is_fill) &&
+                                    std::all_of(var_buf.begin() + dst_off + out_n * 2, var_buf.end(), is_fill);
+                std::fprintf(stderr, "%s: %s %s %s %s%s\n", same && inside ? "PASS" : "FAIL", s.name,
+                             aligned ? "aligned" : "off2", shp.name, usable ? "variant" : "fallback",
+                             inside ? "" : " (wrote outside its output)");
+                ok &= same && inside;
             }
         }
     }
+    const auto n_seen = std::count(scale_seen.begin(), scale_seen.end(), true);
+    std::fprintf(stderr, "parity covered %td of 65536 scale patterns\n", n_seen);
+    require(n_seen == 65536, "the parity shapes do not cover every scale pattern");
     if (!ok) {
         std::fprintf(stderr, "FAIL: a variant differs from the reference or the host check misjudged a layout\n");
         return false;
