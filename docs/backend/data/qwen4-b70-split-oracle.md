@@ -1,6 +1,7 @@
 # Qwen4 B70 CPU/GPU split oracle (llama.cpp-d361, wave 2 unit H1)
 
-Verdict: **undecided**. The archive can neither beat nor confirm the 67% boundary, so H2 (`llama.cpp-fpqc`) waits for a
+Verdict: **undecided by the archive; settled on 2026-12-23 by [the split sweep](qwen4-b70-split-sweep.md)**, which found no
+better boundary than 67%. The archive alone can neither beat nor confirm it, so H2 (`llama.cpp-fpqc`) waited for a
 measurement (`llama.cpp-csxv`). No production path changed.
 
 What exists: `moe_split_oracle` in `ggml/src/ggml-sycl/tests/test-moe-stream-phase.cpp` prices every whole-expert prefix of one

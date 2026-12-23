@@ -563,12 +563,15 @@ outside SYCL split compute or outside the region.
 - **Decode waits are small; whether decode blocks is not settled.** The submitting thread recorded 607.8 ms
   of waits. Work it never waits for cannot shorten the wall by becoming faster, but this trace cannot exclude
   blocking inside long submissions (about 0.1 s end together with their own kernel) or behind the 593.1 ms
-  in which only an expert job was recorded. D1 has to settle that before any decode kernel work.
+  in which only an expert job was recorded. The [D1 census](qwen4-b70-split-sweep.md#the-decode-census-d1) did not
+  settle it: the thread slept 345.4 ms on expert jobs, and 5,500 of 5,721 jobs were unfinished when it queued their
+  join, but it runs ahead of the device, so that is an upper bound. Settle it before any decode kernel work.
 - **Layers with host experts take twice as long in decode.** SYCL split compute is 71.0 ms per layer over
   layers 0–22 and 153 ms over the all-host layers 27–38, across the 127 steps. That includes the expert jobs.
-- **The best CPU/GPU split for layers 26–38 is undecided.** Every archived layer-batch sits at the 67% boundary, so
-  the trace cannot separate the CPU rate from the link rate ([split oracle](qwen4-b70-split-oracle.md)).
-  `llama.cpp-csxv` varies the boundary inside one prompt before H2 or H3 is considered.
+- **67% on the GPU is the best split for layers 26–38.** The trace could not tell, because every archived layer-batch
+  sits at that boundary ([split oracle](qwen4-b70-split-oracle.md)). `llama.cpp-csxv` varied it inside one prompt:
+  50% and 80% are both slower, and no boundary gains more than the fit's error
+  ([split sweep](qwen4-b70-split-sweep.md)). H2, H3 and H5 are not admitted.
 - No candidate is a measured gain, and none changes a default.
 
 ### What device KV would displace (K2, `llama.cpp-llci`)
