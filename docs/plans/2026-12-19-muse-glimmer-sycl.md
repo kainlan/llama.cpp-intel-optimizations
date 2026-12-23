@@ -3206,4 +3206,9 @@ changes tokens; the switch is read once and the first use prints one WARN. Atten
   trip, and needs a change to the norm kernel.
 - Memory: no new allocation. The int8 data and the scales sit in the group's dead gate/up output slots. Every refusal
   (shape, layout, buffer, alias, size) comes before the first submission, and the exact group runs instead.
-- Not run yet: the device test, the path check, the quality run and the timing (they need the card).
+- Measured on the B70 with Glimmer 30B (`-p 512 -n 64 -ub 512 -r 5`, order off, on, on, off; logs `llama.cpp-s9j7-logs/d-t-*`):
+  PP512 1901.7, 2401.3, 2399.9 and 1894.1 t/s, so 270 ms became 213 ms per 512-row batch (+26.5 %). TG64 33.38, 33.37,
+  33.36 and 33.34 t/s, unchanged. Quality against the ordinary path (`llama-perplexity --kl-divergence`): text 1 KL
+  0.00125 with the same top token in 98.22 %; text 2 KL 0.00054 and 99.54 %. The device test passed and its controls were
+  caught.
+- It stays off by default: it changes the numbers, and turning it on is the user's decision.
