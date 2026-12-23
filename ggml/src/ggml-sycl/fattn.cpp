@@ -1288,14 +1288,14 @@ static ggml_backend_sycl_context * ggml_sycl_test_fattn_context(ggml_backend_t b
     return backend ? static_cast<ggml_backend_sycl_context *>(backend->context) : nullptr;
 }
 
-// The handles of the five operand-staging slots, in the order the ids and owners hooks report them.
-static std::array<const ggml_sycl::mem_handle *, 5> ggml_sycl_test_fattn_operand_stage_owner_ptrs(
+// The handles of the six operand-staging slots, in the order the ids and owners hooks report them.
+static std::array<const ggml_sycl::mem_handle *, 6> ggml_sycl_test_fattn_operand_stage_owner_ptrs(
     const ggml_backend_sycl_context::fattn_operand_stage & stage) {
-    return { &stage.sinks.owner, &stage.mask.owner, &stage.rel_table.owner, &stage.rel_q_pos.owner,
-             &stage.rel_kv_pos.owner };
+    return { &stage.sinks.owner,     &stage.mask.owner,      &stage.mask_alt.owner,
+             &stage.rel_table.owner, &stage.rel_q_pos.owner, &stage.rel_kv_pos.owner };
 }
 
-static size_t ggml_sycl_test_fattn_owner_ids(const std::array<const ggml_sycl::mem_handle *, 5> & owners,
+static size_t ggml_sycl_test_fattn_owner_ids(const std::array<const ggml_sycl::mem_handle *, 6> & owners,
                                              uint64_t *                                           ids,
                                              size_t                                               capacity) {
     size_t n = 0;
@@ -1322,6 +1322,7 @@ extern "C" bool ggml_sycl_test_fattn_operand_stage_touch(ggml_backend_t backend,
     sycl::queue * target = stream ? stream : ctx->stream();
     return ggml_sycl_fattn_operand_stage_reserve(stage, stage.sinks, bytes, target) &&
            ggml_sycl_fattn_operand_stage_reserve(stage, stage.mask, bytes, target) &&
+           ggml_sycl_fattn_operand_stage_reserve(stage, stage.mask_alt, bytes, target) &&
            ggml_sycl_fattn_operand_stage_reserve(stage, stage.rel_table, bytes, target) &&
            ggml_sycl_fattn_operand_stage_reserve(stage, stage.rel_q_pos, bytes, target) &&
            ggml_sycl_fattn_operand_stage_reserve(stage, stage.rel_kv_pos, bytes, target);
@@ -4026,6 +4027,10 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
     const char *  graph_mask = graph_input_device_ptr(mask);
     auto &        operand_stage = ctx.fattn_buffers.operand_stage;
     const char * once_mask = graph_mask ? nullptr : ggml_sycl_fattn_mask_stage_once(ctx, mask, device, stream_ptr);
+    if (mask && !graph_mask && !once_mask) {
+        // The fallback below writes the first mask slot, which mask_reuse[0] names: a later op must not reuse it.
+        operand_stage.mask_reuse[0] = {};
+    }
     params.mask =
         graph_mask ? graph_mask :
         once_mask  ? once_mask :

@@ -534,6 +534,17 @@ def test_causal_tile_verdict_asks_the_head_dimension_of_q_and_v():
         )
 
 
+def test_mask_fallback_staging_forgets_the_reuse_record_of_the_slot_it_writes():
+    # The single-slot fallback stages into operand_stage.mask, the slot mask_reuse[0] names; leaving the record would
+    # let a later op reuse that slot as the earlier mask.
+    src = strip_comments(FATTN.read_text())
+    write = src.index("ggml_sycl_fattn_operand_stage_src(operand_stage, operand_stage.mask,")
+    clear = src.rfind("operand_stage.mask_reuse[0] = {};", 0, write)
+    assert clear >= 0 and clear > src.rfind("ggml_sycl_fattn_mask_stage_once(ctx, mask,", 0, write), (
+        "the fallback that writes operand_stage.mask does not clear mask_reuse[0] first"
+    )
+
+
 def test_pure_predicate_lives_once_in_the_header():
     for name in ("onednn_pp_admission_decide", "onednn_pp_min_batch_for"):
         defs = re.findall(r"\binline\s+[\w:<>]+\s+" + name + r"\s*\(", placement)
