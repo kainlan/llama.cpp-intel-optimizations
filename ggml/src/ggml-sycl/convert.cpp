@@ -10,6 +10,7 @@
 #include "mem-ops.hpp"
 #include "presets.hpp"
 #include "q8-scale-plane.hpp"
+#include "q8-soa-fp16-sg4.hpp"
 #include "quants.hpp"
 #include "sycl-kernel-profiler.hpp"
 #include "zone-sizing.hpp"
@@ -1363,6 +1364,26 @@ static void dequantize_row_q8_0_coalesced_rowmajor(const void *    src,
     }
 }
 
+// Four adjacent int8 quants per lane, four blocks per sub-group, 32 blocks per 256-lane group. Same arithmetic as
+// dequantize_block_q8_0_soa_rowmajor (float(d) * float(q), rounded to half), so the bits are identical; the 4-byte
+// loads and 8-byte stores replace the scalar kernel's lane-strided 32-byte quant loads and 64-byte output stores.
+sycl::event dequantize_q8_0_soa_to_fp16_sg4(const void * src, sycl::half * dst, size_t nb, dpct::queue_ptr stream) {
+    const auto * qs = static_cast<const int8_t *>(src);
+    const auto * d  = reinterpret_cast<const sycl::half *>(qs + nb * QK8_0);
+    return stream->parallel_for(sycl::nd_range<1>(nb * 8, 256),
+                                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+                                    const size_t lane = item.get_global_linear_id();
+                                    const auto   v    = reinterpret_cast<const sycl::vec<int8_t, 4> *>(qs)[lane];
+                                    const float  df   = static_cast<float>(d[lane / 8]);
+                                    sycl::vec<sycl::half, 4> result;
+#pragma unroll
+                                    for (int j = 0; j < 4; ++j) {
+                                        result[j] = sycl::half(df * static_cast<float>(v[j]));
+                                    }
+                                    reinterpret_cast<sycl::vec<sycl::half, 4> *>(dst)[lane] = result;
+                                });
+}
+
 void dequantize_row_q8_0_soa_to_fp16_rowmajor(const void *    src,
                                               sycl::half *    dst,
                                               int             blocks_per_row,
@@ -1371,17 +1392,24 @@ void dequantize_row_q8_0_soa_to_fp16_rowmajor(const void *    src,
                                               sycl::event *   out_event) {
     dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
 
-    const int total_blocks = nrows * blocks_per_row;
-    constexpr int WG_SIZE  = 256;
-    const int n_wgs        = (total_blocks + WG_SIZE - 1) / WG_SIZE;
-    const sycl::event ev   = stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, n_wgs * WG_SIZE), sycl::range<3>(1, 1, WG_SIZE)),
-        [=](sycl::nd_item<3> item) {
-            const int64_t block_i = item.get_group(2) * item.get_local_range(2) + item.get_local_id(2);
-            if (block_i < total_blocks) {
-                dequantize_block_q8_0_soa_rowmajor(src, dst, blocks_per_row, total_blocks, item);
-            }
-        });
+    sycl::event ev;
+    if (ggml_sycl_q8_0_soa_fp16_sg4_eligible(blocks_per_row, nrows, reinterpret_cast<uintptr_t>(src),
+                                             reinterpret_cast<uintptr_t>(dst))) {
+        ev = dequantize_q8_0_soa_to_fp16_sg4(src, dst, static_cast<size_t>(blocks_per_row) * static_cast<size_t>(nrows),
+                                             stream);
+    } else {
+        const int     total_blocks = nrows * blocks_per_row;
+        constexpr int WG_SIZE      = 256;
+        const int     n_wgs        = (total_blocks + WG_SIZE - 1) / WG_SIZE;
+        ev                         = stream->parallel_for(
+            sycl::nd_range<3>(sycl::range<3>(1, 1, n_wgs * WG_SIZE), sycl::range<3>(1, 1, WG_SIZE)),
+            [=](sycl::nd_item<3> item) {
+                const int64_t block_i = item.get_group(2) * item.get_local_range(2) + item.get_local_id(2);
+                if (block_i < total_blocks) {
+                    dequantize_block_q8_0_soa_rowmajor(src, dst, blocks_per_row, total_blocks, item);
+                }
+            });
+    }
     ggml_sycl::dense_f16_record_conversion(stream, ev, src, GGML_LAYOUT_SOA);
     if (out_event != nullptr) {
         *out_event = ev;
