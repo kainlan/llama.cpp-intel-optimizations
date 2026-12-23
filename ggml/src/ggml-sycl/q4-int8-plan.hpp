@@ -34,17 +34,17 @@ constexpr size_t ggml_sycl_q4_int8_act_bytes(int k) {
 constexpr size_t ggml_sycl_q4_int8_dead_bytes =
     size_t(ggml_sycl_q4_int8_rows) * ggml_sycl_q4_int8_k_down * sizeof(float);
 
-// GGML_SYCL_PP_FFN_INT8: the 8-bit product changes tokens, so only the value 1 turns it on. Unset, empty and 0 are
-// off and silent; any other value is off too, and the caller says so once, naming the value.
+// GGML_SYCL_PP_FFN_INT8: the 8-bit product is the default. Unset, empty and 1 are on; 0 turns it off (the exact FP16
+// path); any other value is the default (on), and the caller says so once, naming the value and that 0 turns it off.
 enum ggml_sycl_q4_int8_switch {
-    GGML_SYCL_Q4_INT8_SWITCH_OFF = 0,  // unset, empty or "0"
-    GGML_SYCL_Q4_INT8_SWITCH_ON,       // "1"
-    GGML_SYCL_Q4_INT8_SWITCH_BAD,      // anything else: off, with a warning
+    GGML_SYCL_Q4_INT8_SWITCH_OFF = 0,  // "0"
+    GGML_SYCL_Q4_INT8_SWITCH_ON,       // unset, empty or "1"
+    GGML_SYCL_Q4_INT8_SWITCH_BAD,      // anything else: on, with a warning
 };
 
 inline ggml_sycl_q4_int8_switch ggml_sycl_q4_int8_parse_switch(const char * value) {
     if (!value || !value[0]) {
-        return GGML_SYCL_Q4_INT8_SWITCH_OFF;
+        return GGML_SYCL_Q4_INT8_SWITCH_ON;
     }
     if (!value[1]) {
         if (value[0] == '1') {
