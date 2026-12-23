@@ -2,6 +2,8 @@
 // start-0 causal mask (ggml-sycl/fattn-causal-tile.hpp). A wrong proof would drop attended columns, so this pins:
 //   - the tile plan: four tiles of 128 rows, K prefixes 128, 256, 384, 512 (each tile sees every column a row of it
 //     attends, and no tile asks for more than n_kv);
+//   - the head dimension: 128 is accepted; 64, 127, 256 and 512 are refused (Gemma 4 E4B, head dimension 256, changed
+//     its output bits under the tiles on the B70);
 //   - the predicate accepts the causal mask, with any row stride that holds the columns;
 //   - the predicate refuses a mask that differs in one element at each boundary, a start position above 0, a sliding
 //     window, a -0.0 where +0.0 belongs, a finite value where -inf belongs, and a layout that is not the proven one.
@@ -139,7 +141,15 @@ static void test_layout() {
     check(!fattn_causal_mask_layout_ok(true, 512, 512, 1, 1, 2, nb1 + 1), "odd byte row stride is refused");
 }
 
+static void test_head_dim() {
+    check(fattn_causal_head_dim_ok(128), "head dimension 128 is accepted");
+    for (int64_t d : { 0, 1, 64, 127, 129, 192, 256, 512 }) {
+        check(!fattn_causal_head_dim_ok(d), "a head dimension other than 128 is refused");
+    }
+}
+
 int main() {
+    test_head_dim();
     test_plan();
     test_accepts();
     test_one_wrong_element();

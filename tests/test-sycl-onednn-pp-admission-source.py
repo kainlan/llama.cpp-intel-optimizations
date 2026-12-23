@@ -52,6 +52,7 @@ BACKEND = Path(
 PLACEMENT = Path(
     os.environ.get("GGML_SYCL_ONEDNN_PP_PLACEMENT_SOURCE", str(ROOT / "ggml/src/ggml-sycl/onednn-pp-placement.hpp"))
 )
+FATTN = Path(os.environ.get("GGML_SYCL_FATTN_SOURCE", str(ROOT / "ggml/src/ggml-sycl/fattn.cpp")))
 
 
 def in_number(text, i):
@@ -516,6 +517,21 @@ def test_fused_prompt_norm_site_needs_the_sites_whose_kernels_it_reproduces():
             "ordinary chain rounds differently and the norm is not bit-for-bit"
         )
     assert re.search(r"\bprompt_walk_ok\s*\(\s*GGML_OP_RMS_NORM\s*,\s*10\s*\)", cond), "bit 10 is not asked"
+
+
+def test_causal_tile_verdict_asks_the_head_dimension_of_q_and_v():
+    # The 128-row causal tiles changed Gemma 4 E4B's output (head dimension 256) on the B70; the host test pins the
+    # predicate, this pins that the verdict asks it of both operands before it reads the mask.
+    src = strip_comments(FATTN.read_text())
+    start = src.index("static int ggml_sycl_fattn_causal_tile_rows(")
+    body = src[start : src.index("\n}\n", start)]
+    first_read = body.index("fattn_causal_mask_is_start0")
+    for operand in ("Q", "V"):
+        m = re.search(r"fattn_causal_head_dim_ok\s*\(\s*" + operand + r"->ne\[0\]\s*\)", body)
+        assert m and m.start() < first_read, f"the causal tile verdict does not ask the head dimension of {operand}"
+        assert re.search(r"!\s*ggml_sycl::fattn_causal_head_dim_ok\s*\(\s*" + operand + r"->ne\[0\]", body), (
+            f"the head dimension of {operand} does not decline the tiles"
+        )
 
 
 def test_pure_predicate_lives_once_in_the_header():

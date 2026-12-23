@@ -1157,7 +1157,7 @@ static const char * ggml_sycl_fattn_operand_stage_src(ggml_backend_sycl_context:
 //   "[SYCL] fattn: mask staged"  the op copied its mask to the device
 //   "[SYCL] fattn: mask reused"  the op reused the copy an earlier op of the same graph_compute made
 //   "[SYCL] fattn: causal tile verdict"  the mask was read and judged (causal=1: tiles are allowed)
-// and the oneDNN route prints "tiled=1 tiles=4 rows=128" on its DIRECT line when it ran the op as tiles.
+// and the oneDNN route ends its DIRECT line with "chunks=4 rows=128 tail=128 tiled=1" when it ran the op as tiles.
 static std::atomic<uint64_t> g_fattn_mask_staged{ 0 };
 static std::atomic<uint64_t> g_fattn_mask_reused{ 0 };
 
@@ -1221,8 +1221,9 @@ static const char * ggml_sycl_fattn_mask_stage_once(ggml_backend_sycl_context & 
 }
 
 // Returns the row-tile size the oneDNN route may run this op with, each tile against its own K/V prefix, or 0 to
-// decline. The decision reads the mask: it must be host-readable, f16, 512 x 512 and equal bit for bit to the start-0
-// causal mask (fattn-causal-tile.hpp), so a tile of rows [t0, t1) attends the columns [0, t1) only. A mask that cannot
+// decline. The head dimension of Q and V must be the measured one (fattn-causal-tile.hpp). The decision reads the mask:
+// it must be host-readable, f16, 512 x 512 and equal bit for bit to the start-0 causal mask (fattn-causal-tile.hpp),
+// so a tile of rows [t0, t1) attends the columns [0, t1) only. A mask that cannot
 // be read (device-resident) declines: the proof is never assumed. The verdict is kept per mask tensor and
 // graph_compute_seq in the stage, never across computes, and nothing is written here. A recording declines.
 static int ggml_sycl_fattn_causal_tile_rows(ggml_backend_sycl_context & ctx, const ggml_tensor * dst, int device) {
@@ -1231,8 +1232,10 @@ static int ggml_sycl_fattn_causal_tile_rows(ggml_backend_sycl_context & ctx, con
     }
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
-    if (!mask || dst->src[4] || Q->ne[1] != ggml_sycl::FATTN_CAUSAL_ROWS || Q->ne[3] != 1 ||
+    if (!mask || dst->src[4] || !ggml_sycl::fattn_causal_head_dim_ok(Q->ne[0]) ||
+        !ggml_sycl::fattn_causal_head_dim_ok(V->ne[0]) || Q->ne[1] != ggml_sycl::FATTN_CAUSAL_ROWS || Q->ne[3] != 1 ||
         K->ne[1] != ggml_sycl::FATTN_CAUSAL_N_KV || K->ne[3] != 1 ||
         !ggml_sycl::fattn_causal_mask_layout_ok(mask->type == GGML_TYPE_F16, mask->ne[0], mask->ne[1], mask->ne[2],
                                                 mask->ne[3], mask->nb[0], mask->nb[1])) {

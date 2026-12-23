@@ -1226,8 +1226,9 @@ bool ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, const fatt
 
     // Causal tiles: params.causal_tile_rows is set only after the caller read the mask and proved it is the start-0
     // causal mask of a 512 x 512 op (fattn-causal-tile.hpp). Run the rows as that many tiles, each against the K/V
-    // columns [0, k_end) its rows can attend: a column the mask sets to -inf adds exactly zero to the softmax, so the
-    // result is unchanged. This is decided here, before the first execute, so a decline writes nothing and any other
+    // columns [0, k_end) its rows can attend: a column the mask sets to -inf adds exactly zero to the softmax. The
+    // bits stayed equal only where they were measured (head dimension 128, checked by the caller; Gemma 4 E4B at 256
+    // changed them). This is decided here, before the first execute, so a decline writes nothing and any other
     // shape runs as above.
     const bool tiled = params.causal_tile_rows == ggml_sycl::FATTN_CAUSAL_TILE_ROWS &&
                        layout_plan.kind == ggml_sycl_onednn_fa_layout_kind::DIRECT && chunks.n_chunks == 1 &&
