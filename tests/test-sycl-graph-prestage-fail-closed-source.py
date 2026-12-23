@@ -439,7 +439,18 @@ def evaluate(backend, common, memo_hdr, class_hdr=None):
                 if re.search(r"if\s*\([^;{]*!\s*$", backend[max(0, at - 160):at]) is not None]
     results["every pre-stage consumer tests the result (void-style calls ignore a failure)"] = \
         len(consumers) > 0 and len(consumers) == len(consumed)
-    results["no unnamed pre-stage consumer: the seven recording sites below are all there are"] = len(consumers) == 7
+    # The private Q4R split policy (llama.cpp-26jm) is the one consumer that records nothing: it walks its split node
+    # by node, and a decline latches the capture's failure instead of choosing a path.
+    policy = function_body(backend, r"static void q4r_split_prepare\([^)]*\)\s*\{") or ""
+    policy_at = backend.find(policy) if policy else -1
+    recorders = [at for at in consumers if not (policy and policy_at <= at < policy_at + len(policy))]
+    results["no unnamed pre-stage consumer: the seven recording sites below are all there are"] = len(recorders) == 7
+    guard = [line for line in backend[:max(policy_at, 0)].split("\n") if re.match(r"\s*#\s*(if|ifdef|ifndef|else|elif|endif)\b", line)]
+    results["the split policy's pre-stage is private and latches a failure when it is declined"] = \
+        len(consumers) - len(recorders) == 1 and bool(guard) and \
+        guard[-1].strip() == "#if defined(GGML_SYCL_PRIVATE_TESTING) && defined(GGML_SYCL_GRAPH)" and \
+        re.search(r"if\s*\(!graph_prestage_or_decline\(ctx, full, ggml_sycl_graph_signature\(full\)\)\)\s*\{\s*"
+                  r"q4r::splits\.fail\(", policy) is not None
 
     # Each recording site, named, with the exact shape of its decline: the condition is the bare negated call (a
     # `&& false` or `|| true` tail would make the decline dead or the pre-stage unconditional), and the body leaves
@@ -1222,6 +1233,13 @@ if args.self_test:
          "site 7, keyed segment slot: declines and runs direct, else replays or records a slot that still exists",
          (mutate_in_func(backend, cmp_sig, "moe_token_stamps_note_replay();",
                          "moe_token_stamps_note_replay(); compute_impl_unlocked();"), common, mem_)),
+        ("the split policy ignores a declined pre-stage",
+         "the split policy's pre-stage is private and latches a failure when it is declined",
+         (mutate_in_func(backend, r"static void q4r_split_prepare\([^)]*\)\s*\{", "q4r::splits.fail(", "(void) ("),
+          common, mem_)),
+        ("the split policy leaves the private-testing block",
+         "the split policy's pre-stage is private and latches a failure when it is declined",
+         (backend.replace("static void q4r_split_prepare(", "#endif\n#if 1\nstatic void q4r_split_prepare(", 1), common, mem_)),
         ("an eighth recorder appears", "no unnamed pre-stage consumer: the seven recording sites below are all there are",
          (backend + "\nstatic bool new_recorder(ggml_backend_sycl_context * c, const ggml_cgraph * g) "
                     "{ if (!graph_prestage_or_decline(c, g, 1)) { return false; } return true; }\n", common, mem_)),

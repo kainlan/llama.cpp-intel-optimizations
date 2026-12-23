@@ -423,6 +423,8 @@ DISPATCH_SCOPE_OWNERS = {
     "moe_graph_record_segments",
     "moe_graph_replay_segments",
     "moe_graph_try_block_graphlets",
+    # The private Q4R split policy's node-by-node pieces (GGML_SYCL_PRIVATE_TESTING only, llama.cpp-26jm).
+    "q4r_split_execute",
 }
 
 # The calls into this file's functions that may run before a path's scope. None of them reaches a node; a new one
@@ -452,6 +454,8 @@ PRE_SCOPE_CALLS = {
         "graph_prestage_or_decline",
         "graph_refresh_input_tensors",
     }),
+    # The failure report, and the split's prestage, input refresh and per-graph cache resets.
+    "q4r_split_execute": frozenset({"q4r_split_report", "q4r_split_prepare"}),
 }
 
 # graph_compute_unchecked's callees that call an op entry point and open no scope, with the reason.
@@ -469,6 +473,9 @@ REPLAY_SLOT_SCOPE = (
     "    ggml_sycl_execution_dispatch_scope execution_scope(sycl_ctx);\n"
     "    g_graph_diag_counters.seg_replay.fetch_add(1, std::memory_order_relaxed);\n"
     "    moe_graph_segmented_call_begin(sycl_ctx, cgraph);\n")
+SPLIT_POLICY_SCOPE = (
+    "    q4r_split_prepare(ctx, cgraph);\n"
+    "    ggml_sycl_execution_dispatch_scope execution_scope(ctx);\n")
 RECORD_SLOT_SCOPE = (
     "    ggml_sycl_execution_dispatch_scope execution_scope(sycl_ctx);\n"
     "    g_graph_diag_counters.seg_record_attempts.fetch_add(1, std::memory_order_relaxed);\n"
@@ -525,6 +532,11 @@ dispatch_mutants.update({
             "        ggml_sycl_execution_dispatch_scope execution_scope(sycl_ctx);\n"
             "        ggml_sycl_compute_forward(*sycl_ctx, cgraph->nodes[0]);\n"
             "    }\n"), 1),
+    # The private split policy walks its nodes with no invocation, and with one opened after the walk.
+    "split-policy-unscoped": backend.replace(SPLIT_POLICY_SCOPE, "    q4r_split_prepare(ctx, cgraph);\n", 1),
+    "split-policy-scoped-late": backend.replace(
+        SPLIT_POLICY_SCOPE, "    q4r_split_prepare(ctx, cgraph);\n    moe_graph_dispatch_direct_node(ctx, "
+        "cgraph->nodes[0]);\n    ggml_sycl_execution_dispatch_scope execution_scope(ctx);\n", 1),
     # A new path that calls an op entry point directly, not through compute_forward.
     "direct-op-call": backend.replace(
         UNCHECKED_OPEN,
