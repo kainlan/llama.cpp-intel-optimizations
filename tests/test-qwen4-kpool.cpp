@@ -344,6 +344,7 @@ struct sim_result {
     std::vector<uint64_t>    cache;  // per step, a hash of the whole K cache of every layer
     std::vector<int>         replans;
     std::vector<int>         rebuilt;
+    std::vector<int64_t>     live_cells;  // per step, the cells the row list of layer 0 attends to
     std::vector<std::string> placement;  // per step, the executor of the pooling chain of layer 0, only when rebuilt
 };
 
@@ -357,7 +358,8 @@ static sim_result run_decode(bool     pack,
                              int      n_layer,
                              uint32_t poison    = 0,
                              bool     lazy      = false,
-                             bool     zero_copy = false) {
+                             bool     zero_copy = false,
+                             bool     probe     = false) {
     constexpr int64_t n_cells     = 2304;
     constexpr int64_t n_embd      = 64;
     constexpr int64_t kpool       = 4;
@@ -469,6 +471,11 @@ static sim_result run_decode(bool     pack,
             auto * key_gate = ggml_view_2d(ctx, kc[l], width, n_cells, kc[l]->nb[1], 0);
             auto * pooled_v = ggml_view_2d(ctx, kc[l], width, n_cells, kc[l]->nb[1], ggml_row_size(kc[l]->type, width));
             auto * rows     = ggml_get_rows(ctx, key_gate, flat);
+            if (probe && !pack) {
+                if (ggml_tensor * copy = qwen4_kpool_probe_copy(ctx, rows, kpool)) {
+                    ggml_build_forward_expand(graph, copy);
+                }
+            }
             auto * mean     = qwen4_kpool_mean(ctx, rows, kpool, pack);
             auto * normed   = ggml_mul(ctx, ggml_rms_norm(ctx, mean, 1e-6f), wn2[l]);
             auto * rot      = ggml_reshape_3d(ctx, normed, width, 1, n_new);
@@ -629,6 +636,14 @@ static sim_result run_decode(bool     pack,
             h = sim_hash(h, bytes.data(), bytes.size());
         }
         res.out.push_back(h);
+        {
+            // outs holds the score sum, the row list, its mask and the attention output of each layer
+            ggml_tensor *        lists = outs[1];
+            std::vector<int32_t> cells_attended(ggml_nelements(lists));
+            ggml_backend_tensor_get(lists, cells_attended.data(), 0, ggml_nbytes(lists));
+            res.live_cells.push_back(
+                std::count_if(cells_attended.begin(), cells_attended.end(), [](int32_t c) { return c >= 0; }));
+        }
         uint64_t hc = 1469598103934665603ull;
         for (int l = 0; l < n_layer; ++l) {
             for (ggml_tensor * t : { kc[l], kk[l], kv[l] }) {
@@ -651,6 +666,57 @@ static sim_result run_decode(bool     pack,
     }
     ggml_backend_free(cpu);
     return res;
+}
+
+// Once the indexer keeps every complete pool, the value of a pooled key decides nothing: a NaN key scores 0 (the ReLU
+// of lightning_indexer drops it), so its pool stays in the row list. Only the mask drops a pool. A pooled key of any
+// value, written or not, then cannot change the logits of a step on this indexer, which is the CPU one on the host tier
+// layers of the Qwen4 run: the logits of the packed run changed through something else the re-plan moved.
+static void check_pooled_key_value_decides_nothing() {
+    constexpr int    n_pool = 8, members = 4;
+    ggml_context_ptr ctx(ggml_init({ 16 << 20, nullptr, false }));
+    auto *           graph  = ggml_new_graph_custom(ctx.get(), 64, false);
+    auto *           q      = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, width, 4, 1);
+    auto *           pooled = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, width, 1, n_pool);
+    auto *           w      = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 1);
+    auto *           mask   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, n_pool, 1);
+    auto *           blocks = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, members, n_pool);
+    auto *           extra  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, members - 1, 1);
+    auto *           score  = ggml_lightning_indexer(ctx.get(), q, pooled, w, mask);
+    auto *           top    = ggml_top_k(ctx.get(), score, n_pool);
+    auto * lists = sim_top_k_rows(ctx.get(), top, score, blocks, extra, members * n_pool + 8, 64, GGML_TYPE_I32);
+    ggml_build_forward_expand(graph, lists);
+    for (int variant = 0; variant < 3; ++variant) {  // plain keys, a NaN key, a huge key
+        for (int64_t i = 0; i < ggml_nelements(q); ++i) {
+            static_cast<float *>(q->data)[i] = 0.25f + 0.01f * (i % 7);
+        }
+        for (int64_t i = 0; i < ggml_nelements(pooled); ++i) {
+            static_cast<float *>(pooled->data)[i] = 0.5f + 0.001f * (i % 11);
+        }
+        for (int j = 0; j < width; ++j) {
+            static_cast<float *>(pooled->data)[width * 3 + j] = variant == 1 ? std::nanf("") :
+                                                                variant == 2 ? 3e38f :
+                                                                               0.5f;
+        }
+        for (int i = 0; i < 4; ++i) {
+            static_cast<float *>(w->data)[i] = 0.1f;
+        }
+        for (int i = 0; i < n_pool; ++i) {
+            static_cast<ggml_fp16_t *>(mask->data)[i] = ggml_fp32_to_fp16(i < 7 ? 0.0f : -INFINITY);
+        }
+        for (int i = 0; i < members * n_pool; ++i) {
+            static_cast<int32_t *>(blocks->data)[i] = i;
+        }
+        for (int i = 0; i < members - 1; ++i) {
+            static_cast<int32_t *>(extra->data)[i] = members * n_pool + i;
+        }
+        GGML_ASSERT(ggml_graph_compute_with_ctx(ctx.get(), graph, 2) == GGML_STATUS_SUCCESS);
+        int live = 0;
+        for (int i = 0; i < 64; ++i) {
+            live += static_cast<int32_t *>(lists->data)[i] >= 0;
+        }
+        GGML_ASSERT(live == members * 7 + members - 1);  // 7 visible pools and the tail, whatever pool 3 holds
+    }
 }
 
 // Positive control of the noise runs: a graph that reads an input nobody set must change with the noise, else the
@@ -700,6 +766,13 @@ static void check_decode_growth(int n_layer) {
     }
     GGML_ASSERT(bad == 0 && "packing changed the bytes of a decode step");
 
+    // Past 1,024 tokens the indexer keeps every complete pool (indexer_top_k 2,048 is 512 pools), so each step attends
+    // to every cell, and a pooled key only decides whether its pool is kept (a score that is NaN or -inf drops it).
+    // A pooled key of no importance in value but a dropped pool changes the logits, which is the effect to look for.
+    for (size_t i = 0; i < off.live_cells.size(); ++i) {
+        GGML_ASSERT(off.live_cells[i] == 1766 + (int64_t) i + 1 && on.live_cells[i] == off.live_cells[i]);
+    }
+
     // The unpacked graph is the one the reserve planned: it never re-plans. The packed graph has CONT nodes the reserve
     // lacks, so it re-plans on its first decode graph and again when the pool count or n_kv grow its tensors. These are
     // the re-plans that move every tensor of the decode graph on the device, see docs/backend/data/qwen4-b70-roofline.md.
@@ -709,6 +782,15 @@ static void check_decode_growth(int n_layer) {
         GGML_ASSERT(on.replans[i] == before || on.rebuilt[i]);
     }
     GGML_ASSERT(on.replans[0] == 1 && on.replans[25] == 2 && on.replans[26] == 3 && on.replans.back() == 3);
+
+    // The probe (LLAMA_QWEN4_PACK_KPOOL=2): the plain reduction beside the dense copy that nothing reads. It re-plans
+    // exactly like the packed graph, and its bytes are the plain ones: a device run of it tells a layout sensitivity
+    // of the device from a defect of the packed arithmetic.
+    const auto probe = run_decode(false, 1, 40, n_layer, 0, false, false, true);
+    for (size_t i = 0; i < off.out.size(); ++i) {
+        GGML_ASSERT(probe.replans[i] == on.replans[i]);
+        GGML_ASSERT(probe.out[i] == off.out[i] && probe.cache[i] == off.cache[i]);
+    }
 
     // the same with the compute buffers filled with noise before every step: a step that reads memory its graph did
     // not write changes with the noise
@@ -757,6 +839,7 @@ int main() {
     check_layout(GGML_TYPE_F32, width, 2, false);
     check_layout(GGML_TYPE_F16, width, 4, false);
     check_math(58, 2);
+    check_pooled_key_value_decides_nothing();
     check_noise_control();
     check_decode_growth(3);
     return 0;

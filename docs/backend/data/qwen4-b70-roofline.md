@@ -499,6 +499,29 @@ and without a backend crossing, but no new buffer requests in this fixture. This
 full model fits. Check both graph shapes against planned chunk limits, actual placement, route and
 logit equality, and measured PP and TG costs before considering promotion.
 
+**Defect of the packed run (`llama.cpp-vmox`, 2026-12-23).** One B70 load per arm (`llama.cpp-afvr`): with packing the
+logits are byte-identical to the plain run for 26 predictions and differ from the one with 1,792 tokens on (max abs 0.21
+at that prediction, mean 0.03, growing to about 1.1 and 0.13). Host evidence, `test-qwen4-kpool`
+(`check_decode_growth`: the real scheduler and allocator, a stand-in device, a worst-case reserve, the rebuild rule of
+`llm_graph_input_kpool::can_reuse`, 40 decode steps after 1,766 tokens):
+
+- Packing on and off give identical bytes at every step: scores, row lists, attention output and K caches, also with the
+  compute buffers filled with noise before each step, with a device that runs only when synchronized, and with a device
+  that reads the host buffer in place. The pooling arithmetic, the split order and the allocator lifetimes are not the
+  cause.
+- The plain graph never re-plans. The packed graph re-plans at its first decode graph and at the two rebuilds, 26 (pool
+  count 448 to 512) and 27 (`n_kv` 1,792 to 2,048). The device log agrees: the packed run restarts its segment
+  record and replay at tokens 25 to 28 (ready-event queries 391, 608, 958, 420), the plain run barely (0, 6, 16, 8).
+- Below 2,048 tokens `indexer_top_k` keeps every complete pool (512 pools), so each step attends to every cell, and the
+  value of a pooled key decides nothing: a NaN key scores 0 (the ReLU of the indexer), only the mask drops a pool. No
+  pooled key, however wrong, can change the logits of these steps on the host tier layers. The logits changed through
+  something the re-plan moved, not through the packed data.
+- `LLAMA_QWEN4_PACK_KPOOL=2` is the probe: the plain reduction plus the dense copy that nothing reads. It re-plans like
+  the packed graph (the host test pins this) and has the plain bytes on the host. One device run of it, compared with
+  the accepted logits, settles it: differing logits mean a layout sensitivity of the device or its caches (an address
+  keyed cache, a replay slot, an input staging entry, or an unwritten read that the new layout exposes), independent of
+  packing; identical logits mean the packed graph itself does something the host model does not.
+
 ## Matched baseline and ranked ceilings (A2, `llama.cpp-31oy`)
 
 One traced process, `ple-replay`, supplies every figure here. Its logits match the plain control and its

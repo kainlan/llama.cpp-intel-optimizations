@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -1023,6 +1024,16 @@ static ggml_tensor * qsa_top_k_rows(
     return res;
 }
 
+// LLAMA_QWEN4_PACK_KPOOL=2, the probe of llama.cpp-vmox: the graph the packed experiment re-plans like, with the plain
+// reduction. Same conditions as the packed graph, and the same answer for the reserve, the execution and a reused graph.
+static bool qwen4_pack_kpool_probe(const llama_cparams & cparams) {
+    static const bool probe = [] {
+        const char * env = getenv("LLAMA_QWEN4_PACK_KPOOL");
+        return env && strcmp(env, "2") == 0;
+    }();
+    return probe && cparams.offload_kqv && cparams.n_seq_max == 1;
+}
+
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
 // returns the selection mask over the n_kv cells, or with row lists (inp_kpool->n_group > 0) the mask of each row
@@ -1057,6 +1068,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // pool only the blocks this ubatch completes or regroups
     ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
     GGML_ASSERT(rows->ne[0] == idx_dim && rows->ne[1] == kpool*n_new);
+    if (!cparams.qwen4_pack_kpool && qwen4_pack_kpool_probe(cparams)) {
+        // the plain reduction beside the copy the packed graph makes: same re-plans, same bytes expected
+        if (ggml_tensor * copy = qwen4_kpool_probe_copy(ctx0, rows, kpool)) {
+            ggml_build_forward_expand(gf, copy);
+        }
+    }
     ggml_tensor * pooled_new = qwen4_kpool_mean(ctx0, rows, kpool, cparams.qwen4_pack_kpool);
     pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
 
