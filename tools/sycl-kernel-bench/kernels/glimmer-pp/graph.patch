@@ -1,22 +1,259 @@
 diff --git a/ggml/src/ggml-sycl/CMakeLists.txt b/ggml/src/ggml-sycl/CMakeLists.txt
+index a8be379..46579b5 100644
 --- a/ggml/src/ggml-sycl/CMakeLists.txt
 +++ b/ggml/src/ggml-sycl/CMakeLists.txt
-@@ -118,2 +118,6 @@
+@@ -118,2 +118,6 @@ endif()
  target_sources(ggml-sycl PRIVATE ${GGML_HEADERS_SYCL} ${GGML_SOURCES_SYCL})
 +if (NOT IS_ABSOLUTE "${GLIMMER_DIAGNOSTIC_LIBRARY}" OR NOT EXISTS "${GLIMMER_DIAGNOSTIC_LIBRARY}")
 +    message(FATAL_ERROR "Pass the absolute path to the verified G31 libexperiment.so")
 +endif()
 +target_link_libraries(ggml-sycl PRIVATE "${GLIMMER_DIAGNOSTIC_LIBRARY}")
  # Gate the ordinary module in both BUILD_TESTING=ON and OFF configurations.
+diff --git a/ggml/src/ggml-sycl/common.hpp b/ggml/src/ggml-sycl/common.hpp
+index 1be6bf9..0c8ed12 100644
+--- a/ggml/src/ggml-sycl/common.hpp
++++ b/ggml/src/ggml-sycl/common.hpp
+@@ -6864,2 +6864,8 @@ struct ggml_backend_sycl_context {
+         slot                      mask;
++        // GLIMMER_MASK_ONCE diagnostic: the second distinct mask of one graph_compute and which compute, tensor and
++        // staged address each of the two mask slots holds. A slot is reused only for the compute that filled it.
++        slot                mask_alt;
++        const ggml_tensor * mask_key[2] = { nullptr, nullptr };
++        const void *        mask_dev[2] = { nullptr, nullptr };
++        uint64_t            mask_seq    = 0;
+         slot                      rel_table;
+diff --git a/ggml/src/ggml-sycl/fattn-common.hpp b/ggml/src/ggml-sycl/fattn-common.hpp
+index ff1388d..ba00c16 100644
+--- a/ggml/src/ggml-sycl/fattn-common.hpp
++++ b/ggml/src/ggml-sycl/fattn-common.hpp
+@@ -207,2 +207,5 @@ static inline void dequantize_V_f16(
+ struct fattn_params {
++    // GLIMMER_FA_TILE diagnostic: row-tile size the oneDNN path may run with bounded K ranges. Set only by
++    // ggml_sycl_fattn_glimmer_tile after it read the mask and proved the start-0 causal shape; 0 = off.
++    int32_t      glimmer_row_tile = 0;
+     const char * Q;
+diff --git a/ggml/src/ggml-sycl/fattn-onednn.cpp b/ggml/src/ggml-sycl/fattn-onednn.cpp
+index 2c6806d..d9bfac7 100644
+--- a/ggml/src/ggml-sycl/fattn-onednn.cpp
++++ b/ggml/src/ggml-sycl/fattn-onednn.cpp
+@@ -13,2 +13,3 @@
+ #    include "fattn-onednn-chunk.hpp"
++#    include "../../../tools/sycl-kernel-bench/kernels/glimmer-pp/mask-tile.hpp"
+ 
+@@ -1222,5 +1223,21 @@ bool ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, const fatt
+     const size_t chunk_budget = ggml_sycl::unified_cache_onednn_graph_scratch_direct_cap_bytes(ctx.device) / 2;
+-    const ggml_sycl::onednn_fa_row_chunks chunks = ggml_sycl::onednn_fa_plan_row_chunks(
++    ggml_sycl::onednn_fa_row_chunks chunks = ggml_sycl::onednn_fa_plan_row_chunks(
+         active_params.ne01, active_params.ne11, H_q, ggml_type_size(active_params.Q_type), chunk_budget);
+ 
++    // GLIMMER_FA_TILE diagnostic: params.glimmer_row_tile is set only after the caller proved the mask is the start-0
++    // causal mask of a 512 x 512 op (mask-tile.hpp). Run the rows in tiles of that size, each against the K/V columns
++    // [0, tile_k_end) its rows can attend: a masked column contributes exactly zero to the softmax, so the result of
++    // the proven shape is unchanged and the device probe checks it bit for bit. Every decision is made here, before
++    // the first execute, so a decline writes nothing. Any other shape runs as before.
++    const int64_t tile_rows = params.glimmer_row_tile;
++    const bool    tiled     = tile_rows > 0 && layout_plan.kind == ggml_sycl_onednn_fa_layout_kind::DIRECT &&
++                           chunks.n_chunks == 1 && active_params.ne01 == glimmer_mask::PROVEN_ROWS &&
++                           active_params.ne11 == glimmer_mask::PROVEN_N_KV && active_params.mask != nullptr &&
++                           active_params.mask_type == GGML_TYPE_F16 && glimmer_mask::tile_supported((int) tile_rows);
++    if (tiled) {
++        chunks.rows      = tile_rows;
++        chunks.n_chunks  = glimmer_mask::PROVEN_ROWS / tile_rows;
++        chunks.tail_rows = tile_rows;
++    }
++
+     sdpa_shape_key key;
+@@ -1288,2 +1305,25 @@ bool ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, const fatt
+     std::shared_ptr<sdpa_compiled_entry> tail_entry;
++    // Tiled run: one key and entry per distinct K length; tile_slot[c] names the entry chunk c executes.
++    std::vector<sdpa_shape_key>                       tile_keys;
++    std::vector<std::shared_ptr<sdpa_compiled_entry>> tile_ents;
++    std::vector<size_t>                               tile_slot;
++    if (tiled) {
++        for (int64_t c = 0; c < chunks.n_chunks; ++c) {
++            sdpa_shape_key tk = key;
++            tk.ne11           = (int) glimmer_mask::tile_k_end((c + 1) * tile_rows, glimmer_mask::PROVEN_N_KV,
++                                                                glimmer_mask::K_ALIGN);
++            size_t slot       = tile_keys.size();
++            for (size_t i = 0; i < tile_keys.size(); ++i) {
++                if (tile_keys[i].ne11 == tk.ne11) {
++                    slot = i;
++                    break;
++                }
++            }
++            if (slot == tile_keys.size()) {
++                tile_keys.push_back(tk);
++            }
++            tile_slot.push_back(slot);
++        }
++        tile_ents.resize(tile_keys.size());
++    }
+     {
+@@ -1294,5 +1334,14 @@ bool ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, const fatt
+ 
+-        const sdpa_shape_key *                 keys[2]  = { &key, &tail_key };
+-        std::shared_ptr<sdpa_compiled_entry> * slots[2] = { &entry, &tail_entry };
+-        const int                              n_keys   = (tail_key.ncols != key.ncols) ? 2 : 1;
++        std::vector<const sdpa_shape_key *>                 keys  = { &key, &tail_key };
++        std::vector<std::shared_ptr<sdpa_compiled_entry> *> slots = { &entry, &tail_entry };
++        int                                                 n_keys = (tail_key.ncols != key.ncols) ? 2 : 1;
++        if (tiled) {
++            keys.clear();
++            slots.clear();
++            for (size_t i = 0; i < tile_keys.size(); ++i) {
++                keys.push_back(&tile_keys[i]);
++                slots.push_back(&tile_ents[i]);
++            }
++            n_keys = (int) tile_keys.size();
++        }
+         for (int i = 0; i < n_keys; ++i) {
+@@ -1339,3 +1388,6 @@ bool ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, const fatt
+         }
+-        if (n_keys == 1) {
++        if (tiled) {
++            entry      = tile_ents[0];
++            tail_entry = tile_ents[0];
++        } else if (n_keys == 1) {
+             tail_entry = entry;
+@@ -1432,3 +1484,5 @@ bool ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, const fatt
+             const bool            is_tail = (c == chunks.n_chunks - 1);
+-            sdpa_compiled_entry & part    = is_tail ? *tail_entry : *entry;
++            sdpa_compiled_entry & part    = tiled     ? *tile_ents[tile_slot[(size_t) c]] :
++                                            is_tail   ? *tail_entry :
++                                                        *entry;
+             const int64_t         r0      = c * chunks.rows;
+diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
+index d9d0861..ce3a68a 100644
+--- a/ggml/src/ggml-sycl/fattn.cpp
++++ b/ggml/src/ggml-sycl/fattn.cpp
+@@ -27,2 +27,3 @@
+ #include "mem-ops.hpp"
++#include "../../../tools/sycl-kernel-bench/kernels/glimmer-pp/mask-tile.hpp"
+ #include "sycl-kernel-profiler.hpp"
+@@ -928,2 +929,4 @@ static void ggml_sycl_fattn_operand_stage_free_all(ggml_backend_sycl_context::fa
+     ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.mask.dev, stage.mask.capacity, stage.mask.owner);
++    ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.mask_alt.dev, stage.mask_alt.capacity,
++                                 stage.mask_alt.owner);
+     ggml_sycl_fattn_counted_free(g_fattn_operand_stage_allocs, stage.rel_table.dev, stage.rel_table.capacity,
+@@ -958,2 +961,4 @@ static void ggml_sycl_fattn_operand_stage_retire_all(ggml_backend_sycl_context::
+     ggml_sycl_fattn_operand_stage_retire(stage, stage.mask);
++    ggml_sycl_fattn_operand_stage_retire(stage, stage.mask_alt);
++    stage.mask_seq = 0;
+     ggml_sycl_fattn_operand_stage_retire(stage, stage.rel_table);
+@@ -1149,2 +1154,92 @@ static const char * ggml_sycl_fattn_operand_stage_src(ggml_backend_sycl_context:
+ 
++// GLIMMER_MASK_ONCE=1 diagnostic: stage the mask once per distinct mask tensor of one graph_compute instead of once per
++// FlashAttention op. The two slots own their allocations through the stage's mem_handles; a slot is reused only when it
++// was filled for this graph_compute_seq from this tensor and still sits at the address it was filled at, so no pointer
++// outlives its compute. Declines (nullptr) while a command graph records, since the recorded graph bakes the address.
++static const char * ggml_sycl_fattn_mask_stage_once(ggml_backend_sycl_context & ctx,
++                                                    const ggml_tensor *         mask,
++                                                    int                         device,
++                                                    sycl::queue *               stream) {
++    static const bool enabled = [] {
++        const char * v = std::getenv("GLIMMER_MASK_ONCE");
++        return v && v[0] == '1' && !v[1];
++    }();
++    if (!enabled || !mask || !stream || ggml_sycl_graph_recording_this_thread()) {
++        return nullptr;
++    }
++    auto & stage = ctx.fattn_buffers.operand_stage;
++    ggml_backend_sycl_context::fattn_operand_stage::slot * slots[2] = { &stage.mask, &stage.mask_alt };
++    if (stage.mask_seq != ctx.graph_compute_seq) {
++        stage.mask_key[0] = stage.mask_key[1] = nullptr;
++        stage.mask_dev[0] = stage.mask_dev[1] = nullptr;
++        stage.mask_seq                        = ctx.graph_compute_seq;
++    }
++    int pick = -1;
++    for (int i = 0; i < 2; ++i) {
++        if (stage.mask_key[i] == mask && slots[i]->dev && stage.mask_dev[i] == slots[i]->dev) {
++            return static_cast<const char *>(slots[i]->dev);
++        }
++        if (pick < 0 && !stage.mask_key[i]) {
++            pick = i;
++        }
++    }
++    if (pick < 0) {
++        pick = 0;
++    }
++    const char * dev = ggml_sycl_fattn_operand_stage_src(stage, *slots[pick], mask, device, stream, "mask");
++    if (dev && dev == static_cast<const char *>(slots[pick]->dev)) {
++        stage.mask_key[pick] = mask;
++        stage.mask_dev[pick] = dev;
++    } else {
++        stage.mask_key[pick] = nullptr;  // device-resident operand or no slot: nothing to reuse
++        stage.mask_dev[pick] = nullptr;
++    }
++    return dev;
++}
++
++// GLIMMER_FA_TILE=<128|256> diagnostic (0 or unset = off): returns the row-tile size the oneDNN path may run
++// this op with, bounded K ranges per tile, or 0 to decline. The decision reads the mask itself: it is host-pinned,
++// f16, 512 x 512, and equal bit for bit to the start-0 causal mask (mask-tile.hpp, covered by check-mask.cpp), so a
++// tile of rows [t0, t1) attends columns [0, t1) only. The verdict is cached per mask tensor and graph_compute_seq,
++// never across computes, and nothing is written here. A recording command graph declines.
++static int ggml_sycl_fattn_glimmer_tile(ggml_backend_sycl_context & ctx, const ggml_tensor * dst, int device) {
++    static const int tile = [] {
++        const char * v = std::getenv("GLIMMER_FA_TILE");
++        const int    t = v ? std::atoi(v) : 0;
++        return glimmer_mask::tile_supported(t) ? t : 0;
++    }();
++    if (!tile || ggml_sycl_graph_recording_this_thread()) {
++        return 0;
++    }
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * mask = dst->src[3];
++    if (!mask || dst->src[4] || mask->type != GGML_TYPE_F16 || mask->ne[0] != glimmer_mask::PROVEN_N_KV ||
++        mask->ne[1] != glimmer_mask::PROVEN_ROWS || mask->ne[2] != 1 || mask->ne[3] != 1 || mask->nb[0] != 2 ||
++        mask->nb[1] % 2 != 0 || Q->ne[1] != glimmer_mask::PROVEN_ROWS || Q->ne[3] != 1 ||
++        K->ne[1] != glimmer_mask::PROVEN_N_KV || K->ne[3] != 1) {
++        return 0;
++    }
++    struct verdict {
++        const ggml_tensor * mask = nullptr;
++        uint64_t            seq  = 0;
++        bool                ok   = false;
++    };
++    static thread_local verdict cache[2];
++    static thread_local int     next = 0;
++    for (const verdict & v : cache) {
++        if (v.mask && v.mask == mask && v.seq == ctx.graph_compute_seq) {
++            return v.ok ? tile : 0;
++        }
++    }
++    bool ok = false;
++    void * resolved = ggml_sycl_resolve_tensor_ptr(const_cast<ggml_tensor *>(mask), device);
++    if (resolved && ggml_sycl_get_alloc_type(resolved) == sycl::usm::alloc::host) {
++        ok = glimmer_mask::mask_is_causal_start0(static_cast<const uint16_t *>(resolved), mask->nb[1] / 2);
++    }
++    cache[next] = { mask, ctx.graph_compute_seq, ok };
++    next        = (next + 1) % 2;
++    return ok ? tile : 0;
++}
++
+ // Releases every FlashAttention buffer the context owns. The context's destructor calls it once its queues are
+@@ -3901,4 +3996,6 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
+     auto &        operand_stage = ctx.fattn_buffers.operand_stage;
++    const char * once_mask = graph_mask ? nullptr : ggml_sycl_fattn_mask_stage_once(ctx, mask, device, stream_ptr);
+     params.mask =
+         graph_mask ? graph_mask :
++        once_mask  ? once_mask :
+         mask ? ggml_sycl_fattn_operand_stage_src(operand_stage, operand_stage.mask, mask, device, stream_ptr, "mask") :
+@@ -3955,2 +4052,4 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
+ 
++    params.glimmer_row_tile = ggml_sycl_fattn_glimmer_tile(ctx, dst, device);
++
+     // Q dimensions: [batch, n_heads, n_queries, head_dim]
 diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
+index 0cfc742..4fcc662 100644
 --- a/ggml/src/ggml-sycl/ggml-sycl.cpp
 +++ b/ggml/src/ggml-sycl/ggml-sycl.cpp
 @@ -13,2 +13,3 @@
  #include <assert.h>
 +#include "../../../tools/sycl-kernel-bench/kernels/glimmer-pp/experiment.hpp"
  #include <float.h>
-@@ -64288,4 +64289,21 @@
-                 (src1_dq_scratch ? src1_dq_scratch : src1_as_f16.get());
+@@ -64289,2 +64290,19 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
  #if GGML_SYCL_DNNL
 +        // O uses the already bound main-queue cast and the ordinary matrix owner lifetime.
 +        if (ne00 == 4096 && row_diff == 6656 && src1_ncols == 512 && src0->type == GGML_TYPE_Q4_K &&
@@ -36,16 +273,11 @@ diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
 +            }
 +        }
          bool used_woq = false;
-         if (src0->type == GGML_TYPE_Q4_0 && row_diff > 0 && ggml_is_contiguous(src0)) {
-@@ -119311,4 +119329,5 @@
-     }
-     return true;
+@@ -119313,2 +119331,3 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
  }
 +#include "../../../tools/sycl-kernel-bench/kernels/glimmer-pp/caller.hpp"
  #endif
-@@ -120389,5 +120408,20 @@
-                 }
-             }
+@@ -120391,2 +120410,17 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
  #ifdef GGML_SYCL_GRAPH
 +            if (node->op == GGML_OP_MUL_MAT && node->ne[1] == 512 && fusion_site_on(8) && !cpu_offload_active &&
 +                !host_compute_enabled && !dense_run.ranges_active() && !sycl_ctx->graph_recording_dispatch &&
@@ -63,11 +295,11 @@ diff --git a/ggml/src/ggml-sycl/ggml-sycl.cpp b/ggml/src/ggml-sycl/ggml-sycl.cpp
 +                }
 +            }
              if (group_projections && (node->op == GGML_OP_GLU || node->op == GGML_OP_UNARY) && !g_sycl_tg_dump_mul &&
-                 !ggml_sycl::e2e_tg_profile_enabled() && !g_ggml_sycl_debug &&
 diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
+index 8719655..a19c309 100644
 --- a/src/models/muse-glimmer.cpp
 +++ b/src/models/muse-glimmer.cpp
-@@ -96,7 +96,7 @@
+@@ -96,6 +96,6 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
              ggml_tensor * gate = nullptr;
 -            // Schedule independent decode projections before any of their consumers.
 +            // Schedule independent decode and full prompt projections before their consumers.
@@ -77,4 +309,3 @@ diff --git a/src/models/muse-glimmer.cpp b/src/models/muse-glimmer.cpp
 +            // Scratch experiment only: leave transformed branches (including adapters) alone.
 +            if ((n_tokens == 1 || n_tokens == 512) && !model.layers[il].wqkv) {
                  const auto direct = [&](ggml_tensor * t, ggml_tensor * w) {
-                     const auto * mm = t->op == GGML_OP_RESHAPE ? t->src[0] : nullptr;

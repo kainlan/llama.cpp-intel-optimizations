@@ -168,6 +168,23 @@ and 30 replays. Do not time a build that fails this check or any of
 the three short controls in section 57. Do not leave graph diagnostics
 on for timing.
 
+## Attention row tiles and mask staging (cue2)
+
+Two diagnostics in `graph.patch`, both off by default. `GLIMMER_FA_TILE=<128|256>`
+runs the oneDNN attention in row tiles, each against the K columns its rows can
+attend. It reads the mask and accepts only a host-pinned 512x512 FP16 causal mask at
+start position 0; any other shape runs as before. `GLIMMER_MASK_ONCE=1` stages each
+distinct mask once per graph instead of once per layer.
+
+`mask-probe` measures both without a model (`--all` adds the declined shapes),
+`check-mask` checks the predicate and tile ranges on the host. B70, start 0,
+us per layer: one 512-row call 166.8, 128-row tiles 115.3 with every K column and
+116.4 with bounded K, 256-row bounded tiles 119.4. All exact on six operand sets.
+So the gain comes from splitting the rows, not from the shorter K range. 64 and 32
+rows are slower than 128, and most of those arms change output bits. At starts 528
+and 1040 and local 4096 the bounded arms change bits, so the hook declines there.
+Staging once saves 1.36 ms per prompt of 52 layers at start 0.
+
 ## Optional projection profile (section 69)
 
 For a separate **capture only** build, add `-DGLIMMER_CAPTURE_EVENTS`
