@@ -340,3 +340,49 @@ and needs nothing from the mirror. Nothing else decides: the device kernel has n
 writer of the host tensor knows nothing about the mirror except that it moves the host epoch. A refill copies host
 cells `[0, cap)` to the mirror at a decode boundary, after the last reader is done, and sets the fill epoch to the
 host epoch. The model of this preflight is `kv_loan_test::mirror` in `ggml/src/ggml-sycl/tests/kv-loan-preflight.hpp`.
+
+### 1. Readers and writers of a host-KV layer
+
+Read at `8ec30dde31`. `kv` is the number of cells in the cache (1,048,576), `n_kv` the padded read extent, `row` the
+bytes of one cell. Marks: **bounded** means the byte range is a closed function of cell indices at the cited line.
+**Not proven** names what is missing. **Not reachable** is for this model with one sequence. Files without a directory
+are in `src/`; `fattn.cpp` and `ggml-sycl.cpp` are in `ggml/src/ggml-sycl/`.
+
+| # | Site | Tensor | Access and byte range | Thread or queue | Pointer past the call | Mark |
+|---|---|---|---|---|---|---|
+| W1 | `cpy_k`, `cpy_v`: `ggml_set_rows` (`llama-kv-cache.cpp:1803`, `:1838`, built at `models/qwen4exp.cpp:1275-1276`) | K, V | write one row per token at `idx*row`; a list of any cell indices, not a run; no padding | graph, CPU threads (the tensor is host tier) | none | bounded per row; the list is a preflight input (A, D) |
+| W2 | `clear(true)`: `ggml_backend_buffer_clear` (`llama-kv-cache.cpp:676-679`) | K, V | write the whole buffer, all `kv` cells | caller, no graph | none | bounded; moves the host epoch (E) |
+| W3 | `state_read_data` (`llama-kv-cache.cpp:3150`; K `:3232-3233`, V `:3266-3267`) | K, V | write runs `[from*row, to*row)` of consecutive cells | caller; with the host reader the bytes land in its destructor (`llama-context.cpp:7900-7922`), before `state_set_data` returns (`:8358`) | tensor, offset and size, no data pointer | bounded; moves the host epoch (E) |
+| W4 | `state_clear` (`llama-kv-cache.cpp:3349`): `ggml_backend_tensor_memset` (K `:3378`, `:3381`; V `:3400`, `:3403`) | K, V | zero a run of cells, or single cells | caller, no graph | none | bounded; moves the host epoch (E) |
+| W5 | stream copy in `update` (`llama-kv-cache.cpp:1112-1139`) | K, V | copy a whole stream tensor | caller, after `llama_synchronize` (`:1115`) | none | not reachable: it asserts more than one stream (`:1113`), and one sequence has one (`:209`) |
+| W6 | K-shift in `update` (`llama-kv-cache.cpp:1142-1182`; graph built `:1160`, computed `:1169`) | K | rewrite K in place | graph, CPU threads | none | bounded (whole tensor); reachable, the gate refuses two other cases only (`:1496-1505`); moves the host epoch (E) |
+| R1 | `get_k`, `get_v` views (`llama-kv-cache.cpp:1711`, `:1734`), read by the masked attention (`llama-graph.cpp:3421`) | K, V | read `[0, n_kv*row)`; `n_kv = min(kv, max(256, frontier padded to 256))` (`llama-kv-cache.cpp:1590-1603`), so up to 255 cells past the frontier | graph, CPU threads | none | bounded (B) |
+| R2 | the same views read by the row-list attention (`llama-graph.cpp:3418`) | K, V | read the rows of a list | graph, CPU threads | none | bounded on the host; no SYCL kernel takes a row list (`fattn.cpp:2728-2732`), so there is no device form |
+| R3 | `state_write_data` (`llama-kv-cache.cpp:2871`; K `:2900-2903`, V `:2927-2930`) | K, V | read runs of used cells | caller; the host writer moves the bytes in its destructor (`llama-context.cpp:7829-7852`) | tensor, offset and size | bounded, read only |
+| R4 | on-device sequence state (`llama-context.cpp:8020-8114`) | K, V | read runs of used cells | caller | a `ggml_view_1d` over the KV tensor is kept across calls (`:8056`, `:8061-8101`) | not proven for a design that moves or lends the host tensor; this design never does |
+| R5 | device attention kernel, device form only (`fattn.cpp:3867-3877`) | mirror of K, V | read `[0, n_kv*row)`; the `n_kv_max` hint is ignored and the mask decides (`:3845-3846`); F16 only (`:2761-2766`) | device queue; may still run after `graph_compute` returns | raw device pointers in the queued kernel and in a recorded replay graph | not proven: K5 must show the mirror outlives every queued kernel and every recording (G) |
+| I1 | raw indexer key: `cpy_k` (`models/qwen4exp.cpp:1053`) | indexer | write one row per token: key part, pooled part zeroed | graph, CPU threads | none | bounded per row; not mirrored |
+| I2 | `gather_key_gate` (`llama-memory-hybrid-idx.cpp:692-693`) over a view of all cells (`:688`) | indexer | read a row list | graph, CPU threads | none | bounded per row; not mirrored |
+| I3 | `scatter_pooled` (`llama-memory-hybrid-idx.cpp:696-697`) over a view of all cells (`:689`) | indexer | write a row list: each pool's last member row; after an edit, rows below the frontier (`:771-781`) | graph, CPU threads | none | bounded per row; not mirrored (C applies if it ever is) |
+| I4 | `gather_pooled` (`llama-memory-hybrid-idx.cpp:700-701`) | indexer | read every pooled row; the result is uploaded for the score (`docs/backend/data/qwen4-decode-edges.md`, copy 9) | graph, CPU threads | none | bounded per row; not mirrored |
+
+Not in the table because they touch no tensor byte: `seq_rm` (`llama-kv-cache.cpp:683-738`) and `seq_cp` inside one
+stream (`:752-777`) change cell metadata only. `seq_rm` moves the head down (`:707-708`), so a later step can write
+below the frontier. That is class A.
+
+What the table says for the mirror:
+
+- W1 is the only writer inside the decode loop. Its device twin takes the same index list (A), and every index must be
+  below `cap` (D).
+- W2, W3, W4 and W6 run outside the decode graph and write runs or whole tensors. They get no device twin. Each moves
+  the host epoch, and the next preflight refuses until a refill (E).
+- R1 is the only padded access (B).
+- No existing reader or writer changes. The one data pointer held across calls (R4) points at the host tensor, which
+  this design never moves, lends or shrinks.
+- The indexer storage stays on the host. The mirror holds K and V only.
+- Replay: today these layers' attention runs on the CPU (`docs/backend/data/qwen4-decode-edges.md`, copies 10 to 12),
+  so no recorded device graph holds a K or V pointer. In device form a recording holds the mirror's device pointers
+  (R5). The mirror is allocated once and never moves, so those pointers stay valid while the context lives. The order
+  at context destroy (recordings dropped before the mirror is released) is not proven and is K5's to show.
+- Context destroy: the host tenant slots are erased by context id (`ggml-sycl.cpp:12394-12407`). The mirror needs the
+  same rule, after the last kernel and recording.
