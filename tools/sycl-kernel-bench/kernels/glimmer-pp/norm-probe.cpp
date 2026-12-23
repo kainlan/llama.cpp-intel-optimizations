@@ -5,7 +5,7 @@
 // built by norm-reference.cpp with the backend's flags. Every bit of r (F32) and of the half output is compared.
 // The reference intermediate `a` (F32) is not an output of the fused kernel and is not compared.
 //
-// Usage: norm-probe [pre_eps] [rounds]       (defaults 1e-6, 16)
+// Usage: norm-probe [pre_eps] [rounds]       (defaults 1e-5, the f_norm_rms_eps of Muse-Glimmer 30B, and 16)
 // Select the card with ONEAPI_DEVICE_SELECTOR=level_zero:0. Exit code 0 only when every check passes.
 #include "norm-reference.hpp"
 #include "norm.hpp"
@@ -22,11 +22,13 @@
 
 namespace {
 
-constexpr int      rows   = 512;
-constexpr int      cols   = 6656;
-constexpr size_t   n      = size_t(rows) * cols;
-constexpr size_t   guard  = 4096;        // elements of sentinel on each side of every written buffer
-constexpr uint32_t poison = 0xADADADAD;  // the fill byte of poison_all and of the guards, as F32
+constexpr int           rows        = 512;
+constexpr int           cols        = 6656;
+constexpr size_t        n           = size_t(rows) * cols;
+constexpr size_t        guard       = 4096;  // elements of sentinel on each side of every written buffer
+// Fill byte of poison_all and of the guards. As F32 and as half it is a NaN, which no case may produce: a finite
+// pattern such as 0xADAD occurs by chance in millions of half outputs.
+constexpr unsigned char poison_byte = 0xFF;
 
 bool g_ok = true;
 
@@ -57,13 +59,13 @@ template <typename T> struct buffer {
 
     void poison_all() const {
         std::vector<T> host(len + 2 * guard);
-        std::memset(host.data(), 0xAD, host.size() * sizeof(T));
+        std::memset(host.data(), poison_byte, host.size() * sizeof(T));
         q->memcpy(raw, host.data(), host.size() * sizeof(T)).wait();
     }
 
     void upload(const std::vector<T> & v) const {
         std::vector<T> host(len + 2 * guard);
-        std::memset(host.data(), 0xAD, host.size() * sizeof(T));
+        std::memset(host.data(), poison_byte, host.size() * sizeof(T));
         std::memcpy(host.data() + guard, v.data(), len * sizeof(T));
         q->memcpy(raw, host.data(), host.size() * sizeof(T)).wait();
     }
@@ -89,7 +91,7 @@ template <typename T> bool guards_intact(const std::vector<T> & host, size_t len
         unsigned char d[sizeof(T)];
         std::memcpy(d, &host[guard + len + i], sizeof(T));
         for (size_t b = 0; b < sizeof(T); ++b) {
-            if (c[b] != 0xAD || d[b] != 0xAD) {
+            if (c[b] != poison_byte || d[b] != poison_byte) {
                 return false;
             }
         }
@@ -106,11 +108,11 @@ template <typename T> verdict compare(const buffer<T> & a, const buffer<T> & b) 
         if constexpr (sizeof(T) == 4) {
             uint32_t u;
             std::memcpy(&u, &hb[guard + i], 4);
-            v.poisoned += u == poison;
+            v.poisoned += u == 0xFFFFFFFFu;
         } else {
             uint16_t u;
             std::memcpy(&u, &hb[guard + i], 2);
-            v.poisoned += u == 0xADAD;
+            v.poisoned += u == 0xFFFF;
         }
     }
     return v;
@@ -242,7 +244,7 @@ double ns(const sycl::event & e, bool end) {
 
 int main(int argc, char ** argv) {
     const float eps_post = 1e-8f;
-    const float eps_pre  = argc > 1 ? std::strtof(argv[1], nullptr) : 1e-6f;
+    const float eps_pre  = argc > 1 ? std::strtof(argv[1], nullptr) : 1e-5f;
     const int   rounds   = std::max(12, argc > 2 ? std::atoi(argv[2]) : 16);
     setvbuf(stdout, nullptr, _IOLBF, 0);
 

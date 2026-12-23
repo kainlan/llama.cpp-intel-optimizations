@@ -31,9 +31,9 @@ sycl::event glimmer_ref_post(sycl::queue & q,
                     it.barrier(sycl::access::fence_space::local_space);
                 }
                 rms_norm_mul_add_f32_slm_cached(x, w, add, dst, ncols, ncols, (int64_t) ncols * nrows,
-                                                (int64_t) ncols * nrows, 0, 0, 0, ncols, 1, 1, 1, ncols, 0, 0, ncols, 1,
-                                                1, 1, ncols, (int64_t) ncols * nrows, (int64_t) ncols * nrows, eps, it,
-                                                get_pointer(s_sum), get_pointer(s_x), wgs);
+                                                (int64_t) ncols * nrows, 0, 0, 0, ncols, 1, 1, 1, ncols, 0, 0, ncols,
+                                                nrows, 1, 1, ncols, (int64_t) ncols * nrows, (int64_t) ncols * nrows,
+                                                eps, it, get_pointer(s_sum), get_pointer(s_x), wgs);
             });
     });
 }

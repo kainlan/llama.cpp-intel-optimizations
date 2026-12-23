@@ -52,7 +52,7 @@ static glimmer_norm_facts valid_facts() {
     f.w_post           = weight_tensor(0x20000000);
     f.w_pre            = weight_tensor(0x20010000);
     f.eps_post         = 1e-8f;
-    f.eps_pre          = 1e-6f;
+    f.eps_pre          = 1e-5f;
     f.half_lo          = 0x30000000;
     f.half_bytes       = M / 2;
     f.side_lo          = 0x40000000;
@@ -73,7 +73,7 @@ static void check_decisions() {
     const glimmer_norm_facts base = valid_facts();
     const glimmer_norm_plan  ok   = glimmer_norm_decide(base);
     check_condition(ok.reason == GLIMMER_NORM_OK);
-    check_condition(ok.eps_post == 1e-8f && ok.eps_pre == 1e-6f);
+    check_condition(ok.eps_post == 1e-8f && ok.eps_pre == 1e-5f);
     check_condition(ok.half_bytes == uint64_t(glimmer_norm_cols) * glimmer_norm_rows * 2);
 
     // r computed in place over x or over res is the one overlap the kernel supports.
@@ -266,10 +266,10 @@ static void check_numeric_controls() {
     // Positive control: the model is deterministic.
     check_condition(bits(ref) == bits(sum_squares(row.data(), n, ORDER_REFERENCE)));
     // Negative controls: each changed property must change the bits, or the check could not see it.
-    // The epsilon swap needs an input small enough for 1e-8 and 1e-6 to matter.
+    // The epsilon swap needs an input small enough for 1e-8 and 1e-5 to matter.
     std::vector<float> tiny(n, 1e-4f);
     const float        eps_a        = row_scale(tiny.data(), n, 1e-8f, ORDER_REFERENCE);
-    const float        eps_b        = row_scale(tiny.data(), n, 1e-6f, ORDER_REFERENCE);
+    const float        eps_b        = row_scale(tiny.data(), n, 1e-5f, ORDER_REFERENCE);
     const bool         eps_differs  = bits(eps_a) != bits(eps_b);
     const bool         seq_differs  = bits(ref) != bits(sum_squares(row.data(), n, ORDER_SEQUENTIAL));
     const bool         pair_differs = bits(ref) != bits(sum_squares(row.data(), n, ORDER_PAIRWISE));
