@@ -3712,6 +3712,49 @@ static int case_mirror_f_no_durable_copy() {
     return 0;
 }
 
+// G: the reader claim of the step before is still held, so a kernel may still read the mirror.
+static int case_mirror_g_busy_reader() {
+    using namespace mirror_fixture;
+    fixture f;
+    CHECK(f.ready, "the fixture fills its mirror");
+    const mirror_step   first = step_at(5, CAP, 20);
+    const mirror_answer held  = f.m->preflight(first);
+    CHECK_EQ(held.refused, kv_loan_test::MIRROR_CLASS_BIND, "the first step binds");
+    f.m->run_bound(first);
+
+    const std::vector<uint8_t> host   = f.m->host_bytes();
+    const std::vector<uint8_t> device = f.m->mirror_bytes();
+    CHECK_EQ(f.m->preflight(step_at(6, CAP, 30)).refused, kv_loan_test::MIRROR_CLASS_G_BUSY_READER,
+             "the next step is refused while the reader runs");
+    CHECK(!f.m->refill(), "a refill is refused while the reader runs");
+    CHECK(f.m->host_bytes() == host && f.m->mirror_bytes() == device, "a refusal changes no byte");
+
+    CHECK(f.m->release(held, 41), "the reader ends");
+    const mirror_answer next = f.m->preflight(step_at(6, CAP, 30));
+    CHECK_EQ(next.refused, kv_loan_test::MIRROR_CLASS_BIND, "the next step binds once the reader ended");
+    CHECK_EQ(next.wait_event, 41, "the next step chains on the reader's event");
+    CHECK(f.m->release(next, 42), "the next step releases its claim");
+    case_figure("refused while claimed, then binds after event %d", 41);
+    return 0;
+}
+
+// H: the host slot is one row smaller than the layer, so host form cannot hold every cell.
+static int case_mirror_h_no_rollback() {
+    using namespace mirror_fixture;
+    fixture f;
+    CHECK(f.ready, "the fixture fills its mirror");
+    (void) f.slots.add("kv_host", LAYER, std::make_shared<int>(0), CELLS * ROW - ROW);
+    if (int rc = refuses(f, step_at(5, CAP, 20), kv_loan_test::MIRROR_CLASS_H_NO_ROLLBACK)) {
+        return rc;
+    }
+    (void) f.slots.add("kv_host", LAYER, std::make_shared<int>(0), CELLS * ROW);
+    if (int rc = binds(f, step_at(5, CAP, 20))) {
+        return rc;
+    }
+    case_figure("%zu B host slot refused, %zu B binds", CELLS * ROW - ROW, CELLS * ROW);
+    return 0;
+}
+
 // Runs a case unless KRT_ONLY names another one (a RED capture runs one case alone).
 static int run_case(const char * name, int (*fn)()) {
     const char * only = std::getenv("KRT_ONLY");
@@ -4739,6 +4782,12 @@ int main() {
         return rc;
     }
     if (int rc = run_case("mirror_f_no_durable_copy", case_mirror_f_no_durable_copy)) {
+        return rc;
+    }
+    if (int rc = run_case("mirror_g_busy_reader", case_mirror_g_busy_reader)) {
+        return rc;
+    }
+    if (int rc = run_case("mirror_h_no_rollback", case_mirror_h_no_rollback)) {
         return rc;
     }
     if (int rc = run_case("t31b_host_room_refusal_device", case_t31b_host_room_refusal_device)) {
