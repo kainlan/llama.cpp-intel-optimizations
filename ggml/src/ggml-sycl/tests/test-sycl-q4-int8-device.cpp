@@ -322,11 +322,49 @@ uint16_t f16_bits(float v) {
 
 enum act_kind { ACT_RANDOM, ACT_EXTREME, ACT_ZERO_BLOCKS };
 
+// What make_activation puts in one row.
+enum act_row { ROW_PLAIN, ROW_LARGE, ROW_TINY, ROW_OUTLIER, ROW_SMALL, ROW_ALTERNATING, ROW_ZERO, ROW_PARTIAL };
+
+constexpr act_row act_row_case(int kind, int r) {
+    if (kind == ACT_EXTREME) {
+        if (r == 6) {
+            return ROW_ALTERNATING;
+        }
+        return r % 4 == 0 ? ROW_LARGE : (r % 4 == 1 ? ROW_TINY : (r % 4 == 2 ? ROW_OUTLIER : ROW_SMALL));
+    }
+    if (kind == ACT_ZERO_BLOCKS) {
+        return r % 8 == 0 ? ROW_ZERO : ROW_PARTIAL;
+    }
+    return ROW_PLAIN;
+}
+
+// The rows the matrix checks judge by the spot columns: the 16-row thread edges, and rows 1, 2 and 6 for the tiny,
+// outlier and alternating rows, which never stand at an edge.
+constexpr bool sample_row(int r) {
+    return r % 16 == 0 || r % 16 == 15 || r == 1 || r == 2 || r == 6;
+}
+
+constexpr bool every_row_case_is_sampled() {
+    for (int kind : { ACT_RANDOM, ACT_EXTREME, ACT_ZERO_BLOCKS }) {
+        unsigned present = 0, sampled = 0;
+        for (int r = 0; r < rows; ++r) {
+            present |= 1u << act_row_case(kind, r);
+            sampled |= sample_row(r) ? 1u << act_row_case(kind, r) : 0u;
+        }
+        if (present != sampled) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static_assert(every_row_case_is_sampled(), "a row case of make_activation is on no row sample_grid judges");
+
 const char * act_kind_name(int kind) {
     return kind == ACT_RANDOM ? "random" : (kind == ACT_EXTREME ? "extreme" : "zero blocks");
 }
 
-// 512 x k activation as F16 bits. `big` is the magnitude of the extreme kind's large rows.
+// 512 x k activation as F16 bits. `big` is the magnitude of the extreme kind's large and alternating rows.
 //   extreme: row % 4 == 0 large, 1 tiny (F16 denormals), 2 an outlier of 1000 x in every block, 3 small; row 6 is
 //            +-big alternating (every block's amax is the same value);
 //   zero blocks: row % 8 == 0 all zero, and in the other rows every block with (block + row) % 3 == 0.
@@ -335,28 +373,30 @@ std::vector<uint16_t> make_activation(xorshift & rng, int kind, int k, float big
     for (int r = 0; r < rows; ++r) {
         for (int c = 0; c < k; ++c) {
             float v = rng.next();
-            if (kind == ACT_EXTREME) {
-                switch (r % 4) {
-                    case 0:
-                        v *= big;
-                        break;
-                    case 1:
-                        v *= std::ldexp(1.0f, -20);
-                        break;
-                    case 2:
-                        v *= c % 256 == 100 ? 1000.0f : 1.0f;
-                        break;
-                    default:
-                        v *= 1e-3f;
-                        break;
-                }
-                if (r == 6) {
+            switch (act_row_case(kind, r)) {
+                case ROW_LARGE:
+                    v *= big;
+                    break;
+                case ROW_TINY:
+                    v *= std::ldexp(1.0f, -20);
+                    break;
+                case ROW_OUTLIER:
+                    v *= c % 256 == 100 ? 1000.0f : 1.0f;
+                    break;
+                case ROW_SMALL:
+                    v *= 1e-3f;
+                    break;
+                case ROW_ALTERNATING:
                     v = c % 2 ? -big : big;
-                }
-            } else if (kind == ACT_ZERO_BLOCKS) {
-                if (r % 8 == 0 || (c / 256 + r) % 3 == 0) {
+                    break;
+                case ROW_ZERO:
                     v = 0.0f;
-                }
+                    break;
+                case ROW_PARTIAL:
+                    v = (c / 256 + r) % 3 == 0 ? 0.0f : v;
+                    break;
+                case ROW_PLAIN:
+                    break;
             }
             a[static_cast<size_t>(r) * static_cast<size_t>(k) + static_cast<size_t>(c)] = f16_bits(v);
         }
@@ -442,12 +482,12 @@ std::vector<int> spot_columns(int n) {
     return v;
 }
 
-// Grid A: every row at a 16-row thread edge (r % 16 is 0 or 15) by the spot columns. Grid B: the first and the last
-// row by every tile-edge column.
+// Grid A: every sample_row (the 16-row thread edges and rows 1, 2, 6) by the spot columns. Grid B: the first and the
+// last row by every tile-edge column.
 std::vector<sample> sample_grid(int n) {
     std::vector<sample> v;
     for (int r = 0; r < rows; ++r) {
-        if (r % 16 == 0 || r % 16 == 15) {
+        if (sample_row(r)) {
             for (int c : spot_columns(n)) {
                 v.push_back({ r, c });
             }
