@@ -642,6 +642,140 @@ void test_certificate_limits() {
                 kv_room_credit_certified(layers, { true, 0 }, SIZE_MAX) == 0 && !layers[0].cost.held);
 }
 
+// ---- llama.cpp-llci: Qwen4's whole-triplet loss for shallow fills ---------------------------------------------------
+
+// Qwen4-35B-A3B Q8_0 on the B70: ten attention layers, K 1024 + V 1024 + indexer 512 B per cell, 8 of 256 experts per
+// token, one routed triplet 3,342,336 B, 10,240 of them, 6,604 on the device (qwen4-b70-roofline.md).
+constexpr size_t   Q4_TRIPLET        = 3342336;
+constexpr size_t   Q4_DEVICE_TRIPLETS = 6604;
+constexpr uint32_t Q4_CAPACITY       = 1048576;
+const model_shape  QWEN4 = {
+    "qwen4-q8_0", 2560, true, Q4_CAPACITY, 256, 8, { { GGML_TYPE_Q8_0, 10240 * Q4_TRIPLET } },
+};
+const kv_room_device_geometry Q4_GEOMETRY = { Q4_CAPACITY, 256, 1024, 1024, 512, 256 };
+
+size_t q4_triplets_lost(uint32_t fill, uint32_t write, size_t layers, size_t slack, size_t scratch = 0) {
+    return kv_room_triplets_lost(layers * kv_room_device_layer_bytes(Q4_GEOMETRY, fill, write, scratch), slack,
+                                 Q4_TRIPLET);
+}
+
+void test_qwen4_unmeasured_q8() {
+    // Q8_0 has no measured rate: the default room is refused unweighed, and a named context prices it at the fallback.
+    expect("qwen4 without -c refuses its room on the unmeasured q8_0 rate", QWEN4, arm_default(QWEN4), false, -1.0, -1.0);
+    expect_true("qwen4 without -c is unpriced and names q8_0",
+                !weigh(QWEN4, arm_default(QWEN4)).rate.priced &&
+                    kv_room_type_names(weigh(QWEN4, arm_default(QWEN4)).rate.types.unmeasured_mask, test_type_name) ==
+                        "q8_0");
+    expect_true("qwen4 at a named context reads q8_0 at the fallback",
+                near(weigh(QWEN4, arm_explicit(131072)).rate.gbps, PLACEMENT_CPU_EXPERT_GBPS_DEFAULT, 1e-9));
+    arm o            = arm_default(QWEN4);
+    o.cpu_expert_set = true;
+    o.cpu_expert_gbps = 12.0;
+    expect_true("the override prices q8_0 without -c at the override",
+                weigh(QWEN4, o).rate.priced && near(weigh(QWEN4, o).rate.gbps, 12.0, 1e-9));
+
+    // Sparse type sets: a measured type, q8_0, a high ID and an untyped tensor together. Each lands on its own bit.
+    kv_room_expert_types t;
+    t.add(GGML_TYPE_MXFP4, 1000);
+    t.add(GGML_TYPE_Q8_0, 1000);
+    t.add(GGML_TYPE_PTQ1_0, 1000);
+    t.add(static_cast<ggml_type>(-1), 1000);
+    expect_true("a sparse type set keeps one bit per type and counts the unmeasured bytes",
+                t.measured_mask.count() == 1 && t.measured_mask[GGML_TYPE_MXFP4] && t.unmeasured_mask.count() == 3 &&
+                    t.unmeasured_mask[GGML_TYPE_Q8_0] && t.unmeasured_mask[GGML_TYPE_PTQ1_0] &&
+                    t.unmeasured_mask[GGML_TYPE_COUNT] && t.unmeasured_bytes == 3000 && t.bytes == 4000);
+    // Mixed measured and unmeasured, with a named context: 1000 B at 5.6 and 3000 B at the 40 GB/s fallback.
+    const kv_room_expert_rate r = kv_room_expert_rate_for(t, PLACEMENT_CPU_EXPERT_GBPS_DEFAULT, false, false);
+    expect_true("a mixed set is read at the byte-weighted harmonic mean",
+                r.priced && near(r.gbps, 4000.0 / (1000.0 / 5.6 + 3000.0 / 40.0), 1e-9));
+    expect_true("a mixed set with an unmeasured type is unpriced without -c",
+                !kv_room_expert_rate_for(t, PLACEMENT_CPU_EXPERT_GBPS_DEFAULT, false, true).priced);
+}
+
+void test_qwen4_triplet_loss() {
+    const size_t mib   = 1048576;
+    const size_t slack = 85900 * mib / 1000;  // the placement log's 85.9 MiB of KV headroom
+    // Raw 2,560 B per cell hides pitch and the next write set: 1,792 cells + a decode write pad to 2,048 cells.
+    expect_true("one layer at fill 1792 with one decode write is 2048 padded cells of K, V and indexer",
+                kv_room_device_layer_bytes(Q4_GEOMETRY, 1792, 1, 0) == 2048 * 2560);
+    expect_true("one layer at fill 1792 with the next 512-cell batch is 2304 padded cells",
+                kv_room_device_layer_bytes(Q4_GEOMETRY, 1792, 512, 0) == 2304 * 2560);
+    expect_true("a padded read never covers more than the capacity",
+                kv_room_device_layer_bytes(Q4_GEOMETRY, Q4_CAPACITY, 512, 0) == static_cast<size_t>(Q4_CAPACITY) * 2560);
+    expect_true("scratch rounds up to the grain",
+                kv_room_device_layer_bytes(Q4_GEOMETRY, 256, 0, 1) == 256 * 2560 + 256);
+
+    const uint32_t fills[] = { 512, 1024, 1536, 1792 };
+    bool           free_in_slack = true;
+    for (const uint32_t f : fills) {
+        for (const size_t layers : { 1, 2, 5, 10 }) {
+            free_in_slack = free_in_slack && q4_triplets_lost(f, 512, layers, slack) == 0;
+        }
+    }
+    expect_true("with the 85.9 MiB headroom no shallow fill of 1 to 10 layers displaces a triplet", free_in_slack);
+    // Without any slack the whole-triplet round-up is the loss: 10 layers x 2304 cells x 2560 B = 56.25 MiB.
+    expect_true("without slack ten layers at 1792 (+512) lose 18 whole triplets", q4_triplets_lost(1792, 512, 10, 0) == 18);
+    expect_true("without slack one layer at 512 loses 1 triplet, not a fraction", q4_triplets_lost(512, 512, 1, 0) == 1);
+    expect_true("1.2 MiB of slack does not save a whole triplet at ten layers", q4_triplets_lost(1792, 512, 10, 1258291) == 18);
+    expect_true("a decode write set pads to fewer cells than a prefill batch: 16 triplets", q4_triplets_lost(1792, 1, 10, 0) == 16);
+    expect_true("a graph reserve of 64 MiB per layer raises the loss to 219 triplets",
+                q4_triplets_lost(1792, 512, 10, 1258291, 64 * mib) == 219);
+    expect_true("full capacity on ten layers loses more triplets than the device holds",
+                q4_triplets_lost(Q4_CAPACITY, 1, 10, 1258291) > Q4_DEVICE_TRIPLETS);
+    expect_true("triplet loss is 0 for a zero-byte triplet guard", kv_room_triplets_lost(100, 0, 0) == 0);
+
+    // Break-even against the A2 ceilings, all ten layers (641.0 ms prompt over 4 batches at p 0.6544; 2,119.3 ms
+    // decode over 127 tokens at p 8/256). The numbers are what the script prints for slack 0, fill 1792, 10 layers.
+    const double p_prompt = (6723 + 6955 + 7342 + 5784) / 4.0 / 10240.0;
+    const double be_p     = kv_room_break_even_gbps(18, Q4_TRIPLET, p_prompt, 4, 641.0);
+    const double be_d     = kv_room_break_even_gbps(16, Q4_TRIPLET, 8.0 / 256.0, 127, 2119.3);
+    expect_true("prompt break-even for 18 lost triplets is 0.246 GB/s", near(be_p, 0.246, 0.001));
+    expect_true("decode break-even for 16 lost triplets is 0.100 GB/s", near(be_d, 0.100, 0.001));
+    expect_true("no loss wins at any rate", kv_room_break_even_gbps(0, Q4_TRIPLET, 1.0, 1.0, 0.0) == 0.0);
+    expect_true("a loss with no gain never breaks even",
+                std::isinf(kv_room_break_even_gbps(1, Q4_TRIPLET, 1.0, 1.0, 0.0)));
+}
+
+void test_rate_evidence_rejected() {
+    kv_room_rate_evidence good;
+    good.n_workers         = 16;
+    good.copies_expected   = 12;
+    good.copies_done       = 12;
+    good.completed_wall_ms = 20.0;
+    good.p_hit             = 0.03125;
+    good.displaced_bytes   = 16 * Q4_TRIPLET;
+    expect_true("complete evidence is accepted", kv_room_rate_evidence_check(good) == kv_room_evidence_verdict::ACCEPTED);
+    expect_true("accepted evidence implies displaced bytes x p_hit over the wall",
+                near(kv_room_rate_evidence_gbps(good), 16.0 * Q4_TRIPLET * 0.03125 / 20.0e6, 1e-12));
+
+    kv_room_rate_evidence e = good;
+    e.n_workers             = 0;
+    expect_true("evidence with no worker count is rejected",
+                kv_room_rate_evidence_check(e) == kv_room_evidence_verdict::NO_WORKERS && kv_room_rate_evidence_gbps(e) == 0.0);
+    e              = good;
+    e.copies_done  = 11;
+    expect_true("evidence with a copy missing is rejected",
+                kv_room_rate_evidence_check(e) == kv_room_evidence_verdict::INCOMPLETE_COPIES &&
+                    kv_room_rate_evidence_gbps(e) == 0.0);
+    e.copies_done = 13;
+    expect_true("evidence with more copies than expected is rejected",
+                kv_room_rate_evidence_check(e) == kv_room_evidence_verdict::INCOMPLETE_COPIES);
+    e.copies_expected = 0;
+    e.copies_done     = 0;
+    expect_true("evidence that counts no copies is rejected", kv_room_rate_evidence_check(e) == kv_room_evidence_verdict::NO_COPIES);
+    e                   = good;
+    e.completed_wall_ms = std::nan("");
+    expect_true("evidence with a NaN wall is rejected", kv_room_rate_evidence_check(e) == kv_room_evidence_verdict::NO_WALL);
+    e.completed_wall_ms = 0.0;
+    expect_true("evidence with a zero wall is rejected", kv_room_rate_evidence_check(e) == kv_room_evidence_verdict::NO_WALL);
+    e       = good;
+    e.p_hit = 0.0;
+    expect_true("evidence with no hit probability is rejected",
+                kv_room_rate_evidence_check(e) == kv_room_evidence_verdict::BAD_HIT_RATE);
+    // Rejected evidence reaches no rate: the table still holds nothing for q8_0.
+    expect_true("rejected evidence leaves q8_0 unmeasured", placement_cpu_expert_rate_measured(GGML_TYPE_Q8_0).gbps == 0.0);
+}
+
 }  // namespace
 
 int main() {
@@ -660,6 +794,9 @@ int main() {
     test_refused_room_consumes_nothing();
     test_no_certificate();
     test_certificate_limits();
+    test_qwen4_unmeasured_q8();
+    test_qwen4_triplet_loss();
+    test_rate_evidence_rejected();
     std::printf("test-kv-room-cost: %d case(s), %d failure(s)\n", g_cases, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <bitset>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -331,6 +332,99 @@ static inline size_t kv_room_credit_certified(std::vector<kv_room_layer_decision
         credited++;
     }
     return credited;
+}
+
+// llama.cpp-llci: what a device KV region would cost in whole routed triplets, and the rates at which that loss is worth
+// it. Bounds only: no rate here is measured, and none enters placement_cpu_expert_rate_measured (llama.cpp-073y owns it).
+struct kv_room_device_geometry {
+    uint32_t capacity_cells = 0;    // the context's cells; a padded read never covers more
+    uint32_t pad_cells      = 1;    // cells a padded read covers: a multiple of this
+    size_t   k_row_bytes    = 0;    // per cell; K, V and the indexer key cache are separate tensors on their own pitch
+    size_t   v_row_bytes    = 0;
+    size_t   idx_row_bytes  = 0;
+    size_t   extent_align   = 1;    // each tensor's extent, and the scratch, round up to this (the TLSF grain)
+};
+
+static inline size_t kv_room_round_up(size_t x, size_t multiple) {
+    return multiple <= 1 ? x : (x + multiple - 1) / multiple * multiple;
+}
+
+// One layer's device extent for a fill: the cells the next write set and a padded read cover, capped at the capacity,
+// each tensor rounded to the grain, plus the layer's graph reserve and scratch.
+static inline size_t kv_room_device_layer_bytes(const kv_room_device_geometry & g,
+                                                uint32_t                        fill_cells,
+                                                uint32_t                        next_write_cells,
+                                                size_t                          scratch_bytes) {
+    const size_t cells =
+        std::min<size_t>(g.capacity_cells, kv_room_round_up(static_cast<size_t>(fill_cells) + next_write_cells, g.pad_cells));
+    return kv_room_round_up(cells * g.k_row_bytes, g.extent_align) + kv_room_round_up(cells * g.v_row_bytes, g.extent_align) +
+           kv_room_round_up(cells * g.idx_row_bytes, g.extent_align) + kv_room_round_up(scratch_bytes, g.extent_align);
+}
+
+// Whole triplets a need displaces after `slack_bytes` of free room: a triplet is moved whole or not at all.
+static inline size_t kv_room_triplets_lost(size_t need_bytes, size_t slack_bytes, size_t triplet_bytes) {
+    if (need_bytes <= slack_bytes || triplet_bytes == 0) {
+        return 0;
+    }
+    return (need_bytes - slack_bytes + triplet_bytes - 1) / triplet_bytes;
+}
+
+// The rate, in GB/s, at or above which moving `triplets_lost` triplets to the CPU costs no more than `gain_ms`: each
+// is read with probability p_hit in each of n_events (tokens or micro-batches). 0 when nothing is lost (wins at any
+// rate); infinity when there is no gain to pay with. GB/s is bytes per nanosecond.
+static inline double kv_room_break_even_gbps(size_t triplets_lost,
+                                             size_t triplet_bytes,
+                                             double p_hit,
+                                             double n_events,
+                                             double gain_ms) {
+    if (triplets_lost == 0) {
+        return 0.0;
+    }
+    if (!(gain_ms > 0.0)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return static_cast<double>(triplets_lost) * static_cast<double>(triplet_bytes) * p_hit * n_events / (gain_ms * 1e6);
+}
+
+// A candidate CPU expert rate is evidence only when it names the workers that ran and every copy completed: a rate
+// from a run with no worker count, or with a copy missing, is a different measurement than it reads as.
+enum class kv_room_evidence_verdict { ACCEPTED, NO_WORKERS, NO_COPIES, INCOMPLETE_COPIES, NO_WALL, BAD_HIT_RATE };
+
+struct kv_room_rate_evidence {
+    uint32_t n_workers       = 0;    // CPU threads that ran the expert jobs
+    uint32_t copies_expected = 0;
+    uint32_t copies_done     = 0;
+    double   completed_wall_ms = 0;  // wall of the completed jobs
+    double   p_hit           = 0;    // probability a displaced expert is read per event
+    size_t   displaced_bytes = 0;
+};
+
+static inline kv_room_evidence_verdict kv_room_rate_evidence_check(const kv_room_rate_evidence & e) {
+    if (e.n_workers == 0) {
+        return kv_room_evidence_verdict::NO_WORKERS;
+    }
+    if (e.copies_expected == 0) {
+        return kv_room_evidence_verdict::NO_COPIES;
+    }
+    if (e.copies_done != e.copies_expected) {
+        return kv_room_evidence_verdict::INCOMPLETE_COPIES;
+    }
+    if (!(e.completed_wall_ms > 0.0) || !std::isfinite(e.completed_wall_ms) || e.displaced_bytes == 0) {
+        return kv_room_evidence_verdict::NO_WALL;
+    }
+    if (!(e.p_hit > 0.0 && e.p_hit <= 1.0)) {
+        return kv_room_evidence_verdict::BAD_HIT_RATE;
+    }
+    return kv_room_evidence_verdict::ACCEPTED;
+}
+
+// The effective rate in GB/s the accepted evidence implies: displaced bytes times p_hit over the completed wall. 0 for
+// evidence that is not accepted.
+static inline double kv_room_rate_evidence_gbps(const kv_room_rate_evidence & e) {
+    if (kv_room_rate_evidence_check(e) != kv_room_evidence_verdict::ACCEPTED) {
+        return 0.0;
+    }
+    return static_cast<double>(e.displaced_bytes) * e.p_hit / (e.completed_wall_ms * 1e6);
 }
 
 }  // namespace ggml_sycl
