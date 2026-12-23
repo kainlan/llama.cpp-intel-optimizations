@@ -21,9 +21,10 @@ constexpr int      K_ALIGN     = 64;      // k_end granularity of the hook
 constexpr uint16_t F16_ZERO    = 0x0000;  // +0.0
 constexpr uint16_t F16_NEG_INF = 0xFC00;  // -inf
 
-// Tile sizes the hook accepts: a power of two that divides PROVEN_ROWS.
+// Tile sizes the hook accepts. On the B70, 32 rows change output bits, 64 rows change them with K_ALIGN 64,
+// and both are slower than 128 rows (mask-probe.cpp, llama.cpp-cue2).
 inline bool tile_supported(int tile) {
-    return tile == 32 || tile == 64 || tile == 128 || tile == 256;
+    return tile == 128 || tile == 256;
 }
 
 // True when `m` ([rows][row_stride] f16 bit patterns, first n_kv columns used) is exactly the causal mask of

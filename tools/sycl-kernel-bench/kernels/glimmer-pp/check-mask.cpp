@@ -394,7 +394,7 @@ int main() {
                       (int) swa);
             }
             for (int tile : { 32, 64, 128, 256 }) {
-                CHECK(glimmer_mask::tile_supported(tile), "tile %d supported", tile);
+                CHECK(glimmer_mask::tile_supported(tile) == (tile >= 128), "tile %d: only measured exact sizes run", tile);
                 for (int t0 = 0; t0 < 512; t0 += tile) {
                     const interval iv = tile_interval(L.col_pos, L.q0, t0, t0 + tile, swa, glimmer_mask::K_ALIGN);
                     const int      ke = glimmer_mask::tile_k_end(t0 + tile, L.n_kv, glimmer_mask::K_ALIGN);

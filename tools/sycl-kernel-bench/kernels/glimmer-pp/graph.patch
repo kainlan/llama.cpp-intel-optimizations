@@ -187,7 +187,7 @@ index d9d0861..ce3a68a 100644
 +    return dev;
 +}
 +
-+// GLIMMER_FA_TILE=<32|64|128|256> diagnostic (0 or unset = off): returns the row-tile size the oneDNN path may run
++// GLIMMER_FA_TILE=<128|256> diagnostic (0 or unset = off): returns the row-tile size the oneDNN path may run
 +// this op with, bounded K ranges per tile, or 0 to decline. The decision reads the mask itself: it is host-pinned,
 +// f16, 512 x 512, and equal bit for bit to the start-0 causal mask (mask-tile.hpp, covered by check-mask.cpp), so a
 +// tile of rows [t0, t1) attends columns [0, t1) only. The verdict is cached per mask tensor and graph_compute_seq,
