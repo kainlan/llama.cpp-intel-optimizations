@@ -408,6 +408,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # The measure-only llama_context (zhcn C7h): one MEASURE on a scheduler of its own, no allocation, no
     # log lines, the real context's compute peak. CPU only, tiny synthetic models. `model` as above.
     llama_build_and_test(test-measure-context.cpp LABEL model)
+
+    # The k-pool sizes of a per-stream reserve context, on a tiny CPU qwen4exp model. `model` as above.
+    llama_build_and_test(test-memory-hybrid-idx-reserve.cpp LABEL model)
 endif()
 
 llama_build(test-llama-archs.cpp)
