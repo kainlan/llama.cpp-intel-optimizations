@@ -2987,3 +2987,48 @@ attention). Branch glimmer/tic4-quality, parser `scripts/glimmer-act-fq/parse-ar
 - One scale per 256 is the rule of the CPU backend, one per 32 is the rule decode uses on this card. Per 32 is 3.5 times
   closer to the reference but needs one float scale per group and row in the kernel.
 - One text, one model, start position 0. A production switch needs a second text with long context as well.
+
+### 76. Int8 FFN kernel trial (2sde, design and screen)
+
+The isolated kernel pair, its instruction budget, the predicted time at 2231 and 2800 MHz (87 and 69 ms with full
+overlap, 126 and 100 ms with a half-rate integer multiply-add, 169 and 135 ms without co-issue) and the reason the
+one-scale-per-32 arm is left out (about 31 ALU per int8 dpas, about 160 ms at 2231 MHz even with perfect overlap) are in
+`tools/sycl-kernel-bench/kernels/glimmer-pp/README.md`, section "Int8 trial". The measured result goes below when the
+lead has run the arms.
+
+**Measured (B70, one process, three interleaved rounds, guard VALID, no kernel faults; log int8-r1.log).** The
+kernel is right and it is not faster.
+- *Correct.* Quantizer, joint and down stay inside the per-element budget on layers 0, 25 and 50 (110,568 samples, none
+  over). The wrong-scale control is caught in every detectable sample. Over all 51 FFNs the down output differs from the
+  FP16 product by 1.15e-2 relative L2.
+- *Time for the 51 FFNs, ms:*
+
+| Arm | Round 1 | Round 2 | Round 3 | Mean clock, MHz |
+|---|---:|---:|---:|---|
+| FP16 control | 179.54 | 179.94 | 179.37 | 2225 to 2233 |
+| int8, one scale step per group | 175.69 | 192.37 | 175.26 | 2080 to 2342 |
+| the same without the loop's memory loads (upper bound) | 127.22 | 135.70 | 127.31 | 2118 to 2282 |
+
+- *Why.* The arm without loads already misses the 110 ms screen, so operand supply is not the first limit. The hot loop
+  has 68 systolic steps and 1009 ordinary instructions (742 without loads). The systolic work halved and the scale step
+  took its place. The scenario "half-rate multiply-add" (126 ms) is the one the control arm matches.
+
+### 77. Fold the group scales into the weights (47dv, next variant)
+
+Expand each Q4_K block of 256 weights to int8 with **one** scale per block and output column, instead of applying 8
+group scales and 8 minima to partial sums. Then
+
+    sum over K 256 = d_a * d_w * Σ_k (w8_k * a8_k)
+
+is a chain of 8 systolic steps in int32 with nothing between them (at most 256 x 127 x 127, below 2^23), one conversion
+and one multiply-add per block, and no minimum part. The instructions that filled the loop of §76 are gone. The expanded
+weights are half the size of today's FP16 ones, so the shared-memory traffic halves too. The expansion itself must also
+find each block's largest weight: from the 8 scales and minima alone (the ends of each group's range), a bound that does
+not need the 256 weights.
+
+*Cost in accuracy, on the real weights* (512 rows each of gate, up and down in layers 0, 25 and 50): the extra rounding
+is 0.71 to 0.77% of the weights' rms. Q4_K's own rounding, taken from its step size, is 11.1 to 12.0%. These use the
+true largest weight of each block; the bound from the group ends is a little coarser.
+
+*Order of work.* The same two questions as in §75: the answers with rounded weights added to the rounded activations
+(fake quantization, no kernel), and the isolated train against the exact control, screen 110 ms.

@@ -1,6 +1,8 @@
 // Offline B70 G31 diagnostic: model-free replay of the 51 real Glimmer FFNs (plan sections 42 and 59).
 // It never instantiates a model. See README.md for the build and the manual GPU procedure.
 #include "experiment.hpp"
+#include "int8-ffn.hpp"
+#include "int8-ref.hpp"
 #include "split.hpp"
 
 #include <algorithm>
@@ -15,6 +17,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -49,6 +52,7 @@ constexpr int      FREQ_MAX_MHZ         = 2800;
 constexpr uint64_t MIN_EVENT_NS         = 500000;  // a real joint or down kernel of this train runs for ms
 constexpr double   MAX_DEVIATION        = 0.05;    // gaps / span, and |device span - host span| / host span
 constexpr uint64_t MIN_LAUNCH_NS        = 20000;   // one launch of a split down projection (a marker is ~0.1 us)
+constexpr uint64_t MIN_QUANT_NS         = 2000;    // one quantiser launch of the int8 train (a marker is ~0.1 us)
 constexpr int      CK_MARK              = 20;      // K256 panels in the prefix launch of the checkpointed down
 constexpr int      CK_COUNT             = 32;      // tiles that are cut after those panels
 
@@ -859,7 +863,7 @@ struct Rig {
 };
 
 struct Train {
-    uint64_t ns = 0, joint = 0, down = 0, gaps = 0, inner = 0;
+    uint64_t ns = 0, joint = 0, down = 0, gaps = 0, inner = 0, quant = 0;
     long     host = 0;
 };
 
@@ -867,44 +871,55 @@ struct Span {
     uint64_t start, end;  // device timestamps in ns
 };
 
-// The event arithmetic over plain (start, end) pairs: for each FFN the joint kernel, then `per` - 1 launches of
-// the down projection (1, or 2 for the checkpointed one). The down time of an FFN runs from its first down launch
-// to its last, so the gap between the two launches belongs to it (and is also reported as `inner`); `gaps` holds
-// the rest. Pure, so the self test can feed it recorded numbers. `host_ns` is the submit-to-wait wall time.
+// The event arithmetic over plain (start, end) pairs: `per` launches for each FFN. per 2: the joint kernel and the
+// down projection. per 3: the joint kernel and the two launches of the checkpointed down projection. per 4 (the int8
+// train): quantiser, joint kernel, quantiser, down kernel, so the joint stage is the first two launches and the down
+// stage the last two. The time of a stage runs from its first launch to its last, so the gap inside a stage belongs
+// to it (and is also reported as `inner`); `gaps` holds the rest. Pure, so the self test can feed it recorded
+// numbers. `host_ns` is the submit-to-wait wall time.
 Train train_times(const std::vector<Span> & ev, long host_ns, size_t per = 2) {
-    require(per == 2 || per == 3, "launches per FFN must be 2 or 3");
+    require(per >= 2 && per <= 4, "launches per FFN must be 2, 3 or 4");
     require(ev.size() == per * LAYERS, "expected " + std::to_string(per * LAYERS) + " events");
-    Train    t;
-    uint64_t start = 0, last = 0;
+    const size_t head = per == 4 ? 2 : 1;  // launches in the joint stage
+    Train        t;
+    uint64_t     start = 0, last = 0;
     for (size_t i = 0; i < ev.size(); ++i) {
         require(ev[i].start >= last && ev[i].end > ev[i].start, "events overlap or are out of order");
         if (!start) {
             start = ev[i].start;
         }
         last = ev[i].end;
-        (i % per ? t.down : t.joint) += ev[i].end - ev[i].start;
+        if (per == 4 && i % per % 2 == 0) {
+            t.quant += ev[i].end - ev[i].start;
+        }
     }
     t.ns = last - start;
     for (size_t l = 0; l < LAYERS; ++l) {
-        const uint64_t span = ev[l * per + per - 1].end - ev[l * per + 1].start;
-        uint64_t       busy = 0;
-        for (size_t k = 1; k < per; ++k) {
-            busy += ev[l * per + k].end - ev[l * per + k].start;
+        for (size_t lo : { size_t(0), head }) {
+            const size_t hi   = lo == 0 ? head : per;
+            const auto   span = ev[l * per + hi - 1].end - ev[l * per + lo].start;
+            uint64_t     busy = 0;
+            for (size_t k = lo; k < hi; ++k) {
+                busy += ev[l * per + k].end - ev[l * per + k].start;
+            }
+            t.inner += span - busy;
+            (lo == 0 ? t.joint : t.down) += span;  // the launch gap is part of the stage time
         }
-        t.inner += span - busy;
-        t.down += span - busy;  // the launch gap is part of the down time
     }
     t.gaps = t.ns - t.joint - t.down;
     t.host = host_ns;
     // A joint kernel counted as a gap (a marker event instead of the kernel) passes the order check above but shows
     // up as a very short event and as gaps that hold the real kernel time. One launch of a split down projection is
     // legitimately shorter than 0.5 ms, so there each launch has a lower floor and the whole down span the 0.5 ms one.
+    // The int8 quantisers run for tens of us: their floor is 2 us, the two GEMM launches keep 0.5 ms.
     for (size_t i = 0; i < ev.size(); ++i) {
-        const bool     whole  = per == 2 || i % per == 0;
-        const uint64_t min_ns = whole ? MIN_EVENT_NS : MIN_LAUNCH_NS;
-        require(ev[i].end - ev[i].start >= min_ns,
-                "event " + std::to_string(i) + " is " + std::to_string(ev[i].end - ev[i].start) + " ns, below the " +
-                    (whole ? "0.5 ms" : "20 us") + " floor: not the kernel's own event");
+        const bool     quant      = per == 4 && i % per % 2 == 0;
+        const bool     whole      = per == 2 || i % per == 0 || (per == 4 && !quant);
+        const uint64_t min_ns     = quant ? MIN_QUANT_NS : whole ? MIN_EVENT_NS : MIN_LAUNCH_NS;
+        const char *   floor_name = quant ? "2 us" : whole ? "0.5 ms" : "20 us";
+        require(ev[i].end - ev[i].start >= min_ns, "event " + std::to_string(i) + " is " +
+                                                       std::to_string(ev[i].end - ev[i].start) + " ns, below the " +
+                                                       floor_name + " floor: not the kernel's own event");
     }
     for (size_t l = 0; l < LAYERS && per == 3; ++l) {
         require(ev[l * per + 2].end - ev[l * per + 1].start >= MIN_EVENT_NS,
@@ -1131,6 +1146,716 @@ int run_all(const std::string & fixture, const std::string & gguf, const std::ve
         return rc;
     }
     return time_arms(rig, sampler, arms, rounds);
+}
+
+// ---------------------------------------------------------------- int8 trial (2sde)
+
+// The isolated int8 kernel pair (int8-ffn.cpp) against the control, on the same 51 real FFNs. Four launches per
+// FFN: quantiser, joint, quantiser, down. The accuracy checks run on three layers (first, middle, last) against the
+// host reference of int8-ref.hpp; the whole-FFN difference from the FP16 control is taken on every layer of every
+// full-kernel train. See README.md, section "Int8 trial".
+namespace i8 = glimmer_int8;
+
+constexpr int    I8_WARM        = 24;
+constexpr size_t I8_CHECKED[3]  = { 0, 25, 50 };
+constexpr int    I8_MIN_DETECT  = 20;    // detectable wrong-scale samples the negative control needs
+constexpr double I8_SANITY_JOIN = 0.05;  // relative L2 of the SwiGLU half against the control
+constexpr double I8_SANITY_DOWN = 0.10;  // relative L2 of the down output against the control
+
+sycl::half * as_half(H * p) {
+    return reinterpret_cast<sycl::half *>(p);
+}
+
+// Activation scratch shared by every FFN of the train (the queue is in order: an FFN is done with it before the
+// next FFN's quantiser writes it) and the buffers of the isolated checks.
+struct Work {
+    i8::act a1, a2;  // the joint's input (K 6656) and the down projection's input (K 19968)
+    H *     hin;     // one layer's captured SwiGLU: the input of the isolated down check
+    H *     mid;     // isolated joint output
+    float * out;     // isolated down output
+
+    static i8::act make(Pool & p, int k) {
+        return { p.get<int8_t>(i8::act_q_bytes(k)), p.get<float>(i8::act_d_bytes(k) / sizeof(float)),
+                 p.get<sycl::half>(i8::act_g_bytes(k) / sizeof(sycl::half)) };
+    }
+
+    // Every buffer starts as poison, guards included, so a write past an end shows in the guard check.
+    explicit Work(Pool & p) :
+        a1(make(p, int(WIDTH))),
+        a2(make(p, int(FFN))),
+        hin(p.get<H>(N)),
+        mid(p.get<H>(N)),
+        out(p.get<float>(A)) {
+        auto fill = [&p](auto * ptr, size_t n) {
+            p.q.memset(ptr - GUARD, 0xff, (n + 2 * GUARD) * sizeof(*ptr));
+        };
+        for (const i8::act * a : { &a1, &a2 }) {
+            const int k = a == &a1 ? int(WIDTH) : int(FFN);
+            fill(a->q, i8::act_q_bytes(k));
+            fill(a->d, i8::act_d_bytes(k) / sizeof(float));
+            fill(a->g, i8::act_g_bytes(k) / sizeof(sycl::half));
+        }
+        fill(hin, N);
+        fill(mid, N);
+        fill(out, A);
+        p.q.wait_and_throw();
+    }
+};
+
+struct Quad {
+    sycl::event e[4];
+};
+
+Quad run_int8(sycl::queue & q, Job & b, Work & w, int mode) {
+    Quad r;
+    r.e[0] = i8::quantize(q, as_half(b.a), int(WIDTH), w.a1);
+    r.e[1] = i8::joint(q, mode, b.wg, b.wu, w.a1, as_half(b.half));
+    r.e[2] = i8::quantize(q, as_half(b.half), int(FFN), w.a2);
+    r.e[3] = i8::down(q, mode, b.wd, w.a2, b.down);
+    return r;
+}
+
+// ---- host helpers
+
+void parallel_for(size_t n, const std::function<void(size_t)> & fn) {
+    const unsigned           nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    std::atomic<size_t>      next{ 0 };
+    std::vector<std::thread> ts;
+    for (unsigned t = 0; t < nt; ++t) {
+        ts.emplace_back([&] {
+            for (size_t i; (i = next++) < n;) {
+                fn(i);
+            }
+        });
+    }
+    for (auto & t : ts) {
+        t.join();
+    }
+}
+
+const std::vector<float> & half_table() {
+    static const std::vector<float> t = [] {
+        std::vector<float> v(65536);
+        for (uint32_t i = 0; i < 65536; ++i) {
+            v[i] = int8_ref::half_to_float(uint16_t(i));
+        }
+        return v;
+    }();
+    return t;
+}
+
+// Copy n elements and verify both 128-element guards are still poison.
+// An input buffer (`guards` false) was not poisoned by this mode, so only an output is checked for overruns.
+template <class T>
+std::vector<T> fetch_guarded(sycl::queue & q, const char * what, const T * p, size_t n, bool guards = true) {
+    std::vector<T> got(n + 2 * GUARD);
+    q.memcpy(got.data(), p - GUARD, got.size() * sizeof(T)).wait_and_throw();
+    for (size_t i : { size_t(0), n + GUARD }) {
+        for (size_t j = 0; j < GUARD * sizeof(T) && guards; ++j) {
+            require(reinterpret_cast<const unsigned char *>(&got[i])[j] == 255, std::string("guard violated: ") + what);
+        }
+    }
+    return std::vector<T>(got.begin() + GUARD, got.begin() + GUARD + n);
+}
+
+struct HostAct {
+    std::vector<int8_t>     q;
+    std::vector<float>      d;
+    std::vector<sycl::half> g;
+};
+
+HostAct fetch_act(sycl::queue & q, const i8::act & a, int k) {
+    HostAct h;
+    h.q = fetch_guarded<int8_t>(q, "act q", a.q, i8::act_q_bytes(k));
+    h.d = fetch_guarded<float>(q, "act d", a.d, size_t(k / 256) * ROWS);
+    h.g = fetch_guarded<sycl::half>(q, "act g", a.g, size_t(ROWS) * (k / 32));
+    return h;
+}
+
+struct Diff {
+    double rel_l2 = 0, max_abs = 0, rms_ref = 0;
+    size_t nonfinite = 0;
+};
+
+// Difference of `got` from `want` (both indexable as double): relative L2, largest absolute difference, rms of want.
+template <class G, class W> Diff compare_vectors(size_t n, G got, W want) {
+    double num = 0, den = 0, mx = 0;
+    Diff   r;
+    for (size_t i = 0; i < n; ++i) {
+        const double g = got(i), w = want(i);
+        if (!std::isfinite(g)) {
+            ++r.nonfinite;
+            continue;
+        }
+        const double d = g - w;
+        num += d * d;
+        den += w * w;
+        mx = std::max(mx, std::fabs(d));
+    }
+    r.rel_l2  = den > 0 ? std::sqrt(num / den) : 0;
+    r.max_abs = mx;
+    r.rms_ref = std::sqrt(den / double(n));
+    return r;
+}
+
+// ---- the quantiser against the host rule
+
+struct QuantStats {
+    std::atomic<size_t> values{ 0 }, ties{ 0 }, wrong_q{ 0 }, wrong_d{ 0 }, wrong_g{ 0 };
+};
+
+// Quantise `norm` (512 x k halves) on the device and compare with int8_ref::quantize_block. A value may differ by 1
+// only where x * iscale lies within 1e-3 of a rounding tie (the device division is not required to match the host's
+// last bit); d must agree to 5e-7 relative, and g must equal half(d * sum of the 32 q) of the device's own q and d.
+int check_quant(sycl::queue & q, const char * what, const H * norm, int k, const i8::act & a, QuantStats & s) {
+    i8::quantize(q, as_half(const_cast<H *>(norm)), k, a).wait_and_throw();
+    auto         x   = fetch_guarded<H>(q, what, norm, size_t(ROWS) * k, false);
+    auto         ha  = fetch_act(q, a, k);
+    const auto & lut = half_table();
+    const int    nb  = k / 256;
+    parallel_for(ROWS, [&](size_t r) {
+        std::vector<float>  xs(256);
+        std::vector<int8_t> hq(256);
+        for (int b = 0; b < nb; ++b) {
+            for (int i = 0; i < 256; ++i) {
+                xs[size_t(i)] = lut[x[r * k + size_t(b) * 256 + size_t(i)]];
+            }
+            const float hd     = int8_ref::quantize_block(xs.data(), hq.data());
+            const float iscale = hd != 0.f ? 1.f / hd : 0.f;
+            const float dd     = ha.d[size_t(b) * ROWS + r];
+            if (std::fabs(dd - hd) > 5e-7 * std::fabs(hd)) {
+                ++s.wrong_d;
+            }
+            for (int i = 0; i < 256; ++i) {
+                const int8_t dq = ha.q[r * k + size_t(b) * 256 + size_t(i)];
+                if (dq != hq[size_t(i)]) {
+                    const double v    = double(xs[size_t(i)]) * double(iscale);
+                    const double frac = std::fabs(std::fabs(v - std::trunc(v)) - 0.5);
+                    if (std::abs(int(dq) - int(hq[size_t(i)])) == 1 && frac < 1e-3) {
+                        ++s.ties;
+                    } else {
+                        ++s.wrong_q;
+                    }
+                }
+                ++s.values;
+            }
+            for (int g = 0; g < 8; ++g) {
+                int sum = 0;
+                for (int i = 0; i < 32; ++i) {
+                    sum += ha.q[r * k + size_t(b) * 256 + size_t(g) * 32 + size_t(i)];
+                }
+                const float want = int8_ref::half_round(dd * float(sum));
+                const float got  = float(ha.g[r * size_t(k / 32) + size_t(b) * 8 + size_t(g)]);
+                if (want != got) {
+                    ++s.wrong_g;
+                }
+            }
+        }
+    });
+    return int(s.wrong_q + s.wrong_d + s.wrong_g);
+}
+
+// ---- the kernels against the host reference
+
+struct Sample {
+    int r, c;
+
+    bool operator<(const Sample & o) const { return r != o.r ? r < o.r : c < o.c; }
+
+    bool operator==(const Sample & o) const { return r == o.r && c == o.c; }
+};
+
+// Columns: every tile edge (c % 16 is 0 or 15: the 16-output fragment and work-group edges of both kernels) is
+// the "edge" set, plus a handful of positions around the ends and the middle and 48 fixed pseudo-random ones.
+std::vector<int> edge_columns(int n) {
+    std::vector<int> v;
+    for (int c = 0; c < n; ++c) {
+        if (c % 16 == 0 || c % 16 == 15) {
+            v.push_back(c);
+        }
+    }
+    return v;
+}
+
+std::vector<int> spot_columns(int n) {
+    std::vector<int> v{ 0,  1,         15,    16,     17,     31,     32,     33,     63,   64,
+                        65, n / 2 - 1, n / 2, n - 33, n - 32, n - 17, n - 16, n - 15, n - 1 };
+    uint32_t         s = 12345;
+    for (int i = 0; i < 48; ++i) {
+        s = s * 1664525u + 1013904223u;
+        v.push_back(int((s >> 8) % uint32_t(n)));
+    }
+    return v;
+}
+
+// Grid A: every row at a fragment edge (r % 8 is 0 or 7: the 8-row dpas and 16-row thread edges) by the spot
+// columns. Grid B: six rows around the first and last fragments by every tile-edge column.
+std::vector<Sample> sample_grid(int n) {
+    std::vector<Sample> v;
+    for (int r = 0; r < int(ROWS); ++r) {
+        if (r % 8 == 0 || r % 8 == 7) {
+            for (int c : spot_columns(n)) {
+                v.push_back({ r, c });
+            }
+        }
+    }
+    for (int r : { 0, 7, 8, 15, 16, int(ROWS) - 1 }) {
+        for (int c : edge_columns(n)) {
+            v.push_back({ r, c });
+        }
+    }
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    return v;
+}
+
+// What the host says one output is: the true value and its device-error budget, the device algorithm emulated and
+// the budget of the emulation (fp32 accumulation order only), and the emulation with the one wrong scale.
+struct Pred {
+    double exact, e_exact, emu, e_emu, neg, e_neg;
+};
+
+double silu(double g) {
+    return g / (1.0 + std::exp(-g));
+}
+
+// SwiGLU error budget: first order in the gate and up errors (silu' <= 1.1), the half rounding of the result, and
+// the fast exp2 / reciprocal of the kernel (2^-18 relative).
+double mid_budget(double g, double u, double eg, double eu, double mid) {
+    return 1.1 * eg * std::fabs(u) + std::fabs(silu(g)) * eu +
+           (std::ldexp(1.0, -10) + std::ldexp(1.0, -18)) * std::fabs(mid) + std::ldexp(1.0, -24);
+}
+
+struct Verdict {
+    size_t     n = 0, over_exact = 0, over_emu = 0, detectable = 0, detected = 0, neg_off = 0, nonfinite = 0;
+    double     worst_exact = 0, worst_emu = 0;
+    std::mutex m;
+};
+
+// Run the samples through `pred`; `full` and `neg` give the device outputs of the full kernel and of the
+// wrong-scale kernel at a sample. The full kernel must stay inside the exact budget and inside the emulation
+// budget; wherever the emulated wrong scale moves the value by more than four emulation budgets, the wrong-scale
+// device output must leave the emulation budget, and it must stay within the budget of the wrong-scale emulation.
+void judge(const std::vector<Sample> &                   samples,
+           const std::function<Pred(const Sample &)> &   pred,
+           const std::function<double(const Sample &)> & full,
+           const std::function<double(const Sample &)> & neg,
+           Verdict &                                     v) {
+    parallel_for(samples.size(), [&](size_t i) {
+        const Sample &              s = samples[i];
+        const Pred                  p = pred(s);
+        const double                f = full(s), w = neg(s);
+        const double                rx = std::fabs(f - p.exact) / p.e_exact, re = std::fabs(f - p.emu) / p.e_emu;
+        const bool                  finite = std::isfinite(f) && std::isfinite(w);
+        const bool                  det    = std::fabs(p.neg - p.emu) > 4 * p.e_emu;
+        std::lock_guard<std::mutex> lock(v.m);
+        ++v.n;
+        v.nonfinite += !finite;
+        v.over_exact += !(rx <= 1.0);
+        v.over_emu += !(re <= 1.0);
+        v.worst_exact = std::max(v.worst_exact, std::isfinite(rx) ? rx : 1e30);
+        v.worst_emu   = std::max(v.worst_emu, std::isfinite(re) ? re : 1e30);
+        if (det) {
+            ++v.detectable;
+            v.detected += finite && std::fabs(w - p.emu) > p.e_emu;
+        }
+        v.neg_off += !(finite && std::fabs(w - p.neg) <= p.e_neg);
+    });
+}
+
+bool report_verdict(const char * what, size_t layer, const Verdict & v) {
+    const bool ok = v.nonfinite == 0 && v.over_exact == 0 && v.over_emu == 0 && v.detectable >= size_t(I8_MIN_DETECT) &&
+                    v.detected == v.detectable && v.neg_off == 0;
+    std::printf(
+        "%s %s layer=%zu samples=%zu nonfinite=%zu over_exact_budget=%zu (worst %.3f) over_emulation_budget=%zu "
+        "(worst %.3f) wrong_scale: detectable=%zu detected=%zu off_prediction=%zu\n",
+        ok ? "PASS" : "FAIL", what, layer, v.n, v.nonfinite, v.over_exact, v.worst_exact, v.over_emu, v.worst_emu,
+        v.detectable, v.detected, v.neg_off);
+    return ok;
+}
+
+std::vector<uint8_t> fetch_columns(sycl::queue & q, const void * w, const std::vector<int> & cols, size_t colbytes) {
+    std::vector<uint8_t> out(cols.size() * colbytes);
+    for (size_t i = 0; i < cols.size(); ++i) {
+        q.memcpy(out.data() + i * colbytes, static_cast<const uint8_t *>(w) + size_t(cols[i]) * colbytes, colbytes);
+    }
+    q.wait_and_throw();
+    return out;
+}
+
+std::vector<int> columns_of(const std::vector<Sample> & s) {
+    std::vector<int> c;
+    for (auto & x : s) {
+        c.push_back(x.c);
+    }
+    std::sort(c.begin(), c.end());
+    c.erase(std::unique(c.begin(), c.end()), c.end());
+    return c;
+}
+
+// One row's block scales, gathered from the [blocks][ROWS] layout.
+std::vector<float> row_scales(const HostAct & a, int k, size_t r) {
+    std::vector<float> d(size_t(k / 256));
+    for (size_t b = 0; b < d.size(); ++b) {
+        d[b] = a.d[b * ROWS + r];
+    }
+    return d;
+}
+
+// The host's view of one projection: the quantised activations and the sampled weight columns of one layer.
+struct HostView {
+    HostAct              act;
+    std::vector<int>     cols;
+    std::vector<uint8_t> w[2];  // gate and up, or the down projection in w[0]
+    size_t               colbytes = 0;
+    int                  k        = 0;
+
+    const uint8_t * column(int which, int c) const {
+        const size_t ci = size_t(std::lower_bound(cols.begin(), cols.end(), c) - cols.begin());
+        return w[which].data() + ci * colbytes;
+    }
+
+    const int8_t * row_q(int r) const { return act.q.data() + size_t(r) * k; }
+};
+
+using Grid = std::vector<Sample>;
+
+HostView make_view(sycl::queue & q, const i8::act & a, int k, const Grid & samples, const void * w0, const void * w1) {
+    HostView v;
+    v.k        = k;
+    v.colbytes = size_t(k / 256) * 144;
+    v.act      = fetch_act(q, a, k);
+    v.cols     = columns_of(samples);
+    v.w[0]     = fetch_columns(q, w0, v.cols, v.colbytes);
+    if (w1) {
+        v.w[1] = fetch_columns(q, w1, v.cols, v.colbytes);
+    }
+    return v;
+}
+
+// Gate and up of layer `l` on the real operands: SwiGLU half against the host reference.
+bool check_joint(Rig & rig, Work & w, size_t l) {
+    sycl::queue & q  = rig.q;
+    Job &         j  = rig.jobs[l];
+    const int     K  = int(WIDTH);
+    const int     NN = int(FFN);
+
+    i8::quantize(q, as_half(j.a), K, w.a1);
+    q.wait_and_throw();
+    const Grid     samples = sample_grid(NN);
+    const HostView hv      = make_view(q, w.a1, K, samples, j.wg, j.wu);
+
+    std::vector<std::vector<H>> mids;
+    for (int mode : { int(i8::MODE_FULL), int(i8::MODE_NEG) }) {
+        q.memset(w.mid - GUARD, 0xff, (N + 2 * GUARD) * 2).wait_and_throw();
+        i8::joint(q, mode, j.wg, j.wu, w.a1, as_half(w.mid)).wait_and_throw();
+        mids.push_back(fetch_guarded<H>(q, "isolated joint output", w.mid, N));
+    }
+    const auto & lut = half_table();
+
+    auto pred = [&](const Sample & s) {
+        const std::vector<float> da = row_scales(hv.act, K, size_t(s.r));
+        const int8_t *           qa = hv.row_q(s.r);
+        const uint8_t *          wg = hv.column(0, s.c);
+        const uint8_t *          wu = hv.column(1, s.c);
+
+        const double gx = int8_ref::ref_dot(wg, qa, da.data(), K);
+        const double ux = int8_ref::ref_dot(wu, qa, da.data(), K);
+        const auto   ge = int8_ref::emulate(wg, qa, da.data(), K);
+        const auto   ue = int8_ref::emulate(wu, qa, da.data(), K);
+        const auto   gn = int8_ref::emulate(wg, qa, da.data(), K, true);
+        const auto   un = int8_ref::emulate(wu, qa, da.data(), K, true);
+
+        Pred p;
+        p.exact   = silu(gx) * ux;
+        p.e_exact = mid_budget(gx, ux, ge.bound + 2 * ge.fp32, ue.bound + 2 * ue.fp32, p.exact);
+        p.emu     = silu(ge.value) * ue.value;
+        p.e_emu   = mid_budget(ge.value, ue.value, 2 * ge.fp32, 2 * ue.fp32, p.emu);
+        p.neg     = silu(gn.value) * un.value;
+        p.e_neg   = mid_budget(gn.value, un.value, 2 * gn.fp32, 2 * un.fp32, p.neg);
+        return p;
+    };
+    auto full = [&](const Sample & s) {
+        return double(lut[mids[0][size_t(s.r) * NN + size_t(s.c)]]);
+    };
+    auto neg = [&](const Sample & s) {
+        return double(lut[mids[1][size_t(s.r) * NN + size_t(s.c)]]);
+    };
+
+    Verdict v;
+    judge(samples, pred, full, neg, v);
+    return report_verdict("joint", l, v);
+}
+
+// The down projection of layer `l` on the control's captured SwiGLU (so only the down kernel is under test),
+// against the host reference and against the control's captured output.
+bool check_down(Rig & rig, Work & w, size_t l) {
+    sycl::queue & q  = rig.q;
+    Job &         j  = rig.jobs[l];
+    const int     K  = int(FFN);
+    const int     NN = int(WIDTH);
+
+    q.memcpy(w.hin, rig.expected.half.data() + l * N, N * 2).wait_and_throw();
+    i8::quantize(q, as_half(w.hin), K, w.a2).wait_and_throw();
+    const Grid     samples = sample_grid(NN);
+    const HostView hv      = make_view(q, w.a2, K, samples, j.wd, nullptr);
+
+    std::vector<std::vector<float>> outs;
+    for (int mode : { int(i8::MODE_FULL), int(i8::MODE_NEG) }) {
+        q.memset(w.out - GUARD, 0xff, (A + 2 * GUARD) * 4).wait_and_throw();
+        i8::down(q, mode, j.wd, w.a2, w.out).wait_and_throw();
+        outs.push_back(fetch_guarded<float>(q, "isolated down output", w.out, A));
+    }
+
+    auto pred = [&](const Sample & s) {
+        const std::vector<float> da = row_scales(hv.act, K, size_t(s.r));
+        const int8_t *           qa = hv.row_q(s.r);
+        const uint8_t *          wr = hv.column(0, s.c);
+
+        const double ex = int8_ref::ref_dot(wr, qa, da.data(), K);
+        const auto   e  = int8_ref::emulate(wr, qa, da.data(), K);
+        const auto   n  = int8_ref::emulate(wr, qa, da.data(), K, true);
+
+        Pred p;
+        p.exact   = ex;
+        p.e_exact = e.bound + 2 * e.fp32 + 1e-30;
+        p.emu     = e.value;
+        p.e_emu   = 2 * e.fp32 + 1e-30;
+        p.neg     = n.value;
+        p.e_neg   = 2 * n.fp32 + 1e-30;
+        return p;
+    };
+    auto full = [&](const Sample & s) {
+        return double(outs[0][size_t(s.r) * NN + size_t(s.c)]);
+    };
+    auto neg = [&](const Sample & s) {
+        return double(outs[1][size_t(s.r) * NN + size_t(s.c)]);
+    };
+
+    Verdict v;
+    judge(samples, pred, full, neg, v);
+    const bool ok = report_verdict("down", l, v);
+
+    const float * want = rig.expected.down.data() + l * A;
+
+    auto got = [&](size_t i) {
+        return double(outs[0][i]);
+    };
+    auto ref = [&](size_t i) {
+        return double(want[i]);
+    };
+    const Diff d = compare_vectors(A, got, ref);
+    std::printf(
+        "INFO down on the captured SwiGLU, layer=%zu: relative L2 %.3e max |diff| %.3e rms(control) %.3e "
+        "nonfinite=%zu\n",
+        l, d.rel_l2, d.max_abs, d.rms_ref, d.nonfinite);
+    return ok && d.nonfinite == 0 && d.rel_l2 < I8_SANITY_DOWN;
+}
+
+// Whole-FFN difference from the control after a train: the SwiGLU half and the down output of every layer.
+bool diff_train(Rig & rig, const char * arm, double & half_l2, double & down_l2, size_t & nonfinite) {
+    const auto & lut = half_table();
+    double       hn = 0, hd = 0, dn = 0, dd = 0, hmax = 0, dmax = 0;
+    nonfinite = 0;
+    for (size_t l = 0; l < LAYERS; ++l) {
+        Job &         b  = rig.jobs[l];
+        const auto    h  = fetch_guarded<H>(rig.q, "int8 train half", b.half, N);
+        const auto    o  = fetch_guarded<float>(rig.q, "int8 train down", b.down, A);
+        const H *     hw = rig.expected.half.data() + l * N;
+        const float * dw = rig.expected.down.data() + l * A;
+
+        auto got_h = [&](size_t i) {
+            return double(lut[h[i]]);
+        };
+        auto ref_h = [&](size_t i) {
+            return double(lut[hw[i]]);
+        };
+        auto got_d = [&](size_t i) {
+            return double(o[i]);
+        };
+        auto ref_d = [&](size_t i) {
+            return double(dw[i]);
+        };
+        const Diff a = compare_vectors(N, got_h, ref_h);
+        const Diff c = compare_vectors(A, got_d, ref_d);
+
+        nonfinite += a.nonfinite + c.nonfinite;
+        hn += a.rel_l2 * a.rel_l2 * a.rms_ref * a.rms_ref * double(N);
+        hd += a.rms_ref * a.rms_ref * double(N);
+        dn += c.rel_l2 * c.rel_l2 * c.rms_ref * c.rms_ref * double(A);
+        dd += c.rms_ref * c.rms_ref * double(A);
+        hmax = std::max(hmax, a.max_abs);
+        dmax = std::max(dmax, c.max_abs);
+    }
+    half_l2 = hd > 0 ? std::sqrt(hn / hd) : 0;
+    down_l2 = dd > 0 ? std::sqrt(dn / dd) : 0;
+    std::printf(
+        "INFO %s whole-FFN difference from the FP16 control over %zu layers: SwiGLU half relative L2 %.3e "
+        "(max |diff| %.3e), down relative L2 %.3e (max |diff| %.3e), nonfinite=%zu\n",
+        arm, LAYERS, half_l2, hmax, down_l2, dmax, nonfinite);
+    return nonfinite == 0 && half_l2 < I8_SANITY_JOIN && down_l2 < I8_SANITY_DOWN;
+}
+
+// ---- the timed train
+
+void sample_window(Sampler *         sampler,
+                   Clock::time_point t0,
+                   Clock::time_point t1,
+                   unsigned &        count,
+                   unsigned &        sum,
+                   unsigned &        flags) {
+    count = sum = flags = 0;
+    if (!sampler) {
+        return;
+    }
+    for (auto & s : sampler->samples) {
+        if (s.at >= t0 + std::chrono::milliseconds(10) && s.at < t1 - std::chrono::milliseconds(10)) {
+            must(s.mhz > 0 && s.mhz <= FREQ_MAX_MHZ && (s.flag == 0 || s.flag == 1), "frequency sample out of range");
+            ++count;
+            sum += unsigned(s.mhz);
+            flags += unsigned(s.flag);
+        }
+    }
+    must(count >= 32, "fewer than 32 interior frequency samples");
+    sampler->samples.clear();
+    sampler->stop  = false;
+    sampler->ready = false;
+}
+
+Train run_train8(Rig & rig, Work & w, int mode, Sampler * sampler, unsigned & count, unsigned & sum, unsigned & flags) {
+    for (size_t l = 0; l < size_t(I8_WARM); ++l) {
+        run_int8(rig.q, rig.jobs[l], w, mode);
+    }
+    rig.q.wait_and_throw();
+    for (auto & b : rig.jobs) {
+        b.poison(rig.q);
+    }
+    rig.q.wait_and_throw();
+    std::vector<Quad> events;
+    events.reserve(LAYERS);
+    if (sampler) {
+        sampler->begin();
+    }
+    auto t0 = Clock::now();
+    try {
+        for (auto & b : rig.jobs) {
+            events.push_back(run_int8(rig.q, b, w, mode));
+        }
+        events.back().e[3].wait_and_throw();
+    } catch (...) {
+        if (sampler) {
+            sampler->end();
+        }
+        throw;
+    }
+    auto t1 = Clock::now();
+    if (sampler) {
+        sampler->end();
+    }
+    rig.q.wait_and_throw();
+    sample_window(sampler, t0, t1, count, sum, flags);
+    std::vector<Span> ev;
+    for (auto & qd : events) {
+        for (auto & e : qd.e) {
+            ev.push_back({ e.get_profiling_info<sycl::info::event_profiling::command_start>(),
+                           e.get_profiling_info<sycl::info::event_profiling::command_end>() });
+        }
+    }
+    return train_times(ev, long(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()), 4);
+}
+
+int run_int8_mode(const std::string & fixture, const std::string & gguf, int rounds) {
+    check_pins_before_load(fixture, gguf);
+    Sampler sampler(std::getenv("GLIMMER_FREQ_DIR"));
+    Rig     rig(fixture, gguf);
+    Work    work(rig.pool);
+    int     rc   = 0;
+    auto    fail = [&rc](int code) {
+        if (!rc) {
+            rc = code;
+        }
+    };
+
+    // 1. The control must be exact before anything is compared with it.
+    {
+        unsigned c, s, f;
+        run_train(rig, find_arm("joint"), nullptr, c, s, f);
+        auto counts = rig.verify();
+        std::printf("control parity arm=joint half_wrong=%zu down_wrong=%zu\n", counts.half_wrong, counts.down_wrong);
+        if (counts.half_wrong || counts.down_wrong) {
+            return EXIT_MISMATCH;
+        }
+    }
+    // 2. The quantiser, both shapes, three layers.
+    for (size_t l : I8_CHECKED) {
+        QuantStats s1, s2;
+        check_quant(rig.q, "norm", rig.jobs[l].a, int(WIDTH), work.a1, s1);
+        rig.q.memcpy(work.hin, rig.expected.half.data() + l * N, N * 2).wait_and_throw();
+        check_quant(rig.q, "swiglu", work.hin, int(FFN), work.a2, s2);
+        for (auto * s : { &s1, &s2 }) {
+            const bool ok = s->wrong_q == 0 && s->wrong_d == 0 && s->wrong_g == 0;
+            std::printf("%s quantiser %s layer=%zu values=%zu tie_flips=%zu wrong_q=%zu wrong_d=%zu wrong_g=%zu\n",
+                        ok ? "PASS" : "FAIL", s == &s1 ? "norm K=6656" : "swiglu K=19968", l, size_t(s->values),
+                        size_t(s->ties), size_t(s->wrong_q), size_t(s->wrong_d), size_t(s->wrong_g));
+            if (!ok) {
+                fail(EXIT_MISMATCH);
+            }
+        }
+    }
+    // 3. The kernels against the host reference, with the wrong-scale control.
+    for (size_t l : I8_CHECKED) {
+        const bool j = check_joint(rig, work, l);
+        const bool d = check_down(rig, work, l);
+        if (!j || !d) {
+            fail(EXIT_MISMATCH);
+        }
+    }
+
+    // 4. Timing, interleaved; the full kernel's outputs are compared with the control after every train.
+    struct Row {
+        const char * name;
+        int          mode;  // -1: the control
+    };
+
+    const Row rows[] = {
+        { "joint",    -1            },
+        { "int8",     i8::MODE_FULL },
+        { "int8-reg", i8::MODE_REG  }
+    };
+    for (int r = 0; r < rounds; ++r) {
+        for (size_t i = 0; i < 3; ++i) {
+            const Row & row = rows[r % 2 ? 2 - i : i];
+            unsigned    count, sum, flags;
+            Train       t;
+            if (row.mode < 0) {
+                t      = run_train(rig, find_arm("joint"), &sampler, count, sum, flags);
+                auto c = rig.verify();
+                if (c.half_wrong || c.down_wrong) {
+                    fail(EXIT_MISMATCH);
+                }
+            } else {
+                t = run_train8(rig, work, row.mode, &sampler, count, sum, flags);
+            }
+            double h = 0, d = 0;
+            size_t nf = 0;
+            bool   ok = true;
+            if (row.mode == i8::MODE_FULL) {
+                ok = diff_train(rig, row.name, h, d, nf);
+                if (!ok) {
+                    fail(EXIT_MISMATCH);
+                }
+            }
+            std::printf(
+                "%s round=%d arm=%s 51 dependent FFNs %d events ns=%llu joint=%llu down=%llu quant=%llu gap=%llu "
+                "inner=%llu host=%ld samples=%u sum_mhz=%u mhz=%.0f flags=%u half_rel_l2=%.3e down_rel_l2=%.3e\n",
+                ok ? "PASS" : "FAIL", r, row.name, int(LAYERS) * (row.mode < 0 ? 2 : 4), (unsigned long long) t.ns,
+                (unsigned long long) t.joint, (unsigned long long) t.down, (unsigned long long) t.quant,
+                (unsigned long long) t.gaps, (unsigned long long) t.inner, t.host, count, sum,
+                count ? double(sum) / count : 0.0, flags, h, d);
+            std::fflush(stdout);
+        }
+    }
+    return rc;
 }
 
 // ---------------------------------------------------------------- other shapes against the control
@@ -1577,7 +2302,33 @@ int run_self_test(const std::string & dir) {
         expect(verdict(short_joint, span_of(short_joint), 3) == EXIT_REFUSED, "a joint kernel under 0.5 ms is refused");
         auto gappy3 = train3(2000000, 5000, 300000, 8000, 1200000, 300000);
         expect(verdict(gappy3, span_of(gappy3), 3) == EXIT_REFUSED, "gaps above 5% of a split-down span are refused");
-        expect(verdict(good3, span_of(good3), 4) == EXIT_REFUSED, "four launches per FFN are refused");
+        expect(verdict(good3, span_of(good3), 4) == EXIT_REFUSED, "153 events are refused as a four-launch train");
+        expect(verdict(good3, span_of(good3), 5) == EXIT_REFUSED, "five launches per FFN are refused");
+        // The int8 train: quantiser, joint, quantiser, down, each with its own launch gap.
+        auto train4 = [](uint64_t qn, uint64_t jn, uint64_t q2, uint64_t dn, uint64_t gap) {
+            std::vector<Span> ev;
+            uint64_t          at = 1000000;
+            for (size_t l = 0; l < LAYERS; ++l) {
+                for (uint64_t n : { qn, jn, q2, dn }) {
+                    ev.push_back({ at, at + n });
+                    at += n + gap;
+                }
+            }
+            return ev;
+        };
+        auto good4 = train4(30000, 2000000, 40000, 1200000, 3000);
+        expect(verdict(good4, span_of(good4), 4) == 0, "a plausible int8 train is accepted");
+        auto t4 = train_times(good4, span_of(good4), 4);
+        expect(t4.quant == 51 * 70000ull && t4.joint == 51 * (30000ull + 3000 + 2000000) &&
+                   t4.down == 51 * (40000ull + 3000 + 1200000) && t4.inner == 51 * 6000ull &&
+                   t4.gaps == 51 * 6000ull - 3000,
+               "int8 stage time is first start to last end, inner gaps are reported and the rest are gaps");
+        auto q_marker = train4(116, 2000000, 40000, 1200000, 3000);
+        expect(verdict(q_marker, span_of(q_marker), 4) == EXIT_REFUSED, "a quantiser recorded as a marker is refused");
+        auto short_gemm = train4(30000, 300000, 40000, 1200000, 3000);
+        expect(verdict(short_gemm, span_of(short_gemm), 4) == EXIT_REFUSED, "an int8 joint under 0.5 ms is refused");
+        auto gappy4 = train4(30000, 2000000, 40000, 1200000, 300000);
+        expect(verdict(gappy4, span_of(gappy4), 4) == EXIT_REFUSED, "gaps above 5% of an int8 train are refused");
     }
     {
         // The arm table: names are unique, a split arm declares 3 launches and a negative control is split.
@@ -1633,6 +2384,7 @@ int usage() {
         "       replay --time F M [--arms a,b] [--rounds n]\n"
         "       replay --all F M [--arms a,b] [--rounds n]   (parity, then timing, one load)\n"
         "       replay --shapes F M [--rounds n]   (q, o, up, down, kv: the control against itself and the hints)\n"
+        "       replay --int8 F M [--rounds n]   (isolated Q4_K x int8 kernels: accuracy checks, then timing)\n"
         "       replay --self-test DIR\n"
         "arms: joint, ckpt, ckpt-restart (negative control, --parity-negative only); hint2/4/6, hintj*, hintd*,\n"
         "      ckpt2/4/6 when built with -DGLIMMER_HINTS\n"
@@ -1659,9 +2411,10 @@ int main(int argc, char ** argv) try {
         if (i + 1 >= argc) {
             return usage();
         }
-        if (!std::strcmp(argv[i], "--arms") && mode != "--check-fixture" && mode != "--shapes") {
+        if (!std::strcmp(argv[i], "--arms") && mode != "--check-fixture" && mode != "--shapes" && mode != "--int8") {
             arms = argv[i + 1];
-        } else if (!std::strcmp(argv[i], "--rounds") && (mode == "--time" || mode == "--all" || mode == "--shapes")) {
+        } else if (!std::strcmp(argv[i], "--rounds") &&
+                   (mode == "--time" || mode == "--all" || mode == "--shapes" || mode == "--int8")) {
             rounds = std::atoi(argv[i + 1]);
         } else {
             return usage();
@@ -1671,6 +2424,9 @@ int main(int argc, char ** argv) try {
         check_fixture(fixture, gguf, real_pins(), true);
         std::printf("PASS fixture and GGUF pins\n");
         return 0;
+    }
+    if (mode == "--int8") {
+        return run_int8_mode(fixture, gguf, rounds > 0 ? rounds : 3);
     }
     if (mode == "--shapes") {
         return run_shapes_mode(fixture, gguf, rounds > 0 ? rounds : 3);
