@@ -481,8 +481,11 @@ This compares two possible reductions of the same saved row, not observed diverg
 
 ### Raw indexer pools: offline scheduler experiment only
 
-`LLAMA_QWEN4_PACK_KPOOL=1` selects a single-sequence Qwen4Exp experiment with KQV offload. Unset it
-for the original graph. For up to 129 four-member pools of width 128, materialize the gathered FP32
+**The switch `LLAMA_QWEN4_PACK_KPOOL` (both modes) was removed on 2026-12-23 (`llama.cpp-afvr`);
+`LLAMA_QWEN4_KPOOL_CPU=1` replaces it: the same 30 copies removed, bit exact, no re-plan, the same step time. This
+section and the packing rows below are history.**
+
+`LLAMA_QWEN4_PACK_KPOOL=1` selected a single-sequence Qwen4Exp experiment with KQV offload. For up to 129 four-member pools of width 128, materialize the gathered FP32
 keys before taking four strided views. Keep the original left-to-right additions and scale. Larger
 regroups still reshape without copying. This experiment was **not** active in the model runs above.
 
@@ -527,12 +530,12 @@ at that prediction, mean 0.03, growing to about 1.1 and 0.13). Host evidence, `t
 - `LLAMA_QWEN4_KPOOL_CPU=1` (`llama.cpp-26ub`, opt-in, off by default): on a layer whose key cache is
   host data, the cont, the three adds and the scale of the k-pool mean run on the CPU backend, so the scheduler copies
   one mean (128 x pools floats) instead of four strided views. Same nodes at every pool count: no decode re-plan.
-  It wins over `LLAMA_QWEN4_PACK_KPOOL=1` on those layers; a device-KV layer ignores it. The host test pins the nine
+  A device-KV layer ignores it. The host test pins the nine
   copies a layer against twelve and the bytes of the chain against the plain one. On the B70 its logits are byte-identical
   to the default with replay on and with replay off, and a step is 0.48 ms shorter (one quiet pair). Packing ends at the
   same step time: the 2.42 ms above came from a slow default load. See `qwen4-decode-edges.md`.
-- `LLAMA_QWEN4_PACK_KPOOL=2` is the probe: the plain reduction plus the dense copy that nothing reads. It re-plans like
-  the packed graph (the host test pins this) and has the plain bytes on the host.
+- `LLAMA_QWEN4_PACK_KPOOL=2` was the probe (removed with the rest): the plain reduction plus the dense copy that nothing reads. It re-planned like
+  the packed graph (the host test pinned this) and had the plain bytes on the host.
 
 Device result, three more B70 loads at `691572b2da`, 128 predictions each, same settings:
 

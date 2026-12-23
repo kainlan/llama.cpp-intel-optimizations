@@ -65,7 +65,7 @@ Once per step, twelve more (12): `inp_tokens` 4 B (104.5 us), `inp_mixed_tokens`
 from a graph input that the scheduler keeps on the CPU. That is 120 + 12 = **132, nothing unattributed**. By mode:
 112 sync, 10 prefetch, 7 user, 3 alias (**archive**).
 
-After packing (`LLAMA_QWEN4_PACK_KPOOL=1`, code `src/models/qwen4-kpool.h`) rows 2-5 become one copy: nine a layer, **102**
+After packing (the removed `LLAMA_QWEN4_PACK_KPOOL=1`, removed 2026-12-23 in `llama.cpp-afvr`; `LLAMA_QWEN4_KPOOL_CPU=1` replaces it with the same 30 copies removed, bit exact, no re-plan, the same step time) rows 2-5 become one copy: nine a layer, **102**
 (**measured**: about 30 fewer). Per step the traced edge time is 9.84 ms: SET_ROWS source 1.80, k-pool 2.71, `Kcur`
 1.02, `indexer_k` 1.03, `attn_pregate` 0.79, `indexer_pool_k_new` 0.76, `kq_mask` 0.64, `Vcur` 0.58, the twelve per-step
 inputs 0.48, `Qcur` 0.02.
@@ -202,9 +202,8 @@ is the one entry: `build_qsa_sel` and `check_edge_census` both call it. A layer 
 its `get_rows` reads has a host buffer (`ggml_backend_buffer_is_host`); the environment, the layer number and the context
 size decide nothing, and a device-KV layer, or a graph whose cache has no buffer yet, builds the graph it builds without
 the flag. The helper pins exactly the five ops (cont of the first slice, three adds, scale) and builds the nodes of the
-unpacked reduction at every pool count, so the reserve and every decode graph have the same nodes. If
-`LLAMA_QWEN4_PACK_KPOOL=1` is also set, KPOOL_CPU wins on a host layer (the packing's dense device copy would feed a
-reduction that no longer runs there); a device-KV layer still follows PACK_KPOOL. The PACK_KPOOL modes are unchanged.
+unpacked reduction at every pool count, so the reserve and every decode graph have the same nodes. The
+packing switch it once won over was removed on 2026-12-23 (`llama.cpp-afvr`), so a device-KV layer builds the plain graph.
 
 Why it is correct (code): the pooled keys are `((r0 + r1) + r2) + r3`, scaled by `1/4` (`qwen4_kpool_mean`,
 `qwen4-kpool.h`). The rows come from `gather_key_gate`, a `get_rows` of the host cache, so they are host data. The

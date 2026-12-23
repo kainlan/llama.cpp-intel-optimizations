@@ -1450,11 +1450,6 @@ llama_context::llama_context(
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
 
-    // Keep the graph choice stable across reserve, execution and graph reuse.
-    if (model.arch == LLM_ARCH_QWEN4EXP && cparams.offload_kqv && cparams.n_seq_max == 1) {
-        const char * pack = getenv("LLAMA_QWEN4_PACK_KPOOL");
-        cparams.qwen4_pack_kpool = pack && strcmp(pack, "1") == 0;
-    }
     // The CPU reduction pins five ops of a layer whose key cache is host data; the layer decides, not the sequence count.
     if (model.arch == LLM_ARCH_QWEN4EXP) {
         const char * kpool_cpu  = getenv("LLAMA_QWEN4_KPOOL_CPU");
