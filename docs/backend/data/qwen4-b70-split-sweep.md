@@ -81,7 +81,7 @@ run. What it saves in time was not measured on its own.
   device, so this only bounds the joins the device may have waited at. It does not show that it waited. The part known to
   be blocked on CPU jobs is the 345.4 ms of gate sleep, 6.1% of decode. Whether CPU experts limit the rest stays open.
 - No entry fell back to the retained route during decode.
-- The gate, up and down projections of a layer route by the same IDs, but each copies them. So 3,814 of the 5,721 copies
+- The gate, up and down projections of a layer route by the same IDs, but each copied them in this run. So 3,814 of the 5,721 copies
   are redundant. In the archived trace `q4r-ple-8d264ae8b0` these copies cost 165.5 ms of host time (median 21.6 us), so
   sharing one per layer can save at most 110 ms of that run's 7,424 ms decode, 1.5%, trace overhead included. The CPU job
   overwrites its ID rows with flags, so a shared copy needs its own buffer, as the shared activation row has.
