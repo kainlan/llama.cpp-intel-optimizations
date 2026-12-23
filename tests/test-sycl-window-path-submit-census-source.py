@@ -190,6 +190,9 @@ FILES = [
     # its two submits, on transaction and submitter, are SET_ASIDE_BY_RECEIVER rows
     # (SET_ASIDE_BY_RECEIVER); its device work is submitted from mmvq.cpp
     "moe-fused-transaction.cpp",
+    # the Q4_K prompt projections: the graph walk calls ggml_sycl_q4_prompt_try (ggml-sycl.cpp, fusion site bit 9)
+    # on the default route for a 512-row Q4_K group of the 6656-wide shapes it names (FFN, Q/K/V/gate, output)
+    "q4-prompt.cpp",
     # quantized_allreduce, called by ggml_sycl_mul_mat_tp_row_parallel_post (ggml-sycl.cpp), which ggml_sycl_mul_mat
     # calls on every MUL_MAT; it runs for a TP-sharded row-parallel weight, where the quantized all-reduce is on by
     # default (GGML_SYCL_QUANT_ALLREDUCE unset reads as 1). Listed by the rule that already censuses that function's
@@ -515,6 +518,15 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:moe-xmx-fused.hpp:fused_xmx_moe_gemm_q8_0": (1, MOE_XMX),
     "shortcut:moe-xmx.hpp:extract_q8_0_scales": (1, MOE_XMX),
     "shortcut:pad.cpp:pad_f32_sycl": (1, shortcut("PAD")),
+    "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_joint":
+        (1, shortcut("the joint gate and up Q4_K projection with the SwiGLU")),
+    "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project":
+        (1, shortcut("one 512-row Q4_K projection (FFN down, attention output)")),
+    "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project_hint": (1, shortcut("the 4096-wide Q or gate Q4_K projection")),
+    "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project_kv":
+        (2, shortcut("the K or V Q4_K projection, the cut kernel and its fold")),
+    "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project_uncut":
+        (1, shortcut("the uncut reference kernel, called only by the device test")),
     "shortcut:set.cpp:ggml_sycl_op_set": (1, shortcut("SET")),
     "shortcut:sycl-q4-gate-pack.hpp:ggml_sycl_q4_gate_pack": (
         1, "recording-only dense gate packing; disabled with kernel profiling and direct window execution"),
