@@ -17,6 +17,10 @@ link options the speed-up rests on:
     --ocloc-cache. Without the launcher's NEO environment the flag caches
     nothing and leaves an empty ./ocloc_cache behind; without the flag the
     launcher's cache is never consulted.
+The G31 auto-large-GRF option belongs to the Q4_K prompt library
+(libggml-sycl-prompt) alone: it changes the register file of every kernel in
+the image it links, so no other device-link edge may carry it, and the prompt
+library's own edge must (when the build has that library).
 Exit 77 when the build directory is not a Ninja SYCL build.
 """
 
@@ -28,6 +32,8 @@ POOL = "ggml_sycl_device_link"
 ALLOW_CACHING = tuple(f"-Xsycl-target-backend=intel_gpu_bmg_{t} -allow_caching" for t in ("g21", "g31"))
 LAUNCHER = "sycl-device-link.sh"
 BACKEND_OBJECT_DIRS = ("/ggml-sycl.dir/", "/ggml-sycl-q1-route-test-objects.dir/")
+PROMPT_OBJECT_DIR = "/ggml-sycl-prompt.dir/"
+LARGE_GRF = "-ze-opt-enable-auto-large-GRF-mode"
 
 
 def parse_ninja(path):
@@ -118,14 +124,23 @@ def main():
             continue
         if obj_dir not in ninja_text:
             bad.append(f"no {obj_dir} in build.ninja: the backend-object criterion names a directory that does not exist")
+    has_prompt_lib = PROMPT_OBJECT_DIR in ninja_text
+    prompt_edges = 0
     for edge in device_links:
         target = edge["outputs"][0]
+        is_prompt = any(PROMPT_OBJECT_DIR in inp for inp in edge["inputs"])
+        flags = edge["vars"].get("LINK_FLAGS", "")
+        if is_prompt:
+            prompt_edges += 1
+            if LARGE_GRF not in flags:
+                bad.append(f"{target}: the Q4_K prompt library link lacks {LARGE_GRF}")
+        elif LARGE_GRF in flags:
+            bad.append(f"{target}: carries {LARGE_GRF}, which only the Q4_K prompt library may")
         if edge["vars"].get("pool") != POOL:
             bad.append(f"{target}: pool is {edge['vars'].get('pool', '<none>')!r}, want {POOL!r}")
         command = rules.get(edge["rule"], "")
         if not re.search(r"\S*" + re.escape(LAUNCHER) + r"\b", command):
             bad.append(f"{target}: rule {edge['rule']} does not run {LAUNCHER}")
-        flags = edge["vars"].get("LINK_FLAGS", "")
         if jobs > 1 and f"-fsycl-max-parallel-link-jobs={jobs}" not in flags:
             bad.append(f"{target}: missing -fsycl-max-parallel-link-jobs={jobs}")
         cached = "--ocloc-cache" in command
@@ -134,6 +149,9 @@ def main():
             bad.append(f"{target}: launcher runs --ocloc-cache but the link lacks -allow_caching for both BMG targets")
         if caching_flags and not cached:
             bad.append(f"{target}: -allow_caching without the launcher's --ocloc-cache environment")
+
+    if has_prompt_lib and prompt_edges != 1:
+        bad.append(f"{prompt_edges} link edges consume {PROMPT_OBJECT_DIR}, want exactly 1")
 
     pooled = [e for e in edges if e["vars"].get("pool") == POOL]
     stray = [e["outputs"][0] for e in pooled if not is_device_link(e)]

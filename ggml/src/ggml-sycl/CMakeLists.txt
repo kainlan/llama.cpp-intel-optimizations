@@ -86,6 +86,9 @@ endif()
 file(GLOB   GGML_SOURCES_SYCL "*.cpp")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_joint_matrix.*\\.cpp$")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_tensor_parallel\\.cpp$")
+# q4-prompt.cpp is the Q4_K prompt projection kernels: its own shared library when the AOT large-GRF link is
+# available (ggml-sycl-prompt, below), else compiled into ggml-sycl there.
+list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "/q4-prompt\\.cpp$")
 
 if (GGML_SYCL_MMQ_XMX)
     message(STATUS "Compiling with experimental GGML_SYCL_MMQ_XMX kernels.")
@@ -1400,19 +1403,6 @@ if (GGML_SYCL_DEVICE_LINK_JOBS GREATER 1)
     list(APPEND _ggml_sycl_device_link_options "-fsycl-max-parallel-link-jobs=${GGML_SYCL_DEVICE_LINK_JOBS}")
 endif()
 
-# The Q4_K prompt projection kernels (q4-prompt.cpp) are ESIMD kernels written for the 256-register file. In an
-# AOT build the grf_size<256> property does not reach an ESIMD kernel (a plain SYCL kernel gets it), and
-# -ze-opt-large-grf-kernel does not either: without this option those kernels come out at 128 registers with
-# about 10 KiB of scratch spill per thread. The auto mode lets IGC retry a spilling kernel with 256 registers,
-# so it also recompiles every other G31 kernel that spills at 128. G21 is left alone. The options are one group
-# so that `-options` stays next to its value. Off restores the previous device code for the other kernels.
-option(GGML_SYCL_G31_LARGE_GRF
-    "Let IGC use 256 registers for a spilling G31 kernel (the Q4_K prompt kernels need it)" ON)
-if (GGML_SYCL_G31_LARGE_GRF AND GGML_SYCL_BMG_AOT_ENABLED)
-    list(APPEND _ggml_sycl_device_link_options
-        "SHELL:-Xsycl-target-backend=intel_gpu_bmg_g31 -options -Xsycl-target-backend=intel_gpu_bmg_g31 -ze-opt-enable-auto-large-GRF-mode")
-endif()
-
 # The launcher (sycl-device-link.sh) also gives each link a private TMPDIR that
 # it removes on exit or signal; killed links used to strand ~700 MB of icpx-*
 # temporaries and ocloc outputs each. <LANG>_LINKER_LAUNCHER needs CMake 3.21.
@@ -1439,6 +1429,68 @@ if (NOT WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.21)
     ggml_sycl_defer_device_link_routing()
 endif()
 target_link_options(ggml-sycl PRIVATE ${_ggml_sycl_device_link_options})
+
+# The Q4_K prompt projection kernels (q4-prompt.cpp) are ESIMD kernels written for the 256-register file. In an AOT
+# build the grf_size<256> property does not reach an ESIMD kernel (a plain SYCL kernel gets it), and
+# -ze-opt-large-grf-kernel does not either: without the auto large-GRF mode those kernels come out at 128 registers
+# with about 10 KiB of scratch spill per thread. The mode lets IGC retry a spilling kernel with 256 registers, so on
+# a device link it recompiles every kernel of that link that spills at 128. It therefore goes on a link of its own:
+# ggml-sycl-prompt holds the prompt kernels and nothing else (further prompt kernels join it), and the device code
+# of ggml-sycl stays as it was. It is always a shared library, whatever BUILD_SHARED_LIBS says, because a static
+# archive has no device link of its own. Only the G31 image gets the mode; G21 is left alone.
+#
+# It needs the BMG AOT targets (the option names a BMG target) and Linux (its entry points are exported by default
+# symbol visibility, with no dllexport). Without them q4-prompt.cpp is compiled into ggml-sycl and the kernels run at
+# 128 registers, as the other ESIMD kernels do.
+if (GGML_SYCL_BMG_AOT_ENABLED AND GGML_SYCL_TARGET STREQUAL "INTEL" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(ggml-sycl-prompt SHARED q4-prompt.cpp q4-prompt.hpp q4-prompt-split.hpp xmx-compat.hpp)
+    set_target_properties(ggml-sycl-prompt PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        VERSION ${GGML_VERSION}
+        SOVERSION ${GGML_VERSION_MAJOR})
+    if (GGML_BACKEND_DL)
+        # Beside the backend module, as it sits beside libggml-base.
+        set_target_properties(ggml-sycl-prompt PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+        if (GGML_BACKEND_DIR)
+            install(TARGETS ggml-sycl-prompt LIBRARY DESTINATION ${GGML_BACKEND_DIR})
+        else()
+            install(TARGETS ggml-sycl-prompt LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR})
+        endif()
+    else()
+        install(TARGETS ggml-sycl-prompt LIBRARY)
+    endif()
+    # The library depends on the SYCL runtime only (no ggml symbol), so no ggml library is linked.
+    target_compile_options(ggml-sycl-prompt PRIVATE "-Wno-narrowing" "-fsycl-targets=${GGML_SYCL_INTEL_TARGETS}")
+    target_link_options(ggml-sycl-prompt PRIVATE
+        "-fsycl-targets=${GGML_SYCL_INTEL_TARGETS}"
+        -Xsycl-target-backend=spir64 "-cl-intel-greater-than-4GB-buffer-required"
+        "SHELL:-Xspirv-translator=spir64 -spirv-ext=+SPV_INTEL_split_barrier"
+        "SHELL:-Xspirv-translator=intel_gpu_bmg_g21 -spirv-ext=+SPV_INTEL_split_barrier"
+        "SHELL:-Xspirv-translator=intel_gpu_bmg_g31 -spirv-ext=+SPV_INTEL_split_barrier"
+        ${_ggml_sycl_device_link_options}
+        "SHELL:-Xsycl-target-backend=intel_gpu_bmg_g31 -options -Xsycl-target-backend=intel_gpu_bmg_g31 -ze-opt-enable-auto-large-GRF-mode")
+    if (GGML_SYCL_CPU_DEVICE)
+        target_link_options(ggml-sycl-prompt PRIVATE
+            "SHELL:-Xspirv-translator=spir64_x86_64 -spirv-ext=+SPV_INTEL_split_barrier")
+    endif()
+    if (GGML_SYCL_PROFILING_DEBUG)
+        target_compile_options(ggml-sycl-prompt PRIVATE "-g" "-fsycl-device-code-split=per_kernel"
+                               "-fsycl-instrument-device-code" "-fdebug-info-for-profiling" "-gline-tables-only")
+        target_link_options(ggml-sycl-prompt PRIVATE "-fsycl-instrument-device-code")
+    endif()
+    if (IntelSYCL_FOUND)
+        target_link_libraries(ggml-sycl-prompt PRIVATE IntelSYCL::SYCL_CXX)
+    else()
+        target_compile_options(ggml-sycl-prompt PRIVATE "-fsycl")
+        target_link_options(ggml-sycl-prompt PRIVATE "-fsycl")
+    endif()
+    if (COMMAND ggml_sycl_route_device_link)
+        ggml_sycl_route_device_link(ggml-sycl-prompt)
+    endif()
+    target_link_libraries(ggml-sycl PRIVATE ggml-sycl-prompt)
+else()
+    target_sources(ggml-sycl PRIVATE q4-prompt.cpp)
+endif()
 
 # Link against oneDNN (primary math backend for Intel targets)
 set(GGML_SYCL_DNNL 0)
@@ -6777,6 +6829,9 @@ target_include_directories(test-sycl-q4-prompt-device PRIVATE
 target_compile_options(test-sycl-q4-prompt-device PRIVATE "-fsycl" "-Wno-narrowing")
 target_link_options(test-sycl-q4-prompt-device PRIVATE "-fsycl")
 target_link_libraries(test-sycl-q4-prompt-device PRIVATE ggml-base ggml ggml-cpu ggml-sycl)
+if (TARGET ggml-sycl-prompt)
+    target_link_libraries(test-sycl-q4-prompt-device PRIVATE ggml-sycl-prompt)
+endif()
 if (GGML_SYCL_DNNL)
     target_compile_definitions(test-sycl-q4-prompt-device PRIVATE GGML_SYCL_DNNL=1)
     target_link_libraries(test-sycl-q4-prompt-device PRIVATE DNNL::dnnl)

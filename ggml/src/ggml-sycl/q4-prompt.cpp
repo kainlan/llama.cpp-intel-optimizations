@@ -7,7 +7,6 @@
 // SwiGLU epilogue reproduces the instruction order of the ordinary-math build.
 #include "q4-prompt.hpp"
 
-#include "ggml.h"
 #include "q4-prompt-split.hpp"
 #include "xmx-compat.hpp"
 
@@ -416,7 +415,6 @@ sycl::event ggml_sycl_q4_prompt_joint(sycl::queue & q,
 }
 
 sycl::event ggml_sycl_q4_prompt_project(sycl::queue & q, const void * w, const void * a, float * out, int k, int n) {
-    GGML_ASSERT((k == 19968 && n == 6656) || (k == 4096 && n == 6656));
     using R = q4_prompt::Reuse;
     return q.parallel_for(sycl::nd_range<1>((n / 16 / R::J) * (512 / R::M / 8), R::Workers),
                           R{ static_cast<const uint32_t *>(w), static_cast<const uint32_t *>(a), out, nullptr, k, n });

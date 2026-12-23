@@ -26,7 +26,8 @@ sycl::event ggml_sycl_q4_prompt_joint(sycl::queue & q,
                                       void *        down_input);
 
 // One projection, 512 x n out of k: (k 19968, n 6656) is the FFN down projection and (k 4096, n 6656) the
-// attention output projection. Any other shape asserts.
+// attention output projection. Any other shape is outside the contract: this library links no ggml and cannot abort the
+// backend, so the host passes only these two.
 sycl::event ggml_sycl_q4_prompt_project(sycl::queue & q, const void * w, const void * a, float * out, int k, int n);
 
 // The query and the attention gate projection together, k 6656, n 4096, with the weight hinted six K256 panels
