@@ -3033,7 +3033,7 @@ true largest weight of each block; the bound from the group ends is a little coa
 *Order of work.* The same two questions as in §75: the answers with rounded weights added to the rounded activations
 (fake quantization, no kernel), and the isolated train against the exact control, screen 110 ms.
 
-### 78. Int8 chain kernels for section 77 (kmr2, built; round 3 not yet run on the device)
+### 78. Int8 chain kernels for section 77 (kmr2, built; round 4 not yet run on the device)
 
 The kernels of section 77 are in `tools/sycl-kernel-bench/kernels/glimmer-pp/int8-ffn.cpp`: eight chained int8 dpas per
 K256 block, one conversion and one scaled add, no minimum term, the Q4_K block expanded to int8 with one scale from the
@@ -3061,20 +3061,27 @@ cost the same cycles. The measured points, in cycles per hot loop (ms for the 51
 feed and reg (shared-memory reads and barriers) and about 610 between full and feed (the producer side: stage code,
 weight and header loads). The slope model is retired.
 
-Round 3 (ftxq) tests three hypotheses, written before any measurement: A, SLM/L1 bandwidth (768 KiB per work-group hot
-loop at the narrow shape bounds the loop at about 1536 units; a thread that owns 32 rows reads each B fragment once for
-four row tiles, 512 KiB, bound exactly 1024: the `32r` arms); B, barrier lockstep (feed without fence, signal and wait,
-and the signal moved behind the stage stores and the dpas issue: `feed-nobar`, `early`); C, weight-load timing (the
-stage code, the loads and the expansion each taken out of the full kernel: `nostage`, `noload`, `noexp`). A confound
-sits under the feed arm: the compiler gave `feed` and `reg` 128 GRF (two work-groups per core) and `full` 256 (one),
-so the feed gap contains cross-group barrier overlap that full lacks; `feed-256` keeps 64 registers live through the
-feed loop to compile at 256, which the `grf_size<256>` property alone does not do. Predictions, in cycles per hot loop,
-written before the lead measures: `feed-nobar` 1350 to 1600; `feed-32r` 1050 to 1500; `feed-32r-nobar` 1030 to 1400;
-`feed-256` 1610 to 2000 (a rise toward full means occupancy explains the feed gap); `noload` and `noexp` near full
-(2050 to 2200); `nostage` 1700 to 1950; `early` 2000 to 2200; `32r` 1700 to 2000; `32r-early` 1450 to 1700 (the 110 ms
-screen is about 1450 at 2231 MHz). The readings that decide the next step are the differences between arms, not the
-levels. Static hot-loop counts of the new variants (`check-int8-isa.py`; the `32r` arms hold 128 dpas, four row tiles
-per thread): full 648 / 616 ALU, 88 sends; feed 259; feed-nobar 255; feed-256 258; feed-32r 458; noload 603 / 567;
-noexp 520 / 488; nostage 356 / 324; early 648 / 616; 32r and 32r-early 837 / 775, 96 sends. No spill in any variant
-(feed-nobar and feed-32r-nobar spilled 7 to 12 KiB until a shared-memory-only fence was left in them). The device run
-is the lead's: `replay --int8` with `GLIMMER_I8_ARMS` for the arms, README of the experiment directory for the line.
+Round 3 (ftxq) measured, in cycles per 64 dpas (floor 1024; the lead's `chain-r3.log`): `reg` 1155, `feed-nobar` 1245,
+`feed-32r-nobar` 1346, `feed-32r` 1562, `feed` 1614, `32r-early` 1737, `32r` 1877, `noload` 1913, `feed-256` 1977,
+`nostage` 1982, `early` 2088, `noexp` 2169, `int8` 2220. In milliseconds for the 51 FFNs (quantisers about 3.5 ms
+included, about 2375 MHz): exact 179, `int8` 159 to 172, `32r` 135, `32r-early` 127.7 to 128.1. The reading: the
+256-GRF file halves the thread count (+363 cycles at 16 rows); a barrier pair per block costs 370 at 16 rows and 216 at
+32 rows; early weight loads save about 140; the expansion arithmetic costs about 50. The round 3 predictions (written
+before the measurement) were mostly too low for the full kernels (`32r-early` 1450 to 1700 against 1737) and are not
+repeated here; the 110 ms screen (about 1450 cycles) is not reached.
+
+Round 4 (4krj) keeps the 32-row shape and cuts the barriers: `32r-x2` and `32r-x4` use one split barrier pair per 2 or
+4 K256 blocks, with an SLM ring of two banks of that many blocks (54272 and 108544 B per work-group, against 27136),
+the stage work of the next bank spread over the blocks of the current one and the loads at least one phase ahead;
+`16r-x2` is the same ring in the 16-row shape. All three are exact arms, checked by the replay against the host
+reference and the control. The unused arms (`feed`, `feed-nobar`, `feed-256`, `noload`, `noexp`, `nostage`, `early`,
+`32r`, `int8`) were removed. Device text (no GPU): the library builds for bmg-g31, no scratch message in any variant;
+`32r-x2` 128 dpas and 805 to 875 static ALU in the loop with one barrier signal per two blocks, `32r-x4` 256 dpas and
+1624 to 1680 ALU, one signal per four, `16r-x2` 64 dpas and 628 to 657 ALU; the compiler gave `16r-x2` 256 GRF (a
+128-register variant was not obtained). Predictions, written before the lead measures, in cycles per 64 dpas
+(milliseconds for the 51 FFNs at 2375 and at 2250 MHz, quantisers 3.5 ms): `32r-x2` 1630 (1560 to 1720; 120.2 and 126.7
+ms); `32r-x4` 1750 (1550 to 1950; 128.8 and 135.8 ms; with 128 KiB of SLM per core one group per core halves the
+occupancy and may cancel the saved barriers); `16r-x2` 2050 (1900 to 2200; 150.3 and 158.5 ms). The `32r-early`
+reference at 1737 is 127.9 and 134.8 ms by the same conversion. No arm is predicted to reach the target of about 1500;
+the best point is `32r-x2`. The device run is the lead's: `replay --int8` with `GLIMMER_I8_ARMS=int8-32r-x2,int8-32r-x4,int8-16r-x2,int8-reg,int8-feed-32r,int8-feed-32r-nobar`;
+the README of the experiment directory has the full line.

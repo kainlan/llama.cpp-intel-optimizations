@@ -18,52 +18,52 @@ using U      = uint32_t;
 using H      = sycl::half;
 static_assert(!ggml_sycl_xmx::emulated && HW::dpas_width == 16);
 
-// SLM, per bank and 16-output fragment: eight K32 groups of the int8 B operand [8 dwords][16 lanes] (512 B each) and
-// the block's weight scale d_w (float [16]). The scales of the blocks in flight live apart, per block parity and
-// fragment: meta0 holds what the header says (per group: the group extreme amax, the products ds = d * sc and
-// dm = dmin * mn, float [8][16] each), meta1 what the expansion needs (per group the fixed-point pair a and b, each of
-// the 16 columns twice as 16-bit words, and the block scale d_w).
+// SLM, per block and 16-output fragment: eight K32 groups of the int8 B operand [8 dwords][16 lanes] (512 B each) and
+// the block's weight scale d_w (float [16]). The scales of the blocks in flight live apart, per block and fragment:
+// meta0 holds what the header says (per group: the group extreme amax, the products ds = d * sc and dm = dmin * mn,
+// float [8][16] each), meta1 what the expansion needs (per group the fixed-point pair a and b, each of the 16 columns
+// twice as 16-bit words, and the block scale d_w). Each of the three is a ring of two banks of kX blocks (see Gemm).
 constexpr int B_GROUP = 512;
 constexpr int B_SLAB  = 8 * B_GROUP;
 constexpr int FRAG    = B_SLAB + 64;
-constexpr int BANK    = 2 * FRAG;
+constexpr int BLK_B   = 2 * FRAG;
 constexpr int M_AMAX  = 0;
 constexpr int M_DS    = 512;
 constexpr int M_DM    = 1024;
 constexpr int M_FRAG  = 1536;
-constexpr int M_BANK  = 2 * M_FRAG;
-constexpr int M_BASE  = 2 * BANK;
+constexpr int BLK_M   = 2 * M_FRAG;
 constexpr int F_A     = 0;
 constexpr int F_B     = 512;
 constexpr int F_DW    = 1024;
 constexpr int F_FRAG  = 1088;
-constexpr int F_BANK  = 2 * F_FRAG;
-constexpr int F_BASE  = M_BASE + 2 * M_BANK;
-constexpr int SLM_TOT = F_BASE + 2 * F_BANK;
+constexpr int BLK_F   = 2 * F_FRAG;
+// the largest shared local memory a work-group can ask for on this hardware
+constexpr int SLM_MAX = 128 * 1024;
 
 constexpr int TJ = 2;  // 16-output fragments per thread
 
 // The arms by what they change. A thread owns TM fragments of 8 rows (16 rows, 32 threads per workgroup; the wide
 // shape 32 rows, 16 threads), always the 512 rows of the workgroup.
 constexpr bool mode_wide(int m) {
-    return m == MODE_FEED_32R || m == MODE_FEED_32R_NOBAR || m == MODE_FULL_32R || m == MODE_FULL_32R_EARLY;
+    return m == MODE_FEED_32R || m == MODE_FEED_32R_NOBAR || m == MODE_FULL_32R_EARLY || m == MODE_NEG ||
+           m == MODE_FULL_32R_X2 || m == MODE_FULL_32R_X4;
 }
 
 constexpr bool mode_feed(int m) {
-    return m == MODE_FEED || m == MODE_FEED_NOBAR || m == MODE_FEED_32R || m == MODE_FEED_32R_NOBAR ||
-           m == MODE_FEED_256;
+    return m == MODE_FEED_32R || m == MODE_FEED_32R_NOBAR;
 }
 
 constexpr bool mode_nobar(int m) {
-    return m == MODE_FEED_NOBAR || m == MODE_FEED_32R_NOBAR;
+    return m == MODE_FEED_32R_NOBAR;
 }
 
-constexpr bool mode_early(int m) {
-    return m == MODE_FULL_EARLY || m == MODE_FULL_32R_EARLY;
+// Blocks per barrier pair (the ring bank size). The feed arms and reg have no ring.
+constexpr int mode_x(int m) {
+    return m == MODE_FULL_32R_X4 ? 4 : (m == MODE_FULL_32R_X2 || m == MODE_FULL_16R_X2) ? 2 : 1;
 }
 
 constexpr int mode_tm(int m) {
-    return mode_wide(m) ? 4 : 2;
+    return (mode_wide(m) ? 4 : 2);
 }
 
 constexpr int mode_nt(int m) {
@@ -129,14 +129,25 @@ struct GroupScale {
 };
 
 template <int Mode, bool Joint> struct Gemm {
-    static constexpr int  TM       = mode_tm(Mode);
-    static constexpr bool kWide    = mode_wide(Mode);
-    static constexpr bool kFeed    = mode_feed(Mode);
-    static constexpr bool kNoBar   = mode_nobar(Mode);
-    static constexpr bool kEarly   = mode_early(Mode);
-    static constexpr bool kNoLoad  = Mode == MODE_FULL_NOLOAD;
-    static constexpr bool kNoStage = Mode == MODE_FULL_NOSTAGE;
-    static constexpr bool kNoExp   = Mode == MODE_FULL_NOEXP;
+    static constexpr int  TM     = mode_tm(Mode);
+    static constexpr int  kX     = mode_x(Mode);
+    static constexpr bool kWide  = mode_wide(Mode);
+    static constexpr bool kFeed  = mode_feed(Mode);
+    static constexpr bool kNoBar = mode_nobar(Mode);
+
+    // The shared-local-memory ring: three arrays of two banks of kX blocks (bank = the parity of the block's
+    // super-step of kX blocks, position = the block's place in it): the B slabs, then meta0, then meta1. One barrier
+    // pair serves the kX blocks of a super-step.
+    static constexpr int kMBase  = 2 * kX * BLK_B;
+    static constexpr int kFBase  = kMBase + 2 * kX * BLK_M;
+    static constexpr int kSlmTot = kFBase + 2 * kX * BLK_F;
+    static_assert(kSlmTot <= SLM_MAX, "the ring does not fit in shared local memory");
+
+    static constexpr int b_off(int bank, int pos) { return (bank * kX + pos) * BLK_B; }
+
+    static constexpr int m_off(int bank, int pos) { return kMBase + (bank * kX + pos) * BLK_M; }
+
+    static constexpr int f_off(int bank, int pos) { return kFBase + (bank * kX + pos) * BLK_F; }
 
     const U *      wa, *wb;
     const int8_t * aq;
@@ -215,14 +226,10 @@ template <int Mode, bool Joint> struct Gemm {
     // Stage B, all threads: expand nibble half Hi of payload quad u into the slab of group G = 2 (u / 2) + Hi; thread 0
     // also moves d_w beside the slab, where the block reads it (the pair buffer is reused two steps later).
     template <int Hi> ESIMD_INLINE void stage_b(simd<U, 64> pay, int u, int fbase, int bbase) const {
-        const int G = 2 * (u >> 1) + Hi;
-        if constexpr (kNoExp) {
-            slm_block_store<U, 64>(bbase + G * B_GROUP + (u & 1) * 256, pay);
-        } else {
-            simd<W16, 32> a = slm_block_load<W16, 32>(fbase + F_A + 64 * G);
-            simd<W16, 32> b = slm_block_load<W16, 32>(fbase + F_B + 64 * G);
-            slm_block_store<U, 64>(bbase + G * B_GROUP + (u & 1) * 256, expand<Hi>(pay, a, b));
-        }
+        const int     G = 2 * (u >> 1) + Hi;
+        simd<W16, 32> a = slm_block_load<W16, 32>(fbase + F_A + 64 * G);
+        simd<W16, 32> b = slm_block_load<W16, 32>(fbase + F_B + 64 * G);
+        slm_block_store<U, 64>(bbase + G * B_GROUP + (u & 1) * 256, expand<Hi>(pay, a, b));
         if (Hi == 0 && u == 0) {
             slm_block_store<float, 16>(bbase + B_SLAB, slm_block_load<float, 16>(fbase + F_DW));
         }
@@ -286,15 +293,15 @@ template <int Mode, bool Joint> struct Gemm {
     // One K256 block: a chain of eight int8 K32 dpas into int32 per (row, fragment) tile, then one conversion and one
     // scaled add per block: acc += float(chain) * d_a[row] * d_w[column]. between() runs after the last dpas is issued
     // and before the first read of a chain result: the work behind the systolic pipe's drain.
-    template <bool odd, class Between>
-    ESIMD_INLINE void block(Tile & t, const Regs & rg, int ib, int bank, int row, Between && between) const {
+    template <class Between>
+    ESIMD_INLINE void block(Tile & t, const Regs & rg, int ib, int bbase, int row, Between && between) const {
         simd<float, 16> dw[TJ];
 #pragma unroll
         for (int j = 0; j < TJ; ++j) {
             if constexpr (Mode == MODE_REG) {
                 dw[j] = rg.dw[j];
             } else {
-                dw[j] = slm_block_load<float, 16>(bank * BANK + j * FRAG + B_SLAB);
+                dw[j] = slm_block_load<float, 16>(bbase + j * FRAG + B_SLAB);
             }
         }
         const float *                         dp = da + ib * ROWS + row;
@@ -322,7 +329,7 @@ template <int Mode, bool Joint> struct Gemm {
                         simd<U, 256> bwj = rg.bw[j];
                         bv[j]            = bwj.template select<128, 1>(16 * g);
                     } else {
-                        bv[j] = slm_block_load<U, 128>(bank * BANK + j * FRAG + g * B_GROUP);
+                        bv[j] = slm_block_load<U, 128>(bbase + j * FRAG + g * B_GROUP);
                     }
                 }
 #pragma unroll
@@ -356,17 +363,21 @@ template <int Mode, bool Joint> struct Gemm {
         }
     }
 
-    // Step of block m (odd: m is odd). Barrier 1 of the step publishes what the stages of the previous step wrote; the
-    // loads for the next steps go out between its signal and wait so they overlap the wait. In one step the block m
-    // is multiplied while the pipeline behind it advances: stage B expands block m + 1, stage A2 prepares the pair of
-    // block m + 2 and stage A decodes the header of block m + 3. pay holds the payload of block m + 1 and hdr the
-    // header of block m + 3, both loaded one step ago. The early barrier signals right after the stage stores, behind
-    // the issue of the block's dpas, and the epilogue and the next block's loads hide its latency; the wait is the
-    // first thing of the next step. Its last step signals nothing, since nobody waits for it.
-    template <bool odd>
+    // Step of block m, the I-th of its super-step of kX blocks; cb is the bank of that super-step (its parity). The
+    // pipeline runs in super-steps: while the blocks of super-step s are multiplied, stage B expands the blocks of
+    // super-step s + 1, stage A2 prepares the pairs of s + 2 and stage A decodes the headers of s + 3, so that block m
+    // of s does the stage work of block m + kX (B), m + 2 kX (A2) and m + 3 kX (A): one block's share each, spread over
+    // the kX blocks. pay holds the payload of block m + kX and hdr the header of block m + 3 kX, both loaded one step
+    // ago. The barrier is the early kind: the first step of a super-step waits (nothing else waits in the loop), the
+    // last signals right after its stage stores, behind the issue of the block's dpas; the stores of the whole
+    // super-step are in flight by then, and its last read of the bank the next super-step overwrites is done. The last
+    // block signals nothing, since nobody waits for it. The feed arms have no stages: one fence, signal and wait per
+    // block (kNoBar: a shared-memory-only fence), then the block.
+    template <int I>
     ESIMD_INLINE void step(Tile &        t,
                            const Regs &  rg,
                            int           m,
+                           int           cb,
                            simd<U, 64> & pay,
                            simd<U, 64> & hdr,
                            const U *     w,
@@ -388,49 +399,35 @@ template <int Mode, bool Joint> struct Gemm {
                 // their dpas and spills; a shared-memory-only fence keeps the order and costs no barrier.
                 fence<fence_mask::local_barrier>();
             }
-            block<odd>(t, rg, m, odd ? 1 : 0, row, [] {});
+            block(t, rg, m, b_off(cb, 0), row, [] {});
         } else {
             simd<U, 64> payn, hdrn;
-            if constexpr (!kEarly) {
-                fence<fence_mask::global_coherent_fence | fence_mask::local_barrier>();
-                xe::split_barrier<xe::split_barrier_action::signal>();
+            if (m + kX + 1 < nb) {
+                payn = load_pay(w, m + kX + 1, u, cf);
             }
-            if constexpr (!kNoLoad) {
-                if (m + 2 < nb) {
-                    payn = load_pay(w, m + 2, u, cf);
-                }
-                if (do_a && m + 4 < nb) {
-                    hdrn = load_hdr(w, m + 4, cf);
-                }
+            if (do_a && m + 3 * kX + 1 < nb) {
+                hdrn = load_hdr(w, m + 3 * kX + 1, cf);
             }
-            xe::split_barrier<xe::split_barrier_action::wait>();
+            if constexpr (I == 0) {
+                xe::split_barrier<xe::split_barrier_action::wait>();
+            }
             // The stages follow the issue of the block's dpas, so they run while the systolic pipe drains and not
-            // before it starts. They write only the other bank and the meta banks, never what the block reads.
-            block<odd>(t, rg, m, odd ? 1 : 0, row, [&] {
-                if constexpr (!kNoStage) {
-                    if (m + 1 < nb) {
-                        const int nbank = odd ? 0 : 1;
-                        stage_b(pay, u, hi, F_BASE + nbank * F_BANK + f * F_FRAG, nbank * BANK + f * FRAG);
-                    }
-                    if (do_a2 && m + 2 < nb) {
-                        const int bank = odd ? 1 : 0;
-                        stage_a2(u, M_BASE + bank * M_BANK + f * M_FRAG, F_BASE + bank * F_BANK + f * F_FRAG);
-                    }
-                    if (do_a && m + 3 < nb) {
-                        stage_a(hdr, m + 3, u, M_BASE + (odd ? 0 : 1) * M_BANK + f * M_FRAG);
-                    }
+            // before it starts. They write only the other bank of the B slabs and the pairs (and meta0 for blocks no
+            // reader reads yet), never what the block reads.
+            block(t, rg, m, b_off(cb, I), row, [&] {
+                const int ob = cb ^ 1;
+                if (m + kX < nb) {
+                    stage_b(pay, u, hi, f_off(ob, I) + f * F_FRAG, b_off(ob, I) + f * FRAG);
                 }
-                if constexpr (!kNoLoad) {
-                    if constexpr (kNoStage) {
-                        // Nothing reads the loads here: fold them into one register chain so they stay.
-                        pay = payn ^ pay;
-                        hdr = hdrn ^ hdr;
-                    } else {
-                        pay = payn;
-                        hdr = hdrn;
-                    }
+                if (do_a2 && m + 2 * kX < nb) {
+                    stage_a2(u, m_off(cb, I) + f * M_FRAG, f_off(cb, I) + f * F_FRAG);
                 }
-                if constexpr (kEarly) {
+                if (do_a && m + 3 * kX < nb) {
+                    stage_a(hdr, m + 3 * kX, u, m_off(ob, I) + f * M_FRAG);
+                }
+                pay = payn;
+                hdr = hdrn;
+                if constexpr (I == kX - 1) {
                     if (m + 1 < nb) {
                         fence<fence_mask::global_coherent_fence | fence_mask::local_barrier>();
                         xe::split_barrier<xe::split_barrier_action::signal>();
@@ -449,7 +446,7 @@ template <int Mode, bool Joint> struct Gemm {
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         const int tid = it.get_local_linear_id(), grp = it.get_group_linear_id();
         const int col = grp * (Joint ? 16 : 32), row = tid * 8 * TM;
-        const int nb = K / 256;
+        const int nb = K / 256;  // a multiple of 2 (K is a multiple of 512)
 
         Tile t;
 #pragma unroll
@@ -463,13 +460,13 @@ template <int Mode, bool Joint> struct Gemm {
             const Regs rg = make_regs(col);
 #pragma nounroll
             for (int ib = 0; ib < nb; ib += 2) {
-                block<false>(t, rg, ib, 0, row, [] {});
-                block<true>(t, rg, ib + 1, 1, row, [] {});
+                block(t, rg, ib, 0, row, [] {});
+                block(t, rg, ib + 1, 0, row, [] {});
             }
             finish(t, row, col);
             return;
         } else {
-            slm_init<SLM_TOT>();
+            slm_init<kSlmTot>();
             // Thread = fragment f (16 threads each; wide: 8), nibble half hi (wide: none, a thread does both), payload
             // quad u (4 dwords of the block's 32).
             const int   f = kWide ? tid >> 3 : tid >> 4, hi = kWide ? 0 : (tid >> 3) & 1, u = tid & 7;
@@ -479,69 +476,72 @@ template <int Mode, bool Joint> struct Gemm {
             const Regs  rg;
             simd<U, 64> pay, hdr;
             {
-                // Prologue: three steps that fill the pipeline (stage A of block 0; stage A2 of block 0 and stage A
-                // of block 1; stage B of block 0, A2 of block 1 and A of block 2), then the loop starts at block 0.
-                const int   m0 = M_BASE + f * M_FRAG, m1 = m0 + M_BANK, f0 = F_BASE + f * F_FRAG, f1 = f0 + F_BANK;
-                simd<U, 64> pay0 = load_pay(w, 0, u, cf);
-                pay              = load_pay(w, 1, u, cf);
-                simd<U, 64> h0, h1, h2;
-                if (do_a) {
-                    h0  = load_hdr(w, 0, cf);
-                    h1  = load_hdr(w, 1, cf);
-                    h2  = load_hdr(w, 2, cf);
-                    hdr = load_hdr(w, 3, cf);
-                    stage_a(h0, 0, u, m0);
+                // Prologue: three phases that fill the pipeline (stage A of super-step 0; stage A2 of 0 and stage A of
+                // 1; stage B of 0, A2 of 1 and A of 2), one barrier between them, then the loop starts at block 0.
+#pragma unroll
+                for (int i = 0; i < kX; ++i) {
+                    if (do_a) {
+                        stage_a(load_hdr(w, i, cf), i, u, m_off(0, i) + f * M_FRAG);
+                    }
                 }
                 sync();
-                if (do_a2) {
-                    stage_a2(u, m0, f0);
-                }
-                if (do_a) {
-                    stage_a(h1, 1, u, m1);
+#pragma unroll
+                for (int i = 0; i < kX; ++i) {
+                    if (do_a2) {
+                        stage_a2(u, m_off(0, i) + f * M_FRAG, f_off(0, i) + f * F_FRAG);
+                    }
+                    if (do_a) {
+                        stage_a(load_hdr(w, kX + i, cf), kX + i, u, m_off(1, i) + f * M_FRAG);
+                    }
                 }
                 sync();
-                stage_b(pay0, u, hi, f0, f * FRAG);
-                if (do_a2) {
-                    stage_a2(u, m1, f1);
+#pragma unroll
+                for (int i = 0; i < kX; ++i) {
+                    stage_b(load_pay(w, i, u, cf), u, hi, f_off(0, i) + f * F_FRAG, b_off(0, i) + f * FRAG);
+                    if (do_a2) {
+                        stage_a2(u, m_off(1, i) + f * M_FRAG, f_off(1, i) + f * F_FRAG);
+                    }
+                    if (do_a) {
+                        stage_a(load_hdr(w, 2 * kX + i, cf), 2 * kX + i, u, m_off(0, i) + f * M_FRAG);
+                    }
                 }
+                pay = load_pay(w, kX, u, cf);
                 if (do_a) {
-                    stage_a(h2, 2, u, m0);
+                    hdr = load_hdr(w, 3 * kX, cf);
                 }
                 if constexpr (kFeed) {
                     sync();
-                    stage_b(pay, u, hi, f1, BANK + f * FRAG);
-                }
-                if constexpr (kEarly) {
+                    stage_b(pay, u, hi, f_off(1, 0) + f * F_FRAG, b_off(1, 0) + f * FRAG);
+                    sync();
+                } else {
                     // The signal the first step waits for.
                     fence<fence_mask::global_coherent_fence | fence_mask::local_barrier>();
                     xe::split_barrier<xe::split_barrier_action::signal>();
-                } else {
-                    sync();
                 }
             }
-            simd<U, 1024> ballast;
-            if constexpr (Mode == MODE_FEED_256) {
-                // Live to the end: the kernel needs the 256-register file of the full kernel.
-#pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    ballast.template select<128, 1>(128 * c) = slm_block_load<U, 128>(c * B_GROUP);
-                }
-            }
+            if constexpr (kX == 1) {
 #pragma nounroll
-            for (int ib = 0; ib < nb; ib += 2) {
-                step<false>(t, rg, ib, pay, hdr, w, cf, f, u, hi, row);
-                step<true>(t, rg, ib + 1, pay, hdr, w, cf, f, u, hi, row);
-            }
-            if constexpr (Mode == MODE_FEED_256) {
-                simd<U, 128> x = ballast.template select<128, 1>(0);
-#pragma unroll
-                for (int c = 1; c < 8; ++c) {
-                    x ^= ballast.template select<128, 1>(128 * c);
+                for (int ib = 0; ib < nb; ib += 2) {
+                    step<0>(t, rg, ib, 0, pay, hdr, w, cf, f, u, hi, row);
+                    step<0>(t, rg, ib + 1, 1, pay, hdr, w, cf, f, u, hi, row);
                 }
-                t.accF[0][0] += simd<float, 128>(x);
-            }
-            if constexpr (kNoStage) {
-                slm_block_store<U, 16>(F_BASE, pay.template select<16, 1>(0) ^ hdr.template select<16, 1>(0));
+            } else {
+                // The bank alternates per super-step; its parity is a run-time value, and a last super-step may hold
+                // fewer than kX blocks (the first two blocks of every one exist: nb is even).
+                int cb = 0;
+#pragma nounroll
+                for (int sb = 0; sb < nb; sb += kX, cb ^= 1) {
+                    step<0>(t, rg, sb, cb, pay, hdr, w, cf, f, u, hi, row);
+                    step<1>(t, rg, sb + 1, cb, pay, hdr, w, cf, f, u, hi, row);
+                    if constexpr (kX > 2) {
+                        if (sb + 2 < nb) {
+                            step<2>(t, rg, sb + 2, cb, pay, hdr, w, cf, f, u, hi, row);
+                        }
+                        if (sb + 3 < nb) {
+                            step<3>(t, rg, sb + 3, cb, pay, hdr, w, cf, f, u, hi, row);
+                        }
+                    }
+                }
             }
             finish(t, row, col);
         }
@@ -630,34 +630,22 @@ template <bool Joint>
 static sycl::event
 dispatch(sycl::queue & q, int mode, const void * wa, const void * wb, act a, void * out, int K, int N) {
     switch (mode) {
-        case MODE_FULL:
-            return run<MODE_FULL, Joint>(q, wa, wb, a, out, K, N);
+        case MODE_FULL_32R_EARLY:
+            return run<MODE_FULL_32R_EARLY, Joint>(q, wa, wb, a, out, K, N);
         case MODE_REG:
             return run<MODE_REG, Joint>(q, wa, wb, a, out, K, N);
         case MODE_NEG:
             return run<MODE_NEG, Joint>(q, wa, wb, a, out, K, N);
-        case MODE_FEED:
-            return run<MODE_FEED, Joint>(q, wa, wb, a, out, K, N);
-        case MODE_FEED_NOBAR:
-            return run<MODE_FEED_NOBAR, Joint>(q, wa, wb, a, out, K, N);
         case MODE_FEED_32R:
             return run<MODE_FEED_32R, Joint>(q, wa, wb, a, out, K, N);
         case MODE_FEED_32R_NOBAR:
             return run<MODE_FEED_32R_NOBAR, Joint>(q, wa, wb, a, out, K, N);
-        case MODE_FEED_256:
-            return run<MODE_FEED_256, Joint>(q, wa, wb, a, out, K, N);
-        case MODE_FULL_NOLOAD:
-            return run<MODE_FULL_NOLOAD, Joint>(q, wa, wb, a, out, K, N);
-        case MODE_FULL_NOEXP:
-            return run<MODE_FULL_NOEXP, Joint>(q, wa, wb, a, out, K, N);
-        case MODE_FULL_NOSTAGE:
-            return run<MODE_FULL_NOSTAGE, Joint>(q, wa, wb, a, out, K, N);
-        case MODE_FULL_EARLY:
-            return run<MODE_FULL_EARLY, Joint>(q, wa, wb, a, out, K, N);
-        case MODE_FULL_32R:
-            return run<MODE_FULL_32R, Joint>(q, wa, wb, a, out, K, N);
-        case MODE_FULL_32R_EARLY:
-            return run<MODE_FULL_32R_EARLY, Joint>(q, wa, wb, a, out, K, N);
+        case MODE_FULL_32R_X2:
+            return run<MODE_FULL_32R_X2, Joint>(q, wa, wb, a, out, K, N);
+        case MODE_FULL_32R_X4:
+            return run<MODE_FULL_32R_X4, Joint>(q, wa, wb, a, out, K, N);
+        case MODE_FULL_16R_X2:
+            return run<MODE_FULL_16R_X2, Joint>(q, wa, wb, a, out, K, N);
     }
     throw std::runtime_error("unknown int8 mode");
 }

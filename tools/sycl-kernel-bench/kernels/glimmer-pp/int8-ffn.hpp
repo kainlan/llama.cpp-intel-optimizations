@@ -9,45 +9,35 @@
 // for the joint pair and K 19968 for down. See README.md section "Int8 trial" for the design and the checks.
 namespace glimmer_int8 {
 
-// kernel variants: full is the measured kernel; reg replaces every weight, header and SLM feed with registers
-// (an upper bound, wrong results); neg adds 7 to exactly one K32 scale (block 0, group 3) before the expansion and
-// must fail the check; feed runs the whole loop (the same slab loads, activation loads, barriers and accumulation) with
-// the expansion done once before it and no weight loads in it (wrong results): feed minus reg is the cost of the
-// SLM feed and the barriers, full minus feed the cost of the expansion and the scale stages.
-//
+// kernel variants. Exact arms (checked against the host reference; the first is the reference arm of the speed rounds):
+//   32r-early   a thread owns 32 rows (16 threads per group); one barrier pair per K256 block, signalled behind the
+//               block's stage stores and waited at the next step
+//   32r-x2      32r-early with two blocks per barrier pair: an SLM ring of two banks of two blocks, the stage work of
+//               the next bank spread over the blocks of the current one
+//   32r-x4      the same with four blocks per barrier pair (the ring is 108544 B: with 128 KiB of SLM per core, one
+//               group per core)
+//   16r-x2      x2 in the 16-row shape (32 threads per group, nibble halves split between thread pairs)
 // Stall diagnostics (wrong results, but the real instruction stream of what each arm keeps):
-//   feed-nobar   feed without the loop's fence, signal and wait
-//   feed-32r     feed in the 32-row shape (a thread owns 32 rows, 16 threads per group)
-//   feed-32r-nobar  both
-//   feed-256     feed with 64 registers of ballast, so the kernel is built in the 256-register mode of the full
-//                kernel (one group per core) and not in the 128-register mode of feed and reg (two groups per core)
-//   noload       full without the weight loads: payload and header stay the registers of the prologue
-//   noexp        full that stores the raw payload and does not expand it (no pair loads, no arithmetic)
-//   nostage      full with the weight loads and the barriers but none of the stage code
-// Exact arms (checked against the host reference like full):
-//   early        full with the barrier signalled right after the stage stores and waited at the next step
-//   32r          full in the 32-row shape, the barrier where full has it
-//   32r-early    32r with the early barrier
+//   reg         every weight, header and SLM feed replaced by registers (an upper bound); 16-row shape
+//   feed-32r    the whole loop (the same slab loads, activation loads, barriers and accumulation) with the expansion
+//               done once before it and no weight loads in it
+//   feed-32r-nobar  the same without the loop's fence, signal and wait
+//   neg         32r-early with 7 added to exactly one K32 scale (block 0, group 3) before the expansion: it must
+//               fail the check
 enum mode {
-    MODE_FULL           = 0,
+    MODE_FULL_32R_EARLY = 0,
     MODE_REG            = 1,
     MODE_NEG            = 2,
-    MODE_FEED           = 3,
-    MODE_FEED_NOBAR     = 4,
-    MODE_FEED_32R       = 5,
-    MODE_FEED_32R_NOBAR = 6,
-    MODE_FEED_256       = 7,
-    MODE_FULL_NOLOAD    = 8,
-    MODE_FULL_NOEXP     = 9,
-    MODE_FULL_NOSTAGE   = 10,
-    MODE_FULL_EARLY     = 11,
-    MODE_FULL_32R       = 12,
-    MODE_FULL_32R_EARLY = 13,
+    MODE_FEED_32R       = 3,
+    MODE_FEED_32R_NOBAR = 4,
+    MODE_FULL_32R_X2    = 5,
+    MODE_FULL_32R_X4    = 6,
+    MODE_FULL_16R_X2    = 7,
 };
 
 // The arms whose results are right: they are checked against the host reference and against the control.
 constexpr bool mode_exact(int m) {
-    return m == MODE_FULL || m == MODE_FULL_EARLY || m == MODE_FULL_32R || m == MODE_FULL_32R_EARLY;
+    return m == MODE_FULL_32R_EARLY || m == MODE_FULL_32R_X2 || m == MODE_FULL_32R_X4 || m == MODE_FULL_16R_X2;
 }
 
 constexpr int ROWS = 512;

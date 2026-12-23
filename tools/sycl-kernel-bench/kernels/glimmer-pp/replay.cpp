@@ -1634,7 +1634,7 @@ HostView make_view(sycl::queue & q, const i8::act & a, int k, const Grid & sampl
 }
 
 // Gate and up of layer `l` on the real operands: SwiGLU half against the host reference. `exact` is the kernel under
-// test; the wrong-scale control is always the narrow kernel with its one wrong scale.
+// test; the wrong-scale control is always the 32r-early kernel with its one wrong scale.
 bool check_joint(Rig & rig, Work & w, size_t l, int exact, const char * what) {
     sycl::queue & q  = rig.q;
     Job &         j  = rig.jobs[l];
@@ -1905,12 +1905,12 @@ int run_int8_mode(const std::string & fixture, const std::string & gguf, int rou
     }
     // 3. The kernels against the host reference, with the wrong-scale control.
     for (size_t l : I8_CHECKED) {
-        for (const int exact :
-             { int(i8::MODE_FULL), int(i8::MODE_FULL_EARLY), int(i8::MODE_FULL_32R), int(i8::MODE_FULL_32R_EARLY) }) {
-            const char *      tag = exact == i8::MODE_FULL       ? "" :
-                                    exact == i8::MODE_FULL_EARLY ? " early" :
-                                    exact == i8::MODE_FULL_32R   ? " 32r" :
-                                                                   " 32r-early";
+        for (const int exact : { int(i8::MODE_FULL_32R_EARLY), int(i8::MODE_FULL_32R_X2), int(i8::MODE_FULL_32R_X4),
+                                 int(i8::MODE_FULL_16R_X2) }) {
+            const char *      tag = exact == i8::MODE_FULL_32R_EARLY ? " 32r-early" :
+                                    exact == i8::MODE_FULL_32R_X2    ? " 32r-x2" :
+                                    exact == i8::MODE_FULL_32R_X4    ? " 32r-x4" :
+                                                                       " 16r-x2";
             const std::string jw = std::string("joint") + tag, dw = std::string("down") + tag;
             const bool        j = check_joint(rig, work, l, exact, jw.c_str());
             const bool        d = check_down(rig, work, l, exact, dw.c_str());
@@ -1920,7 +1920,7 @@ int run_int8_mode(const std::string & fixture, const std::string & gguf, int rou
         }
     }
 
-    // 4. Timing, interleaved; the full kernel's outputs are compared with the control after every train.
+    // 4. Timing, interleaved; the outputs of every exact arm are compared with the control after every train.
     struct Row {
         const char * name;
         int          mode;  // -1: the control
@@ -1928,28 +1928,22 @@ int run_int8_mode(const std::string & fixture, const std::string & gguf, int rou
 
     const Row all_rows[] = {
         { "joint",               -1                      },
-        { "int8",                i8::MODE_FULL           },
-        { "int8-feed",           i8::MODE_FEED           },
+        { "int8-32r-early",      i8::MODE_FULL_32R_EARLY },
         { "int8-reg",            i8::MODE_REG            },
-        { "int8-feed-nobar",     i8::MODE_FEED_NOBAR     },
         { "int8-feed-32r",       i8::MODE_FEED_32R       },
         { "int8-feed-32r-nobar", i8::MODE_FEED_32R_NOBAR },
-        { "int8-feed-256",       i8::MODE_FEED_256       },
-        { "int8-noload",         i8::MODE_FULL_NOLOAD    },
-        { "int8-noexp",          i8::MODE_FULL_NOEXP     },
-        { "int8-nostage",        i8::MODE_FULL_NOSTAGE   },
-        { "int8-early",          i8::MODE_FULL_EARLY     },
-        { "int8-32r",            i8::MODE_FULL_32R       },
-        { "int8-32r-early",      i8::MODE_FULL_32R_EARLY },
+        { "int8-32r-x2",         i8::MODE_FULL_32R_X2    },
+        { "int8-32r-x4",         i8::MODE_FULL_32R_X4    },
+        { "int8-16r-x2",         i8::MODE_FULL_16R_X2    },
     };
-    // GLIMMER_I8_ARMS=name,name,... times only those arms (the control and the full kernel are always in); the default
+    // GLIMMER_I8_ARMS=name,name,... times only those arms (the control and the reference arm are always in); the default
     // is every arm.
     std::vector<Row> rows;
     {
         const char *      env  = std::getenv("GLIMMER_I8_ARMS");
         const std::string want = env ? std::string(",") + env + "," : std::string();
         for (const Row & row : all_rows) {
-            if (!env || row.mode == -1 || row.mode == i8::MODE_FULL ||
+            if (!env || row.mode == -1 || row.mode == i8::MODE_FULL_32R_EARLY ||
                 want.find(std::string(",") + row.name + ",") != std::string::npos) {
                 rows.push_back(row);
             }
