@@ -1231,17 +1231,16 @@ static void usage_env() {
 }
 
 int main(int argc, char ** argv) {
+#ifndef K1_NO_SYCL
+    // First statement: it may re-exec with the selector set (sycl-selector-fallback.hpp).
+    sycl_test_selector_fallback(argv, "level_zero:0");
+#endif
     const bool self_test = argc > 1 && std::strcmp(argv[1], "--self-test") == 0;
     const bool cpu_pair  = argc > 1 && std::strcmp(argv[1], "--cpu-pair") == 0;
     if (self_test) {
         return run_self_test();
     }
-#ifndef K1_NO_SYCL
-    if (!cpu_pair) {
-        // First statement that may re-exec: before any backend call (see sycl-selector-fallback.hpp).
-        sycl_test_selector_fallback(argv, "level_zero:0");
-    }
-#else
+#ifdef K1_NO_SYCL
     if (!cpu_pair) {
         std::printf("host-only build: use --self-test or --cpu-pair\n");
         return LLAMA_TEST_EXIT_SKIP;

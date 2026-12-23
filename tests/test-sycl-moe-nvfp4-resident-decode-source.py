@@ -108,7 +108,9 @@ ROUTE_FN = "ggml_sycl_mul_mat_id_nvfp4_resident_decode"
 ROUTE_FN_HEAD = f"static bool {ROUTE_FN}(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {{"
 ROUTE_ASK = f"if (!{PREDICATE}(dst, ctx.device, &geometry, &fit, &reason)) {{"
 ROUTE_IF = f"if (src0->type == GGML_TYPE_NVFP4 && {ROUTE_FN}(ctx, dst)) {{"
-CALLER_BLOCK = f"if(src0->type==GGML_TYPE_NVFP4&&{ROUTE_FN}(ctx,dst)){{ready_guard.published=true;return;}}"
+# The decode census (llama.cpp-idae) names the route a node took, after the route took it.
+CALLER_BLOCK = (f"if(src0->type==GGML_TYPE_NVFP4&&{ROUTE_FN}(ctx,dst)){{"
+                "moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_NVFP4_RESIDENT);ready_guard.published=true;return;}")
 BF16_IF = "if (src0->type == GGML_TYPE_BF16) {"
 MUL_MAT_ID_HEAD = "static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst) try {"
 MMID_SCHED = "(g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DEVICE)"
@@ -496,7 +498,7 @@ def claim_c_route_position(s):
     body = braced_body(sycl, ROUTE_IF, marks["resident"])
     if body is None or tight(ROUTE_IF + body + "}") != CALLER_BLOCK:
         fails.append("the caller is not exactly: on NVFP4 ask the route, and when it takes the node (it has published "
-                     "the kernel's event as dst's ready event) mark the guard published and return")
+                     "the kernel's event as dst's ready event) name the route in the census, mark the guard published and return")
     calls = len(re.findall(rf"\b{ROUTE_FN}\(", sycl))
     if calls != 2:
         fails.append(f"{ROUTE_FN} appears {calls} times; want its definition and the one caller")

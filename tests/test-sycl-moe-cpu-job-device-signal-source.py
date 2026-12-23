@@ -605,6 +605,7 @@ DRAIN_COUNT_BODY = ("const moe_hostpath_clock::time_point t_waited = moe_hostpat
                     "if (!moe_hostpath_waits_enabled()) { return; } moe_hostpath_wait_census & w = g_moe_hostpath_waits; "
                     "w.drain_gate_waits += gate_waits; "
                     "w.drain_gate_sleep_us += std::chrono::duration<double, std::micro>(t_slept - t_begin).count(); "
+                    "moe_decode_census_note_gate_sleep(t_slept - t_begin); "  # the decode census's share (llama.cpp-idae)
                     "w.drain_driver_us += std::chrono::duration<double, std::micro>(t_waited - t_slept).count();")
 DRAIN_LOOKUP = ("if (const std::shared_ptr<ggml_sycl::cpu_job_gate_list> gates = "
                 "ggml_sycl::cpu_job_signal_gates(slot.prev_scatter.signal_mark)) {")
@@ -631,6 +632,7 @@ QUEUE_CLEAR_BODY = ("const moe_hostpath_clock::time_point t_waited = moe_hostpat
                     "w.queue_gate_waits += sleep.waited; "
                     "w.queue_gate_sleep_us += std::chrono::duration<double, std::micro>(sleep.t_slept - sleep.t_begin)"
                     ".count(); "
+                    "moe_decode_census_note_gate_sleep(sleep.t_slept - sleep.t_begin); "
                     "w.queue_driver_us += std::chrono::duration<double, std::micro>(t_waited - sleep.t_slept).count(); "
                     "moe_hostpath_wait_end(MOE_WAIT_B9, sleep.t_begin);")
 QUEUE_SEQ = ("const ggml_sycl_cpu_job_gate_sleep gate_sleep = ggml_sycl_cpu_job_gates_sleep(*q); q->wait(); "

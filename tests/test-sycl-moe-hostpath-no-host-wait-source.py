@@ -180,7 +180,10 @@ BOUNDARY_FN = "void ggml_sycl_cpu_tg_flush_pending() {"
 TAG_7PVO = "llama.cpp-7pvo"
 ROUTE = "ggml_sycl_moe_hybrid_decode_event_chained"
 # The call, whitespace squashed: it returns when the route takes the op.
-ROUTE_CALL = re.compile(r"if \(" + ROUTE + r"\(ctx, src0, src1, dst\)\) \{ return; \}")
+# The decode census (llama.cpp-idae) names the route before the return.
+ROUTE_CENSUS_MARK = "moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_HYBRID_CHAINED);"
+ROUTE_CALL = re.compile(r"if \(" + ROUTE + r"\(ctx, src0, src1, dst\)\) \{ " + re.escape(ROUTE_CENSUS_MARK) +
+                        r" return; \}")
 B1_TIMER = re.compile(r"moe_hostpath_wait_timer\s+\w+\(\s*MOE_WAIT_B1\s*\)\s*;")
 # The ids copy into the pinned pool's ids slots, bound to the event the job inputs must hold.
 IDS_COPY = re.compile(r"\bsycl::event\s+(\w+)\s*=\s*ggml_sycl::mem_copy_async\(\s*pool\.ids_handle\(\)")
@@ -882,7 +885,7 @@ def check_n7(scan: Scan) -> None:
     b1 = [m.start() for m in B1_TIMER.finditer(flat)]
     if len(calls) != 1:
         raise ContractError(
-            f"FAIL [N7]: ggml_sycl_mul_mat_id has {len(calls)} `if ({ROUTE}(ctx, src0, src1, dst)) {{ return; }}` "
+            f"FAIL [N7]: ggml_sycl_mul_mat_id has {len(calls)} `if ({ROUTE}(ctx, src0, src1, dst)) {{ {ROUTE_CENSUS_MARK} return; }}` "
             f"statements; it needs exactly one, so an op the route takes ends there ({TAG_7PVO})"
         )
     if len(b1) != 1 or calls[0] > b1[0]:
@@ -1353,7 +1356,8 @@ def mutants(src: str) -> list[tuple[str, str, str]]:
     sub("N6", "boundary wait called from pending_any, outside the scanned code", pending_any_open,
         pending_any_open + "    pending_cpu_scatter_wait_prev_events();\n")
     # llama.cpp-7pvo (N7): the event-chained hybrid decode route.
-    route_call = "    if (ggml_sycl_moe_hybrid_decode_event_chained(ctx, src0, src1, dst)) {\n        return;\n    }\n"
+    route_call = ("    if (ggml_sycl_moe_hybrid_decode_event_chained(ctx, src0, src1, dst)) {\n        " + ROUTE_CENSUS_MARK +
+                  "\n        return;\n    }\n")
     b1_block = (
         "        {\n            moe_hostpath_wait_timer wait_timer(MOE_WAIT_B1);\n"
         "            ids_copied = ggml_sycl_copy_ids_to_host(ctx, ids, ids_host);\n        }\n"
@@ -1366,7 +1370,8 @@ def mutants(src: str) -> list[tuple[str, str, str]]:
         raise ContractError(f"FAIL: self-test anchor for the route-call mutants not found ({TAG_7PVO})")
     sub("N7", "route call dropped", route_call, "")
     sub("N7", "route call no longer returns", route_call,
-        "    if (ggml_sycl_moe_hybrid_decode_event_chained(ctx, src0, src1, dst)) {\n    }\n")
+        "    if (ggml_sycl_moe_hybrid_decode_event_chained(ctx, src0, src1, dst)) {\n        " + ROUTE_CENSUS_MARK +
+        "\n    }\n")
     sub("N7", "route renamed away", "static bool ggml_sycl_moe_hybrid_decode_event_chained(",
         "static bool ggml_sycl_moe_hybrid_decode_event_chained_v2(")
     # Up to the call's open paren, so the anchor holds wherever clang-format breaks the arguments.

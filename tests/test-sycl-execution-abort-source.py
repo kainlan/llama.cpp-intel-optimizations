@@ -472,6 +472,7 @@ DISPATCH_EXEMPT = {
 REPLAY_SLOT_SCOPE = (
     "    ggml_sycl_execution_dispatch_scope execution_scope(sycl_ctx);\n"
     "    g_graph_diag_counters.seg_replay.fetch_add(1, std::memory_order_relaxed);\n"
+    "    moe_decode_census_note_replay();\n"
     "    moe_graph_segmented_call_begin(sycl_ctx, cgraph);\n")
 SPLIT_POLICY_SCOPE = (
     "    q4r_split_prepare(ctx, cgraph);\n"
