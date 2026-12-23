@@ -213,7 +213,7 @@ ROUTE_IN_ORDER = "!ctx.stream()->has_property<sycl::property::queue::in_order>()
 ROUTE_STREAM = "sycl::queue * stream = ctx.stream();"
 ROUTE_SLOT_STREAM = "slot.stream = stream;"
 FLUSH_BUFFERS = ("for (const ggml_sycl::mem_handle * h : { &s.out_handle, &s.act_handle, &s.weight_handle, "
-                 "&s.act_keepalive, &s.flagged.flags_handle })")
+                 "&s.act_keepalive, &s.flagged.flags_handle, &s.flagged.ids_keepalive })")
 FLUSH_RETAIN = "ggml_sycl::retain_handles_until_event(std::move(job_buffers), joins[k]);"
 FLUSH_LAST = "g_cpu_scatter_last_flush.events = ws.events;"
 FLUSH_BOTH = "flush_pending_cpu_scatter_slot(g_pending_scatter_sibling); flush_pending_cpu_scatter_slot(g_pending_scatter);"

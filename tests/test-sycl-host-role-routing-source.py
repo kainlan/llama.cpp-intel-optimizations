@@ -567,6 +567,8 @@ SITE_TABLE = [
      "MODEL"),
     (_GS, "ggml_sycl_moe_hybrid_decode_event_chained", 1, _ENS, _HC, _ES, "-", '"moe_shared_activation_host"', "-",
      "host", "SCRATCH", "-", "EXPERT"),
+    (_GS, "ggml_sycl_moe_hybrid_decode_event_chained", 2, _ENS, _HC, _ES, "-", '"moe_shared_ids_host"', "-",
+     "host", "SCRATCH", "-", "EXPERT"),
     (_GS, "ggml_sycl_mul_mat_id", 1, _ENS, _HC, _ES, "-", '"moe_shared_activation_host"', "-", "host", "SCRATCH", "-",
      "EXPERT"),
 ] + [
@@ -764,10 +766,11 @@ NEW_ROWS = {
 
 # The doc's per-class counts that the tree no longer matches: (phrase in the doc, class, role, the tree's count).
 DOC_COUNT_DRIFT = [
-    ("23 `EXPERT_STAGING`", "EXPERT", _ES, 29,
+    ("23 `EXPERT_STAGING`", "EXPERT", _ES, 30,
      "ggml_sycl_mul_mat_id's moe_q1_nvfp4_recipe_workspace and moe_cpu_dispatch_activation_q8 and "
-     "ggml_sycl_moe_direct_host_prepare's activation, output, activation_q8 and recipe workspace are new; "
-     "moe_stream_ring::reserve is a 30th, device tier"),
+     "ggml_sycl_moe_direct_host_prepare's activation, output, activation_q8 and recipe workspace are new, as is "
+     "ggml_sycl_moe_hybrid_decode_event_chained's moe_shared_ids_host; moe_stream_ring::reserve is a 31st, device "
+     "tier"),
 ]
 
 

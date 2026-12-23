@@ -35078,6 +35078,8 @@ struct pending_cpu_scatter {
         ggml_sycl::mem_handle dst_handle;
         size_t                dst_offset     = 0;
         size_t                dst_row_stride = 0;
+        // The shared routed-id staging the job copies its ids from at its start; retained like act_keepalive.
+        ggml_sycl::mem_handle ids_keepalive;
     } flagged;
 
     // Deferred scatter tracking: the MUL_MAT_ID output tensor that this
@@ -36008,6 +36010,21 @@ struct moe_shared_act_state {
 
 static thread_local moe_shared_act_state g_moe_shared_act;
 
+// The event-chained hybrid decode route copies a layer's routed expert ids to host once, for gate, up and down
+// (llama.cpp-9lo7). They need a staging of their own: each job overwrites its pool id rows with scatter flags, so
+// the pool rows cannot be the shared copy. Like the activation staging it is rewritten only after a full flush,
+// and cleared at every graph boundary.
+static thread_local uint64_t g_moe_shared_ids_serial = 0;
+
+struct moe_shared_ids_state {
+    ggml_sycl::moe_shared_ids_record record;
+    ggml_sycl::mem_handle            source;
+    sycl::event                      d2h;
+};
+
+static thread_local moe_shared_ids_state       g_moe_shared_ids;
+static thread_local managed_host_pinned_buffer g_moe_shared_ids_staging;
+
 // The staging those contents live in, one per thread.  The hybrid block and the event-chained hybrid
 // decode route (llama.cpp-7pvo) share it, so either one's up can read the other's gate copy.
 static thread_local managed_host_pinned_buffer g_moe_shared_act_staging;
@@ -36024,6 +36041,7 @@ static thread_local int g_moe_cputg_last_seq_layer = -1;
 // their other per-graph invalidations.
 static void moe_shared_act_new_graph() {
     g_moe_shared_act = {};
+    g_moe_shared_ids = {};
     ++g_moe_graph_epoch;
 }
 
@@ -38351,8 +38369,8 @@ static void flush_pending_cpu_scatter_slot(pending_cpu_scatter & slot) {
         for (int k = 0; k < n_group; ++k) {
             const pending_cpu_scatter &        s = *group[k];
             std::vector<ggml_sycl::mem_handle> job_buffers;
-            for (const ggml_sycl::mem_handle * h :
-                 { &s.out_handle, &s.act_handle, &s.weight_handle, &s.act_keepalive, &s.flagged.flags_handle }) {
+            for (const ggml_sycl::mem_handle * h : { &s.out_handle, &s.act_handle, &s.weight_handle, &s.act_keepalive,
+                                                     &s.flagged.flags_handle, &s.flagged.ids_keepalive }) {
                 if (h->valid()) {
                     job_buffers.push_back(*h);
                 }
@@ -95141,9 +95159,31 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         query.device         = device;
         return ggml_sycl::moe_shared_act_reusable(g_moe_shared_act.record, query);
     };
+    // The layer's routed ids are copied to host once, by the first projection, and the others read that copy
+    // (llama.cpp-9lo7). Kept apart from the activation row because a job overwrites its pool id rows. A refill of
+    // the staging runs only after a full flush: a kept job reads the staging, so a keep needs the ids reusable.
+    // `own_input` is true when this op enqueued an input copy of its own after the flush: its completion, which
+    // the job waits for, orders every scatter H2D ahead of the job's writes whatever the scatter serial says.
+    auto ids_reusable = [&](bool own_input) {
+        if (!g_moe_shared_ids.source.valid() || !g_moe_shared_ids_staging.handle.valid()) {
+            return false;
+        }
+        ggml_sycl::moe_shared_ids_query query;
+        query.ids_tensor               = ids;
+        query.same_source              = g_moe_shared_ids.source.stable_identity_equal(ids_storage.handle);
+        query.graph_epoch              = g_moe_graph_epoch;
+        query.staging_serial           = g_moe_shared_ids_serial;
+        query.scatter_serial           = g_cpu_scatter_serial;
+        query.view_offset              = ids_storage.view_offset;
+        query.bytes                    = ids_bytes;
+        query.count                    = static_cast<int>(n_ids);
+        query.device                   = device;
+        query.own_input_after_scatters = own_input;
+        return ggml_sycl::moe_shared_ids_reusable(g_moe_shared_ids.record, query);
+    };
     bool       reuse       = reusable();
-    const bool defer_flush = reuse && g_pending_scatter.active && !g_pending_scatter_sibling.active &&
-                             g_pending_scatter.shares_activation &&
+    const bool defer_flush = reuse && ids_reusable(false) && g_pending_scatter.active &&
+                             !g_pending_scatter_sibling.active && g_pending_scatter.shares_activation &&
                              g_pending_scatter.act_serial == g_moe_shared_act.record.serial;
     size_t kept_first = 0;
     bool   kept       = false;
@@ -95241,13 +95281,52 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         }
     }
 
-    // The ids, into this op's pool entries; not waited here.
-    const int64_t     ids_begin_ns = moe_ids_trace_begin(src0);
-    const sycl::event ids_d2h = ggml_sycl::mem_copy_async(
-        pool.ids_handle(), first * sizeof(int32_t), ids_storage.handle, ids_storage.view_offset, ids_bytes, *stream);
-    moe_decode_census_note_d2h(/*async=*/true);
-    const uint64_t ids_trace_id = moe_ids_trace_end(ids_begin_ns, ids, src0, "chain", device, ids_storage.owner);
-    job_inputs.events.push_back(ids_d2h);
+    // The ids the job reads. The first projection of a layer copies them into the shared staging; the others wait
+    // for that copy and issue none. The job copies them into its own pool entries after its prologue, so nothing
+    // here is waited. When the staging cannot be had the copy goes straight into this op's pool entries.
+    const int64_t         ids_begin_ns = moe_ids_trace_begin(src0);
+    uint64_t              ids_trace_id = 0;
+    const int32_t *       ids_stage    = nullptr;
+    ggml_sycl::mem_handle ids_keepalive;
+    // An op that copied its activations itself did so after the flush above (gate/up refill, pool copy or gather).
+    if (ids_reusable(!(shares_row && reuse))) {
+        ids_keepalive = g_moe_shared_ids_staging.as_mem_handle();
+        ids_stage     = g_moe_shared_ids_staging.as<int32_t>();
+        job_inputs.events.push_back(g_moe_shared_ids.d2h);
+        moe_ids_trace_end(ids_begin_ns, ids, src0, "reuse", device, ids_storage.owner);
+    } else if (g_moe_shared_ids_staging.ensure(*stream, device, 32 * sizeof(int32_t),
+                                               ggml_sycl::alloc_role::EXPERT_STAGING,
+                                               ggml_sycl::runtime_category::HOST_COMPUTE, "moe_shared_ids_host")) {
+        ids_keepalive             = g_moe_shared_ids_staging.as_mem_handle();
+        ids_stage                 = g_moe_shared_ids_staging.as<int32_t>();
+        const sycl::event ids_d2h = ggml_sycl::mem_copy_async(ids_keepalive, 0, ids_storage.handle,
+                                                              ids_storage.view_offset, ids_bytes, *stream);
+        moe_decode_census_note_d2h(/*async=*/true);
+        ids_trace_id = moe_ids_trace_end(ids_begin_ns, ids, src0, "chain", device, ids_storage.owner);
+
+        ggml_sycl::moe_shared_ids_record ids_record;
+        ids_record.ids_tensor     = ids;
+        ids_record.graph_epoch    = g_moe_graph_epoch;
+        ids_record.serial         = ++g_moe_shared_ids_serial;
+        ids_record.scatter_serial = g_cpu_scatter_serial;
+        ids_record.view_offset    = ids_storage.view_offset;
+        ids_record.bytes          = ids_bytes;
+        ids_record.count          = static_cast<int>(n_ids);
+        ids_record.device         = device;
+        ids_record.valid          = true;
+        g_moe_shared_ids.record   = ids_record;
+        g_moe_shared_ids.source   = ids_storage.handle;
+        g_moe_shared_ids.d2h      = ids_d2h;
+        job_inputs.events.push_back(ids_d2h);
+    } else {
+        g_moe_shared_ids = {};  // the staging may have been released
+        const sycl::event ids_d2h =
+            ggml_sycl::mem_copy_async(pool.ids_handle(), first * sizeof(int32_t), ids_storage.handle,
+                                      ids_storage.view_offset, ids_bytes, *stream);
+        moe_decode_census_note_d2h(/*async=*/true);
+        ids_trace_id = moe_ids_trace_end(ids_begin_ns, ids, src0, "chain", device, ids_storage.owner);
+        job_inputs.events.push_back(ids_d2h);
+    }
     if (record->has_ready) {
         job_inputs.events.push_back(record->ready);
     }
@@ -95311,12 +95390,15 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
 
     // Runs on the pool worker after the prologue: the ids have landed and nothing else writes these entries.
     // n_ids is bounded by 32 above; pack it beside shares_row to leave room for just the numeric trace id.
-    auto resolve = [record, ids_rows, act_host, out_rows, shares_row, n_ids = static_cast<int>(n_ids), K, N, type,
-                    seq_layer, predictor, stats, ids_trace_id](std::vector<cpu_expert_task> & tasks) {
+    auto resolve = [record, ids_rows, ids_stage, act_host, out_rows, shares_row, n_ids = static_cast<int>(n_ids), K, N,
+                    type, seq_layer, predictor, stats, ids_trace_id](std::vector<cpu_expert_task> & tasks) {
         // Upper bound only: the prologue joins all job inputs, not just the ids.
         if (ids_trace_id) {
             fprintf(stderr, "[Q4R-READY] id=%llu ns=%lld\n", (unsigned long long) ids_trace_id,
                     (long long) ggml_sycl::cpu_expert_pool_trace_now_ns());
+        }
+        if (ids_stage) {
+            std::memcpy(ids_rows, ids_stage, static_cast<size_t>(n_ids) * sizeof(int32_t));
         }
         if (predictor) {
             predictor->record_actual(seq_layer, std::vector<int>(ids_rows, ids_rows + n_ids));
@@ -95420,6 +95502,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     slot.flagged.dst_handle     = dst_storage.handle;
     slot.flagged.dst_offset     = dst_storage.view_offset;
     slot.flagged.dst_row_stride = dst->nb[1];
+    slot.flagged.ids_keepalive  = std::move(ids_keepalive);
     slot.active                 = true;
     pending_cpu_scatter_bind_scratch(slot, ctx);
     return true;
