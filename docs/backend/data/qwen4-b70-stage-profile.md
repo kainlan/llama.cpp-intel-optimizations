@@ -1,7 +1,26 @@
 # Qwen4 on the B70: which stage limits a resident prompt layer-batch (llama.cpp-66tw, G2)
 
-This page was written before any number existed. It fixes the device command, the output, and the table that turns
-a result into one follow-up or into "G2 closed, not admitted". Nothing here is a measurement.
+The command, the output and the decision table below were fixed before the run. The result comes first.
+
+## Result, 2026-12-23
+
+One run at `1460d488c1` on the B70, rc 0, kernel log clean ([lines](qwen4-b70-stage-profile-1460d488c1.txt)).
+**Admitted: one change to the batched Q8_0 SOA dequant kernel.**
+
+| Stage, 100 layer-batches | ms | Share of the chain |
+| --- | ---: | ---: |
+| Dequant to FP16 | 762.5 | 75% |
+| GEMM | 229.7 | 23% |
+| Gather and scatter | 19.3 | 2% |
+| Submission | 2.1 | 0% |
+| Chain, run together | 1,013.6 | |
+
+- The replay is sound where it can be checked: the traced prompt stamped 774.5 ms for the same dequants, 1.6% away.
+- The dequant moves 219-227 GB/s (source read plus FP16 written) on a card specified at 608 GB/s. The kernel runs one
+  work-item per weight, each with its own byte read, scale read and half write.
+- At 80% of the card's bandwidth the same bytes would take about 350 ms, so the ceiling is about 410 ms of the 5,158 ms
+  prompt, 8%. That is a bound, not a forecast.
+- 918.6 of the 1,932.2 ms traced in these layers lie outside this chain (attention, routing, joins).
 
 ## Question
 
