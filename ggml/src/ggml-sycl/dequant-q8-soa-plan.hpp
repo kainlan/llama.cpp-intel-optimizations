@@ -69,9 +69,8 @@ inline bool q8_soa_dequant_variant_usable(q8_soa_dequant_variant variant,
     if ((sg_mask & q8_soa_sub_group_bit(shape.sub_group)) == 0) {
         return false;
     }
-    // Slice e starts 2 * e * weight_elems bytes into the destination, so one slice's size must keep the alignment.
-    if (reinterpret_cast<uintptr_t>(dst_base) % shape.dst_align != 0 ||
-        (static_cast<uint64_t>(weight_elems) * 2) % shape.dst_align != 0) {
+    // Slice e starts 2 * e * weight_elems bytes in: a multiple of 64 for whole blocks, so the base decides for all.
+    if (reinterpret_cast<uintptr_t>(dst_base) % shape.dst_align != 0) {
         return false;
     }
     for (size_t e = 0; e < n_experts; ++e) {

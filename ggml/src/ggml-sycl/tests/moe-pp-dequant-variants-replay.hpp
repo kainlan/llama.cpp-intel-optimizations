@@ -4,7 +4,7 @@
 // experts a launch in the production phase, fewer in a thin one) plus tails that fill no sub-group step.
 //
 // 1. Parity. Each variant runs on an aligned layout and is compared bit for bit with the reference, over scales of
-//    every 16-bit pattern (subnormals, negative zero, infinity, NaN) and every quant byte, and the bytes around its
+//    every 16-bit pattern (subnormals, negative zero, infinity, NaN) and random quant bytes, and the bytes around its
 //    output must stay untouched. The variant must be
 //    admitted by the host check there, so a silent fallback to the reference cannot pass. On a misaligned layout the
 //    host check must refuse and the output must still equal the reference.
@@ -31,7 +31,7 @@ constexpr shape k_shapes[] = {
     { "production-34x1M", 34, 2048 * 512, true  },
     { "thin-8x1M",        8,  2048 * 512, true  },
     { "one-1x1M",         1,  2048 * 512, true  },
-    { "tail-5x3840",      5,  96 * 40,    false },
+    { "tail-5x3936",      5,  3840 + 96,  false },
     { "tail-3x544",       3,  544,        false },
     { "tail-2x96",        2,  96,         false },
 };

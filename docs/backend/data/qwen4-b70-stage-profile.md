@@ -65,8 +65,8 @@ padding is about 2.5-4.2x.
 
 The admitted follow-up replaced the kernel that handles one weight per work-item. Five sub-group variants were compared
 with it once per card at `3e3c44a81c`. The rule was fixed before the run: a variant wins only if it takes at most 85% of
-the reference's time on every timed shape. Every variant was bit-exact, over all 65,536 scale patterns and every quant
-byte, and none wrote outside its output.
+the reference's time on every timed shape. Every variant was bit-exact, over all 65,536 scale patterns with random
+quant bytes, and none wrote outside its output.
 
 | Launch of 34 experts x 1,048,576 weights | B70 | B50 |
 |---|---:|---:|
@@ -77,8 +77,8 @@ byte, and none wrote outside its output.
 | `sg32_block_x2` | 0.280 ms | 0.690 ms |
 | `sg16_vec` | 0.343 ms | 0.921 ms |
 
-`sg16_block` was best or near best on the 8-expert and 1-expert launches too, but those outputs are small enough to
-stay in cache: some rates there exceed the card's memory bandwidth, so only the 34-expert row prices the prompt. Its
+`sg16_block` also met the rule on the 8-expert and 1-expert launches, but those outputs are small enough to stay in
+cache: some rates there exceed the card's memory bandwidth, so only the 34-expert row prices the prompt. Its
 ratio applied to the traced 774.5 ms gives a saving of about 360 ms of the 5,158 ms prompt. That is an estimate until a
 model run shows it.
 

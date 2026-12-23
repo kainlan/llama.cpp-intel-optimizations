@@ -1316,8 +1316,6 @@ static void test_dequant_q8_soa_variant_plan() {
         check(!q8_soa_dequant_variant_usable(variant, aligned, 3, nullptr, 1 << 20, both), "a null destination accepted");
         check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 0, both), "an empty expert accepted");
         check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 40, both), "a partial block accepted");
-        // Slice e of the destination starts e * weight_elems halves in: a slice that is not 16 bytes long moves it.
-        check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 36, both), "an odd slice length accepted");
         const int      sg   = ggml_sycl::q8_soa_variant_shape_of(variant).sub_group;
         const uint32_t only = sg == 16 ? q8_soa_sub_group_bit(32) : q8_soa_sub_group_bit(16);
         check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 1 << 20, only),

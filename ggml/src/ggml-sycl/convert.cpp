@@ -3423,6 +3423,13 @@ static sycl::event launch_q8_soa_dispatch(sycl::queue &                    strea
     using ggml_sycl::q8_soa_dequant_variant;
     if (!ggml_sycl::q8_soa_dequant_variant_usable(variant, table.ptr, n_experts, dst_base, weight_elems,
                                                   q8_soa_device_sub_group_mask(stream))) {
+        // The output is the same but takes about twice as long, so a production launch that lands here must show.
+        static std::atomic<bool> warned{ false };
+        if (variant != q8_soa_dequant_variant::reference && !warned.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_WARN(
+                "[MOE-PP] Q8_0 SOA dequant: a misaligned buffer or no sub-group size 16; using the slower "
+                "per-weight kernel (reported once)\n");
+        }
         return launch_q8_soa_reference(stream, table, n_experts, dst_base, weight_elems, deps);
     }
     return launch_q8_soa_block(stream, table, n_experts, dst_base, weight_elems, deps);
