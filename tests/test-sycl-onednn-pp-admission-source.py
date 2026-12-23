@@ -493,8 +493,16 @@ def test_q4_prompt_planners_take_the_ordinary_paths_onednn_route():
         "ggml_sycl_onednn_pp_type_admitted",
         "ggml_sycl_onednn_pp_mmq_types_enabled",
         "ggml_sycl_onednn_pp_candidate",
+        "ggml_sycl_mul_mat_kernel_override",
     ):
         assert len(call_sites(body, callee)) == 1, f"ggml_sycl_q4_prompt_onednn_route must ask {callee} exactly once"
+    # A forced or tuned kernel picks the kernel on the ordinary walk, so it never takes oneDNN: the same helper that
+    # the ordinary selection calls answers for the group.
+    slo, shi = function_span(backend, "ggml_sycl_select_preferred_kernel")
+    assert call_sites(backend[slo:shi], "ggml_sycl_mul_mat_kernel_override"), (
+        "the ordinary selection no longer asks ggml_sycl_mul_mat_kernel_override: the prompt groups would answer "
+        "for an override the walk does not apply"
+    )
     assert "getenv" not in body and "get_sycl_env" not in body, "the helper must not read a variable itself"
     for planner in ("ggml_sycl_q4_prompt_plan", "ggml_sycl_q4_prompt_plan_out"):
         plo, phi = function_span(backend, planner)

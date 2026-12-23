@@ -82155,6 +82155,36 @@ struct ggml_sycl_select_quiet_scope {
     ggml_sycl_select_quiet_scope & operator=(const ggml_sycl_select_quiet_scope &) = delete;
 };
 
+// The kernel a diagnostic override asks for: the forced one if there is one (`source` = "Forced"), else the entry
+// of the dispatch tuning file for this op (`source` = "Tuned"), else nothing. The one place both are read, so the
+// selection below and the prompt groups (which decline under an override) cannot disagree.
+std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_mul_mat_kernel_override(
+    const ggml_tensor *                     src0,
+    const ggml_tensor *                     src1,
+    std::optional<ggml_sycl_mul_mat_kernel> force_kernel,
+    const char *&                           source) {
+    source = nullptr;
+    if (force_kernel.has_value()) {
+        source = "Forced";
+        return force_kernel;
+    }
+    const auto *   extra    = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+    const uint64_t model_id = extra ? extra->model_id : 0;
+    auto           tuned =
+        ggml_sycl::dispatch_tuning::lookup_kernel(model_id, src0->type, src1->ne[1], src0->ne[1], src0->ne[0]);
+    if (tuned.has_value()) {
+        source = "Tuned";
+    }
+    return tuned;
+}
+
+// GGML_SYCL_FORCE_KERNEL, read once. The ordinary walk (UnifiedMatmulOrchestrator::select) and the prompt groups ask
+// this, not the variable.
+const std::optional<ggml_sycl_mul_mat_kernel> & ggml_sycl_force_kernel_env() {
+    static const auto force_kernel_env = ggml_sycl_parse_force_kernel();
+    return force_kernel_env;
+}
+
 // Unified kernel selection function - consolidates logic from layout selection and dispatch
 std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel(
     const ggml_tensor *                     src0,
@@ -82245,18 +82275,9 @@ std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel(
     use_mmq = use_mmq && (src1->ne[1] <= MMQ_MAX_BATCH_SIZE);
 #endif
 
-    std::optional<ggml_sycl_mul_mat_kernel> preferred_override = force_kernel;
-    const char *                            override_source    = force_kernel.has_value() ? "Forced" : nullptr;
-    if (!preferred_override.has_value()) {
-        const auto *   extra    = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
-        const uint64_t model_id = extra ? extra->model_id : 0;
-        auto           tuned =
-            ggml_sycl::dispatch_tuning::lookup_kernel(model_id, src0->type, src1->ne[1], src0->ne[1], src0->ne[0]);
-        if (tuned.has_value()) {
-            preferred_override = tuned;
-            override_source    = "Tuned";
-        }
-    }
+    const char *                            override_source    = nullptr;
+    std::optional<ggml_sycl_mul_mat_kernel> preferred_override =
+        ggml_sycl_mul_mat_kernel_override(src0, src1, force_kernel, override_source);
     if (output_weight && src0->type == GGML_TYPE_Q6_K && src1->ne[1] == 1 && preferred_override.has_value() &&
         override_source && std::strcmp(override_source, "Tuned") == 0) {
         const auto kernel = preferred_override.value();
@@ -82834,9 +82855,8 @@ MatmulDecision UnifiedMatmulOrchestrator::select(const ggml_tensor *            
         }
     }
 
-    static auto                             force_kernel_env = ggml_sycl_parse_force_kernel();
     std::optional<ggml_sycl_mul_mat_kernel> kernel_override =
-        forced_kernel.has_value() ? forced_kernel : force_kernel_env;
+        forced_kernel.has_value() ? forced_kernel : ggml_sycl_force_kernel_env();
     auto preferred = ggml_sycl_select_preferred_kernel(src0, src1, ctx_.device, kernel_override, dst);
 
     auto set_decision = [&](ggml_sycl_mul_mat_kernel kernel) {
@@ -119539,8 +119559,9 @@ static bool ggml_sycl_q4_prompt_matmul_ok(const ggml_tensor * dst,
 
 // Whether the ordinary walk would run this Q4_K MUL_MAT through oneDNN at prompt batch, asked of the shared
 // admission and not of the variables: the f16 dequant arm needs the oneDNN PP type admission, the MMQ-types
-// switch and the op's candidate (batch floor, operands, placement). False sets `why` to the one that refused.
-// With nothing set all three answer yes, so every group is taken.
+// switch and the op's candidate (batch floor, operands, placement), and no diagnostic override (a forced kernel or
+// a dispatch tuning entry) picks the kernel instead. False sets `why` to the one that refused.
+// With nothing set all four answer yes, so every group is taken.
 static bool ggml_sycl_q4_prompt_onednn_route(const ggml_tensor * dst, int device, const char *& why) {
     const auto * weight = dst->src[0];
     if (!ggml_sycl_onednn_pp_type_admitted(weight->type)) {
@@ -119553,6 +119574,12 @@ static bool ggml_sycl_q4_prompt_onednn_route(const ggml_tensor * dst, int device
     }
     if (!ggml_sycl_onednn_pp_candidate(weight, dst->src[1], dst, device)) {
         why = "the oneDNN PP candidate refuses this projection (batch floor, operands or placement)";
+        return false;
+    }
+    const char * source = nullptr;
+    if (ggml_sycl_mul_mat_kernel_override(weight, dst->src[1], ggml_sycl_force_kernel_env(), source).has_value()) {
+        why = "GGML_SYCL_FORCE_KERNEL or the dispatch tuning file picks this projection's kernel, so the ordinary "
+              "path does not take the oneDNN route";
         return false;
     }
     return true;

@@ -28,6 +28,18 @@ enum class ggml_sycl_mul_mat_kernel {
 // Returns nullopt if unset or invalid value
 std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_parse_force_kernel();
 
+// GGML_SYCL_FORCE_KERNEL, parsed once.
+const std::optional<ggml_sycl_mul_mat_kernel> & ggml_sycl_force_kernel_env();
+
+// The kernel a diagnostic override asks for on this op: `force_kernel` (source "Forced"), else the entry of the
+// dispatch tuning file (source "Tuned"), else nullopt (source nullptr). The selection below reads it, and so do the
+// prompt groups, which decline when it is set.
+std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_mul_mat_kernel_override(
+    const ggml_tensor *                     src0,
+    const ggml_tensor *                     src1,
+    std::optional<ggml_sycl_mul_mat_kernel> force_kernel,
+    const char *&                           source);
+
 // Unified kernel selection for MUL_MAT operations
 // Both layout selection (at finalization time) and dispatch (at runtime)
 // should call this function to ensure consistent priority logic.
