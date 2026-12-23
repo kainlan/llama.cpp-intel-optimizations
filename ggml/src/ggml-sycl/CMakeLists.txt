@@ -5984,6 +5984,53 @@ set_tests_properties(test-sycl-fattn-masked-nonfinite-default PROPERTIES DISABLE
 endif() # static SYCL backend fixture
 
 if (NOT GGML_BACKEND_DL)
+# Q4R K1 (llama.cpp-xtyg): CPU/GPU parity of the Qwen4 attention layer, stage by stage, with no model.
+# The SYCL binary opens a device, so it is NOT registered as a ctest: the lead runs it by hand under
+# GPU.lock with a pinned selector (docs/design/sycl-kv-commits-with-fill.md, "K1: GPU attention parity").
+# The host-only binary is the same source built with K1_NO_SYCL and no -fsycl; it runs the comparator
+# self-test and the CPU-only plumbing control and opens no backend device.
+add_executable(test-sycl-fattn-cpu-gpu-parity
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-fattn-cpu-gpu-parity.cpp
+)
+target_include_directories(test-sycl-fattn-cpu-gpu-parity PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-sycl-fattn-cpu-gpu-parity PRIVATE "-fsycl" "-Wno-narrowing")
+target_link_options(test-sycl-fattn-cpu-gpu-parity PRIVATE "-fsycl")
+target_compile_definitions(test-sycl-fattn-cpu-gpu-parity PRIVATE
+    GGML_SYCL_WARP_SIZE=32
+    GGML_SYCL_DNNL=${GGML_SYCL_DNNL}
+)
+target_link_libraries(test-sycl-fattn-cpu-gpu-parity PRIVATE ggml-base ggml ggml-cpu ggml-sycl)
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-fattn-cpu-gpu-parity PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+
+add_executable(test-sycl-fattn-cpu-gpu-parity-hostonly
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-fattn-cpu-gpu-parity.cpp
+)
+target_include_directories(test-sycl-fattn-cpu-gpu-parity-hostonly PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+target_compile_definitions(test-sycl-fattn-cpu-gpu-parity-hostonly PRIVATE K1_NO_SYCL)
+target_link_libraries(test-sycl-fattn-cpu-gpu-parity-hostonly PRIVATE ggml-base ggml ggml-cpu)
+
+foreach(k1_mode self-test cpu-pair)
+    add_test(NAME test-sycl-fattn-cpu-gpu-parity-${k1_mode}
+        COMMAND test-sycl-fattn-cpu-gpu-parity-hostonly --${k1_mode})
+    set_tests_properties(test-sycl-fattn-cpu-gpu-parity-${k1_mode} PROPERTIES
+        LABELS "sycl;fattn;numerics;hostonly"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+endforeach()
+endif() # static SYCL backend fixture
+
+if (NOT GGML_BACKEND_DL)
 add_executable(test-sycl-kernel-selection
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-kernel-selection.cpp
 )
