@@ -7,8 +7,10 @@ Read a run log made with GGML_SYCL_GRAPH_DIAG=1. The backend prints one line per
 (bit 10) prints "[SYCL-GRAPH] fused norm: <node> n=<count>" per use and
 "[SYCL-GRAPH] fused norm declined (<reason>) at <node>: <condition> n=<count>" per refusal. Exit 0 only when each
 of the five projection paths (ffn, q, kv, gate, out) and the norm ran at least once and nothing was declined.
-The one decline a healthy run has is the first layer's attention norm, which no residual add precedes ("chain
-node 2 ... is not the ADD of the residual", once per batch): it is accepted up to 5 % of the norm's uses.
+Four declines per batch are the shape of the graph, against 101 uses, and are accepted up to that rate: the norm of
+the embeddings (no weight product follows), the first layer's attention norm (no residual add precedes it), and the
+last layer's attention norm, whose product the gather of the output rows also reads, with the second look at it that
+starts from its own RMS_NORM node.
 Exit 1 otherwise, naming the paths that never ran and the declined reasons with their counts. Exit 2 when the
 log holds no such line at all (wrong flag, wrong build). Pass --no-norm for a run with bit 10 cleared.
 
@@ -22,9 +24,15 @@ import sys
 PATHS = ("ffn", "q", "kv", "gate", "out")
 NORM_RAN = re.compile(r"\[SYCL-GRAPH\] fused norm: (\S+) n=(\d+)")
 NORM_DECLINED = re.compile(r"\[SYCL-GRAPH\] fused norm declined \((\w+)\) at (\S+): (.*) n=\d+\s*$")
-# The first layer's attention norm follows the embedding, not an ADD: one such decline per batch is the design.
-NORM_EXPECTED = "chain node 2 (after the weight product) is not the ADD of the residual"
-NORM_EXPECTED_SHARE = 0.05
+# Declines that follow from the graph, not from a fault: how many per batch, and whose. Anything above fails.
+NORM_EXPECTED = {
+    "(chain): chain node 1 (after the first norm) is not MUL": (1, "the norm of the embeddings"),
+    "(chain): chain node 2 (after the weight product) is not the ADD of the residual":
+        (2, "the attention norms of the first and the last layer"),
+    "(consumer): pre-norm product a has a reader outside the projection group or is an output":
+        (1, "the last layer's attention input, also read by the gather of the output rows"),
+}
+NORM_USES_PER_BATCH = 100  # 101 in a 52-layer batch
 RAN = re.compile(r"\[SYCL-GRAPH\] Q4_K prompt (\w+): (\S+) n=(\d+)")
 DECLINED = re.compile(r"\[SYCL-GRAPH\] Q4_K prompt declined at (\S+): (.*)")
 
@@ -70,14 +78,15 @@ def verdict(lines, norm=True):
             out.append(f"FAIL: path {p} never ran")
             code = 1
     for reason, n in declined.most_common():
-        if reason.endswith(NORM_EXPECTED) and n <= NORM_EXPECTED_SHARE * ran["norm"]:
-            out.append(f"expected: {n} declined: {reason} (the first layer's attention norm)")
+        per_batch, whose = NORM_EXPECTED.get(reason.removeprefix("fused norm declined "), (0, ""))
+        if per_batch and n * NORM_USES_PER_BATCH <= per_batch * ran["norm"]:
+            out.append(f"expected: {n} declined: {reason} ({whose})")
             continue
         out.append(f"FAIL: {n} declined: {reason}")
         out.append(f"      first: {first_decline[reason]}")
         code = 1
     if code == 0:
-        out.append("OK: every path ran and nothing was declined")
+        out.append("OK: every path ran and nothing was declined beyond the expected")
     return code, out
 
 
@@ -95,6 +104,10 @@ def self_test():
     declined = "[SYCL-GRAPH] Q4_K prompt declined at attn_o_proj-3: input not bindable: tensor is a view [tensor x]"
     norm_first = ("[SYCL-GRAPH] fused norm declined (chain) at attn_norm-0: chain node 2 (after the weight product) "
                   "is not the ADD of the residual n=1")
+    norm_embd = ("[SYCL-GRAPH] fused norm declined (chain) at embd_norm: chain node 1 (after the first norm) is not MUL "
+                 "n=1")
+    norm_last = ("[SYCL-GRAPH] fused norm declined (consumer) at node_2171: pre-norm product a has a reader outside the "
+                 "projection group or is an output n=1")
     norm_other = "[SYCL-GRAPH] fused norm declined (alias) at ffn_norm-5: r overlaps w_post n=1"
     cases = [
         ("all paths, no decline", good, 0),
@@ -105,6 +118,9 @@ def self_test():
         ("norm never ran, bit 10 off", "NONORM", 0),
         ("norm declined for another reason", good + [norm_other], 1),
         ("first layer's norm declined once in a hundred", good * 100 + [norm_first], 0),
+        ("the four declines of one batch", good * 101 + [norm_first, norm_first, norm_embd, norm_last], 0),
+        ("one layer more than the last declined", good * 101 + [norm_last, norm_last], 1),
+        ("three residual declines in a batch", good * 101 + [norm_first] * 3, 1),
         ("first layer's norm declined every time", good + [norm_first], 1),
         ("only declines", [declined], 1),
         ("no Q4_K line", ["nothing"], 2),
