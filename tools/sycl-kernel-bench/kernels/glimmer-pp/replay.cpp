@@ -1,6 +1,7 @@
 // Offline B70 G31 diagnostic: model-free replay of the 51 real Glimmer FFNs (plan sections 42 and 59).
 // It never instantiates a model. See README.md for the build and the manual GPU procedure.
 #include "experiment.hpp"
+#include "split.hpp"
 
 #include <algorithm>
 #include <array>
@@ -47,6 +48,9 @@ constexpr int      GGML_TYPE_Q4_K       = 12;
 constexpr int      FREQ_MAX_MHZ         = 2800;
 constexpr uint64_t MIN_EVENT_NS         = 500000;  // a real joint or down kernel of this train runs for ms
 constexpr double   MAX_DEVIATION        = 0.05;    // gaps / span, and |device span - host span| / host span
+constexpr uint64_t MIN_LAUNCH_NS        = 20000;   // one launch of a split down projection (a marker is ~0.1 us)
+constexpr int      CK_MARK              = 20;      // K256 panels in the prefix launch of the checkpointed down
+constexpr int      CK_COUNT             = 32;      // tiles that are cut after those panels
 
 // Absolute GGUF file offsets of blk.L.ffn_up, ffn_gate and ffn_down, in that order.
 const uint64_t PINNED_OFFSETS[LAYERS][3] = {
@@ -616,9 +620,11 @@ struct Pool {
 };
 
 struct Job {
-    U *    wu, *wg, *wd;
-    H *    a, *half;
-    float *up, *gate, *mid, *down;
+    U *        wu, *wg, *wd;
+    H *        a, *half;
+    float *    up, *gate, *mid, *down;
+    // The checkpointed down projection's tile tables, shared by every job (the rig uploads them once).
+    const int *prefix_tab = nullptr, *rest_tab = nullptr;
 
     explicit Job(Pool & p) :
         wu(p.get<U>(real_pins().tensor_bytes() / 4)),
@@ -640,15 +646,26 @@ struct Job {
     }
 };
 
+// One FFN's events in submission order: the joint kernel, then the down projection. A split down projection is
+// two launches (`mid` is the first, `last` the second), so `launches` is 3 for those arms and 2 for the rest.
 struct Pair {
     sycl::event first, last;
+    sycl::event mid;
+    int         launches = 2;
+
+    Pair(sycl::event f, sycl::event l) : first(f), last(l) {}
+
+    Pair(sycl::event f, sycl::event m, sycl::event l) : first(f), last(l), mid(m), launches(3) {}
 };
 
 // A variant arm: submit one FFN (first event, then the down event) on the in-order queue. Arms must write the
 // down input to b.half and the down output to b.down; p1vl adds its own beside the control.
+// `negative_only` marks a control that must NOT match the capture (it is run by --parity-negative alone).
 struct Arm {
     const char * name;
     Pair (*run)(sycl::queue &, Job &);
+    int  launches;
+    bool negative_only;
 };
 
 Pair run_joint(sycl::queue & q, Job & b) {
@@ -658,8 +675,48 @@ Pair run_joint(sycl::queue & q, Job & b) {
     return { first, end };
 }
 
+// The checkpointed down projection: the joint kernel, a prefix launch that leaves the FP32 accumulator of
+// CK_COUNT tiles after CK_MARK panels in `down`, and a rest launch that continues those tiles and reduces the
+// others whole. `Restart` is the negative control (continuation from zero, the checkpoint added afterwards).
+template <int Ahead, bool Restart> Pair run_ckpt(sycl::queue & q, Job & b) {
+    auto first = glimmer_joint(&q, b.wg, b.wu, b.a, b.gate, b.up, b.half);
+    auto mid   = glimmer_down_prefix(q, Ahead, b.wd, b.half, b.down, b.prefix_tab, CK_COUNT, CK_MARK);
+    auto last  = glimmer_down_rest(q, Ahead, Restart, b.wd, b.half, b.down, b.rest_tab, int(WIDTH / 64), CK_MARK);
+    return { first, mid, last };
+}
+
+#ifdef GLIMMER_HINTS
+// The control's two projections with the compressed weights hinted `Ahead` K256 panels early: the joint kernel,
+// the down projection, or both.
+template <int Ahead, bool Joint, bool Down> Pair run_hint(sycl::queue & q, Job & b) {
+    auto first = Joint ?
+                     glimmer_project_hint(q, Ahead, true, b.wu, b.wg, b.a, b.up, b.gate, b.half, int(WIDTH), int(FFN)) :
+                     glimmer_joint(&q, b.wg, b.wu, b.a, b.gate, b.up, b.half);
+    auto last  = Down ? glimmer_project_hint(q, Ahead, false, nullptr, b.wd, b.half, nullptr, b.down, nullptr, int(FFN),
+                                             int(WIDTH)) :
+                        glimmer_project(q, b.wd, b.half, b.down, int(FFN), int(WIDTH));
+    return { first, last };
+}
+#endif
+
 const Arm ARMS[] = {
-    { "joint", run_joint },
+    { "joint", run_joint, 2, false },
+    { "ckpt", run_ckpt<0, false>, 3, false },
+    { "ckpt-restart", run_ckpt<0, true>, 3, true },
+#ifdef GLIMMER_HINTS
+    { "hint2", run_hint<2, true, true>, 2, false },
+    { "hint4", run_hint<4, true, true>, 2, false },
+    { "hint6", run_hint<6, true, true>, 2, false },
+    { "hintj2", run_hint<2, true, false>, 2, false },
+    { "hintj4", run_hint<4, true, false>, 2, false },
+    { "hintj6", run_hint<6, true, false>, 2, false },
+    { "hintd2", run_hint<2, false, true>, 2, false },
+    { "hintd4", run_hint<4, false, true>, 2, false },
+    { "hintd6", run_hint<6, false, true>, 2, false },
+    { "ckpt2", run_ckpt<2, false>, 3, false },
+    { "ckpt4", run_ckpt<4, false>, 3, false },
+    { "ckpt6", run_ckpt<6, false>, 3, false },
+#endif
 };
 
 const Arm & find_arm(const std::string & name) {
@@ -742,6 +799,7 @@ struct Rig {
         for (size_t j = 0; j < LAYERS; ++j) {
             jobs.emplace_back(pool);
         }
+        upload_tables();
         audit = stream_layers(
             fixture, gguf, expected,
             [&](size_t l, const std::vector<H> & norm) { q.memcpy(jobs[l].a, norm.data(), A * 2).wait_and_throw(); },
@@ -756,9 +814,23 @@ struct Rig {
         std::printf("load: %.1f s (one fixture read with hash and audit, 153 weights, upload)\n", load_seconds);
     }
 
-    void warm_and_poison() {
-        for (size_t l = 0; l < 24; ++l) {  // section 59: 24 warm FFNs, then poison everything again
-            ARMS[0].run(q, jobs[l]);
+    // The checkpointed down projection's two tile tables, built from the same plan the host checks verify.
+    void upload_tables() {
+        static const glimmer_down_plan plan(CK_MARK, CK_COUNT);
+        must(plan.eligible >= CK_COUNT, "fewer checkpointable tiles than the prefix launch needs");
+        int * prefix = pool.get<int>(glimmer_down_plan::tiles);
+        int * rest   = pool.get<int>(glimmer_down_plan::tiles);
+        q.memcpy(prefix, plan.prefix, sizeof plan.prefix).wait_and_throw();
+        q.memcpy(rest, plan.rest, sizeof plan.rest).wait_and_throw();
+        for (auto & b : jobs) {
+            b.prefix_tab = prefix;
+            b.rest_tab   = rest;
+        }
+    }
+
+    void warm_and_poison(const Arm & arm) {
+        for (size_t l = 0; l < 24; ++l) {  // section 59: 24 warm FFNs of the arm under test, then poison everything
+            arm.run(q, jobs[l]);
         }
         q.wait_and_throw();
         for (auto & b : jobs) {
@@ -787,7 +859,7 @@ struct Rig {
 };
 
 struct Train {
-    uint64_t ns = 0, joint = 0, down = 0, gaps = 0;
+    uint64_t ns = 0, joint = 0, down = 0, gaps = 0, inner = 0;
     long     host = 0;
 };
 
@@ -795,10 +867,13 @@ struct Span {
     uint64_t start, end;  // device timestamps in ns
 };
 
-// The event arithmetic over plain (start, end) pairs, joint then down for each FFN. Pure, so the self test can
-// feed it recorded numbers. `host_ns` is the submit-to-wait wall time of the same train.
-Train train_times(const std::vector<Span> & ev, long host_ns) {
-    require(ev.size() == 2 * LAYERS, "expected 102 events");
+// The event arithmetic over plain (start, end) pairs: for each FFN the joint kernel, then `per` - 1 launches of
+// the down projection (1, or 2 for the checkpointed one). The down time of an FFN runs from its first down launch
+// to its last, so the gap between the two launches belongs to it (and is also reported as `inner`); `gaps` holds
+// the rest. Pure, so the self test can feed it recorded numbers. `host_ns` is the submit-to-wait wall time.
+Train train_times(const std::vector<Span> & ev, long host_ns, size_t per = 2) {
+    require(per == 2 || per == 3, "launches per FFN must be 2 or 3");
+    require(ev.size() == per * LAYERS, "expected " + std::to_string(per * LAYERS) + " events");
     Train    t;
     uint64_t start = 0, last = 0;
     for (size_t i = 0; i < ev.size(); ++i) {
@@ -807,17 +882,33 @@ Train train_times(const std::vector<Span> & ev, long host_ns) {
             start = ev[i].start;
         }
         last = ev[i].end;
-        (i % 2 ? t.down : t.joint) += ev[i].end - ev[i].start;
+        (i % per ? t.down : t.joint) += ev[i].end - ev[i].start;
     }
-    t.ns   = last - start;
+    t.ns = last - start;
+    for (size_t l = 0; l < LAYERS; ++l) {
+        const uint64_t span = ev[l * per + per - 1].end - ev[l * per + 1].start;
+        uint64_t       busy = 0;
+        for (size_t k = 1; k < per; ++k) {
+            busy += ev[l * per + k].end - ev[l * per + k].start;
+        }
+        t.inner += span - busy;
+        t.down += span - busy;  // the launch gap is part of the down time
+    }
     t.gaps = t.ns - t.joint - t.down;
     t.host = host_ns;
     // A joint kernel counted as a gap (a marker event instead of the kernel) passes the order check above but shows
-    // up as a very short event and as gaps that hold the real kernel time.
+    // up as a very short event and as gaps that hold the real kernel time. One launch of a split down projection is
+    // legitimately shorter than 0.5 ms, so there each launch has a lower floor and the whole down span the 0.5 ms one.
     for (size_t i = 0; i < ev.size(); ++i) {
-        require(ev[i].end - ev[i].start >= MIN_EVENT_NS, "event " + std::to_string(i) + " is " +
-                                                             std::to_string(ev[i].end - ev[i].start) +
-                                                             " ns, below the 0.5 ms floor: not the kernel's own event");
+        const bool     whole  = per == 2 || i % per == 0;
+        const uint64_t min_ns = whole ? MIN_EVENT_NS : MIN_LAUNCH_NS;
+        require(ev[i].end - ev[i].start >= min_ns,
+                "event " + std::to_string(i) + " is " + std::to_string(ev[i].end - ev[i].start) + " ns, below the " +
+                    (whole ? "0.5 ms" : "20 us") + " floor: not the kernel's own event");
+    }
+    for (size_t l = 0; l < LAYERS && per == 3; ++l) {
+        require(ev[l * per + 2].end - ev[l * per + 1].start >= MIN_EVENT_NS,
+                "down projection " + std::to_string(l) + " spans under 0.5 ms: not the kernels' own events");
     }
     require(double(t.gaps) <= MAX_DEVIATION * double(t.ns),
             "gaps hold " + std::to_string(t.gaps) + " of " + std::to_string(t.ns) + " ns: above 5% of the span");
@@ -827,15 +918,21 @@ Train train_times(const std::vector<Span> & ev, long host_ns) {
     return t;
 }
 
-Train summarize(const std::vector<Pair> & events, Clock::time_point t0, Clock::time_point t1) {
+Train summarize(const std::vector<Pair> & events, size_t per, Clock::time_point t0, Clock::time_point t1) {
     std::vector<Span> ev;
+    auto              add = [&ev](const sycl::event & e) {
+        ev.push_back({ e.get_profiling_info<sycl::info::event_profiling::command_start>(),
+                       e.get_profiling_info<sycl::info::event_profiling::command_end>() });
+    };
     for (auto & p : events) {
-        for (const sycl::event * e : { &p.first, &p.last }) {
-            ev.push_back({ e->get_profiling_info<sycl::info::event_profiling::command_start>(),
-                           e->get_profiling_info<sycl::info::event_profiling::command_end>() });
+        require(size_t(p.launches) == per, "an arm submitted a different number of launches than it declares");
+        add(p.first);
+        if (per == 3) {
+            add(p.mid);
         }
+        add(p.last);
     }
-    return train_times(ev, long(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()));
+    return train_times(ev, long(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()), per);
 }
 
 struct Sampler {
@@ -885,7 +982,7 @@ struct Sampler {
 };
 
 Train run_train(Rig & rig, const Arm & arm, Sampler * sampler, unsigned & count, unsigned & sum, unsigned & flags) {
-    rig.warm_and_poison();
+    rig.warm_and_poison(arm);
     std::vector<Pair> events;
     events.reserve(LAYERS);
     if (sampler) {
@@ -924,13 +1021,20 @@ Train run_train(Rig & rig, const Arm & arm, Sampler * sampler, unsigned & count,
         sampler->stop  = false;
         sampler->ready = false;
     }
-    return summarize(events, t0, t1);
+    return summarize(events, size_t(arm.launches), t0, t1);
 }
 
 // The device modes check the cheap pins (size, GGUF) first; the fixture hash is checked while loading.
 void check_pins_before_load(const std::string & fixture, const std::string & gguf) {
     checked_fixture_size(fixture, real_pins());
     check_gguf(gguf, real_pins(), true);
+}
+
+// A negative-only arm is a control that must differ from the capture: it is neither a parity arm nor a timing arm.
+void refuse_negative_only(const std::vector<const Arm *> & arms) {
+    for (auto * arm : arms) {
+        require(!arm->negative_only, std::string("arm ") + arm->name + " is a negative control: use --parity-negative");
+    }
 }
 
 int parity_arms(Rig & rig, const std::vector<const Arm *> & arms, bool negative) {
@@ -940,7 +1044,9 @@ int parity_arms(Rig & rig, const std::vector<const Arm *> & arms, bool negative)
         run_train(rig, *arm, nullptr, c, s, f);
         auto counts = rig.verify();
         if (negative) {
-            bool differs = counts.half_wrong > 0 && counts.down_wrong > 0;
+            // The no-cuts library changes both outputs; a negative-only arm changes the down output alone.
+            bool differs =
+                counts.down_wrong > 0 && (arm->negative_only ? counts.half_wrong == 0 : counts.half_wrong > 0);
             std::printf("%s arm=%s half_wrong=%zu down_wrong=%zu\n", differs ? "PASS-NEGATIVE" : "FAIL-NEGATIVE",
                         arm->name, counts.half_wrong, counts.down_wrong);
             if (!differs) {
@@ -979,11 +1085,12 @@ int time_arms(Rig & rig, Sampler & sampler, const std::vector<const Arm *> & arm
             auto     c  = rig.verify();
             bool     ok = !c.half_wrong && !c.down_wrong;
             std::printf(
-                "%s round=%d arm=%s 51 dependent FFNs 102 events ns=%llu joint=%llu down=%llu gap=%llu host=%ld "
-                "samples=%u sum_mhz=%u flags=%u half_wrong=%zu down_wrong=%zu\n",
-                ok ? "PASS" : "FAIL", r, arm->name, (unsigned long long) t.ns, (unsigned long long) t.joint,
-                (unsigned long long) t.down, (unsigned long long) t.gaps, t.host, count, sum, flags, c.half_wrong,
-                c.down_wrong);
+                "%s round=%d arm=%s 51 dependent FFNs %d events ns=%llu joint=%llu down=%llu gap=%llu inner=%llu "
+                "host=%ld samples=%u sum_mhz=%u mhz=%.0f flags=%u half_wrong=%zu down_wrong=%zu\n",
+                ok ? "PASS" : "FAIL", r, arm->name, int(LAYERS) * arm->launches, (unsigned long long) t.ns,
+                (unsigned long long) t.joint, (unsigned long long) t.down, (unsigned long long) t.gaps,
+                (unsigned long long) t.inner, t.host, count, sum, count ? double(sum) / count : 0.0, flags,
+                c.half_wrong, c.down_wrong);
             std::fflush(stdout);
             if (!ok) {
                 rc = EXIT_MISMATCH;
@@ -997,12 +1104,16 @@ int run_parity(const std::string &              fixture,
                const std::string &              gguf,
                const std::vector<const Arm *> & arms,
                bool                             negative) {
+    if (!negative) {
+        refuse_negative_only(arms);
+    }
     check_pins_before_load(fixture, gguf);
     Rig rig(fixture, gguf);
     return parity_arms(rig, arms, negative);
 }
 
 int run_time(const std::string & fixture, const std::string & gguf, const std::vector<const Arm *> & arms, int rounds) {
+    refuse_negative_only(arms);
     check_pins_before_load(fixture, gguf);
     Sampler sampler(std::getenv("GLIMMER_FREQ_DIR"));
     Rig     rig(fixture, gguf);
@@ -1011,6 +1122,7 @@ int run_time(const std::string & fixture, const std::string & gguf, const std::v
 
 // Parity, then (only when every arm is bit-exact) timing, on one load of the fixture.
 int run_all(const std::string & fixture, const std::string & gguf, const std::vector<const Arm *> & arms, int rounds) {
+    refuse_negative_only(arms);
     check_pins_before_load(fixture, gguf);
     Sampler sampler(std::getenv("GLIMMER_FREQ_DIR"));
     Rig     rig(fixture, gguf);
@@ -1019,6 +1131,176 @@ int run_all(const std::string & fixture, const std::string & gguf, const std::ve
         return rc;
     }
     return time_arms(rig, sampler, arms, rounds);
+}
+
+// ---------------------------------------------------------------- other shapes against the control
+
+// The projections that are not the 51 FFNs, run on layer 0's real weights and activations (prefixes of the FFN
+// tensors where the shape is smaller; any whole Q4_K block is valid data). Compared with the control on the same
+// inputs, bit for bit, and timed against it. There is no captured expectation for these shapes.
+struct Shape {
+    const char * name;
+    int          k, n;
+    bool         kv;
+};
+
+const Shape SHAPES[] = {
+    { "q",    6656,  4096,  false },
+    { "o",    4096,  6656,  false },
+    { "up",   6656,  19968, false },
+    { "down", 19968, 6656,  false },
+    { "kv",   6656,  256,   true  },
+};
+
+constexpr int SHAPE_LAUNCHES = 33;  // timed launches per block: the first end time only anchors the differences
+constexpr int SHAPE_BACKLOG  = 4;   // up-shape launches queued first so the timed launches never wait on the host
+
+uint64_t median_of(std::vector<uint64_t> v) {
+    require(!v.empty(), "median of nothing");
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+
+// Device time of each launch of a back-to-back train: the difference of consecutive end times, valid while the
+// queue never ran dry (the caller checks that against the backlog). A launch ending before its predecessor is refused.
+std::vector<uint64_t> end_gaps(const std::vector<uint64_t> & ends) {
+    require(ends.size() >= 2, "need at least two launches");
+    std::vector<uint64_t> out;
+    for (size_t i = 1; i < ends.size(); ++i) {
+        require(ends[i] > ends[i - 1], "launch end times are out of order");
+        out.push_back(ends[i] - ends[i - 1]);
+    }
+    return out;
+}
+
+sycl::event shape_launch(sycl::queue & q,
+                         const Shape & s,
+                         int           ahead,
+                         const void *  w,
+                         const void *  a,
+                         float *       out,
+                         float *       scratch) {
+    if (ahead == 0) {
+        return s.kv ? glimmer_project_kv(q, w, a, scratch, out) : glimmer_project(q, w, a, out, s.k, s.n);
+    }
+#ifdef GLIMMER_HINTS
+    return s.kv ? glimmer_project_kv_hint(q, ahead, w, a, scratch, out) :
+                  glimmer_project_hint(q, ahead, false, nullptr, w, a, nullptr, out, nullptr, s.k, s.n);
+#else
+    throw Refused("this build has no hint kernels (build the library and replay with -DGLIMMER_HINTS)");
+#endif
+}
+
+int run_shapes(Rig & rig, int rounds) {
+    auto &           q = rig.q;
+    auto &           j = rig.jobs[0];
+    std::vector<int> aheads{ 0 };  // 0 against the control again is the determinism check of the comparison itself
+#ifdef GLIMMER_HINTS
+    aheads = { 0, 2, 4, 6 };
+#endif
+    float * ctl     = rig.pool.get<float>(ROWS * size_t(19968));
+    float * arm     = rig.pool.get<float>(ROWS * size_t(19968));
+    float * scratch = rig.pool.get<float>(8 * ROWS * 256);  // eight 512 x 256 leaves
+    run_joint(q, j);  // layer 0's real SwiGLU output: the input of the k 19968 and 4096 shapes
+    q.wait_and_throw();
+    auto poison = [&](float * p, size_t n) {
+        q.memset(p - GUARD, 0xff, (n + 2 * GUARD) * 4).wait_and_throw();
+    };
+    auto inputs = [&](const Shape & s, const void *& w, const void *& a) {
+        w = s.k == 19968 ? static_cast<const void *>(j.wd) : static_cast<const void *>(j.wu);
+        a = s.k == 6656 ? static_cast<const void *>(j.a) : static_cast<const void *>(j.half);
+    };
+    int rc = 0;
+    for (auto & s : SHAPES) {
+        const void *w, *a;
+        inputs(s, w, a);
+        const size_t       n = ROWS * size_t(s.n);
+        std::vector<float> want(n);
+        poison(ctl, n);
+        shape_launch(q, s, 0, w, a, ctl, scratch).wait_and_throw();
+        q.memcpy(want.data(), ctl, n * 4).wait_and_throw();
+        size_t finite = 0, nonzero = 0;
+        for (float v : want) {
+            finite += std::isfinite(v);
+            nonzero += v != 0.0f;
+        }
+        require(finite == n, std::string("the control output of shape ") + s.name + " holds a non-finite value");
+        require(nonzero > n / 2, std::string("the control output of shape ") + s.name + " is mostly zero");
+        check_region<float>(q, "control", ctl, n, want.data(), false);
+        for (int ahead : aheads) {
+            poison(arm, n);
+            shape_launch(q, s, ahead, w, a, arm, scratch).wait_and_throw();
+            size_t wrong = check_region<float>(q, "arm", arm, n, want.data(), false);
+            std::printf("%s shape=%s k=%d n=%d ahead=%d values=%zu wrong=%zu control finite and written\n",
+                        wrong ? "FAIL" : "PASS", s.name, s.k, s.n, ahead, n, wrong);
+            if (wrong) {
+                rc = EXIT_MISMATCH;
+            }
+        }
+    }
+    if (rc) {
+        return rc;
+    }
+    std::vector<std::vector<std::vector<uint64_t>>> medians(std::size(SHAPES),
+                                                            std::vector<std::vector<uint64_t>>(aheads.size()));
+    for (int r = 0; r < rounds; ++r) {  // odd rounds run the variants reversed so position bias cancels
+        for (size_t si = 0; si < std::size(SHAPES); ++si) {
+            const Shape & s = SHAPES[si];
+            const void *  w, *a;
+            inputs(s, w, a);
+            for (size_t i = 0; i < aheads.size(); ++i) {
+                const size_t             vi = r % 2 ? aheads.size() - 1 - i : i;
+                std::vector<sycl::event> backlog, launches;
+                auto                     t0 = Clock::now();
+                for (int b = 0; b < SHAPE_BACKLOG; ++b) {
+                    backlog.push_back(glimmer_project(q, j.wu, j.a, j.up, 6656, 19968));
+                }
+                for (int l = 0; l < SHAPE_LAUNCHES; ++l) {
+                    launches.push_back(shape_launch(q, s, aheads[vi], w, a, arm, scratch));
+                }
+                auto submit_ns =
+                    uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
+                q.wait_and_throw();
+                auto stamp = [](const sycl::event & e, bool end) {
+                    return end ? e.get_profiling_info<sycl::info::event_profiling::command_end>() :
+                                 e.get_profiling_info<sycl::info::event_profiling::command_start>();
+                };
+                const uint64_t backlog_ns = stamp(backlog.back(), true) - stamp(backlog.front(), false);
+                require(submit_ns * 2 < backlog_ns, std::string("the host needed ") + std::to_string(submit_ns) +
+                                                        " ns to submit, over half of the " +
+                                                        std::to_string(backlog_ns) + " ns backlog: the queue ran dry");
+                std::vector<uint64_t> ends;
+                for (auto & e : launches) {
+                    ends.push_back(stamp(e, true));
+                }
+                auto     gaps = end_gaps(ends);
+                uint64_t med  = median_of(gaps);
+                medians[si][vi].push_back(med);
+                std::printf(
+                    "TIME shape=%s ahead=%d round=%d median_ns=%llu min_ns=%llu launches=%zu backlog_ns=%llu "
+                    "submit_ns=%llu\n",
+                    s.name, aheads[vi], r, (unsigned long long) med,
+                    (unsigned long long) *std::min_element(gaps.begin(), gaps.end()), gaps.size(),
+                    (unsigned long long) backlog_ns, (unsigned long long) submit_ns);
+                std::fflush(stdout);
+            }
+        }
+    }
+    for (size_t si = 0; si < std::size(SHAPES); ++si) {
+        const double control = double(median_of(medians[si][0]));
+        for (size_t vi = 0; vi < aheads.size(); ++vi) {
+            const double m = double(median_of(medians[si][vi]));
+            std::printf("SUMMARY shape=%s ahead=%d median_of_medians_ns=%.0f control_ns=%.0f ratio=%.4f rounds=%d\n",
+                        SHAPES[si].name, aheads[vi], m, control, m / control, rounds);
+        }
+    }
+    return 0;
+}
+
+int run_shapes_mode(const std::string & fixture, const std::string & gguf, int rounds) {
+    check_pins_before_load(fixture, gguf);
+    Rig rig(fixture, gguf);
+    return run_shapes(rig, rounds);
 }
 
 // ---------------------------------------------------------------- host-only self test
@@ -1254,6 +1536,90 @@ int run_self_test(const std::string & dir) {
         few.pop_back();
         expect(verdict(few, span_of(good)) == EXIT_REFUSED, "fewer than 102 events are refused");
     }
+    {
+        // The split down projection: joint, prefix launch, rest launch for each FFN, 153 events.
+        auto train3 = [](uint64_t jn, uint64_t gap1, uint64_t pn, uint64_t gap2, uint64_t rn, uint64_t gap3) {
+            std::vector<Span> ev;
+            uint64_t          at = 1000000;
+            for (size_t l = 0; l < LAYERS; ++l) {
+                ev.push_back({ at, at + jn });
+                at += jn + gap1;
+                ev.push_back({ at, at + pn });
+                at += pn + gap2;
+                ev.push_back({ at, at + rn });
+                at += rn + gap3;
+            }
+            return ev;
+        };
+        auto verdict = [&](const std::vector<Span> & ev, long host_ns, size_t per) {
+            try {
+                train_times(ev, host_ns, per);
+                return 0;
+            } catch (const Refused &) {
+                return EXIT_REFUSED;
+            }
+        };
+        auto span_of = [](const std::vector<Span> & ev) {
+            return long(ev.back().end - ev.front().start);
+        };
+        auto good3 = train3(2000000, 5000, 300000, 8000, 1200000, 5000);
+        expect(verdict(good3, span_of(good3), 3) == 0, "a plausible split-down train is accepted");
+        auto t3 = train_times(good3, span_of(good3), 3);
+        expect(t3.joint == 51 * 2000000ull && t3.inner == 51 * 8000ull &&
+                   t3.down == 51 * (300000ull + 8000 + 1200000) && t3.gaps == 50 * 5000ull + 51 * 5000ull,
+               "the launch gap is in the down time, reported as inner, and not in the gaps");
+        expect(verdict(good3, span_of(good3), 2) == EXIT_REFUSED, "153 events are refused as a two-launch train");
+        auto marker = train3(2000000, 5000, 116, 8000, 1200000, 5000);
+        expect(verdict(marker, span_of(marker), 3) == EXIT_REFUSED, "a prefix launch recorded as a marker is refused");
+        auto short_down = train3(2000000, 5000, 100000, 8000, 300000, 5000);
+        expect(verdict(short_down, span_of(short_down), 3) == EXIT_REFUSED, "a down span under 0.5 ms is refused");
+        auto short_joint = train3(300000, 5000, 300000, 8000, 1200000, 5000);
+        expect(verdict(short_joint, span_of(short_joint), 3) == EXIT_REFUSED, "a joint kernel under 0.5 ms is refused");
+        auto gappy3 = train3(2000000, 5000, 300000, 8000, 1200000, 300000);
+        expect(verdict(gappy3, span_of(gappy3), 3) == EXIT_REFUSED, "gaps above 5% of a split-down span are refused");
+        expect(verdict(good3, span_of(good3), 4) == EXIT_REFUSED, "four launches per FFN are refused");
+    }
+    {
+        // The arm table: names are unique, a split arm declares 3 launches and a negative control is split.
+        bool unique = true, sane = true;
+        for (auto & a : ARMS) {
+            sane = sane && (a.launches == 2 || a.launches == 3) && (!a.negative_only || a.launches == 3);
+            for (auto & b : ARMS) {
+                unique = unique && (&a == &b || std::strcmp(a.name, b.name));
+            }
+        }
+        expect(unique, "arm names are unique");
+        expect(sane, "every arm declares 2 or 3 launches, and a negative control is a split one");
+        expect(find_arm("ckpt-restart").negative_only && !find_arm("ckpt").negative_only,
+               "only the restart arm is a negative control");
+        bool refused = false;
+        try {
+            refuse_negative_only({ &find_arm("joint"), &find_arm("ckpt-restart") });
+        } catch (const Refused &) {
+            refused = true;
+        }
+        expect(refused, "a negative control cannot be timed or paired as a parity arm");
+        const glimmer_down_plan plan(CK_MARK, CK_COUNT);
+        bool                    ok = plan.eligible >= CK_COUNT;
+        for (int i = 0; i < CK_COUNT; ++i) {
+            ok = ok && glimmer_down_checkpointable(CK_MARK, plan.prefix[i]) &&
+                 plan.rest[i] == (plan.prefix[i] | glimmer_down_plan::continued);
+        }
+        expect(ok, "the 32-tile checkpoint plan has enough checkpointable tiles and flags each continuation");
+    }
+    {
+        expect(median_of({ 5, 1, 3 }) == 3 && median_of({ 7 }) == 7, "median of an odd count");
+        auto g = end_gaps({ 100, 150, 220, 300 });
+        expect(g.size() == 3 && g[0] == 50 && g[1] == 70 && g[2] == 80,
+               "launch times are the differences of end times");
+        bool refused = false;
+        try {
+            end_gaps({ 100, 150, 150 });
+        } catch (const Refused &) {
+            refused = true;
+        }
+        expect(refused, "end times that do not increase are refused");
+    }
     std::printf("%s self-test (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? EXIT_REFUSED : 0;
 }
@@ -1266,7 +1632,10 @@ int usage() {
         "       replay --parity-negative F M      (build against the no-cuts library)\n"
         "       replay --time F M [--arms a,b] [--rounds n]\n"
         "       replay --all F M [--arms a,b] [--rounds n]   (parity, then timing, one load)\n"
+        "       replay --shapes F M [--rounds n]   (q, o, up, down, kv: the control against itself and the hints)\n"
         "       replay --self-test DIR\n"
+        "arms: joint, ckpt, ckpt-restart (negative control, --parity-negative only); hint2/4/6, hintj*, hintd*,\n"
+        "      ckpt2/4/6 when built with -DGLIMMER_HINTS\n"
         "exit: 0 pass, 77 fixture missing, 1 refused, 2 error, 3 mismatch, 4 negative control matched, 5 usage\n");
     return EXIT_USAGE;
 }
@@ -1290,9 +1659,9 @@ int main(int argc, char ** argv) try {
         if (i + 1 >= argc) {
             return usage();
         }
-        if (!std::strcmp(argv[i], "--arms") && mode != "--check-fixture") {
+        if (!std::strcmp(argv[i], "--arms") && mode != "--check-fixture" && mode != "--shapes") {
             arms = argv[i + 1];
-        } else if (!std::strcmp(argv[i], "--rounds") && (mode == "--time" || mode == "--all")) {
+        } else if (!std::strcmp(argv[i], "--rounds") && (mode == "--time" || mode == "--all" || mode == "--shapes")) {
             rounds = std::atoi(argv[i + 1]);
         } else {
             return usage();
@@ -1302,6 +1671,9 @@ int main(int argc, char ** argv) try {
         check_fixture(fixture, gguf, real_pins(), true);
         std::printf("PASS fixture and GGUF pins\n");
         return 0;
+    }
+    if (mode == "--shapes") {
+        return run_shapes_mode(fixture, gguf, rounds > 0 ? rounds : 3);
     }
     auto list = parse_arms(arms);
     if (mode == "--parity") {

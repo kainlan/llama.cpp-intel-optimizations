@@ -305,18 +305,49 @@ refuses any other device or driver). Each runs `--check-fixture` first.
   poison, run the train with a frequency sampler and verify again. Odd rounds run
   the arms in reverse order. It needs `GLIMMER_FREQ_DIR` (the i915/xe `gt` frequency
   directory with `max_freq`, `act_freq` and `throttle/status`). One line per round:
-  `ns` is first start to last end of the 102 ordered events, including gaps, `joint`,
-  `down` and `gap` are their sums in ns, `host` is the submit-to-wait wall time and
-  `samples`/`sum_mhz`/`flags` are the interior frequency samples. A run is refused
-  (exit 1, no PASS line, the numbers in the message) when events overlap or run out of order, any single
-  event is shorter than 0.5 ms (a marker instead of the kernel), the gaps exceed 5% of the span, or the
-  device span differs from the host span by more than 5%. Fewer than 32 samples or any wrong bit also
-  fail the run. `--self-test` feeds the arithmetic (`train_times`) the numbers of the run that was wrongly
-  accepted (joint 5942 ns for 51 kernels, 107 ms of gaps) and a plausible train.
+  `events` is the number of ordered events (102 for two launches per FFN, 153 for three), `ns` is
+  first start to last end of them, including gaps, `joint`, `down` and `gap` are sums in ns,
+  `inner` is the gap inside the down span of a checkpointed FFN (first down launch start to last
+  down end), `host` is the submit-to-wait wall time, `mhz` the mean of the interior frequency
+  samples and `samples`/`sum_mhz`/`flags` the samples themselves. A run is refused (exit 1, no PASS
+  line, the numbers in the message) when events overlap or run out of order, a joint or down span
+  is shorter than 0.5 ms (a marker instead of the kernel), a split down launch is shorter than
+  20 us, the gaps exceed 5% of the span, or the device span differs from the host span by more
+  than 5%. Fewer than 32 samples or any wrong bit also fail the run. `--self-test` feeds the
+  arithmetic (`train_times`) the numbers of the run that was wrongly accepted (joint 5942 ns for
+  51 kernels, 107 ms of gaps), a plausible two-launch train and a three-launch train.
+- `--shapes F M [--rounds n]`: the five projection shapes of the model (q 6656x4096, o 4096x6656,
+  up 6656x19968, down 19968x6656 and K/V through `glimmer_project_kv`), each as the control
+  against itself (ahead 0 must be deterministic) and, in a build with hints, against the
+  hinted kernels for 2, 4 and 6 panels. The control must be finite and mostly nonzero. The
+  time is the median of the end-time differences of 33 back-to-back launches behind a 4-launch
+  backlog; the queue must stay dry of submission (`submit*2 < backlog`). Lines `TIME` and
+  `SUMMARY` (ratio to the control) are the result.
 
 Arms are rows of `ARMS` in `replay.cpp`: a function that submits one FFN for a
-`Job` (joint or equivalent, then down into `b.down`) and returns its two events.
-`joint` is the control. A new variant adds one row; the harness, parity and timing stay.
+`Job` and returns its two or three events. `joint` is the control. A new variant adds
+one row; the harness, parity and timing stay. The other rows:
+
+- `ckpt`: the down projection in two launches. The prefix reduces K panels 0 to 19 of each
+  tile and leaves the FP32 accumulator in the output (`glimmer_down_prefix`); the rest launch
+  (`glimmer_down_rest`) continues from it. Tile tables come from `glimmer_down_plan(20, 32)`,
+  uploaded once; the rig needs at least 32 eligible slots. It must match the control bit for bit.
+- `ckpt-restart`: the negative control: the second launch starts its accumulation from zero and
+  adds the prefix afterwards, so the sum is reassociated. It runs only through
+  `--parity-negative`: down must differ (`down_wrong > 0`) while the half inputs match
+  (`half_wrong == 0`), else exit 4. `--parity`, `--time` and `--all` refuse it.
+- Under `-DGLIMMER_HINTS` (build the library **and** `replay` with the flag; `replay` has no hint
+  arms otherwise): `hint2/4/6` (joint and down hinted), `hintj2/4/6` (joint only),
+  `hintd2/4/6` (down only) and `ckpt2/4/6` (checkpointed down with hints).
+
+Never run these on a card without the lead's GPU protocol. No hint or checkpoint arm has run on a
+device yet, so their bits and times are unmeasured.
+
+`check-isa.py --checkpoint` (add `--hints` for a hinted library) audits the checkpoint kernels
+(and the hinted K/V ones) against the control: no send kind the control does not issue, no
+declared scratch buffer, so a register spill in a split kernel is refused. The pinned five device
+text hashes stay the control.
+
 ## Optional node trace and warm repeats (section 71)
 
 Apply `trace.patch` after `graph.patch` in the same disposable checkout, for a

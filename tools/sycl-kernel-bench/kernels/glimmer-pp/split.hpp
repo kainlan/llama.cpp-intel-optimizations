@@ -30,3 +30,40 @@ constexpr int glimmer_split(int K, int N, int row, int col) {
     const int offset  = wave * span - reverse * length;
     return wave > 0 && wave < 32 && offset > 0 && offset < length - 1 ? K - 32 * offset : K;
 }
+
+// Checkpointed FFN down projection (K 19968, N 6656): 104 tiles of 64 columns, each with two 256-row halves
+// that can be cut at a different K32. A tile may stop after `mark` K256 panels and continue only if both of
+// its halves are cut after that panel, so the saved accumulator is a prefix of the original DPAS chain.
+constexpr bool glimmer_down_checkpointable(int mark, int tile) {
+    return glimmer_split(19968, 6656, 0, tile * 64) > mark * 256 &&
+           glimmer_split(19968, 6656, 256, tile * 64) > mark * 256;
+}
+
+// `prefix` lists the tiles of the first launch (the first `count` checkpointable tiles, ascending). `rest` is the
+// second launch: those tiles again, each flagged as a continuation, then every other tile as a whole tile.
+struct glimmer_down_plan {
+    static constexpr int tiles         = 6656 / 64;
+    static constexpr int continued     = 1 << 16;
+    int                  prefix[tiles] = {}, rest[tiles] = {};
+    int                  eligible = 0, count = 0, mark = 0;
+
+    constexpr glimmer_down_plan(int mark_, int count_) : count(count_), mark(mark_) {
+        bool taken[tiles] = {};
+        for (int tile = 0; tile < tiles; ++tile) {
+            eligible += glimmer_down_checkpointable(mark, tile);
+        }
+        int n = 0;
+        for (int tile = 0; tile < tiles && n < count; ++tile) {
+            if (glimmer_down_checkpointable(mark, tile)) {
+                prefix[n]   = tile;
+                rest[n++]   = tile | continued;
+                taken[tile] = true;
+            }
+        }
+        for (int tile = 0; tile < tiles; ++tile) {
+            if (!taken[tile]) {
+                rest[n++] = tile;
+            }
+        }
+    }
+};
