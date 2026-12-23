@@ -1157,7 +1157,7 @@ static const char * ggml_sycl_fattn_operand_stage_src(ggml_backend_sycl_context:
 //   "[SYCL] fattn: mask staged"  the op copied its mask to the device
 //   "[SYCL] fattn: mask reused"  the op reused the copy an earlier op of the same graph_compute made
 //   "[SYCL] fattn: causal tile verdict"  the mask was read and judged (causal=1: tiles are allowed)
-// and the oneDNN route prints "tiled=1 tiles=4 rows=128" on its DIRECT line when it ran the op as tiles.
+// and the oneDNN route ends its DIRECT line with "chunks=4 rows=128 tail=128 tiled=1" when it ran the op as tiles.
 static std::atomic<uint64_t> g_fattn_mask_staged{ 0 };
 static std::atomic<uint64_t> g_fattn_mask_reused{ 0 };
 
@@ -1221,8 +1221,9 @@ static const char * ggml_sycl_fattn_mask_stage_once(ggml_backend_sycl_context & 
 }
 
 // Returns the row-tile size the oneDNN route may run this op with, each tile against its own K/V prefix, or 0 to
-// decline. The decision reads the mask: it must be host-readable, f16, 512 x 512 and equal bit for bit to the start-0
-// causal mask (fattn-causal-tile.hpp), so a tile of rows [t0, t1) attends the columns [0, t1) only. A mask that cannot
+// decline. The head dimension of Q and V must be the measured one (fattn-causal-tile.hpp). The decision reads the mask:
+// it must be host-readable, f16, 512 x 512 and equal bit for bit to the start-0 causal mask (fattn-causal-tile.hpp),
+// so a tile of rows [t0, t1) attends the columns [0, t1) only. A mask that cannot
 // be read (device-resident) declines: the proof is never assumed. The verdict is kept per mask tensor and
 // graph_compute_seq in the stage, never across computes, and nothing is written here. A recording declines.
 static int ggml_sycl_fattn_causal_tile_rows(ggml_backend_sycl_context & ctx, const ggml_tensor * dst, int device) {
@@ -1231,8 +1232,10 @@ static int ggml_sycl_fattn_causal_tile_rows(ggml_backend_sycl_context & ctx, con
     }
     const ggml_tensor * Q    = dst->src[0];
     const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
-    if (!mask || dst->src[4] || Q->ne[1] != ggml_sycl::FATTN_CAUSAL_ROWS || Q->ne[3] != 1 ||
+    if (!mask || dst->src[4] || !ggml_sycl::fattn_causal_head_dim_ok(Q->ne[0]) ||
+        !ggml_sycl::fattn_causal_head_dim_ok(V->ne[0]) || Q->ne[1] != ggml_sycl::FATTN_CAUSAL_ROWS || Q->ne[3] != 1 ||
         K->ne[1] != ggml_sycl::FATTN_CAUSAL_N_KV || K->ne[3] != 1 ||
         !ggml_sycl::fattn_causal_mask_layout_ok(mask->type == GGML_TYPE_F16, mask->ne[0], mask->ne[1], mask->ne[2],
                                                 mask->ne[3], mask->nb[0], mask->nb[1])) {
@@ -1285,14 +1288,14 @@ static ggml_backend_sycl_context * ggml_sycl_test_fattn_context(ggml_backend_t b
     return backend ? static_cast<ggml_backend_sycl_context *>(backend->context) : nullptr;
 }
 
-// The handles of the five operand-staging slots, in the order the ids and owners hooks report them.
-static std::array<const ggml_sycl::mem_handle *, 5> ggml_sycl_test_fattn_operand_stage_owner_ptrs(
+// The handles of the six operand-staging slots, in the order the ids and owners hooks report them.
+static std::array<const ggml_sycl::mem_handle *, 6> ggml_sycl_test_fattn_operand_stage_owner_ptrs(
     const ggml_backend_sycl_context::fattn_operand_stage & stage) {
-    return { &stage.sinks.owner, &stage.mask.owner, &stage.rel_table.owner, &stage.rel_q_pos.owner,
-             &stage.rel_kv_pos.owner };
+    return { &stage.sinks.owner,     &stage.mask.owner,      &stage.mask_alt.owner,
+             &stage.rel_table.owner, &stage.rel_q_pos.owner, &stage.rel_kv_pos.owner };
 }
 
-static size_t ggml_sycl_test_fattn_owner_ids(const std::array<const ggml_sycl::mem_handle *, 5> & owners,
+static size_t ggml_sycl_test_fattn_owner_ids(const std::array<const ggml_sycl::mem_handle *, 6> & owners,
                                              uint64_t *                                           ids,
                                              size_t                                               capacity) {
     size_t n = 0;
@@ -1319,6 +1322,7 @@ extern "C" bool ggml_sycl_test_fattn_operand_stage_touch(ggml_backend_t backend,
     sycl::queue * target = stream ? stream : ctx->stream();
     return ggml_sycl_fattn_operand_stage_reserve(stage, stage.sinks, bytes, target) &&
            ggml_sycl_fattn_operand_stage_reserve(stage, stage.mask, bytes, target) &&
+           ggml_sycl_fattn_operand_stage_reserve(stage, stage.mask_alt, bytes, target) &&
            ggml_sycl_fattn_operand_stage_reserve(stage, stage.rel_table, bytes, target) &&
            ggml_sycl_fattn_operand_stage_reserve(stage, stage.rel_q_pos, bytes, target) &&
            ggml_sycl_fattn_operand_stage_reserve(stage, stage.rel_kv_pos, bytes, target);
@@ -4023,6 +4027,10 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
     const char *  graph_mask = graph_input_device_ptr(mask);
     auto &        operand_stage = ctx.fattn_buffers.operand_stage;
     const char * once_mask = graph_mask ? nullptr : ggml_sycl_fattn_mask_stage_once(ctx, mask, device, stream_ptr);
+    if (mask && !graph_mask && !once_mask) {
+        // The fallback below writes the first mask slot, which mask_reuse[0] names: a later op must not reuse it.
+        operand_stage.mask_reuse[0] = {};
+    }
     params.mask =
         graph_mask ? graph_mask :
         once_mask  ? once_mask :
