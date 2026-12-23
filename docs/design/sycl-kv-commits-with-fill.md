@@ -284,9 +284,10 @@ each other on the same input, and the generated tokens are identical. How it is 
 
 - Prompt attention is outside that spread and stays on the CPU. A device copy of the KV is therefore filled after the
   prompt, not by it.
-- The ruling covers the attention output. K and V writes, the top-k picks and the mask must stay bit-exact. The
-  indexer score is not covered: it drifts on the GPU and the CPU paths agree on it exactly, so the score stays on
-  the CPU unless the owner extends the ruling.
+- The ruling covers the attention output. K and V writes, the top-k picks and the mask must stay bit-exact against
+  today's model. In the model the indexer score, the top-k and the mask already run on the GPU
+  ([decode edges](../backend/data/qwen4-decode-edges.md), copies 9 and 11); only the fixture's reference path runs them
+  on the CPU. They stay where they run today, so the ruling changes nothing for them.
 - The fixture keeps its strict table, so it still prints NO-GO for decode. Read the decode row against this ruling.
 - Synthetic inputs do not admit anything. A shadow run in the real model still has to show both conditions, and the
   net gain must still pass the 10 percent bar above. No default changes.
