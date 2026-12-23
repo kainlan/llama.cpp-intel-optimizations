@@ -216,8 +216,8 @@ class mirror {
     int disabled_check = MIRROR_CLASS_BIND;  // RED capture only: the one check the preflight skips
 
     mirror_answer preflight(const mirror_step & step) {
-        const size_t cap_bytes = slots_.cap("kv_mirror", layer_);
-        const size_t cap_cells = cap_bytes / row_;
+        const size_t cap_bytes      = slots_.cap("kv_mirror", layer_);
+        const size_t cap_cells      = cap_bytes / row_;
         bool         write_past_cap = false;
         for (size_t cell : step.device_writes) {
             write_past_cap = write_past_cap || cell >= cap_cells;

@@ -3635,6 +3635,45 @@ static int case_mirror_b_padded_read() {
     return 0;
 }
 
+// C: a step built in host form rewrites a slot below the frontier, as the indexer re-pool step does.
+static int case_mirror_c_repool() {
+    using namespace mirror_fixture;
+    fixture f;
+    CHECK(f.ready, "the fixture fills its mirror");
+    if (int rc = binds(f, step_at(5, CAP, 20))) {
+        return rc;
+    }
+    if (int rc = binds(f, step_at(5, CAP, 30))) {
+        return rc;
+    }
+    f.m->run_host(step_at(2, CAP, 40));
+    CHECK(!f.m->mirror_current(), "the host-form step left the mirror behind");
+    if (int rc = refuses(f, step_at(6, CAP, 50), kv_loan_test::MIRROR_CLASS_C_REPOOL)) {
+        return rc;
+    }
+    CHECK(f.m->refill(), "a refill brings the mirror back");
+    if (int rc = binds(f, step_at(6, CAP, 50))) {
+        return rc;
+    }
+    case_figure("refused after a host-form rewrite, binds after a refill");
+    return 0;
+}
+
+// D: a write at the first cell past the cap, with a read extent that is still below it.
+static int case_mirror_d_cross_chunk() {
+    using namespace mirror_fixture;
+    fixture f;
+    CHECK(f.ready, "the fixture fills its mirror");
+    if (int rc = refuses(f, step_at(CAP, CAP, 20), kv_loan_test::MIRROR_CLASS_D_CROSS_CHUNK)) {
+        return rc;
+    }
+    if (int rc = binds(f, step_at(CAP - 1, CAP, 20))) {
+        return rc;
+    }
+    case_figure("write at cell %zu refused, cell %zu binds", CAP, CAP - 1);
+    return 0;
+}
+
 // Runs a case unless KRT_ONLY names another one (a RED capture runs one case alone).
 static int run_case(const char * name, int (*fn)()) {
     const char * only = std::getenv("KRT_ONLY");
@@ -4650,6 +4689,12 @@ int main() {
         return rc;
     }
     if (int rc = run_case("mirror_b_padded_read", case_mirror_b_padded_read)) {
+        return rc;
+    }
+    if (int rc = run_case("mirror_c_repool", case_mirror_c_repool)) {
+        return rc;
+    }
+    if (int rc = run_case("mirror_d_cross_chunk", case_mirror_d_cross_chunk)) {
         return rc;
     }
     if (int rc = run_case("t31b_host_room_refusal_device", case_t31b_host_room_refusal_device)) {
