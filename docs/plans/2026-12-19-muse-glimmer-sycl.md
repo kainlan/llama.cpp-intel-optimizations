@@ -2666,3 +2666,113 @@ unary kernel (`element_wise.cpp`, `ggml_sycl_op_unary`) derives four 64-bit indi
 per element, also for contiguous tensors. Norm, residual and cast fusion can save
 up to about 8 ms, the gate path about 7.5 ms, Q norm, rope and permute about 3.5 ms
 and mask staging about 1 ms. These are streaming estimates, not measured savings.
+
+### 72. Whole-prompt screen of the exact candidates (5q69, B70 Q4)
+
+Question: do the exact candidates reach 173.153 ms for the 512-token prompt?
+Answer: no. The numbers below come from the logs named in each row. The
+copied lines are in [the screen inputs](2026-12-22-glimmer-b70-screen-inputs.txt).
+The warm trace is [the warm profile](2026-12-22-glimmer-b70-warm-profile.txt).
+The ledger is `python3 -B scripts/glimmer-roofline.py --screen`. Its gate is
+`--self-test`, which refuses a section 69 interval as a warm part, padded work,
+a ledger without head, tail, transfers or host, overlapping rows, first and
+settled in one sum, and any total between 173.000 and 173.154 as a pass.
+
+**What the five units measured.** All guards VALID, rc 0, no kernel faults.
+Negative results are in the table.
+
+| Unit | Change | Exact | Per kernel | Whole prompt, first / settled | Result |
+|---|---|---|---|---|---|
+| fvwu | Replay of the 51 dependent FFNs | 51 of 51, no-cuts control differs (165603 half, 166942286 down) | 179.996 ms span, one round | not in the model | A vehicle, not a saving. The first timing was a marker, not the kernel, and was rejected. |
+| f04t | Contiguous unary fast path (sigmoid) | 748 cases, 0 failed | 458.1 to 45.0 us isolated | 5.86 ms faster, one repeat per run, first clock only, other build | In the base since f04t. The model trace shows 138 us per sigmoid, not 458: not explained. |
+| 9io2 | Fused norm with residual and cast | 10 operand sets and 2 in-place forms | 158.1 to 101.2 us per site, 101 sites = 5.79 ms | 5.92 / 7.10 ms faster | Gain seen in the prompt. |
+| cue2 | 128-row attention tiles | 6 operand sets, start 0 only | 166.8 to 115.3 us per layer = 2.68 ms | 2.42 / 3.24 ms faster | 32 and 64 rows and K bounding change bits or add nothing. Start 528, 1040 and local 4096 stay declined. |
+| cue2 | Mask staged once | exact | 10045.7 to 8689.4 us = 1.36 ms | 0.43 / 1.87 ms faster | Small. |
+| p1vl | Hint and checkpoint arms in the FFNs | 14 of 14 arms, restart control differs | hint6 +0.75 ms, ckpt4 +4.18 ms against 179.02 ms | not in the model | Slower in 4 of 4 rounds. The control stays best: 0 ms. |
+| p1vl | 6-panel hint, other shapes | all bits equal | q 244.9 to 227.2 us (ratio 0.928, faster in 3 of 3 rounds) | not in the model | o, kv, up and down: no gain. Q hint is conditional. |
+
+All three hooks together in the model: 267.70 to 258.63 ms first, 285.13 to
+274.98 ms settled. That is 9.06 and 10.15 ms. The three hooks alone sum to
+8.77 and 12.20 ms, so they are not additive on the settled clock. Only the
+joint figure is a credit. The per-kernel savings above are the same work seen
+earlier, never a second credit.
+
+**Direct whole prompt (measured, in the model, complete).** Two runs per arm,
+five repeats each. The first repeat runs on a cool card. Repeats 3 to 5 are
+settled. The two clocks are never mixed in one sum.
+
+| Arm | First, ms | Settled, ms |
+|---|---:|---:|
+| base | 267.70 | 285.13 |
+| tiles | 265.28 | 281.90 |
+| norm | 261.78 | 278.03 |
+| mask once | 267.26 | 283.26 |
+| all three | 258.63 | 274.98 |
+| over 173.153 (all three) | **85.48** | **101.83** |
+
+**Ledger, settled clock, model vehicle.** Measured in the warm trace
+(`warm2`, with the event marks in place, before f04t and the three hooks).
+The rows add up to the host wall of that batch, 283.11 ms.
+
+| Part | Kind | ms | Source |
+|---|---|---:|---|
+| J, joint gate and up (51) | measured | 116.46 | warm trace |
+| D, down (51) | measured | 69.41 | warm trace |
+| Q and gate (103) | measured | 25.04 | warm trace |
+| K and V (104) | measured | 2.64 | warm trace |
+| O (51) | measured | 15.09 | warm trace |
+| Folds (104) | measured | 0.35 | warm trace |
+| Gap Q to O (attention, norms, gate, mask) | measured | 31.41 | warm trace |
+| Gap O to J | measured | 8.50 | warm trace |
+| Gap D to Q | measured | 8.65 | warm trace |
+| Five small gaps | measured | 0.31 | warm trace |
+| Head, before the first projection | measured | 0.31 | warm trace |
+| Tail, last event to graph end | measured | 2.71 | warm trace |
+| Host, wall minus device end | measured | 2.24 | warm trace, PP_HOST 2.22 |
+| Transfers | **unknown** | none | not timed apart |
+| **Measured total** | | **283.11** | over by 109.96 |
+| Event marks, 1607 x 3.02 us | conditional | -4.85 | section 71 |
+| Three hooks in the model | conditional | -10.15 | bench arms, other vehicle |
+| Q hint, 103 launches | conditional | -1.35 | time-shapes.log, replay |
+| **With the conditional credits** | | **266.76** | over by 93.61 |
+
+The first clock has no component profile. Every part is unknown there, so
+that ledger decides nothing. Its verdict is the direct row above.
+
+**Verdict.** The target is not met, by a wide margin.
+1. In the model with all exact hooks: 85.48 ms over on the first clock and
+   101.83 ms over on the settled clock.
+2. The FFN replay alone is over. Its best arm, the joint control, takes 179.02
+   ms for 51 FFNs (joint 109.23, down 69.62, 2231 MHz). That is 5.87 ms above
+   the budget before any projection of Q, O or K and V (43.18 ms in the replay
+   shapes), attention, norm or host work. In the model the same 51 FFNs take
+   185.87 ms, 12.72 ms above.
+3. **The largest measured interval is J**, 116.46 ms in the model and 109.23 ms
+   in the replay. Then D with 69.41 ms, then the attention gap Q to O with
+   31.41 ms.
+4. No exact candidate removes more than a few milliseconds. All three hooks
+   together take 10.15 ms, the Q hint saves 1.35 ms if it carries over.
+
+ur0k still integrates every variant that is exact and faster: 128-row tiles,
+mask once, the fused norm and the 6-panel Q hint. It does not integrate the
+FFN hint or checkpoint arms: both are slower. This section moves no number
+into a pass.
+
+**Vehicles.** The replay (settled clock, FFNs back to back, no other work) and
+the model are different vehicles. The model's J is 7.23 ms longer than the
+replay's for the same 51 FFNs. D agrees within 0.21 ms. Replay figures are
+used only for the lower bound and the Q hint. The ledger total uses model
+rows only.
+
+**Still unknown.**
+- Time of the transfers (token, mask and logits copies) apart from head, tail,
+  gaps and host.
+- Component times on the first clock.
+- Why J is 7.23 ms slower in the model than in the replay. The trace has no
+  clock samples.
+- 8.22 ms between the ledger with all credits (266.76) and the direct bench
+  (274.98). The direct figure is the larger one, so the credits are not too
+  small. Applying the f04t gain on top (5.86 ms, first clock, other build) is
+  refused as a mix of clocks and would widen the gap to 14.08 ms.
+- Whether the Q hint saves anything in the model, and whether the marks cost
+  exactly 3.02 us each (the spread is about 0.5 ms per batch).
