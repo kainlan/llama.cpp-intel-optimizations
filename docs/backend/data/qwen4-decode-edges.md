@@ -7,7 +7,31 @@ overhead included, never a saving). **code** is read at the file and line given,
 times). **host** is `tests/test-qwen4-kpool.cpp` `check_edge_census`, the real scheduler with stand-in backends, which
 counts copies and splits and runs no kernel. **inferred** is reasoning no run has checked.
 
-## Price of one edge
+## Device result: an edge costs about 16 us, not 60 to 96 (2026-12-23)
+
+P5 ran on the B70 at `87f6604b57`, 128 predictions, one load per arm, new arm first, on a quiet host. Logits are
+byte-identical to the accepted run with graph replay on, and to the plain replay-off run with it off (128 of 128 rows
+each). The pin acts: the waits counted under `B8` fall from 192 to 132 a step. Their total time does not: 6.43 against
+6.47 ms. The step gets 0.48 ms shorter (paired median, 65% of 127 steps), 1.6% over the 127 steps.
+
+| arm, replay on | median step ms (steps 30 to 125) | `B8` waits | `B8` ms |
+| --- | ---: | ---: | ---: |
+| default, `31dae81e77` | 36.59 | 192 | 6.39 |
+| default, `6b47c83032` | 36.04 | 192 | 6.45 |
+| default, `87f6604b57` | 34.90 | 192 | 6.47 |
+| packing, `31dae81e77` | 34.26 | 132 | 6.40 |
+| P5, `87f6604b57` | 34.32 | 132 | 6.43 |
+
+The default alone moves by 1.7 ms between loads, so the 2.42 ms that one pair gave to packing was mostly the slow
+default load beside it. Packing and P5 end at the same step time. The quiet pair gives 0.48/30 = 16 us an edge, and even
+that is one pair. **Every ceiling below was computed with 60 to 96 us and is about five times too high.**
+
+Decisions (`llama.cpp-h2gj`): P5 stays as an opt-in and replaces packing. P1 (20 edges, about 0.3 ms, 31 MB more host
+compute buffer at a 512-token micro-batch) and P2 (23 exposed edges, about 0.4 ms, not bit exact) are not admitted, and
+neither are P3, P4 and P7. P1 is written but not built (branch `q4r-gbfv`, `1880c12fcf`). Data:
+`qwen4-b70-kpool-cpu-87f6604b57.tsv`.
+
+## Price of one edge (superseded by the result above)
 
 Packing the k-pool views removed about 30 of 132 copies a step. It saved 2.42 ms a step with graph replay on and 1.79 ms
 with it off (**measured**). That is 60 to 96 us per edge (1.79/30 to 2.88/30), whatever the bytes: the archive shows
