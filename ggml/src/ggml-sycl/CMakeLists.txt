@@ -239,6 +239,16 @@ if (BUILD_TESTING)
     add_test(NAME sycl-fusion-alias COMMAND test-sycl-fusion-alias)
     set_tests_properties(sycl-fusion-alias PROPERTIES LABELS "sycl;fusion;host")
 
+    # The Q4_K prompt projections' cut map and K/V leaf coverage (q4-prompt-split.hpp, llama.cpp-3m0d): a header with no
+    # dependency, so host-only.
+    add_executable(test-sycl-q4-prompt-split
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-q4-prompt-split.cpp)
+    target_include_directories(test-sycl-q4-prompt-split PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    set_target_properties(test-sycl-q4-prompt-split PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME test-sycl-q4-prompt-split COMMAND test-sycl-q4-prompt-split)
+    set_tests_properties(test-sycl-q4-prompt-split PROPERTIES LABELS "sycl;fusion;host")
+
     # The FILE_MAPPED tier's raw file-mapping primitives (llama.cpp-5efe C2). file-mapping.cpp includes no SYCL
     # header, so this target links it alone: no device, no model, no ggml. The test needs POSIX (mmap, /proc/self/maps),
     # so it is Linux-only; the stub the other platforms get is run by test-sycl-file-mapping-unsupported below.
@@ -1229,6 +1239,11 @@ if (GGML_SYCL_ASAN_PARTIAL)
         PROPERTIES COMPILE_OPTIONS "-fsanitize=address;-fno-omit-frame-pointer")
     target_link_options(ggml-sycl PRIVATE "-fsanitize=address")
 endif()
+
+# The Glimmer Q4_K prompt projections (q4-prompt.cpp) must match the deterministic oneDNN result bit for bit, so the
+# translation unit is compiled with -fp-model=precise; icpx defaults to fast, which contracts and reassociates.
+# No other file in this target changes its flags.
+set_source_files_properties(q4-prompt.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 
 if (WIN32)
     # To generate a Visual Studio solution, using Intel C++ Compiler for ggml-sycl is mandatory
@@ -6730,6 +6745,39 @@ set_tests_properties(test-moe-pp-batched-dequant-nvfp4-f16 PROPERTIES
     SKIP_RETURN_CODE 77
     RUN_SERIAL TRUE
     ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_MOE_PP_WOQ_NVFP4=0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 600
+)
+
+# The Q4_K prompt projection kernels on the B70 (llama.cpp-3m0d): the five 512-row shapes against deterministic oneDNN in
+# bits, against a host reference in tolerance, and an uncut control that must differ in bits. It allocates device
+# buffers through the unified cache and loads a weight the size of a model layer, so it carries the model label, which
+# keeps it out of the unattended ctest sweep. Pinned to the B70; a run with no G31 exits 77.
+add_executable(test-sycl-q4-prompt-device
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-q4-prompt-device.cpp
+)
+target_include_directories(test-sycl-q4-prompt-device PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-sycl-q4-prompt-device PRIVATE "-fsycl" "-Wno-narrowing")
+target_link_options(test-sycl-q4-prompt-device PRIVATE "-fsycl")
+target_link_libraries(test-sycl-q4-prompt-device PRIVATE ggml-base ggml ggml-cpu ggml-sycl)
+if (GGML_SYCL_DNNL)
+    target_compile_definitions(test-sycl-q4-prompt-device PRIVATE GGML_SYCL_DNNL=1)
+    target_link_libraries(test-sycl-q4-prompt-device PRIVATE DNNL::dnnl)
+endif()
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-q4-prompt-device PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+set_target_properties(test-sycl-q4-prompt-device PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME test-sycl-q4-prompt-device COMMAND test-sycl-q4-prompt-device)
+set_tests_properties(test-sycl-q4-prompt-device PROPERTIES
+    LABELS "sycl;fusion;device;B70;model"
+    SKIP_RETURN_CODE 77
+    RUN_SERIAL TRUE
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
     TIMEOUT 600
 )
 endif() # static SYCL backend fixture
