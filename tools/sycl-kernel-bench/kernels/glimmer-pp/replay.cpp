@@ -1633,8 +1633,9 @@ HostView make_view(sycl::queue & q, const i8::act & a, int k, const Grid & sampl
     return v;
 }
 
-// Gate and up of layer `l` on the real operands: SwiGLU half against the host reference.
-bool check_joint(Rig & rig, Work & w, size_t l) {
+// Gate and up of layer `l` on the real operands: SwiGLU half against the host reference. `exact` is the kernel under
+// test; the wrong-scale control is always the narrow kernel with its one wrong scale.
+bool check_joint(Rig & rig, Work & w, size_t l, int exact, const char * what) {
     sycl::queue & q  = rig.q;
     Job &         j  = rig.jobs[l];
     const int     K  = int(WIDTH);
@@ -1646,7 +1647,7 @@ bool check_joint(Rig & rig, Work & w, size_t l) {
     const HostView hv      = make_view(q, w.a1, K, samples, j.wg, j.wu);
 
     std::vector<std::vector<H>> mids;
-    for (int mode : { int(i8::MODE_FULL), int(i8::MODE_NEG) }) {
+    for (int mode : { exact, int(i8::MODE_NEG) }) {
         q.memset(w.mid - GUARD, 0xff, (N + 2 * GUARD) * 2).wait_and_throw();
         i8::joint(q, mode, j.wg, j.wu, w.a1, as_half(w.mid)).wait_and_throw();
         mids.push_back(fetch_guarded<H>(q, "isolated joint output", w.mid, N));
@@ -1684,12 +1685,12 @@ bool check_joint(Rig & rig, Work & w, size_t l) {
 
     Verdict v;
     judge(samples, pred, full, neg, v);
-    return report_verdict("joint", l, v);
+    return report_verdict(what, l, v);
 }
 
 // The down projection of layer `l` on the control's captured SwiGLU (so only the down kernel is under test),
 // against the host reference and against the control's captured output.
-bool check_down(Rig & rig, Work & w, size_t l) {
+bool check_down(Rig & rig, Work & w, size_t l, int exact, const char * what) {
     sycl::queue & q  = rig.q;
     Job &         j  = rig.jobs[l];
     const int     K  = int(FFN);
@@ -1701,7 +1702,7 @@ bool check_down(Rig & rig, Work & w, size_t l) {
     const HostView hv      = make_view(q, w.a2, K, samples, j.wd, nullptr);
 
     std::vector<std::vector<float>> outs;
-    for (int mode : { int(i8::MODE_FULL), int(i8::MODE_NEG) }) {
+    for (int mode : { exact, int(i8::MODE_NEG) }) {
         q.memset(w.out - GUARD, 0xff, (A + 2 * GUARD) * 4).wait_and_throw();
         i8::down(q, mode, j.wd, w.a2, w.out).wait_and_throw();
         outs.push_back(fetch_guarded<float>(q, "isolated down output", w.out, A));
@@ -1734,7 +1735,7 @@ bool check_down(Rig & rig, Work & w, size_t l) {
 
     Verdict v;
     judge(samples, pred, full, neg, v);
-    const bool ok = report_verdict("down", l, v);
+    const bool ok = report_verdict(what, l, v);
 
     const float * want = rig.expected.down.data() + l * A;
 
@@ -1746,9 +1747,9 @@ bool check_down(Rig & rig, Work & w, size_t l) {
     };
     const Diff d = compare_vectors(A, got, ref);
     std::printf(
-        "INFO down on the captured SwiGLU, layer=%zu: relative L2 %.3e max |diff| %.3e rms(control) %.3e "
+        "INFO %s on the captured SwiGLU, layer=%zu: relative L2 %.3e max |diff| %.3e rms(control) %.3e "
         "nonfinite=%zu\n",
-        l, d.rel_l2, d.max_abs, d.rms_ref, d.nonfinite);
+        what, l, d.rel_l2, d.max_abs, d.rms_ref, d.nonfinite);
     return ok && d.nonfinite == 0 && d.rel_l2 < I8_SANITY_DOWN;
 }
 
@@ -1904,10 +1905,18 @@ int run_int8_mode(const std::string & fixture, const std::string & gguf, int rou
     }
     // 3. The kernels against the host reference, with the wrong-scale control.
     for (size_t l : I8_CHECKED) {
-        const bool j = check_joint(rig, work, l);
-        const bool d = check_down(rig, work, l);
-        if (!j || !d) {
-            fail(EXIT_MISMATCH);
+        for (const int exact :
+             { int(i8::MODE_FULL), int(i8::MODE_FULL_EARLY), int(i8::MODE_FULL_32R), int(i8::MODE_FULL_32R_EARLY) }) {
+            const char *      tag = exact == i8::MODE_FULL       ? "" :
+                                    exact == i8::MODE_FULL_EARLY ? " early" :
+                                    exact == i8::MODE_FULL_32R   ? " 32r" :
+                                                                   " 32r-early";
+            const std::string jw = std::string("joint") + tag, dw = std::string("down") + tag;
+            const bool        j = check_joint(rig, work, l, exact, jw.c_str());
+            const bool        d = check_down(rig, work, l, exact, dw.c_str());
+            if (!j || !d) {
+                fail(EXIT_MISMATCH);
+            }
         }
     }
 
@@ -1917,13 +1926,48 @@ int run_int8_mode(const std::string & fixture, const std::string & gguf, int rou
         int          mode;  // -1: the control
     };
 
-    const Row rows[] = {
-        { "joint",     -1            },
-        { "int8",      i8::MODE_FULL },
-        { "int8-feed", i8::MODE_FEED },
-        { "int8-reg",  i8::MODE_REG  }
+    const Row all_rows[] = {
+        { "joint",               -1                      },
+        { "int8",                i8::MODE_FULL           },
+        { "int8-feed",           i8::MODE_FEED           },
+        { "int8-reg",            i8::MODE_REG            },
+        { "int8-feed-nobar",     i8::MODE_FEED_NOBAR     },
+        { "int8-feed-32r",       i8::MODE_FEED_32R       },
+        { "int8-feed-32r-nobar", i8::MODE_FEED_32R_NOBAR },
+        { "int8-feed-256",       i8::MODE_FEED_256       },
+        { "int8-noload",         i8::MODE_FULL_NOLOAD    },
+        { "int8-noexp",          i8::MODE_FULL_NOEXP     },
+        { "int8-nostage",        i8::MODE_FULL_NOSTAGE   },
+        { "int8-early",          i8::MODE_FULL_EARLY     },
+        { "int8-32r",            i8::MODE_FULL_32R       },
+        { "int8-32r-early",      i8::MODE_FULL_32R_EARLY },
     };
-    constexpr size_t N_ROWS = sizeof(rows) / sizeof(rows[0]);
+    // GLIMMER_I8_ARMS=name,name,... times only those arms (the control and the full kernel are always in); the default
+    // is every arm.
+    std::vector<Row> rows;
+    {
+        const char *      env  = std::getenv("GLIMMER_I8_ARMS");
+        const std::string want = env ? std::string(",") + env + "," : std::string();
+        for (const Row & row : all_rows) {
+            if (!env || row.mode == -1 || row.mode == i8::MODE_FULL ||
+                want.find(std::string(",") + row.name + ",") != std::string::npos) {
+                rows.push_back(row);
+            }
+        }
+        if (env) {
+            for (const char * e = env; *e;) {
+                const char *      c     = std::strchr(e, ',');
+                const std::string name  = c ? std::string(e, c) : std::string(e);
+                bool              known = false;
+                for (const Row & row : all_rows) {
+                    known = known || name == row.name;
+                }
+                must(known, ("GLIMMER_I8_ARMS names an unknown arm: " + name).c_str());
+                e = c ? c + 1 : e + name.size();
+            }
+        }
+    }
+    const size_t N_ROWS = rows.size();
     for (int r = 0; r < rounds; ++r) {
         for (size_t i = 0; i < N_ROWS; ++i) {
             const Row & row = rows[r % 2 ? N_ROWS - 1 - i : i];
@@ -1941,7 +1985,7 @@ int run_int8_mode(const std::string & fixture, const std::string & gguf, int rou
             double h = 0, d = 0;
             size_t nf = 0;
             bool   ok = true;
-            if (row.mode == i8::MODE_FULL) {
+            if (row.mode >= 0 && i8::mode_exact(row.mode)) {
                 ok = diff_train(rig, row.name, h, d, nf);
                 if (!ok) {
                     fail(EXIT_MISMATCH);

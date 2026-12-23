@@ -3033,7 +3033,7 @@ true largest weight of each block; the bound from the group ends is a little coa
 *Order of work.* The same two questions as in §75: the answers with rounded weights added to the rounded activations
 (fake quantization, no kernel), and the isolated train against the exact control, screen 110 ms.
 
-### 78. Int8 chain kernels for section 77 (kmr2, built, not yet run on the device)
+### 78. Int8 chain kernels for section 77 (kmr2, built; round 3 not yet run on the device)
 
 The kernels of section 77 are in `tools/sycl-kernel-bench/kernels/glimmer-pp/int8-ffn.cpp`: eight chained int8 dpas per
 K256 block, one conversion and one scaled add, no minimum term, the Q4_K block expanded to int8 with one scale from the
@@ -3052,19 +3052,29 @@ chain-result read. Host checks: worst `|n * d_w - w|` 0.5311 steps (rule 0.55) o
 real blocks of layers 0, 25 and 50; the dot against ggml's Q4_K x Q8_K 0.546 of its tolerance; the emulation 0.090 of
 its bound; the wrong-scale control caught in 391 of 400 trials.
 
-Instruction table of the hot loop (two K256 blocks, 64 dpas in every row), written before the lead measures:
+Round 2 measured 158.6 to 171.7 ms (2202 to 2238 cycles per hot loop in the lead's unit, floor 1024); the prediction
+above, 130 to 140 ms from a slope of 0.19 ms per hot-loop ALU instruction, was wrong a second time. The slope was a
+line through two points and the round 2 kernel moved off it: two different expansion codes (585 and 621 static ALU)
+cost the same cycles. The measured points, in cycles per hot loop (ms for the 51 FFNs): exact joint 2352 to 2362
+(178.9 to 180.1), int8 round 1 2193 to 2229, int8 round 2 2202 to 2238, `int8-feed` 1609 to 1620 (114.0 to 129.8),
+`int8-reg` 1155 (93.8 to 99.9). The expansion ALU is not what limits the loop. Two gaps: about 455 cycles between
+feed and reg (shared-memory reads and barriers) and about 610 between full and feed (the producer side: stage code,
+weight and header loads). The slope model is retired.
 
-| variant | static ALU | dynamic ALU (fewest to most) | send | sync |
-|---|---|---|---|---|
-| round 1 full | 585 | 585 | 70 | 51 |
-| round 2 full, joint / down | 621 / 589 | 274 to 484 | 88 | 46 to 47 |
-| `int8-feed` (new arm) | 259 | 259 | 50 | 32 to 34 |
-| `int8-reg` | 217 | 217 | 10 | 12 to 15 |
-
-Predicted time for the 51 FFNs, `97.4 + c * (dynamic ALU - 217)` ms with 400 to 484 dynamic instructions on a typical
-path: the measured slope c = 0.19 ms gives 132 to 148 ms; a lower slope (0.095 ms, about 1.4 clocks, the mix of the
-joint kernel) gives 115 to 123 ms; full hiding of the stage ALU gives 100 to 110 ms. Central expectation 130 to 140 ms,
-`int8-feed` 105 to 125 ms, `int8-reg` 96 to 98 ms. The 110 ms screen is expected to be missed; the 173.15 ms budget is
-expected to be met by 25 to 40 ms. The sends (88 against 70) and the barriers are not in the model. The measured result
-goes below when the lead has run `replay --int8`; the `int8` minus `int8-feed` minus `int8-reg` split says whether the
-expansion or the SLM feed is the next target.
+Round 3 (ftxq) tests three hypotheses, written before any measurement: A, SLM/L1 bandwidth (768 KiB per work-group hot
+loop at the narrow shape bounds the loop at about 1536 units; a thread that owns 32 rows reads each B fragment once for
+four row tiles, 512 KiB, bound exactly 1024: the `32r` arms); B, barrier lockstep (feed without fence, signal and wait,
+and the signal moved behind the stage stores and the dpas issue: `feed-nobar`, `early`); C, weight-load timing (the
+stage code, the loads and the expansion each taken out of the full kernel: `nostage`, `noload`, `noexp`). A confound
+sits under the feed arm: the compiler gave `feed` and `reg` 128 GRF (two work-groups per core) and `full` 256 (one),
+so the feed gap contains cross-group barrier overlap that full lacks; `feed-256` keeps 64 registers live through the
+feed loop to compile at 256, which the `grf_size<256>` property alone does not do. Predictions, in cycles per hot loop,
+written before the lead measures: `feed-nobar` 1350 to 1600; `feed-32r` 1050 to 1500; `feed-32r-nobar` 1030 to 1400;
+`feed-256` 1610 to 2000 (a rise toward full means occupancy explains the feed gap); `noload` and `noexp` near full
+(2050 to 2200); `nostage` 1700 to 1950; `early` 2000 to 2200; `32r` 1700 to 2000; `32r-early` 1450 to 1700 (the 110 ms
+screen is about 1450 at 2231 MHz). The readings that decide the next step are the differences between arms, not the
+levels. Static hot-loop counts of the new variants (`check-int8-isa.py`; the `32r` arms hold 128 dpas, four row tiles
+per thread): full 648 / 616 ALU, 88 sends; feed 259; feed-nobar 255; feed-256 258; feed-32r 458; noload 603 / 567;
+noexp 520 / 488; nostage 356 / 324; early 648 / 616; 32r and 32r-early 837 / 775, 96 sends. No spill in any variant
+(feed-nobar and feed-32r-nobar spilled 7 to 12 KiB until a shared-memory-only fence was left in them). The device run
+is the lead's: `replay --int8` with `GLIMMER_I8_ARMS` for the arms, README of the experiment directory for the line.

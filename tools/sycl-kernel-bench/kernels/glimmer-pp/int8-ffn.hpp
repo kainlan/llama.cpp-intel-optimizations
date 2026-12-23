@@ -14,7 +14,41 @@ namespace glimmer_int8 {
 // must fail the check; feed runs the whole loop (the same slab loads, activation loads, barriers and accumulation) with
 // the expansion done once before it and no weight loads in it (wrong results): feed minus reg is the cost of the
 // SLM feed and the barriers, full minus feed the cost of the expansion and the scale stages.
-enum mode { MODE_FULL = 0, MODE_REG = 1, MODE_NEG = 2, MODE_FEED = 3 };
+//
+// Stall diagnostics (wrong results, but the real instruction stream of what each arm keeps):
+//   feed-nobar   feed without the loop's fence, signal and wait
+//   feed-32r     feed in the 32-row shape (a thread owns 32 rows, 16 threads per group)
+//   feed-32r-nobar  both
+//   feed-256     feed with 64 registers of ballast, so the kernel is built in the 256-register mode of the full
+//                kernel (one group per core) and not in the 128-register mode of feed and reg (two groups per core)
+//   noload       full without the weight loads: payload and header stay the registers of the prologue
+//   noexp        full that stores the raw payload and does not expand it (no pair loads, no arithmetic)
+//   nostage      full with the weight loads and the barriers but none of the stage code
+// Exact arms (checked against the host reference like full):
+//   early        full with the barrier signalled right after the stage stores and waited at the next step
+//   32r          full in the 32-row shape, the barrier where full has it
+//   32r-early    32r with the early barrier
+enum mode {
+    MODE_FULL           = 0,
+    MODE_REG            = 1,
+    MODE_NEG            = 2,
+    MODE_FEED           = 3,
+    MODE_FEED_NOBAR     = 4,
+    MODE_FEED_32R       = 5,
+    MODE_FEED_32R_NOBAR = 6,
+    MODE_FEED_256       = 7,
+    MODE_FULL_NOLOAD    = 8,
+    MODE_FULL_NOEXP     = 9,
+    MODE_FULL_NOSTAGE   = 10,
+    MODE_FULL_EARLY     = 11,
+    MODE_FULL_32R       = 12,
+    MODE_FULL_32R_EARLY = 13,
+};
+
+// The arms whose results are right: they are checked against the host reference and against the control.
+constexpr bool mode_exact(int m) {
+    return m == MODE_FULL || m == MODE_FULL_EARLY || m == MODE_FULL_32R || m == MODE_FULL_32R_EARLY;
+}
 
 constexpr int ROWS = 512;
 

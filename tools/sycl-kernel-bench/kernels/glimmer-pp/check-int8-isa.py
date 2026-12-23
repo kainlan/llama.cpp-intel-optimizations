@@ -8,7 +8,7 @@ glimmer_int8::Gemm text section with iga64 and prints, for the whole kernel, the
 (by message), ALU, mad, sync and other instructions, plus the same counts inside the innermost hot loop
 (the largest basic loop body between two backward jumps). Exit 0 when no Gemm kernel carries a scratch
 access (spill) and every hot loop holds exactly 64 int8 DPAS (two K256 blocks, 8 chained dpas per 16x8 tile,
-2x2 tiles per thread); use check-spill.py for grf_count.
+2x2 tiles per thread), 128 for the wide arms (4x2 tiles per thread); use check-spill.py for grf_count.
 Requires pyelftools and iga64 (oneAPI).
 """
 import io
@@ -22,6 +22,14 @@ from tempfile import TemporaryDirectory
 from elftools.elf.elffile import ELFFile
 
 DPAS_PER_LOOP = 64
+DPAS_PER_LOOP_WIDE = 128
+# Modes with four row tiles per thread (MODE_FEED_32R, _NOBAR, MODE_FULL_32R, _EARLY): see int8-ffn.hpp.
+WIDE_MODES = {5, 6, 12, 13}
+
+
+def expected_dpas(name):
+    m = re.search(r"GemmILi(\d+)E", name)
+    return DPAS_PER_LOOP_WIDE if m and int(m.group(1)) in WIDE_MODES else DPAS_PER_LOOP
 
 
 def sections(data):
@@ -123,8 +131,9 @@ def main():
         print(f"  scratch (spill) messages: {spills}")
         if spills:
             ok = False
-        if loop["dpas"] != DPAS_PER_LOOP:
-            print(f"  hot loop dpas {loop['dpas']} != {DPAS_PER_LOOP}")
+        want = expected_dpas(name)
+        if loop["dpas"] != want:
+            print(f"  hot loop dpas {loop['dpas']} != {want}")
             ok = False
     print("check-int8-isa " + ("OK" if ok else "FAIL (scratch access or dpas count)"))
     return 0 if ok else 1
