@@ -2911,6 +2911,20 @@ llama-bench; settled is the mean of repeats 3 to 5.
 The move is worth about 146 ms per 512-token prompt, and 137 ms of that is the projection kernels. TG does not
 differ: the 31.93 contains one slow first repeat (28.39), its other four are 32.8.
 
+**Package A is in production code (xmvi).** Old is the normal build, new adds 128-row causal tiles and the mask staged
+once. `-p 512 -n 64 -b 512 -ub 512 -t 4 -fa on -r 5`, order old new new old, load 8 to 15, no build running, all guards
+VALID, no kernel faults. PP512 in t/s:
+
+| Model, card | Old | New | Change |
+|---|---|---|---:|
+| Glimmer Q4, B70 | 1212.25, 1210.80 | 1230.52, 1231.31 | +1.6% (8.1 ms settled) |
+| Mistral 7B Q4_0, B70 | 3394.24, 3409.06 | 3433.00, 3461.02 | +1.3% |
+| Mistral 7B Q4_0, B50 | 1372.69, 1371.96 | 1400.30, 1399.77 | +2.0% |
+
+TG does not change beyond the difference between two runs of one build. Output: `llama-perplexity --save-all-logits` on
+16 chunks of 512 tokens gives byte-identical files (16-bit log-probabilities) for the same three cases, with every
+attention op tiled (832, 512 and 512) and none declined. Ruling 5 of this section is met for Mistral on both cards.
+
 ### 75. A new FFN product: Q4_K with 8-bit activations (47dv, design)
 
 **Why the FP16 product cannot get there.** The three FFN products cost 51 x 832 core-panels (§39). At 8192 cycles per
