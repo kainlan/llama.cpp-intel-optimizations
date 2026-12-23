@@ -555,7 +555,7 @@ outside SYCL split compute or outside the region.
 | H1–H5: layers 26–38, host experts | 1,823.6 (35.4%) | Out of scope | Proceed. At least 1,504.2 of the prompt has jobs, staged dots, stage kernels and submissions or joins, layer 25 included |
 | Layer 25, mixed experts | 297.0 (5.8%) | Inside D | Split between G2 (204 resident experts; stamped dequant 19.2, GEMM 8.4) and host-expert work (jobs 34.3). No unit prices the whole layer: 74 ms per batch, against 35 for a hybrid layer and 19 for a resident one (`llama.cpp-zdj5`) |
 | K1/K2: CPU splits, split inputs and gaps | 641.0 (12.4%) | 2,119.3 (28.5%) | Proceed to the bound. The prompt clears K1's 10% bar only before charging GPU attention and displaced experts |
-| C1/C2: split inputs, contained in K | 146.9 (2.8%) | 1,338.4 (18.0%) | Decode only |
+| C1/C2: split inputs, contained in K | 146.9 (2.8%) | 1,338.4 (18.0%) | Decode only. Last reader and completion proof per input: [qwen4-split-input-last-reader.md](qwen4-split-input-last-reader.md) |
 | H6 and other work between graphs | 365.9 (7.1%) | 445.7 (6.0%) | Design only. PLE gathering is not separated from graph setup or output handling |
 | R2/R3: expert-ID snapshot waits | 293.3 (5.7%) | 0 recorded | Closed negative, see [below](#why-the-resident-route-stays-on-the-host-r2-llamacpp-0kjv) |
 | R4: ID reuse | One refresh per layer-batch already | No recorded wait | Expect no change |
