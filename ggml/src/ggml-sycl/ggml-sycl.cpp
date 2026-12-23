@@ -53665,7 +53665,9 @@ static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {
     // entry held and the buffer still owns it. The next reset releases whatever
     // was not adopted, so (a) above holds with one generation more lag, and (b)
     // is unchanged. Only an extra nobody else references takes part (refcount 1,
-    // no weight extension, not runtime-minted); any other is released as before.
+    // no weight extension, not runtime-minted), and only while it names no
+    // storage but this buffer's: a copy the old graph published on another
+    // device would be stale in the next one. Any other is released as before.
     //
     // Weight buffers (usage == WEIGHTS) are never reset by the allocator and are
     // untouched by this branch; they take the loop below via the ordinary
@@ -53691,6 +53693,8 @@ static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {
                 release_extra_gpu(extra);
                 ++released;
             });
+            const int n_devices = std::min(std::max(ggml_sycl_info().device_count, ggml_sycl_info().total_gpu_count),
+                                           GGML_SYCL_MAX_DEVICES);
             auto & v = ctx->tensor_extras;
             for (size_t i = 0; i < v.size();) {
                 ggml_tensor_extra_gpu * extra = v[i].second;
@@ -53700,7 +53704,9 @@ static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {
                     // re-initialised. Never dereference v[i].first.
                     const bool unshared = extra->refcount.load(std::memory_order_acquire) == 1 &&
                                           extra->weight_ext == nullptr && !extra->runtime_minted;
-                    if (unshared && ctx->recycle_pool.park(extra)) {
+                    const bool own_storage = ggml_sycl_compute_extra_holds_only_own_storage(
+                        *extra, ctx->device, n_devices, ctx->dev_ptr, ctx->size_bytes);
+                    if (unshared && own_storage && ctx->recycle_pool.park(extra)) {
                         ++parked;
                     } else {
                         ctx->recycle_pool.forget(extra);

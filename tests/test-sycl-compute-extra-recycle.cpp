@@ -9,7 +9,8 @@
 //   2. a park is refused for an extra with no noted key, and adopt hands out each parked extra once;
 //   3. alternating two graph shapes, the steady state creates no extra and releases none, every extra is released
 //      exactly once by the end, and the buffer holds at most three graphs' worth;
-//   4. a graph that changes every time adopts nothing and holds at most three graphs' worth too.
+//   4. a graph that changes every time adopts nothing and holds at most three graphs' worth too;
+//   5. an extra that names storage outside its own buffer, on this or another device, does not qualify for parking.
 // No device, no SYCL runtime, no model: safe at any parallelism.
 
 #include "ggml-sycl/compute-extra-recycle.hpp"
@@ -94,6 +95,9 @@ void test_key() {
     c      = a;
     c.type = GGML_TYPE_F16;
     CHECK(differs(c));
+    c       = a;
+    c.flags = GGML_TENSOR_FLAG_OUTPUT;
+    CHECK(differs(c));
 
     // a view: keyed by its own address and its offset into the source
     ggml_tensor src  = make_tensor("kq-0", buf + 1024, 64, 8);
@@ -104,12 +108,42 @@ void test_key() {
     CHECK(
         ggml_sycl_compute_extra_key_make(&view, static_cast<char *>(src.data) + view.view_offs, buf, sizeof(buf), &kv));
     CHECK(kv.is_view == 1 && kv.view_offs == 128 && kv.offset == 1024 + 128);
+    ggml_sycl_compute_extra_key other = kv;
+    other.is_view                     = 0;
+    CHECK(!(other == kv));
+    other           = kv;
+    other.view_offs = 0;
+    CHECK(!(other == kv));
 
     // data outside the buffer takes no part
     ggml_tensor                 out = make_tensor("x", buf + sizeof(buf), 4, 4);
     ggml_sycl_compute_extra_key ko{};
     CHECK(!ggml_sycl_compute_extra_key_make(&out, out.data, buf, sizeof(buf), &ko));
     CHECK(!ggml_sycl_compute_extra_key_make(&a, nullptr, buf, sizeof(buf), &ko));
+}
+
+// The hash leaves out type, flags, strides and is_view, so adopt() must compare the whole key, not trust the bucket.
+void test_adopt_compares_the_key() {
+    static char                 buf[4096];
+    ggml_tensor                 t = make_tensor("a", buf, 4, 4);
+    ggml_sycl_compute_extra_key k{};
+    CHECK(ggml_sycl_compute_extra_key_make(&t, t.data, buf, sizeof(buf), &k));
+    ggml_sycl_compute_extra_key type = k, flags = k, stride = k, view = k;
+    type.type    = GGML_TYPE_I32;
+    flags.flags  = GGML_TENSOR_FLAG_OUTPUT;
+    stride.nb[1] = k.nb[1] * 2;
+    view.is_view = 1;
+
+    ggml_sycl_compute_extra_pool<fake_extra> pool;
+    fake_extra                               e{ 1 };
+    pool.note(&e, k);
+    CHECK(pool.park(&e));
+    for (const auto & wrong : { type, flags, stride, view }) {
+        CHECK(wrong.hash() == k.hash());  // same bucket: only the comparison can refuse it
+        CHECK(pool.adopt(wrong) == nullptr);
+    }
+    CHECK(pool.parked() == 1);
+    CHECK(pool.adopt(k) == &e);
 }
 
 void test_pool_basics() {
@@ -264,8 +298,47 @@ void test_changing_shapes() {
 
 }  // namespace
 
+// An extra that names storage outside its own buffer must not reach another graph.
+void test_holds_only_own_storage() {
+    struct fake_handle {
+        bool set = false;
+
+        bool valid() const { return set; }
+    };
+
+    struct fake_storage {
+        void *      data_device[4] = {};
+        fake_handle data_handle[4];
+    };
+
+    static char buf[256];
+    static char elsewhere[16];
+    const auto  ok = [](const fake_storage & e) {
+        return ggml_sycl_compute_extra_holds_only_own_storage(e, 1, 4, buf, sizeof(buf));
+    };
+    fake_storage own;
+    own.data_device[1]     = buf + 64;
+    own.data_handle[1].set = true;
+    CHECK(ok(own));
+    fake_storage e   = own;
+    e.data_device[0] = elsewhere;  // a copy published on another device
+    CHECK(!ok(e));
+    e                    = own;
+    e.data_handle[3].set = true;  // the same, by handle only, in the last slot
+    CHECK(!ok(e));
+    e                = own;
+    e.data_device[1] = elsewhere;  // a replacement on the buffer's own device
+    CHECK(!ok(e));
+    e.data_device[1] = buf + sizeof(buf);
+    CHECK(!ok(e));
+    e.data_device[1] = nullptr;
+    CHECK(!ok(e));
+}
+
 int main() {
+    test_holds_only_own_storage();
     test_key();
+    test_adopt_compares_the_key();
     test_pool_basics();
     test_alternating_shapes();
     test_changing_shapes();

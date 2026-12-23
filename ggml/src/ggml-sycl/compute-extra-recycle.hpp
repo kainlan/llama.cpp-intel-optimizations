@@ -99,6 +99,30 @@ static inline bool ggml_sycl_compute_extra_key_make(const ggml_tensor *         
     return true;
 }
 
+// Whether `extra` names no storage but its own buffer's: its slot for `device` lies in [base, base + size) and its slots
+// for the other devices are empty. Dispatch can publish a copy on another device, or a replacement on this one, in the
+// extra (publish_existing_storage_handle_for_device). A rebuilt graph must not find that copy: it holds the earlier
+// graph's data, and a consumer on that device would read it instead of staging the new value. So an extra that carries
+// one is released at the reset, as before recycling, which also ends its lease on time.
+template <typename Extra>
+static inline bool ggml_sycl_compute_extra_holds_only_own_storage(const Extra & extra,
+                                                                  int           device,
+                                                                  int           n_devices,
+                                                                  const void *  base,
+                                                                  size_t        size) {
+    const char * b = static_cast<const char *>(base);
+    const char * d = static_cast<const char *>(extra.data_device[device]);
+    if (b == nullptr || d == nullptr || d < b || static_cast<size_t>(d - b) >= size) {
+        return false;
+    }
+    for (int i = 0; i < n_devices; ++i) {
+        if (i != device && (extra.data_device[i] != nullptr || extra.data_handle[i].valid())) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // The pool. Extra is ggml_tensor_extra_gpu in the backend and a stand-in type in the host test. Single-threaded, like
 // the tensor_extras vector it sits next to: init_tensor and buffer_reset run on the thread that allocates the graph.
 template <typename Extra> class ggml_sycl_compute_extra_pool {

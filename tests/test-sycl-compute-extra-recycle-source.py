@@ -12,8 +12,8 @@ ggml-sycl.cpp, which no host test can reach:
   * init_tensor adopts before any path creates an extra, and notes the key on both plain activation paths;
   * the adoption clears model_id and cache_uuid, so the provenance registration publishes the tensor's identity row as
     it does for a fresh extra, and refuses an extra whose storage pointer is not the tensor's address;
-  * the COMPUTE reset releases the previous leftovers before it parks, parks only an extra nobody else references, and
-    forgets the key of every extra it releases;
+  * the COMPUTE reset releases the previous leftovers before it parks, parks only an extra that nobody else references
+    and that names no storage outside this buffer, and forgets the key of every extra it releases;
   * the buffer context's destructor releases what is still parked.
 Every check is witnessed by a mutation of the real source that must make it fail.
 """
@@ -97,6 +97,11 @@ def violations(source: str) -> list[str]:
             found.append("the reset releases the pool after parking, which releases the extras it just parked")
         if not re.search(r"refcount\.load\([^)]*\)\s*==\s*1", reset) or "weight_ext == nullptr" not in reset:
             found.append("the reset parks an extra that something else still references")
+        if not re.search(
+            r"own_storage\s*=\s*ggml_sycl_compute_extra_holds_only_own_storage\(\s*\*extra, ctx->device, n_devices, "
+            r"ctx->dev_ptr, ctx->size_bytes\)", reset
+        ) or "if (unshared && own_storage && ctx->recycle_pool.park(extra))" not in reset:
+            found.append("the reset parks an extra that names storage outside this buffer")
         if "recycle_pool.forget(extra)" not in reset:
             found.append("the reset releases an extra without forgetting its key")
 
@@ -116,6 +121,20 @@ MUTATIONS = [
     ("recycled->data_device[ctx->device] != data", "false", "storage pointer"),
     ("ctx->recycle_pool.park(extra)", "false", "never parks"),
     ("extra->weight_ext == nullptr && ", "", "still references"),
+    ("extra->refcount.load(std::memory_order_acquire) == 1 &&\n", "true &&\n", "still references"),
+    ("unshared && own_storage && ", "unshared && ", "outside this buffer"),
+    ("    const bool                  recyclable = ", "    delete new ggml_tensor_extra_gpu;\n    const bool recyclable = ",
+     "already created an extra"),
+    ("ctx->recycle_pool.note(extra, recycle_key);", ";", "does not note the key"),
+    ("    ctx->tensor_extras.push_back({ tensor, recycled });\n", "", "not handed back"),
+    ("ctx->recycle_pool.drain([&released]", "(void) ([&released]", "never releases the extras"),
+    ("            ctx->recycle_pool.drain([&released]",
+     "            ctx->recycle_pool.park(extra);\n            ctx->recycle_pool.drain([&released]", "after parking"),
+    ("ctx->recycle_pool.forget(extra);", ";", "without forgetting"),
+    (INIT_SIG, "", "init_tensor is missing"),
+    (ADOPT_SIG, "", "extra_adopt is missing"),
+    (RESET_SIG, "", "buffer_reset is missing"),
+    (DTOR_SIG, "", "buffer_context is missing"),
     ("        recycle_pool.drain([](ggml_tensor_extra_gpu * extra) { release_extra_gpu(extra); });\n", "", "destructor"),
 ]
 
