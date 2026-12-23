@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -148,6 +149,146 @@ inline bool moe_pp_pack_row_table(const std::vector<std::pair<size_t, size_t>> &
         return false;
     }
     *out = std::move(table);
+    return true;
+}
+
+// One entry of a node's row map: the id slot and the token a routed row came from (the host's mmid_row_mapping).
+struct moe_pp_route_entry {
+    int32_t slot  = 0;  // position inside the token's top-k ids
+    int32_t token = 0;  // token index inside the micro-batch
+};
+
+static_assert(sizeof(moe_pp_route_entry) == 2 * sizeof(int32_t), "the device reads the row map as two ints");
+
+// Everything the batched executor derives from one node's expert IDs, in the order the host builds it today.
+struct moe_pp_route_plan {
+    std::vector<uint32_t>                  counts;   // rows per expert id, indexed by expert id
+    std::vector<size_t>                    offsets;  // n_experts + 1 exclusive prefix sums of counts
+    std::vector<moe_pp_route_entry>        row_map;  // grouped by expert id, tokens ascending, slots ascending inside
+    std::vector<int32_t>                   sorted_experts;  // active expert ids, largest row count first, ties by id
+    std::vector<std::pair<size_t, size_t>> spans;           // row_map range of the expert at each sorted position
+    moe_pp_packed_layout                   layout;
+    std::vector<moe_pp_packed_row>         table;
+};
+
+// The pure model of a device-built route for a fully resident layer: the contract a device producer must meet to
+// leave the host's group shapes, row map and scatter unchanged. `ids` is the node's ID matrix, n_ids per token,
+// token after token. `expert_resident` has one flag per expert id of the layer; a layer with any expert off the
+// device is refused whole, so the plan never depends on which experts a micro-batch happens to route to.
+//
+// Returns false, leaving *out untouched, when out or ids is null, a dimension is zero or does not fit int32_t, the
+// residency flags are not one per expert or any is clear, any ID is outside [0, n_experts) (a cropped row's -1
+// included), or the layout cannot be built. The host asserts on an invalid ID; a device route must refuse before
+// it submits anything.
+//
+// Tie rule: experts with equal row counts sit in ascending id order here. The host's std::sort leaves that order
+// unspecified, so a tie class holds the same experts in both but not necessarily the same slots; the group shapes,
+// the row map and every expert's own rows are identical either way.
+inline bool moe_pp_plan_resident_route(const int32_t *              ids,
+                                       size_t                       n_tokens,
+                                       size_t                       n_ids,
+                                       size_t                       n_experts,
+                                       const std::vector<uint8_t> & expert_resident,
+                                       moe_pp_route_plan *          out) {
+    constexpr size_t k_i32 = static_cast<size_t>(std::numeric_limits<int32_t>::max());
+    if (out == nullptr || ids == nullptr || n_tokens == 0 || n_ids == 0 || n_experts == 0 || n_experts > k_i32 ||
+        n_tokens > k_i32 || n_ids > k_i32 || n_tokens > k_i32 / n_ids || expert_resident.size() != n_experts) {
+        return false;
+    }
+    for (const uint8_t resident : expert_resident) {
+        if (resident == 0) {
+            return false;
+        }
+    }
+    const size_t      total = n_tokens * n_ids;
+    moe_pp_route_plan plan;
+    plan.counts.assign(n_experts, 0);
+    for (size_t i = 0; i < total; ++i) {
+        if (ids[i] < 0 || static_cast<size_t>(ids[i]) >= n_experts) {
+            return false;
+        }
+        ++plan.counts[static_cast<size_t>(ids[i])];
+    }
+    plan.offsets.assign(n_experts + 1, 0);
+    for (size_t e = 0; e < n_experts; ++e) {
+        plan.offsets[e + 1] = plan.offsets[e] + plan.counts[e];
+    }
+    // A stable scatter: the token-major walk keeps tokens, then slots, ascending inside each expert.
+    plan.row_map.resize(total);
+    std::vector<size_t> next(plan.offsets.begin(), plan.offsets.end() - 1);
+    for (size_t t = 0; t < n_tokens; ++t) {
+        for (size_t s = 0; s < n_ids; ++s) {
+            plan.row_map[next[static_cast<size_t>(ids[t * n_ids + s])]++] = { static_cast<int32_t>(s),
+                                                                              static_cast<int32_t>(t) };
+        }
+    }
+    for (size_t e = 0; e < n_experts; ++e) {
+        if (plan.counts[e] != 0) {
+            plan.sorted_experts.push_back(static_cast<int32_t>(e));
+        }
+    }
+    std::stable_sort(plan.sorted_experts.begin(), plan.sorted_experts.end(), [&](int32_t a, int32_t b) {
+        return plan.counts[static_cast<size_t>(a)] > plan.counts[static_cast<size_t>(b)];
+    });
+    std::vector<size_t> rows_desc;
+    for (const int32_t e : plan.sorted_experts) {
+        rows_desc.push_back(plan.counts[static_cast<size_t>(e)]);
+        plan.spans.emplace_back(plan.offsets[static_cast<size_t>(e)], plan.offsets[static_cast<size_t>(e) + 1]);
+    }
+    if (!moe_pp_pack_gemm_groups(rows_desc, &plan.layout) ||
+        !moe_pp_pack_row_table(plan.spans, plan.layout, &plan.table)) {
+        return false;
+    }
+    *out = std::move(plan);
+    return true;
+}
+
+// The host half of the compact arm: a device that built the row map reads back only each expert's row count, and
+// the host derives the rest exactly as it does from the IDs today, std::sort's order included, so its group shapes,
+// slots and row table are the ones the host-built route has. Fills every field of *out but row_map, which the
+// device holds. Returns false, leaving *out untouched, when out is null, there are no experts, the counts sum to
+// nothing or past int32_t, or the layout cannot be built.
+inline bool moe_pp_plan_from_counts(const std::vector<uint32_t> & counts, moe_pp_route_plan * out) {
+    constexpr size_t k_i32 = static_cast<size_t>(std::numeric_limits<int32_t>::max());
+    if (out == nullptr || counts.empty()) {
+        return false;
+    }
+    moe_pp_route_plan plan;
+    plan.counts = counts;
+    plan.offsets.assign(counts.size() + 1, 0);
+    for (size_t e = 0; e < counts.size(); ++e) {
+        plan.offsets[e + 1] = plan.offsets[e] + counts[e];
+        if (plan.offsets[e + 1] > k_i32) {
+            return false;
+        }
+    }
+
+    struct active_expert {
+        int32_t id;
+        size_t  begin;
+        size_t  end;
+    };
+
+    std::vector<active_expert> active;
+    for (size_t e = 0; e < counts.size(); ++e) {
+        if (counts[e] != 0) {
+            active.push_back({ static_cast<int32_t>(e), plan.offsets[e], plan.offsets[e + 1] });
+        }
+    }
+    // The comparator and the algorithm the executor uses, so equal counts land in the slots it gives them.
+    std::sort(active.begin(), active.end(),
+              [](const active_expert & a, const active_expert & b) { return (a.end - a.begin) > (b.end - b.begin); });
+    std::vector<size_t> rows_desc;
+    for (const active_expert & a : active) {
+        plan.sorted_experts.push_back(a.id);
+        plan.spans.emplace_back(a.begin, a.end);
+        rows_desc.push_back(a.end - a.begin);
+    }
+    if (!moe_pp_pack_gemm_groups(rows_desc, &plan.layout) ||
+        !moe_pp_pack_row_table(plan.spans, plan.layout, &plan.table)) {
+        return false;
+    }
+    *out = std::move(plan);
     return true;
 }
 
