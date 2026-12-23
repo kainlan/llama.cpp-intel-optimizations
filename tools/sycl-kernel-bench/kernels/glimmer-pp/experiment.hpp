@@ -5,6 +5,8 @@
 // Host ABI for the isolated graph experiment only. The caller retains
 // all bindings through the last submission on the same in-order queue.
 extern "C" void glimmer_joint_swiglu(void *, const void *, const void *, const void *, float *, float *, void *);
+// Same submission as glimmer_joint_swiglu, but returns the joint kernel's own event (profiling timestamps).
+sycl::event     glimmer_joint(void *, const void *, const void *, const void *, float *, float *, void *);
 sycl::event     glimmer_project(sycl::queue &, const void *, const void *, float *, int, int);
 sycl::event     glimmer_project_kv(sycl::queue &, const void *, const void *, void *, float *);
 

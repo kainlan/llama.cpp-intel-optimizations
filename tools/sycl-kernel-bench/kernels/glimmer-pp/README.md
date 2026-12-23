@@ -198,8 +198,13 @@ file of 51 × 11 × 512 × 6656 FP32, 7,647,264,768 bytes, SHA256
 raw Q4_K weights read from the pinned GGUF `M`
 (`Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf`). It calls the committed
 `glimmer_joint_swiglu` and `glimmer_project` from `libexperiment.so` through
-`experiment.hpp`; the pinned device text is unchanged. The fixture is streamed
-one layer at a time; only the expected half and down outputs (1.7 GB) stay in host memory.
+`experiment.hpp`; the pinned device text is unchanged. The joint kernel is submitted through
+`glimmer_joint`, the C++ entry that returns the kernel's own event (`glimmer_joint_swiglu` is a thin C
+wrapper over it); the last event of a queue can be a marker, not the kernel, and counted that way the
+joint time falls into the gaps. The fixture is streamed one layer at a time and read once: its SHA256 is
+taken on a second thread while the layers load (SHA extensions when the CPU has them), and the digest is
+compared with the pin before any kernel is submitted. The half-expansion audit runs on up to 8 threads.
+Only the expected half and down outputs (1.7 GB) stay in host memory. Device modes print `load: ... s`.
 `replay-offsets.inc` holds the pinned absolute offsets of each layer's `ffn_up`,
 `ffn_gate` and `ffn_down` tensors.
 
@@ -246,6 +251,8 @@ refuses any other device or driver). Each runs `--check-fixture` first.
       "$D/libnocut.so" -Wl,-rpath,"$D" -o "$D/replay-nocut"
   ```
 
+- `--all [--arms a,b] [--rounds n]`: `--parity` and then `--time` on one load of the fixture (one
+  process, one weight upload, all arms); timing starts only when every arm passed parity.
 - `--time [--arms a,b] [--rounds n]`: first one verified (untimed) control-parity
   train per arm, then timed rounds (default 1; 2 when several arms) that each warm 24 FFNs,
   poison, run the train with a frequency sampler and verify again. Odd rounds run
@@ -253,8 +260,12 @@ refuses any other device or driver). Each runs `--check-fixture` first.
   directory with `max_freq`, `act_freq` and `throttle/status`). One line per round:
   `ns` is first start to last end of the 102 ordered events, including gaps, `joint`,
   `down` and `gap` are their sums in ns, `host` is the submit-to-wait wall time and
-  `samples`/`sum_mhz`/`flags` are the interior frequency samples. Events that overlap
-  or run out of order, fewer than 32 samples or any wrong bit fail the run.
+  `samples`/`sum_mhz`/`flags` are the interior frequency samples. A run is refused
+  (exit 1, no PASS line, the numbers in the message) when events overlap or run out of order, any single
+  event is shorter than 0.5 ms (a marker instead of the kernel), the gaps exceed 5% of the span, or the
+  device span differs from the host span by more than 5%. Fewer than 32 samples or any wrong bit also
+  fail the run. `--self-test` feeds the arithmetic (`train_times`) the numbers of the run that was wrongly
+  accepted (joint 5942 ns for 51 kernels, 107 ms of gaps) and a plausible train.
 
 Arms are rows of `ARMS` in `replay.cpp`: a function that submits one FFN for a
 `Job` (joint or equivalent, then down into `b.down`) and returns its two events.

@@ -13,11 +13,16 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__x86_64__)
+#    include <immintrin.h>
+#endif
 
 namespace {
 
@@ -40,6 +45,8 @@ constexpr uint64_t PINNED_FIXTURE_BYTES = 7647264768ull;
 constexpr char     PINNED_FIXTURE_SHA[] = "5b8bf064c501878dc2e77c18981e519d56b99cd5a57090939cc640c98b0ee4bf";
 constexpr int      GGML_TYPE_Q4_K       = 12;
 constexpr int      FREQ_MAX_MHZ         = 2800;
+constexpr uint64_t MIN_EVENT_NS         = 500000;  // a real joint or down kernel of this train runs for ms
+constexpr double   MAX_DEVIATION        = 0.05;    // gaps / span, and |device span - host span| / host span
 
 // Absolute GGUF file offsets of blk.L.ffn_up, ffn_gate and ffn_down, in that order.
 const uint64_t PINNED_OFFSETS[LAYERS][3] = {
@@ -62,25 +69,77 @@ void require(bool ok, const std::string & why) {
 
 // ---------------------------------------------------------------- SHA-256
 
+const uint32_t SHA_K[64] = { 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+                             0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+                             0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+                             0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+                             0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+                             0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+                             0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+                             0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+                             0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+                             0xc67178f2 };
+
+#if defined(__x86_64__)
+// SHA-256 over whole blocks with the x86 SHA extensions (the software round loop reads 7.6 GB far too slowly).
+__attribute__((target("sha,sse4.1,ssse3"))) void sha256_blocks_ni(uint32_t * h, const uint8_t * data, size_t n) {
+    const __m128i mask = _mm_set_epi64x(0x0c0d0e0f08090a0bll, 0x0405060700010203ll);
+    __m128i       tmp  = _mm_loadu_si128(reinterpret_cast<const __m128i *>(h));
+    __m128i       s1   = _mm_loadu_si128(reinterpret_cast<const __m128i *>(h + 4));
+    tmp                = _mm_shuffle_epi32(tmp, 0xB1);
+    s1                 = _mm_shuffle_epi32(s1, 0x1B);
+    __m128i s0         = _mm_alignr_epi8(tmp, s1, 8);
+    s1                 = _mm_blend_epi16(s1, tmp, 0xF0);
+    for (; n; --n, data += 64) {
+        const __m128i save0 = s0, save1 = s1;
+        __m128i       m[4];
+        for (int i = 0; i < 4; ++i) {
+            m[i] = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i *>(data + 16 * i)), mask);
+        }
+        for (int i = 0; i < 16; ++i) {
+            if (i >= 4) {
+                __m128i t = _mm_sha256msg1_epu32(m[i & 3], m[(i + 1) & 3]);
+                t         = _mm_add_epi32(t, _mm_alignr_epi8(m[(i + 3) & 3], m[(i + 2) & 3], 4));
+                m[i & 3]  = _mm_sha256msg2_epu32(t, m[(i + 3) & 3]);
+            }
+            __m128i msg = _mm_add_epi32(m[i & 3], _mm_loadu_si128(reinterpret_cast<const __m128i *>(SHA_K + 4 * i)));
+            s1          = _mm_sha256rnds2_epu32(s1, s0, msg);
+            msg         = _mm_shuffle_epi32(msg, 0x0E);
+            s0          = _mm_sha256rnds2_epu32(s0, s1, msg);
+        }
+        s0 = _mm_add_epi32(s0, save0);
+        s1 = _mm_add_epi32(s1, save1);
+    }
+    tmp = _mm_shuffle_epi32(s0, 0x1B);
+    s1  = _mm_shuffle_epi32(s1, 0xB1);
+    s0  = _mm_blend_epi16(tmp, s1, 0xF0);
+    s1  = _mm_alignr_epi8(s1, tmp, 8);
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(h), s0);
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(h + 4), s1);
+}
+
+bool sha256_hw_available() {
+    static const bool ok = __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
+    return ok;
+}
+#else
+void sha256_blocks_ni(uint32_t *, const uint8_t *, size_t) {}
+
+bool sha256_hw_available() {
+    return false;
+}
+#endif
+
 struct Sha256 {
     uint32_t h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
     uint8_t  buf[64];
     size_t   fill  = 0;
     uint64_t total = 0;
+    bool     soft  = false;  // the self test forces the portable rounds
 
     static uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 
     void block(const uint8_t * p) {
-        static const uint32_t k[64] = {
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
-        };
         uint32_t w[64];
         for (int i = 0; i < 16; ++i) {
             w[i] = uint32_t(p[4 * i]) << 24 | uint32_t(p[4 * i + 1]) << 16 | uint32_t(p[4 * i + 2]) << 8 | p[4 * i + 3];
@@ -95,7 +154,7 @@ struct Sha256 {
         for (int i = 0; i < 64; ++i) {
             uint32_t s1  = rotr(v[4], 6) ^ rotr(v[4], 11) ^ rotr(v[4], 25);
             uint32_t ch  = (v[4] & v[5]) ^ (~v[4] & v[6]);
-            uint32_t t1  = v[7] + s1 + ch + k[i] + w[i];
+            uint32_t t1  = v[7] + s1 + ch + SHA_K[i] + w[i];
             uint32_t s0  = rotr(v[0], 2) ^ rotr(v[0], 13) ^ rotr(v[0], 22);
             uint32_t maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
             uint32_t t2  = s0 + maj;
@@ -126,6 +185,11 @@ struct Sha256 {
                 block(buf);
                 fill = 0;
             }
+        }
+        if (n >= 64 && !soft && sha256_hw_available()) {
+            sha256_blocks_ni(h, p, n / 64);
+            p += n / 64 * 64;
+            n %= 64;
         }
         for (; n >= 64; p += 64, n -= 64) {
             block(p);
@@ -278,32 +342,21 @@ Pins real_pins() {
     return p;
 }
 
-// Throws Missing for an absent file, Refused for any mismatch. Reads the fixture once, in 16 MiB steps.
-void check_fixture(const std::string & fixture, const std::string & gguf, const Pins & pins, bool verbose) {
+// Size of the fixture file. Throws Missing for an absent file, Refused when it differs from the pin.
+uint64_t checked_fixture_size(const std::string & fixture, const Pins & pins) {
     std::ifstream f(fixture, std::ios::binary);
     if (!f) {
         throw Missing("fixture missing: " + fixture);
     }
     f.seekg(0, std::ios::end);
     uint64_t size = uint64_t(f.tellg());
-    f.seekg(0);
     require(size == pins.fixture_bytes,
             "fixture size " + std::to_string(size) + " != pinned " + std::to_string(pins.fixture_bytes));
-    Sha256            sha;
-    std::vector<char> chunk(16u << 20);
-    for (uint64_t left = size; left;) {
-        auto n = size_t(std::min<uint64_t>(left, chunk.size()));
-        f.read(chunk.data(), std::streamsize(n));
-        require(bool(f), "fixture read failed");
-        sha.update(chunk.data(), n);
-        left -= n;
-    }
-    auto digest = sha.finish();
-    require(digest == pins.fixture_sha, "fixture SHA256 " + digest + " != pinned " + pins.fixture_sha);
-    if (verbose) {
-        std::printf("fixture size=%llu sha256=%s ok\n", (unsigned long long) size, digest.c_str());
-    }
+    return size;
+}
 
+// The GGUF tensors named by the pins must agree with the pins and lie inside the file.
+void check_gguf(const std::string & gguf, const Pins & pins, bool verbose) {
     uint64_t                  gsize    = 0;
     auto                      ts       = read_gguf(gguf, gsize);
     static const char * const kinds[3] = { "ffn_up", "ffn_gate", "ffn_down" };
@@ -331,6 +384,28 @@ void check_fixture(const std::string & fixture, const std::string & gguf, const 
         std::printf("gguf %zu layers x 3 tensors: names, shapes, Q4_K, %llu-byte extents and offsets match pins\n",
                     pins.layers, (unsigned long long) pins.tensor_bytes());
     }
+}
+
+// Host-only gate: size, then one SHA256 pass over the file, then the GGUF pins. Device modes skip the pass here and
+// hash the same bytes while loading them (stream_layers), refusing before any kernel runs.
+void check_fixture(const std::string & fixture, const std::string & gguf, const Pins & pins, bool verbose) {
+    uint64_t          size = checked_fixture_size(fixture, pins);
+    std::ifstream     f(fixture, std::ios::binary);
+    Sha256            sha;
+    std::vector<char> chunk(16u << 20);
+    for (uint64_t left = size; left;) {
+        auto n = size_t(std::min<uint64_t>(left, chunk.size()));
+        f.read(chunk.data(), std::streamsize(n));
+        require(bool(f), "fixture read failed");
+        sha.update(chunk.data(), n);
+        left -= n;
+    }
+    auto digest = sha.finish();
+    require(digest == pins.fixture_sha, "fixture SHA256 " + digest + " != pinned " + pins.fixture_sha);
+    if (verbose) {
+        std::printf("fixture size=%llu sha256=%s ok\n", (unsigned long long) size, digest.c_str());
+    }
+    check_gguf(gguf, pins, verbose);
 }
 
 // ---------------------------------------------------------------- half conversion audit
@@ -385,6 +460,35 @@ void audit_expansion(const float * src, size_t n, H * dst, Audit & a, const char
     }
 }
 
+// audit_expansion over up to 8 threads. Chunks are independent; the first failure (lowest chunk) is rethrown.
+Audit audit_expansion_mt(const float * src, size_t n, H * dst, const char * what) {
+    const size_t             threads = std::max<size_t>(1, std::min<size_t>(8, std::thread::hardware_concurrency()));
+    const size_t             step    = (n + threads - 1) / threads;
+    std::vector<Audit>       parts(threads);
+    std::vector<std::string> errors(threads);
+    std::vector<std::thread> pool;
+    for (size_t t = 0; t < threads; ++t) {
+        size_t lo = std::min(n, t * step), hi = std::min(n, lo + step);
+        pool.emplace_back([&, t, lo, hi] {
+            try {
+                audit_expansion(src + lo, hi - lo, dst + lo, parts[t], what);
+            } catch (const std::exception & e) {
+                errors[t] = e.what();
+            }
+        });
+    }
+    for (auto & th : pool) {
+        th.join();
+    }
+    Audit total;
+    for (size_t t = 0; t < threads; ++t) {
+        require(errors[t].empty(), errors[t]);
+        total.values += parts[t].values;
+        total.inexact += parts[t].inexact;
+    }
+    return total;
+}
+
 // Q4_K blocks of one matrix: the half expansion d*sc*q - dmin*m must be finite in binary16.
 uint64_t audit_q4k(const std::vector<uint8_t> & raw, const char * what) {
     require(raw.size() % 144 == 0, "Q4_K extent is not a block multiple");
@@ -423,26 +527,41 @@ struct Expected {
 };
 
 // Streams the fixture one layer at a time: norm halves and weights go to the device, expectations stay on the host.
-// The caller supplies how a layer's operands are stored. Returns the expansion audit.
+// The caller supplies how a layer's operands are stored. The fixture is read once: its SHA256 is taken while the
+// layers are loaded (on a second thread) and compared with the pin before this returns, so before any kernel runs.
+// Returns the expansion audit.
 Audit stream_layers(const std::string &                                                    fixture,
                     const std::string &                                                    gguf,
                     Expected &                                                             expected,
                     const std::function<void(size_t, const std::vector<H> &)> &            on_norm,
                     const std::function<void(size_t, int, const std::vector<uint8_t> &)> & on_weight) {
+    const Pins pins = real_pins();
+    checked_fixture_size(fixture, pins);
     std::ifstream f(fixture, std::ios::binary), w(gguf, std::ios::binary);
     require(bool(f) && bool(w), "cannot open fixture or GGUF");
-    std::vector<float>   gold(LAYER_FLOATS);
+    std::vector<float>   gold[2] = { std::vector<float>(LAYER_FLOATS), std::vector<float>(LAYER_FLOATS) };
     std::vector<H>       norm(A);
-    std::vector<uint8_t> raw(size_t(real_pins().tensor_bytes()));
+    std::vector<uint8_t> raw(size_t(pins.tensor_bytes()));
     expected.half.resize(LAYERS * N);
     expected.down.resize(LAYERS * A);
-    Audit audit;
+    Audit             audit;
+    Sha256            sha;
+    std::future<void> hashing;  // one layer behind the reader, in file order; declared after the buffers it reads
+    auto              add = [&audit](const Audit & a) {
+        audit.values += a.values;
+        audit.inexact += a.inexact;
+    };
     for (size_t l = 0; l < LAYERS; ++l) {
-        f.read(reinterpret_cast<char *>(gold.data()), std::streamsize(gold.size() * 4));
+        float * g = gold[l & 1].data();
+        f.read(reinterpret_cast<char *>(g), std::streamsize(LAYER_FLOATS * 4));
         require(bool(f), "fixture read failed");
-        audit_expansion(gold.data(), A, norm.data(), audit, "norm");
-        audit_expansion(gold.data() + 7 * A, N, expected.half.data() + l * N, audit, "swiglu");
-        std::memcpy(expected.down.data() + l * A, gold.data() + 10 * A, A * 4);
+        if (hashing.valid()) {
+            hashing.get();  // the previous layer is hashed first, and its buffer is free again
+        }
+        hashing = std::async(std::launch::async, [&sha, g] { sha.update(g, LAYER_FLOATS * 4); });
+        add(audit_expansion_mt(g, A, norm.data(), "norm"));
+        add(audit_expansion_mt(g + 7 * A, N, expected.half.data() + l * N, "swiglu"));
+        std::memcpy(expected.down.data() + l * A, g + 10 * A, A * 4);
         on_norm(l, norm);
         for (int k = 0; k < 3; ++k) {
             w.seekg(std::streamoff(PINNED_OFFSETS[l][k]));
@@ -456,6 +575,11 @@ Audit stream_layers(const std::string &                                         
             on_weight(l, k, raw);
         }
     }
+    hashing.get();
+    auto digest = sha.finish();
+    require(digest == pins.fixture_sha, "fixture SHA256 " + digest + " != pinned " + pins.fixture_sha);
+    std::printf("fixture size=%llu sha256=%s ok (hashed while loading, before any kernel)\n",
+                (unsigned long long) pins.fixture_bytes, digest.c_str());
     return audit;
 }
 
@@ -528,11 +652,10 @@ struct Arm {
 };
 
 Pair run_joint(sycl::queue & q, Job & b) {
-    glimmer_joint_swiglu(&q, b.wg, b.wu, b.a, b.gate, b.up, b.half);
-    auto first = q.ext_oneapi_get_last_event();
-    must(first.has_value(), "the joint submission left no event");
-    auto end = glimmer_project(q, b.wd, b.half, b.down, int(FFN), int(WIDTH));
-    return { *first, end };
+    // The joint kernel's own event: the last event of the queue after a submission can be a marker instead.
+    auto first = glimmer_joint(&q, b.wg, b.wu, b.a, b.gate, b.up, b.half);
+    auto end   = glimmer_project(q, b.wd, b.half, b.down, int(FFN), int(WIDTH));
+    return { first, end };
 }
 
 const Arm ARMS[] = {
@@ -611,7 +734,10 @@ struct Rig {
         return q;
     }
 
+    double load_seconds = 0;
+
     Rig(const std::string & fixture, const std::string & gguf) : q(make_queue()), pool{ q, {} } {
+        auto t0 = Clock::now();
         jobs.reserve(LAYERS);
         for (size_t j = 0; j < LAYERS; ++j) {
             jobs.emplace_back(pool);
@@ -626,6 +752,8 @@ struct Rig {
         std::printf(
             "audit: %llu half expansions agree with the software conversion, %llu inexact (rounded as the oracle)\n",
             (unsigned long long) audit.values, (unsigned long long) audit.inexact);
+        load_seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+        std::printf("load: %.1f s (one fixture read with hash and audit, 153 weights, upload)\n", load_seconds);
     }
 
     void warm_and_poison() {
@@ -663,26 +791,51 @@ struct Train {
     long     host = 0;
 };
 
-Train summarize(const std::vector<Pair> & events, Clock::time_point t0, Clock::time_point t1) {
+struct Span {
+    uint64_t start, end;  // device timestamps in ns
+};
+
+// The event arithmetic over plain (start, end) pairs, joint then down for each FFN. Pure, so the self test can
+// feed it recorded numbers. `host_ns` is the submit-to-wait wall time of the same train.
+Train train_times(const std::vector<Span> & ev, long host_ns) {
+    require(ev.size() == 2 * LAYERS, "expected 102 events");
     Train    t;
     uint64_t start = 0, last = 0;
-    for (auto & p : events) {
-        for (const sycl::event * e : { &p.first, &p.last }) {
-            auto a = e->get_profiling_info<sycl::info::event_profiling::command_start>();
-            auto z = e->get_profiling_info<sycl::info::event_profiling::command_end>();
-            must(a >= last && z > a, "events overlap or are out of order");
-            if (!start) {
-                start = a;
-            }
-            last = z;
-            (e == &p.first ? t.joint : t.down) += z - a;
+    for (size_t i = 0; i < ev.size(); ++i) {
+        require(ev[i].start >= last && ev[i].end > ev[i].start, "events overlap or are out of order");
+        if (!start) {
+            start = ev[i].start;
         }
+        last = ev[i].end;
+        (i % 2 ? t.down : t.joint) += ev[i].end - ev[i].start;
     }
-    must(events.size() == LAYERS, "expected 51 FFNs");
     t.ns   = last - start;
     t.gaps = t.ns - t.joint - t.down;
-    t.host = long(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+    t.host = host_ns;
+    // A joint kernel counted as a gap (a marker event instead of the kernel) passes the order check above but shows
+    // up as a very short event and as gaps that hold the real kernel time.
+    for (size_t i = 0; i < ev.size(); ++i) {
+        require(ev[i].end - ev[i].start >= MIN_EVENT_NS, "event " + std::to_string(i) + " is " +
+                                                             std::to_string(ev[i].end - ev[i].start) +
+                                                             " ns, below the 0.5 ms floor: not the kernel's own event");
+    }
+    require(double(t.gaps) <= MAX_DEVIATION * double(t.ns),
+            "gaps hold " + std::to_string(t.gaps) + " of " + std::to_string(t.ns) + " ns: above 5% of the span");
+    require(std::fabs(double(t.ns) - double(host_ns)) <= MAX_DEVIATION * double(host_ns),
+            "device span " + std::to_string(t.ns) + " ns differs from host span " + std::to_string(host_ns) +
+                " ns by more than 5%");
     return t;
+}
+
+Train summarize(const std::vector<Pair> & events, Clock::time_point t0, Clock::time_point t1) {
+    std::vector<Span> ev;
+    for (auto & p : events) {
+        for (const sycl::event * e : { &p.first, &p.last }) {
+            ev.push_back({ e->get_profiling_info<sycl::info::event_profiling::command_start>(),
+                           e->get_profiling_info<sycl::info::event_profiling::command_end>() });
+        }
+    }
+    return train_times(ev, long(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()));
 }
 
 struct Sampler {
@@ -774,12 +927,13 @@ Train run_train(Rig & rig, const Arm & arm, Sampler * sampler, unsigned & count,
     return summarize(events, t0, t1);
 }
 
-int run_parity(const std::string &              fixture,
-               const std::string &              gguf,
-               const std::vector<const Arm *> & arms,
-               bool                             negative) {
-    check_fixture(fixture, gguf, real_pins(), true);
-    Rig rig(fixture, gguf);
+// The device modes check the cheap pins (size, GGUF) first; the fixture hash is checked while loading.
+void check_pins_before_load(const std::string & fixture, const std::string & gguf) {
+    checked_fixture_size(fixture, real_pins());
+    check_gguf(gguf, real_pins(), true);
+}
+
+int parity_arms(Rig & rig, const std::vector<const Arm *> & arms, bool negative) {
     int rc = 0;
     for (auto * arm : arms) {
         unsigned c, s, f;
@@ -804,10 +958,7 @@ int run_parity(const std::string &              fixture,
     return rc;
 }
 
-int run_time(const std::string & fixture, const std::string & gguf, const std::vector<const Arm *> & arms, int rounds) {
-    check_fixture(fixture, gguf, real_pins(), true);
-    Sampler sampler(std::getenv("GLIMMER_FREQ_DIR"));
-    Rig     rig(fixture, gguf);
+int time_arms(Rig & rig, Sampler & sampler, const std::vector<const Arm *> & arms, int rounds) {
     // Control parity first: every arm must be bit-exact before any timing counts.
     for (auto * arm : arms) {
         unsigned c, s, f;
@@ -842,6 +993,34 @@ int run_time(const std::string & fixture, const std::string & gguf, const std::v
     return rc;
 }
 
+int run_parity(const std::string &              fixture,
+               const std::string &              gguf,
+               const std::vector<const Arm *> & arms,
+               bool                             negative) {
+    check_pins_before_load(fixture, gguf);
+    Rig rig(fixture, gguf);
+    return parity_arms(rig, arms, negative);
+}
+
+int run_time(const std::string & fixture, const std::string & gguf, const std::vector<const Arm *> & arms, int rounds) {
+    check_pins_before_load(fixture, gguf);
+    Sampler sampler(std::getenv("GLIMMER_FREQ_DIR"));
+    Rig     rig(fixture, gguf);
+    return time_arms(rig, sampler, arms, rounds);
+}
+
+// Parity, then (only when every arm is bit-exact) timing, on one load of the fixture.
+int run_all(const std::string & fixture, const std::string & gguf, const std::vector<const Arm *> & arms, int rounds) {
+    check_pins_before_load(fixture, gguf);
+    Sampler sampler(std::getenv("GLIMMER_FREQ_DIR"));
+    Rig     rig(fixture, gguf);
+    int     rc = parity_arms(rig, arms, false);
+    if (rc) {
+        return rc;
+    }
+    return time_arms(rig, sampler, arms, rounds);
+}
+
 // ---------------------------------------------------------------- host-only self test
 
 struct Out {
@@ -869,6 +1048,41 @@ int run_self_test(const std::string & dir) {
         expect(s.finish() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 of abc");
         Sha256 e;
         expect(e.finish() == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 of nothing");
+        // One million 'a' (NIST vector), fed in odd pieces, through the portable rounds and the hardware ones.
+        std::string a(1000000, 'a');
+        for (bool soft : { true, false }) {
+            Sha256 m;
+            m.soft = soft;
+            for (size_t at = 0; at < a.size();) {
+                size_t n = std::min<size_t>(a.size() - at, at % 3 ? 4097 : 61);
+                m.update(a.data() + at, n);
+                at += n;
+            }
+            expect(m.finish() == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+                   soft ? "sha256 of a million a, portable rounds" : "sha256 of a million a, default rounds");
+        }
+    }
+    {
+        // The threaded expansion audit counts every value, and a non-finite value in a late chunk is refused.
+        std::vector<float> v(1000003);
+        for (size_t i = 0; i < v.size(); ++i) {
+            v[i] = float(i % 1000) * 0.125f + 0.1f;
+        }
+        std::vector<H> out(v.size());
+        auto           a    = audit_expansion_mt(v.data(), v.size(), out.data(), "test");
+        bool           same = a.values == v.size();
+        for (size_t i = 0; i < v.size(); i += 997) {
+            same = same && out[i] == hw_half(v[i]);
+        }
+        expect(same, "threaded audit covers every value with the hardware conversion");
+        v[v.size() - 2] = std::nanf("");
+        bool refused    = false;
+        try {
+            audit_expansion_mt(v.data(), v.size(), out.data(), "test");
+        } catch (const Refused &) {
+            refused = true;
+        }
+        expect(refused, "threaded audit refuses a non-finite value in its last chunk");
     }
     for (float x : { 0.0f, 1.0f, -2.5f, 65504.0f, 65520.0f, 6.1e-5f, 5.96e-8f, 2.98e-8f, 1.0009766f, 0.1f, -1e-9f }) {
         if (soft_half(x) != hw_half(x)) {
@@ -992,6 +1206,54 @@ int run_self_test(const std::string & dir) {
         build(".wrong", GGML_TYPE_Q4_K, 0);
         run("wrong tensor name is refused", f, pins, EXIT_REFUSED);
     }
+    {
+        // Event arithmetic. Each FFN: joint of `jn` ns, `gap1` ns, down of `dn` ns, `gap2` ns before the next.
+        auto train = [](uint64_t jn, uint64_t gap1, uint64_t dn, uint64_t gap2) {
+            std::vector<Span> ev;
+            uint64_t          at = 1000000;
+            for (size_t l = 0; l < LAYERS; ++l) {
+                ev.push_back({ at, at + jn });
+                at += jn + gap1;
+                ev.push_back({ at, at + dn });
+                at += dn + gap2;
+            }
+            return ev;
+        };
+        auto verdict = [&](const std::vector<Span> & ev, long host_ns) {
+            try {
+                train_times(ev, host_ns);
+                return 0;
+            } catch (const Refused &) {
+                return EXIT_REFUSED;
+            }
+        };
+        auto span_of = [](const std::vector<Span> & ev) {
+            return long(ev.back().end - ev.front().start);
+        };
+        // The measured run that was wrongly accepted: the joint recorded as a 116 ns marker, 2.1 ms of "gap" each.
+        auto bad = train(116, 2109000, 1362302, 0);
+        expect(verdict(bad, 179195408) == EXIT_REFUSED, "a train whose joint kernels are counted as gaps is refused");
+        auto good = train(2000000, 5000, 1362302, 5000);
+        expect(verdict(good, span_of(good) + span_of(good) / 100) == 0, "a plausible train is accepted");
+        expect(verdict(train(400000, 5000, 1362302, 5000), 0 + span_of(train(400000, 5000, 1362302, 5000))) ==
+                   EXIT_REFUSED,
+               "one event shorter than 0.5 ms is refused");
+        auto gappy = train(2000000, 150000, 1362302, 150000);
+        expect(verdict(gappy, span_of(gappy)) == EXIT_REFUSED, "gaps above 5% of the span are refused");
+        expect(verdict(good, span_of(good) * 12 / 10) == EXIT_REFUSED,
+               "a device span 20% under the host span is refused");
+        expect(verdict(good, span_of(good) * 8 / 10) == EXIT_REFUSED,
+               "a device span 20% over the host span is refused");
+        auto overlap     = good;
+        overlap[7].start = overlap[6].end - 1;
+        expect(verdict(overlap, span_of(good)) == EXIT_REFUSED, "overlapping events are refused");
+        auto order = good;
+        std::swap(order[10], order[12]);
+        expect(verdict(order, span_of(good)) == EXIT_REFUSED, "events out of order are refused");
+        auto few = good;
+        few.pop_back();
+        expect(verdict(few, span_of(good)) == EXIT_REFUSED, "fewer than 102 events are refused");
+    }
     std::printf("%s self-test (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? EXIT_REFUSED : 0;
 }
@@ -1003,6 +1265,7 @@ int usage() {
         "       replay --parity F M [--arms a,b]\n"
         "       replay --parity-negative F M      (build against the no-cuts library)\n"
         "       replay --time F M [--arms a,b] [--rounds n]\n"
+        "       replay --all F M [--arms a,b] [--rounds n]   (parity, then timing, one load)\n"
         "       replay --self-test DIR\n"
         "exit: 0 pass, 77 fixture missing, 1 refused, 2 error, 3 mismatch, 4 negative control matched, 5 usage\n");
     return EXIT_USAGE;
@@ -1029,7 +1292,7 @@ int main(int argc, char ** argv) try {
         }
         if (!std::strcmp(argv[i], "--arms") && mode != "--check-fixture") {
             arms = argv[i + 1];
-        } else if (!std::strcmp(argv[i], "--rounds") && mode == "--time") {
+        } else if (!std::strcmp(argv[i], "--rounds") && (mode == "--time" || mode == "--all")) {
             rounds = std::atoi(argv[i + 1]);
         } else {
             return usage();
@@ -1046,6 +1309,9 @@ int main(int argc, char ** argv) try {
     }
     if (mode == "--parity-negative") {
         return run_parity(fixture, gguf, list, true);
+    }
+    if (mode == "--all") {
+        return run_all(fixture, gguf, list, rounds > 0 ? rounds : (list.size() > 1 ? 2 : 1));
     }
     if (mode == "--time") {
         return run_time(fixture, gguf, list, rounds > 0 ? rounds : (list.size() > 1 ? 2 : 1));
