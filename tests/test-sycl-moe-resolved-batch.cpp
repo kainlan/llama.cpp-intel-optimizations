@@ -304,8 +304,9 @@ static bool check_lease_lookup(const std::vector<ggml_sycl::moe_batch_route> & r
         CHECK(b.requested_layout() == route.requested_layout && b.actual_layout() == route.actual_layout);
         CHECK(b.byte_offset() == route.byte_offset && b.has_ready_event() == route.has_ready_event);
         CHECK(!route.has_ready_event || b.ready_event() == route.ready_event);
-        CHECK(b.lease().stable_identity_equal(route.lease) && b.lease().resolve().ptr == route.lease.resolve().ptr);
-        // The retained lease is the first route with the same stable identity.
+        CHECK(b.lease().stable_identity_equal(route.lease));
+        // The retained lease is the first route with the same stable identity, so its address can differ from this
+        // route's own ("different-backing" below).
         auto first = std::find_if(routes.begin(), routes.end(), [&](const moe_batch_route & prior) {
             return prior.lease.stable_identity_equal(route.lease);
         });
