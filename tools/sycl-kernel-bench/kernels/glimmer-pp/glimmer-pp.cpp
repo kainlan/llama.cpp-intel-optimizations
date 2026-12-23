@@ -125,6 +125,30 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
         }
     }
 
+    // Ask for the packed K256 panels that no worker has loaded yet, and keep nothing.
+    // Six of the eight workers that issue no demand load here cover one panel of 64
+    // columns: two column halves (or matrices) x three 48-byte x 32-row strips.
+    template <bool joint, int ahead, class Tile>
+    static ESIMD_INLINE void hint(const Tile & tile, int ib, int tid, int col) {
+        static_assert(ahead >= 2, "the next panel is already a demand load");
+        const int strip = tid - 8, panels = tile.K / 256;
+        if (strip < 0 || strip >= 6) {
+            return;
+        }
+        const int half    = strip / 3;
+        const U * weights = tile.w;
+        if constexpr (joint) {
+            weights = half ? tile.wu : tile.w;
+        }
+        const int y = col + (joint ? 0 : 32 * half);
+#pragma nounroll
+        for (int p = ib ? ib + ahead : 2; p <= ib + ahead && p < panels; ++p) {
+            prefetch_2d<U, 12, 32>(
+                weights, 144 * panels - 1, tile.N - 1, 144 * panels - 1, p * 36 + 12 * (strip % 3), y,
+                properties{ cache_hint_L1<cache_hint::uncached>, cache_hint_L2<cache_hint::cached> });
+        }
+    }
+
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         slm_init<J * bank>();
         int tid = it.get_local_linear_id(), g = it.get_group_linear_id();
@@ -136,7 +160,7 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
 
     // Use each kernel's fields directly. Repacking Epilogue as a Reuse temporary
     // changes register allocation and duplicates math instructions on G31.
-    template <bool leaf, bool swiglu = false, bool joint = false, class Tile>
+    template <bool leaf, bool swiglu = false, bool joint = false, int ahead = 0, class Tile>
     static ESIMD_INLINE void project(const Tile & tile, int tid, int row, int col, int cut, int index) {
         static_assert(!leaf || !swiglu);
         static_assert(!joint || swiglu);
@@ -177,6 +201,9 @@ template <int M, int J, int Workers, int Step, int Mode> struct Reuse {
                     words[h]  = mx::load_2d<HW, U, 4, 16, 1, true>(weights, pitchw - 1, tile.N - 1, pitchw - 1,
                                                                    (ib + 1) * 36 + payload(tid), y);
                 }
+            }
+            if constexpr (ahead > 0) {
+                hint<joint, ahead>(tile, ib, tid, col);
             }
             xe::split_barrier<xe::split_barrier_action::wait>();
             if (ib + 1 < (leaf ? limit : tile.K / 256) && early) {
@@ -335,6 +362,49 @@ template <int M, int J, int Workers, int Step, int Mode, bool keep> struct Joint
         int col = (g % pitch) * 32, row = (g / pitch * Workers + tid) * 8 * M;
         int cut = glimmer_split(K, N, row, col);
         Reuse<M, J, Workers, Step, Mode>::template project<false, true, true>(*this, tid, row, col, cut, 0);
+    }
+
+    auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+// Reuse and Joint with a compressed-weight hint Ahead panels early. Each keeps the
+// argument layout of its control, so a paired trial differs by the hint alone.
+template <int Ahead, bool joint> struct Hint;
+
+template <int Ahead> struct Hint<Ahead, false> {
+    const U *   w, *a;
+    float *     out;
+    const int * reserved;
+    int         K, N;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        slm_init<4 * bank>();
+        int tid = it.get_local_linear_id(), g = it.get_group_linear_id();
+        int pitch = N / 64;
+        int col = (g % pitch) * 64, row = (g / pitch * 16 + tid) * 32;
+        int cut = glimmer_split(K, N, row, col);
+        Reuse<4, 4, 16, 2, 3>::template project<false, false, false, Ahead>(*this, tid, row, col, cut, 0);
+    }
+
+    auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+template <int Ahead> struct Hint<Ahead, true> {
+    const U *   wu;
+    float *     up_prefix;
+    H *         down_input;
+    const U *   w, *a;
+    float *     out;
+    const int * reserved;
+    int         K, N;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        slm_init<4 * bank>();
+        int tid = it.get_local_linear_id(), g = it.get_group_linear_id();
+        int pitch = N / 32;
+        int col = (g % pitch) * 32, row = (g / pitch * 16 + tid) * 32;
+        int cut = glimmer_split(K, N, row, col);
+        Reuse<4, 4, 16, 2, 3>::template project<false, true, true, Ahead>(*this, tid, row, col, cut, 0);
     }
 
     auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
@@ -604,3 +674,45 @@ sycl::event glimmer_project(sycl::queue & queue, const void * w, const void * a,
 extern "C" void glimmer_pp_experiment(void * queue, const void * w, const void * a, float * o, int k, int n) {
     glimmer_project(checked_queue(queue), w, a, o, k, n);
 }
+
+#ifdef GLIMMER_HINTS
+template <int Ahead, bool joint> static sycl::event hinted(sycl::queue & q, const xmx2::Hint<Ahead, joint> & kernel) {
+    return q.parallel_for(sycl::nd_range<1>((kernel.N / (joint ? 32 : 64)) * 16, 16), kernel);
+}
+
+// ahead: 2, 4 or 6 panels of K256. The joint form needs the arguments of glimmer_joint_swiglu.
+sycl::event glimmer_project_hint(sycl::queue & queue,
+                                 int           ahead,
+                                 bool          joint,
+                                 const void *  wu,
+                                 const void *  w,
+                                 const void *  a,
+                                 float *       up_prefix,
+                                 float *       out,
+                                 void *        down_input,
+                                 int           k,
+                                 int           n) {
+    auto & q = checked_queue(&queue);
+    if (joint ? k != 6656 || n != 19968 || !wu || !up_prefix || !down_input : wu || up_prefix || down_input) {
+        throw std::runtime_error("unsupported Glimmer hint input");
+    }
+    const auto run = [&](auto distance) {
+        constexpr int d = decltype(distance)::value;
+        const auto    u = static_cast<const uint32_t *>(wu), g = static_cast<const uint32_t *>(w),
+                   act = static_cast<const uint32_t *>(a);
+        auto * half    = static_cast<sycl::half *>(down_input);
+        return joint ? hinted(q, xmx2::Hint<d, true>{ u, up_prefix, half, g, act, out, nullptr, k, n }) :
+                       hinted(q, xmx2::Hint<d, false>{ g, act, out, nullptr, k, n });
+    };
+    switch (ahead) {
+        case 2:
+            return run(std::integral_constant<int, 2>{});
+        case 4:
+            return run(std::integral_constant<int, 4>{});
+        case 6:
+            return run(std::integral_constant<int, 6>{});
+        default:
+            throw std::runtime_error("unsupported Glimmer hint distance");
+    }
+}
+#endif

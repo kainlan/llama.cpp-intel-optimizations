@@ -202,3 +202,14 @@ mark and charges that add up to the device span.
 A mark is not free: the runtime may submit a marker command of about 3 us to
 answer it. The checker prices it from the nodes that only view a tensor and
 subtracts it in the role table. Never benchmark a build with this patch.
+
+## Compressed-weight hints (9w2k, code shape only)
+
+Build the diagnostic library with `-DGLIMMER_HINTS` and run `check-isa.py --hints`
+(needs `iga64`). Six kernels ask for packed weights 2, 4 or 6 K256 panels early.
+Workers 8 to 13, which issue no demand load at that point, each send one 48-byte
+by 32-row strip, so no strip is requested twice by a group. The check requires
+the five unchanged controls and, in each variant, exactly one block load to the
+null register with every other send, DPAS and barrier count equal to its control.
+The `project` template gained a parameter; the control device text did not change.
+No speed has been measured. Section 36 lost time with *activation* prefetch.
