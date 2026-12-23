@@ -394,7 +394,7 @@ At exit the library prints the switches as parsed and one counter per hook:
 GLIMMER switches best=1 fa_tile=128 mask_once=1 norm=1 qhint=1 hints_built=1
 9IO2 norm=<fused norm kernels>            101 per 512-row batch when on
 QHINT q=<hinted q-shape launches>         103 per 512-row batch when on
-FATILE ops=<attention ops run in tiles>   at most 52 per start-0 batch when on
+FATILE ops=<attention ops run in tiles>   52 per start-0 batch when on
 MASKONCE staged=<masks staged> reused=<staged masks reused>
 ```
 

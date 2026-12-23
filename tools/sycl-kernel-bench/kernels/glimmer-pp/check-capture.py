@@ -44,11 +44,13 @@ def check_hooks(lines: list[str], full: int, warm: int = 0) -> dict[str, int]:
     if hinted != (103 * full if qhint else 0):
         raise ValueError(f'Q hint {"on" if qhint else "off"}: QHINT q={hinted}, want {103 * full if qhint else 0}')
     # Only start-0 batches (the first and each warm one) have the proven causal mask, 52 attention ops each.
-    if tile_on != (tiles > 0) or tiles > 52 * (1 + warm):
+    if tiles != (52 * (1 + warm) if tile_on else 0):
         raise ValueError(f'attention tiles {"on" if tile_on else "off"}: FATILE ops={tiles}, '
-                         f'want {"1.." + str(52 * (1 + warm)) if tile_on else 0}')
-    if mask_once != (staged > 0 and reused > 0) or (not mask_once and staged + reused):
-        raise ValueError(f'mask once {"on" if mask_once else "off"}: MASKONCE staged={staged} reused={reused}')
+                         f'want {52 * (1 + warm) if tile_on else 0}')
+    # Every graph has two masks for its 52 attention ops: 2 staged and 50 reused, short batches and decodes included.
+    if (staged < 2 * full or staged % 2 or reused != 25 * staged) if mask_once else staged + reused:
+        raise ValueError(f'mask once {"on" if mask_once else "off"}: MASKONCE staged={staged} reused={reused}, '
+                         f'want {f"at least {2 * full} staged and 25 reused for each" if mask_once else "0 and 0"}')
     return dict(best=best, fa_tile=tile if tile_on else 0, mask_once=mask_once, norm=norm, qhint=qhint)
 
 
@@ -287,7 +289,6 @@ def self_test() -> None:
         dict(best=1, qhint=0),  # BEST without the Q hint
         dict(best=0, tile=256, mask_once=0, norm=0, qhint=0),
         dict(best=0, tile=64, mask_once=0, norm=0, qhint=0),  # unsupported tile: the hook is off
-        dict(ops=1),  # some start-0 attention ops declined: on, still ran
     ]
     for kw in good:
         check_hooks(hook_lines(3, **kw), 3)
@@ -301,10 +302,13 @@ def self_test() -> None:
         'qhint short': hook_lines(3, q=308),
         'qhint without hinted library': hook_lines(3, hints=0),
         'tile on, zero': hook_lines(3, ops=0),
+        'tile on, one op declined': hook_lines(3, ops=51),
         'tile off, ran': hook_lines(3, tile=0, ops=52),
         'tile more than start-0 ops': hook_lines(3, ops=53),
         'mask on, never reused': hook_lines(3, reused=0),
         'mask on, never staged': hook_lines(3, staged=0),
+        'mask on, one reuse short': hook_lines(3, reused=149),
+        'mask on, fewer graphs than batches': hook_lines(3, staged=4, reused=100),
         'mask off, staged': hook_lines(3, mask_once=0, staged=2),
         'mask off, reused': hook_lines(3, mask_once=0, reused=1),
         'no switches line': hook_lines(3)[1:],
