@@ -193,7 +193,7 @@ FILES = [
     # the Q4_K prompt projections: the graph walk calls ggml_sycl_q4_prompt_try (ggml-sycl.cpp, fusion site bit 9)
     # on the default route for a 512-row Q4_K group of the 6656-wide shapes it names (FFN, Q/K/V/gate, output)
     "q4-prompt.cpp",
-    # the 8-bit FFN product: the graph walk calls it from the same group when GGML_SYCL_PP_FFN_INT8=1 (opt-in)
+    # the 8-bit FFN product: the graph walk calls it from the same group unless GGML_SYCL_PP_FFN_INT8=0
     "q4-int8-prompt.cpp",
     # the fused post norm, residual, pre norm and half cast: the graph walk calls ggml_sycl_norm_prompt_try
     # (ggml-sycl.cpp, fusion site bit 10) on the default route for the 512-row chain of the 6656-wide model it names

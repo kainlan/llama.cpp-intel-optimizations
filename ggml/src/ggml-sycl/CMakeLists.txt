@@ -87,7 +87,7 @@ file(GLOB   GGML_SOURCES_SYCL "*.cpp")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_joint_matrix.*\\.cpp$")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_tensor_parallel\\.cpp$")
 # q4-prompt.cpp is the Q4_K prompt projection kernels, norm-prompt.cpp the fused norm kernel that feeds them and
-# q4-int8-prompt.cpp the 8-bit FFN product (opt-in, GGML_SYCL_PP_FFN_INT8): their
+# q4-int8-prompt.cpp the 8-bit FFN product (the default, GGML_SYCL_PP_FFN_INT8=0 turns it off): their
 # own shared library when the AOT large-GRF link is available (ggml-sycl-prompt, below), else compiled into ggml-sycl
 # there.
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "/(q4|norm)-prompt\\.cpp$|/q4-int8-prompt\\.cpp$")

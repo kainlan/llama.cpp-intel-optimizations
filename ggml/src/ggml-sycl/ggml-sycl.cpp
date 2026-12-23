@@ -119529,8 +119529,8 @@ struct ggml_sycl_q4_prompt_group {
     float *                  down_d = nullptr;
 };
 
-// GGML_SYCL_PP_FFN_INT8=1 swaps the FFN group's kernels for the 8-bit product. Read once. It changes tokens, so
-// only the value 1 turns it on; any other non-empty value other than 0 stays off and says so once.
+// The FFN group's kernels are the 8-bit product unless GGML_SYCL_PP_FFN_INT8=0 (the exact FP16 path). Read once.
+// Unset, empty and 1 are on; any other value is off and says so once: whoever sets it most likely wants it off.
 static bool ggml_sycl_q4_prompt_int8_enabled() {
     static const bool on = [] {
         const char * v = std::getenv("GGML_SYCL_PP_FFN_INT8");
@@ -119538,7 +119538,10 @@ static bool ggml_sycl_q4_prompt_int8_enabled() {
             case GGML_SYCL_Q4_INT8_SWITCH_ON:
                 return true;
             case GGML_SYCL_Q4_INT8_SWITCH_BAD:
-                GGML_LOG_WARN("[SYCL] GGML_SYCL_PP_FFN_INT8=%s is not 1: the 8-bit prompt FFN stays off\n", v);
+                GGML_LOG_WARN(
+                    "[SYCL] GGML_SYCL_PP_FFN_INT8=%s is not 0 or 1: the 8-bit prompt FFN is off "
+                    "(unset it or set 1 for the default)\n",
+                    v);
                 break;
             case GGML_SYCL_Q4_INT8_SWITCH_OFF:
                 break;
@@ -119912,7 +119915,9 @@ static void ggml_sycl_q4_prompt_note(const char * path, const char * name) {
         if (n == 1) {
             GGML_LOG_WARN("Q4_K prompt projections: %s path active (first at %s)\n", path, name);
             if (i == 5) {
-                GGML_LOG_WARN("prompt FFN is approximate (GGML_SYCL_PP_FFN_INT8=1: 8-bit weights and activations)\n");
+                GGML_LOG_INFO(
+                    "prompt FFN runs in 8-bit weights and activations; GGML_SYCL_PP_FFN_INT8=0 selects the "
+                    "exact FP16 path\n");
             }
         }
         if (ggml_sycl_graph_diag_enabled()) {

@@ -6,8 +6,8 @@
 // 8-bit product of the Q4_K feed-forward block for 512 rows on the B70 (Battlemage G31): the Q4_K weights are
 // expanded in shared local memory to int8 (16-bit fixed point, one scale per 256 block) and multiplied with int8
 // activations on the XMX (dpas) into int32 chains, scaled per block in fp32. It is approximate by construction
-// (the result differs from the exact group in the quantisation of both operands), which is why the backend keeps
-// it behind GGML_SYCL_PP_FFN_INT8. Kernels: q4-int8-prompt.cpp.
+// (the result differs from the exact group in the quantisation of both operands), which is why the backend lets
+// GGML_SYCL_PP_FFN_INT8=0 select the exact group instead. Kernels: q4-int8-prompt.cpp.
 //
 // Same contract as q4-prompt.hpp: every entry only submits to the in-order queue and returns the kernel's event;
 // it checks nothing on the device and throws nothing. The caller (the backend's graph walk) has already

@@ -225,8 +225,8 @@ static void check_sweep() {
     check_condition(ok == 4000 && refused == 0);
 }
 
-// GGML_SYCL_PP_FFN_INT8: only "1" turns the path on; unset, empty and "0" are off and silent; every other value is
-// off and warned about. The verdict is of the exact text, so "01", "1 " and "true" are not "1".
+// GGML_SYCL_PP_FFN_INT8: the path is on by default. Unset, empty and "1" are on and silent; "0" turns it off; every
+// other value is off and warned about once. The verdict is of the exact text, so "00", "0 " and "false" are not "0".
 static void check_switch() {
     struct row {
         const char *             value;
@@ -234,8 +234,8 @@ static void check_switch() {
     };
 
     const row rows[] = {
-        { nullptr, GGML_SYCL_Q4_INT8_SWITCH_OFF },
-        { "",      GGML_SYCL_Q4_INT8_SWITCH_OFF },
+        { nullptr, GGML_SYCL_Q4_INT8_SWITCH_ON  },
+        { "",      GGML_SYCL_Q4_INT8_SWITCH_ON  },
         { "0",     GGML_SYCL_Q4_INT8_SWITCH_OFF },
         { "1",     GGML_SYCL_Q4_INT8_SWITCH_ON  },
         { "2",     GGML_SYCL_Q4_INT8_SWITCH_BAD },

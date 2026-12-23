@@ -2900,6 +2900,9 @@ last measurement of a normal build before this section is §34 (1197.70 PP512, 4
    *Amended 2026-12-23:* the tiles are taken only at head dimension 128, the one whose output was measured equal; see
    the review round at the end of this section.
 6. *Exactness.* The §13 capture must give the same 40 rows, and the run must show that each path was used.
+   *Amended 2026-12-23 (llama.cpp-dw8e):* the 8-bit FFN of section 79 is on by default, so the section 13 capture is
+   byte-exact only with `GGML_SYCL_PP_FFN_INT8=0`. Byte-exact captures and bit comparisons against the ordinary path are
+   taken with the switch at 0; `scripts/check-q4-prompt-paths.py --exact-ffn` checks such a run.
 
 **Packages.** A: attention tiles and mask staged once (`fattn*`). B: projection kernels with the 6-panel Q hint. C:
 fused norm, after B.
@@ -3190,7 +3193,7 @@ producer, and a larger bank moves that wait without shortening it. `32r-x4` also
 The 110 ms screen is not reached. `32r-early` stays the best exact arm: 128 to 130 ms at about 2380 MHz against 179 to
 180 for the exact FFN, about 50 ms of the prompt.
 
-### 79. Arm 32r-early in the library (s9j7, off by default)
+### 79. Arm 32r-early in the library (s9j7, on by default since 2026-12-23)
 
 The arm of section 78 now lives in `ggml-sycl-prompt` (`q4-int8-prompt.{hpp,cpp}`, planner `q4-int8-plan.hpp`) and is
 chosen for the FFN group of the 512-row Q4_K prompt path when `GGML_SYCL_PP_FFN_INT8=1`. The default is off because it
@@ -3211,7 +3214,15 @@ changes tokens; the switch is read once and the first use prints one WARN. Atten
   33.36 and 33.34 t/s, unchanged. Quality against the ordinary path (`llama-perplexity --kl-divergence`): text 1 KL
   0.00125 with the same top token in 98.22 %; text 2 KL 0.00054 and 99.54 %. The device test passed and its controls were
   caught.
-- It stays off by default: it changes the numbers, and turning it on is the user's decision.
+- It was off by default at first: it changes the numbers, and turning it on was the user's decision.
+
+**Decision 2026-12-23 (llama.cpp-dw8e): on by default.** `GGML_SYCL_PP_FFN_INT8` unset, empty or `1` is on; `0` is the
+exact FP16 path; any other value is off too, with one WARN that names the value.
+Reason: the CPU backend rounds activations the same way (one scale per 256 values), and decode on this card also
+multiplies 8-bit activations, so prompt processing now matches how the rest of the engine already treats activations.
+Limit: the CPU keeps the stored Q4_K weights as they are, while this kernel also re-rounds them to int8 with one
+scale per 256 block, which adds a KL of about 0.0002 (0.00130 against 0.00111 in section 75). The first use prints one INFO
+line that says how to get the exact path. Byte-exact captures are taken with the switch at 0 (section 74, ruling 6).
 
 **Gates on the merged tip (ed3c1c033e, switch unset).** The section 13 capture is unchanged and its log shows every
 path. Mistral stops at 10 and GPT-OSS returns the exact count line on the B70 and on the B50; the B70 Glimmer chat
