@@ -240,7 +240,8 @@ manifest, not another logit file. This is not same-build A0 evidence. Local arch
   mask-replay on each reserve. F16 src1 grew from 8 to 32 MiB (two allocations, zero in-op growth;
   `stderr:377061–64`). This blocks memory qualification, not evidence of a leak. Peak sampled VRAM
   30,694 MiB, host backing 27,554,300 KiB, recovered to 5,656,920 KiB. Arena release `:377074`.
-- **Prompt:** 52 ring / 18 CPU, 216 windows, zero misses. Of 6,665,337,448 B H2D, 5,524,881,408 B
+- **Prompt:** 52 ring and 4 CPU layer-batches (the log's 18 CPU decisions include 14 from the one-token
+  warmup), 216 windows, zero misses. Of 6,665,337,448 B H2D, 5,524,881,408 B
   staged weights (`moe-stream-plan.cpp:685`). All 4,959 staging timestamps failed on the unprofiled
   copy queue. Hybrid input D2H 752,287,744 B and output H2D 734,724,096 B. PLE input H2D 14,467,072 B.
   There were 156 ID refreshes, 312 reuses and three chained requests. The 100 resident gate-to-next
@@ -378,7 +379,7 @@ At `cc46f6db33`, one guarded plain `test-fixed-prefix` replay with `GGML_SYCL_F1
 kept the `ple-replay` graph controls and 1,048,576-token capacity. Both placement publications matched
 all 30,720 role records: 6,604 device triplets, 68 ring slots and ten host KV layers. F16 src1 plan,
 peak demand and capacity were all **8 MiB**, with one allocation and zero in-op growths. The prompt
-still streamed 5,268 MiB (52 ring / 18 CPU layer-batches). Peak sampled VRAM was 30,696 MiB.
+still streamed 5,268 MiB (52 ring / 18 CPU decisions, 14 of the CPU ones from warmup). Peak sampled VRAM was 30,696 MiB.
 
 All 128 greedy IDs and 31,784,960 FP32 logits matched the saved reference byte for byte. Diagnostic
 rates were 336.97 PP t/s and 21.57 TG t/s (127 decode inputs). Plain replay did **not** record ordered
@@ -387,7 +388,19 @@ Local evidence: `.codescout/measurements/woon-model-cc46f6db33/` (`SHA256SUMS` S
 `be9fbbcd89c1`); run `sha256sum -c SHA256SUMS` and `python3 -B audit.py` there with the reference
 archives present.
 
-### Bounded serial versus tiled DOT4: model-free pass, live reference failed
+### Bounded serial versus tiled DOT4: exact pair accepted
+
+**Accepted 2026-12-22 (`llama.cpp-woon`).** At `8a4954236b`, one guarded `layers` run per arm gave a
+serial reference and a tiled replay with identical bytes: `rows.bin` `d70bc14a0235` and ordered
+`prompt-routes.bin` `8a74aeaeabdb` (SHA-256 prefixes). Projected to logits, all 128 predictions match
+the archived plain control `7c63ba94f807`. The receipt checker first refused the evidence and was
+corrected **after** both runs (`0c50efd2fc`, `d8c65011c1`): it now reads a record that landed inside a
+log line and allows one UCX inotify notice on stdout. A separate review accepted those corrections.
+The pair proves arithmetic and route parity for the private split policy. It is not a timing comparison
+and changes no default. Local evidence: `.codescout/measurements/442z-layers-8a4954236b/`
+(`SHA256SUMS.pair` prefix `9d9709d80f36`).
+
+#### Earlier attempt at `1c122b28a7`: model-free pass, live reference failed
 
 At `1c122b28a7`, the private model-free B70 pair matched all 219,152,384 output bytes (28 complete
 outputs over 30 graphs per process). The 131,074 serial versus 66 tiled prompt submissions include
@@ -403,7 +416,7 @@ this rejection. The failed row was not written; its actual ID and differing bits
 Both placement frames matched at 1,048,576-token capacity, with 6,604 device expert triplets and ten
 host KV layers. After warmup, the four prompt calls submitted 8,192 one-channel GEMMs each. The
 8 MiB scratch allocation did not grow. These checks do not identify the source of the logit drift.
-There is no accepted reference, tiled model replay, route comparison or speed result for this pair.
+This attempt produced no accepted reference, tiled replay, route comparison or speed result.
 Local failed evidence: `.codescout/measurements/woon-layers-1c122b28a7/` (`SHA256SUMS` prefix
 `b57977670495`). Do not reuse the partial rows as a reference.
 
@@ -457,7 +470,8 @@ GGUF to check just the 2,176-byte embedding row for token 5236. PLE begins at la
 are `3e92dd6a` for both paths. This allows grouping and optional FP32 rounding inside each work-item;
 it does not check `rsqrt`, gamma multiplication or the rejected device buffers. The next changed RMS
 is 128x32 before `linear_attn_out-0` and depends on recurrent state. Neither synthetic counterexample
-identifies the first live mismatch. Keep the exact history gate closed.
+identifies the first live mismatch. The later accepted pair passed the exact history gate by keying each
+callback-sliced split to the plain run's arithmetic, not by relaxing the gate.
 
 The reduction difference is possible on **real retained inputs** too. The audit uses exact integer
 squares and bounds every grouping within a lane, then applies the same FP32 XOR tree. On prediction
@@ -485,6 +499,66 @@ and without a backend crossing, but no new buffer requests in this fixture. This
 full model fits. Check both graph shapes against planned chunk limits, actual placement, route and
 logit equality, and measured PP and TG costs before considering promotion.
 
+## Matched baseline and ranked ceilings (A2, `llama.cpp-31oy`)
+
+One traced process, `ple-replay`, supplies every figure here. Its logits match the plain control and its
+per-layer counts agree with the accepted pair's ordered routes (`qwen4-b70-drift.py`; aggregates, with
+no proof for the cropped layer 39). The plain `cc46f6db33` rates above come from another process and are
+**not** combined with it. Level-5 logging, queue profiling and event tracing were on, so host shares are
+inflated by an unknown amount. Use the ranking to choose the next experiment, not to predict a speedup.
+
+Cold startup 104.068 s. Peak sampled VRAM 30,694 MiB, host backing 27,554,300 KiB. The prompt spans
+5,157.7 ms from its first split to its last, after 183.7 ms that no scheduler record covers. The 127
+decode graphs span 7,424.4 ms; the first two took 304.0 and 149.7 ms, the median of the rest is 51.5 ms.
+
+| Submitting thread, disjoint, ms | Prompt | Decode |
+| --- | ---: | ---: |
+| SYCL split compute: recorded waits | 538.7 | 48.8 |
+| SYCL split compute: inside a submission | 851.8 | 1,020.7 |
+| SYCL split compute: neither | 2,760.3 | 3,790.0 |
+| CPU split compute (attention and indexer) | 492.3 | 715.6 |
+| Split inputs, SYCL + CPU | 146.9 | 1,338.4 |
+| Between splits | 1.8 | 65.4 |
+| Between graphs | 365.9 | 445.7 |
+| **Wall** | **5,157.7** | **7,424.4** |
+
+Concurrently, labelled device kernels cover 2,207.8 ms of the prompt and 328.2 ms of decode, and host
+expert jobs 1,071.9 and 914.8 ms. **Unresolved:** for 1,990.0 ms of the prompt and 4,817.9 ms of decode
+the trace records no wait, submission, device kernel or expert job. That time includes the CPU splits
+and graph gaps above, plus unlabelled kernels and host work it cannot separate. All 4,959 staging copies
+and 1,626 decode events have no device stamp, so both device unions are lower bounds.
+
+| Layers | Attention KV | Experts on device | Prompt executor | Decode experts |
+| --- | --- | ---: | --- | --- |
+| 0–24 | Host, CPU at 3, 7, 11, 15, 19, 23 | 256 each | Device, resident | Device |
+| 25 | None (recurrent) | 204 | Device + CPU, 4 batches | Device + CPU |
+| 26–38 | Host, CPU at 27, 31, 35 | 0 | Staged prefix + CPU suffix, 52 batches | CPU |
+| 39 | Host, CPU | 0 | One row after the crop, CPU | CPU |
+
+The placement log and the executor agree in every layer: 6,604 resident triplets, 5,268 MiB staged only
+in layers 26–38. PLE runs at layer 1 on the device; its 14,467,072 B of input are in the transfer census.
+
+**Candidate ceilings.** Each is the wall during which that activity ran, as if it became free and nothing
+replaced it. They overlap. **Do not add them.**
+
+| Candidate | Prompt, ms (share) | Decode, ms (share) | Next step |
+| --- | ---: | ---: | --- |
+| D1/D2 decode dispatch: SYCL split compute outside recorded waits | n/a | 4,810.6 (64.8%) | First for decode. D1 must count it without this tracing |
+| H1–H5 host experts: CPU jobs, staged dots, island joins | 1,443.3 (28.0%) | 914.8 (12.3%), out of scope for H | Proceed, prompt only |
+| G1/G2 resident dequant + GEMM | 1,113.9 (21.6%) | 0 | Proceed; dequant 793.7 against GEMM 320.3 |
+| K1/K2 all CPU splits and split inputs | 639.2 (12.4%) | 2,053.9 (27.7%) | Proceed to the bound. The prompt clears K1's 10% bar only before charging GPU attention and displaced experts |
+| C1/C2 split inputs, contained in K | 146.9 (2.8%) | 1,338.4 (18.0%) | Decode only |
+| H6 and other work between graphs | 365.9 (7.1%) | 445.7 (6.0%) | Design only. PLE gathering is not separated from graph setup or output handling |
+| R2/R3 expert-ID snapshot waits | 293.3 (5.7%) | 0 | Offline proof first; small ceiling |
+| R4 ID reuse | Already one refresh per layer-batch | No recorded wait | Expect no change |
+
+- **Decode is not limited by labelled kernels.** Making all of them free removes at most 328.2 ms plus
+  the unstamped events. The submitting thread waited for only 488.8 ms in total, so faster kernels or
+  expert jobs alone cannot save more than that unless it also blocks somewhere the trace does not record.
+- **Host-resident experts double the dispatch cost of a layer.** SYCL split compute is 71.0 ms per layer
+  over layers 0–22 and 143.7 ms over 23–38 across the 127 steps.
+- No candidate is a measured gain, and none changes a default.
+
 ## Reproduce offline
 
 Run [the calculator](qwen4-b70-roofline.py) from the repository root, with assertions enabled. The first
@@ -492,12 +566,14 @@ command requires only Python 3. The second independently checks the recorded rou
 per-row uniqueness, batch and placement counts and adjacent manifest n-grams. The third checks the separate
 staging ledger digest, phase sizes, ring legs and QSA crossings if the private captures are available. The fourth
 checks 15,310 small histogram cases, then joins the archived hybrid decisions, role counts and replies.
+The fifth prints the A2 partition, ceilings and all 40 layers; it refuses any other archive.
 
 ```sh
 python3 docs/backend/data/qwen4-b70-roofline.py
 python3 docs/backend/data/qwen4-b70-roofline.py --routes /Apps/llama.cpp/.codescout/measurements/tp42-fayu/probe/prompt-routes.bin
 python3 docs/backend/data/qwen4-b70-roofline.py --transfers /Apps/llama.cpp/.codescout/measurements/q4r-ple-8d264ae8b0/ple-replay/transfers.json
 python3 docs/backend/data/qwen4-b70-prefix.py /Apps/llama.cpp/.codescout/measurements/q4r-ple-8d264ae8b0/ple-replay
+python3 docs/backend/data/qwen4-b70-baseline.py /Apps/llama.cpp/.codescout/measurements/q4r-ple-8d264ae8b0/ple-replay
 ```
 
 Local sources under `.codescout/measurements/` (SHA-256 prefixes): `tp42-a16n/logs/ple.err` (`18f44feb7f3a`,

@@ -3,13 +3,17 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
 from typing import Any
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PARSER = ROOT / "scripts" / "parse-sycl-profile-ledger.py"
+BASELINE = runpy.run_path(str(ROOT / "docs" / "backend" / "data" / "qwen4-b70-baseline.py"))
 
 
 def run_parser(timeline: pathlib.Path, kernels: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -590,6 +594,67 @@ def test_ledger_reports_malformed_kernel_profile_without_traceback() -> None:
         assert result.returncode == 2
         assert "failed to parse profile ledger" in result.stdout
         assert "Traceback" not in result.stdout
+
+
+def baseline_graphs(prompt: int = 4, decode: int = 127) -> list[dict[str, Any]]:
+    graphs = []
+    for i in range(prompt + decode):
+        t = 1000 * i
+        cpu = {"backend": "CPU", "split": 0, "begin_ns": t, "compute_ns": t + 100, "end_ns": t + 300}
+        gpu = {"backend": "SYCL0", "split": 1, "begin_ns": t + 310, "compute_ns": t + 400, "end_ns": t + 900}
+        graphs.append({"phase": "prompt" if i < prompt else "decode", "splits": [cpu, gpu]})
+    return graphs
+
+
+def test_baseline_refuses_missing_phase_and_reordered_intervals() -> None:
+    windows = BASELINE["windows"]
+    assert windows(baseline_graphs()) == {"prompt": (0, 3900), "decode": (4000, 130900)}
+    for graphs in (baseline_graphs(decode=0), baseline_graphs(prompt=0), baseline_graphs(decode=126)):
+        with pytest.raises(ValueError, match="missing or incomplete phase"):
+            windows(graphs)
+    graphs = baseline_graphs()
+    graphs[5]["splits"][0]["begin_ns"] -= 200
+    with pytest.raises(ValueError, match="overlap or run backwards"):
+        windows(graphs)
+
+
+def test_baseline_refuses_another_archive() -> None:
+    with tempfile.TemporaryDirectory() as tmp_raw:
+        tmp = pathlib.Path(tmp_raw)
+        (tmp / "stderr").write_text("plain run\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="wrong archive"):
+            BASELINE["pinned"](tmp, "stderr")
+
+
+def test_baseline_partition_counts_overlap_once() -> None:
+    state = BASELINE["main_thread"](baseline_graphs())
+    busy = {"wait": [(420, 450), (430, 460)], "device": [(440, 1100)], "expert": [], "submit": []}
+    cells = BASELINE["partition"](state, busy, 0, 3900)
+    assert sum(cells.values()) == 3900
+    assert cells["SYCL0 compute", frozenset({"wait"})] == 20
+    assert cells["SYCL0 compute", frozenset({"wait", "device"})] == 20
+    assert cells["SYCL0 compute", frozenset({"device"})] == 440
+    assert cells["between graphs", frozenset({"device"})] == 100
+    assert cells["CPU inputs", frozenset({"device"})] == 100
+    assert BASELINE["union"]([(0, 10), (5, 7), (8, 12), (20, 21)]) == 13
+    # A hole in the main-thread states is refused, not reported as idle.
+    state["between splits"].pop(0)
+    with pytest.raises(ValueError, match="exactly once"):
+        BASELINE["partition"](state, busy, 0, 3900)
+
+
+def test_baseline_suffix_jobs_must_match_their_layer_batch() -> None:
+    label = BASELINE["label_suffix"]
+    dots = [(100, 26), (110, 26), (500, 27)]
+    jobs = [(120, 130, -1), (140, 150, -1), (160, 170, -1), (520, 530, -1), (540, 550, -1), (560, 570, -1)]
+    assert [j[2] for j in label(jobs, [26, 27], dots)] == [26] * 3 + [27] * 3
+    with pytest.raises(ValueError, match="do not match"):
+        label(jobs[:-1], [26, 27], dots)
+    with pytest.raises(ValueError, match="do not match"):
+        label(jobs, [27, 26], dots)
+    late = jobs[:2] + [(505, 510, -1)] + jobs[3:]
+    with pytest.raises(ValueError, match="outside its layer-batch"):
+        label(late, [26, 27], dots)
 
 
 if __name__ == "__main__":
