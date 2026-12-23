@@ -22,8 +22,9 @@ grep -E '^STAGE_(PROFILE|LAYER|TOTALS|VERDICT)' stage-profile.log
 
 Uses under 2 GiB of VRAM (about 285 MB of weights, 150 MB of half buffers, 140 MB of activation and output, the rest
 small), all through `unified_allocate`. Exit 0 on a verdict (admitting or closing), 1 on a failed check, 77 without a
-GPU. `--group-experts N` (default 34, at most the batch maximum) sets the phase size; confirm 34 and two buffers
-from the production trace (`group_experts=34 buffers=2`) before trusting a verdict.
+GPU. `--group-experts N` (default 34, at most the batch maximum) sets the phase size. 34 is production's: 1,428 of the
+1,764 resident dequant launches in `q4r-ple-8d264ae8b0/ple-replay/raw.json` write 71,303,168 B, 34 experts at FP16. The
+archive does not name the buffer count; the replay uses two.
 
 ## Output
 
@@ -33,7 +34,8 @@ from the production trace (`group_experts=34 buffers=2`) before trusting a verdi
   return from the submits of one repetition; `event_ms` is -1 unless the queue is profiled.
 - `STAGE_LAYER` one line per shape: the stage times of one layer-batch (gu counted twice, down once) and the GEMM rate.
 - `STAGE_TOTALS` the five stages scaled to the 100 layer-batches, `submission_ms` = max(0, chain - sum of alone stages),
-  `traced_ms` the 1,932.2 ms reference, and the GEMM rate range.
+  `traced_ms` the 1,932.2 ms reference, `unexplained_ms` = traced - chain, `dequant_traced_ms` 774.5, and the GEMM
+  rate range.
 - `STAGE_VERDICT limiting= follow_up= admitted= reason=`.
 
 Shapes (fixed by the capture): smallest, median, largest 512-token micro-batch by packed rows (10,240 / 14,208 /
@@ -49,9 +51,13 @@ Closing checks, in order, before any stage is named:
 
 | Check | Fails when | Result |
 |---|---|---|
-| reconcile | scaled chain differs from 1,932.2 ms by more than 30% | closed, not admitted: sampled shapes or plan do not match |
+| reconcile_dequant | scaled dequant differs by more than 30% from the 774.5 ms the traced prompt stamped for the same layers | closed, not admitted: sampled shapes or plan do not match |
+| reconcile_chain | scaled chain is over 130% of the traced 1,932.2 ms | closed, not admitted: those layers contain the chain |
 | overlap | sum of alone stages exceeds 130% of the chain | closed, not admitted: stages not additive |
 | gemm_scaling | GEMM GFLOP/s max/min over 2 | closed, not admitted: GEMM time does not follow its work |
+
+A chain below 1,932.2 ms is no failure: the traced layer time also holds attention, routing and joins.
+`unexplained_ms` in `STAGE_TOTALS` is that rest. No kernel in this chain can reduce it.
 
 Then the limiting stage is the largest of dequant, gemm, copy (gather + scatter), submission:
 

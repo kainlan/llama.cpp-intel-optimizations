@@ -241,7 +241,8 @@ struct moe_pp_stage_totals {
     double dequant_ms = 0, gemm_ms = 0, gather_ms = 0, scatter_ms = 0, chain_ms = 0;
     double routed_rows = 0, packed_rows = 0;          // summed over the 100 layer-batches
     double gemm_gflops_min = 0, gemm_gflops_max = 0;  // per sampled full shape, on packed rows
-    double measured_ms = 1932.2;                      // layers 0-24 in the traced prompt
+    double measured_ms = 1932.2;                      // layers 0-24 in the traced prompt, attention included
+    double dequant_traced_ms = 774.5;                 // the same layers' stamped batched dequant launches
     double prompt_ms   = 5157.7;                      // the traced prompt's wall
     double peak_gflops = 183500;                      // dense FP16 XMX of one B70
 };
@@ -261,10 +262,16 @@ inline moe_pp_stage_decision moe_pp_stage_classify(const moe_pp_stage_totals & t
     auto             close = [](const char * code, const std::string & why) {
         return moe_pp_stage_decision{ "none", "none", false, std::string(code) + ": " + why };
     };
-    if (!(t.chain_ms > 0) || !(t.measured_ms > 0) || std::fabs(t.chain_ms / t.measured_ms - 1) > k_band) {
-        return close("reconcile",
-                     "the scaled chain is not within 30% of the traced layers 0-24, so the sampled "
+    // The dequant is the one stage the traced prompt stamped, so it is the like-for-like control. The chain is only
+    // bounded from above: the traced layer time also holds attention, routing and joins, which the chain does not run.
+    if (!(t.dequant_traced_ms > 0) || std::fabs(t.dequant_ms / t.dequant_traced_ms - 1) > k_band) {
+        return close("reconcile_dequant",
+                     "the scaled dequant is not within 30% of the traced dequant launches, so the sampled "
                      "shapes or the plan do not match the prompt");
+    }
+    if (!(t.chain_ms > 0) || !(t.measured_ms > 0) || t.chain_ms > (1 + k_band) * t.measured_ms) {
+        return close("reconcile_chain",
+                     "the scaled chain is over 130% of the traced layers 0-24, which contain it");
     }
     if (sum > (1 + k_band) * t.chain_ms) {
         return close("overlap",

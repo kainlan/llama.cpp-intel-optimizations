@@ -1223,23 +1223,33 @@ static void test_stage_classify() {
           "stage classify: dequant limits");
     t = stage_base();
     t.gather_ms = 400; t.scatter_ms = 400; t.dequant_ms = 300; t.gemm_ms = 300; t.chain_ms = 1400;
+    t.dequant_traced_ms = 300;
     check(stage_is(moe_pp_stage_classify(t), "copy", "packing_change", true, "copy"),
           "stage classify: gather plus scatter limits");
     t = stage_base();
     t.chain_ms = 2300;
     t.dequant_ms = 500; t.gemm_ms = 500; t.gather_ms = 100; t.scatter_ms = 100;
+    t.dequant_traced_ms = 500;
     check(stage_is(moe_pp_stage_classify(t), "submission", "none", false, "not_resident_stage"),
           "stage classify: what the chain adds over its stages limits: not a resident stage");
     t = stage_base();
-    t.measured_ms = 600; t.chain_ms = 600; t.dequant_ms = 150; t.gemm_ms = 200; t.gather_ms = 100; t.scatter_ms = 100;
+    t.measured_ms = 600; t.chain_ms = 600; t.dequant_ms = 150; t.dequant_traced_ms = 150; t.gemm_ms = 200; t.gather_ms = 100; t.scatter_ms = 100;
     check(stage_is(moe_pp_stage_classify(t), "none", "none", false, "below_bar"),
           "stage classify: the largest stage under 5% of the prompt closes G2");
     t = stage_base();
-    t.chain_ms = 900;
-    check(stage_is(moe_pp_stage_classify(t), "none", "none", false, "reconcile"),
-          "stage classify: a chain far from the traced 1,932.2 ms is refused");
+    t.chain_ms = 2600;
+    check(stage_is(moe_pp_stage_classify(t), "none", "none", false, "reconcile_chain"),
+          "stage classify: a chain over 130% of the traced layers that contain it is refused");
     t = stage_base();
-    t.dequant_ms = 1500;
+    t.dequant_traced_ms = 2 * t.dequant_ms;
+    check(stage_is(moe_pp_stage_classify(t), "none", "none", false, "reconcile_dequant"),
+          "stage classify: a dequant far from the traced dequant launches is refused");
+    t = stage_base();
+    t.measured_ms = 3 * t.chain_ms;
+    check(moe_pp_stage_classify(t).admitted,
+          "stage classify: a chain well below the traced layers is priced, since they hold other work");
+    t = stage_base();
+    t.dequant_ms = t.dequant_traced_ms = 1500;
     check(stage_is(moe_pp_stage_classify(t), "none", "none", false, "overlap"),
           "stage classify: stages summing far past the chain is refused");
     t = stage_base();

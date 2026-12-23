@@ -434,11 +434,12 @@ void bench_stage_profile(ggml_backend_sycl_context & ctx,
     std::fprintf(
         stderr,
         "STAGE_TOTALS layer_batches=100 dequant_ms=%.1f gemm_ms=%.1f gather_ms=%.1f scatter_ms=%.1f "
-        "chain_ms=%.1f submission_ms=%.1f traced_ms=%.1f routed_rows=%.0f packed_rows=%.0f "
+        "chain_ms=%.1f submission_ms=%.1f traced_ms=%.1f unexplained_ms=%.1f dequant_traced_ms=%.1f routed_rows=%.0f "
+        "packed_rows=%.0f "
         "gemm_gflops_min=%.0f gemm_gflops_max=%.0f\n",
         totals.dequant_ms, totals.gemm_ms, totals.gather_ms, totals.scatter_ms, totals.chain_ms,
         std::max(0.0, totals.chain_ms - (totals.dequant_ms + totals.gemm_ms + totals.gather_ms + totals.scatter_ms)),
-        totals.measured_ms, totals.routed_rows, totals.packed_rows, totals.gemm_gflops_min, totals.gemm_gflops_max);
+        totals.measured_ms, totals.measured_ms - totals.chain_ms, totals.dequant_traced_ms, totals.routed_rows, totals.packed_rows, totals.gemm_gflops_min, totals.gemm_gflops_max);
     const auto decision = ggml_sycl::moe_pp_stage_classify(totals);
     std::fprintf(stderr, "STAGE_VERDICT limiting=%s follow_up=%s admitted=%d reason=\"%s\"\n",
                  decision.limiting.c_str(), decision.follow_up.c_str(), int(decision.admitted),
