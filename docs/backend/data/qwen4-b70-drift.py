@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 import struct
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from functools import lru_cache
 from itertools import pairwise
@@ -159,6 +159,101 @@ def decode(log, manifest, events):
     print('Plain predictions 28/29: ten indexer_q 128x4 RMS+MUL warmups then ten recorded splits')
 
 
+FUSED = ('sycl.binbcast.mul_add_fused', 'norm.rms_norm_mul', 'norm.add_rms_norm', 'norm.rms_norm')
+
+
+def split_policy(log, events):
+    """Feed the archived plain profile to the capture's split policy rule (ggml-sycl/tests/q4r-split-policy.hpp).
+
+    The archive holds no keys. A key's life is read from its records: a key records on its second sight, so every
+    recorded split had its warmup on the previous step. The rule then predicts each split's arithmetic (first sight
+    fused, later sights node by node) and, with the fused inventories of prediction 2, the profiled fusion counts.
+    """
+    lines = re.findall(r'\[Q4R-SPLIT\].*?generation=(\d+) split=(\d+) total=101 backend=(\S+) inputs=\d+ '
+                       r'begin_ns=(\d+) compute_ns=\d+ end_ns=(\d+)', log)
+    device = {}
+    for g, s, backend, begin, end in lines:
+        if backend == 'SYCL0':
+            device.setdefault(int(g), {})[int(s)] = (int(begin) // 1000, int(end) // 1000)
+    assert len(device) == 132 and all(len(splits) == 51 for splits in device.values())
+    # A recorded line belongs to the split whose [Q4R-SPLIT] line follows it.
+    recorded, slots, pending = Counter(), [], []
+    for line in log.splitlines():
+        if '[SYCL-SEG-SLOT] recorded split:' in line or '[SYCL-SEG-SLOTS]' in line:
+            pending.append(line)
+        elif '[Q4R-SPLIT]' in line and pending:
+            g, s = (int(x) for x in re.search(r'generation=(\d+) split=(\d+)', line).groups())
+            for p in pending:
+                if 'recorded split:' in p:
+                    recorded[g, s] += 1
+                else:
+                    slots.append((g, s, p))
+            pending = []
+    assert not pending and set(recorded.values()) == {1}
+    keyed = sorted({s for _, s in recorded})
+    assert len(keyed) == 41 and set(device[6]) - set(keyed) == set(range(8, 101, 10))
+    # Every counter line fits 41 keyed calls per decode step, and no key ever failed, went unprofitable or left.
+    for g, s, p in slots:
+        counts = dict(re.findall(r'(\w+)=(\d+)', p.split('[SYCL-SEG-SLOTS]')[1]))
+        assert int(counts['calls']) == 41 * (g - 6) + sum(k <= s for k in keyed)
+        assert g not in (32, 33) and counts['keys'] == counts['warmups'] == counts['records'] == str(41 if g < 32 else 51)
+        assert {counts[k] for k in ('directs', 'failures', 'unprofitable', 'evictions', 'churned')} == {'0'}
+    assert len(slots) == 5
+    # The profile in capture steps (generation 5 + step): warmups on the step before each record.
+    records = Counter(g - 5 for g, _ in recorded)
+    profile = {}
+    for step, n in records.items():
+        profile.setdefault(step - 1, [0, 0])[0] += n
+        profile.setdefault(step, [0, 0])[1] += n
+    assert profile == {1: [41, 0], 2: [0, 41], 27: [10, 0], 28: [0, 10]}
+    header = (Path(__file__).resolve().parents[3] / 'ggml/src/ggml-sycl/tests/q4r-split-policy.hpp').read_text()
+    table = re.search(r'return \{\s*128, 41, \{ (.*?) \}\s*\};', header, re.S).group(1)
+    assert [[int(x) for x in t] for t in re.findall(r'\{ (\d+), (\d+), (\d+) \}', table)] == \
+        [[k, *profile[k]] for k in sorted(profile)]
+
+    ordered = sorted(events, key=lambda e: e['host_submit_begin_us'])
+    stamps = [e['host_submit_begin_us'] for e in ordered]
+
+    def window(g, s):
+        b, e = device[g][s]
+        return ordered[bisect_left(stamps, b):bisect_right(stamps, e)]
+
+    def inventory(g, s):
+        return Counter((e['name'], e['metadata']) for e in window(g, s) if e['name'] in FUSED)
+
+    # The policy rule on keys whose life the records give: first sight fused, later sights node by node.
+    firsts = {s: {g - 1 for g, k in recorded if k == s} for s in keyed}
+    assert all(6 in f for f in firsts.values()) and Counter(len(f) for f in firsts.values()) == {1: 31, 2: 10}
+    inventories = {s: inventory(6, s) for s in device[6]}
+    expand = {'norm.rms_norm_mul': 'norm.rms_norm', 'norm.add_rms_norm': 'norm.rms_norm'}
+    for g in (6, 7, 32, 33):
+        predicted, mode = Counter(), {}
+        for s in device[g]:
+            if s not in keyed:
+                predicted.update(inventories[s])  # not keyed: direct and fused every step
+                continue
+            mode[s] = 'fused' if g in firsts[s] else 'record' if g - 1 in firsts[s] else 'replay'
+            if mode[s] == 'fused':
+                predicted.update(inventories[s])
+            elif mode[s] == 'record':
+                # Recording submits each node once; replays submit nothing to the profiler.
+                for (name, meta), n in inventories[s].items():
+                    if name == 'norm.rms_norm':
+                        predicted[name, meta] += n
+                    elif name in expand:
+                        predicted[expand[name], meta] += n
+        observed = Counter()
+        for s in device[g]:
+            observed.update(inventory(g, s))
+        assert predicted == observed, (g, predicted, observed)
+        totals = tuple(sum(n for (name, _), n in observed.items() if name == k) for k in FUSED)
+        records_now = sum(m == 'record' for m in mode.values())
+        assert records_now == sum(recorded[g, s] for s in keyed)
+        print(f'Policy on plain prediction {g - 4}: {Counter(mode.values())}; predicted MUL+ADD, RMS+MUL, ADD+RMS, '
+              f'RMS = {totals}' + (f' ({dict(observed)})' if g >= 32 else ''))
+    print('Split policy: profile {1: 41 warmups, 2: 41 records, 27: 10 warmups, 28: 10 records} matches the header')
+
+
 def f32(v):
     return struct.unpack('>f', struct.pack('>f', v))[0]
 
@@ -265,6 +360,7 @@ def main(root, shard):
     profile = json.loads(pinned(control / 'raw.json',
                                 '952829b6ac47cfa65af65864b04dd68ce1a2192803dcd42eb280f5953bab3c89'))
     decode(log, manifest, profile['raw_events'])
+    split_policy(log, profile['raw_events'])
     rounding_example()
     if shard:
         assert 'label=token_embd.weight action=stage-dense layout=coalesced bytes=540344320' in log

@@ -290,7 +290,17 @@ static void capture(common_params & params, const fs::path & out, const json & r
     elapsed_us.reserve(steps);
 #if defined(GGML_SYCL_Q4R_PRIVATE)
     q4r::bind_model(*model, settings);
-    require(steps == 128 && q4r::capture.begin(0, int(prompt.size())), "Q4R: invalid prefill phase");
+    // Armed after the warmup: from here each split gets the arithmetic the plain run gave it (q4r-split-policy.hpp).
+    require(q4r::splits.arm(q4r::plain_split_profile()), "Q4R: split policy already armed");
+    require(steps == 128 && q4r::capture.begin(0, int(prompt.size())) && q4r::splits.begin_step(0, int(prompt.size())),
+            "Q4R: invalid prefill phase");
+    // Report before the logit oracle, so a policy failure is not read as drift.
+    const auto end_split_step = [](size_t i) {
+        if (!q4r::splits.end_step(int(i))) {
+            throw std::runtime_error("Q4R: split policy: " + q4r::splits.reason());
+        }
+        std::fprintf(stderr, "%s\n", q4r::splits.step_line(int(i)).c_str());
+    };
 #endif
     const auto prefill = clock::now();
     for (size_t pos = 0; pos < prompt.size(); pos += batch_size) {
@@ -310,7 +320,7 @@ static void capture(common_params & params, const fs::path & out, const json & r
                 trace.step = decode_routes(trace.layers.size());
             }
 #if defined(GGML_SYCL_Q4R_PRIVATE)
-            require(q4r::capture.begin(int(i), 1), "Q4R: invalid decode phase");
+            require(q4r::capture.begin(int(i), 1) && q4r::splits.begin_step(int(i), 1), "Q4R: invalid decode phase");
 #endif
             decode(&targets[i - 1], 1);  // never feed the candidate's prediction
             if (trace_layers) {
@@ -334,6 +344,7 @@ static void capture(common_params & params, const fs::path & out, const json & r
         greedy.push_back(std::max_element(logits, logits + n_vocab) - logits);
 #if defined(GGML_SYCL_Q4R_PRIVATE)
         require(q4r::capture.end(), "Q4R: incomplete PLE execution or uncovered drain");
+        end_split_step(i);
         q4r::oracle->verify(i, greedy.back(), logits, n_vocab);
 #endif
         rows.write(reinterpret_cast<const char *>(logits), n_vocab * sizeof(float));
@@ -346,6 +357,9 @@ static void capture(common_params & params, const fs::path & out, const json & r
         }
     }
     rows.close();
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+    require(q4r::splits.complete(), "Q4R: split policy incomplete");
+#endif
     const json manifest = {
         { "version", 1 },
         { "startup_us", std::chrono::duration_cast<std::chrono::microseconds>(prefill - start).count() },

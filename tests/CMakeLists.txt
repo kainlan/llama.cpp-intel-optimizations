@@ -491,6 +491,11 @@ add_executable(test-q4r-dot4-witness test-q4r-dot4-witness.cpp)
 target_compile_features(test-q4r-dot4-witness PRIVATE cxx_std_17)
 llama_test(test-q4r-dot4-witness LABEL "host")
 
+# The private capture's split policy (llama.cpp-26jm): no backend, device or model.
+add_executable(test-q4r-split-policy test-q4r-split-policy.cpp)
+target_compile_features(test-q4r-split-policy PRIVATE cxx_std_17)
+llama_test(test-q4r-split-policy LABEL "host")
+
 # Do not use llama_build: this probe must neither install nor link llama-common.
 if (TARGET llama-common-q4r)
     # Keep the carrier's C++ SYCL flags off the C implementation.
@@ -513,6 +518,14 @@ if (TARGET llama-common-q4r)
             target_compile_definitions(test-q4r-dot4-device PRIVATE GGML_SYCL_Q4R_FIXTURE=1 GGML_SYCL_PRIVATE_TESTING=1)
             target_link_libraries(test-q4r-dot4-device PRIVATE ggml-sycl-private-fixtures ggml-cpu)
             list(APPEND q4r_carriers test-q4r-dot4-device)
+        endif()
+        if (TARGET ggml-sycl-private-fixtures)
+            # The split policy's one guarded B70 check (llama.cpp-26jm). Manual: never under CTest.
+            add_executable(test-q4r-split-policy-device EXCLUDE_FROM_ALL test-q4r-split-policy-device.cpp)
+            target_compile_features(test-q4r-split-policy-device PRIVATE cxx_std_17)
+            target_compile_definitions(test-q4r-split-policy-device PRIVATE GGML_SYCL_PRIVATE_TESTING=1)
+            target_link_libraries(test-q4r-split-policy-device PRIVATE ggml-sycl-private-fixtures ggml-cpu)
+            list(APPEND q4r_carriers test-q4r-split-policy-device)
         endif()
         foreach(carrier IN LISTS q4r_carriers)
             add_custom_command(TARGET ${carrier} POST_BUILD

@@ -224,6 +224,22 @@ The failed row is not written. `dot4.json` is written only after context and mod
 backend shutdown and final failure-latch check. A manifest without that file is not a valid arm.
 Run each arm in a fresh process after its own checks. No automated retries.
 
+**Split policy (`llama.cpp-26jm`).** The carrier's eval callback slices every split, and the carrier runs
+with graphs off, so without help every piece would run direct and fused. The plain run fused a keyed
+split only on the first sight of its key and walked it node by node once it recorded. After the warmup
+the carrier arms [`q4r-split-policy.hpp`](../../ggml/src/ggml-sycl/tests/q4r-split-policy.hpp): the
+backend registers each whole split from `graph_optimize`, takes the plain slot key on it at its first
+piece, and runs all its pieces fused or node by node as the plain state machine says. Prompt steps are
+never changed. A lost or unfinished split, a changed node list, a cut between two fusable nodes, a
+per-node decision the direct path did not run, or step counters other than the archived plain profile
+(41 warmups at step 1, 41 records at step 2, ten of each at steps 27 and 28, 41 keyed calls per decode
+step) stop the capture; stderr carries one `[Q4R-SPLIT-POLICY]` line per step. The node walk runs
+without a command-graph recording, so ops that branch on the recording state are not covered by any
+offline check: `test-q4r-split-policy-device` (one guarded B70 process, graphs on, no arguments)
+compares a sliced split under the policy with the same split warmed, recorded and replayed through the
+plain keyed slot, bit for bit, with an unpolicied sliced arm as the control. Host test:
+`test-q4r-split-policy`; offline check against the archive: `qwen4-b70-drift.py`.
+
 Offline (no model or device), `test-q4r-history` takes only the last three files. The Python gates
 are cumulative: `scripts/check-q4r-projection.py` checks history and traced data, while
 `scripts/check-q4r-receipt.py` also checks the private witness, plan, raw prompt submissions,

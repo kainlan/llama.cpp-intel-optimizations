@@ -182,10 +182,12 @@
 // Failpoint seams for the transactional staging-replacement region. Compiled
 // only into the private-fixture objects, so the ordinary DSO gains no symbol.
 #if defined(GGML_SYCL_PRIVATE_TESTING)
-#    include "tests/staging-replacement-failpoint-seam.hpp"
 #    include "tests/q4r-dot4-witness.hpp"
-q4r::witness q4r::capture;
-q4r::fixture q4r::probe;
+#    include "tests/q4r-split-policy.hpp"
+#    include "tests/staging-replacement-failpoint-seam.hpp"
+q4r::witness      q4r::capture;
+q4r::fixture      q4r::probe;
+q4r::split_policy q4r::splits;
 #endif
 
 // The XMX GEMM dispatch sites below call ggml_sycl_xmx_available() and
@@ -134389,6 +134391,202 @@ size_t ggml_backend_sycl_test_park_tenant_staging(ggml_backend_t backend, size_t
 }
 #endif
 
+#if defined(GGML_SYCL_PRIVATE_TESTING) && defined(GGML_SYCL_GRAPH)
+// Private Q4R capture policy (llama.cpp-26jm, tests/q4r-split-policy.hpp). Inert until the private carrier arms
+// q4r::splits; the ordinary library has no graph_optimize and none of this. Only the submitting thread runs it.
+
+// The scheduler hands every whole split to graph_optimize before it computes a piece of it.
+static void ggml_backend_sycl_q4r_graph_optimize(ggml_backend_t                       backend,
+                                                 ggml_cgraph *                        cgraph,
+                                                 ggml_backend_graph_optimize_params * params) {
+    GGML_UNUSED(backend);
+    GGML_UNUSED(params);
+    if (!q4r::splits.armed() || !cgraph || cgraph->n_nodes <= 0) {
+        return;
+    }
+    std::vector<uintptr_t> nodes(cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        nodes[i] = reinterpret_cast<uintptr_t>(cgraph->nodes[i]);
+    }
+    q4r::splits.note_split(cgraph->nodes, nodes.data(), cgraph->n_nodes);
+}
+
+// Adjacent nodes a compute_impl fusion site could pair, by the sites' own adjacency (nodes[i + 1]) and direct
+// consumption: RMS_NORM+MUL(+ADD|+MUL_MAT), ADD+RMS_NORM, MUL+ADD, MUL_MAT+ADD and the router's ADD, RESHAPE and
+// ARGSORT. A superset of what fuses: a cut here in a split the plain run computed whole fails the capture.
+static std::vector<int> q4r_split_fusable_cuts(const ggml_cgraph * g) {
+    std::vector<int> cuts;
+    for (int c = 1; c < g->n_nodes; ++c) {
+        const ggml_tensor * a        = g->nodes[c - 1];
+        const ggml_tensor * b        = g->nodes[c];
+        bool                consumes = false;
+        for (int j = 0; a && b && j < GGML_MAX_SRC; ++j) {
+            consumes |= b->src[j] == a;
+        }
+        if (!consumes) {
+            continue;
+        }
+        const ggml_op x = a->op;
+        const ggml_op y = b->op;
+        if ((x == GGML_OP_RMS_NORM && y == GGML_OP_MUL) || (x == GGML_OP_MUL && y == GGML_OP_ADD) ||
+            (x == GGML_OP_ADD && y == GGML_OP_RMS_NORM) || (x == GGML_OP_MUL_MAT && y == GGML_OP_ADD) ||
+            (x == GGML_OP_MUL && y == GGML_OP_MUL_MAT) || (x == GGML_OP_MUL_MAT && y == GGML_OP_GLU) ||
+            (x == GGML_OP_ADD && (y == GGML_OP_RESHAPE || y == GGML_OP_ARGSORT)) ||
+            (x == GGML_OP_RESHAPE && y == GGML_OP_ARGSORT)) {
+            cuts.push_back(c);
+        }
+    }
+    return cuts;
+}
+
+struct q4r_split_call {
+    bool            active = false;
+    bool            first  = false;
+    q4r::split_mode mode   = q4r::split_mode::PASS;
+    ggml_cgraph     full{};  // the whole split, on its first piece
+};
+
+static q4r_split_call g_q4r_split_call;
+static bool           g_q4r_split_previous_decode = false;
+
+static void q4r_split_report(const ggml_cgraph * cgraph) {
+    const ggml_tensor * node = cgraph && cgraph->n_nodes > 0 ? cgraph->nodes[0] : nullptr;
+    GGML_LOG_ERROR("[Q4R-SPLIT-POLICY] failed: %s (piece of %d nodes from %s)\n", q4r::splits.reason().c_str(),
+                   cgraph ? cgraph->n_nodes : 0, node ? node->name : "-");
+}
+
+// Once per backend compute call: locate the piece and, on a split's first piece, name the plain action for the split.
+static void q4r_split_enter(ggml_backend_sycl_context * ctx, ggml_cgraph * cgraph) {
+    g_q4r_split_call = {};
+    if (!q4r::splits.armed() || q4r::splits.failed() || !cgraph || cgraph->n_nodes <= 0) {
+        return;
+    }
+    q4r::split_policy::piece piece;
+    if (!q4r::splits.enter(cgraph->nodes, cgraph->n_nodes, piece)) {
+        q4r_split_report(cgraph);
+        return;
+    }
+    g_q4r_split_call.active = true;
+    g_q4r_split_call.mode   = piece.mode;
+    if (!piece.first) {
+        return;
+    }
+    // The piece is the callback's view of the split's graph: the split is the same view, whole (ggml_graph_view).
+    ggml_cgraph full = *cgraph;
+    full.n_nodes     = piece.n;
+    q4r::split_plan plan;
+    plan.nodes.resize(full.n_nodes);
+    for (int i = 0; i < full.n_nodes; ++i) {
+        plan.nodes[i] = reinterpret_cast<uintptr_t>(full.nodes[i]);
+    }
+    // The plain run classified, keyed and planned the whole split, with its own previous phase.
+    plan.decode = ggml_sycl::graph_phase_is_decode(full.nodes, full.n_nodes, g_q4r_split_previous_decode);
+    g_q4r_split_previous_decode = plan.decode;
+    plan.profitable             = plan.decode && moe_graph_keyed_plan_profitable(&full);
+    if (plan.profitable) {
+        plan.key = moe_segment_slot_key(ctx, &full, ggml_sycl_graph_signature(&full), true);
+    }
+    plan.fusable_cuts      = q4r_split_fusable_cuts(&full);
+    bool ok                = false;
+    g_q4r_split_call.mode  = q4r::splits.plan(plan, ok);
+    g_q4r_split_call.first = true;
+    g_q4r_split_call.full  = full;
+    if (!ok) {
+        q4r_split_report(cgraph);
+        g_q4r_split_call = {};
+    }
+}
+
+// The record and replay paths' node walk, without a recording: every node through moe_graph_dispatch_direct_node, no
+// adjacent fusion. The split's per-graph work runs on its first piece, on the whole split, as the plain call did it.
+static void q4r_split_dispatch_per_node(ggml_backend_sycl_context * ctx, ggml_cgraph * cgraph) {
+    const bool first = g_q4r_split_call.first;
+    if (first) {
+        ggml_cgraph * full = &g_q4r_split_call.full;
+        // The plain RECORD and REPLAY prestage and refresh the split's inputs before they walk it.
+        if (!graph_prestage_or_decline(ctx, full, ggml_sycl_graph_signature(full))) {
+            q4r::splits.fail("inputs not staged: the plain run would have run this split fused");
+            q4r_split_report(cgraph);
+        }
+        graph_refresh_input_tensors(ctx, full);
+        ggml_sycl_data_ptr_cache_new_graph();
+        ggml_sycl_cpu_quant_cache_new_graph();
+        ggml_sycl_moe_ids_cache_new_graph();
+        ggml_sycl_moe_layer_ids_cache_new_graph(g_moe_layer_ids_cache);
+        moe_shared_act_new_graph();
+    }
+    ggml_sycl_execution_dispatch_scope execution_scope(ctx);
+    ctx->mmvq_q8_activation_cache.invalidate();
+    if (first) {
+        moe_graph_segmented_call_begin(ctx, &g_q4r_split_call.full);
+        ggml_sycl_moe_precomputed_skip_new_graph();
+    }
+    moe_segmented_dispatch_scope segmented_scope;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        moe_graph_dispatch_direct_node(ctx, cgraph->nodes[i]);
+    }
+    moe_graph_segmented_call_end();
+}
+
+// From compute_impl: true when the policy ran the piece node by node.
+static bool q4r_split_execute(ggml_backend_sycl_context * ctx, ggml_cgraph * cgraph) {
+    if (!g_q4r_split_call.active || q4r::splits.failed()) {
+        return false;
+    }
+    const bool per_node = g_q4r_split_call.mode == q4r::split_mode::PER_NODE;
+    if (!q4r::splits.executed(per_node)) {
+        q4r_split_report(cgraph);
+        return false;
+    }
+    if (per_node) {
+        q4r_split_dispatch_per_node(ctx, cgraph);
+    }
+    return per_node;
+}
+
+// Model-free device probe hooks (tests/test-q4r-split-policy-device.cpp), which declares them too.
+bool ggml_backend_sycl_q4r_probe_set_keyed(ggml_backend_t backend);
+bool ggml_backend_sycl_q4r_probe_set_direct(ggml_backend_t backend);
+bool ggml_backend_sycl_q4r_probe_slot_counts(ggml_backend_t backend, uint64_t counts[4]);
+
+// Puts a context in segmented MoE mode, where the plain run's decode splits ran from keyed slots.
+bool ggml_backend_sycl_q4r_probe_set_keyed(ggml_backend_t backend) {
+    auto * ctx = ggml_sycl::test_get_backend_ctx(backend);
+    if (!ctx || ctx->exec_graph_replay_futile) {
+        return false;
+    }
+    ctx->moe_graph_rerecord = true;
+    return true;
+}
+
+// The capture's direct path for one context, while graphs stay on for the process.
+bool ggml_backend_sycl_q4r_probe_set_direct(ggml_backend_t backend) {
+    auto * ctx = ggml_sycl::test_get_backend_ctx(backend);
+    if (!ctx) {
+        return false;
+    }
+    ctx->graphs_disabled = true;
+    return true;
+}
+
+bool ggml_backend_sycl_q4r_probe_slot_counts(ggml_backend_t backend, uint64_t counts[4]) {
+    auto * ctx = ggml_sycl::test_get_backend_ctx(backend);
+    if (!ctx) {
+        return false;
+    }
+    const auto & st = ctx->moe_segment_slots.stats();
+    counts[0]       = st.warmups;
+    counts[1]       = st.records;
+    counts[2]       = st.replays;
+    counts[3]       = st.directs + st.failures + st.unprofitable + st.evictions;
+    return true;
+}
+
+#    define GGML_SYCL_Q4R_GRAPH_OPTIMIZE ggml_backend_sycl_q4r_graph_optimize
+#else
+#    define GGML_SYCL_Q4R_GRAPH_OPTIMIZE NULL
+#endif
+
 static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t backend, ggml_cgraph * cgraph) {
     if (moe_hostpath_waits_enabled()) {
         moe_token_stamps_enter();
@@ -134452,6 +134650,9 @@ static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t back
                     sycl_ctx ? sycl_ctx->device : -1);
     // One token per call: the decline memo counts a signature once per token however many recorders ask.
     ++sycl_ctx->graph_compute_seq;
+#if defined(GGML_SYCL_PRIVATE_TESTING) && defined(GGML_SYCL_GRAPH)
+    q4r_split_enter(sycl_ctx, cgraph);
+#endif
     {
         // [HOSTMEM] at graph_compute call 1, 2, 4, 8, ... (GGML_SYCL_HOSTMEM=1 only): ggml_backend_sched
         // calls this once per SYCL split, so the power-of-two ladder localizes first-compute host
@@ -134685,6 +134886,11 @@ static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t back
             }
             ~moe_descriptor_decode_scope() { g_moe_descriptor_capture_decode_phase = previous; }
         } descriptor_scope(cached_is_decode);
+#if defined(GGML_SYCL_PRIVATE_TESTING) && defined(GGML_SYCL_GRAPH)
+        if (q4r_split_execute(sycl_ctx, cgraph)) {
+            return;
+        }
+#endif
         ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
     };
     bool allow_moe_layer_skip_in_direct_dispatch = false;
@@ -137524,7 +137730,7 @@ static ggml_backend_i ggml_backend_sycl_interface = {
     /* .event_record            = */ ggml_backend_sycl_event_record,
 
     /* .event_wait              = */ ggml_backend_sycl_event_wait,
-    /* .graph_optimize          = */ NULL,
+    /* .graph_optimize          = */ GGML_SYCL_Q4R_GRAPH_OPTIMIZE,
 };
 
 static ggml_guid_t ggml_backend_sycl_guid() {

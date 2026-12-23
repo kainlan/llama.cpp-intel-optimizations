@@ -429,7 +429,10 @@ RMS+MUL calls appear again on prediction 28, immediately before [indexer query R
 in splits 6, 16, …, 96 (layers 3, 7, …, 39). Ten more splits record on 29. The rejected `layers`
 process never records. Its lifetime check totals exceed plain by 40, 143 and 1 respectively, consistent
 with another direct decode minus those ten late warmups. A global fusion mask or a fixed step cutoff
-would not reproduce this history.
+would not reproduce this history. The audit also feeds this profile to the capture's
+[split policy](../fixed-prefix.md#private-q4r-carrier-and-offline-review), with each key's life read from
+its records: it predicts the counts above for predictions 2 and 3, the ten 128x4 RMS+MUL on 28 and ten
+128x4 RMS on 29. The last two come from prediction 2's per-split inventories, not from those steps.
 
 **Model-free B70 checks.** Build `test-q4r-shared-gate` explicitly. Under the normal lead-only GPU
 protocol use `ONEAPI_DEVICE_SELECTOR=level_zero:0`, `GGML_SYCL_DISABLE_GRAPH=1`,
