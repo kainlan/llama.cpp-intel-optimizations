@@ -499,15 +499,15 @@ and without a backend crossing, but no new buffer requests in this fixture. This
 full model fits. Check both graph shapes against planned chunk limits, actual placement, route and
 logit equality, and measured PP and TG costs before considering promotion.
 
-**Model check, 2026-12-23 (`llama.cpp-afvr`): not promoted, the packed graph changes the output.** One Qwen4 load per arm
+**Model check, 2026-12-23 (`llama.cpp-afvr`): packed logits differ from the accepted run; the packing is not the cause.** One Qwen4 load per arm
 on the B70 at `31dae81e77`. With packing off the logits are byte-identical to the accepted run. With packing on they are
 identical for predictions 0-25 and differ from 26 on, where the sequence reaches 1,792 tokens and the padded pool count
-grows from 448 to 512. The cause is open (`llama.cpp-vmox`, next paragraph). Packed decode was faster: 2.42 ms per step (paired median of
+grows from 448 to 512. The cause is graph replay (`llama.cpp-vmox`, below). Packed decode was faster: 2.42 ms per step (paired median of
 127 steps, 36.65 against 34.28 ms), and 2.88 ms on the 25 bit-identical decode steps. That is one pair, packing off first.
 About 30 of 132 scheduler copies per step fall away, so a copy costs up to 80-96 us of wall whatever its size. Data:
 `qwen4-b70-merged-31dae81e77.tsv`.
 
-**Defect of the packed run (`llama.cpp-vmox`, 2026-12-23).** One B70 load per arm (`llama.cpp-afvr`): with packing the
+**Why the packed run differs (`llama.cpp-vmox`, 2026-12-23).** One B70 load per arm (`llama.cpp-afvr`): with packing the
 logits are byte-identical to the plain run for 26 predictions and differ from the one with 1,792 tokens on (max abs 0.21
 at that prediction, mean 0.03, growing to about 1.1 and 0.13). Host evidence, `test-qwen4-kpool`
 (`check_decode_growth`: the real scheduler and allocator, a stand-in device, a worst-case reserve, the rebuild rule of
@@ -525,10 +525,27 @@ at that prediction, mean 0.03, growing to about 1.1 and 0.13). Host evidence, `t
   pooled key, however wrong, can change the logits of these steps on the host tier layers. The logits changed through
   something the re-plan moved, not through the packed data.
 - `LLAMA_QWEN4_PACK_KPOOL=2` is the probe: the plain reduction plus the dense copy that nothing reads. It re-plans like
-  the packed graph (the host test pins this) and has the plain bytes on the host. One device run of it, compared with
-  the accepted logits, settles it: differing logits mean a layout sensitivity of the device or its caches (an address
-  keyed cache, a replay slot, an input staging entry, or an unwritten read that the new layout exposes), independent of
-  packing; identical logits mean the packed graph itself does something the host model does not.
+  the packed graph (the host test pins this) and has the plain bytes on the host.
+
+Device result, three more B70 loads at `691572b2da`, 128 predictions each, same settings:
+
+| packing | graph replay | logits |
+|---|---|---|
+| probe (`=2`) | on | identical to the packed run in all 128 rows; differ from the accepted run from 26 on |
+| off | off (`GGML_SYCL_DISABLE_GRAPH=1`) | identical to the accepted run for 0 and 1, differ from 2 on (max abs 2.32) |
+| on | off | identical to packing off with replay off in all 128 rows |
+
+Packing is therefore bit-exact in these 128 rows. What moves the logits is which steps run direct and which run a
+recorded graph: a split runs direct the first time and is replayed later, and the two do not round alike
+(`llama.cpp-442z`: the direct run fuses MUL+ADD and RMS_NORM+MUL, the recording does not; the same effect on GPT-OSS is
+`llama.cpp-wz1v`). A re-plan sends its steps through the direct run again. That the fusions are the whole difference on
+this model is inferred, not measured here. Replay off moves the accepted run's logits further (2.32) than packing does
+(1.58), so "byte-identical to the accepted run" also pins the replay history. Compare a change that re-plans against
+its control with `GGML_SYCL_DISABLE_GRAPH=1` on both arms.
+
+The two replay-off loads also ran the prompt in 4,340 and 4,304 ms. The five loads with replay on, across four builds,
+took 4,876 to 5,380 ms. Decode was slower without replay: median step 47.5 and 45.2 ms against 34.3 to 42.0. The cause
+of the prompt cost is not known yet. Data: `qwen4-b70-vmox-691572b2da.tsv`.
 
 ## Matched baseline and ranked ceilings (A2, `llama.cpp-31oy`)
 
