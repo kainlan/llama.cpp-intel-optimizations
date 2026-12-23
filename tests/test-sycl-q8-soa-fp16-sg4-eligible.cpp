@@ -1,7 +1,7 @@
 // Host test (no SYCL, no device) of the sg4 eligibility of the Q8_0 SOA to FP16 converter (llama.cpp-hz8c):
 // the probe's shape table with its off-by-one block counts and alignments, plus the overflow edge.
-// Expected values come from the kernel contract (complete groups of 32 blocks, 16-byte aligned pointers, at least the
-// measured block count), not from the function under test.
+// Expected values come from the kernel contract (complete groups of 32 blocks, 16-byte aligned pointers), not from the
+// function under test.
 
 #include "../ggml/src/ggml-sycl/q8-soa-fp16-sg4.hpp"
 
@@ -31,10 +31,13 @@ int main() {
 
     const row table[] = {
         { 1,   1,      false, 0,  0  }, // tiny
-        { 8,   65532,  false, 0,  0  }, // short work-group
-        { 8,   65535,  false, 0,  0  }, // one block short
-        { 8,   65536,  true,  0,  0  }, // exact threshold
-        { 8,   65537,  false, 0,  0  }, // one block over: not a multiple of 32
+        { 8,   3,      false, 0,  0  }, // 24 blocks: incomplete group
+        { 8,   4,      true,  0,  0  }, // exactly one group
+        { 8,   5,      false, 0,  0  }, // 40 blocks: one group and a tail
+        { 8,   65532,  true,  0,  0  }, // one group fewer than 65536 rows
+        { 8,   65535,  false, 0,  0  }, // one row short of a group
+        { 8,   65536,  true,  0,  0  }, // complete groups
+        { 8,   65537,  false, 0,  0  }, // one row over
         { 8,   65540,  true,  0,  0  }, // next complete group
         { 7,   131072, false, 0,  0  }, // partial row
         { 8,   65536,  false, 2,  0  }, // src+2
@@ -66,13 +69,6 @@ int main() {
     CHECK(!eligible(4, 131072, 256, 512));
     CHECK(eligible(8, 131072, 256, 512));
     CHECK(!eligible(12, 131072, 256, 512));  // 12 * 131072 is a group multiple but 12 is not a multiple of 8
-
-    // The threshold parameter (used by the device test's timing mode) moves only the lower bound.
-    CHECK(!eligible(8, 4, 256, 512));                                  // 32 blocks, default threshold
-    CHECK(!ggml_sycl_q8_0_soa_fp16_sg4_eligible(8, 4, 256, 512, 64));  // below the requested minimum
-    CHECK(ggml_sycl_q8_0_soa_fp16_sg4_eligible(8, 4, 256, 512, 32));   // exactly one 256-lane group
-    CHECK(!ggml_sycl_q8_0_soa_fp16_sg4_eligible(8, 3, 256, 512, 8));   // 24 blocks: incomplete group
-    CHECK(ggml_sycl_q8_0_soa_fp16_sg4_eligible(8, 4, 256, 512, 1));
 
     // Upper bound: the launch is nb * 8 lanes and must fit in 31 bits; a product that overflows int still rejects.
     constexpr size_t max_nb = k_q8_soa_fp16_sg4_max_blocks;

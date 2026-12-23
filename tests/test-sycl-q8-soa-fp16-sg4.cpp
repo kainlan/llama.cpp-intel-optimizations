@@ -8,15 +8,15 @@
 // on both sides; the source (guards included) must be unmodified; the event recorded through
 // ggml_sycl::dense_f16_record_conversion must be the one returned in out_event, with the source pointer and the SOA
 // layout. Cases cover the eligible shapes, each off-by-one block count, a partial row and both pointer misalignments.
-// A second table runs the sg4 entry directly on block counts below the production threshold, down to one 256-lane
-// group (32 blocks), and checks the production entry on the same data.
+// A second table runs the sg4 entry directly on small block counts, down to one 256-lane group (32 blocks), and checks
+// the production entry on the same data.
 //
 // Run:    ONEAPI_DEVICE_SELECTOR=level_zero:0 ./build/bin/test-sycl-q8-soa-fp16-sg4
 // Timing: ONEAPI_DEVICE_SELECTOR=level_zero:0 ./build/bin/test-sycl-q8-soa-fp16-sg4 --timing [rounds]
 // Timing mode alternates the scalar kernel (blocks_per_row 4, which is never eligible; the kernel treats rows
-// independently, so the data and the output are the same) and the sg4 kernel, for block counts from one group up to the
-// production threshold, checks the bits of the sg4 arm, and prints the median device time and the number of paired wins
-// per block count. It asserts nothing about speed. Exit 77 when no GPU is visible; a skip is not a pass.
+// independently, so the data and the output are the same) and the sg4 kernel, for block counts from one group up to
+// 524288, checks the bits of the sg4 arm, and prints the median device time and the number of paired wins per block
+// count. It asserts nothing about speed. Exit 77 when no GPU is visible; a skip is not a pass.
 
 #include "ggml-common.h"
 #include "ggml-sycl/convert.hpp"
@@ -46,7 +46,9 @@ struct shape {
 
 const shape cases[] = {
     { "tiny", 1, 1, false },
-    { "short-wg", 8, 65532, false },
+    { "one-group", 8, 4, true },
+    { "group-and-tail", 8, 5, false },
+    { "fewer-groups", 8, 65532, true },
     { "below", 8, 65535, false },
     { "exact", 8, 65536, true },
     { "above", 8, 65537, false },
@@ -187,7 +189,7 @@ void run_case(sycl::queue & q, const shape & c, uint32_t seed) {
     }
 }
 
-// Block counts below the production threshold: the sg4 entry directly, and the production entry (scalar there).
+// Small block counts: the sg4 entry directly, and the production entry on the same data.
 void run_small(sycl::queue & q, size_t nb, uint32_t seed) {
     const auto input  = make_source(nb, 0, seed);
     const auto expect = oracle(input.data() + guard, nb, 0);
@@ -282,7 +284,7 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--timing") == 0) {
         const int rounds = std::max(12, argc >= 3 ? std::atoi(argv[2]) : 12);
         for (size_t nb : { size_t(32), size_t(256), size_t(1024), size_t(4096), size_t(16384), size_t(65536),
-                           size_t(262144), k_q8_soa_fp16_sg4_min_blocks }) {
+                           size_t(262144), size_t(524288) }) {
             time_blocks(q, nb, rounds, 7);
         }
         std::printf("%d checks, %d failed\n", g_checks, g_failed);
@@ -294,7 +296,7 @@ int main(int argc, char ** argv) {
         run_case(q, c, seed++);
     }
     for (size_t nb : { size_t(32), size_t(64), size_t(96), size_t(256), size_t(1024), size_t(32768 + 32),
-                       k_q8_soa_fp16_sg4_min_blocks - 32 }) {
+                           size_t(524288 - 32) }) {
         run_small(q, nb, seed++);
     }
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

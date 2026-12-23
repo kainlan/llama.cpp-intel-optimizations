@@ -5,16 +5,13 @@
 // (tests/test-sycl-q8-soa-fp16-sg4-eligible.cpp) can check it without a device.
 //
 // The sg4 kernel runs one work-group of 256 lanes per 32 blocks: each lane loads four adjacent int8 quants and
-// stores four halves, and a lane's scale is d[lane / 8]. The probe measured it only on shapes of at least
-// k_q8_soa_fp16_sg4_min_blocks blocks; smaller shapes keep the scalar kernel until a measurement sets the threshold.
+// stores four halves, and a lane's scale is d[lane / 8]. It beat the scalar kernel in every paired round from one
+// group (32 blocks) to 4 M blocks on the Arc Pro B70 and B50, so there is no size threshold.
 //
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
-
-// Smallest block count the probe tried (65536 rows of 8 blocks).
-constexpr size_t k_q8_soa_fp16_sg4_min_blocks = static_cast<size_t>(65536) * 8;
 
 // One group is 32 blocks; the launch is nb * 8 lanes and must fit the 32-bit range queries of the SYCL runtime.
 constexpr size_t k_q8_soa_fp16_sg4_group_blocks = 32;
@@ -22,12 +19,10 @@ constexpr size_t k_q8_soa_fp16_sg4_max_blocks =
     (static_cast<size_t>(INT32_MAX) / 8) / k_q8_soa_fp16_sg4_group_blocks * k_q8_soa_fp16_sg4_group_blocks;
 
 // Vector loads and stores need 16-byte aligned quant and output pointers, and complete groups of 32 blocks.
-// min_blocks is a parameter only so the device test can time smaller shapes; production passes the default.
 constexpr bool ggml_sycl_q8_0_soa_fp16_sg4_eligible(int64_t   blocks_per_row,
                                                     int64_t   nrows,
                                                     uintptr_t src,
-                                                    uintptr_t dst,
-                                                    size_t    min_blocks = k_q8_soa_fp16_sg4_min_blocks) {
+                                                    uintptr_t dst) {
     if (blocks_per_row <= 0 || nrows <= 0) {
         return false;
     }
@@ -36,6 +31,5 @@ constexpr bool ggml_sycl_q8_0_soa_fp16_sg4_eligible(int64_t   blocks_per_row,
         return false;
     }
     const size_t nb = static_cast<size_t>(blocks_per_row) * static_cast<size_t>(nrows);
-    return nb >= min_blocks && nb % k_q8_soa_fp16_sg4_group_blocks == 0 && blocks_per_row % 8 == 0 &&
-           ((src | dst) % 16) == 0;
+    return nb % k_q8_soa_fp16_sg4_group_blocks == 0 && blocks_per_row % 8 == 0 && ((src | dst) % 16) == 0;
 }
