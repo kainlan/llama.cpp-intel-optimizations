@@ -23,3 +23,15 @@ sycl::event glimmer_project_hint(sycl::queue &,
                                  void *       down_input,
                                  int          k,
                                  int          n);
+
+// Fused 512 x 6656 post norm, residual add, pre norm and F32 -> F16 cast (norm.hpp). Writes r (F32) and
+// half_out (64-byte aligned, 512 * 6656 halves). The caller owns every binding until the event completes.
+sycl::event glimmer_norm(sycl::queue &,
+                         const float * x,
+                         const float * w_post,
+                         const float * res,
+                         const float * w_pre,
+                         float *       r,
+                         void *        half_out,
+                         float         eps_post,
+                         float         eps_pre);
