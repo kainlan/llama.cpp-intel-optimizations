@@ -11,7 +11,48 @@ from typing import Any
 EXPECTED = 'ccac730b7dc72db0f55e01980ab2b1e0ee9aa8b05492abc08999ea5753e1711e'
 
 
-def check(data: bytes, log: str, warm: int = 0) -> None:
+# ur0k hooks: the library prints the switches as parsed (switches.hpp) and one counter per hook at exit.
+SWITCHES = re.compile(r'GLIMMER switches best=([01]) fa_tile=(-?\d+) mask_once=([01]) norm=([01]) qhint=([01]) '
+                      r'hints_built=([01])')
+HOOK_LINES = ('GLIMMER switches ', '9IO2 norm=', 'QHINT q=', 'FATILE ops=', 'MASKONCE staged=')
+
+
+def counter(lines: list[str], pattern: str) -> tuple[int, ...]:
+    found = [m for line in lines if (m := re.fullmatch(pattern, line))]
+    if len(found) != 1:
+        raise ValueError(f'expected one counter line: {pattern}')
+    return tuple(int(g) for g in found[0].groups())
+
+
+def check_hooks(lines: list[str], full: int, warm: int = 0) -> dict[str, int]:
+    """Pair each switch with its counter. A hook that is on must have run: an earlier capture passed with a hook
+    that never ran. A hook that is off must not have run. Returns the switches."""
+    for key in HOOK_LINES:
+        if sum(line.startswith(key) for line in lines) != 1:
+            raise ValueError(f'expected one diagnostic report: {key.strip()}')
+    best, tile, mask_once, norm, qhint, hints = counter(lines, SWITCHES.pattern)
+    tile_on = tile in (128, 256)  # mask-tile.hpp tile_supported(); any other value leaves the hook off
+    norms, = counter(lines, r'9IO2 norm=(\d+)')
+    hinted, = counter(lines, r'QHINT q=(\d+)')
+    tiles, = counter(lines, r'FATILE ops=(\d+)')
+    staged, reused = counter(lines, r'MASKONCE staged=(\d+) reused=(\d+)')
+    if qhint and not hints:
+        raise ValueError('GLIMMER_QHINT is on but libexperiment.so was built without GLIMMER_HINTS')
+    # Exact where every 512-row batch takes the hook: 101 fused norms and 103 Q/gate launches per batch.
+    if norms != (101 * full if norm else 0):
+        raise ValueError(f'fused norm {"on" if norm else "off"}: 9IO2 norm={norms}, want {101 * full if norm else 0}')
+    if hinted != (103 * full if qhint else 0):
+        raise ValueError(f'Q hint {"on" if qhint else "off"}: QHINT q={hinted}, want {103 * full if qhint else 0}')
+    # Only start-0 batches (the first and each warm one) have the proven causal mask, 52 attention ops each.
+    if tile_on != (tiles > 0) or tiles > 52 * (1 + warm):
+        raise ValueError(f'attention tiles {"on" if tile_on else "off"}: FATILE ops={tiles}, '
+                         f'want {"1.." + str(52 * (1 + warm)) if tile_on else 0}')
+    if mask_once != (staged > 0 and reused > 0) or (not mask_once and staged + reused):
+        raise ValueError(f'mask once {"on" if mask_once else "off"}: MASKONCE staged={staged} reused={reused}')
+    return dict(best=best, fa_tile=tile if tile_on else 0, mask_once=mask_once, norm=norm, qhint=qhint)
+
+
+def check(data: bytes, log: str, warm: int = 0, legacy: bool = False) -> None:
     if not log.startswith('# bench-guard: VALID pci=0000:04:00.0 '):
         raise ValueError('missing B70 bench guard')
     if hashlib.sha256(data).hexdigest() != EXPECTED:
@@ -29,6 +70,8 @@ def check(data: bytes, log: str, warm: int = 0) -> None:
     for key in ('JOINT ', 'ZGAF ', 'U5WR '):
         if sum(line.startswith(key) for line in lines) != 1:
             raise ValueError(f'duplicate diagnostic report: {key}')
+    if not legacy:
+        check_hooks(lines, full, warm)
     for name in ('libllama.so.1', 'libggml-sycl.so.1', 'libexperiment.so'):
         if sum(line.startswith('loaded=') and Path(line[7:]).name == name for line in lines) != 1:
             raise ValueError(f'expected one loaded {name}')
@@ -224,16 +267,88 @@ def steady_roles(trace: dict[str, Any]) -> Counter[str]:
     return roles
 
 
+def hook_lines(full: int, warm: int = 0, best: int = 1, tile: int = 128, mask_once: int = 1, norm: int = 1,
+               qhint: int = 1, hints: int = 1, **counts: int) -> list[str]:
+    """Synthetic exit report of a passing run, for the self-test; `counts` overrides a counter."""
+    c = dict(norms=101 * full * norm, q=103 * full * qhint, ops=52 * (1 + warm) * (tile in (128, 256)),
+             staged=2 * full * mask_once, reused=50 * full * mask_once)
+    c.update(counts)
+    return [f'GLIMMER switches best={best} fa_tile={tile} mask_once={mask_once} norm={norm} qhint={qhint} '
+            f'hints_built={hints}', f'9IO2 norm={c["norms"]}', f'QHINT q={c["q"]}', f'FATILE ops={c["ops"]}',
+            f'MASKONCE staged={c["staged"]} reused={c["reused"]}']
+
+
+def self_test() -> None:
+    """The hook check must pass a consistent report and refuse every hook that is on with a zero counter, every hook
+    that is off with a nonzero one, a Q hint without a hinted library and a missing or doubled report line."""
+    good = [
+        dict(),
+        dict(best=0, tile=0, mask_once=0, norm=0, qhint=0),
+        dict(best=1, qhint=0),  # BEST without the Q hint
+        dict(best=0, tile=256, mask_once=0, norm=0, qhint=0),
+        dict(best=0, tile=64, mask_once=0, norm=0, qhint=0),  # unsupported tile: the hook is off
+        dict(ops=1),  # some start-0 attention ops declined: on, still ran
+    ]
+    for kw in good:
+        check_hooks(hook_lines(3, **kw), 3)
+    check_hooks(hook_lines(6, 3), 6, 3)
+    cases = {
+        'norm on, zero': hook_lines(3, norms=0),
+        'norm off, ran': hook_lines(3, norm=0, norms=303),
+        'norm short': hook_lines(3, norms=302),
+        'qhint on, zero': hook_lines(3, q=0),
+        'qhint off, ran': hook_lines(3, qhint=0, q=309),
+        'qhint short': hook_lines(3, q=308),
+        'qhint without hinted library': hook_lines(3, hints=0),
+        'tile on, zero': hook_lines(3, ops=0),
+        'tile off, ran': hook_lines(3, tile=0, ops=52),
+        'tile more than start-0 ops': hook_lines(3, ops=53),
+        'mask on, never reused': hook_lines(3, reused=0),
+        'mask on, never staged': hook_lines(3, staged=0),
+        'mask off, staged': hook_lines(3, mask_once=0, staged=2),
+        'mask off, reused': hook_lines(3, mask_once=0, reused=1),
+        'no switches line': hook_lines(3)[1:],
+        'doubled counter': hook_lines(3) + ['QHINT q=309'],
+        'malformed switches': ['GLIMMER switches best=1 fa_tile=128 mask_once=1 norm=1 qhint=1'] + hook_lines(3)[1:],
+    }
+    # Each refusal must name the broken rule, not fail for an unrelated reason.
+    reasons = {'norm': 'fused norm', 'qhint': 'Q hint', 'qhint without': 'GLIMMER_HINTS', 'tile': 'attention tiles',
+               'mask': 'mask once', 'no switches': 'GLIMMER switches', 'doubled': 'QHINT',
+               'malformed': 'counter line'}
+    for name, lines in cases.items():
+        want = max((key for key in reasons if name.startswith(key)), key=len)
+        try:
+            check_hooks(lines, 3)
+        except ValueError as exc:
+            if reasons[want] not in str(exc):
+                raise AssertionError(f'self-test: {name} refused for another reason: {exc}') from exc
+            continue
+        raise AssertionError(f'self-test: accepted {name}')
+    print(f'self-test: {len(good) + 1} consistent reports pass, {len(cases)} refused')
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('capture', type=Path)
-    parser.add_argument('log', type=Path)
+    parser.add_argument('capture', type=Path, nargs='?')
+    parser.add_argument('log', type=Path, nargs='?')
     parser.add_argument('--events', action='store_true', help='require the optional queue profiling records')
     parser.add_argument('--warm', action='store_true', help='require warm batches and node marks (trace.patch)')
+    parser.add_argument('--legacy', action='store_true',
+                        help='a capture from before ur0k: no switch report, hook counters not checked')
+    parser.add_argument('--self-test', action='store_true', help='check the hook counter rules, no capture')
     args = parser.parse_args()
+    if args.self_test:
+        self_test()
+        return
+    if not args.capture or not args.log:
+        parser.error('capture and log are required')
     try:
         log = args.log.read_text(errors='replace')
-        check(args.capture.read_bytes(), log, len(WARM) if args.warm else 0)
+        warm = len(WARM) if args.warm else 0
+        check(args.capture.read_bytes(), log, warm, args.legacy)
+        if not args.legacy:
+            hooks = check_hooks(log.splitlines(), 3 + warm, warm)
+            print('hooks:', ' '.join(f'{key}={value}' for key, value in hooks.items()))
         batches = COLD + WARM if args.warm else COLD
         if args.events or args.warm:
             for row in projection_times(log, batches):
@@ -249,7 +364,7 @@ def main() -> None:
                 print(f'  {sum(roles.values()) / 1e6:8.3f} ms  total outside projections, less markers')
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    print('40 exact rows; joint, K/V, graph replay, scratch and alias checks passed')
+    print('40 exact rows; joint, K/V, graph replay, scratch, alias and hook counter checks passed')
 
 
 if __name__ == '__main__':

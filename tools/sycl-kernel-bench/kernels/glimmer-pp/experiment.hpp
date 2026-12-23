@@ -13,7 +13,12 @@ sycl::event     glimmer_project_kv(sycl::queue &, const void *, const void *, vo
 // Capture builds with trace.patch only. The label and name describe the work submitted after this call.
 extern "C" void glimmer_mark(void * queue, const char * label, const char * name);
 
-// Offline trials built with GLIMMER_HINTS. Hint the packed weights `ahead` K256 panels early (2, 4 or 6).
+// Hint the packed weights `ahead` K256 panels early (2, 4 or 6). Same operands, launch count and logical counters
+// as the control (glimmer_project, or glimmer_joint with `joint`); the library also counts it as hinted (QHINT).
+// The overlay uses ahead 6 for the q shape (k 6656, n 4096) under GLIMMER_QHINT. A library built without
+// GLIMMER_HINTS exports a stub that throws: ask glimmer_hints_built() first.
+extern "C" int glimmer_hints_built();
+
 sycl::event glimmer_project_hint(sycl::queue &,
                                  int          ahead,
                                  bool         joint,

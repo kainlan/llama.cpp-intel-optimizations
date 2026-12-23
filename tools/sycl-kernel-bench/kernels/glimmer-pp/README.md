@@ -164,7 +164,9 @@ The file includes the complete header, input IDs, positions and FP32
 logits. The reference digest covers the entire file. A byte match
 alone does not show that the overlay ran: require 153 joint calls,
 312 K/V calls, the full projection counts, three decode recordings
-and 30 replays. Do not time a build that fails this check or any of
+and 30 replays. The checker also pairs every overlay switch with its
+counter (section "Switches and hook counters" below); pass `--legacy`
+only for a capture taken before ur0k, whose library printed no switches. Do not time a build that fails this check or any of
 the three short controls in section 57. Do not leave graph diagnostics
 on for timing.
 
@@ -371,6 +373,72 @@ mark and charges that add up to the device span.
 A mark is not free: the runtime may submit a marker command of about 3 us to
 answer it. The checker prices it from the nodes that only view a tensor and
 subtracts it in the role table. Never benchmark a build with this patch.
+
+## Switches and hook counters (ur0k)
+
+`switches.hpp` is the one parser of the overlay switches, used by `graph.patch`, `caller.hpp`
+and the library. `GLIMMER_BEST=1` turns on every exact, faster hook: `GLIMMER_FA_TILE=128`,
+`GLIMMER_MASK_ONCE=1`, `GLIMMER_NORM=1` and `GLIMMER_QHINT=1`. A single switch that is set wins,
+so `GLIMMER_BEST=1 GLIMMER_QHINT=0` is BEST without the Q hint. A flag is on only for the text `1`.
+FFN hints, checkpoints, 32 and 64-row tiles and K bounding are not in: slower or not exact (§72).
+
+`GLIMMER_QHINT=1` runs the 6-panel weight hint (`glimmer_project_hint(..., 6, false, ...)`)
+instead of `glimmer_project` for the q shape (k 6656, n 4096: Q and the attention gate), with
+the same operands and one launch each. In the replay it took 0.928 of the control in 3 of 3
+rounds, bits equal (p1vl). It needs the library built with `-DGLIMMER_HINTS`; without that the
+backend logs a warning, keeps the control and the counter stays zero.
+
+At exit the library prints the switches as parsed and one counter per hook:
+
+```
+GLIMMER switches best=1 fa_tile=128 mask_once=1 norm=1 qhint=1 hints_built=1
+9IO2 norm=<fused norm kernels>            101 per 512-row batch when on
+QHINT q=<hinted q-shape launches>         103 per 512-row batch when on
+FATILE ops=<attention ops run in tiles>   at most 52 per start-0 batch when on
+MASKONCE staged=<masks staged> reused=<staged masks reused>
+```
+
+The hinted launches are already in `U5WR qg`: the hint replaces the control launch, it adds
+none, so the logical counts (102 up/gate, 51 down, 103 Q/gate, 51 O per batch) hold in every
+arm. `check-capture.py` refuses a hook that is on with a zero or short counter, a hook that is
+off with a nonzero one, the Q hint without a hinted library and a missing or doubled report
+line. `python3 -B "$src/check-capture.py" --self-test` runs those rules on synthetic reports.
+
+Build the library for the overlay with the hints and audit it:
+
+```sh
+TMPDIR="$D" icpx -std=c++17 -O3 -fp-model=precise -fPIC -shared -fsycl -DGLIMMER_HINTS \
+    -fsycl-targets=spir64_gen -Xsycl-target-backend \
+    '-device bmg-g31 -options "-ze-opt-enable-auto-large-GRF-mode"' \
+    -Iggml/src/ggml-sycl "$src/glimmer-pp.cpp" -o "$D/libexperiment.so"
+python3 -B "$src/check-isa.py" --hints "$D/libexperiment.so"   # five controls unchanged, hints audited
+```
+
+Capture and timing use the same library and the same overlay build. For timing, do not
+apply `trace.patch`, do not define `GLIMMER_CAPTURE_EVENTS` and leave
+`GGML_SYCL_FA_DISPATCH_DEBUG` and `GGML_SYCL_GRAPH_DIAG` unset.
+
+## Qualification windows (ur0k)
+
+`qualify.cpp` loads the model once and builds one context as llama-bench builds the pp512
+test of `-p 512 -n 128 -b 512 -ub 512 -t 4 -fa on` (n_ctx 512, F16 K/V, a 4-thread pool).
+Each window clears the memory, times PP512 (one ubatch), clears it again and times TG128 from
+position 0, one synchronized step per token. Unlike llama-bench, TG runs in the same n_ctx 512
+context instead of a second one of 128. The same fixed tokens feed every window. It prints every
+window with a hash of its logits, windows 1 and 2 as first and 3 onward as settled, the settled
+minimum and the minimum over all windows. Thresholds, unrounded: PP 512 / 173.153296875 ms =
+2956.92 t/s; TG 0.8 x 608 GB/s / 14,916,685,472 bytes = 32.6078 t/s (§12, the self-test of
+`scripts/glimmer-roofline.py`). A missed threshold is named and exits 0; any window whose hash
+differs from window 1 exits 3; an error exits 2. One run is one observation of N windows in one
+load, not repeated model launches.
+
+```sh
+g++ -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude -Iggml/include \
+    "$src/qualify.cpp" -L"$B/bin" -Wl,-rpath-link,"$B/bin" \
+    -lllama -lggml -lggml-base -ldl -o "$B/bin/qualify"
+# lead only, inside the guard, with GLIMMER_R0NK=guarded and the arm's switches:
+ONEAPI_DEVICE_SELECTOR=level_zero:0 timeout 300 "$B/bin/qualify" --guarded-b70 --windows 10
+```
 
 ## Compressed-weight hints (9w2k, code shape only)
 
