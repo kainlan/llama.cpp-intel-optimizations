@@ -2949,6 +2949,26 @@ equal output. Its input carries the ready event of a kernel that is submitted bu
 queue, and the binding check wanted it finished. `scripts/check-q4-prompt-paths.py` now reads a run log and fails
 unless all five paths ran and none was declined: ffn 816, q 832, kv 1664, gate 816, out 816, declined 0.
 
+**Package C is in production code (2anq).** Old is package B's build, new adds the fused post norm, residual, pre norm
+and half cast. Same command, order and card as package B, no build running, load 1.5 to 2.1, all 12 guards VALID, no
+kernel faults:
+
+| Model | PP512 old, t/s | PP512 new, t/s | Change | TG64 old / new, t/s |
+|---|---|---|---:|---|
+| Glimmer Q4 | 1852.88, 1853.39 | 1891.36, 1896.98 | +2.2% (settled 280.9 to 274.9 ms) | 33.4 / 33.4 |
+| Mistral 7B Q4_0 | 3474.11, 3474.50 | 3471.97, 3473.68 | 0.0% | 111.3 / 111.2 |
+| GPT-OSS 20B MXFP4 | 1912.07, 1910.39 | 1906.81, 1912.47 | -0.1% (within the runs) | 70.5 / 70.7 |
+
+Output: the saved Glimmer logits (8 windows of 1300 tokens) are byte-identical to those of package A's build. The
+device test gives 0 differing bits in every case and both controls with swapped epsilons differ. The norm ran 1616
+times in 16 batches, 101 per batch. Four declines per batch are the shape of the graph: the norm of the embeddings, the
+first layer's attention norm, and two for the last layer, whose attention input the gather of the output rows also
+reads. `scripts/check-q4-prompt-paths.py` accepts these up to that rate and nothing else.
+
+With C the normal build runs at the speed of the overlay's best arm (1887.73 to 1893.17 t/s, another day): the exact
+prompt path of sections 45 to 73 is fully in production code. From the normal build before package A it is 1232 to
+1894 t/s against a target of 2957 (173.15 ms).
+
 ### 75. A new FFN product: Q4_K with 8-bit activations (47dv, design)
 
 **Why the FP16 product cannot get there.** The three FFN products cost 51 x 832 core-panels (§39). At 8192 cycles per
