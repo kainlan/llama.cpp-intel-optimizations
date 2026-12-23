@@ -70,23 +70,28 @@
 
 static int g_failures = 0;
 
-#define CHECK(cond)                                                                           \
-    do {                                                                                      \
-        if (!(cond)) {                                                                        \
-            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                       \
-            ++g_failures;                                                                     \
-        }                                                                                     \
+#define CHECK(cond)                                                     \
+    do {                                                                \
+        if (!(cond)) {                                                  \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            ++g_failures;                                               \
+        }                                                               \
     } while (0)
 
 enum class verdict { BITEXACT, SIGNED_ZERO_ONLY, NEAR, NONFINITE_MISMATCH, DIFFERENT };
 
 static const char * verdict_name(verdict v) {
     switch (v) {
-        case verdict::BITEXACT:           return "BITEXACT";
-        case verdict::SIGNED_ZERO_ONLY:   return "SIGNED_ZERO_ONLY";
-        case verdict::NEAR:               return "NEAR";
-        case verdict::NONFINITE_MISMATCH: return "NONFINITE_MISMATCH";
-        default:                          return "DIFFERENT";
+        case verdict::BITEXACT:
+            return "BITEXACT";
+        case verdict::SIGNED_ZERO_ONLY:
+            return "SIGNED_ZERO_ONLY";
+        case verdict::NEAR:
+            return "NEAR";
+        case verdict::NONFINITE_MISMATCH:
+            return "NONFINITE_MISMATCH";
+        default:
+            return "DIFFERENT";
     }
 }
 
@@ -95,22 +100,22 @@ static constexpr uint64_t NEAR_MAX_ULP_F32 = 16;
 static constexpr uint64_t NEAR_MAX_ULP_F16 = 1;
 
 struct diff_report {
-    verdict  v               = verdict::BITEXACT;
-    size_t   n               = 0;
-    size_t   n_diff          = 0;
-    size_t   n_signed_zero   = 0;
-    size_t   n_nonfinite     = 0;  // one side NaN/Inf-vs-finite classes: NaN against a number
-    size_t   n_nan_payload   = 0;  // both NaN, different bits
-    int64_t  first           = -1;  // element index of the first differing element
-    uint32_t first_a         = 0;
-    uint32_t first_b         = 0;
-    uint64_t max_ulp         = 0;
-    int64_t  max_ulp_at      = -1;
-    double   max_abs_diff    = 0;  // f32 only: largest |a-b| over finite pairs, and the largest |b| there,
-    double   max_abs_ref     = 0;  // so a huge ulp gap on near-zero values can be told from a real error
-    uint64_t hash_a          = 0;
-    uint64_t hash_b          = 0;
-    int64_t  ne0             = 1;
+    verdict     v             = verdict::BITEXACT;
+    size_t      n             = 0;
+    size_t      n_diff        = 0;
+    size_t      n_signed_zero = 0;
+    size_t      n_nonfinite   = 0;   // one side NaN/Inf-vs-finite classes: NaN against a number
+    size_t      n_nan_payload = 0;   // both NaN, different bits
+    int64_t     first         = -1;  // element index of the first differing element
+    uint32_t    first_a       = 0;
+    uint32_t    first_b       = 0;
+    uint64_t    max_ulp       = 0;
+    int64_t     max_ulp_at    = -1;
+    double      max_abs_diff  = 0;  // f32 only: largest |a-b| over finite pairs, and the largest |b| there,
+    double      max_abs_ref   = 0;  // so a huge ulp gap on near-zero values can be told from a real error
+    uint64_t    hash_a        = 0;
+    uint64_t    hash_b        = 0;
+    int64_t     ne0           = 1;
     std::string note;
 };
 
@@ -153,10 +158,10 @@ static uint32_t load_bits(const uint8_t * p, int width) {
 // Compare two element arrays by bits. width 2 = f16, 4 = f32, `is_int` makes any difference DIFFERENT.
 static diff_report compare_bits(const void * a, const void * b, size_t n, int width, int64_t ne0, bool is_int = false) {
     diff_report r;
-    r.n      = n;
-    r.ne0    = ne0 > 0 ? ne0 : 1;
-    r.hash_a = fnv64(a, n * width);
-    r.hash_b = fnv64(b, n * width);
+    r.n                = n;
+    r.ne0              = ne0 > 0 ? ne0 : 1;
+    r.hash_a           = fnv64(a, n * width);
+    r.hash_b           = fnv64(b, n * width);
     const uint8_t * pa = (const uint8_t *) a;
     const uint8_t * pb = (const uint8_t *) b;
     for (size_t i = 0; i < n; ++i) {
@@ -223,7 +228,8 @@ struct mask_report {
     size_t      n_dead_cols_a     = 0;   // columns masked for every row
     size_t      n_dead_cols_b     = 0;
     size_t      n_dead_cols_diff  = 0;
-    bool        masked_equal() const { return n_neginf_mismatch == 0 && n_dead_cols_diff == 0; }
+
+    bool masked_equal() const { return n_neginf_mismatch == 0 && n_dead_cols_diff == 0; }
 };
 
 static bool f16_is_neginf(uint16_t h) {
@@ -267,20 +273,24 @@ static const char * sel_name(sel_verdict v) {
 }
 
 struct sel_report {
-    sel_verdict v         = sel_verdict::EXACT;
-    int64_t     first_row = -1;
+    sel_verdict v           = sel_verdict::EXACT;
+    int64_t     first_row   = -1;
     size_t      n_rows_diff = 0;
 };
 
 // Per row, the picks are an unordered list of pool ids. Only LIVE picks count (score above -inf: the same rule
 // ggml_top_k_mask applies), compared as sets. A row whose sets differ only in picks that tie the row's boundary
 // score is a tie flip (which of equal scores is kept is unspecified); it is reported apart.
-static sel_report compare_selection(const int32_t * a, const int32_t * b, const float * score, int64_t n_top,
-                                    int64_t n_rows, int64_t n_pool) {
+static sel_report compare_selection(const int32_t * a,
+                                    const int32_t * b,
+                                    const float *   score,
+                                    int64_t         n_top,
+                                    int64_t         n_rows,
+                                    int64_t         n_pool) {
     sel_report rep;
     for (int64_t r = 0; r < n_rows; ++r) {
-        const float * s = score + r * n_pool;
-        auto live = [&](const int32_t * p) {
+        const float * s    = score + r * n_pool;
+        auto          live = [&](const int32_t * p) {
             std::vector<int32_t> v;
             float                boundary = INFINITY;
             for (int64_t i = 0; i < n_top; ++i) {
@@ -304,7 +314,7 @@ static sel_report compare_selection(const int32_t * a, const int32_t * b, const 
         bool tie = true;
         for (int32_t id : sym) {
             const float bound = std::min(la.second, lb.second);
-            tie = tie && s[id] == bound;
+            tie               = tie && s[id] == bound;
         }
         ++rep.n_rows_diff;
         if (rep.first_row < 0) {
@@ -333,23 +343,27 @@ static const char * stage_name(int s) {
 // verdict per stage and pair, reduced to a rank: 0 exact, 1 signed zero only, 2 near, 3 worse.
 static int rank_of(verdict v) {
     switch (v) {
-        case verdict::BITEXACT:         return 0;
-        case verdict::SIGNED_ZERO_ONLY: return 1;
-        case verdict::NEAR:             return 2;
-        default:                        return 3;
+        case verdict::BITEXACT:
+            return 0;
+        case verdict::SIGNED_ZERO_ONLY:
+            return 1;
+        case verdict::NEAR:
+            return 2;
+        default:
+            return 3;
     }
 }
 
 struct shape_result {
-    bool gpu_ran            = false;  // the gpu executor ran every stage
-    int  gpu_cpu[ST_COUNT]  = {};     // rank, gpu~cpu_today
-    int  gpu_ref[ST_COUNT]  = {};     // gpu~cpu_ref
-    int  gpu_gpu2[ST_COUNT] = {};     // gpu~gpu2
-    bool inv_gpu_ok         = true;   // masked-column invariance, gpu
-    int  propagated         = 0;      // rank of the CPU downstream op on the gpu vs cpu attention output
-    double attn_gpu_cpu_abs = 0;      // attention max |a-b|: gpu vs cpu_today
-    double attn_cpu_ref_abs = 0;      // attention max |a-b|: cpu_today vs cpu_ref (the cpu's own spread)
-    bool   nan_free         = true;   // no gpu~cpu pair reported a NaN/Inf mismatch
+    bool   gpu_ran            = false;  // the gpu executor ran every stage
+    int    gpu_cpu[ST_COUNT]  = {};     // rank, gpu~cpu_today
+    int    gpu_ref[ST_COUNT]  = {};     // gpu~cpu_ref
+    int    gpu_gpu2[ST_COUNT] = {};     // gpu~gpu2
+    bool   inv_gpu_ok         = true;   // masked-column invariance, gpu
+    int    propagated         = 0;      // rank of the CPU downstream op on the gpu vs cpu attention output
+    double attn_gpu_cpu_abs   = 0;      // attention max |a-b|: gpu vs cpu_today
+    double attn_cpu_ref_abs   = 0;      // attention max |a-b|: cpu_today vs cpu_ref (the cpu's own spread)
+    bool   nan_free           = true;   // no gpu~cpu pair reported a NaN/Inf mismatch
 };
 
 struct decision {
@@ -406,7 +420,8 @@ static decision decide(const shape_result & s) {
     if (d.first_stage == ST_ATTN && s.nan_free && s.gpu_cpu[ST_ATTN] <= 2 && s.attn_cpu_ref_abs > 0 &&
         s.attn_gpu_cpu_abs <= 2.0 * s.attn_cpu_ref_abs) {
         d.verdict = "SHADOW-WORTHY";
-        d.reason  = "attention drift is inside the spread between the two cpu paths (rounding-order level, not bit-exact)";
+        d.reason =
+            "attention drift is inside the spread between the two cpu paths (rounding-order level, not bit-exact)";
         return d;
     }
     if (d.first_stage == ST_ATTN && s.gpu_cpu[ST_ATTN] == 1 && s.gpu_cpu[ST_DOWN] == 0 && s.propagated == 0) {
@@ -453,10 +468,10 @@ static int run_self_test() {
     }
     // one flipped low bit, one flipped exponent bit
     {
-        auto a = ramp_f32(4096);
-        auto b = a;
+        auto a  = ramp_f32(4096);
+        auto b  = a;
         b[1000] = bits_f32(f32_bits(b[1000]) ^ 1u);
-        auto r = compare_bits(a.data(), b.data(), a.size(), 4, 256);
+        auto r  = compare_bits(a.data(), b.data(), a.size(), 4, 256);
         CHECK(r.v == verdict::NEAR && r.first == 1000 && r.n_diff == 1 && r.max_ulp == 1);
         CHECK(r.first_a != r.first_b && (r.first_a ^ r.first_b) == 1u);
         b[1000] = bits_f32(f32_bits(a[1000]) ^ (1u << 27));
@@ -465,10 +480,10 @@ static int run_self_test() {
     }
     // magnitude: a one-ulp flip on a value of 0.6 moves it by about 6e-8, and the largest reference is reported
     {
-        auto a = ramp_f32(4096);
-        auto b = a;
+        auto a  = ramp_f32(4096);
+        auto b  = a;
         b[1000] = bits_f32(f32_bits(b[1000]) ^ 1u);
-        auto r = compare_bits(a.data(), b.data(), a.size(), 4, 256);
+        auto r  = compare_bits(a.data(), b.data(), a.size(), 4, 256);
         CHECK(r.max_abs_diff > 0 && r.max_abs_diff < 1e-6);
         CHECK(r.max_abs_ref > 0.5 && r.max_abs_ref < 0.6);
     }
@@ -509,13 +524,13 @@ static int run_self_test() {
     // integers: any difference counts
     {
         std::vector<int32_t> a(100, 3), b = a;
-        b[40] = 4;
+        b[40]  = 4;
         auto r = compare_bits(a.data(), b.data(), a.size(), 4, 10, true);
         CHECK(r.v == verdict::DIFFERENT && r.first == 40);
     }
     // masked columns: positive control, a wrong kept cell, a wrong masked cell, a dead column that is not
     {
-        const int64_t        n_kv = 16, n_rows = 4;
+        const int64_t         n_kv = 16, n_rows = 4;
         std::vector<uint16_t> a((size_t) (n_kv * n_rows), 0u);
         for (int64_t r = 0; r < n_rows; ++r) {
             a[(size_t) (r * n_kv + 9)] = 0xfc00u;  // column 9 is dead for every row
@@ -536,14 +551,14 @@ static int run_self_test() {
         }
         m = compare_mask(a.data(), c.data(), n_kv, n_rows);
         CHECK(m.n_dead_cols_diff == 1 && m.first_row == 0 && m.first_col == 9 && m.n_neginf_mismatch == 4);
-        auto d = a;
+        auto d                     = a;
         d[(size_t) (1 * n_kv + 2)] = 0x8000u;  // -0 where the reference has +0
         m                          = compare_mask(a.data(), d.data(), n_kv, n_rows);
         CHECK(m.masked_equal() && m.bits.v == verdict::SIGNED_ZERO_ONLY && m.bits.first == n_kv + 2);
     }
     // selection: unordered positive control, swapped row, tie flip, dead picks
     {
-        const int64_t n_top = 4, n_rows = 3, n_pool = 8;
+        const int64_t      n_top = 4, n_rows = 3, n_pool = 8;
         std::vector<float> score((size_t) (n_pool * n_rows));
         for (int64_t r = 0; r < n_rows; ++r) {
             for (int64_t p = 0; p < n_pool; ++p) {
@@ -573,30 +588,30 @@ static int run_self_test() {
         s = compare_selection(a.data(), c.data(), score.data(), n_top, n_rows, n_pool);
         CHECK(s.v == sel_verdict::DIFFERENT && s.first_row == 0 && s.n_rows_diff == 2);
         // tie flip: make two picks tie at the boundary of row 0
-        std::vector<float> tied = score;
-        std::vector<int32_t> a2 = a;
+        std::vector<float>   tied               = score;
+        std::vector<int32_t> a2                 = a;
         tied[(size_t) a2[(size_t) (n_top - 1)]] = 1.0f;  // boundary pick of row 0
-        int32_t other = -1;
+        int32_t other                           = -1;
         for (int32_t p = 0; p < n_pool; ++p) {
             if (std::find(a2.begin(), a2.begin() + n_top, p) == a2.begin() + n_top) {
                 other = p;
                 break;
             }
         }
-        tied[(size_t) other] = 1.0f;
-        auto t = a2;
+        tied[(size_t) other]    = 1.0f;
+        auto t                  = a2;
         t[(size_t) (n_top - 1)] = other;
-        s = compare_selection(a2.data(), t.data(), tied.data(), n_top, n_rows, n_pool);
+        s                       = compare_selection(a2.data(), t.data(), tied.data(), n_top, n_rows, n_pool);
         CHECK(s.v == sel_verdict::TIE_ONLY && s.first_row == 0);
         // dead picks (-inf score) in different places do not count
         std::vector<float> dead = score;
-        dead[(size_t) 0] = -INFINITY;
-        dead[(size_t) 1] = -INFINITY;
-        auto e = a;
-        auto f = a;
-        e[(size_t) 0] = 0;  // the same slot holds a different dead pick in each list
-        f[(size_t) 0] = 1;
-        s = compare_selection(e.data(), f.data(), dead.data(), n_top, n_rows, n_pool);
+        dead[(size_t) 0]        = -INFINITY;
+        dead[(size_t) 1]        = -INFINITY;
+        auto e                  = a;
+        auto f                  = a;
+        e[(size_t) 0]           = 0;  // the same slot holds a different dead pick in each list
+        f[(size_t) 0]           = 1;
+        s                       = compare_selection(e.data(), f.data(), dead.data(), n_top, n_rows, n_pool);
         CHECK(s.v == sel_verdict::EXACT);
     }
     // decision table
@@ -606,42 +621,42 @@ static int run_self_test() {
         CHECK(decide(ok).verdict == "SHADOW-WORTHY");
         shape_result nogpu;
         CHECK(decide(nogpu).verdict == "INCONCLUSIVE");
-        shape_result up = ok;
+        shape_result up     = ok;
         up.gpu_cpu[ST_MASK] = 3;
         up.gpu_cpu[ST_ATTN] = 3;
-        auto d = decide(up);
+        auto d              = decide(up);
         CHECK(d.verdict == "NO-GO" && d.first_stage == ST_MASK);
-        shape_result at = ok;
+        shape_result at     = ok;
         at.gpu_cpu[ST_ATTN] = 2;
         at.gpu_cpu[ST_DOWN] = 2;
         at.gpu_ref[ST_ATTN] = 2;
-        d = decide(at);
+        d                   = decide(at);
         CHECK(d.verdict == "NO-GO" && d.first_stage == ST_ATTN);
         shape_result rf = at;  // the gpu equals the reference: the drift is the cpu path
         for (int i = 0; i < ST_COUNT; ++i) {
             rf.gpu_ref[i] = 0;
         }
         CHECK(decide(rf).verdict == "SHADOW-WORTHY");
-        shape_result sp = at;  // gpu drift no larger than the cpu paths' own spread
+        shape_result sp     = at;  // gpu drift no larger than the cpu paths' own spread
         sp.attn_gpu_cpu_abs = 1.5e-7;
         sp.attn_cpu_ref_abs = 1.0e-7;
         CHECK(decide(sp).verdict == "SHADOW-WORTHY");
         sp.attn_gpu_cpu_abs = 5.0e-7;  // five times the spread
         CHECK(decide(sp).verdict == "NO-GO");
         sp.attn_gpu_cpu_abs = 1.5e-7;
-        sp.nan_free = false;
+        sp.nan_free         = false;
         CHECK(decide(sp).verdict == "NO-GO");
-        shape_result sz = ok;
+        shape_result sz     = ok;
         sz.gpu_cpu[ST_ATTN] = 1;
         sz.gpu_ref[ST_ATTN] = 1;
         CHECK(decide(sz).verdict == "SHADOW-WORTHY");
         sz.propagated = 2;
         CHECK(decide(sz).verdict == "NO-GO");
-        shape_result nd = ok;
+        shape_result nd      = ok;
         nd.gpu_gpu2[ST_ATTN] = 2;
         CHECK(decide(nd).verdict == "NO-GO");
         shape_result iv = ok;
-        iv.inv_gpu_ok = false;
+        iv.inv_gpu_ok   = false;
         CHECK(decide(iv).verdict == "NO-GO");
     }
     std::printf("self-test: %s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);
@@ -670,12 +685,12 @@ struct shape {
 };
 
 static const shape SHAPES[] = {
-    { "pp512_kv512",   512,  512, 0,    16, false },
-    { "pp512_kv1024",  1024, 512, 512,  16, false },
-    { "pp512_kv1536",  1536, 512, 1024, 16, false },
-    { "pp230_kv1792",  1792, 230, 1536, 16, false },
-    { "dec1_kv1792",   1792, 1,   1766, 4,  false },
-    { "pp512_kv1536_sel", 1536, 512, 1024, 16, true },
+    { "pp512_kv512",      512,  512, 0,    16, false },
+    { "pp512_kv1024",     1024, 512, 512,  16, false },
+    { "pp512_kv1536",     1536, 512, 1024, 16, false },
+    { "pp230_kv1792",     1792, 230, 1536, 16, false },
+    { "dec1_kv1792",      1792, 1,   1766, 4,  false },
+    { "pp512_kv1536_sel", 1536, 512, 1024, 16, true  },
 };
 
 static ggml_fp16_t h16(float f) {
@@ -693,7 +708,7 @@ static std::vector<float> gen_rows_f32(size_t n, uint32_t seed) {
         if (i % 7 == 3) {
             const uint16_t lo = (uint16_t) h16(x);
             const uint16_t hi = (uint16_t) (lo + 1);
-            x = 0.5f * (ggml_fp16_to_fp32((ggml_fp16_t) lo) + ggml_fp16_to_fp32((ggml_fp16_t) hi));
+            x                 = 0.5f * (ggml_fp16_to_fp32((ggml_fp16_t) lo) + ggml_fp16_to_fp32((ggml_fp16_t) hi));
         } else if (i % 31 == 5) {
             x = -0.0f;
         } else if (i % 53 == 11) {
@@ -746,11 +761,11 @@ struct stage_run {
 using builder = std::function<ggml_tensor *(ggml_context *, std::vector<graph_input> &)>;
 
 static stage_run run_stage(ggml_backend_t be, const builder & build) {
-    stage_run             r;
-    ggml_init_params      params = { 64 * 1024 * 1024, nullptr, true };
-    ggml_context *        ctx    = ggml_init(params);
+    stage_run                r;
+    ggml_init_params         params = { 64 * 1024 * 1024, nullptr, true };
+    ggml_context *           ctx    = ggml_init(params);
     std::vector<graph_input> in;
-    ggml_tensor *         out = build(ctx, in);
+    ggml_tensor *            out = build(ctx, in);
     if (!out) {
         r.why = "graph build failed";
         ggml_free(ctx);
@@ -791,42 +806,47 @@ static stage_run run_stage(ggml_backend_t be, const builder & build) {
     return r;
 }
 
-static ggml_tensor * add_in(ggml_context * ctx, std::vector<graph_input> & in, const bytes & data, ggml_type type,
-                            int64_t ne0, int64_t ne1 = 1, int64_t ne2 = 1) {
+static ggml_tensor * add_in(ggml_context *             ctx,
+                            std::vector<graph_input> & in,
+                            const bytes &              data,
+                            ggml_type                  type,
+                            int64_t                    ne0,
+                            int64_t                    ne1 = 1,
+                            int64_t                    ne2 = 1) {
     ggml_tensor * t = ggml_new_tensor_3d(ctx, type, ne0, ne1, ne2);
     in.push_back({ t, &data });
     return t;
 }
 
 struct inputs {
-    bytes cache_k0, cache_v0;                  // F16 [H_KV*D, n_kv], stale and committed cells
-    bytes rows_k, rows_v;                      // F32 [H_KV*D, ne01]
-    bytes idxs;                                // I64 [ne01]
-    bytes iq, ipooled, iweights, ipool_mask;   // indexer
-    bytes keep, pool_idxs, tail_idxs;          // top_k_mask
-    bytes q;                                   // F32 [D, ne01, H_Q]
-    bytes wo;                                  // F16 [H_Q*D, N_OUT]
+    bytes cache_k0, cache_v0;                 // F16 [H_KV*D, n_kv], stale and committed cells
+    bytes rows_k, rows_v;                     // F32 [H_KV*D, ne01]
+    bytes idxs;                               // I64 [ne01]
+    bytes iq, ipooled, iweights, ipool_mask;  // indexer
+    bytes keep, pool_idxs, tail_idxs;         // top_k_mask
+    bytes q;                                  // F32 [D, ne01, H_Q]
+    bytes wo;                                 // F16 [H_Q*D, N_OUT]
     int   n_pool = 0, n_top = 0;
 };
 
 static inputs make_inputs(const shape & s) {
-    inputs        x;
-    const int     n_pool = s.n_kv / KPOOL;
-    const int     filled = s.pos0 + s.ne01;
-    x.n_pool             = n_pool;
-    x.n_top              = s.cut ? n_pool / 4 : n_pool;  // production: min(n_pool, top_k / kpool) = n_pool
-    const uint32_t seed  = 0x4b31u ^ (uint32_t) (s.n_kv * 2654435761u) ^ (uint32_t) (s.ne01 * 40503u);
-    x.cache_k0           = to_bytes(gen_f16((size_t) H_KV * D * s.n_kv, seed + 1));
-    x.cache_v0           = to_bytes(gen_f16((size_t) H_KV * D * s.n_kv, seed + 2));
-    x.rows_k             = to_bytes(gen_rows_f32((size_t) H_KV * D * s.ne01, seed + 3));
-    x.rows_v             = to_bytes(gen_rows_f32((size_t) H_KV * D * s.ne01, seed + 4));
+    inputs    x;
+    const int n_pool    = s.n_kv / KPOOL;
+    const int filled    = s.pos0 + s.ne01;
+    x.n_pool            = n_pool;
+    x.n_top             = s.cut ? n_pool / 4 : n_pool;  // production: min(n_pool, top_k / kpool) = n_pool
+    const uint32_t seed = 0x4b31u ^ (uint32_t) (s.n_kv * 2654435761u) ^ (uint32_t) (s.ne01 * 40503u);
+    x.cache_k0          = to_bytes(gen_f16((size_t) H_KV * D * s.n_kv, seed + 1));
+    x.cache_v0          = to_bytes(gen_f16((size_t) H_KV * D * s.n_kv, seed + 2));
+    x.rows_k            = to_bytes(gen_rows_f32((size_t) H_KV * D * s.ne01, seed + 3));
+    x.rows_v            = to_bytes(gen_rows_f32((size_t) H_KV * D * s.ne01, seed + 4));
     std::vector<int64_t> idx((size_t) s.ne01);
     for (int i = 0; i < s.ne01; ++i) {
         idx[(size_t) i] = s.pos0 + i;
     }
-    x.idxs     = to_bytes(idx);
-    x.iq       = to_bytes(gen_f32((size_t) IDX_DIM * IDX_H * s.ne01, seed + 5));
-    x.ipooled  = to_bytes(gen_f32((size_t) IDX_DIM * n_pool, seed + 6));
+    x.idxs    = to_bytes(idx);
+    x.iq      = to_bytes(gen_f32((size_t) IDX_DIM * IDX_H * s.ne01, seed + 5));
+    x.ipooled = to_bytes(gen_f32((size_t) IDX_DIM * n_pool, seed + 6));
     std::vector<float> w((size_t) IDX_H * s.ne01, 1.0f / std::sqrt((float) IDX_DIM));
     x.iweights = to_bytes(w);
     std::vector<ggml_fp16_t> pm((size_t) n_pool * s.ne01, h16(-INFINITY));
@@ -865,12 +885,17 @@ static inputs make_inputs(const shape & s) {
 
 // The attention graph over F16 cache views shaped like the model's K/V views: head-major strides into a
 // [H_KV*D, n_kv] cache row per cell. The cache and mask are the inputs.
-static ggml_tensor * build_attn(ggml_context * ctx, std::vector<graph_input> & in, const shape & s, const inputs & x,
-                                const bytes & cache_k, const bytes & cache_v, const bytes & mask) {
-    ggml_tensor * ck = add_in(ctx, in, cache_k, GGML_TYPE_F16, (int64_t) H_KV * D, s.n_kv);
-    ggml_tensor * cv = add_in(ctx, in, cache_v, GGML_TYPE_F16, (int64_t) H_KV * D, s.n_kv);
-    ggml_tensor * q  = add_in(ctx, in, x.q, GGML_TYPE_F32, D, s.ne01, H_Q);
-    ggml_tensor * m  = add_in(ctx, in, mask, GGML_TYPE_F16, s.n_kv, s.ne01);
+static ggml_tensor * build_attn(ggml_context *             ctx,
+                                std::vector<graph_input> & in,
+                                const shape &              s,
+                                const inputs &             x,
+                                const bytes &              cache_k,
+                                const bytes &              cache_v,
+                                const bytes &              mask) {
+    ggml_tensor * ck  = add_in(ctx, in, cache_k, GGML_TYPE_F16, (int64_t) H_KV * D, s.n_kv);
+    ggml_tensor * cv  = add_in(ctx, in, cache_v, GGML_TYPE_F16, (int64_t) H_KV * D, s.n_kv);
+    ggml_tensor * q   = add_in(ctx, in, x.q, GGML_TYPE_F32, D, s.ne01, H_Q);
+    ggml_tensor * m   = add_in(ctx, in, mask, GGML_TYPE_F16, s.n_kv, s.ne01);
     const size_t  nb1 = ck->nb[1], nb2 = (size_t) D * sizeof(ggml_fp16_t);
     ggml_tensor * k = ggml_view_3d(ctx, ck, D, s.n_kv, H_KV, nb1, nb2, 0);
     ggml_tensor * v = ggml_view_3d(ctx, cv, D, s.n_kv, H_KV, nb1, nb2, 0);
@@ -936,8 +961,8 @@ static void print_first(const diff_report & r, int stage) {
         return;
     }
     const int64_t col = r.first % r.ne0, row = r.first / r.ne0;
-    std::printf(",\"first\":{\"index\":%lld,\"col\":%lld,\"row\":%lld,\"a\":\"0x%x\",\"b\":\"0x%x\"", (long long) r.first,
-                (long long) col, (long long) row, r.first_a, r.first_b);
+    std::printf(",\"first\":{\"index\":%lld,\"col\":%lld,\"row\":%lld,\"a\":\"0x%x\",\"b\":\"0x%x\"",
+                (long long) r.first, (long long) col, (long long) row, r.first_a, r.first_b);
     if (stage == ST_ATTN) {
         std::printf(",\"dim\":%lld,\"head\":%lld,\"token\":%lld", (long long) col, (long long) (row % H_Q),
                     (long long) (row / H_Q));
@@ -950,27 +975,33 @@ static void print_first(const diff_report & r, int stage) {
 
 // Compare one stage across the pairs, print a K1_JSON line each, return the ranks.
 struct stage_cmp {
-    int      rank[4] = { 3, 3, 3, 3 };
-    bool     ran[4]  = {};
-    verdict  v[4]    = {};
-    double   abs_diff[4] = {};
+    int     rank[4]     = { 3, 3, 3, 3 };
+    bool    ran[4]      = {};
+    verdict v[4]        = {};
+    double  abs_diff[4] = {};
 };
 
-static stage_cmp compare_stage(const shape & s, int stage, const stage_outputs & o, const inputs & x,
-                               const bytes * score_cpu) {
+static stage_cmp compare_stage(const shape &         s,
+                               int                   stage,
+                               const stage_outputs & o,
+                               const inputs &        x,
+                               const bytes *         score_cpu) {
     stage_cmp c;
     for (int p = 0; p < 4; ++p) {
         const stage_run & a = o.run[PAIR_A[p]];
         const stage_run & b = o.run[PAIR_B[p]];
         if (!a.ok || !b.ok) {
-            std::printf("K1_JSON {\"shape\":\"%s\",\"stage\":\"%s\",\"pair\":\"%s\",\"verdict\":\"NOT_RUN\",\"why\":\"%s\"}\n",
-                        s.name, stage_name(stage), pair_name(p), json_escape(!a.ok ? a.why : b.why).c_str());
+            std::printf(
+                "K1_JSON {\"shape\":\"%s\",\"stage\":\"%s\",\"pair\":\"%s\",\"verdict\":\"NOT_RUN\",\"why\":\"%s\"}\n",
+                s.name, stage_name(stage), pair_name(p), json_escape(!a.ok ? a.why : b.why).c_str());
             continue;
         }
         c.ran[p] = true;
         if (a.out.size() != b.out.size()) {
-            std::printf("K1_JSON {\"shape\":\"%s\",\"stage\":\"%s\",\"pair\":\"%s\",\"verdict\":\"DIFFERENT\",\"why\":\"size\"}\n",
-                        s.name, stage_name(stage), pair_name(p));
+            std::printf(
+                "K1_JSON "
+                "{\"shape\":\"%s\",\"stage\":\"%s\",\"pair\":\"%s\",\"verdict\":\"DIFFERENT\",\"why\":\"size\"}\n",
+                s.name, stage_name(stage), pair_name(p));
             c.rank[p] = 3;
             continue;
         }
@@ -984,34 +1015,38 @@ static stage_cmp compare_stage(const shape & s, int stage, const stage_outputs &
             case ST_IDX:
                 r = compare_bits(a.out.data(), b.out.data(), a.out.size() / 4, 4, x.n_pool);
                 break;
-            case ST_TOPK: {
-                const sel_report sr = compare_selection((const int32_t *) a.out.data(), (const int32_t *) b.out.data(),
-                                                        (const float *) score_cpu->data(), x.n_top, s.ne01, x.n_pool);
-                r.v = sr.v == sel_verdict::EXACT ? verdict::BITEXACT :
-                      sr.v == sel_verdict::TIE_ONLY ? verdict::NEAR : verdict::DIFFERENT;
-                r.n = (size_t) s.ne01;
-                r.n_diff = sr.n_rows_diff;
-                r.first  = sr.first_row;
-                r.ne0    = 1;
-                extra    = std::string(",\"selection\":\"") + sel_name(sr.v) + "\"";
-                break;
-            }
-            case ST_MASK: {
-                const mask_report mr = compare_mask((const uint16_t *) a.out.data(), (const uint16_t *) b.out.data(),
-                                                    s.n_kv, s.ne01);
-                r = mr.bits;
-                if (!mr.masked_equal() && r.v != verdict::DIFFERENT) {
-                    r.v = verdict::DIFFERENT;
+            case ST_TOPK:
+                {
+                    const sel_report sr =
+                        compare_selection((const int32_t *) a.out.data(), (const int32_t *) b.out.data(),
+                                          (const float *) score_cpu->data(), x.n_top, s.ne01, x.n_pool);
+                    r.v      = sr.v == sel_verdict::EXACT    ? verdict::BITEXACT :
+                               sr.v == sel_verdict::TIE_ONLY ? verdict::NEAR :
+                                                               verdict::DIFFERENT;
+                    r.n      = (size_t) s.ne01;
+                    r.n_diff = sr.n_rows_diff;
+                    r.first  = sr.first_row;
+                    r.ne0    = 1;
+                    extra    = std::string(",\"selection\":\"") + sel_name(sr.v) + "\"";
+                    break;
                 }
-                char buf[200];
-                std::snprintf(buf, sizeof(buf),
-                              ",\"neginf_mismatch\":%zu,\"first_neginf_row\":%lld,\"first_neginf_col\":%lld,"
-                              "\"dead_cols_a\":%zu,\"dead_cols_b\":%zu",
-                              mr.n_neginf_mismatch, (long long) mr.first_row, (long long) mr.first_col,
-                              mr.n_dead_cols_a, mr.n_dead_cols_b);
-                extra = buf;
-                break;
-            }
+            case ST_MASK:
+                {
+                    const mask_report mr =
+                        compare_mask((const uint16_t *) a.out.data(), (const uint16_t *) b.out.data(), s.n_kv, s.ne01);
+                    r = mr.bits;
+                    if (!mr.masked_equal() && r.v != verdict::DIFFERENT) {
+                        r.v = verdict::DIFFERENT;
+                    }
+                    char buf[200];
+                    std::snprintf(buf, sizeof(buf),
+                                  ",\"neginf_mismatch\":%zu,\"first_neginf_row\":%lld,\"first_neginf_col\":%lld,"
+                                  "\"dead_cols_a\":%zu,\"dead_cols_b\":%zu",
+                                  mr.n_neginf_mismatch, (long long) mr.first_row, (long long) mr.first_col,
+                                  mr.n_dead_cols_a, mr.n_dead_cols_b);
+                    extra = buf;
+                    break;
+                }
             case ST_ATTN:
                 r = compare_bits(a.out.data(), b.out.data(), a.out.size() / 4, 4, D);
                 break;
@@ -1019,16 +1054,17 @@ static stage_cmp compare_stage(const shape & s, int stage, const stage_outputs &
                 r = compare_bits(a.out.data(), b.out.data(), a.out.size() / 4, 4, N_OUT);
                 break;
         }
-        c.rank[p] = rank_of(r.v);
-        c.v[p]    = r.v;
+        c.rank[p]     = rank_of(r.v);
+        c.v[p]        = r.v;
         c.abs_diff[p] = r.max_abs_diff;
-        std::printf("K1_JSON {\"shape\":\"%s\",\"stage\":\"%s\",\"pair\":\"%s\",\"verdict\":\"%s\",\"n\":%zu,"
-                    "\"n_diff\":%zu,\"n_signed_zero\":%zu,\"n_nonfinite\":%zu,\"max_ulp\":%llu,\"max_abs_diff\":%.9g,"
-                    "\"max_abs_ref\":%.9g,\"hash_a\":\"%016llx\",\"hash_b\":\"%016llx\"",
-                    s.name, stage_name(stage), pair_name(p), verdict_name(r.v), r.n, r.n_diff, r.n_signed_zero,
-                    r.n_nonfinite, (unsigned long long) r.max_ulp, r.max_abs_diff, r.max_abs_ref,
-                    (unsigned long long) fnv64(a.out.data(), a.out.size()),
-                    (unsigned long long) fnv64(b.out.data(), b.out.size()));
+        std::printf(
+            "K1_JSON {\"shape\":\"%s\",\"stage\":\"%s\",\"pair\":\"%s\",\"verdict\":\"%s\",\"n\":%zu,"
+            "\"n_diff\":%zu,\"n_signed_zero\":%zu,\"n_nonfinite\":%zu,\"max_ulp\":%llu,\"max_abs_diff\":%.9g,"
+            "\"max_abs_ref\":%.9g,\"hash_a\":\"%016llx\",\"hash_b\":\"%016llx\"",
+            s.name, stage_name(stage), pair_name(p), verdict_name(r.v), r.n, r.n_diff, r.n_signed_zero, r.n_nonfinite,
+            (unsigned long long) r.max_ulp, r.max_abs_diff, r.max_abs_ref,
+            (unsigned long long) fnv64(a.out.data(), a.out.size()),
+            (unsigned long long) fnv64(b.out.data(), b.out.size()));
         print_first(r, stage);
         std::printf("%s}\n", extra.c_str());
     }
@@ -1040,14 +1076,14 @@ static bool run_shape(const executors & ex, const shape & s) {
     const inputs x = make_inputs(s);
     shape_result sr;
     sr.gpu_ran = true;
-    stage_cmp    cmp[ST_COUNT];
+    stage_cmp     cmp[ST_COUNT];
     stage_outputs out[ST_COUNT];
 
     // kv writes
     for (int w = 0; w < 2; ++w) {
         const bytes & cache = w ? x.cache_v0 : x.cache_k0;
         const bytes & rows  = w ? x.rows_v : x.rows_k;
-        auto b = [&](ggml_context * ctx, std::vector<graph_input> & in) {
+        auto          b     = [&](ggml_context * ctx, std::vector<graph_input> & in) {
             ggml_tensor * c  = add_in(ctx, in, cache, GGML_TYPE_F16, (int64_t) H_KV * D, s.n_kv);
             ggml_tensor * r  = add_in(ctx, in, rows, GGML_TYPE_F32, (int64_t) H_KV * D, s.ne01);
             ggml_tensor * ix = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, s.ne01);
@@ -1121,8 +1157,8 @@ static bool run_shape(const executors & ex, const shape & s) {
                 }
             }
         }
-        bytes k2 = kw.out, v2 = vw.out;
-        auto  junk = gen_f16((size_t) H_KV * D, 0x777u);
+        bytes  k2 = kw.out, v2 = vw.out;
+        auto   junk   = gen_f16((size_t) H_KV * D, 0x777u);
         size_t n_dead = 0;
         for (int c = 0; c < s.n_kv; ++c) {
             if (dead[(size_t) c]) {
@@ -1142,10 +1178,15 @@ static bool run_shape(const executors & ex, const shape & s) {
                 continue;
             }
             const bool same = a.out == c.out;
-            std::printf("K1_JSON {\"shape\":\"%s\",\"stage\":\"attn\",\"pair\":\"masked_invariance_%s\",\"verdict\":\"%s\","
-                        "\"dead_columns\":%zu}\n",
-                        s.name, e == EX_CPU_TODAY ? "cpu_today" : e == EX_CPU_REF ? "cpu_ref" : e == EX_GPU ? "gpu" : "gpu2",
-                        same ? "BITEXACT" : "DIFFERENT", n_dead);
+            std::printf(
+                "K1_JSON {\"shape\":\"%s\",\"stage\":\"attn\",\"pair\":\"masked_invariance_%s\",\"verdict\":\"%s\","
+                "\"dead_columns\":%zu}\n",
+                s.name,
+                e == EX_CPU_TODAY ? "cpu_today" :
+                e == EX_CPU_REF   ? "cpu_ref" :
+                e == EX_GPU       ? "gpu" :
+                                    "gpu2",
+                same ? "BITEXACT" : "DIFFERENT", n_dead);
             if (!same && (e == EX_GPU || e == EX_GPU2)) {
                 inv_gpu = false;
             }
@@ -1181,9 +1222,11 @@ static bool run_shape(const executors & ex, const shape & s) {
             if (d0.ok && d1.ok) {
                 const diff_report r = compare_bits(d0.out.data(), d1.out.data(), d0.out.size() / 4, 4, N_OUT);
                 propagated          = rank_of(r.v);
-                std::printf("K1_JSON {\"shape\":\"%s\",\"stage\":\"downstream\",\"pair\":\"propagated_gpu_attn_through_cpu_mul_mat\","
-                            "\"verdict\":\"%s\",\"n_diff\":%zu,\"max_ulp\":%llu}\n",
-                            s.name, verdict_name(r.v), r.n_diff, (unsigned long long) r.max_ulp);
+                std::printf(
+                    "K1_JSON "
+                    "{\"shape\":\"%s\",\"stage\":\"downstream\",\"pair\":\"propagated_gpu_attn_through_cpu_mul_mat\","
+                    "\"verdict\":\"%s\",\"n_diff\":%zu,\"max_ulp\":%llu}\n",
+                    s.name, verdict_name(r.v), r.n_diff, (unsigned long long) r.max_ulp);
             }
         }
     }
@@ -1202,13 +1245,14 @@ static bool run_shape(const executors & ex, const shape & s) {
     for (int st = 0; st < ST_COUNT; ++st) {
         sr.nan_free = sr.nan_free && cmp[st].v[0] != verdict::NONFINITE_MISMATCH;
     }
-    sr.inv_gpu_ok  = inv_gpu;
-    sr.propagated  = propagated;
+    sr.inv_gpu_ok    = inv_gpu;
+    sr.propagated    = propagated;
     const decision d = decide(sr);
-    std::printf("K1_VERDICT {\"shape\":\"%s\",\"n_kv\":%d,\"ne01\":%d,\"first_drift_stage\":\"%s\",\"decision\":\"%s\","
-                "\"reason\":\"%s\",\"cpu_today_vs_cpu_ref_first\":\"",
-                s.name, s.n_kv, s.ne01, d.first_stage >= 0 ? stage_name(d.first_stage) : "none", d.verdict.c_str(),
-                json_escape(d.reason).c_str());
+    std::printf(
+        "K1_VERDICT {\"shape\":\"%s\",\"n_kv\":%d,\"ne01\":%d,\"first_drift_stage\":\"%s\",\"decision\":\"%s\","
+        "\"reason\":\"%s\",\"cpu_today_vs_cpu_ref_first\":\"",
+        s.name, s.n_kv, s.ne01, d.first_stage >= 0 ? stage_name(d.first_stage) : "none", d.verdict.c_str(),
+        json_escape(d.reason).c_str());
     int first_ref = -1;
     for (int st = 0; st < ST_COUNT && first_ref < 0; ++st) {
         if (cmp[st].ran[2] && cmp[st].rank[2] != 0) {
