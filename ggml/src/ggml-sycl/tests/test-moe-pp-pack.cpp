@@ -1323,9 +1323,8 @@ static void test_dequant_q8_soa_variant_plan() {
         check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 1 << 20, only),
               "a device without the required sub-group size accepted");
         check(!q8_soa_dequant_variant_usable(variant, aligned, 3, dst, 1 << 20, 0), "an empty sub-group mask accepted");
-        const bool wants_16 = ggml_sycl::q8_soa_variant_shape_of(variant).src_align == 16;
-        check(q8_soa_dequant_variant_usable(variant, off_four, 3, dst, 1 << 20, both) == !wants_16,
-              "the quant plane alignment is not the variant's own");
+        check(q8_soa_dequant_variant_usable(variant, off_four, 3, dst, 1 << 20, both),
+              "a source aligned to 4 bytes but not 16 refused");
     }
     check(!q8_soa_dequant_variant_usable(q8_soa_dequant_variant::reference, aligned, 3, dst, 1 << 20, both),
           "the reference counted as a fast variant");

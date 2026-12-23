@@ -3312,29 +3312,12 @@ static sycl::event launch_dequant_block_grid(sycl::queue &                    st
     });
 }
 
-// Q8_0 SOA batched dequant, sub-group variants (dequant-q8-soa-plan.hpp). Every variant computes
-// half(float(scale) * float(q)) per weight, as the reference does, so the output bits do not depend on the variant.
-// A sub-group step covers sub_group * 16 weights: lane l holds the weights l, l + SG, l + 2 * SG, ... of the step (the
-// striped placement of the block read and write), so one block read takes 16 * SG contiguous quant bytes and one block
-// write puts 16 * SG contiguous halves. SG is 16 or 32, so a lane's 16 values share at most 16 scales, and the
-// 32-weight block of value j is the same for every lane: one uniform scale read each. A step that does not fit the
-// expert whole (the tail) runs per weight with a bound check, so nothing is read or written past the expert.
-namespace q8_soa_variant_kernel {
-
-namespace exp_ns = sycl::ext::oneapi::experimental;
-
-// The host (q8_soa_dequant_variant_usable) has checked these alignments for the whole launch.
-constexpr auto k_props_src = exp_ns::properties(exp_ns::data_placement_striped, exp_ns::alignment<4>);
-constexpr auto k_props_dst = exp_ns::properties(exp_ns::data_placement_striped, exp_ns::alignment<16>);
-
-inline uint16_t weight_bits(const sycl::half * d, const uint8_t * qs, int64_t i) {
-    return sycl::bit_cast<uint16_t>(
-        sycl::half(static_cast<float>(d[i / QK8_0]) * static_cast<float>(static_cast<int8_t>(qs[i]))));
-}
-
-}  // namespace q8_soa_variant_kernel
-
-template <int SG, int STEPS, int WG>
+// Q8_0 SOA batched dequant by sub-group blocks (dequant-q8-soa-plan.hpp). It computes half(float(scale) * float(q)) per
+// weight, as the reference does, so the output bits are the same. One step of a sub-group covers 256 weights: lane l
+// holds the weights l, l + 16, l + 32, ... of the step (the striped placement of the block read and write), so one
+// block read takes 256 contiguous quant bytes and one block write puts 256 contiguous halves. Value j of every lane
+// lies in the same 32-weight block, so its scale is one uniform read. A step that does not fit the expert whole (the
+// tail) runs per weight with a bound check, so nothing is read or written past the expert.
 static sycl::event launch_q8_soa_block(sycl::queue &                    stream,
                                        const dequant_src_table &        src,
                                        size_t                           n_experts,
@@ -3342,90 +3325,24 @@ static sycl::event launch_q8_soa_block(sycl::queue &                    stream,
                                        int64_t                          weight_elems,
                                        const std::vector<sycl::event> & deps) {
     dpct::has_capability_or_fail(stream.get_device(), { sycl::aspect::fp16 });
-    constexpr int     sgs_per_wg = WG / SG;
-    constexpr int64_t step       = SG * 16;
-    constexpr int64_t iter       = step * STEPS;
-    const int64_t     iters      = (weight_elems + iter - 1) / iter;
-    const int64_t     n_wgs_x    = std::min<int64_t>((iters + sgs_per_wg - 1) / sgs_per_wg, k_dequant_batch_max_wg_x);
+    constexpr int     sg_size    = 16;
+    constexpr int     wg_size    = 256;
+    constexpr int     sgs_per_wg = wg_size / sg_size;
+    constexpr int64_t step       = sg_size * 16;
+    const int64_t     steps      = (weight_elems + step - 1) / step;
+    const int64_t     n_wgs_x    = std::min<int64_t>((steps + sgs_per_wg - 1) / sgs_per_wg, k_dequant_batch_max_wg_x);
     return stream.submit([&](sycl::handler & cgh) {
         if (!deps.empty()) {
             cgh.depends_on(deps);
         }
         cgh.parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, n_experts, static_cast<size_t>(n_wgs_x) * WG),
-                              sycl::range<3>(1, 1, WG)),
-            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(SG)]] {
-                using namespace q8_soa_variant_kernel;
-                const size_t     e  = item.get_group(1);
-                const auto *     qs = static_cast<const uint8_t *>(src(e));
-                const auto *     d  = reinterpret_cast<const sycl::half *>(qs + weight_elems);
-                uint16_t * const y  = reinterpret_cast<uint16_t *>(dst_base + static_cast<int64_t>(e) * weight_elems);
-                const auto       sg = item.get_sub_group();
-                const int64_t    lane  = sg.get_local_linear_id();
-                const int64_t    first = static_cast<int64_t>(item.get_group(2)) * sgs_per_wg + sg.get_group_linear_id();
-                const int64_t    stride = static_cast<int64_t>(item.get_group_range(2)) * sgs_per_wg;
-                for (int64_t it = first; it < iters; it += stride) {
-                    const int64_t base = it * iter;
-                    if (base + iter <= weight_elems) {
-                        uint8_t  q[STEPS][16];
-                        uint16_t o[STEPS][16];
-#pragma unroll
-                        for (int k = 0; k < STEPS; ++k) {
-                            exp_ns::group_load(sg, qs + base + k * step, sycl::span<uint8_t, 16>(q[k]), k_props_src);
-                        }
-#pragma unroll
-                        for (int k = 0; k < STEPS; ++k) {
-#pragma unroll
-                            for (int j = 0; j < 16; ++j) {
-                                const float scale = static_cast<float>(d[(base + k * step + j * SG) / QK8_0]);
-                                o[k][j] = sycl::bit_cast<uint16_t>(
-                                    sycl::half(scale * static_cast<float>(static_cast<int8_t>(q[k][j]))));
-                            }
-                        }
-#pragma unroll
-                        for (int k = 0; k < STEPS; ++k) {
-                            exp_ns::group_store(sg, sycl::span<const uint16_t, 16>(o[k]), y + base + k * step,
-                                                k_props_dst);
-                        }
-                    } else {
-                        for (int k = 0; k < STEPS; ++k) {
-                            for (int j = 0; j < 16; ++j) {
-                                const int64_t i = base + k * step + j * SG + lane;
-                                if (i < weight_elems) {
-                                    y[i] = weight_bits(d, qs, i);
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-    });
-}
-
-// Sub-group 16, no block messages: lane l owns weights 16 l .. 16 l + 15 of its 256-weight step, one 16-byte load and
-// two 16-byte stores. A lane's 16 weights lie in one 32-weight block and the expert is whole blocks, so a lane is
-// either wholly inside the expert or wholly outside it.
-template <int WG>
-static sycl::event launch_q8_soa_vec16(sycl::queue &                    stream,
-                                       const dequant_src_table &        src,
-                                       size_t                           n_experts,
-                                       sycl::half *                     dst_base,
-                                       int64_t                          weight_elems,
-                                       const std::vector<sycl::event> & deps) {
-    dpct::has_capability_or_fail(stream.get_device(), { sycl::aspect::fp16 });
-    constexpr int     sgs_per_wg = WG / 16;
-    constexpr int64_t step       = 256;
-    const int64_t     iters      = (weight_elems + step - 1) / step;
-    const int64_t     n_wgs_x    = std::min<int64_t>((iters + sgs_per_wg - 1) / sgs_per_wg, k_dequant_batch_max_wg_x);
-    return stream.submit([&](sycl::handler & cgh) {
-        if (!deps.empty()) {
-            cgh.depends_on(deps);
-        }
-        cgh.parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, n_experts, static_cast<size_t>(n_wgs_x) * WG),
-                              sycl::range<3>(1, 1, WG)),
-            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
-                using vec4 = sycl::vec<uint32_t, 4>;
+            sycl::nd_range<3>(sycl::range<3>(1, n_experts, static_cast<size_t>(n_wgs_x) * wg_size),
+                              sycl::range<3>(1, 1, wg_size)),
+            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(sg_size)]] {
+                namespace exp_ns           = sycl::ext::oneapi::experimental;
+                // The host (q8_soa_dequant_variant_usable) has checked these alignments for the whole launch.
+                constexpr auto   props_src = exp_ns::properties(exp_ns::data_placement_striped, exp_ns::alignment<4>);
+                constexpr auto   props_dst = exp_ns::properties(exp_ns::data_placement_striped, exp_ns::alignment<16>);
                 const size_t     e  = item.get_group(1);
                 const auto *     qs = static_cast<const uint8_t *>(src(e));
                 const auto *     d  = reinterpret_cast<const sycl::half *>(qs + weight_elems);
@@ -3434,37 +3351,35 @@ static sycl::event launch_q8_soa_vec16(sycl::queue &                    stream,
                 const int64_t    lane   = sg.get_local_linear_id();
                 const int64_t    first  = static_cast<int64_t>(item.get_group(2)) * sgs_per_wg + sg.get_group_linear_id();
                 const int64_t    stride = static_cast<int64_t>(item.get_group_range(2)) * sgs_per_wg;
-                for (int64_t it = first; it < iters; it += stride) {
-                    const int64_t i0 = it * step + lane * 16;
-                    if (i0 < weight_elems) {
-                        const vec4 raw = *reinterpret_cast<const vec4 *>(qs + i0);
-                        uint8_t    q[16];
-                        for (int w = 0; w < 4; ++w) {
-                            const uint32_t word = raw[w];
-                            for (int b = 0; b < 4; ++b) {
-                                q[w * 4 + b] = static_cast<uint8_t>(word >> (8 * b));
+                const auto       weight    = [](sycl::half scale, uint8_t q) {
+                    return sycl::bit_cast<uint16_t>(
+                        sycl::half(static_cast<float>(scale) * static_cast<float>(static_cast<int8_t>(q))));
+                };
+                for (int64_t it = first; it < steps; it += stride) {
+                    const int64_t base = it * step;
+                    if (base + step <= weight_elems) {
+                        uint8_t  q[16];
+                        uint16_t o[16];
+                        exp_ns::group_load(sg, qs + base, sycl::span<uint8_t, 16>(q), props_src);
+#pragma unroll
+                        for (int j = 0; j < 16; ++j) {
+                            o[j] = weight(d[(base + j * sg_size) / QK8_0], q[j]);
+                        }
+                        exp_ns::group_store(sg, sycl::span<const uint16_t, 16>(o), y + base, props_dst);
+                    } else {
+                        for (int j = 0; j < 16; ++j) {
+                            const int64_t i = base + j * sg_size + lane;
+                            if (i < weight_elems) {
+                                y[i] = weight(d[i / QK8_0], qs[i]);
                             }
                         }
-                        const float scale = static_cast<float>(d[i0 / QK8_0]);
-                        uint16_t    o[16];
-                        for (int j = 0; j < 16; ++j) {
-                            o[j] = sycl::bit_cast<uint16_t>(
-                                sycl::half(scale * static_cast<float>(static_cast<int8_t>(q[j]))));
-                        }
-                        vec4 lo, hi;
-                        for (int w = 0; w < 4; ++w) {
-                            lo[w] = static_cast<uint32_t>(o[2 * w]) | (static_cast<uint32_t>(o[2 * w + 1]) << 16);
-                            hi[w] = static_cast<uint32_t>(o[8 + 2 * w]) | (static_cast<uint32_t>(o[8 + 2 * w + 1]) << 16);
-                        }
-                        *reinterpret_cast<vec4 *>(y + i0)     = lo;
-                        *reinterpret_cast<vec4 *>(y + i0 + 8) = hi;
                     }
                 }
             });
     });
 }
 
-// The reference kernel: one work-item per weight. Every variant is checked against it.
+// The reference kernel: one work-item per weight. The block kernel must match it bit for bit.
 static sycl::event launch_q8_soa_reference(sycl::queue &                    stream,
                                            const dequant_src_table &        table,
                                            size_t                           n_experts,
@@ -3510,20 +3425,7 @@ static sycl::event launch_q8_soa_dispatch(sycl::queue &                    strea
                                                   q8_soa_device_sub_group_mask(stream))) {
         return launch_q8_soa_reference(stream, table, n_experts, dst_base, weight_elems, deps);
     }
-    switch (variant) {
-        case q8_soa_dequant_variant::sg16_block:
-            return launch_q8_soa_block<16, 1, 256>(stream, table, n_experts, dst_base, weight_elems, deps);
-        case q8_soa_dequant_variant::sg32_block:
-            return launch_q8_soa_block<32, 1, 256>(stream, table, n_experts, dst_base, weight_elems, deps);
-        case q8_soa_dequant_variant::sg16_block_x2:
-            return launch_q8_soa_block<16, 2, 256>(stream, table, n_experts, dst_base, weight_elems, deps);
-        case q8_soa_dequant_variant::sg32_block_x2:
-            return launch_q8_soa_block<32, 2, 256>(stream, table, n_experts, dst_base, weight_elems, deps);
-        case q8_soa_dequant_variant::sg16_vec:
-            return launch_q8_soa_vec16<256>(stream, table, n_experts, dst_base, weight_elems, deps);
-        default:
-            return launch_q8_soa_reference(stream, table, n_experts, dst_base, weight_elems, deps);
-    }
+    return launch_q8_soa_block(stream, table, n_experts, dst_base, weight_elems, deps);
 }
 
 

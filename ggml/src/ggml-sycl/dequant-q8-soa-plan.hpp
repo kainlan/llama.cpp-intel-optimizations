@@ -1,7 +1,7 @@
 // Which kernel the batched Q8_0 SOA dequant launches (llama.cpp-66tw, G2), decided on the host before the submit.
 //
-// The reference kernel handles one weight per work-item. The sub-group variants read a sub-group's contiguous quants
-// as one block and write its halves as one block, one scale read per 32-weight block. Intel's block reads and writes
+// The reference kernel handles one weight per work-item. The sub-group variant reads a sub-group's contiguous quants
+// as one block and writes its halves as one block, one scale read per 32-weight block. Intel's block reads and writes
 // take aligned pointers: sycl/ext/oneapi/experimental/group_load_store.hpp documents 4 bytes for a global read and
 // 16 bytes for a global write, and falls back to per-lane access, not to an error, when a pointer is not aligned.
 // A variant therefore runs only where every source and the destination meet its alignment for the whole launch.
@@ -17,22 +17,18 @@
 namespace ggml_sycl {
 
 enum class q8_soa_dequant_variant : int {
-    reference = 0,   // one work-item per weight, work-group 256: the kernel every other variant must match bit for bit
-    sg16_block,      // sub-group 16, block read and write of 16 values per lane (256 weights per sub-group step)
-    sg32_block,      // sub-group 32, the same (512 weights per step)
-    sg16_block_x2,   // sub-group 16, two steps in flight per lane (loads of both before any store)
-    sg32_block_x2,   // sub-group 32, two steps in flight per lane
-    sg16_vec,        // sub-group 16, each lane one 16-byte load and two 16-byte stores of its own 16 weights
+    reference = 0,  // one work-item per weight, work-group 256: the kernel every other variant must match bit for bit
+    sg16_block,     // sub-group 16, block read and write of 16 values per lane (256 weights per sub-group step)
     count
 };
 
-// The variant production launches. One constant: change it here and nowhere else.
-constexpr q8_soa_dequant_variant k_q8_soa_dequant_variant = q8_soa_dequant_variant::sg16_block_x2;
+// The variant production launches. It was the fastest of five on the B70 and the B50 and takes 53% and 58% of the
+// reference's time there (docs/backend/data/qwen4-b70-stage-profile.md, "The dequant kernel").
+constexpr q8_soa_dequant_variant k_q8_soa_dequant_variant = q8_soa_dequant_variant::sg16_block;
 
 struct q8_soa_variant_shape {
     const char * name;
     int          sub_group;  // required sub-group size; 0 for the reference
-    int          steps;      // sub-group steps (of sub_group * 16 weights) per iteration
     uint32_t     src_align;  // bytes, each expert's quant plane
     uint32_t     dst_align;  // bytes, the destination and every expert's slice of it
 };
@@ -40,17 +36,9 @@ struct q8_soa_variant_shape {
 constexpr q8_soa_variant_shape q8_soa_variant_shape_of(q8_soa_dequant_variant v) {
     switch (v) {
         case q8_soa_dequant_variant::sg16_block:
-            return { "sg16_block", 16, 1, 4, 16 };
-        case q8_soa_dequant_variant::sg32_block:
-            return { "sg32_block", 32, 1, 4, 16 };
-        case q8_soa_dequant_variant::sg16_block_x2:
-            return { "sg16_block_x2", 16, 2, 4, 16 };
-        case q8_soa_dequant_variant::sg32_block_x2:
-            return { "sg32_block_x2", 32, 2, 4, 16 };
-        case q8_soa_dequant_variant::sg16_vec:
-            return { "sg16_vec", 16, 1, 16, 16 };
+            return { "sg16_block", 16, 4, 16 };
         default:
-            return { "reference", 0, 0, 1, 2 };
+            return { "reference", 0, 1, 2 };
     }
 }
 

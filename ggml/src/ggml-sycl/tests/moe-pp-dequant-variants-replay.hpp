@@ -256,17 +256,18 @@ bool bench_dequant_variants(ggml_sycl::unified_cache & cache, Alloc alloc_dev, U
                      s.name, s.n_experts, s.elems, moved_gb * 1e3, wbytes, s.elems * 2);
         for (int arm = 0; arm < n_arms; ++arm) {
             if (service[arm] <= 0) {
-                std::fprintf(stderr, "  %-14s not run (sub-group size missing)\n",
-                             arm < n_var ? ggml_sycl::q8_soa_variant_shape_of(static_cast<q8_soa_dequant_variant>(arm)).name :
-                                           "");
+                std::fprintf(stderr, "  %-14s no time (sub-group size missing, or the slope is not positive)\n",
+                             arm < n_var ?
+                                 ggml_sycl::q8_soa_variant_shape_of(static_cast<q8_soa_dequant_variant>(arm)).name :
+                             arm == n_var ? "device-copy" :
+                                            "read-only");
                 continue;
             }
             const char * name = arm < n_var ? ggml_sycl::q8_soa_variant_shape_of(static_cast<q8_soa_dequant_variant>(arm)).name :
                                 arm == n_var ? "device-copy" :
                                                "read-only";
             const double bytes = arm < n_var ? moved_gb * 1e9 : arm == n_var ? 2.0 * out_bytes : static_cast<double>(s.n_experts * stride);
-            std::fprintf(stderr, "  %-14s %8.3f ms  %7.1f GB/s%s\n", name, service[arm], bytes / (service[arm] * 1e6),
-                         arm < n_var && arm > 0 ? "" : "");
+            std::fprintf(stderr, "  %-14s %8.3f ms  %7.1f GB/s\n", name, service[arm], bytes / (service[arm] * 1e6));
             if (arm < n_var && arm > 0) {
                 ratio[arm].push_back(service[arm] / service[0]);
                 std::fprintf(stderr, "    ratio to reference %.3f\n", ratio[arm].back());
