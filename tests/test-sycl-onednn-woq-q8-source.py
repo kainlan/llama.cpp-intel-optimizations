@@ -11,14 +11,13 @@ checks both:
      layout rule now materializes tile-misaligned dense Q8_0 rows SOA at
      default env (e.g. gemma4-E4B's K=2560 head), and those PP batches need a
      route to oneDNN GEMM parity, not MMQ_SOA at ~3 TFLOPS.
-  2. WOQ-INT8 EXECUTE (llama.cpp-nz1k, unchanged): whether the int8-plane
-     WoQ primitive itself runs, inside ggml_sycl_op_mul_mat_sycl, is still
-     gated by ggml_sycl_onednn_woq_q8_enabled() (GGML_SYCL_ONEDNN_WOQ_Q8),
-     default OFF (ruling 9 / nz1k c-c4jp: phase 1 staged the scale plane per
-     call, an opt-in interim only; llama.cpp-2zsc stores the d plane in the
-     [K/32][matrix_rows] order the primitive reads, so the arm stages nothing
-     and binds the stored plane, and the default is decided there with the A/B
-     numbers). With it off, an ONEDNN_SOA-selected batch still
+  2. WOQ-INT8 EXECUTE (llama.cpp-nz1k): whether the int8-plane WoQ
+     primitive itself runs, inside ggml_sycl_op_mul_mat_sycl, is gated by
+     ggml_sycl_onednn_woq_q8_enabled() (GGML_SYCL_ONEDNN_WOQ_Q8), which
+     defaults ON: the d plane is stored in the [K/32][matrix_rows] order the
+     primitive reads, so the arm stages nothing and binds the stored plane
+     (phase 1 staged the scale plane per call and was opt-in for that
+     reason). With it off (=0), an ONEDNN_SOA-selected batch still
      reaches oneDNN PP through the SOA-aware f16 dequant + row_gemm fallback
      in the same function -- so the SOA-plane LOOKUP (writing q8_0_soa_ptr)
      must run whenever the arm is reached, unconditional of the WoQ env; only
@@ -287,13 +286,13 @@ def enclosing_if_conditions(text, start, target):
     return [cond for kind, cond in stack if kind == "if"]
 
 
-def test_arm_env_accessor_exists_once_and_defaults_off():
+def test_arm_env_accessor_exists_once_and_defaults_on():
     assert ws_count(backend, ARM_SIG) == 1, "ggml_sycl_onednn_woq_q8_enabled must be defined exactly once"
     body = function_body(backend, ARM_SIG)
     assert 'std::getenv("GGML_SYCL_ONEDNN_WOQ_Q8")' in body, "arm accessor must read GGML_SYCL_ONEDNN_WOQ_Q8"
     assert (
-        "(env != nullptr && std::atoi(env) != 0) ? 1 : 0" in body
-    ), "GGML_SYCL_ONEDNN_WOQ_Q8 must default OFF (unset => 0); ruling 9 / nz1k c-c4jp"
+        "(env == nullptr || std::atoi(env) != 0) ? 1 : 0" in body
+    ), "GGML_SYCL_ONEDNN_WOQ_Q8 must default ON (unset => 1) and =0 must turn the arm off"
 
 
 def test_soa_eligibility_accessor_exists_once_and_defaults_on():
@@ -522,7 +521,7 @@ def test_single_gemm_call_site_consumes_the_soa_plane_and_declines_safely():
     # the SOA-plane lookup must run whenever the arm is reached (Q8_0,
     # planned SOA, row_diff > 0, contiguous), so the fallback dequant further
     # down this function can address q8_0_soa_ptr correctly regardless of
-    # whether the WoQ int8-plane primitive itself is opted into.
+    # whether the WoQ int8-plane primitive itself is enabled.
     guard_idx = ws_rfind(
         before, "if (!used_woq && src0->type == GGML_TYPE_Q8_0 && q8_0_dense_planned_layout == GGML_LAYOUT_SOA &&"
     )
@@ -540,14 +539,17 @@ def test_single_gemm_call_site_consumes_the_soa_plane_and_declines_safely():
         arm, "ggml_sycl_get_weight_layout_ptr(src0, ctx.device, GGML_LAYOUT_SOA)"
     ), "the arm must consume the SOA-materialized plane (GGML_LAYOUT_SOA lookup)"
     assert 'decline = "soa_plane_not_resident"' in arm, "a missing SOA plane must decline, not proceed"
-    assert 'decline = "no_pp_scratch"' in arm, "an absent PP scratch must still decline distinctly (the arm no longer writes it)"
+    # The arm binds both stored planes and reads the activations through src1_ptr, so it has no use for the
+    # oneDNN PP scratch: an op the planner keeps out of that scratch (the LM head) must not decline for it.
+    assert "no_pp_scratch" not in backend, "an absent PP scratch must not decline the arm"
+    assert "src0_pp_scratch" not in arm, "the arm must not read the PP scratch's weight buffer"
     # llama.cpp-pktr: with the WoQ-execute env off but a resident SOA plane,
     # the arm must decline with a reason that says so -- NOT
     # "soa_plane_not_resident" (the plane WAS found) and not silent success.
     assert 'decline = "woq_disabled"' in arm, "WoQ execute disabled with a resident SOA plane must decline distinctly"
     assert (
-        arm.find('decline = "soa_plane_not_resident"') < arm.find('decline = "woq_disabled"') < arm.find('decline = "no_pp_scratch"')
-    ), "decline reasons must be checked in order: plane residency, then WoQ opt-in, then scratch availability"
+        0 < arm.find('decline = "soa_plane_not_resident"') < arm.find('decline = "woq_disabled"')
+    ), "decline reasons must be checked in order: plane residency, then the WoQ gate"
     assert (
         "ggml_sycl_onednn_woq_q8_enabled()" in arm
     ), "the WoQ-execute gate must still be consulted somewhere in the arm (the woq_disabled decline)"

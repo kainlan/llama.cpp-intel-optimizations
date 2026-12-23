@@ -63958,14 +63958,14 @@ static dpct::err0 ggml_sycl_cpy_tensor_2d(void *                     dst,
 static bool ggml_sycl_q8_0_onednn_coalesced_enabled();
 // llama.cpp-nz1k: cached-env gate for the Q8_0 SOA oneDNN WoQ-int8 EXECUTE arm
 // (defined next to ggml_sycl_q8_0_onednn_coalesced_enabled below). Default
-// OFF; unchanged by llama.cpp-pktr.
+// ON, opt out with GGML_SYCL_ONEDNN_WOQ_Q8=0.
 static bool ggml_sycl_onednn_woq_q8_enabled();
 // llama.cpp-pktr: cached-env gate for ONEDNN_SOA kernel-choice ELIGIBILITY
 // (mirrors ggml_sycl_q8_0_onednn_coalesced_enabled -- default ON, opt out with
 // GGML_SYCL_Q8_ONEDNN_SOA=0). Distinct from ggml_sycl_onednn_woq_q8_enabled()
 // above: this gate only decides whether the ONEDNN_SOA kernel choice may be
 // selected at all; the WoQ-int8 execute path inside ggml_sycl_op_mul_mat_sycl
-// still requires GGML_SYCL_ONEDNN_WOQ_Q8=1 separately, and with it off the
+// has its own gate, and with GGML_SYCL_ONEDNN_WOQ_Q8=0 the
 // selected ONEDNN_SOA kernel serves PP via the SOA-aware f16 dequant +
 // row_gemm fallback in that same function (COALESCED-parity oneDNN f16 GEMM).
 static bool ggml_sycl_q8_0_onednn_soa_enabled();
@@ -64384,8 +64384,7 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
 #endif
         // llama.cpp-479i: where the f16 copies of src0 / src1 live. Start from the oneDNN PP scratch (the
         // legacy_pp_scratch_candidate arm above) and, when that did not supply them, take them from the planned
-        // per-context buffers. src0_pp_scratch itself is NOT rewritten: the WoQ arm below reads it as "a PP
-        // scratch was acquired" and that meaning must not change.
+        // per-context buffers.
         //
         // A planned buffer is shared across ops, which is race-free only on the context's in-order queue.
         // ctx.stream(device, idx) returns that one queue for every idx, so every ordinary dispatch (row-split
@@ -64554,15 +64553,15 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
         // Q8_0 rows SOA at default env, alongside the pre-existing
         // GGML_SYCL_Q8_DENSE_LAYOUT=soa opt-in.
         //
-        // llama.cpp-pktr: the SOA-plane LOOKUP below (writing q8_0_soa_ptr) no
-        // longer requires GGML_SYCL_ONEDNN_WOQ_Q8=1 -- it must run whenever the
+        // llama.cpp-pktr: the SOA-plane LOOKUP below (writing q8_0_soa_ptr) does
+        // not depend on GGML_SYCL_ONEDNN_WOQ_Q8 -- it must run whenever the
         // kernel choice was ONEDNN_SOA, WoQ execute enabled or not, because the
         // SOA-aware f16 dequant + row_gemm fallback further down this function
         // needs q8_0_soa_ptr to interpret src0_dd_i's bytes correctly (they are
         // the SOA plane, not AOS, once ONEDNN_SOA was selected). Only the
-        // prepare/stage/execute of the int8-plane WoQ primitive itself
+        // prepare/execute of the int8-plane WoQ primitive itself
         // (immediately below, guarded by ggml_sycl_onednn_woq_q8_enabled(),
-        // default OFF) is gated on that separate opt-in; with it off this
+        // default ON) is behind that separate gate; with it off this
         // block still declines into the fallback dequant with a decline
         // reason of "woq_disabled", never "soa_plane_not_resident", because
         // the plane WAS found.
@@ -64576,12 +64575,12 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
         // form: f16 activations x the stored int8 qs plane read as-is, K/32
         // grouped f16 scales, f16 fpmath apply_to_int. Both planes are bound
         // as stored: the d plane is materialized in [K/32][N] order, so the
-        // arm stages nothing per call. Declines --
-        // never errors -- into the SOA f16 dequant + row_gemm below when the
-        // rows are partial, K is not a block multiple, the SOA plane is not
-        // resident, WoQ execute is disabled, the oneDNN PP scratch is absent
-        // (the arm no longer writes it; the condition is kept unchanged in
-        // this pass), or oneDNN refuses the primitive / throws.
+        // arm stages nothing per call and reads no f16 copy of the weight: it
+        // runs with or without the oneDNN PP scratch. Declines -- never
+        // errors -- into the SOA f16 dequant + row_gemm below when the rows
+        // are partial, K is not a block multiple, the SOA plane is not
+        // resident, WoQ execute is disabled, or oneDNN refuses the primitive /
+        // throws.
         // INVARIANT: q8_0_soa_ptr is non-null only when full_rows && k_blocked
         // hold, because the SOA-aware fallback dequant is full-tensor/row-0-based.
         //
@@ -64621,8 +64620,6 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                 decline = "soa_plane_not_resident";
             } else if (!ggml_sycl_onednn_woq_q8_enabled()) {
                 decline = "woq_disabled";
-            } else if (!src0_pp_scratch) {
-                decline = "no_pp_scratch";
             }
             if (!decline) {
                 const int64_t      blocks_per_row = ne00 / QK8_0;
@@ -81990,24 +81987,24 @@ static bool ggml_sycl_q8_0_onednn_coalesced_enabled() {
     return enabled != 0;
 }
 
-// llama.cpp-nz1k (prefill L2b phase 1): opt-in oneDNN WoQ-int8 PP EXECUTE arm
+// llama.cpp-nz1k (prefill L2b phase 1): oneDNN WoQ-int8 PP EXECUTE arm
 // for Q8_0 dense weights materialized SOA: f16 activations x the stored int8
 // qs plane with K/32 grouped f16 scales, no per-call weight dequant
 // (DnnlGemmWrapper::woq_gemm_q8_0). Both planes are bound as stored, so the
-// arm stages nothing per call. Default OFF (ruling 9 / nz1k c-c4jp).
+// arm stages nothing per call. Default ON; set GGML_SYCL_ONEDNN_WOQ_Q8=0 to
+// opt out.
 //
-// llama.cpp-pktr: this gate now controls ONLY the WoQ-int8 execute path
+// llama.cpp-pktr: this gate controls ONLY the WoQ-int8 execute path
 // inside ggml_sycl_op_mul_mat_sycl (prepare + woq_gemm_q8_0), not whether the
 // ONEDNN_SOA kernel choice is eligible at all -- see
-// ggml_sycl_q8_0_onednn_soa_enabled() below for that. With this OFF (the
-// default), an ONEDNN_SOA-selected batch still reaches oneDNN PP through the
-// SOA-aware f16 dequant + row_gemm fallback in the same function; only the
-// int8-plane WoQ path itself requires opting in here.
+// ggml_sycl_q8_0_onednn_soa_enabled() below for that. With this OFF, an
+// ONEDNN_SOA-selected batch still reaches oneDNN PP through the
+// SOA-aware f16 dequant + row_gemm fallback in the same function.
 static bool ggml_sycl_onednn_woq_q8_enabled() {
     static int enabled = -1;
     if (enabled < 0) {
         const char * env = std::getenv("GGML_SYCL_ONEDNN_WOQ_Q8");
-        enabled          = (env != nullptr && std::atoi(env) != 0) ? 1 : 0;
+        enabled          = (env == nullptr || std::atoi(env) != 0) ? 1 : 0;
     }
     return enabled != 0;
 }
@@ -82904,13 +82901,13 @@ MatmulDecision UnifiedMatmulOrchestrator::select(const ggml_tensor *            
             decision.onednn_path = OneDnnPath::DequantFp16;
         } else if (kernel == ggml_sycl_mul_mat_kernel::ONEDNN_SOA) {
             // Diagnostic only (llama.cpp-nz1k, corrected llama.cpp-pktr spec
-            // review finding 4): the arm is WoQ-first only when
-            // GGML_SYCL_ONEDNN_WOQ_Q8 is actually enabled (default OFF, see
-            // ggml_sycl_onednn_woq_q8_enabled()) -- at default env this
+            // review finding 4): the arm is WoQ-first only while
+            // GGML_SYCL_ONEDNN_WOQ_Q8 is enabled (default ON, see
+            // ggml_sycl_onednn_woq_q8_enabled()) -- with it off this
             // kernel choice never attempts the WoQ execute path at all and
             // goes straight to the SOA f16 dequant inside
             // ggml_sycl_op_mul_mat_sycl, so labelling it WoQ unconditionally
-            // named a path that does not run. The WoQ-int8 arm is Q8_0's only: an MMQ type the f16 dequant arm
+            // would name a path that does not run. The WoQ-int8 arm is Q8_0's only: an MMQ type the f16 dequant arm
             // serves (llama.cpp-h9c8) always takes the dequant.
             decision.onednn_path = (src0->type == GGML_TYPE_Q8_0 && ggml_sycl_onednn_woq_q8_enabled()) ?
                                        OneDnnPath::WoQ :
@@ -82959,7 +82956,7 @@ MatmulDecision UnifiedMatmulOrchestrator::select(const ggml_tensor *            
                     // GEMM parity instead of MMQ_SOA (~3 TFLOPS). The
                     // WoQ-int8 int8-plane path inside ggml_sycl_op_mul_mat_sycl
                     // is separately gated by GGML_SYCL_ONEDNN_WOQ_Q8 (default
-                    // OFF); with it off this kernel choice still serves PP via
+                    // ON); with it off this kernel choice still serves PP via
                     // that function's SOA-aware f16 dequant + row_gemm fallback.
                     layout_kernel = ggml_sycl_mul_mat_kernel::ONEDNN_SOA;
 #endif

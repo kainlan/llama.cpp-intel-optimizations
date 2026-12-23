@@ -822,8 +822,8 @@ class DnnlGemmWrapper {
             gemm_label.metadata = label_metadata.c_str();
         }
         // Exactly one record per submit; no host wait (ruling 6) -- the
-        // in-order queue orders this behind the scale staging and the
-        // activation conversion the caller already submitted.
+        // in-order queue orders this behind the activation conversion the
+        // caller already submitted.
         (void) ggml_sycl_profile_submit(*q, gemm_label, [&](sycl::queue &) {
             return dnnl::sycl_interop::execute(cached->primitive, stream, args, {});
         });

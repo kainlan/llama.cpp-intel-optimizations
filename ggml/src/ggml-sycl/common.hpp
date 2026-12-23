@@ -2159,8 +2159,8 @@ struct layout_policy {
         }
         // llama.cpp-nz1k (prefill L2b phase 1): GGML_SYCL_Q8_DENSE_LAYOUT=soa
         // materializes Q8_0 dense projections (ATTENTION/FFN/OUTPUT) SOA instead
-        // of COALESCED so the opt-in oneDNN WoQ-int8 PP arm
-        // (GGML_SYCL_ONEDNN_WOQ_Q8=1, ggml-sycl.cpp ONEDNN_SOA) can consume the
+        // of COALESCED so the oneDNN WoQ-int8 PP arm (ggml-sycl.cpp ONEDNN_SOA,
+        // on unless GGML_SYCL_ONEDNN_WOQ_Q8=0) can consume the
         // stored int8 qs plane directly. One layout serves every consumer
         // (ruling 5): TG runs the existing DMMV/MMVQ q8_0_soa kernels. Default
         // "coalesced" = the current behaviour, and the default is NOT flipped in
