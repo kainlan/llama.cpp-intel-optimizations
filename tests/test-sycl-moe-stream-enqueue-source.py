@@ -206,7 +206,7 @@ BEGIN_ARGS = "stream_call.layer, *stream_call.plan, ctx.device, *ctx.stream(), s
 BEGIN_GUARD = "if (ids->ne[1] > 1 && ggml_sycl_moe_stream_prepare(ctx, src0, ids, stream_call)) {"
 TAIL_SPLIT = ("if (stream_call.op.q8_hybrid && stream_call.op.n_tokens < 512) { "
               "stream_call.op.q8_tail = ggml_sycl::moe_stream_q8_tail_split(prompt_ids_snapshot, "
-              "stream_call.op.n_tokens); }")
+              "stream_call.op.n_tokens, stream_call.op.q8_pct); }")
 BEGIN_PREFIX = BEGIN_GUARD + " " + TAIL_SPLIT
 GRAPH_SINK = 'throw ggml_sycl_fallback_error("MUL_MAT_ID retained prompt batch cannot enter graph sink");'
 SNAPSHOT = "prompt_ids_snapshot = prompt_ids_entry.host_ids;"

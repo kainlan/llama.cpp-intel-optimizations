@@ -34,6 +34,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -885,6 +886,144 @@ static void test_hybrid_layer() {
     CHECK(!req.matches_prediction({ 7, 12 }));
 }
 
+// llama.cpp-csxv: GGML_SYCL_MOE_Q8_SPLIT_PCT, the striped GPU row share of the packed hybrid.
+static std::vector<int32_t> q8_split_ids(uint32_t tokens, bool skewed) {
+    std::vector<int32_t> ids;
+    for (uint32_t t = 0; t < tokens; ++t) {
+        for (uint32_t rank = 0; rank < 8; ++rank) {
+            // Distinct within a token. Skewed: four hot experts on every token and the rest spread over the others.
+            ids.push_back(skewed ? int32_t(rank < 4 ? rank : 4 + (t * 7 + rank * 31) % 252) :
+                                   int32_t((t * 7 + rank * 31) % 256));
+        }
+    }
+    return ids;
+}
+
+// The executor's table for `ids`: experts in descending row count, each slot's first packed row.
+static std::vector<size_t> q8_split_slot_base_rows(const std::vector<int32_t> & ids) {
+    std::vector<size_t> counts(256, 0);
+    for (const int32_t id : ids) {
+        ++counts[size_t(id)];
+    }
+    std::sort(counts.begin(), counts.end(), [](size_t a, size_t b) { return a > b; });
+    std::vector<size_t> base;
+    size_t              next = 0;
+    for (const size_t c : counts) {
+        if (c == 0) {
+            break;
+        }
+        base.push_back(next);
+        next += c;
+    }
+    return base;
+}
+
+static void test_q8_split_pct_parse() {
+    using ggml_sycl::moe_stream_q8_pct_parse;
+    CHECK(!moe_stream_q8_pct_parse(nullptr).malformed && moe_stream_q8_pct_parse(nullptr).pct.empty());
+    CHECK(!moe_stream_q8_pct_parse("").malformed && moe_stream_q8_pct_parse("").pct.empty());
+    const auto ok = moe_stream_q8_pct_parse("50,67,80");
+    CHECK(!ok.malformed && ok.pct == (std::vector<unsigned>{ 50, 67, 80 }));
+    CHECK(moe_stream_q8_pct_parse("10,90").pct.size() == 2);
+    // Each of these is refused whole: the result is unset, flagged malformed.
+    for (const char * bad :
+         { "abc", "50", "50,50", "9,67", "50,91", "50,,67", "50,67,", ",50,67", "50, 67", "-5,60", "50,67x", "1e1,20",
+           "0x32,67", "50;67", "50,67,80,50,60,70,80,90,55", "99999999999999,60" }) {
+        const auto r = moe_stream_q8_pct_parse(bad);
+        CHECK(r.malformed && r.pct.empty());
+    }
+}
+
+static void test_q8_split_pct_rotation() {
+    using ggml_sycl::moe_stream_q8_pct_for;
+    using ggml_sycl::moe_stream_q8_pct_parse;
+    const ggml_sycl::moe_stream_q8_pct_list unset;
+    for (int layer = 0; layer < 40; ++layer) {
+        for (uint64_t b = 0; b < 8; ++b) {
+            CHECK(moe_stream_q8_pct_for(unset, layer, b) == 67);
+        }
+    }
+    for (const char * text : { "50,67,80", "40,80", "20,30,40,50,60,70,80,90" }) {
+        const auto   list = moe_stream_q8_pct_parse(text);
+        const size_t n    = list.pct.size();
+        for (int layer = 26; layer <= 38; ++layer) {  // every layer sees several values over n batches
+            std::set<unsigned> seen;
+            for (uint64_t b = 0; b < n; ++b) {
+                seen.insert(moe_stream_q8_pct_for(list, layer, b));
+            }
+            CHECK(seen.size() == n);
+        }
+        for (uint64_t b = 0; b < 6; ++b) {  // every batch sees several values over the layers
+            std::set<unsigned> seen;
+            for (int layer = 26; layer <= 38; ++layer) {
+                seen.insert(moe_stream_q8_pct_for(list, layer, b));
+            }
+            CHECK(seen.size() == n);
+        }
+        CHECK(moe_stream_q8_pct_for(list, 30, 4) == moe_stream_q8_pct_for(list, 30, 4));  // pure: gate, up, down agree
+    }
+    ggml_sycl::moe_stream_q8_batch_counter c;
+    const uint64_t                         seqs[] = { 10, 10, 10, 12, 12, 40, 41 };
+    const uint64_t                         want[] = { 0, 0, 0, 1, 1, 2, 3 };
+    for (size_t i = 0; i < 7; ++i) {
+        CHECK(c.of(seqs[i]) == want[i]);
+    }
+}
+
+static void test_q8_split_unset_is_todays_decision() {
+    using ggml_sycl::moe_stream_q8_tail_split;
+    // 67 is the shipped target, spelled out here so a change of the default fails this test.
+    for (size_t rows : { size_t(1), size_t(100), size_t(1024), size_t(3999), size_t(4096) }) {
+        CHECK(ggml_sycl::moe_stream_q8_gpu_target(rows) == (rows * 67 + 99) / 100);
+    }
+    for (const bool skewed : { false, true }) {
+        for (const uint32_t tokens : { 128u, 230u, 511u }) {
+            const auto ids = q8_split_ids(tokens, skewed);
+            const auto a   = moe_stream_q8_tail_split(ids, tokens);
+            const auto b   = moe_stream_q8_tail_split(ids, tokens, 67);
+            CHECK(a.touched == b.touched && a.gpu_experts == b.gpu_experts && a.gpu_rows == b.gpu_rows);
+            const auto base = q8_split_slot_base_rows(ids);
+            CHECK(ggml_sycl::moe_stream_q8_executor_boundary(base, base.size(), ids.size(), 67) == a.gpu_experts);
+        }
+    }
+}
+
+static void test_q8_split_admission_and_executor_agree() {
+    using ggml_sycl::moe_stream_q8_executor_boundary;
+    using ggml_sycl::moe_stream_q8_tail_split;
+    for (const bool skewed : { false, true }) {
+        for (const uint32_t tokens : { 128u, 230u, 511u }) {
+            const auto ids  = q8_split_ids(tokens, skewed);
+            const auto base = q8_split_slot_base_rows(ids);
+            size_t     prev = 0;
+            for (const unsigned pct : { 10u, 33u, 50u, 67u, 80u, 90u }) {
+                const auto   adm   = moe_stream_q8_tail_split(ids, tokens, pct);
+                const size_t first = moe_stream_q8_executor_boundary(base, base.size(), ids.size(), pct);
+                CHECK(first == adm.gpu_experts);
+                CHECK(first > 0 && first < base.size());
+                CHECK(base[first] == adm.gpu_rows);  // the executor's GPU rows are the admission's
+                CHECK(adm.gpu_rows >= ggml_sycl::moe_stream_q8_gpu_target(ids.size(), pct));
+                CHECK(adm.gpu_experts >= prev);      // a larger share never moves experts to the CPU
+                prev = adm.gpu_experts;
+            }
+            // The percent changes the boundary: it is the one thing the diagnostic varies.
+            CHECK(moe_stream_q8_tail_split(ids, tokens, 50).gpu_experts <
+                  moe_stream_q8_tail_split(ids, tokens, 80).gpu_experts);
+        }
+    }
+}
+
+static void test_q8_split_line() {
+    char                           line[256];
+    ggml_sycl::moe_stream_q8_split adm;
+    adm.gpu_experts = 26;
+    adm.gpu_rows    = 688;
+    ggml_sycl::moe_stream_q8_split_line(line, sizeof(line), 30, 4, 77, 128, 67, adm, 26, 688, 1024);
+    CHECK(std::strcmp(line,
+                      "[MOE-Q8-SPLIT] layer=30 batch=4 graph_seq=77 tokens=128 pct=67 adm_experts=26 adm_gpu_rows=688 "
+                      "gpu_experts=26 gpu_rows=688 rows=1024\n") == 0);
+}
+
 static void test_hybrid_tail() {
     // 128 tokens: four experts on every token, four more alternating across 16 groups.
     std::vector<int32_t> ids;
@@ -1420,6 +1559,11 @@ int main() {
     test_split_oracle_matches_the_python_mirror();
     test_split_oracle_asymmetric_rates();
     test_split_oracle_ties_prefer_the_plan();
+    test_q8_split_pct_parse();
+    test_q8_split_pct_rotation();
+    test_q8_split_unset_is_todays_decision();
+    test_q8_split_admission_and_executor_agree();
+    test_q8_split_line();
     test_hybrid_tail();
     test_hybrid_layer();
     test_graph_split_claims();
