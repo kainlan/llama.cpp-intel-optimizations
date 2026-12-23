@@ -3212,3 +3212,15 @@ changes tokens; the switch is read once and the first use prints one WARN. Atten
   0.00125 with the same top token in 98.22 %; text 2 KL 0.00054 and 99.54 %. The device test passed and its controls were
   caught.
 - It stays off by default: it changes the numbers, and turning it on is the user's decision.
+
+**Gates on the merged tip (ed3c1c033e, switch unset).** The section 13 capture is unchanged and its log shows every
+path. Mistral stops at 10 and GPT-OSS returns the exact count line on the B70 and on the B50; the B70 Glimmer chat
+answers 42. No kernel faults. With `GGML_SYCL_PP_FFN_INT8=1` the capture is byte-identical before and after the review
+fixes.
+
+**What is left to 173.15 ms with the switch on.** The bench gives about 213 ms, 40 ms over. A rough split, from the
+replays of sections 72 and 78 and not from a trace of this path: FFN about 128 ms, the Q, K, V, gate and O products
+about 43 ms, everything else (attention, norms, host) about 42 ms by difference. Two estimates, not measurements: the
+attention products in the 8-bit form at the FFN's ratio (128 to 179) save about 12 ms, and an FFN kernel at the
+register-only rate of section 78 (96 to 97 ms, no weight expansion or shared-memory feed at all) saves about 31 ms.
+Together they would just reach the target, with the second at a rate no real kernel here has come near.
