@@ -204,7 +204,10 @@ ROUTE_FLUSH = "} else { flush_pending_cpu_scatter(); reuse = reusable();"
 ROUTE_IDS_D2H = ("const sycl::event ids_d2h = ggml_sycl::mem_copy_async(pool.ids_handle(), first * sizeof(int32_t), "
                  "ids_storage.handle, ids_storage.view_offset, ids_bytes, *stream);")
 ROUTE_IDS_WAIT = "job_inputs.events.push_back(ids_d2h);"
-ROUTE_PROLOGUE = "std::function<void()> job_prologue = moe_cpu_job_prologue(*stream, std::move(job_inputs), src0);"
+# The route hands the prologue its gate observer too (trace level 4): the observer only reads the events the prologue
+# waits, so the statement must still move the one job_inputs, the ids copy included, into the prologue.
+ROUTE_PROLOGUE = ("std::function<void()> job_prologue = moe_cpu_job_prologue(*stream, std::move(job_inputs), src0, "
+                  "ctx.gate_probe.get(), gate ? &*gate : nullptr);")
 ROUTE_SUBMIT = "cpu_pool.submit_batch({}, std::move(job_prologue),"
 ROUTE_IN_ORDER = "!ctx.stream()->has_property<sycl::property::queue::in_order>()"
 ROUTE_STREAM = "sycl::queue * stream = ctx.stream();"
@@ -794,6 +797,20 @@ def self_test(s: dict) -> int:
         ("G", "backend", "route keeps without the keep predicate",
          sub(r"kept(\s*)= ggml_sycl::moe_sibling_pending_keep\(keep\);", r"kept\1= true;")),
         ("G", "backend", "route's job does not wait its ids copy", sub(r"\n\s*job_inputs\.events\.push_back\(ids_d2h\);", "")),
+        ("G", "backend", "route's job has no prologue",
+         sub(r"moe_cpu_job_prologue\(\*stream, std::move\(job_inputs\), src0, ctx\.gate_probe\.get\(\), "
+             r"gate \? &\*gate : nullptr\)", "std::function<void()>{}")),
+        ("G", "backend", "route's prologue drops the gate observer",
+         sub(r"(moe_cpu_job_prologue\(\*stream, std::move\(job_inputs\), src0), ctx\.gate_probe\.get\(\), "
+             r"gate \? &\*gate : nullptr\)", r"\1)")),
+        ("G", "backend", "route's prologue built before the ids wait",
+         sub(r"(\n\s*const uint64_t ids_trace_id = [^\n]*\n)(\s*job_inputs\.events\.push_back\(ids_d2h\);)"
+             r"([\s\S]*?)(\n\s*std::function<void\(\)> job_prologue =\s*moe_cpu_job_prologue\([^;]*;)",
+             r"\1\4\2\3")),
+        ("G", "backend", "route's ids wait lands after the job is submitted",
+         chain(sub(r"\n\s*job_inputs\.events\.push_back\(ids_d2h\);", ""),
+               sub(r"(cpu_pool\.submit_batch\(\{\}, std::move\(job_prologue\),[^;]*;)",
+                   r"\1\n    job_inputs.events.push_back(ids_d2h);"))),
         ("G", "backend", "route's scatter published on another queue",
          sub(r"(slot\.weight_pinned\s*= nullptr;\n\s*slot\.out_handle\s*= pool\.out_handle\(\);[\s\S]*?slot\.stream\s*= )stream;",
              r"\1&ggml_sycl_get_device(device).default_queue();")),
