@@ -2969,6 +2969,13 @@ With C the normal build runs at the speed of the overlay's best arm (1887.73 to 
 prompt path of sections 45 to 73 is fully in production code. From the normal build before package A it is 1232 to
 1894 t/s against a target of 2957 (173.15 ms).
 
+**Gates on the merged tip (A, B and C, 55e35c11b9).** Ruling 6 is met: the section 13 capture gives the same 40 rows
+(SHA256 `ccac730b7dc7...`), and its log shows every path: ffn 153, q 156, kv 312, gate 153, out 153, norm 303, only the
+expected declines. Mistral stops at 10 and GPT-OSS returns the exact count line on the B70 and on the B50. The B70
+Glimmer chat answers 42 to its final recipient. No kernel faults. A first set of B70 runs was thrown away: it had
+started before the build was linked and used the library of 20 December. The path check found it, not the output, which
+was equal.
+
 ### 75. A new FFN product: Q4_K with 8-bit activations (47dv, design)
 
 **Why the FP16 product cannot get there.** The three FFN products cost 51 x 832 core-panels (§39). At 8192 cycles per
