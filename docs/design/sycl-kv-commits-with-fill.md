@@ -276,8 +276,20 @@ itself exactly, K and V writes match, and the top-k picks and the mask match on 
 - **Prompt:** the GPU differs by 130 to 1,500 times the spread between the two CPU paths. That size fits
   half-precision arithmetic, but the cause was not isolated. Moving prompt attention stays NO-GO.
 - **Decode:** the GPU differs from today's CPU by less than the CPU paths differ from each other. It is still not
-  bit-exact, so the table says NO-GO. Whether decode may use a tolerance instead of exact bits is a separate decision,
-  and synthetic inputs alone cannot make it: a shadow run in the real model is still needed.
+  bit-exact, so the table says NO-GO. The ruling below replaces the exact-bits bar for decode only.
+
+**Owner ruling, 2026-12-23: a tolerance for decode attention.** On the ten host-KV layers, one-token decode attention
+may run on the GPU, opt-in, when its output differs from today's CPU by no more than the two CPU paths differ from
+each other on the same input, and the generated tokens are identical. How it is applied:
+
+- Prompt attention is outside that spread and stays on the CPU. A device copy of the KV is therefore filled after the
+  prompt, not by it.
+- The ruling covers the attention output. K and V writes, the top-k picks and the mask must stay bit-exact. The
+  indexer score is not covered: it drifts on the GPU and the CPU paths agree on it exactly, so the score stays on
+  the CPU unless the owner extends the ruling.
+- The fixture keeps its strict table, so it still prints NO-GO for decode. Read the decode row against this ruling.
+- Synthetic inputs do not admit anything. A shadow run in the real model still has to show both conditions, and the
+  net gain must still pass the 10 percent bar above. No default changes.
 
 Run it again with `ONEAPI_DEVICE_SELECTOR=level_zero:0 GGML_CPU_FA_F16_ROWS=1 LLAMA_KV_ROWS_DISABLE=1` and
 `test-sycl-fattn-cpu-gpu-parity`, under `GPU.lock`, by hand.
