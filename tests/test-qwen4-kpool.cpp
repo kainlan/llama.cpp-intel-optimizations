@@ -359,7 +359,8 @@ static sim_result run_decode(bool     pack,
                              uint32_t poison    = 0,
                              bool     lazy      = false,
                              bool     zero_copy = false,
-                             bool     probe     = false) {
+                             bool     probe     = false,
+                             bool     kpool_cpu = false) {
     constexpr int64_t n_cells     = 2304;
     constexpr int64_t n_embd      = 64;
     constexpr int64_t kpool       = 4;
@@ -476,7 +477,10 @@ static sim_result run_decode(bool     pack,
                     ggml_build_forward_expand(graph, copy);
                 }
             }
-            auto * mean     = qwen4_kpool_mean(ctx, rows, kpool, pack);
+            // the production reduction; the pin is what build_qsa_sel does, here to the CPU backend of the scheduler
+            auto * mean       = qwen4_kpool_reduce(ctx, rows, kpool, pack, kpool_cpu, [&](ggml_tensor * t) {
+                ggml_backend_sched_set_tensor_backend(sched.get(), t, cpu);
+            });
             auto * normed   = ggml_mul(ctx, ggml_rms_norm(ctx, mean, 1e-6f), wn2[l]);
             auto * rot      = ggml_reshape_3d(ctx, normed, width, 1, n_new);
             rot = ggml_rope_ext(ctx, rot, npos, nullptr, width, GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f,
@@ -792,6 +796,27 @@ static void check_decode_growth(int n_layer) {
         GGML_ASSERT(probe.out[i] == off.out[i] && probe.cache[i] == off.cache[i]);
     }
 
+    // LLAMA_QWEN4_KPOOL_CPU=1, alone and with the packing: the caches are host data, so the reduction runs on the CPU
+    // backend. The nodes are the unpacked graph's, so it never re-plans, at any pool count (the pad steps from 448 to
+    // 512 at the 26th step); the packing is ignored on a host layer, and the bytes are the plain run's.
+    for (bool pack : { false, true }) {
+        const auto cpu_run = run_decode(pack, 1, 40, n_layer, 0, false, false, false, true);
+        for (size_t i = 0; i < off.out.size(); ++i) {
+            GGML_ASSERT(cpu_run.replans[i] == 0);
+            if (cpu_run.out[i] != off.out[i] || cpu_run.cache[i] != off.cache[i]) {
+                std::fprintf(stderr, "kpool_cpu pack=%d step %zu: scores %s cache %s\n", pack, i + 1,
+                             cpu_run.out[i] == off.out[i] ? "same" : "DIFFER",
+                             cpu_run.cache[i] == off.cache[i] ? "same" : "DIFFER");
+                ++bad;
+            }
+        }
+        // the reduction of layer 0 sits on the CPU: the cont, the adds and the scale. Without the pin the scheduler
+        // leaves the scale on the device, the control that says the pin does something
+        GGML_ASSERT(cpu_run.placement[0].find("SCALE:cpu") != std::string::npos);
+        GGML_ASSERT(off.placement[0].find("SCALE:gpu") != std::string::npos);
+    }
+    GGML_ASSERT(bad == 0 && "the reduction on the CPU changed the bytes of a decode step");
+
     // the same with the compute buffers filled with noise before every step: a step that reads memory its graph did
     // not write changes with the noise
     for (bool pack : { false, true }) {
@@ -825,6 +850,168 @@ static void check_decode_growth(int n_layer) {
     GGML_ASSERT(bad == 0 && "a decode step reads a device result before the device ran it");
 }
 
+// The reduction the opt-in pins, on the real CPU kernels, against a scalar left-to-right sum and against the plain
+// chain: the same IEEE operations in the same order give the same bits for subnormals, large and mixed-sign values.
+// The rows are gathered from a cache tensor in a CPU buffer, which is what makes them host data.
+static void check_kpool_cpu_math(ggml_type type, int count, int members) {
+    const int n = members * count;
+
+    ggml_context_ptr        cache_ctx(ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true }));
+    auto *                  keys = ggml_new_tensor_2d(cache_ctx.get(), type, 2 * width, n);
+    auto *                  ids  = ggml_new_tensor_1d(cache_ctx.get(), GGML_TYPE_I32, n);
+    ggml_backend_buffer_ptr cache_buf(
+        ggml_backend_alloc_ctx_tensors_from_buft(cache_ctx.get(), ggml_backend_cpu_buffer_type()));
+    GGML_ASSERT(cache_buf);
+
+    ggml_context_ptr ctx(ggml_init({ 16 << 20, nullptr, false }));
+    auto *           graph = ggml_new_graph_custom(ctx.get(), 64, false);
+    auto *           raw   = ggml_view_2d(ctx.get(), keys, width, n, keys->nb[1], 0);
+    auto *           rows  = ggml_get_rows(ctx.get(), raw, ids);
+    GGML_ASSERT(qwen4_kpool_rows_on_host(rows));
+
+    std::vector<ggml_tensor *> pinned;
+    auto *                     plain = qwen4_kpool_mean(ctx.get(), rows, members, false);
+    auto *                     cpu =
+        qwen4_kpool_reduce(ctx.get(), rows, members, false, true, [&](ggml_tensor * t) { pinned.push_back(t); });
+    // five single operations for four members, and nothing else: the first slice's copy, one addition per further
+    // member, the scale
+    GGML_ASSERT(pinned.size() == (size_t) members + 1);
+    GGML_ASSERT(pinned.front() == cpu && cpu->op == GGML_OP_SCALE);
+    GGML_ASSERT(pinned.back()->op == GGML_OP_CONT);
+    for (size_t i = 1; i + 1 < pinned.size(); ++i) {
+        GGML_ASSERT(pinned[i]->op == GGML_OP_ADD);
+    }
+    ggml_build_forward_expand(graph, plain);
+    ggml_build_forward_expand(graph, cpu);
+
+    // large values of both signs, subnormals of both signs (a float16 cache has its own, smaller ones) and fractions
+    const float tiny   = type == GGML_TYPE_F16 ? 6.0e-8f : 1.0e-40f;
+    const float vals[] = { 32768.f, tiny, -32768.f, -tiny, 0.1f, -0.3f, 65504.f, 1.0f };
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<uint8_t> data(ggml_nbytes(keys));
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j < 2 * width; ++j) {
+                const float v = j >= width ? -99.f : vals[(i * 3 + j + pass) % 8] * (((i + j) % 5 == 4) ? 0.5f : 1.0f);
+                if (type == GGML_TYPE_F16) {
+                    reinterpret_cast<ggml_fp16_t *>(data.data())[2 * width * i + j] = ggml_fp32_to_fp16(v);
+                } else {
+                    reinterpret_cast<float *>(data.data())[2 * width * i + j] = v;
+                }
+            }
+        }
+        ggml_backend_tensor_set(keys, data.data(), 0, data.size());
+        std::vector<int32_t> order(n);
+        for (int i = 0; i < n; ++i) {
+            order[i] = pass ? n - 1 - i : i;
+        }
+        ggml_backend_tensor_set(ids, order.data(), 0, ggml_nbytes(ids));
+        GGML_ASSERT(ggml_graph_compute_with_ctx(ctx.get(), graph, 2) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(std::memcmp(plain->data, cpu->data, ggml_nbytes(plain)) == 0);
+
+        auto value = [&](int id, int j) {
+            return type == GGML_TYPE_F16 ?
+                       ggml_fp16_to_fp32(reinterpret_cast<ggml_fp16_t *>(data.data())[2 * width * id + j]) :
+                       reinterpret_cast<float *>(data.data())[2 * width * id + j];
+        };
+        for (int i = 0; i < count; ++i) {
+            for (int j = 0; j < width; ++j) {
+                float sum = value(order[members * i], j);
+                for (int k = 1; k < members; ++k) {
+                    sum += value(order[members * i + k], j);
+                }
+                const float want = sum * (1.0f / (float) members);
+                GGML_ASSERT(std::memcmp(&want, static_cast<float *>(cpu->data) + width * i + j, sizeof(float)) == 0);
+            }
+        }
+    }
+}
+
+// The node sequence below a reduction: ops, shapes, strides, view offsets and where each source comes from. The rows
+// are named by identity, everything else by what it computes.
+static std::string kpool_chain_signature(const ggml_tensor * t, const ggml_tensor * rows) {
+    if (t == rows) {
+        return "rows";
+    }
+    std::string s = std::string(ggml_op_name(t->op)) + "<" + ggml_type_name(t->type);
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        s += " " + std::to_string(t->ne[d]) + "/" + std::to_string(t->nb[d]);
+    }
+    s += " |";
+    for (auto op_param : t->op_params) {
+        s += " " + std::to_string(op_param);
+    }
+    s += ">(";
+    for (const ggml_tensor * src : t->src) {
+        if (src != nullptr) {
+            s += kpool_chain_signature(src, rows) + ",";
+        }
+    }
+    return s + ")";
+}
+
+// With the opt-in unset, or on a layer whose rows are not host data, the graph is the plain reduction node for node,
+// and nothing is pinned; with the opt-in set on host data the nodes are still the same, the pin is all that differs.
+static void check_kpool_reduce_graph() {
+    ggml_context_ptr        cache_ctx(ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true }));
+    auto *                  host_keys = ggml_new_tensor_2d(cache_ctx.get(), GGML_TYPE_F32, 2 * width, 64);
+    ggml_backend_buffer_ptr host_buf(
+        ggml_backend_alloc_ctx_tensors_from_buft(cache_ctx.get(), ggml_backend_cpu_buffer_type()));
+    GGML_ASSERT(host_buf);
+    // a buffer type that says it is not host memory, over the same allocation interface
+    ggml_backend_buffer_type dev_type = *ggml_backend_cpu_buffer_type();
+    dev_type.iface.is_host            = [](ggml_backend_buffer_type_t) {
+        return false;
+    };
+    ggml_context_ptr        dev_ctx(ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true }));
+    auto *                  dev_keys = ggml_new_tensor_2d(dev_ctx.get(), GGML_TYPE_F32, 2 * width, 64);
+    ggml_backend_buffer_ptr dev_buf(ggml_backend_alloc_ctx_tensors_from_buft(dev_ctx.get(), &dev_type));
+    GGML_ASSERT(dev_buf);
+    // a cache that has no buffer yet is not host data
+    ggml_context_ptr bare_ctx(ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true }));
+    auto *           bare_keys = ggml_new_tensor_2d(bare_ctx.get(), GGML_TYPE_F32, 2 * width, 64);
+
+    struct layer {
+        ggml_tensor * keys;
+        const char *  name;
+        bool          host;
+    };
+
+    for (int pool : { 1, 3, 16 }) {
+        for (bool pack : { false, true }) {
+            for (const layer & l : {
+                     layer{ host_keys, "host",      true  },
+                     layer{ dev_keys,  "device",    false },
+                     layer{ bare_keys, "no buffer", false }
+            }) {
+                for (bool cpu : { false, true }) {
+                    ggml_context_ptr ctx(ggml_init({ 16 << 20, nullptr, true }));
+                    auto *           ids   = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 4 * pool);
+                    auto *           raw   = ggml_view_2d(ctx.get(), l.keys, width, 64, l.keys->nb[1], 0);
+                    auto *           rows  = ggml_get_rows(ctx.get(), raw, ids);
+                    int              n_pin = 0;
+                    auto *     got = qwen4_kpool_reduce(ctx.get(), rows, 4, pack, cpu, [&](ggml_tensor *) { ++n_pin; });
+                    const bool pinned = cpu && l.host;
+                    GGML_ASSERT(qwen4_kpool_rows_on_host(rows) == l.host);
+                    GGML_ASSERT(n_pin == (pinned ? 5 : 0));
+                    // the graph of the plain reduction, or of the packing when the layer is not pinned, and with
+                    // the pin the unpacked one: the pin takes the place of the packing
+                    auto * want = qwen4_kpool_mean(ctx.get(), rows, 4, pack && !pinned);
+                    if (kpool_chain_signature(got, rows) != kpool_chain_signature(want, rows)) {
+                        std::fprintf(stderr, "reduction differs: layer=%s pool=%d pack=%d cpu=%d\n", l.name, pool, pack,
+                                     cpu);
+                        GGML_ABORT("the reduction is not the graph of today");
+                    }
+                    if (pinned) {
+                        // and it is the graph of the plain reduction at every pool count, so nothing re-plans
+                        auto * plain = qwen4_kpool_mean(ctx.get(), rows, 4, false);
+                        GGML_ASSERT(kpool_chain_signature(got, rows) == kpool_chain_signature(plain, rows));
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Edge census of one QSA attention layer of one decode step, the scoping probe of llama.cpp-h2gj. The graph has the
 // shape of the layer in the archived decode (ple-replay 8d264ae8b0): twelve scheduler input copies per layer, eight
 // of them on the host tier. Every op is pinned to the backend it has in the archive (the SYCL ops to the device, the
@@ -833,11 +1020,13 @@ static void check_decode_growth(int n_layer) {
 // kernel, so it says which copies the scheduler makes, never whether the numbers stay the same.
 struct edge_opts {
     bool pack     = false;  // LLAMA_QWEN4_PACK_KPOOL=1
-    bool cpu_mean = false;  // the reduction pinned to the CPU, where its rows are: one copy of the mean, any pool count
+    bool kpool_cpu =
+        false;  // LLAMA_QWEN4_KPOOL_CPU=1: the production reduction, pinned to the CPU where its rows are host data
     bool kv_pack  = false;  // the three host cache write sources packed on the device, one transfer, one CPU cont
     bool reorder = false;  // the pooled key gather expanded before the indexer query, so no split is left without input
     bool idx_cpu =
         false;  // the indexer, its top-k and its mask on the CPU, where the pooled keys are: no keys up, no mask down
+    bool kv_dev = false;  // the caches live in device memory (a device-KV layer): every cache op runs on the device
 };
 
 struct edge_census {
@@ -865,6 +1054,23 @@ static edge_census run_edge_census(const edge_opts & mode, int count, int count_
     constexpr int64_t n_cells = 2304, n_embd = 64, kv_dim = 512;
     ggml_backend_t    dev = backends[0], host = backends[1];
 
+    // The caches own a buffer, like the real ones, so the production host check reads a buffer type and not a flag:
+    // host memory for a host-KV layer, a buffer type that is not host for a device-KV layer. The dummy backends
+    // answer is_host for both of their buffer types, so the device one is a copy that says no.
+    ggml_backend_buffer_type dev_buft = gpu->buffer_type;
+    dev_buft.iface.is_host            = [](ggml_backend_buffer_type_t) {
+        return false;
+    };
+    ggml_backend_t          cache_be = mode.kv_dev ? dev : host;
+    ggml_context_ptr        cache_ctx(ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true }));
+    auto *                  cidx = ggml_new_tensor_2d(cache_ctx.get(), GGML_TYPE_F16, 2 * width, n_cells);
+    auto *                  ck   = ggml_new_tensor_2d(cache_ctx.get(), GGML_TYPE_F16, kv_dim, n_cells);
+    auto *                  cv   = ggml_new_tensor_2d(cache_ctx.get(), GGML_TYPE_F16, kv_dim, n_cells);
+    ggml_backend_buffer_ptr cache_buf(
+        ggml_backend_alloc_ctx_tensors_from_buft(cache_ctx.get(), mode.kv_dev ? &dev_buft : &cpu->buffer_type));
+    GGML_ASSERT(cache_buf);
+    GGML_ASSERT(ggml_backend_buffer_is_host(cidx->buffer) == !mode.kv_dev);
+
     auto build = [&](ggml_context * ctx, ggml_cgraph * graph, int n_pools, std::vector<ggml_tensor *> & before_nodes) {
         auto pin = [&](ggml_tensor * t, ggml_backend_t b) {
             ggml_backend_sched_set_tensor_backend(sched.get(), t, b);
@@ -877,9 +1083,9 @@ static edge_census run_edge_census(const edge_opts & mode, int count, int count_
         auto * wV    = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, kv_dim), dev);
         auto * wq    = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, kv_dim), dev);
         auto * wn    = pin(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width), dev);
-        auto * cidx  = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2 * width, n_cells), host);
-        auto * ck    = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv_dim, n_cells), host);
-        auto * cv    = pin(ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv_dim, n_cells), host);
+        pin(cidx, cache_be);
+        pin(ck, cache_be);
+        pin(cv, cache_be);
         auto * idx   = pin(ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1), host);
         auto * ids   = pin(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n_pools), host);
         auto * rep   = pin(ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_pools), host);
@@ -887,7 +1093,6 @@ static edge_census run_edge_census(const edge_opts & mode, int count, int count_
         for (auto * t : { cur, wk, wK, wV, wq, wn, cidx, ck, cv, idx, ids, rep, cells }) {
             before_nodes.push_back(t);
         }
-        const bool cpu_mean = mode.cpu_mean;
         const bool kv_pack  = mode.kv_pack;
 
         // device: the raw indexer key row, the attention key and value of the token
@@ -914,29 +1119,22 @@ static edge_census run_edge_census(const edge_opts & mode, int count, int count_
                 ggml_view_2d(ctx, hostall, kv_dim, 1, hostall->nb[1], ggml_row_size(GGML_TYPE_F32, 2 * width + kv_dim));
         }
         auto build_k_write = [&]() {
-            auto * a = pin(ggml_set_rows(ctx, ck, ggml_reshape_3d(ctx, w_k, kv_dim, 1, 1), idx), host);
-            auto * b = pin(ggml_set_rows(ctx, cv, ggml_reshape_3d(ctx, w_v, kv_dim, 1, 1), idx), host);
+            auto * a = pin(ggml_set_rows(ctx, ck, ggml_reshape_3d(ctx, w_k, kv_dim, 1, 1), idx), cache_be);
+            auto * b = pin(ggml_set_rows(ctx, cv, ggml_reshape_3d(ctx, w_v, kv_dim, 1, 1), idx), cache_be);
             ggml_build_forward_expand(graph, a);
             ggml_build_forward_expand(graph, b);
             return std::make_pair(a, b);
         };
         // the raw key write, then the pooled key chain, as build_qsa_sel does
-        auto * wr = pin(ggml_set_rows(ctx, cidx, ggml_reshape_3d(ctx, w_idx, 2 * width, 1, 1), idx), host);
+        auto * wr = pin(ggml_set_rows(ctx, cidx, ggml_reshape_3d(ctx, w_idx, 2 * width, 1, 1), idx), cache_be);
         ggml_build_forward_expand(graph, wr);
 
         auto *        key_gate = ggml_view_2d(ctx, cidx, width, n_cells, cidx->nb[1], 0);
         auto *        pooled_v = ggml_view_2d(ctx, cidx, width, n_cells, cidx->nb[1], ggml_row_size(cidx->type, width));
-        auto *        rows     = pin(ggml_get_rows(ctx, key_gate, ids), host);
-        ggml_tensor * mean;
-        if (cpu_mean) {
-            mean = qwen4_kpool_mean(ctx, rows, 4, false);
-            // scale, the adds and the first cont are the ops of the reduction; the slice views follow their source
-            for (ggml_tensor * t = mean; t != nullptr; t = t->op == GGML_OP_CONT ? nullptr : t->src[0]) {
-                pin(t, host);
-            }
-        } else {
-            mean = qwen4_kpool_mean(ctx, rows, 4, mode.pack);
-        }
+        auto *        rows     = pin(ggml_get_rows(ctx, key_gate, ids), cache_be);
+        // the production reduction: the helper decides from the buffer of the cache, the pin is the scheduler's
+        ggml_tensor * mean =
+            qwen4_kpool_reduce(ctx, rows, 4, mode.pack, mode.kpool_cpu, [&](ggml_tensor * t) { pin(t, host); });
         auto * normed = pin(ggml_mul(ctx, pin(ggml_rms_norm(ctx, mean, 1e-6f), dev), wn), dev);
         // the pool positions are one graph input of the step shared by every layer (leaf_98 in the archive): on the device here
         auto * npos   = pin(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pools), dev);
@@ -945,9 +1143,9 @@ static edge_census run_edge_census(const edge_opts & mode, int count, int count_
                                        GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f),
                          dev);
         auto * pooled_new = ggml_reshape_2d(ctx, rot, width, n_pools);
-        auto * scat       = pin(ggml_set_rows(ctx, pooled_v, pooled_new, rep), host);
+        auto * scat       = pin(ggml_set_rows(ctx, pooled_v, pooled_new, rep), cache_be);
         ggml_build_forward_expand(graph, scat);
-        auto * gathered = pin(ggml_get_rows(ctx, pooled_v, cells), host);  // the indexer keys, 448 pools
+        auto * gathered = pin(ggml_get_rows(ctx, pooled_v, cells), cache_be);  // the indexer keys, 448 pools
 
         if (mode.reorder) {
             ggml_build_forward_expand(graph, gathered);
@@ -960,8 +1158,8 @@ static edge_census run_edge_census(const edge_opts & mode, int count, int count_
 
         auto   kv_writes = build_k_write();
         // the attention on the host tier: reads both caches after their writes, the query and the mask
-        auto * s_k       = pin(ggml_sum(ctx, kv_writes.first), host);
-        auto * s_v       = pin(ggml_sum(ctx, kv_writes.second), host);
+        auto * s_k       = pin(ggml_sum(ctx, kv_writes.first), cache_be);
+        auto * s_v       = pin(ggml_sum(ctx, kv_writes.second), cache_be);
         auto * s_q       = pin(ggml_sum(ctx, qcur), host);
         auto * s_m       = pin(ggml_sum(ctx, mask), host);
         auto * att  = pin(ggml_add(ctx, pin(ggml_add(ctx, s_k, s_v), host), pin(ggml_add(ctx, s_q, s_m), host)), host);
@@ -1021,14 +1219,15 @@ static void check_edge_census() {
     };
 
     const want cases[] = {
-        { {},                                   "plain",                    12 },
-        { { true },                             "pack",                     9  },
-        { { false, true },                      "cpu_mean",                 9  },
-        { { false, false, true },               "kv_pack",                  10 },
-        { { false, false, false, true },        "reorder",                  12 },
-        { { false, true, true, true },          "cpu_mean+kv_pack+reorder", 7  },
-        { { false, false, false, false, true }, "idx_cpu",                  11 },
-        { { false, true, true, true, true },    "all four",                 6  },
+        { {},                                   "plain",                     12 },
+        { { true },                             "pack",                      9  },
+        { { false, true },                      "kpool_cpu",                 9  },
+        { { true, true },                       "kpool_cpu+pack",            9  },
+        { { false, false, true },               "kv_pack",                   10 },
+        { { false, false, false, true },        "reorder",                   12 },
+        { { false, true, true, true },          "kpool_cpu+kv_pack+reorder", 7  },
+        { { false, false, false, false, true }, "idx_cpu",                   11 },
+        { { false, true, true, true, true },    "all four",                  6  },
     };
     const auto base = run_edge_census({}, 1, 512);
     for (const auto & w : cases) {
@@ -1036,12 +1235,12 @@ static void check_edge_census() {
             const auto r = run_edge_census(w.opts, count, 512);
             std::fprintf(stderr, "census mode=%s count=%d inputs=%zu bytes=%zu splits=%d replans=%d\n", w.name, count,
                          r.inputs, r.bytes, r.splits, r.replans);
-            // packing declines above 129 pools, so it has the plain graph at 512
-            const bool packs = !w.opts.pack || count <= 129;
+            // packing declines above 129 pools, so it has the plain graph at 512; on a host layer the pin wins over it
+            const bool packs = !w.opts.pack || w.opts.kpool_cpu || count <= 129;
             GGML_ASSERT(r.inputs == (packs ? w.inputs : 12));
             // a node set that differs from the reserve re-plans: only the packing, which is gated on the count
-            GGML_ASSERT(r.replans == (w.opts.pack && count <= 129 ? 1 : 0));
-            if (w.opts.cpu_mean) {
+            GGML_ASSERT(r.replans == (w.opts.pack && !w.opts.kpool_cpu && count <= 129 ? 1 : 0));
+            if (w.opts.kpool_cpu) {
                 // one copy of the mean, not four strided views of the rows
                 const auto plain = run_edge_census({}, count, 512);
                 GGML_ASSERT(count == 1 || r.bytes < plain.bytes);
@@ -1058,8 +1257,39 @@ static void check_edge_census() {
     }
 }
 
+// A layer whose caches are device memory has nothing to gain from a reduction on the CPU: with the opt-in set it builds
+// the graph of today, the same copies of the same bytes and the same splits.
+static void check_edge_census_device_kv() {
+    for (bool pack : { false, true }) {
+        for (int count : { 1, 129, 512 }) {
+            edge_opts off;
+            off.pack     = pack;
+            off.kv_dev   = true;
+            edge_opts on = off;
+            on.kpool_cpu = true;
+            const auto a = run_edge_census(off, count, 512);
+            const auto b = run_edge_census(on, count, 512);
+            std::fprintf(stderr, "census device-kv pack=%d count=%d inputs=%zu/%zu bytes=%zu/%zu splits=%d/%d\n", pack,
+                         count, a.inputs, b.inputs, a.bytes, b.bytes, a.splits, b.splits);
+            GGML_ASSERT(a.inputs == b.inputs);
+            GGML_ASSERT(a.bytes == b.bytes);
+            GGML_ASSERT(a.splits == b.splits);
+            GGML_ASSERT(a.names == b.names);
+            GGML_ASSERT(a.replans == b.replans);
+        }
+    }
+}
+
 int main() {
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        for (int count : { 1, 7, 130 }) {
+            check_kpool_cpu_math(type, count, 4);
+        }
+    }
+    check_kpool_cpu_math(GGML_TYPE_F32, 5, 2);
+    check_kpool_reduce_graph();
     check_edge_census();
+    check_edge_census_device_kv();
     for (bool pack : { false, true }) {
         check_split(pack, true, false);
         check_split(pack, false, true);

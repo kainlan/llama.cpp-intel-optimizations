@@ -1074,7 +1074,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             ggml_build_forward_expand(gf, copy);
         }
     }
-    ggml_tensor * pooled_new = qwen4_kpool_mean(ctx0, rows, kpool, cparams.qwen4_pack_kpool);
+    // LLAMA_QWEN4_KPOOL_CPU=1: a layer whose gathered rows are host data reduces them on the CPU (cont, 3 adds, scale);
+    // the norm, rope and matmuls stay where they are. Any other layer builds the graph of the packing alone.
+    ggml_tensor * pooled_new =
+        qwen4_kpool_reduce(ctx0, rows, kpool, cparams.qwen4_pack_kpool,
+                           cparams.qwen4_kpool_cpu && sched != nullptr && backend_cpu != nullptr,
+                           [&](ggml_tensor * t) { ggml_backend_sched_set_tensor_backend(sched, t, backend_cpu); });
     pooled_new = build_norm(pooled_new, model.layers[il].index_k_norm, nullptr, LLM_NORM_RMS, il);
 
     pooled_new = ggml_reshape_3d(ctx0, pooled_new, idx_dim, 1, n_new);

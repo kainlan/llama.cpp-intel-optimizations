@@ -126,10 +126,11 @@ time). Reserve at 512 pools, then plan the decode graph with `count` pools:
 | --- | ---: | ---: | --- | ---: |
 | plain (the archive) | 12 | 15 | 0 / 0 / 0 | 4,687,746 |
 | pack (`=1`) | 9 | 15 | **1 / 1** / 0 (above 129 it has the plain graph: 12 copies) | 4,687,746 |
-| `cpu_mean` (P5) | 9 | 15 | 0 / 0 / 0 | 761,730 |
+| `kpool_cpu` (P5, `LLAMA_QWEN4_KPOOL_CPU=1`) | 9 | 15 | 0 / 0 / 0 | 761,730 |
+| `kpool_cpu` + pack | 9 | 15 | 0 / 0 / 0 (the pin wins: the packing is not built on a host layer) | 761,730 |
 | `kv_pack` (P1) | 10 | 11 | 0 / 0 / 0 | 4,687,746 |
 | `reorder` (P7) | 12 | 13 | 0 / 0 / 0 | 4,687,746 |
-| `cpu_mean` + `kv_pack` + `reorder` | 7 | 9 | 0 / 0 / 0 | 761,730 |
+| `kpool_cpu` + `kv_pack` + `reorder` | 7 | 9 | 0 / 0 / 0 | 761,730 |
 | `idx_cpu` (P2) | 11 | 13 | 0 / 0 / 0 | 4,457,986 (at 1 pool 10,242 against 240,002: the 229,376 B keys are gone) |
 | all four | 6 | 9 | 0 / 0 / 0 | 531,970 |
 
@@ -172,6 +173,15 @@ produced in an earlier SYCL split.
 
 ### P5, the k-pool mean on the CPU (instead of packing)
 
+**Implemented, opt-in `LLAMA_QWEN4_KPOOL_CPU=1`** (`llama.cpp-26ub`). `qwen4_kpool_reduce` in `src/models/qwen4-kpool.h`
+is the one entry: `build_qsa_sel` and `check_edge_census` both call it. A layer takes the pin only when the cache tensor
+its `get_rows` reads has a host buffer (`ggml_backend_buffer_is_host`); the environment, the layer number and the context
+size decide nothing, and a device-KV layer, or a graph whose cache has no buffer yet, builds the graph it builds without
+the flag. The helper pins exactly the five ops (cont of the first slice, three adds, scale) and builds the nodes of the
+unpacked reduction at every pool count, so the reserve and every decode graph have the same nodes. If
+`LLAMA_QWEN4_PACK_KPOOL=1` is also set, KPOOL_CPU wins on a host layer (the packing's dense device copy would feed a
+reduction that no longer runs there); a device-KV layer still follows PACK_KPOOL. The PACK_KPOOL modes are unchanged.
+
 Why it is correct (code): the pooled keys are `((r0 + r1) + r2) + r3`, scaled by `1/4` (`qwen4_kpool_mean`,
 `qwen4-kpool.h`). The rows come from `gather_key_gate`, a `get_rows` of the host cache, so they are host data. The
 reduction sits on the device only because the next op, `build_norm` with `index_k_norm`, has a device weight and the
@@ -189,7 +199,7 @@ device `CONT`. The norm, rope and the scatter stay as they are.
   `bytes == 4 * row * (4 * count - 3)`).
 - Invariant that breaks it: a quantized or non-F32 `rows` (the pack gate already requires F32), or a CPU add that
   contracts or flushes denormals differently from the device. Inferred, not measured: five single IEEE operations.
-- Host test that fails first: `check_edge_census` `cpu_mean`, which must show 9 inputs for the layer (plain shows 12) and
+- Host test that fails first: `check_edge_census` `kpool_cpu`, which must show 9 inputs for the layer (plain shows 12) and
   `replans == 0` after a reserve at 512 pools; then `check_math` extended with the CPU-pinned chain against the plain one
   (`memcmp`, already the shape of the packing test).
 - Lead measures once: the vmox protocol, one load per arm, **replay off on both arms first** (128 of 128 rows byte

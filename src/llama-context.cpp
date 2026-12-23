@@ -1455,6 +1455,11 @@ llama_context::llama_context(
         const char * pack = getenv("LLAMA_QWEN4_PACK_KPOOL");
         cparams.qwen4_pack_kpool = pack && strcmp(pack, "1") == 0;
     }
+    // The CPU reduction pins five ops of a layer whose key cache is host data; the layer decides, not the sequence count.
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        const char * kpool_cpu  = getenv("LLAMA_QWEN4_KPOOL_CPU");
+        cparams.qwen4_kpool_cpu = kpool_cpu && strcmp(kpool_cpu, "1") == 0;
+    }
 
     // only the PLE conv uses it, skip the probe for the other models
     cparams.fused_conv_2d_dw = true;
