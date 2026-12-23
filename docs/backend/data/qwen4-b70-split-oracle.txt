@@ -1,0 +1,20 @@
+== routes check: 67% prefix per layer-batch (b, L, experts, gpu_rows)
+(0, 26) 49 2746
+(0, 27) 23 2772
+(0, 28) 34 2751
+(3, 26) 37 1241
+
+== held-out layer-wall error, leave-one-layer-out (the one measured quantity; us)
+full 512-token batches   n=36  MAE 4366 us  RMSE 5476 us  MAPE 10.6%
+230-token tail           n=12  MAE 5174 us  RMSE 7277 us  MAPE 15.1%
+all 48                   n=48  MAE 4568 us  RMSE 5978 us  MAPE 11.7%
+
+== sensitivity: gain of the best whole-expert boundary over the 67% one, assumed rates (us)
+grid points: 384; admissible (67% finish never above the observed layer wall): 240
+all points: max full layer-batches (of 36) with gain > margin 36; max tail (of 12) 12; points with a majority of full layer-batches clearing: 128
+admissible points: max full layer-batches (of 36) with gain > margin 3; max tail (of 12) 3; points with a majority of full layer-batches clearing: 0
+calibrated points (admissible and the 67% finish explains 70-100% of the median layer wall): 0
+largest median full-batch gain among admissible points: 17414 us at {'h2d_gbps': 31.5, 'cpu_gflops_worker': 27.5, 'dev_gflops': 10000, 'dev_matrix_us': 0, 'stage_hidden': 0.9, 'return_hidden': 0, 'row_pad': 1, 'shared_copy_queue': False}
+  tail median gain there 7635 us; median baseline/wall 0.50; median boundary shift (full) 64 experts
+largest single full-batch gain among admissible points: 20131 us (held-out RMSE 5476 us)
+largest single tail gain among admissible points: 17665 us (held-out RMSE 7277 us)
