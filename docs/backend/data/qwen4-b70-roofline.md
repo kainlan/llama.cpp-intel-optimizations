@@ -557,7 +557,7 @@ outside SYCL split compute or outside the region.
 | K1/K2: CPU splits, split inputs and gaps | 641.0 (12.4%) | 2,119.3 (28.5%) | Proceed to the bound. The prompt clears K1's 10% bar only before charging GPU attention and displaced experts |
 | C1/C2: split inputs, contained in K | 146.9 (2.8%) | 1,338.4 (18.0%) | Decode only |
 | H6 and other work between graphs | 365.9 (7.1%) | 445.7 (6.0%) | Design only. PLE gathering is not separated from graph setup or output handling |
-| R2/R3: expert-ID snapshot waits | 293.3 (5.7%) | 0 recorded | Offline proof first; small ceiling |
+| R2/R3: expert-ID snapshot waits | 293.3 (5.7%) | 0 recorded | Closed negative, see [below](#why-the-resident-route-stays-on-the-host-r2-llamacpp-0kjv) |
 | R4: ID reuse | One refresh per layer-batch already | No recorded wait | Expect no change |
 
 - **Decode waits are small; whether decode blocks is not settled.** The submitting thread recorded 607.8 ms
@@ -588,6 +588,22 @@ none of these rows is a win.
 - **So displacement does not decide K4 for shallow fills.** GPU attention cost, any extra graph reserve, and a
   safe way back to host KV as the fill grows do. The Q8_0 rate stays unmeasured (`llama.cpp-073y`).
 - Each layer is credited an equal share of the K1/K2 ceiling above, which is itself an upper bound.
+
+### Why the resident route stays on the host (R2, `llama.cpp-0kjv`)
+
+A route built on the device can reproduce the host's groups, padding, row map and scatter. `test-moe-pp-pack`
+shows it on 157 layer-batches of the captured prompt (`MOE_PP_PACK_ROUTES=<prompt-routes.bin>`). It still does not
+remove the wait, so R3 (`llama.cpp-0dip`) is **not admitted** and the host route stays.
+
+- **oneDNN needs the group shapes on the host.** The 100 layer-batches of layers 0–24 have 100 different sets of
+  shapes. One shape that fits any routing would compute 32.5 times the routed rows, against 3.7 times today.
+- **Reading back counts instead of IDs saves bytes, not the wait.** It would copy 102,400 B instead of
+  1,412,800 B over the prompt. Of the 293.3 ms, 234.2 ms fall in layers 0–24, over 100 refreshes. Layers 3, 7, 11,
+  15, 19 and 23 follow host attention, which has already emptied the queue: their four refreshes take 0.3–0.7 ms
+  in total. Most other layers take 8–16 ms for a copy of the same size. So the wait is mostly earlier device work
+  finishing, and a smaller copy could save at most about 17 ms, 0.3% of the prompt.
+- Experts with equal row counts can land in different slots than the host's `std::sort` gives them. Nothing on
+  this path was run on a GPU, and nothing in production changed.
 
 ## Reproduce offline
 
