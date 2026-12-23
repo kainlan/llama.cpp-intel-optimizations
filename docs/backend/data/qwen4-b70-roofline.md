@@ -566,6 +566,9 @@ outside SYCL split compute or outside the region.
   in which only an expert job was recorded. D1 has to settle that before any decode kernel work.
 - **Layers with host experts take twice as long in decode.** SYCL split compute is 71.0 ms per layer over
   layers 0–22 and 153 ms over the all-host layers 27–38, across the 127 steps. That includes the expert jobs.
+- **The best CPU/GPU split for layers 26–38 is undecided.** Every archived layer-batch sits at the 67% boundary, so
+  the trace cannot separate the CPU rate from the link rate ([split oracle](qwen4-b70-split-oracle.md)).
+  `llama.cpp-csxv` varies the boundary inside one prompt before H2 or H3 is considered.
 - No candidate is a measured gain, and none changes a default.
 
 ### What device KV would displace (K2, `llama.cpp-llci`)

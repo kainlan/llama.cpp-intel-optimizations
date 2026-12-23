@@ -933,7 +933,493 @@ static void test_hybrid_tail() {
     CHECK(weigh().reason == ggml_sycl::moe_exec_reason::RING_UNAVAILABLE);
 }
 
+namespace ggml_sycl {
+
+// ---- Split oracle (llama.cpp-d361, H1): offline, decides nothing --------------------------------------------------
+// Prices every whole-expert prefix of one host-backed layer-batch, in the descending-reuse order the 67% rule already
+// uses, as: serial preparation + max(device path, host path) + unhidden return and scatter. It lives in the test
+// because no production path calls it: the archive cannot calibrate it. A rate that is zero, negative or not finite is
+// unknown and the answer stays the 67% boundary. Every rate here is an input: which are measured, and which are
+// assumed with what range, is in docs/backend/data/qwen4-b70-split-oracle.md.
+struct moe_split_shape {
+    uint32_t tokens        = 0;
+    uint32_t n_expert_used = 8;
+    uint32_t hidden        = 2048;  // gate/up input width, down output width
+    uint32_t ff            = 512;   // gate/up output width, down input width
+};
+
+struct moe_split_rates {
+    double   h2d_gbps          = 0;  // staging weights and returning CPU results, host to device
+    double   d2h_gbps          = 0;  // CPU job inputs, device to host
+    double   dev_gflops        = 0;  // device GEMM on padded rows
+    double   dev_matrix_us     = 0;  // fixed device cost of one staged matrix (dispatch, dot launch)
+    double   dev_fixed_us      = 0;  // per layer-batch, device side
+    double   cpu_gflops_worker = 0;
+    double   cpu_gbps_worker   = 0;
+    uint32_t cpu_workers       = 0;     // real pool workers; a job's experts are packed onto them longest first
+    double   cpu_job_us        = 0;     // fixed cost of one CPU job (three per layer-batch: gate, up, down)
+    double   prep_us           = 0;     // serial preparation before either path starts
+    double   scatter_us_row    = 0;     // host scatter per CPU row after the results land
+    double   stage_hidden      = 0;     // fraction of staging time hidden under device compute, [0, 1]
+    double   return_hidden     = 0;     // fraction of result return hidden under the device path, [0, 1]
+    uint32_t row_pad           = 1;     // rows per expert are padded up to a multiple of this for the device GEMM
+    bool     shared_copy_queue = true;  // staging, CPU inputs and CPU results serialize on one copy queue
+};
+
+enum class moe_split_reason : uint8_t {
+    ORACLE,         // the oracle's pick stands
+    BASELINE_KEPT,  // no boundary beats the 67% one by more than min_gain_us, or a tie
+    UNKNOWN_RATES,  // a rate is unknown: the 67% plan
+    BAD_ROUTES,     // invalid id, repeated expert in a token, wrong shape: no plan
+    UNSUPPORTED,    // fewer than two touched experts, or the 67% prefix is not a hybrid boundary
+};
+
+struct moe_split_cost {
+    double prep_us = 0, device_us = 0, host_us = 0, return_us = 0, finish_us = 0;
+    double copy_queue_us = 0;
+};
+
+struct moe_split_result {
+    moe_split_reason    reason      = moe_split_reason::UNSUPPORTED;
+    size_t              touched     = 0;
+    size_t              baseline    = 0;  // experts of the 67% prefix, 0 when none
+    size_t              chosen      = 0;  // experts the caller should use; the baseline unless the oracle won
+    size_t              best        = 0;  // cheapest boundary, whether or not it is chosen
+    double              baseline_us = 0;
+    double              best_us     = 0;
+    std::vector<double> finish_us;  // finish_us[k - 1] for k = 1 .. touched - 1 experts on the device
+};
+
+static inline bool moe_split_rates_known(const moe_split_rates & r) {
+    const auto ok = [](double v) {
+        return std::isfinite(v) && v > 0;
+    };
+    const auto nn = [](double v) {
+        return std::isfinite(v) && v >= 0;
+    };
+    return ok(r.h2d_gbps) && ok(r.d2h_gbps) && ok(r.dev_gflops) && ok(r.cpu_gflops_worker) && ok(r.cpu_gbps_worker) &&
+           r.cpu_workers > 0 && r.row_pad > 0 && nn(r.dev_matrix_us) && nn(r.dev_fixed_us) && nn(r.cpu_job_us) &&
+           nn(r.prep_us) && nn(r.scatter_us_row) && std::isfinite(r.stage_hidden) && r.stage_hidden >= 0 &&
+           r.stage_hidden <= 1 && std::isfinite(r.return_hidden) && r.return_hidden >= 0 && r.return_hidden <= 1;
+}
+
+// Per-expert row counts of one layer-batch, descending, touched experts only. False for an id outside
+// [0, n_expert), an expert repeated inside one token, or a shape that is not tokens * n_expert_used ids.
+static inline bool moe_split_route_counts(const std::vector<int32_t> & ids,
+                                          uint32_t                     tokens,
+                                          uint32_t                     n_expert_used,
+                                          uint32_t                     n_expert,
+                                          std::vector<uint32_t> &      counts) {
+    counts.clear();
+    if (!tokens || !n_expert_used || !n_expert || ids.size() != size_t(tokens) * n_expert_used) {
+        return false;
+    }
+    std::vector<uint32_t> per(n_expert, 0);
+    std::vector<uint32_t> last(n_expert, 0);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const uint32_t token = 1 + uint32_t(i / n_expert_used);
+        if (ids[i] < 0 || uint32_t(ids[i]) >= n_expert || last[ids[i]] == token) {
+            return false;
+        }
+        last[ids[i]] = token;
+        per[ids[i]]++;
+    }
+    for (const uint32_t c : per) {
+        if (c) {
+            counts.push_back(c);
+        }
+    }
+    std::sort(counts.begin(), counts.end(), [](uint32_t a, uint32_t b) { return a > b; });
+    return true;
+}
+
+// Experts of the existing 67% prefix over descending counts, as moe_stream_q8_tail_split counts them.
+static inline size_t moe_split_baseline_experts(const std::vector<uint32_t> & counts) {
+    size_t rows = 0;
+    for (const uint32_t c : counts) {
+        rows += c;
+    }
+    size_t g = 0, e = 0;
+    while (e < counts.size() && g < moe_stream_q8_gpu_target(rows)) {
+        g += counts[e++];
+    }
+    return e;
+}
+
+// Finish time with the first `k` experts of `counts` on the device and the rest on the host. Zero experts on either
+// side is not a hybrid boundary; the caller keeps k inside [1, counts.size() - 1].
+static inline moe_split_cost moe_split_finish(const std::vector<uint32_t> & counts,
+                                              size_t                        k,
+                                              const moe_split_shape &       sh,
+                                              const moe_split_rates &       r) {
+    const double matrix_bytes = double(sh.ff) * sh.hidden / 32.0 * 34.0;  // one Q8_0 gate, up or down matrix
+    const double row_flops    = 3.0 * 2.0 * sh.ff * sh.hidden;            // gate + up + down, per routed row
+    size_t       rows_cpu     = 0;
+    for (size_t i = k; i < counts.size(); ++i) {
+        rows_cpu += counts[i];
+    }
+    const double staged = 3.0 * double(k);  // unique matrices: each expert stages its three roles once
+    double       padded = 0;
+    for (size_t i = 0; i < k; ++i) {
+        padded += double((counts[i] + r.row_pad - 1) / r.row_pad) * r.row_pad;
+    }
+    // Worker packing: longest expert first onto the least loaded worker.
+    std::vector<double> load(r.cpu_workers, 0.0);
+    for (size_t i = k; i < counts.size(); ++i) {
+        const double t = std::max(3.0 * matrix_bytes / (r.cpu_gbps_worker * 1e3),
+                                  counts[i] * row_flops / (r.cpu_gflops_worker * 1e3));
+        *std::min_element(load.begin(), load.end()) += t;
+    }
+    const double cpu_us = *std::max_element(load.begin(), load.end());
+
+    // Inputs: gate and up each read one row per token, down one per CPU row. Results: gate 512 + up 512 + down 2048.
+    const double in_us     = 4.0 * (2.0 * sh.hidden * sh.tokens + double(sh.ff) * rows_cpu) / (r.d2h_gbps * 1e3);
+    const double result_us = 4.0 * (2.0 * sh.ff + sh.hidden) * rows_cpu / (r.h2d_gbps * 1e3);
+    const double stage_us  = staged * matrix_bytes / (r.h2d_gbps * 1e3);
+
+    moe_split_cost c;
+    c.prep_us   = r.prep_us;
+    c.device_us = r.dev_fixed_us + stage_us * (1.0 - r.stage_hidden) + staged * r.dev_matrix_us +
+                  padded * row_flops / (r.dev_gflops * 1e3) + (r.shared_copy_queue ? in_us : 0.0);
+    c.host_us       = in_us + 3.0 * r.cpu_job_us + cpu_us;
+    c.return_us     = (1.0 - r.return_hidden) * result_us + r.scatter_us_row * rows_cpu;
+    c.copy_queue_us = stage_us + in_us + result_us;
+    c.finish_us     = c.prep_us + std::max(c.device_us, c.host_us) + c.return_us;
+    if (r.shared_copy_queue) {
+        // One queue carries all three transfers: the layer cannot end before it has drained, counted once.
+        c.finish_us = std::max(c.finish_us, c.prep_us + c.copy_queue_us + r.scatter_us_row * rows_cpu);
+    }
+    return c;
+}
+
+// Prices every boundary k = 1 .. touched - 1. The 67% boundary is kept unless another beats it by more than
+// min_gain_us (strictly); a tie keeps the baseline, and between tied non-baseline minima the smaller k wins.
+static inline moe_split_result moe_split_oracle(const std::vector<uint32_t> & counts,
+                                                const moe_split_shape &       sh,
+                                                const moe_split_rates &       r,
+                                                double                        min_gain_us = 0) {
+    moe_split_result out;
+    out.touched = counts.size();
+    size_t rows = 0;
+    for (const uint32_t c : counts) {
+        if (!c) {
+            out.reason = moe_split_reason::BAD_ROUTES;
+            return out;
+        }
+        rows += c;
+    }
+    if (rows != size_t(sh.tokens) * sh.n_expert_used || !sh.tokens || !sh.hidden || !sh.ff) {
+        out.reason = moe_split_reason::BAD_ROUTES;
+        return out;
+    }
+    for (size_t i = 1; i < counts.size(); ++i) {
+        if (counts[i] > counts[i - 1]) {
+            out.reason = moe_split_reason::BAD_ROUTES;
+            return out;
+        }
+    }
+    out.baseline = moe_split_baseline_experts(counts);
+    if (counts.size() < 2 || out.baseline < 1 || out.baseline >= counts.size()) {
+        out.baseline = 0;
+        out.reason   = moe_split_reason::UNSUPPORTED;
+        return out;
+    }
+    out.chosen = out.baseline;
+    out.best   = out.baseline;
+    if (!std::isfinite(min_gain_us) || min_gain_us < 0 || !moe_split_rates_known(r)) {
+        out.reason = moe_split_reason::UNKNOWN_RATES;
+        return out;
+    }
+    for (size_t k = 1; k < counts.size(); ++k) {
+        out.finish_us.push_back(moe_split_finish(counts, k, sh, r).finish_us);
+    }
+    out.baseline_us = out.finish_us[out.baseline - 1];
+    out.best_us     = out.baseline_us;
+    for (size_t k = 1; k < counts.size(); ++k) {
+        if (out.finish_us[k - 1] < out.best_us) {  // strict: a tie keeps the 67% boundary, then the smaller k
+            out.best_us = out.finish_us[k - 1];
+            out.best    = k;
+        }
+    }
+    const bool wins = out.best != out.baseline && out.best_us < out.baseline_us - min_gain_us;
+    out.chosen      = wins ? out.best : out.baseline;
+    out.reason      = wins ? moe_split_reason::ORACLE : moe_split_reason::BASELINE_KEPT;
+    return out;
+}
+
+}  // namespace ggml_sycl
+
+// ---- the split oracle (llama.cpp-d361): offline pricing of every whole-expert prefix ----
+namespace {
+
+ggml_sycl::moe_split_rates split_rates() {
+    ggml_sycl::moe_split_rates r;
+    r.h2d_gbps          = 20;
+    r.d2h_gbps          = 20;
+    r.dev_gflops        = 5000;
+    r.dev_matrix_us     = 100;
+    r.cpu_gflops_worker = 30;
+    r.cpu_gbps_worker   = 10;
+    r.cpu_workers       = 16;
+    r.cpu_job_us        = 50;
+    r.prep_us           = 200;
+    r.scatter_us_row    = 0.5;
+    r.row_pad           = 8;
+    return r;
+}
+
+// Distinct experts with a skewed histogram: expert i is hit by max(1, 2*(n - i)) tokens of tokens * 8 routes.
+std::vector<int32_t> split_ids(uint32_t tokens, uint32_t n_expert = 256) {
+    // Token t takes the eight experts (t*3 + j) mod n_expert squared away from a hot set: a deterministic skew.
+    std::vector<int32_t> ids;
+    for (uint32_t t = 0; t < tokens; ++t) {
+        for (uint32_t j = 0; j < 8; ++j) {
+            const uint32_t spread = (t * 7 + j * 13) % 64;
+            ids.push_back(int32_t(j < 4 ? (t + j) % 16 : 16 + (spread * spread + j) % (n_expert - 16)));
+        }
+    }
+    // The skew can repeat an expert inside a token; the hot half is distinct and the cold half is repaired.
+    for (uint32_t t = 0; t < tokens; ++t) {
+        for (uint32_t j = 4; j < 8; ++j) {
+            for (uint32_t i = 4; i < j; ++i) {
+                while (ids[t * 8 + j] == ids[t * 8 + i]) {
+                    ids[t * 8 + j] = 16 + (ids[t * 8 + j] - 16 + 1) % (int32_t(n_expert) - 16);
+                }
+            }
+        }
+    }
+    return ids;
+}
+
+}  // namespace
+
+static void test_split_oracle_inputs() {
+    using namespace ggml_sycl;
+    std::vector<uint32_t> counts;
+    // Invalid ids, a repeat inside one token and a wrong length are refused; a valid set is counted descending.
+    std::vector<int32_t>  ids = split_ids(128);
+    CHECK(moe_split_route_counts(ids, 128, 8, 256, counts));
+    CHECK(std::is_sorted(counts.begin(), counts.end(), [](uint32_t a, uint32_t b) { return a > b; }));
+    size_t rows = 0;
+    for (const uint32_t c : counts) {
+        rows += c;
+    }
+    CHECK(rows == 128 * 8);
+    auto bad = ids;
+    bad[5]   = -1;
+    CHECK(!moe_split_route_counts(bad, 128, 8, 256, counts) && counts.empty());
+    bad    = ids;
+    bad[5] = 256;
+    CHECK(!moe_split_route_counts(bad, 128, 8, 256, counts));
+    bad    = ids;
+    bad[9] = bad[8];  // the same expert twice for one token
+    CHECK(!moe_split_route_counts(bad, 128, 8, 256, counts));
+    bad = ids;
+    bad.pop_back();
+    CHECK(!moe_split_route_counts(bad, 128, 8, 256, counts));
+    CHECK(!moe_split_route_counts(ids, 0, 8, 256, counts));
+
+    // The oracle's own baseline is the plan's 67% prefix at every batch size the plan serves, 512 included.
+    for (const uint32_t tokens : { 128u, 230u, 511u, 512u }) {
+        const auto tid = split_ids(tokens);
+        CHECK(moe_split_route_counts(tid, tokens, 8, 256, counts));
+        moe_split_shape sh;
+        sh.tokens      = tokens;
+        const auto res = moe_split_oracle(counts, sh, split_rates());
+        CHECK(res.baseline == moe_split_baseline_experts(counts));
+        CHECK(res.reason == moe_split_reason::ORACLE || res.reason == moe_split_reason::BASELINE_KEPT);
+        CHECK(res.finish_us.size() == counts.size() - 1);
+        if (tokens != 512) {
+            CHECK(res.baseline == moe_stream_q8_tail_split(tid, tokens).gpu_experts);
+        }
+        for (const double t : res.finish_us) {
+            CHECK(std::isfinite(t) && t > 0);
+        }
+        CHECK(res.best_us <= res.baseline_us);
+    }
+}
+
+static void test_split_oracle_unknown_and_malformed() {
+    using namespace ggml_sycl;
+    std::vector<uint32_t> counts;
+    CHECK(moe_split_route_counts(split_ids(230), 230, 8, 256, counts));
+    moe_split_shape sh;
+    sh.tokens = 230;
+    CHECK(moe_split_oracle(counts, sh, split_rates()).reason != moe_split_reason::UNKNOWN_RATES);
+    // Each unknown input keeps the current 67% plan, whatever the other rates say.
+    using rate_edit         = void (*)(moe_split_rates &);
+    const rate_edit edits[] = {
+        [](moe_split_rates & r) { r.h2d_gbps          = 0; },
+        [](moe_split_rates & r) { r.d2h_gbps = 0; },
+        [](moe_split_rates & r) { r.dev_gflops = 0; },
+        [](moe_split_rates & r) { r.cpu_gflops_worker = 0; },
+        [](moe_split_rates & r) { r.cpu_gbps_worker = 0; },
+        [](moe_split_rates & r) { r.cpu_workers = 0; },
+        [](moe_split_rates & r) { r.row_pad = 0; },
+        [](moe_split_rates & r) { r.h2d_gbps = -1; },
+        [](moe_split_rates & r) { r.cpu_job_us = std::nan(""); },
+        [](moe_split_rates & r) { r.prep_us = std::numeric_limits<double>::infinity(); },
+        [](moe_split_rates & r) { r.stage_hidden = 1.5; },
+        [](moe_split_rates & r) { r.return_hidden = -0.1; },
+        [](moe_split_rates & r) { r.dev_matrix_us = -1; },
+    };
+    for (const rate_edit edit : edits) {
+        moe_split_rates r = split_rates();
+        edit(r);
+        const auto res = moe_split_oracle(counts, sh, r);
+        CHECK(res.reason == moe_split_reason::UNKNOWN_RATES);
+        CHECK(res.baseline > 0 && res.chosen == res.baseline && res.best == res.baseline);
+        CHECK(res.finish_us.empty());
+    }
+    CHECK(moe_split_oracle(counts, sh, split_rates(), -1).reason == moe_split_reason::UNKNOWN_RATES);
+
+    // Counts that are not one layer-batch's descending histogram of tokens * 8 routes have no plan.
+    auto zero   = counts;
+    zero.back() = 0;
+    CHECK(moe_split_oracle(zero, sh, split_rates()).reason == moe_split_reason::BAD_ROUTES);
+    auto asc = counts;
+    std::swap(asc.front(), asc.back());
+    CHECK(moe_split_oracle(asc, sh, split_rates()).reason == moe_split_reason::BAD_ROUTES);
+    moe_split_shape wrong = sh;
+    wrong.tokens          = 231;
+    CHECK(moe_split_oracle(counts, wrong, split_rates()).reason == moe_split_reason::BAD_ROUTES);
+    // One touched expert is no hybrid boundary.
+    moe_split_shape one;
+    one.tokens = 1;
+    CHECK(moe_split_oracle({ 8 }, one, split_rates()).reason == moe_split_reason::UNSUPPORTED);
+    CHECK(moe_split_oracle({}, one, split_rates()).reason == moe_split_reason::BAD_ROUTES);
+}
+
+static void test_split_oracle_terms() {
+    using namespace ggml_sycl;
+    const double                matrix = 512.0 * 2048 / 32 * 34;
+    const double                row    = 6.0 * 512 * 2048;
+    const std::vector<uint32_t> counts = { 40, 30, 20, 10, 5, 3, 2, 1 };  // 111 rows
+    moe_split_shape             sh;
+    sh.tokens = 111;  // 888 routes; the counts are a scale model, so price terms through moe_split_finish only
+    moe_split_rates r;
+    r.h2d_gbps          = 10;
+    r.d2h_gbps          = 10;
+    r.dev_gflops        = 1e12;
+    r.cpu_gflops_worker = 1e12;
+    r.cpu_gbps_worker   = 1e12;
+    r.cpu_workers       = 1;
+    r.shared_copy_queue = false;
+    // Staging charges three unique matrices per expert on the device side, nothing else.
+    for (size_t k = 1; k < counts.size(); ++k) {
+        const auto c = moe_split_finish(counts, k, sh, r);
+        CHECK(std::fabs(c.device_us - 3.0 * k * matrix / (10 * 1e3)) < 1e-6);
+    }
+    // Staging that is hidden under device compute is not charged.
+    r.stage_hidden = 1;
+    CHECK(moe_split_finish(counts, 3, sh, r).device_us < 1e-3);
+    r.stage_hidden    = 0;
+    // The padded GEMM charges each device expert up to the next multiple of row_pad.
+    moe_split_rates g = r;
+    g.h2d_gbps        = 1e12;
+    g.dev_gflops      = 100;
+    g.row_pad         = 16;
+    CHECK(std::fabs(moe_split_finish(counts, 3, sh, g).device_us - (48.0 + 32 + 32) * row / (100 * 1e3)) < 1e-6);
+    g.row_pad = 1;
+    CHECK(std::fabs(moe_split_finish(counts, 3, sh, g).device_us - (40.0 + 30 + 20) * row / (100 * 1e3)) < 1e-6);
+    // Real worker counts: the CPU suffix is packed longest first onto the pool.
+    moe_split_rates c1      = r;
+    c1.cpu_gflops_worker    = 100;
+    const double one_worker = moe_split_finish(counts, 4, sh, c1).host_us;
+    c1.cpu_workers          = 4;
+    const double four       = moe_split_finish(counts, 4, sh, c1).host_us;
+    // Same inputs either way, so the difference is the packing alone: all four experts summed against the longest.
+    CHECK(std::fabs((one_worker - four) - (5 + 3 + 2 + 1 - 5) * row / (100 * 1e3)) < 1e-6);
+    // A shared copy queue is counted once: with free compute the layer ends when the queue has drained.
+    moe_split_rates q   = r;
+    q.shared_copy_queue = true;
+    q.prep_us           = 7;
+    q.scatter_us_row    = 0.25;
+    const auto sc       = moe_split_finish(counts, 4, sh, q);
+    CHECK(sc.finish_us >= sc.prep_us + sc.copy_queue_us);
+    CHECK(
+        std::fabs(sc.copy_queue_us - (12.0 * matrix / (10 * 1e3) + 4.0 * (2.0 * 2048 * 111 + 512.0 * 11) / (10 * 1e3) +
+                                      4.0 * 3072 * 11 / (10 * 1e3))) < 1e-6);
+    moe_split_rates split_q   = q;
+    split_q.shared_copy_queue = false;
+    CHECK(moe_split_finish(counts, 4, sh, split_q).finish_us <= sc.finish_us);
+}
+
+static void test_split_oracle_matches_the_python_mirror() {
+    using namespace ggml_sycl;
+    // docs/backend/data/qwen4-b70-split-oracle.py --golden prints these, from the same formulas written separately.
+    const std::vector<uint32_t> counts = { 40, 30, 20, 10, 5, 3, 2, 1 };
+    const double    want[] = { 6818.78, 4685.124, 2563.636, 2313.711814, 2784.810944, 3258.343674, 3733.093203 };
+    moe_split_shape sh;
+    sh.tokens = 111;
+    for (size_t k = 1; k < counts.size(); ++k) {
+        CHECK(std::fabs(moe_split_finish(counts, k, sh, split_rates()).finish_us - want[k - 1]) < 1e-3);
+    }
+}
+
+static void test_split_oracle_asymmetric_rates() {
+    using namespace ggml_sycl;
+    std::vector<uint32_t> counts;
+    CHECK(moe_split_route_counts(split_ids(512), 512, 8, 256, counts));
+    moe_split_shape sh;
+    sh.tokens              = 512;
+    // A cheap link and a slow CPU: the 67% boundary leaves too much on the host, so more experts should be staged.
+    moe_split_rates link   = split_rates();
+    link.h2d_gbps          = 200;
+    link.d2h_gbps          = 200;
+    link.cpu_gflops_worker = 2;
+    link.stage_hidden      = 0.9;
+    const auto more        = moe_split_oracle(counts, sh, link);
+    CHECK(more.reason == moe_split_reason::ORACLE);
+    CHECK(more.chosen > more.baseline && more.best_us < more.baseline_us);
+    // A slow link and a fast CPU: the 67% boundary stages too much, so fewer experts should be staged.
+    moe_split_rates cpu   = split_rates();
+    cpu.h2d_gbps          = 2;
+    cpu.d2h_gbps          = 20;
+    cpu.cpu_gflops_worker = 2000;
+    cpu.cpu_gbps_worker   = 500;
+    const auto fewer      = moe_split_oracle(counts, sh, cpu);
+    CHECK(fewer.reason == moe_split_reason::ORACLE);
+    CHECK(fewer.chosen < fewer.baseline && fewer.best_us < fewer.baseline_us);
+    // A required gain larger than the win keeps the 67% plan; the margin is strict.
+    const auto kept = moe_split_oracle(counts, sh, link, more.baseline_us - more.best_us + 1);
+    CHECK(kept.reason == moe_split_reason::BASELINE_KEPT && kept.chosen == kept.baseline && kept.best == more.best);
+    CHECK(moe_split_oracle(counts, sh, link, more.baseline_us - more.best_us).chosen == more.baseline);
+    CHECK(moe_split_oracle(counts, sh, link, more.baseline_us - more.best_us - 1e-6).chosen == more.best);
+}
+
+static void test_split_oracle_ties_prefer_the_plan() {
+    using namespace ggml_sycl;
+    std::vector<uint32_t> counts;
+    CHECK(moe_split_route_counts(split_ids(230), 230, 8, 256, counts));
+    moe_split_shape sh;
+    sh.tokens              = 230;
+    // A fixed device cost far above every other term makes every boundary cost the same.
+    moe_split_rates flat   = split_rates();
+    flat.dev_fixed_us      = 1e30;
+    flat.shared_copy_queue = false;
+    flat.return_hidden     = 1;
+    flat.scatter_us_row    = 0;
+    const auto res         = moe_split_oracle(counts, sh, flat);
+    for (const double t : res.finish_us) {
+        CHECK(t == res.finish_us.front());
+    }
+    CHECK(res.reason == moe_split_reason::BASELINE_KEPT && res.chosen == res.baseline && res.best == res.baseline);
+    // Uniform counts: every boundary ties again, and the 67% prefix of 16 equal experts is 11.
+    std::vector<uint32_t> uniform(16, 8);  // 128 rows over 16 experts, 67% prefix = 11 experts
+    moe_split_shape       us;
+    us.tokens         = 16;
+    const auto flat_u = moe_split_oracle(uniform, us, flat);
+    CHECK(flat_u.baseline == 11 && flat_u.chosen == 11 && flat_u.best == 11);
+}
+
 int main() {
+    test_split_oracle_inputs();
+    test_split_oracle_unknown_and_malformed();
+    test_split_oracle_terms();
+    test_split_oracle_matches_the_python_mirror();
+    test_split_oracle_asymmetric_rates();
+    test_split_oracle_ties_prefer_the_plan();
     test_hybrid_tail();
     test_hybrid_layer();
     test_graph_split_claims();
