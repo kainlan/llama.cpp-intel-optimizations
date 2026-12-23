@@ -17,11 +17,24 @@
 //   chunks             onednn_fa_plan_row_chunks (fattn-onednn-chunk.hpp), budget = Graph scratch direct cap / 2
 //                      (fattn-onednn.cpp:1222); printed per shape. Production makes one call when it prints 1.
 //
+// Usage: mask-probe [--all]. The default run covers the proven shape only (global, start 0, n_kv 512) and takes
+// well under a minute; --all adds starts 528, 1040 and local 4096 (declined shapes, kept as the record).
+//
 // Arms per shape, all against the same data:
 //   full      one call, 512 rows, every K column                   (the reference)
 //   split-T   512/T calls of T rows, every K column                (isolates the cost of splitting)
 //   bound-T   512/T calls of T rows, K columns [lo, hi) per tile   (the candidate; lo/hi 64-aligned,
 //                                                                  from positions only, as check-mask)
+//   bound-T-a128  the same with the K end rounded up to 128 (start 0 only; equal to bound-T for T >= 128)
+//   split-mixN / bound-mixN  unequal tiles, e.g. 256+128+64+64 (start 0 only)
+// Start 0 also reports, per arm, the Graph scratch one call asks for: the hypothesis for why splitting alone
+// helps is that a 512-row call asks for 48 MiB, far past the cache, while a 128-row call asks for 12 MiB and a
+// 32-row call for 3 MiB, so the score tile stays resident and oneDNN may also pick a different work-group
+// size. The run shows the time trend against scratch, not the cause; the cause stays a hypothesis.
+//
+// Operand sets (start 0, exactness only, every arm against `full`): uniform [-1, 1], large (Q and K x16, V x1000),
+// onehot (Q = 30 x the row's own key, so softmax rows are near one-hot), repeat (8 distinct keys and values
+// repeated), zeros (Q and K zero: uniform softmax) and allzero (every operand zero). Timing uses `uniform`.
 //   stage-52  52 layers, each copies the mask from host-pinned memory into one device slot, then runs SDPA
 //             (production today: one copy per layer, alloc_kind 3, 22 us measured)
 //   stage-2   the same 52 layers, two copies (one per distinct mask) before the first layer, then SDPA only
@@ -31,6 +44,7 @@
 // arm-run, rotated arm order over ROUNDS rounds (each arm meets every position equally). Runs on a GPU: the lead
 // runs it, nothing here selects a device.
 #include "../../../../ggml/src/ggml-sycl/fattn-onednn-chunk.hpp"
+#include "mask-tile.hpp"
 
 #include <sycl/sycl.hpp>
 #include <oneapi/dnnl/dnnl_graph.hpp>
@@ -42,6 +56,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -178,7 +193,7 @@ mask_model make_cols(int q0, bool swa) {
 }
 
 // Tile interval from positions only (check-mask.cpp tile_interval, align 64).
-void tile_range(const mask_model & M, int q0, int t0, int t1, bool swa, int & lo, int & hi) {
+void tile_range(const mask_model & M, int q0, int t0, int t1, bool swa, int align, int & lo, int & hi) {
     int n_valid = 0;
     while (n_valid < M.n_kv && M.col_pos[n_valid] >= 0) {
         ++n_valid;
@@ -187,8 +202,8 @@ void tile_range(const mask_model & M, int q0, int t0, int t1, bool swa, int & lo
     const int plo  = swa ? qmin - N_SWA + 1 : 0;
     const int c_lo = (int) (std::lower_bound(M.col_pos.begin(), M.col_pos.begin() + n_valid, plo) - M.col_pos.begin());
     const int c_hi = (int) (std::upper_bound(M.col_pos.begin(), M.col_pos.begin() + n_valid, qmax) - M.col_pos.begin());
-    lo             = c_lo / 64 * 64;
-    hi             = std::min(M.n_kv, pad_up(c_hi, 64));
+    lo             = c_lo / align * align;
+    hi             = std::min(M.n_kv, pad_up(c_hi, align));
 }
 
 uint16_t f2h(float f) {
@@ -197,12 +212,28 @@ uint16_t f2h(float f) {
 
 struct arm {
     std::string         name;
-    int                 tile;   // rows per call (NQ for full)
+    std::vector<int>    tiles;  // rows of each call, in order (sums to NQ)
     bool                bound;
+    int                 align = 64;  // K end granularity of a bounded tile
     std::vector<double> t_us;   // per round, per layer
-    int64_t             diff     = -1;
+    int64_t             diff     = -1;  // max over the operand sets
+    std::string         diffs;          // per set, for the printout
     bool                guard_ok = true;
+    double              scratch_mib = 0;  // largest Graph scratch request of one call
 };
+
+arm make_arm(const std::string & name, std::vector<int> tiles, bool bound, int align = 64) {
+    arm a;
+    a.name  = name;
+    a.tiles = std::move(tiles);
+    a.bound = bound;
+    a.align = align;
+    return a;
+}
+
+std::vector<int> equal_tiles(int t) {
+    return std::vector<int>(NQ / t, t);
+}
 
 double median(std::vector<double> v) {
     std::sort(v.begin(), v.end());
@@ -211,17 +242,28 @@ double median(std::vector<double> v) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    bool all = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--all")) {
+            all = true;
+        } else {
+            std::fprintf(stderr, "usage: %s [--all]\n", argv[0]);
+            return 2;
+        }
+    }
     sycl::queue q{ sycl::gpu_selector_v, sycl::property_list{ sycl::property::queue::in_order() } };
     std::printf("device: %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
     auto alloc = sycl_interop::make_allocator(dnn_malloc, dnn_free);
     auto eng   = sycl_interop::make_engine_with_allocator(q.get_device(), q.get_context(), alloc);
     auto strm  = dnnl::sycl_interop::make_stream(eng, q);
 
-    const shape shapes[] = { { "global start 0", 0, false },
-                             { "global start 528", 528, false },
-                             { "global start 1040", 1040, false },
-                             { "local  start 4096", 4096, true } };
+    std::vector<shape> shapes = { { "global start 0", 0, false } };
+    if (all) {
+        shapes.push_back({ "global start 528", 528, false });
+        shapes.push_back({ "global start 1040", 1040, false });
+        shapes.push_back({ "local  start 4096", 4096, true });
+    }
 
     // Q/K/V data shared by every shape. K and V are laid out like the cache: [position][KV head][D].
     std::vector<uint16_t> hq((size_t) HQ * NQ * D), hk((size_t) KV_CAP * KV_STRIDE), hv((size_t) KV_CAP * KV_STRIDE);
@@ -249,10 +291,47 @@ int main() {
     // Divisor exactly as the backend forms it: 1 / key.scale with key.scale = 1 / sqrtf(D), narrowed to f16.
     const float kq_scale = 1.0f / sqrtf(float(D));
     *hs                  = sycl::half(1.0f / kq_scale);
-    q.memcpy(dq, hq.data(), hq.size() * 2);
-    q.memcpy(dk, hk.data(), hk.size() * 2);
-    q.memcpy(dv, hv.data(), hv.size() * 2);
-    q.wait();
+    // Operand sets: derived from the uniform base data above. `onehot` needs the shape's first cached position.
+    const char * const set_names[] = { "uniform", "large", "onehot", "repeat", "zeros", "allzero" };
+    auto upload_set = [&](int set, const mask_model & M, int q0) {
+        std::vector<uint16_t> uq = hq, uk = hk, uv = hv;
+        auto scale = [&](std::vector<uint16_t> & v, float f) {
+            for (auto & x : v) {
+                x = f2h(f * (float) sycl::bit_cast<sycl::half>(x));
+            }
+        };
+        if (set == 1) {
+            scale(uq, 16.0f);
+            scale(uk, 16.0f);
+            scale(uv, 1000.0f);
+        } else if (set == 2) {
+            for (int h = 0; h < HQ; ++h) {
+                for (int i = 0; i < NQ; ++i) {
+                    const int col = std::min(std::max(q0 + i - M.lo_pos, 0), KV_CAP - 1);
+                    for (int d = 0; d < D; ++d) {
+                        const float kv = (float) sycl::bit_cast<sycl::half>(hk[(size_t) col * KV_STRIDE + (h / NREP) * D + d]);
+                        uq[((size_t) h * NQ + i) * D + d] = f2h(30.0f * kv);
+                    }
+                }
+            }
+        } else if (set == 3) {
+            for (int c = 8; c < KV_CAP; ++c) {
+                std::memcpy(&uk[(size_t) c * KV_STRIDE], &hk[(size_t) (c % 8) * KV_STRIDE], KV_STRIDE * 2);
+                std::memcpy(&uv[(size_t) c * KV_STRIDE], &hv[(size_t) (c % 8) * KV_STRIDE], KV_STRIDE * 2);
+            }
+        } else if (set == 4 || set == 5) {
+            std::fill(uq.begin(), uq.end(), 0);
+            std::fill(uk.begin(), uk.end(), 0);
+            if (set == 5) {
+                std::fill(uv.begin(), uv.end(), 0);
+            }
+        }
+        q.memcpy(dq, uq.data(), uq.size() * 2);
+        q.memcpy(dk, uk.data(), uk.size() * 2);
+        q.memcpy(dv, uv.data(), uv.size() * 2);
+        q.wait();
+    };
+    const int n_sets = (int) (sizeof(set_names) / sizeof(set_names[0]));
 
     constexpr size_t GUARD  = 8192;
     const size_t     out_n  = (size_t) HQ * NQ * D;
@@ -289,12 +368,30 @@ int main() {
         q.memcpy(dm, hm.data(), hm.size() * 2).wait();
 
         std::vector<arm> arms;
-        arms.push_back({ "full", NQ, false, {}, -1, true });
-        for (int t : { 128, 256 }) {
-            arms.push_back({ "split-" + std::to_string(t), t, false, {}, -1, true });
-        }
-        for (int t : { 128, 256 }) {
-            arms.push_back({ "bound-" + std::to_string(t), t, true, {}, -1, true });
+        arms.push_back(make_arm("full", { NQ }, false));
+        if (sh.q0 == 0 && !sh.swa) {
+            // The proven shape: controls (full, split-128, bound-128) plus smaller tiles, K alignment 64 and 128,
+            // and unequal tiles.
+            for (int t : { 128, 64, 32 }) {
+                arms.push_back(make_arm("split-" + std::to_string(t), equal_tiles(t), false));
+            }
+            for (int t : { 256, 128, 64, 32 }) {
+                arms.push_back(make_arm("bound-" + std::to_string(t), equal_tiles(t), true, 64));
+            }
+            for (int t : { 64, 32 }) {
+                arms.push_back(make_arm("bound-" + std::to_string(t) + "-a128", equal_tiles(t), true, 128));
+            }
+            arms.push_back(make_arm("split-mix1", { 256, 128, 64, 64 }, false));
+            arms.push_back(make_arm("bound-mix1", { 256, 128, 64, 64 }, true, 64));
+            arms.push_back(make_arm("bound-mix2", { 64, 64, 128, 256 }, true, 64));
+            arms.push_back(make_arm("bound-mix3", { 128, 128, 64, 64, 64, 64 }, true, 64));
+        } else {
+            for (int t : { 128, 256 }) {
+                arms.push_back(make_arm("split-" + std::to_string(t), equal_tiles(t), false));
+            }
+            for (int t : { 128, 256 }) {
+                arms.push_back(make_arm("bound-" + std::to_string(t), equal_tiles(t), true, 64));
+            }
         }
 
         std::map<std::pair<int, int>, plan> plans;
@@ -309,12 +406,20 @@ int main() {
 
         // One pass of an arm over the 512 rows, reading the mask at `mask`.
         auto run_arm = [&](const arm & a, const sycl::half * mask) {
-            for (int t0 = 0; t0 < NQ; t0 += a.tile) {
+            int t0 = 0;
+            for (const int tile : a.tiles) {
                 int lo = 0, hi = M.n_kv;
                 if (a.bound) {
-                    tile_range(M, sh.q0, t0, t0 + a.tile, sh.swa, lo, hi);
+                    tile_range(M, sh.q0, t0, t0 + tile, sh.swa, a.align, lo, hi);
+                    if (sh.q0 == 0 && !sh.swa && a.align == glimmer_mask::K_ALIGN) {
+                        // The backend hook (mask-tile.hpp) must pick the same K end as this probe on the proven shape.
+                        if (lo != 0 || hi != glimmer_mask::tile_k_end(t0 + tile, M.n_kv, glimmer_mask::K_ALIGN)) {
+                            std::printf("FATAL: hook K range differs from the probe's at tile %d t0 %d\n", tile, t0);
+                            std::exit(3);
+                        }
+                    }
                 }
-                plan &              pl = get(a.tile, hi - lo);
+                plan &              pl = get(tile, hi - lo);
                 dnnl::graph::tensor tq(pl.in[0], eng, (void *) (dq + (size_t) t0 * D));
                 dnnl::graph::tensor tk(pl.in[1], eng, (void *) (dk + (size_t) lo * KV_STRIDE));
                 dnnl::graph::tensor ts(pl.in[2], eng, (void *) hs);
@@ -325,6 +430,7 @@ int main() {
                 std::vector<dnnl::graph::tensor> ins  = { tq, tk, ts, tm, tv };
                 std::vector<sycl::event>         deps;
                 sycl_interop::execute(pl.cp, strm, ins, outs, deps);
+                t0 += tile;
             }
         };
 
@@ -347,23 +453,31 @@ int main() {
             }
             return ok;
         };
-        for (size_t ai = 0; ai < arms.size(); ++ai) {
-            arm & a = arms[ai];
-            fill_canary();
-            run_arm(a, dm);
-            read_out(got);
-            a.guard_ok = guard_ok(got);
-            if (ai == 0) {
-                std::copy(got.begin(), got.begin() + out_n, ref.begin());
-                a.diff = 0;
-            } else {
+        // Exactness of every arm against `full`, per operand set (uniform on the timed shapes, all six at start 0).
+        const int sets_here = (sh.q0 == 0 && !sh.swa) ? n_sets : 1;
+        for (int set = 0; set < sets_here; ++set) {
+            upload_set(set, M, sh.q0);
+            for (size_t ai = 0; ai < arms.size(); ++ai) {
+                arm & a = arms[ai];
+                fill_canary();
+                run_arm(a, dm);
+                read_out(got);
+                a.guard_ok = a.guard_ok && guard_ok(got);
                 int64_t d = 0;
-                for (size_t i = 0; i < out_n; ++i) {
-                    d += got[i] != ref[i];
+                if (ai == 0) {
+                    std::copy(got.begin(), got.begin() + out_n, ref.begin());
+                } else {
+                    for (size_t i = 0; i < out_n; ++i) {
+                        d += got[i] != ref[i];
+                    }
                 }
-                a.diff = d;
+                a.diff = std::max<int64_t>(a.diff, d);
+                if (ai > 0) {
+                    a.diffs += std::string(set ? " " : "") + set_names[set] + "=" + std::to_string((long long) d);
+                }
             }
         }
+        upload_set(0, M, sh.q0);
 
         // Warm every arm, then rotated timing.
         for (int w = 0; w < 2; ++w) {
@@ -394,11 +508,26 @@ int main() {
             if (a.name == "full") {
                 base = med;
             }
-            std::printf("    %-9s median %8.1f us/layer  min %8.1f  max %8.1f  vs full %+6.1f%%  differing outputs "
-                        "%lld  guard %s%s\n",
+            {
+                int t0 = 0;
+                for (const int tile : a.tiles) {
+                    int lo = 0, hi = M.n_kv;
+                    if (a.bound) {
+                        tile_range(M, sh.q0, t0, t0 + tile, sh.swa, a.align, lo, hi);
+                    }
+                    a.scratch_mib = std::max(a.scratch_mib, (double) ggml_sycl::onednn_fa_graph_scratch_bytes(
+                                                                HQ, tile, hi - lo, 2) / 1048576.0);
+                    t0 += tile;
+                }
+            }
+            std::printf("    %-14s median %8.1f us/layer  min %8.1f  max %8.1f  vs full %+6.1f%%  scratch/call %5.1f "
+                        "MiB  differing outputs %lld  guard %s%s\n",
                         a.name.c_str(), med, *std::min_element(a.t_us.begin(), a.t_us.end()),
-                        *std::max_element(a.t_us.begin(), a.t_us.end()), 100.0 * (med - base) / base,
+                        *std::max_element(a.t_us.begin(), a.t_us.end()), 100.0 * (med - base) / base, a.scratch_mib,
                         (long long) a.diff, a.guard_ok ? "ok" : "BROKEN", a.diff != 0 ? "  DECLINED (bits differ)" : "");
+            if (a.name != "full") {
+                std::printf("      per set: %s\n", a.diffs.c_str());
+            }
             if (!a.guard_ok) {
                 rc = 1;
             }
@@ -415,7 +544,7 @@ int main() {
             std::memcpy(hp[1], hm_g.data(), mask_bytes);  // global mask: layer 3 of each group of four
             sycl::half * slot[2] = { sycl::malloc_device<sycl::half>(hm_g.size(), q),
                                      sycl::malloc_device<sycl::half>(hm_g.size(), q) };
-            const arm    full_arm{ "full", NQ, false, {}, 0, true };
+            const arm    full_arm = make_arm("full", { NQ }, false);
             auto         layer_kind = [](int l) { return l % 4 == 3 ? 1 : 0; };
             auto         pass_52    = [&]() {
                 for (int l = 0; l < N_LAYERS; ++l) {

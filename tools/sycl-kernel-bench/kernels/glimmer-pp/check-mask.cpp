@@ -10,6 +10,8 @@
 //
 // The interval is derived from the column positions and the tile's query positions only; it never
 // reads the mask. The mask is used as the oracle.
+#include "mask-tile.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -368,6 +370,94 @@ int main() {
         interval iv = tile_interval(L.col_pos, L.q0, 0, 128, false, 64);
         CHECK(iv.proven && !covers(L, 0, 128, iv), "positions-only interval does not cover an arbitrary mask");
         std::printf("arbitrary mask: positions-only interval uncovered, so the consumer must verify the predicate\n");
+    }
+
+    // GLIMMER_FA_TILE hook (mask-tile.hpp): its predicate and tile ranges agree with the position-derived
+    // intervals for the proven shape (start 0, 512 rows, n_kv 512), and mutations are rejected or caught.
+    {
+        auto to_f16 = [](const layer_mask & L, size_t stride) {
+            std::vector<uint16_t> h((size_t) L.n_q * stride, 0);
+            for (int i = 0; i < L.n_q; ++i) {
+                for (int k = 0; k < L.n_kv; ++k) {
+                    h[(size_t) i * stride + k] = L.m[(size_t) i * L.n_kv + k] ? glimmer_mask::F16_NEG_INF : 0;
+                }
+            }
+            return h;
+        };
+        for (bool swa : { false, true }) {
+            const layer_mask L = build_mask(0, 512, swa);
+            CHECK(L.n_kv == glimmer_mask::PROVEN_N_KV, "proven shape has n_kv 512");
+            // a tile row stride wider than n_kv (padded rows) must work too
+            for (size_t stride : { (size_t) 512, (size_t) 768 }) {
+                const std::vector<uint16_t> h = to_f16(L, stride);
+                CHECK(glimmer_mask::mask_is_causal_start0(h.data(), stride), "predicate accepts the start-0 mask swa=%d",
+                      (int) swa);
+            }
+            for (int tile : { 32, 64, 128, 256 }) {
+                CHECK(glimmer_mask::tile_supported(tile), "tile %d supported", tile);
+                for (int t0 = 0; t0 < 512; t0 += tile) {
+                    const interval iv = tile_interval(L.col_pos, L.q0, t0, t0 + tile, swa, glimmer_mask::K_ALIGN);
+                    const int      ke = glimmer_mask::tile_k_end(t0 + tile, L.n_kv, glimmer_mask::K_ALIGN);
+                    CHECK(iv.proven && iv.lo == 0 && iv.hi == ke, "hook range [0,%d) vs interval [%d,%d) tile %d t0 %d",
+                          ke, iv.lo, iv.hi, tile, t0);
+                    interval hook;
+                    hook.proven = true;
+                    hook.lo     = 0;
+                    hook.hi     = ke;
+                    CHECK(covers(L, t0, t0 + tile, hook), "hook range covers the mask tile %d t0 %d", tile, t0);
+                    interval a = hook;
+                    a.hi -= 1;  // one column short of the last permitted column when ke == t0 + tile
+                    if (ke == t0 + tile) {
+                        CHECK(!covers(L, t0, t0 + tile, a), "mutation: hook range one short must be caught");
+                    }
+                }
+            }
+        }
+        CHECK(!glimmer_mask::tile_supported(0) && !glimmer_mask::tile_supported(48) &&
+                  !glimmer_mask::tile_supported(512) && !glimmer_mask::tile_supported(16),
+              "unsupported tile sizes are declined");
+        // Mutations of the mask: every one must be rejected by the predicate.
+        const layer_mask      L0 = build_mask(0, 512, false);
+        const std::vector<uint16_t> good = to_f16(L0, 512);
+        int                   rejected = 0, mutants = 0;
+        const int             cells[][2] = { { 0, 0 }, { 0, 1 }, { 5, 5 }, { 5, 6 }, { 5, 4 }, { 255, 256 }, { 256, 255 },
+                                             { 511, 511 }, { 510, 511 }, { 511, 0 }, { 0, 511 } };
+        for (const auto & c : cells) {
+            for (uint16_t bad : { (uint16_t) 0x8000, (uint16_t) 0xFC01, (uint16_t) 0x7C00, (uint16_t) 0xBC00 }) {
+                std::vector<uint16_t> h = good;
+                if (h[(size_t) c[0] * 512 + c[1]] == bad) {
+                    continue;
+                }
+                h[(size_t) c[0] * 512 + c[1]] = bad;
+                ++mutants;
+                rejected += !glimmer_mask::mask_is_causal_start0(h.data(), 512);
+            }
+            std::vector<uint16_t> h = good;  // flip masked <-> allowed
+            h[(size_t) c[0] * 512 + c[1]] = h[(size_t) c[0] * 512 + c[1]] ? 0 : glimmer_mask::F16_NEG_INF;
+            ++mutants;
+            rejected += !glimmer_mask::mask_is_causal_start0(h.data(), 512);
+        }
+        CHECK(rejected == mutants, "predicate rejected %d of %d mutated masks", rejected, mutants);
+        // Other masks the hook must decline: a later start (shifted causal edge), all-allowed, a random mask,
+        // a window (swa-like) mask, a short row stride, a null mask.
+        {
+            const layer_mask L1 = build_mask(528, 512, false);
+            const std::vector<uint16_t> h1 = to_f16(L1, (size_t) L1.n_kv);
+            CHECK(!glimmer_mask::mask_is_causal_start0(h1.data(), (size_t) L1.n_kv), "start 528 is declined");
+            std::vector<uint16_t> allow(512 * 512, 0);
+            CHECK(!glimmer_mask::mask_is_causal_start0(allow.data(), 512), "all-allowed mask is declined");
+            std::vector<uint16_t> win = good;
+            for (int i = 100; i < 512; ++i) {
+                for (int k = 0; k < i - 99; ++k) {
+                    win[(size_t) i * 512 + k] = glimmer_mask::F16_NEG_INF;  // lower window bound
+                }
+            }
+            CHECK(!glimmer_mask::mask_is_causal_start0(win.data(), 512), "windowed mask is declined");
+            CHECK(!glimmer_mask::mask_is_causal_start0(good.data(), 511), "row stride below n_kv is declined");
+            CHECK(!glimmer_mask::mask_is_causal_start0(nullptr, 512), "null mask is declined");
+        }
+        std::printf("hook predicate and tile ranges agree with the position intervals; %d mutated masks rejected\n",
+                    rejected);
     }
 
     if (g_fail) {
