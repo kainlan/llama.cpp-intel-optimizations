@@ -1,8 +1,9 @@
 """Offline only: partition the archived ple-replay trace and bound each Q4R candidate.
 
 Pass the q4r-ple-8d264ae8b0/ple-replay directory. Every figure comes from that one traced process.
-A ceiling is the wall during which the named activity ran. It assumes the work becomes free and nothing
-replaces it, so ceilings overlap and must never be added or read as predicted gains.
+A ceiling is the wall during which the named activity could have run. It assumes the work becomes free
+and nothing replaces it, so ceilings overlap and must never be added or read as predicted gains. Where the
+trace leaves part of an activity unstamped, the ceiling is the wall of the layers that contain it.
 """
 
 import argparse
@@ -23,7 +24,6 @@ PINS = {
 }
 PHASES = {'prompt': 4, 'decode': 127}
 MAIN = ('SYCL0 inputs', 'SYCL0 compute', 'CPU inputs', 'CPU compute', 'between splits', 'between graphs')
-RESIDENT = {'moe.pp.dequant', 'moe.pp.gemm'}
 
 
 def pinned(root, name):
@@ -134,6 +134,39 @@ def device_events(events, graphs):
     return out, failed, submits, blocks, (min(offset.values()), max(offset.values()))
 
 
+def recorded_waits(transfers):
+    """Every recorded wait, including the logits readback that the scheduler charges to no split."""
+    rows = [w for g in transfers['graphs'] for s in g['splits'] for w in s['waits']]
+    rows += transfers['outside_split_waits']
+    return [(w['begin_ns'], w['end_ns'], w['site']) for w in rows]
+
+
+def layer_regions(log, graphs):
+    """Prompt regions between ID refreshes: before layer 0, layers 0-24, 25, and 26 to the last crossing.
+
+    The refresh ends once per layer and micro-batch, ahead of that layer's gate projection. The last
+    region ends with split 90, the final SYCL split before layer 39's attention.
+    """
+    gates = [(int(m[2]), int(m[1])) for m in re.finditer(
+        r'\[Q4R-IDS\][^\n]*consumer=blk\.(\d+)\.ffn_gate_exps\.weight mode=refresh [^\n]*end_ns=(\d+)', log)]
+    out = defaultdict(list)
+    for g in (g for g in graphs if g['phase'] == 'prompt'):
+        lo = g['splits'][0]['begin_ns']
+        hi = next(s['end_ns'] for s in g['splits'] if s['split'] == 90)
+        own = [x for x in gates if lo <= x[0] <= hi]
+        if [layer for _, layer in own] != list(range(39)):
+            raise ValueError('prompt ID refreshes do not cover layers 0-38 once each')
+        t = [x[0] for x in own]
+        for name, a, b in (('before layer 0 experts', lo, t[0]), ('layers 0-24, resident experts', t[0], t[25]),
+                           ('layer 25, mixed experts', t[25], t[26]), ('layers 26-38, host experts', t[26], hi)):
+            out[name].append((a, b))
+    return out
+
+
+def within(spans, bounds):
+    return [x for lo, hi in bounds for x in clip(spans, lo, hi)]
+
+
 def expert_jobs(log):
     base, out = {}, []
     for line in log.splitlines():
@@ -204,7 +237,8 @@ def layer_plan(log):
 
 def report(root):
     log = pinned(root, 'stderr').decode(errors='replace')
-    graphs = json.loads(pinned(root, 'transfers.json'))['graphs']
+    transfers = json.loads(pinned(root, 'transfers.json'))
+    graphs = transfers['graphs']
     events = json.loads(pinned(root, 'raw.json'))['raw_events']
     phase = windows(graphs)
     state = main_thread(graphs)
@@ -214,7 +248,7 @@ def report(root):
             for _, _, e in device if e['category'] == 'moe.pp.staged_dot']
     jobs = label_suffix(expert_jobs(log), order, dots)
     cpu_kv = host_attention(graphs)
-    waits = [(w['begin_ns'], w['end_ns'], w['site']) for g in graphs for s in g['splits'] for w in s['waits']]
+    waits = recorded_waits(transfers)
     busy = {
         'wait': [w[:2] for w in waits] + blocks,
         'submit': submits,
@@ -228,6 +262,7 @@ def report(root):
     before = phase['prompt'][0] / 1e6 - manifest['prefill_steady_us'] / 1e3
     print(f'cold startup {manifest["startup_us"] / 1e6:.3f} s; peak VRAM {peak[2]} MiB, host backing {peak[1]} KiB')
     print(f'before the first prompt split {before:.3f} ms, outside every row below')
+    print(f'between the phases {(phase["decode"][0] - phase["prompt"][1]) / 1e6:.3f} ms, also outside every row')
     steps = [(g['splits'][-1]['end_ns'] - g['splits'][0]['begin_ns']) / 1e6 for g in graphs if g['phase'] == 'decode']
     print(f'decode graph wall ms: first two {steps[0]:.1f}, {steps[1]:.1f}; median of the rest {median(steps[2:]):.1f}')
     print(f'host-to-device clock offset spread across graphs: {(offsets[1] - offsets[0]) / 1e3:.0f} us')
@@ -267,23 +302,31 @@ def report(root):
             top[c] = kernels(name, c)
         print('  device unions: ' + ', '.join(f'{c}={v:.1f}' for c, v in top.most_common(8)))
         splits = state['SYCL0 inputs'] + state['CPU inputs']
-        host = [('K attention on device', ms(splits + state['CPU compute'], name)),
+        compute = state['SYCL0 compute']
+        island = splits + state['CPU compute'] + state['between splits']
+        rows = [('K CPU splits, split inputs, split gaps', ms(island, name)),
                 ('C split inputs', ms(splits, name)),
-                ('H6/other between graphs', ms(state['between graphs'], name)),
-                ('G2 resident prompt kernels', kernels(name, *RESIDENT)),
-                ('G2 all labelled kernels', ms(busy['device'], name))]
+                ('between graphs', ms(state['between graphs'], name)),
+                ('R expert-ID snapshot waits', site(name, 'ggml-sycl.cpp:77207'))]
         if name == 'prompt':
-            hybrid = [d[:2] for d in device if d[2]['category'] == 'moe.pp.staged_dot'] + busy['expert'] + blocks
-            host += [('H host-expert compute, staged dots, joins', ms(hybrid, name)),
-                     ('R id snapshot waits', site(name, 'ggml-sycl.cpp:77207'))]
+            regions = layer_regions(log, graphs)
+            rows += [(f'SYCL compute, {k}', ms(within(compute, v), name)) for k, v in regions.items()]
         else:
             own = sum(v for (s, on), v in cells.items() if s == 'SYCL0 compute' and 'wait' not in on)
-            host += [('D SYCL dispatch outside recorded waits', own / 1e6),
-                     ('host expert jobs', ms(busy['expert'], name)),
-                     ('R id snapshot waits', site(name, 'ggml-sycl.cpp:77207'))]
+            rows.append(('D SYCL compute outside recorded waits', own / 1e6))
         print('  ceilings, overlapping, not gains:')
-        for label, v in sorted(host, key=lambda x: -x[1]):
+        for label, v in sorted(rows, key=lambda x: -x[1]):
             print(f'    {label:44} {v:8.1f} ms {100 * v / wall:5.1f}%')
+        stage = [d[:2] for d in device if d[2]['category'] in ('moe.pp.staged_dot', 'moe.pp.stage')]
+        stage += [(e['host_submit_begin_us'] * 1000, e['host_submit_end_us'] * 1000)
+                  for e in events if e['category'] == 'moe.pp.stage']
+        parts = {'host expert jobs': ms(busy['expert'], name),
+                 'jobs, staged dots, stage kernels and submissions, joins': ms(busy['expert'] + stage + blocks, name),
+                 'resident dequant': kernels(name, 'moe.pp.dequant'),
+                 'resident decode id-GEMV': ms([d[:2] for d in device if '.id_soa_' in d[2]['name']], name),
+                 'only an expert job recorded': sum(v for (_, on), v in cells.items() if on == {'expert'}) / 1e6,
+                 'waits between graphs': ms(within(busy['wait'], state['between graphs']), name)}
+        print('  recorded parts, lower bounds: ' + ', '.join(f'{k}={v:.1f}' for k, v in parts.items()))
 
     # Split 10k covers the MoE blocks from one host-attention layer up to the next.
     print('\nSYCL compute by attention segment, ms (prompt, decode):')

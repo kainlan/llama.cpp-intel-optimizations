@@ -616,6 +616,15 @@ def test_baseline_refuses_missing_phase_and_reordered_intervals() -> None:
     graphs[5]["splits"][0]["begin_ns"] -= 200
     with pytest.raises(ValueError, match="overlap or run backwards"):
         windows(graphs)
+    graphs = baseline_graphs()
+    graphs[5]["splits"][1]["compute_ns"] = graphs[5]["splits"][1]["end_ns"] + 1
+    with pytest.raises(ValueError, match="overlap or run backwards"):
+        windows(graphs)
+    graphs = baseline_graphs()
+    for i, g in enumerate(graphs):
+        g["phase"] = "decode" if i < 127 else "prompt"
+    with pytest.raises(ValueError, match="missing or incomplete phase"):
+        windows(graphs)
 
 
 def test_baseline_refuses_another_archive() -> None:
@@ -628,6 +637,7 @@ def test_baseline_refuses_another_archive() -> None:
 
 def test_baseline_partition_counts_overlap_once() -> None:
     state = BASELINE["main_thread"](baseline_graphs())
+    assert (900, 1000) in state["between graphs"] and (3900, 4000) not in state["between graphs"]
     busy = {"wait": [(420, 450), (430, 460)], "device": [(440, 1100)], "expert": [], "submit": []}
     cells = BASELINE["partition"](state, busy, 0, 3900)
     assert sum(cells.values()) == 3900
@@ -638,9 +648,74 @@ def test_baseline_partition_counts_overlap_once() -> None:
     assert cells["CPU inputs", frozenset({"device"})] == 100
     assert BASELINE["union"]([(0, 10), (5, 7), (8, 12), (20, 21)]) == 13
     # A hole in the main-thread states is refused, not reported as idle.
-    state["between splits"].pop(0)
+    gap = state["between splits"].pop(0)
     with pytest.raises(ValueError, match="exactly once"):
         BASELINE["partition"](state, busy, 0, 3900)
+    state["between splits"] += [gap, gap]
+    assert sum(BASELINE["partition"](state, busy, 0, 3900).values()) == 3900
+    state["CPU compute"].append(gap)
+    with pytest.raises(ValueError, match="exactly once"):
+        BASELINE["partition"](state, busy, 0, 3900)
+
+
+def test_baseline_counts_waits_outside_every_split() -> None:
+    def wait(a: int, b: int) -> dict[str, Any]:
+        return {"begin_ns": a, "end_ns": b, "site": "x"}
+
+    graphs = [{"splits": [{"waits": [wait(1, 2)]}, {"waits": []}]}]
+    waits = BASELINE["recorded_waits"]({"graphs": graphs, "outside_split_waits": [wait(5, 9)]})
+    assert waits == [(1, 2, "x"), (5, 9, "x")]
+
+
+def test_baseline_maps_device_stamps_per_graph() -> None:
+    def event(us: int, start: int, status: str = "ok", kind: str = "compute", name: str = "k") -> dict[str, Any]:
+        return {"host_submit_begin_us": us, "host_submit_end_us": us + 1, "queue_kind": kind, "name": name,
+                "timestamp_status": status, "device_start_ns": start, "device_end_ns": start + 500}
+
+    graphs = [{"phase": "prompt", "splits": [{"begin_ns": 10000}]}, {"phase": "decode", "splits": [{"begin_ns": 90000}]}]
+    events = [event(1, 1), event(10, 1010000), event(20, 1020700), event(95, 1096000), event(96, 0, "query_failed"),
+              event(97, 0, "host_span_only", "host", "moe.pp.island.scatter_wait"),
+              event(98, 0, "host_span_only", "host", "moe.pp.island.setup"),
+              event(99, 0, "host_span_only", "host", "other_wait")]
+    device, failed, submits, blocks, offsets = BASELINE["device_events"](events, graphs)
+    assert [d[:2] for d in device] == [(10000, 10500), (20700, 21200), (95000, 95500)]
+    assert offsets == (1000000, 1001000) and dict(failed) == {("decode", "compute"): 1}
+    assert len(submits) == 4 and blocks == [(97000, 98000)]
+
+
+def test_baseline_reads_the_log_records() -> None:
+    job = "[CPU-EXPERT-POOL-JOB] token={} job=0 layer={} submit=2us compute_start=5us compute_end=9us"
+    log = "\n".join([job.format(1, 26) + " host_submit_ns=12000", job.format(1, -1)])
+    assert BASELINE["expert_jobs"](log) == [(15000, 19000, 26), (15000, 19000, -1)]
+
+    lines = []
+    for _ in range(2):
+        for role in ("gate", "up", "down"):
+            lines += [f"[SYCL-Q4R-PLAN] expert layer={i} role={role} index=0 resident={int(i < 26)}" for i in range(40)]
+    warmup = [f"[MOE-EXEC-TRACE] dev 0 layer {i}: cpu (p=0.06)" for i in (25, 26)]
+    prompt = ["[MOE-EXEC-TRACE] dev 0 layer 25: cpu (p=1.00)", "[MOE-EXEC-TRACE] dev 0 layer 26: ring (p=1.00)"]
+    resident, order, arms = BASELINE["layer_plan"]("\n".join(lines + warmup + prompt))
+    assert sum(resident.values()) == 26 and order == [26]
+    assert dict(arms[25]) == {"cpu": 1} and dict(arms[26]) == {"ring": 1}
+    with pytest.raises(ValueError, match="incomplete placement"):
+        BASELINE["layer_plan"]("\n".join(lines[1:] + warmup + prompt))
+
+    split = {"backend": "CPU", "edges": [{"consumer": "cache_k_l7_(view)"}, {"consumer": "node_1"}]}
+    assert BASELINE["host_attention"]([{"splits": [split]}]) == {7}
+    with pytest.raises(ValueError, match="outside the CPU"):
+        BASELINE["host_attention"]([{"splits": [split, dict(split, backend="SYCL0")]}])
+
+
+def test_baseline_layer_regions_need_every_refresh_once() -> None:
+    row = "[Q4R-IDS] layer={0} consumer=blk.{0}.ffn_gate_exps.weight mode=refresh bytes=1 begin_ns=1 end_ns={1}"
+    lines = [row.format(0, 5)] + [row.format(i, 1000 + i) for i in range(39)]
+    splits = [{"split": 0, "begin_ns": 900, "end_ns": 950}, {"split": 90, "begin_ns": 960, "end_ns": 2000}]
+    graphs = [{"phase": "prompt", "splits": splits}, {"phase": "decode", "splits": []}]
+    regions = BASELINE["layer_regions"]("\n".join(lines), graphs)
+    assert list(regions.values()) == [[(900, 1000)], [(1000, 1025)], [(1025, 1026)], [(1026, 2000)]]
+    assert BASELINE["within"]([(990, 1010), (1030, 1040)], [(1000, 1025), (1026, 2000)]) == [(1000, 1010), (1030, 1040)]
+    with pytest.raises(ValueError, match="once each"):
+        BASELINE["layer_regions"]("\n".join(lines[:-1]), graphs)
 
 
 def test_baseline_suffix_jobs_must_match_their_layer_batch() -> None:
@@ -655,6 +730,9 @@ def test_baseline_suffix_jobs_must_match_their_layer_batch() -> None:
     late = jobs[:2] + [(505, 510, -1)] + jobs[3:]
     with pytest.raises(ValueError, match="outside its layer-batch"):
         label(late, [26, 27], dots)
+    early = [(80, 85, -1), (86, 87, -1), (90, 95, -1)] + jobs[3:]
+    with pytest.raises(ValueError, match="outside its layer-batch"):
+        label(early, [26, 27], dots)
 
 
 if __name__ == "__main__":

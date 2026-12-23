@@ -508,8 +508,9 @@ no proof for the cropped layer 39). The plain `cc46f6db33` rates above come from
 inflated by an unknown amount. Use the ranking to choose the next experiment, not to predict a speedup.
 
 Cold startup 104.068 s. Peak sampled VRAM 30,694 MiB, host backing 27,554,300 KiB. The prompt spans
-5,157.7 ms from its first split to its last, after 183.7 ms that no scheduler record covers. The 127
-decode graphs span 7,424.4 ms; the first two took 304.0 and 149.7 ms, the median of the rest is 51.5 ms.
+5,157.7 ms from its first split to its last. The table leaves out 183.7 ms before it and 59.7 ms between
+the phases. The 127 decode graphs span 7,424.4 ms; the first two took 304.0 and 149.7 ms, the median of
+the rest is 51.5 ms.
 
 | Submitting thread, disjoint, ms | Prompt | Decode |
 | --- | ---: | ---: |
@@ -519,44 +520,50 @@ decode graphs span 7,424.4 ms; the first two took 304.0 and 149.7 ms, the median
 | CPU split compute (attention and indexer) | 492.3 | 715.6 |
 | Split inputs, SYCL + CPU | 146.9 | 1,338.4 |
 | Between splits | 1.8 | 65.4 |
-| Between graphs | 365.9 | 445.7 |
+| Between graphs (decode: 119.0 is waiting, mostly for logits) | 365.9 | 445.7 |
 | **Wall** | **5,157.7** | **7,424.4** |
 
-Concurrently, labelled device kernels cover 2,207.8 ms of the prompt and 328.2 ms of decode, and host
-expert jobs 1,071.9 and 914.8 ms. **Unresolved:** for 1,990.0 ms of the prompt and 4,817.9 ms of decode
-the trace records no wait, submission, device kernel or expert job. That time includes the CPU splits
-and graph gaps above, plus unlabelled kernels and host work it cannot separate. All 4,959 staging copies
-and 1,626 decode events have no device stamp, so both device unions are lower bounds.
+Concurrently, host expert jobs ran for 1,071.9 ms of the prompt and 914.8 ms of decode, all of the latter
+inside SYCL split compute. Stamped device events cover 2,207.8 and 328.2 ms. **Those device figures are
+lower bounds:** 4,959 staging copies and 1,626 decode events have no stamp, a oneDNN event marks completion
+and not the primitive's whole service, and kernels in replayed graph segments (at least 5,018 replays) record
+nothing. **Unresolved:** for about 2.0 s of the prompt and 4.7 s of decode the trace records no wait,
+submission, device event or expert job. The clock join uses one offset per graph; the offsets drift by
+0.6 ms over the run, and a 20 us shift moves the decode figure by about 0.1 s.
 
-| Layers | Attention KV | Experts on device | Prompt executor | Decode experts |
+| Layers | KV attention | Experts on device | Prompt executor | Decode experts |
 | --- | --- | ---: | --- | --- |
-| 0–24 | Host, CPU at 3, 7, 11, 15, 19, 23 | 256 each | Device, resident | Device |
-| 25 | None (recurrent) | 204 | Device + CPU, 4 batches | Device + CPU |
-| 26–38 | Host, CPU at 27, 31, 35 | 0 | Staged prefix + CPU suffix, 52 batches | CPU |
-| 39 | Host, CPU | 0 | One row after the crop, CPU | CPU |
+| 0–24 | 3, 7, 11, 15, 19, 23 only: host KV, CPU | 256 each | Device, resident | Device |
+| 25 | None | 204 | Device + CPU, 4 batches | Device + CPU |
+| 26–38 | 27, 31, 35 only: host KV, CPU | 0 | Staged prefix + CPU suffix, 52 batches | CPU |
+| 39 | Host KV, CPU | 0 | One row after the crop, CPU | CPU |
 
-The placement log and the executor agree in every layer: 6,604 resident triplets, 5,268 MiB staged only
-in layers 26–38. PLE runs at layer 1 on the device; its 14,467,072 B of input are in the transfer census.
+The other layers are recurrent. The placement log and the executor agree: 6,604 resident triplets, and
+5,268 MiB staged only in layers 26–38. PLE runs at layer 1; its 14,467,072 B of input are in the
+transfer census.
 
-**Candidate ceilings.** Each is the wall during which that activity ran, as if it became free and nothing
-replaced it. They overlap. **Do not add them.**
+**Candidate ceilings.** Each is wall during which the activity could have run, as if it became free and
+nothing replaced it. **Do not add them.** Where stamps are missing, the ceiling is the SYCL split compute of
+the layers that contain the work, measured between ID refreshes. The three prompt layer groups are disjoint.
 
 | Candidate | Prompt, ms (share) | Decode, ms (share) | Next step |
 | --- | ---: | ---: | --- |
-| D1/D2 decode dispatch: SYCL split compute outside recorded waits | n/a | 4,810.6 (64.8%) | First for decode. D1 must count it without this tracing |
-| H1–H5 host experts: CPU jobs, staged dots, island joins | 1,443.3 (28.0%) | 914.8 (12.3%), out of scope for H | Proceed, prompt only |
-| G1/G2 resident dequant + GEMM | 1,113.9 (21.6%) | 0 | Proceed; dequant 793.7 against GEMM 320.3 |
-| K1/K2 all CPU splits and split inputs | 639.2 (12.4%) | 2,053.9 (27.7%) | Proceed to the bound. The prompt clears K1's 10% bar only before charging GPU attention and displaced experts |
-| C1/C2 split inputs, contained in K | 146.9 (2.8%) | 1,338.4 (18.0%) | Decode only |
+| D1/D2: SYCL split compute outside recorded waits | n/a | 4,810.6 (64.8%) | First for decode. Includes the expert jobs, so not dispatch alone. D1 must split it without this tracing |
+| G2: layers 0–24, resident experts | 1,932.2 (37.5%) | Not separable; stamped id-GEMV 220.2 | Batched dequant is the only priced stage, 774.5 in these layers. G1 left GEMM service unknown and admitted no kernel, so price GEMM first |
+| H1–H5: layers 26–38, host experts | 1,823.6 (35.4%) | Out of scope | Proceed. At least 1,504.2 of the prompt has jobs, staged dots, stage kernels and submissions or joins, layer 25 included |
+| Layer 25, mixed experts | 297.0 (5.8%) | Inside D | No unit owns it: 74 ms per batch, against 35 for a hybrid layer and 19 for a resident one |
+| K1/K2: CPU splits, split inputs and gaps | 641.0 (12.4%) | 2,119.3 (28.5%) | Proceed to the bound. The prompt clears K1's 10% bar only before charging GPU attention and displaced experts |
+| C1/C2: split inputs, contained in K | 146.9 (2.8%) | 1,338.4 (18.0%) | Decode only |
 | H6 and other work between graphs | 365.9 (7.1%) | 445.7 (6.0%) | Design only. PLE gathering is not separated from graph setup or output handling |
-| R2/R3 expert-ID snapshot waits | 293.3 (5.7%) | 0 | Offline proof first; small ceiling |
-| R4 ID reuse | Already one refresh per layer-batch | No recorded wait | Expect no change |
+| R2/R3: expert-ID snapshot waits | 293.3 (5.7%) | 0 recorded | Offline proof first; small ceiling |
+| R4: ID reuse | One refresh per layer-batch already | No recorded wait | Expect no change |
 
-- **Decode is not limited by labelled kernels.** Making all of them free removes at most 328.2 ms plus
-  the unstamped events. The submitting thread waited for only 488.8 ms in total, so faster kernels or
-  expert jobs alone cannot save more than that unless it also blocks somewhere the trace does not record.
-- **Host-resident experts double the dispatch cost of a layer.** SYCL split compute is 71.0 ms per layer
-  over layers 0–22 and 143.7 ms over 23–38 across the 127 steps.
+- **Decode waits are small; whether decode blocks is not settled.** The submitting thread recorded 607.8 ms
+  of waits. Work it never waits for cannot shorten the wall by becoming faster, but this trace cannot exclude
+  blocking inside long submissions (about 0.1 s end together with their own kernel) or behind the 593.1 ms
+  in which only an expert job was recorded. D1 has to settle that before any decode kernel work.
+- **Layers with host experts take twice as long in decode.** SYCL split compute is 71.0 ms per layer over
+  layers 0–22 and 153 ms over the all-host layers 27–38, across the 127 steps. That includes the expert jobs.
 - No candidate is a measured gain, and none changes a default.
 
 ## Reproduce offline
