@@ -867,19 +867,21 @@ static inline unsigned moe_stream_q8_pct_for(const moe_stream_q8_pct_list & list
     return list.pct[(static_cast<uint64_t>(layer < 0 ? 0 : layer) + batch) % list.pct.size()];
 }
 
-// Dense prompt-batch ordinal from the context's graph sequence: it moves when the sequence does, so a decode graph or
-// a skipped sequence number between two prompt batches does not skip a rotation step.
+// Dense prompt micro-batch ordinal, by the phase's own rule (moe_stream_ubatch_starts). A micro-batch spans several
+// graphs (one per scheduler split, ten on Qwen4), so the graph sequence alone would count splits.
 struct moe_stream_q8_batch_counter {
-    uint64_t last_seq = UINT64_MAX;
-    uint64_t ordinal  = 0;
+    bool     live       = false;
+    int      last_layer = -1;
+    uint64_t last_seq   = 0;
+    uint64_t ordinal    = 0;
 
-    uint64_t of(uint64_t graph_seq) {
-        if (last_seq == UINT64_MAX) {
-            last_seq = graph_seq;
-        } else if (graph_seq != last_seq) {
-            last_seq = graph_seq;
-            ++ordinal;
+    uint64_t of(int layer, uint64_t graph_seq) {
+        if (moe_stream_ubatch_starts(live, layer, last_layer, graph_seq, last_seq)) {
+            ordinal += live ? 1 : 0;
+            live = true;
         }
+        last_layer = layer;
+        last_seq   = graph_seq;
         return ordinal;
     }
 };

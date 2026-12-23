@@ -34,6 +34,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_set>
@@ -962,12 +963,31 @@ static void test_q8_split_pct_rotation() {
         }
         CHECK(moe_stream_q8_pct_for(list, 30, 4) == moe_stream_q8_pct_for(list, 30, 4));  // pure: gate, up, down agree
     }
-    ggml_sycl::moe_stream_q8_batch_counter c;
-    const uint64_t                         seqs[] = { 10, 10, 10, 12, 12, 40, 41 };
-    const uint64_t                         want[] = { 0, 0, 0, 1, 1, 2, 3 };
-    for (size_t i = 0; i < 7; ++i) {
-        CHECK(c.of(seqs[i]) == want[i]);
+    // Qwen4's prompt: a micro-batch is ten graphs, layers 0-2, 3-6, ..., 35-38, and gate, up and down each ask. The
+    // ordinal is the micro-batch's, so a list of any length rotates on every layer.
+    for (const char * text : { "50,67,80", "40,80" }) {
+        const auto                             list = moe_stream_q8_pct_parse(text);
+        ggml_sycl::moe_stream_q8_batch_counter c;
+        std::map<int, std::set<unsigned>>      seen;
+        uint64_t                               seq = 52;
+        for (uint64_t b = 0; b < 4; ++b) {
+            for (int first = -1; first <= 35; first += 4, seq += 5) {
+                for (int layer = std::max(first, 0); layer < first + 4; ++layer) {
+                    for (int role = 0; role < 3; ++role) {
+                        CHECK(c.of(layer, seq) == b);
+                    }
+                    seen[layer].insert(moe_stream_q8_pct_for(list, layer, b));
+                }
+            }
+        }
+        CHECK(seen.size() == 39);
+        for (const auto & entry : seen) {
+            CHECK(entry.second.size() == list.pct.size());
+        }
     }
+    // One layer asked again in a new graph is a new micro-batch; the same graph is not.
+    ggml_sycl::moe_stream_q8_batch_counter one;
+    CHECK(one.of(7, 1) == 0 && one.of(7, 1) == 0 && one.of(7, 2) == 1);
 }
 
 static void test_q8_split_unset_is_todays_decision() {

@@ -41269,7 +41269,7 @@ static unsigned ggml_sycl_moe_q8_split_pct(int device, int layer, uint64_t graph
     static std::mutex                                            m;
     static std::map<int, ggml_sycl::moe_stream_q8_batch_counter> counters;
     std::lock_guard<std::mutex>                                  lock(m);
-    *batch = counters[device].of(graph_seq);
+    *batch = counters[device].of(layer, graph_seq);
     return ggml_sycl::moe_stream_q8_pct_for(list, layer, *batch);
 }
 
