@@ -3167,3 +3167,21 @@ separates the full kernel from `feed-32r-nobar`. A likely reading, not tested: t
 producer, and a larger bank moves that wait without shortening it. `32r-x4` also loses the second work-group per core.
 The 110 ms screen is not reached. `32r-early` stays the best exact arm: 128 to 130 ms at about 2380 MHz against 179 to
 180 for the exact FFN, about 50 ms of the prompt.
+
+### 79. Arm 32r-early in the library (s9j7, off by default)
+
+The arm of section 78 now lives in `ggml-sycl-prompt` (`q4-int8-prompt.{hpp,cpp}`, planner `q4-int8-plan.hpp`) and is
+chosen for the FFN group of the 512-row Q4_K prompt path when `GGML_SYCL_PP_FFN_INT8=1`. The default is off because it
+changes tokens; the switch is read once and the first use prints one WARN. Attention stays exact (section 75).
+
+- Order inside the group: quantise the F16 half, joint gate and up with SwiGLU, quantise the SwiGLU output, down. All
+  four go to the group's in-order queue, so the later kernels wait for the earlier ones without a host wait.
+- Quantising from the F16 half, not from the norm step: the half is what the exact path already reads, so no norm
+  kernel changes. It adds one F16 rounding in front of the int8 rounding; section 75 rounded the F32 value straight to
+  int8 with one scale per 256 columns. The F16 step is far finer than an int8 step (11 bits against 7), so it is
+  expected to be small next to the 8-bit error, but the quality figures of section 75 were not measured through it. The
+  quality run owed in the s9j7 report measures that. A norm that emitted int8 and scales itself would drop the round
+  trip, and needs a change to the norm kernel.
+- Memory: no new allocation. The int8 data and the scales sit in the group's dead gate/up output slots. Every refusal
+  (shape, layout, buffer, alias, size) comes before the first submission, and the exact group runs instead.
+- Not run yet: the device test, the path check, the quality run and the timing (they need the card).

@@ -14,6 +14,13 @@ starts from its own RMS_NORM node.
 Exit 1 otherwise, naming the paths that never ran and the declined reasons with their counts. Exit 2 when the
 log holds no such line at all (wrong flag, wrong build). Pass --no-norm for a run with bit 10 cleared.
 
+Pass --int8-ffn for a run with GGML_SYCL_PP_FFN_INT8=1: the 8-bit feed-forward product prints
+"[SYCL-GRAPH] Q4_K prompt ffn_int8: <node> n=<count>" in place of the exact "ffn" line, and one
+"[SYCL-GRAPH] Q4_K int8 FFN declined at <node>: <reason>: <detail>" per refusal (the group then runs exact). The mode
+requires ffn_int8 to have run, no exact ffn group to have run (a layer that fell back is a failure here, not a pass)
+and no int8 refusal. Without the flag an ffn_int8 line is a failure: the switch was on in a run that expected the exact
+product.
+
     scripts/check-q4-prompt-paths.py <log> [<log> ...]
     scripts/check-q4-prompt-paths.py --self-test
 """
@@ -22,6 +29,7 @@ import re
 import sys
 
 PATHS = ("ffn", "q", "kv", "gate", "out")
+INT8_PATHS = ("ffn_int8", "q", "kv", "gate", "out")
 NORM_RAN = re.compile(r"\[SYCL-GRAPH\] fused norm: (\S+) n=(\d+)")
 NORM_DECLINED = re.compile(r"\[SYCL-GRAPH\] fused norm declined \((\w+)\) at (\S+): (.*) n=\d+\s*$")
 # Declines that follow from the graph, not from a fault: how many per batch, and whose. Anything above fails.
@@ -35,6 +43,7 @@ NORM_EXPECTED = {
 NORM_USES_PER_BATCH = 100  # 101 in a 52-layer batch
 RAN = re.compile(r"\[SYCL-GRAPH\] Q4_K prompt (\w+): (\S+) n=(\d+)")
 DECLINED = re.compile(r"\[SYCL-GRAPH\] Q4_K prompt declined at (\S+): (.*)")
+INT8_DECLINED = re.compile(r"\[SYCL-GRAPH\] Q4_K int8 FFN declined at (\S+): ([^:]+): (.*)")
 
 
 def scan(lines):
@@ -53,8 +62,14 @@ def scan(lines):
             first_decline.setdefault(reason, line.strip())
             continue
         m = RAN.search(line)
-        if m and m.group(1) in PATHS:
+        if m and m.group(1) in PATHS + ("ffn_int8",):
             ran[m.group(1)] += 1
+            continue
+        m = INT8_DECLINED.search(line)
+        if m:
+            reason = f"int8 FFN declined: {m.group(2)}"
+            declined[reason] += 1
+            first_decline.setdefault(reason, line.strip())
             continue
         m = DECLINED.search(line)
         if m:
@@ -65,9 +80,9 @@ def scan(lines):
     return ran, declined, first_decline
 
 
-def verdict(lines, norm=True):
+def verdict(lines, norm=True, int8=False):
     ran, declined, first_decline = scan(lines)
-    paths = PATHS + (("norm",) if norm else ())
+    paths = (INT8_PATHS if int8 else PATHS) + (("norm",) if norm else ())
     out = ["path counts: " + " ".join(f"{p}={ran[p]}" for p in paths) + f" declined={sum(declined.values())}"]
     if not ran and not declined:
         out.append("no Q4_K prompt line in the log: run with GGML_SYCL_GRAPH_DIAG=1 on a build with the prompt paths")
@@ -77,6 +92,12 @@ def verdict(lines, norm=True):
         if not ran[p]:
             out.append(f"FAIL: path {p} never ran")
             code = 1
+    if int8 and ran["ffn"]:
+        out.append(f"FAIL: {ran['ffn']} exact ffn groups ran with GGML_SYCL_PP_FFN_INT8=1 (int8 refused or not planned)")
+        code = 1
+    if not int8 and ran["ffn_int8"]:
+        out.append(f"FAIL: {ran['ffn_int8']} ffn_int8 groups ran in a run that expected the exact product")
+        code = 1
     for reason, n in declined.most_common():
         per_batch, whose = NORM_EXPECTED.get(reason.removeprefix("fused norm declined "), (0, ""))
         if per_batch and n * NORM_USES_PER_BATCH <= per_batch * ran["norm"]:
@@ -101,6 +122,9 @@ def self_test():
         sub.format("out", "attn_o_proj-3", 1),
         "unrelated line",
     ]
+    int8_good = [l.replace("prompt ffn:", "prompt ffn_int8:") for l in good]
+    int8_declined = ("[SYCL-GRAPH] Q4_K int8 FFN declined at ffn_gate-3: dead buffers overlap: the gate and up "
+                     "outputs overlap each other")
     declined = "[SYCL-GRAPH] Q4_K prompt declined at attn_o_proj-3: input not bindable: tensor is a view [tensor x]"
     norm_first = ("[SYCL-GRAPH] fused norm declined (chain) at attn_norm-0: chain node 2 (after the weight product) "
                   "is not the ADD of the residual n=1")
@@ -126,6 +150,14 @@ def self_test():
         ("no Q4_K line", ["nothing"], 2),
         ("empty", [], 2),
     ]
+    int8_cases = [
+        ("int8: every path ran, ffn as ffn_int8", int8_good, 0),
+        ("int8: only the exact ffn ran (switch off or not planned)", good, 1),
+        ("int8: ffn_int8 never ran", [l for l in int8_good if "ffn_int8" not in l], 1),
+        ("int8: one layer fell back to the exact group", int8_good + [good[1]], 1),
+        ("int8: a refusal", int8_good + [int8_declined], 1),
+        ("int8: no Q4_K line", ["nothing"], 2),
+    ]
     failed = 0
     for name, lines, want in cases:
         no_norm = lines == "NONORM"
@@ -133,6 +165,19 @@ def self_test():
         if got != want:
             print(f"self-test FAIL {name}: exit {got}, want {want}")
             failed += 1
+    for name, lines, want in int8_cases:
+        got, _ = verdict(lines, int8=True)
+        if got != want:
+            print(f"self-test FAIL {name}: exit {got}, want {want}")
+            failed += 1
+    got, _ = verdict(int8_good)
+    if got != 1:
+        print(f"self-test FAIL ffn_int8 in a run that expected the exact product: exit {got}, want 1")
+        failed += 1
+    _, text = verdict(int8_good + [int8_declined, int8_declined], int8=True)
+    if not any("2 declined: int8 FFN declined: dead buffers overlap" in t for t in text):
+        print("self-test FAIL: int8 refusals are not grouped by reason with a count")
+        failed += 1
     _, text = verdict(good + [declined, declined])
     if not any("2 declined: input not bindable: tensor is a view" in t for t in text):
         print("self-test FAIL: declines are not grouped by reason with a count")
@@ -145,7 +190,8 @@ def main(argv):
     if argv[1:] == ["--self-test"]:
         return self_test()
     norm = "--no-norm" not in argv
-    argv = [a for a in argv if a != "--no-norm"]
+    int8 = "--int8-ffn" in argv
+    argv = [a for a in argv if a not in ("--no-norm", "--int8-ffn")]
     if len(argv) < 2:
         print(__doc__)
         return 2
@@ -153,7 +199,7 @@ def main(argv):
     for path in argv[1:]:
         with open(path, errors="replace") as f:
             lines.extend(f)
-    code, text = verdict(lines, norm)
+    code, text = verdict(lines, norm, int8)
     print("\n".join(text))
     return code
 

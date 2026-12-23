@@ -155,6 +155,8 @@
 #include "ggml-sycl/prestage-class.hpp"
 #include "ggml-sycl/norm-prompt-plan.hpp"
 #include "ggml-sycl/norm-prompt.hpp"
+#include "ggml-sycl/q4-int8-plan.hpp"
+#include "ggml-sycl/q4-int8-prompt.hpp"
 #include "ggml-sycl/q4-prompt.hpp"
 #include "ggml-sycl/quantize.hpp"
 #include "ggml-sycl/queue-profiling.hpp"
@@ -119499,7 +119501,23 @@ struct ggml_sycl_q4_prompt_group {
     bool                     half_ready = false;    // the fused norm already wrote `half`: no input, no cast
     void *                   side       = nullptr;  // ffn: F16 input of down. attn: K and V leaves. Source 0 slot
     ggml_sycl_q4_bindings    bindings{ 0, {} };
+    // ffn, GGML_SYCL_PP_FFN_INT8 only: the 8-bit product (q4-int8-prompt.hpp). Both activations live in the dead
+    // gate and up outputs, q first and the scales after it.
+    bool                     int8   = false;
+    int8_t *                 up_q   = nullptr;
+    float *                  up_d   = nullptr;
+    int8_t *                 down_q = nullptr;
+    float *                  down_d = nullptr;
 };
+
+// GGML_SYCL_PP_FFN_INT8=1 swaps the FFN group's kernels for the 8-bit product. Read once. It changes tokens.
+static bool ggml_sycl_q4_prompt_int8_enabled() {
+    static const bool on = [] {
+        const char * v = std::getenv("GGML_SYCL_PP_FFN_INT8");
+        return v && std::strcmp(v, "0") != 0 && *v;
+    }();
+    return on;
+}
 
 static bool ggml_sycl_q4_prompt_dense(const ggml_tensor * t, int width) {
     return t && !t->view_src && t->type == GGML_TYPE_F32 && t->ne[0] == width && t->ne[1] == 512 &&
@@ -119706,6 +119724,31 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
         return decline("an output overlaps the scratch buffers");
     }
 
+    if (ffn && ggml_sycl_q4_prompt_int8_enabled()) {
+        // Every refusal is decided here, before the first submission; the exact group runs instead.
+        ggml_sycl_q4_int8_facts facts;
+        facts.dead[0]   = { uint64_t(uintptr_t(out[0])), ggml_nbytes(nodes[0]) };
+        facts.dead[1]   = { uint64_t(uintptr_t(out[1])), ggml_nbytes(nodes[1]) };
+        facts.keep[0]   = { uint64_t(uintptr_t(out[2])), ggml_nbytes(nodes[3]) };
+        facts.keep[1]   = { uint64_t(uintptr_t(g.half)), half_bytes };
+        facts.keep[2]   = { uint64_t(uintptr_t(g.side)), side_bytes };
+        const auto plan = ggml_sycl_q4_int8_decide(facts);
+        if (plan.reason != GGML_SYCL_Q4_INT8_OK) {
+            if (ggml_sycl_graph_diag_enabled()) {
+                fprintf(stderr, "[SYCL-GRAPH] Q4_K int8 FFN declined at %s: %s: %s\n", first->name,
+                        ggml_sycl_q4_int8_decline_name(plan.reason), plan.detail);
+            }
+        } else {
+            g.int8   = true;
+            g.up_q   = reinterpret_cast<int8_t *>(uintptr_t(plan.up_act));
+            g.up_d   = reinterpret_cast<float *>(uintptr_t(plan.up_act) +
+                                                 ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_up));
+            g.down_q = reinterpret_cast<int8_t *>(uintptr_t(plan.down_act));
+            g.down_d = reinterpret_cast<float *>(uintptr_t(plan.down_act) +
+                                                 ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_down));
+        }
+    }
+
     g.kind       = ffn ? GGML_SYCL_Q4_PROMPT_FFN : GGML_SYCL_Q4_PROMPT_ATTN;
     g.count      = count;
     g.gate       = gate;
@@ -119788,15 +119831,18 @@ static bool ggml_sycl_q4_prompt_plan_out(ggml_backend_sycl_context & ctx,
 // Every submission is counted per path. The first one of each path prints at WARN, which a run log keeps
 // (llama-cli drops it below -v); GGML_SYCL_GRAPH_DIAG=1 prints one line per submission with the running count.
 static void ggml_sycl_q4_prompt_note(const char * path, const char * name) {
-    static std::atomic<unsigned> counts[5];
-    const char * const           paths[5] = { "ffn", "q", "kv", "gate", "out" };
-    for (int i = 0; i < 5; ++i) {
+    static std::atomic<unsigned> counts[6];
+    const char * const           paths[6] = { "ffn", "q", "kv", "gate", "out", "ffn_int8" };
+    for (int i = 0; i < 6; ++i) {
         if (std::strcmp(paths[i], path)) {
             continue;
         }
         const unsigned n = counts[i].fetch_add(1, std::memory_order_relaxed) + 1;
         if (n == 1) {
             GGML_LOG_WARN("Q4_K prompt projections: %s path active (first at %s)\n", path, name);
+            if (i == 5) {
+                GGML_LOG_WARN("prompt FFN is approximate (GGML_SYCL_PP_FFN_INT8=1: 8-bit weights and activations)\n");
+            }
         }
         if (ggml_sycl_graph_diag_enabled()) {
             fprintf(stderr, "[SYCL-GRAPH] Q4_K prompt %s: %s n=%u\n", path, name, n);
@@ -119818,7 +119864,16 @@ static sycl::event ggml_sycl_q4_prompt_run(ggml_backend_sycl_context & ctx,
         g.cast(g.input, g.half, g.kind == GGML_SYCL_Q4_PROMPT_OUT ? 512 * 4096 : 512 * k, q);
     }
     sycl::event done;
-    if (g.kind == GGML_SYCL_Q4_PROMPT_FFN) {
+    if (g.kind == GGML_SYCL_Q4_PROMPT_FFN && g.int8) {
+        // quantise the half activation, gate and up with SwiGLU into the half side buffer, quantise that, down.
+        // The in-order queue serialises the four kernels; the activations sit in the dead gate and up outputs.
+        ggml_sycl_q4_int8_quantize(*q, g.half, ggml_sycl_q4_int8_k_up, g.up_q, g.up_d);
+        ggml_sycl_q4_int8_joint(*q, g.w[g.gate], g.w[1 - g.gate], g.up_q, g.up_d, static_cast<sycl::half *>(g.side));
+        ggml_sycl_q4_int8_quantize(*q, static_cast<const sycl::half *>(g.side), ggml_sycl_q4_int8_k_down, g.down_q,
+                                   g.down_d);
+        done = ggml_sycl_q4_int8_down(*q, g.w[2], g.down_q, g.down_d, g.out[2]);
+        ggml_sycl_q4_prompt_note("ffn_int8", nodes[0]->name);
+    } else if (g.kind == GGML_SYCL_Q4_PROMPT_FFN) {
         ggml_sycl_q4_prompt_joint(*q, g.w[g.gate], g.w[1 - g.gate], g.half, g.out[g.gate], g.out[1 - g.gate], g.side);
         done = ggml_sycl_q4_prompt_project(*q, g.w[2], g.side, g.out[2], 19968, 6656);
         ggml_sycl_q4_prompt_note("ffn", nodes[0]->name);
