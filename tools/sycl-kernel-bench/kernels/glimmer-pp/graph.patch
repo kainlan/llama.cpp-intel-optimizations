@@ -115,7 +115,7 @@ diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
      ggml_sycl_fattn_operand_stage_retire(stage, stage.rel_table);
      ggml_sycl_fattn_operand_stage_retire(stage, stage.rel_q_pos);
      ggml_sycl_fattn_operand_stage_retire(stage, stage.rel_kv_pos);
-@@ -1147,6 +1151,54 @@ static const char * ggml_sycl_fattn_operand_stage_src(ggml_backend_sycl_context:
+@@ -1147,6 +1151,51 @@ static const char * ggml_sycl_fattn_operand_stage_src(ggml_backend_sycl_context:
                                                src->name[0] ? src->name : "?");
  }
  
@@ -127,7 +127,6 @@ diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
 +                                                    const ggml_tensor *         mask,
 +                                                    int                         device,
 +                                                    sycl::queue *               stream) {
-+    extern "C" void glimmer_mark(void * queue, const char * label, const char * name);  // glimmer-pp library
 +    static const bool enabled = [] {
 +        const char * v = std::getenv("GLIMMER_MASK_ONCE");
 +        return v && v[0] == '1' && !v[1];
@@ -145,7 +144,6 @@ diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
 +    int pick = -1;
 +    for (int i = 0; i < 2; ++i) {
 +        if (stage.mask_key[i] == mask && slots[i]->dev && stage.mask_dev[i] == slots[i]->dev) {
-+            glimmer_mark(stream, "fa-mask", "hit");
 +            return static_cast<const char *>(slots[i]->dev);
 +        }
 +        if (pick < 0 && !stage.mask_key[i]) {
@@ -159,7 +157,6 @@ diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
 +    if (dev && dev == static_cast<const char *>(slots[pick]->dev)) {
 +        stage.mask_key[pick] = mask;
 +        stage.mask_dev[pick] = dev;
-+        glimmer_mark(stream, "fa-mask", "copy");
 +    } else {
 +        stage.mask_key[pick] = nullptr;  // device-resident operand or no slot: nothing to reuse
 +        stage.mask_dev[pick] = nullptr;
@@ -170,7 +167,7 @@ diff --git a/ggml/src/ggml-sycl/fattn.cpp b/ggml/src/ggml-sycl/fattn.cpp
  // Releases every FlashAttention buffer the context owns. The context's destructor calls it once its queues are
  // drained and its executable graph is gone, so no queued kernel and no recorded graph still reads them.
  void ggml_sycl_fattn_release_context_buffers(ggml_backend_sycl_context & ctx) {
-@@ -3899,8 +3951,10 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
+@@ -3899,8 +3948,10 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
      sycl::queue * stream_ptr = ctx.stream();
      const char *  graph_mask = graph_input_device_ptr(mask);
      auto &        operand_stage = ctx.fattn_buffers.operand_stage;
