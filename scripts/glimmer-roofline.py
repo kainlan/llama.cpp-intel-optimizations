@@ -441,6 +441,255 @@ def ffn_trains(profile):
     return result
 
 
+# Whole-prompt screen (5q69). Every number comes from an archived record in docs/plans/.
+BUDGET_MS = 173.153
+PASS_MS = 173.000
+BOUNDARY_MS = 173.154
+SCREEN_INPUTS = ROOT / 'docs/plans/2026-12-22-glimmer-b70-screen-inputs.txt'
+# J joint gate/up, D down, Q Q and gate, KV K and V, O output projection, FOLD cast folds, GAP time between
+# projections, HEAD before the first projection, TAIL after the last one up to the logits, XFER transfers, HOST
+# host time outside the device span. A ledger without every group is refused.
+GROUPS = ('J', 'D', 'Q', 'KV', 'O', 'FOLD', 'GAP', 'HEAD', 'TAIL', 'XFER', 'HOST')
+CLOCKS = ('first', 'settled')
+BENCH_ARMS = ('base', 'all', 'tile', 'norm', 'mask')
+FFN_ARMS = ('joint', 'hint6', 'ckpt4')
+SHAPES = ('q', 'o', 'kv', 'up', 'down')
+PROMPT = 512
+MARK_US = 3.02  # section 71: median cost of reading the last event on a view-only node
+
+
+def decide(total_ms, complete):
+    """173.000 ms or less in a complete ledger meets the target. Nothing between 173.000 and 173.154 passes."""
+    if not math.isfinite(total_ms) or total_ms < 0:
+        raise ValueError(f'invalid total: {total_ms}')
+    if total_ms >= BOUNDARY_MS:
+        return 'NOT MET'  # unknown parts only add time, so a measured total over the budget stands
+    if not complete:
+        return 'INCOMPLETE'
+    return 'MET' if total_ms <= PASS_MS else 'BOUNDARY'
+
+
+def row(name, group, kind, ms, source, clock='settled', vehicle='model', covers=None, **flags):
+    return dict(name=name, group=group, kind=kind, ms=ms, source=source, clock=clock, vehicle=vehicle,
+                covers=(name,) if covers is None else tuple(covers), **flags)
+
+
+def credit(name, ms, target, cause, source, clock='settled', vehicle='model'):
+    return dict(name=name, ms=ms, target=target, cause=cause, source=source, clock=clock, vehicle=vehicle)
+
+
+def ledger(rows, credits, clock):
+    """Add up measured rows of one clock. Conditional credits are reported apart and never reach MET."""
+    if clock not in CLOCKS:
+        raise ValueError(f'unknown clock: {clock}')
+    seen: set[str] = set()
+    names: set[str] = set()
+    for r in rows:
+        if r['group'] not in GROUPS or r['kind'] not in ('measured', 'unknown'):
+            raise ValueError(f"bad row: {r['name']}")
+        if r['name'] in names:
+            raise ValueError(f"duplicate row: {r['name']}")
+        names.add(r['name'])
+        if r['clock'] != clock:
+            raise ValueError(f"first and settled mixed: {r['name']} is {r['clock']}, ledger is {clock}")
+        if r.get('padded'):
+            raise ValueError(f"padded work is not useful work: {r['name']}")
+        if re.search(r'(?:§|section\s*)69\b', r['source'], re.I) or r.get('section69'):
+            raise ValueError(f"section 69 interval is not a warm part: {r['name']}")
+        if r['kind'] == 'measured':
+            if not isinstance(r['ms'], float) or not math.isfinite(r['ms']) or r['ms'] < 0:
+                raise ValueError(f"measured row needs a finite time: {r['name']}")
+        elif r['ms'] is not None:
+            raise ValueError(f"unknown row carries no time: {r['name']}")
+        if not r['covers'] or seen & set(r['covers']):
+            raise ValueError(f"overlapping rows at {sorted(seen & set(r['covers']))}: {r['name']}")
+        seen |= set(r['covers'])
+    missing = [g for g in GROUPS if not any(r['group'] == g for r in rows)]
+    if missing:
+        raise ValueError(f"ledger lacks {', '.join(missing)}")
+    measured = [r for r in rows if r['kind'] == 'measured']
+    total = math.fsum(r['ms'] for r in measured)
+    causes: set[str] = set()
+    saved = 0.0
+    for c in credits:
+        if c['clock'] != clock:
+            raise ValueError(f"first and settled mixed: credit {c['name']} is {c['clock']}, ledger is {clock}")
+        if c['cause'] in causes:
+            raise ValueError(f"cause credited twice: {c['cause']}")
+        causes.add(c['cause'])
+        room = math.fsum(r['ms'] for r in measured if c['target'] in (r['group'], r['name']))
+        if not (0 < c['ms'] <= room):
+            raise ValueError(f"credit {c['name']} is not a saving inside {c['target']} ({c['ms']:.3f} of {room:.3f} ms)")
+        saved += c['ms']
+    unknown = [r['name'] for r in rows if r['kind'] == 'unknown']
+    vehicles = sorted({r['vehicle'] for r in measured})
+    complete = not unknown and vehicles == ['model']
+    by_group = {g: math.fsum(r['ms'] for r in measured if r['group'] == g) for g in GROUPS}
+    largest = max(measured, key=lambda r: r['ms']) if measured else None
+    return dict(clock=clock, measured_ms=total, unknown=unknown, vehicles=vehicles, by_group=by_group,
+                status=decide(total, complete), over_budget_ms=total - BUDGET_MS if measured else None,
+                conditional_saving_ms=saved, with_conditional_ms=total - saved,
+                with_conditional_over_ms=total - saved - BUDGET_MS if measured else None,
+                largest=None if largest is None else dict(name=largest['name'], group=largest['group'], ms=largest['ms']))
+
+
+def screen_inputs(text):
+    """Parse the archived inputs. Refuse a missing run, a failed guard or an inexact arm."""
+    bench: dict[str, list[list[float]]] = {}
+    ffn: dict[str, dict[int, dict[str, int]]] = {}
+    shapes: dict[tuple[str, int], dict[int, int]] = {}
+    f04t: dict[str, list[float]] = {}
+    patterns = {
+        'BENCH': re.compile(r'BENCH arm=(\w+) run=(\d) build=(\w+) guard=(\w+) throttle=\d/\d ts=(\[[\d., ]+\]) src=\S+'),
+        'FFNTRAIN': re.compile(r'FFNTRAIN round=(\d) arm=(\w+) span_ns=(\d+) joint_ns=(\d+) down_ns=(\d+) gap_ns=(\d+) '
+                               r'inner_ns=(\d+) mhz=(\d+) exact=(\d) guard=(\w+) src=\S+'),
+        'SHAPETIME': re.compile(r'SHAPETIME shape=(\w+) ahead=(\d) round=(\d) median_ns=(\d+) exact=(\d) guard=(\w+) src=\S+'),
+        'F04T': re.compile(r'F04T run=(\w+) build=(\w+) ts=(\[[\d., ]+\]) src=\S+'),
+    }
+    for line in text.splitlines():
+        if not line or line.startswith('#'):
+            continue
+        tag = line.split(' ', 1)[0]
+        m = patterns[tag].fullmatch(line) if tag in patterns else None
+        if m is None:
+            raise ValueError(f'invalid input line: {line[:80]}')
+        if tag == 'BENCH':
+            ts = json.loads(m[5])
+            if m[1] not in BENCH_ARMS or m[4] != 'VALID' or len(ts) != 5 or min(ts) <= 0:
+                raise ValueError(f'invalid bench run: {line[:80]}')
+            bench.setdefault(m[1], []).append(ts)
+        elif tag == 'FFNTRAIN':
+            if m[2] not in FFN_ARMS or m[9] != '1' or m[10] != 'VALID' or int(m[1]) in ffn.get(m[2], {}):
+                raise ValueError(f'invalid FFN train: {line[:80]}')
+            ffn.setdefault(m[2], {})[int(m[1])] = dict(span=int(m[3]), joint=int(m[4]), down=int(m[5]), gap=int(m[6]),
+                                                        inner=int(m[7]), mhz=int(m[8]))
+        elif tag == 'SHAPETIME':
+            key = m[1], int(m[2])
+            if m[1] not in SHAPES or m[5] != '1' or m[6] != 'VALID' or int(m[3]) in shapes.get(key, {}):
+                raise ValueError(f'invalid shape time: {line[:80]}')
+            shapes.setdefault(key, {})[int(m[3])] = int(m[4])
+        else:
+            f04t.setdefault(m[2], []).extend(json.loads(m[3]))
+    if sorted(bench) != sorted(BENCH_ARMS) or any(len(v) != 2 for v in bench.values()):
+        raise ValueError('expected two bench runs of each of five arms')
+    if sorted(ffn) != sorted(FFN_ARMS) or any(sorted(v) == [] or sorted(v) != [0, 1, 2, 3] for v in ffn.values()):
+        raise ValueError('expected four FFN rounds of each arm')
+    if len(shapes) != 20 or any(sorted(v) != [0, 1, 2] for v in shapes.values()):
+        raise ValueError('expected three rounds of 5 shapes x 4 feeds')
+    if sorted(f04t) != ['8ef15bc0e0', 'd0ffbb64ee'] or any(len(v) != 2 for v in f04t.values()):
+        raise ValueError('expected two sigmoid runs on each build')
+    return dict(bench=bench, ffn=ffn, shapes=shapes, f04t=f04t)
+
+
+def prompt_ms(inputs, arm):
+    """First repeat on the cool card and repeats 3 to 5 apart. They are never averaged together."""
+    ms = [[PROMPT * 1000 / t for t in run] for run in inputs['bench'][arm]]
+    return {'first': statistics.fmean(m[0] for m in ms), 'settled': statistics.fmean(x for m in ms for x in m[2:])}
+
+
+def ffn_replay(inputs):
+    """Median over rounds. A hint or checkpoint arm is a candidate only if it beats the joint control."""
+    result = {}
+    for arm, rounds in inputs['ffn'].items():
+        med = {k: statistics.median(r[k] for r in rounds.values()) / 1e6 for k in ('span', 'joint', 'down', 'gap')}
+        diffs = [(rounds[i]['span'] - inputs['ffn']['joint'][i]['span']) / 1e6 for i in range(4)]
+        result[arm] = dict(med, paired_diff=statistics.median(diffs), slower_rounds=sum(d > 0 for d in diffs),
+                           mhz=statistics.fmean(r['mhz'] for r in rounds.values()))
+    return result
+
+
+def shape_screen(inputs):
+    """Ratio to the control (no hint) per shape, from the median of three per-round medians."""
+    result = {}
+    for shape in SHAPES:
+        control = inputs['shapes'][shape, 0]
+        base = statistics.median(control.values())
+        row_ = {}
+        for ahead in (2, 4, 6):
+            hinted = inputs['shapes'][shape, ahead]
+            row_[ahead] = dict(ratio=statistics.median(hinted.values()) / base,
+                               faster_rounds=sum(hinted[i] < control[i] for i in range(3)),
+                               diff_us=statistics.median(control[i] - hinted[i] for i in range(3)) / 1e3)
+        result[shape] = dict(control_us=base / 1e3, ahead=row_)
+    return result
+
+
+def warm_rows(capture, log, source):
+    """Rows of one warm model batch, as measured with the event marks in place. They add up to the host wall."""
+    row_, = capture.projection_events(log, ('warm2',))
+    times, = capture.projection_times(log, ('warm2',))
+    events = row_['events']
+    end = None
+    host = None
+    marks = 0
+    for line in log.splitlines():
+        fields = line.split()
+        if fields[:2] == ['PP_MARK', 'warm2']:
+            marks += 1
+            if fields[2] == 'graph-end':
+                end = int(fields[-1])
+        elif fields[:2] == ['PP_HOST', 'warm2']:
+            host = int(fields[2])
+    if end is None or host is None or end < events[-1][2]:
+        raise ValueError('warm batch lacks its graph end or host record')
+    ms = 1e6
+    rows = [
+        row('J', 'J', 'measured', times['J'] / ms, source),
+        row('D', 'D', 'measured', times['D'] / ms, source),
+        row('Q and gate', 'Q', 'measured', times['Q'] / ms, source),
+        row('K and V', 'KV', 'measured', times['L'] / ms, source),
+        row('O', 'O', 'measured', times['O'] / ms, source),
+        row('folds', 'FOLD', 'measured', times['F'] / ms, source),
+        row('head', 'HEAD', 'measured', events[0][1] / ms, source),
+        row('tail', 'TAIL', 'measured', (end - events[-1][2]) / ms, source),
+        row('host', 'HOST', 'measured', (row_['wall'] - end) / ms, source),
+        row('transfers', 'XFER', 'unknown', None,
+            'not timed apart: token, mask and logits copies sit inside head, tail, gaps and host'),
+    ]
+    for key in sorted(k for k in times if len(k) == 2):
+        rows.append(row(f'gap {key[0]} to {key[1]}', 'GAP', 'measured', times[key] / ms, source))
+    return rows, dict(wall=row_['wall'] / ms, host_record=host / ms, marks=marks)
+
+
+def screen_report():
+    inputs = screen_inputs(SCREEN_INPUTS.read_text())
+    arms = {a: prompt_ms(inputs, a) for a in BENCH_ARMS}
+    replay = ffn_replay(inputs)
+    shapes = shape_screen(inputs)
+    rows, trace = warm_rows(capture_checks(), WARM_PROFILE.read_text(), 'docs/plans/2026-12-22-glimmer-b70-warm-profile.txt warm2')
+    q_launches = 2 * LAYERS - 1  # the last layer has no gate
+    credits = [
+        credit('event marks', trace['marks'] * MARK_US / 1e3, 'GAP', 'marks',
+               'section 71: 3.02 us per mark on view-only nodes, counted marks of warm2'),
+        credit('hooks in the model', arms['base']['settled'] - arms['all']['settled'], 'GAP', 'hooks',
+               'bench arms base and all, settled, in the model; norm, tiles and mask staging together'),
+        credit('Q hint, 6 panels', q_launches * shapes['q']['ahead'][6]['diff_us'] / 1e3, 'Q', 'q hint',
+               'time-shapes.log, replay harness, median paired gain per launch times 103 launches', vehicle='replay'),
+    ]
+    settled = ledger(rows, credits, 'settled')
+    first_rows = [dict(r, clock='first') for r in rows]
+    # No component profile exists on the cool first repeat: every part is unknown there.
+    first_parts = [dict(r, kind='unknown', ms=None, clock='first',
+                        source='no component profile of the first repeat') for r in first_rows]
+    first = ledger(first_parts, [], 'first')
+    projected = settled['with_conditional_ms']
+    f04t_ms = {b: statistics.fmean(PROMPT * 1000 / t for t in v) for b, v in inputs['f04t'].items()}
+    direct = {c: dict(ms=arms['all'][c], over_ms=arms['all'][c] - BUDGET_MS, status=decide(arms['all'][c], True),
+                      base_ms=arms['base'][c]) for c in CLOCKS}
+    floor = replay['joint']['span']
+    return dict(
+        budget_ms=BUDGET_MS, pass_ms=PASS_MS,
+        whole_prompt=arms, direct=direct,
+        ffn_replay=replay, shapes=shapes,
+        trace=dict(trace, rows=rows), credits=credits,
+        ledger_settled=settled, ledger_first=first,
+        cross_check=dict(direct_all_settled_ms=arms['all']['settled'], projected_ms=projected,
+                         unexplained_ms=arms['all']['settled'] - projected),
+        ffn_floor=dict(span_ms=floor, over_ms=floor - BUDGET_MS, status=decide(floor, False)),
+        sigmoid_first_clock=dict(saving_ms=f04t_ms['d0ffbb64ee'] - f04t_ms['8ef15bc0e0'], builds=f04t_ms),
+    )
+
+
 def synthetic_tensors():
     # Metadata only. Include the singleton dimensions used by Q8_0.
     tensors = []
@@ -816,10 +1065,165 @@ class LedgerTest(unittest.TestCase):
                 ffn_trains(text)
 
 
+class ScreenTest(unittest.TestCase):
+    """Whole-prompt screen: refusals on synthetic ledgers, then the archived records."""
+    inputs: dict[str, Any]
+    text: str
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = SCREEN_INPUTS.read_text()
+        cls.inputs = screen_inputs(cls.text)
+
+    @staticmethod
+    def rows(total=172.0, **kw):
+        # One measured row per group except transfers, which a synthetic ledger measures too.
+        parts = {g: total / len(GROUPS) for g in GROUPS}
+        return [row(g, g, 'measured', parts[g], 'synthetic', **kw) for g in GROUPS]
+
+    def test_synthetic_pass(self):
+        r = ledger(self.rows(172.0), [], 'settled')
+        self.assertEqual((r['status'], r['unknown']), ('MET', []))
+        self.assertAlmostEqual(r['measured_ms'], 172.0)
+        self.assertEqual(ledger(self.rows(173.000), [], 'settled')['status'], 'MET')
+
+    def test_boundary_is_not_a_pass(self):
+        for total in (173.0001, 173.1, 173.153, 173.1539):
+            with self.subTest(total=total):
+                self.assertEqual(ledger(self.rows(total), [], 'settled')['status'], 'BOUNDARY')
+        self.assertEqual(ledger(self.rows(173.154), [], 'settled')['status'], 'NOT MET')
+        self.assertEqual(decide(173.153, True), 'BOUNDARY')
+        with self.assertRaises(ValueError):
+            decide(math.nan, True)
+
+    def test_refusals(self):
+        good = self.rows(100.0)
+        cases = {
+            'section 69': ('section 69', [dict(r, source='section 69 gate-to-O') if r['group'] == 'O' else r for r in good]),
+            'padded': ('padded', [dict(r, padded=True) if r['group'] == 'J' else r for r in good]),
+            'mixed': ('first and settled', [dict(r, clock='first') if r['group'] == 'D' else r for r in good]),
+            'overlap': ('overlapping', [dict(r, covers=('J',)) if r['group'] == 'D' else r for r in good]),
+            'duplicate': ('duplicate', good + [dict(good[0])]),
+            'nan': ('finite', [dict(r, ms=math.nan) if r['group'] == 'Q' else r for r in good]),
+            'bad group': ('bad row', [dict(r, group='X') if r['group'] == 'Q' else r for r in good]),
+            'unknown with time': ('unknown row', [dict(r, kind='unknown') if r['group'] == 'XFER' else r for r in good]),
+        }
+        for group in GROUPS:  # head, tail, transfers and host are required, like every projection
+            cases[f'no {group}'] = (f'lacks {group}', [r for r in good if r['group'] != group])
+        for name, (error, rows) in cases.items():
+            with self.subTest(name), self.assertRaisesRegex(ValueError, error):
+                ledger(rows, [], 'settled')
+        with self.assertRaisesRegex(ValueError, 'first and settled'):
+            ledger(good, [], 'first')
+        with self.assertRaisesRegex(ValueError, 'clock'):
+            ledger(good, [], 'warm')
+
+    def test_unknown_and_vehicle_never_pass(self):
+        rows = [dict(r, kind='unknown', ms=None) if r['group'] == 'XFER' else r for r in self.rows(100.0)]
+        r = ledger(rows, [], 'settled')
+        self.assertEqual((r['status'], r['unknown']), ('INCOMPLETE', ['XFER']))
+        # Unknown parts only add time: a measured total over the budget is a verdict anyway.
+        big = [dict(r, ms=30.0) if r['kind'] == 'measured' else r for r in rows]
+        self.assertEqual(ledger(big, [], 'settled')['status'], 'NOT MET')
+        replay = [dict(r, vehicle='replay') if r['group'] == 'J' else r for r in self.rows(100.0)]
+        self.assertEqual(ledger(replay, [], 'settled')['status'], 'INCOMPLETE')
+
+    def test_credits(self):
+        rows = self.rows(190.0)
+        r = ledger(rows, [credit('a', 5.0, 'GAP', 'a', 'x'), credit('b', 4.0, 'Q', 'b', 'x')], 'settled')
+        self.assertAlmostEqual(r['with_conditional_ms'], 181.0)
+        # A conditional saving never turns a miss into a pass.
+        r = ledger(self.rows(175.0), [credit('a', 5.0, 'GAP', 'a', 'x')], 'settled')
+        self.assertEqual(r['status'], 'NOT MET')
+        self.assertLess(r['with_conditional_ms'], 173.0)
+        for name, error, credits in (
+            ('same cause twice', 'twice', [credit('a', 1.0, 'GAP', 'k', 'x'), credit('b', 1.0, 'Q', 'k', 'x')]),
+            ('bigger than its target', 'not a saving', [credit('a', 99.0, 'GAP', 'k', 'x')]),
+            ('negative', 'not a saving', [credit('a', -1.0, 'GAP', 'k', 'x')]),
+            ('wrong target', 'not a saving', [credit('a', 1.0, 'NOWHERE', 'k', 'x')]),
+            ('other clock', 'first and settled', [credit('a', 1.0, 'GAP', 'k', 'x', clock='first')]),
+        ):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, error):
+                ledger(rows, credits, 'settled')
+
+    def test_whole_prompt(self):
+        base, full = prompt_ms(self.inputs, 'base'), prompt_ms(self.inputs, 'all')
+        self.assertAlmostEqual(base['first'], 267.70, places=2)
+        self.assertAlmostEqual(base['settled'], 285.13, places=2)
+        self.assertAlmostEqual(full['first'], 258.63, places=2)
+        self.assertAlmostEqual(full['settled'], 274.98, places=2)
+        self.assertEqual(decide(full['first'], True), 'NOT MET')
+        self.assertAlmostEqual(full['settled'] - BUDGET_MS, 101.829, places=3)
+        # The hooks are not additive: tiles + norm + mask staging alone would claim more than all three did.
+        parts = sum(prompt_ms(self.inputs, a)['settled'] for a in ('tile', 'norm', 'mask'))
+        self.assertGreater(base['settled'] * 3 - parts, base['settled'] - full['settled'])
+
+    def test_ffn_replay(self):
+        r = ffn_replay(self.inputs)
+        self.assertAlmostEqual(r['joint']['span'], 179.019, places=3)
+        self.assertAlmostEqual(r['joint']['joint'], 109.231, places=3)
+        self.assertAlmostEqual(r['joint']['down'], 69.624, places=3)
+        for arm in ('hint6', 'ckpt4'):  # no candidate beats the control
+            self.assertEqual(r[arm]['slower_rounds'], 4)
+            self.assertGreater(r[arm]['paired_diff'], 0)
+        self.assertGreater(r['joint']['span'], BUDGET_MS)
+        # Refuse an arm that is not exact, or a round that repeats.
+        lines = self.text.splitlines()
+        at = next(i for i, line in enumerate(lines) if line.startswith('FFNTRAIN'))
+        for name, text in (('inexact', lines[at].replace('exact=1', 'exact=0')), ('repeat', lines[at])):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, 'FFN'):
+                screen_inputs('\n'.join(lines[:at] + [text] + lines[at:]) if name == 'repeat'
+                              else '\n'.join(lines[:at] + [text] + lines[at + 1:]))
+
+    def test_shapes(self):
+        s = shape_screen(self.inputs)
+        self.assertAlmostEqual(s['q']['ahead'][6]['ratio'], 0.9277, places=4)
+        self.assertEqual(s['q']['ahead'][6]['faster_rounds'], 3)
+        self.assertAlmostEqual(s['q']['ahead'][6]['diff_us'], 13.125, places=3)
+        self.assertGreater(s['o']['ahead'][6]['ratio'], 1)
+        self.assertAlmostEqual(s['kv']['control_us'], 27.917, places=3)
+
+    def test_bad_inputs(self):
+        lines = self.text.splitlines()
+        at = next(i for i, line in enumerate(lines) if line.startswith('BENCH'))
+        cases = {
+            'failed guard': lines[:at] + [lines[at].replace('guard=VALID', 'guard=SUSPECT')] + lines[at + 1:],
+            'lost run': lines[:at] + lines[at + 1:],
+            'short run': lines[:at] + [re.sub(r', [\d.]+\] src', '] src', lines[at])] + lines[at + 1:],
+            'garbage': lines + ['TRAIN nothing'],
+        }
+        for name, bad in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                screen_inputs('\n'.join(bad))
+
+    def test_screen_report(self):
+        r = screen_report()
+        self.assertEqual((r['direct']['first']['status'], r['direct']['settled']['status']), ('NOT MET', 'NOT MET'))
+        self.assertAlmostEqual(r['direct']['first']['over_ms'], 85.480, places=3)
+        led = r['ledger_settled']
+        # The measured parts add up to the host wall of the warm batch, and nothing is counted twice.
+        self.assertAlmostEqual(led['measured_ms'], r['trace']['wall'], places=9)
+        self.assertEqual((led['status'], led['unknown'], led['largest']['name']), ('NOT MET', ['transfers'], 'J'))
+        self.assertAlmostEqual(led['largest']['ms'], 116.459, places=3)
+        self.assertAlmostEqual(led['by_group']['GAP'], 48.865, places=3)
+        self.assertAlmostEqual(led['by_group']['HOST'], r['trace']['host_record'], delta=0.05)
+        self.assertGreater(led['with_conditional_ms'], BOUNDARY_MS)
+        self.assertAlmostEqual(r['ffn_floor']['over_ms'], 5.866, places=3)
+        self.assertEqual(r['ffn_floor']['status'], 'NOT MET')
+        # The cool first repeat has no component profile: that ledger cannot decide anything.
+        self.assertEqual(r['ledger_first']['status'], 'INCOMPLETE')
+        self.assertIsNone(r['ledger_first']['largest'])
+        # The sigmoid A/B is one first-clock repeat: a settled ledger refuses it.
+        sigmoid = credit('sigmoid', r['sigmoid_first_clock']['saving_ms'], 'GAP', 'sigmoid', 'x', clock='first')
+        with self.assertRaisesRegex(ValueError, 'first and settled'):
+            ledger(self.rows(190.0), [sigmoid], 'settled')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('gguf', nargs='*', type=Path)
     parser.add_argument('--self-test', action='store_true', help='run synthetic checks without model files')
+    parser.add_argument('--screen', action='store_true', help='print the whole-prompt ledger from the archived records')
     parser.add_argument('--gbps', type=float, help='custom peak GB/s (supply both peaks to replace B70/B50)')
     parser.add_argument('--fp16-tflops', type=float, help='custom dense FP16 peak TFLOPS')
     args = parser.parse_args()
@@ -827,8 +1231,16 @@ def main():
         if args.gguf or args.gbps is not None or args.fp16_tflops is not None:
             parser.error('use --self-test alone')
         unittest.main(argv=[sys.argv[0]])
+    if args.screen:
+        if args.gguf or args.gbps is not None or args.fp16_tflops is not None:
+            parser.error('use --screen alone')
+        try:
+            print(json.dumps(screen_report(), indent=2, allow_nan=False))
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        return
     if not args.gguf:
-        parser.error('specify at least one GGUF or --self-test')
+        parser.error('specify at least one GGUF, --screen or --self-test')
     cards = CARDS
     if args.gbps is not None or args.fp16_tflops is not None:
         if args.gbps is None or args.fp16_tflops is None:
