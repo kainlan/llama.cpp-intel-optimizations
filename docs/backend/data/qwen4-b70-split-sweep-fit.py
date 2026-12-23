@@ -20,6 +20,10 @@ ROUTES = '/Apps/llama.cpp/.codescout/measurements/442z-layers-8a4954236b/serial/
 def load(path):
     rows = [{k: (float(v) if k == 'wall_ms' else int(v)) for k, v in r.items() if v != '-'}
             for r in csv.DictReader(open(path), delimiter='\t')]
+    want = {(b, l) for b in range(4) for l in range(26, 39)}
+    have = [(r['ubatch'], r['layer']) for r in rows]
+    if len(have) != len(want) or set(have) != want:
+        sys.exit(f'refused: {len(have)} rows for {len(set(have))} layer-batches, not layers 26-38 of 4 micro-batches once each')
     raw = open(ROUTES, 'rb').read()
     cnt = [[Counter() for _ in range(40)] for _ in range(4)]
     for i, ids in enumerate(struct.iter_unpack('<8i', raw)):

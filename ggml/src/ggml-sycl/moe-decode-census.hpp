@@ -2,7 +2,8 @@
 
 // Per-path census of MUL_MAT_ID entries for GGML_SYCL_MOE_IDS_COPY_TRACE (level 1 and above), ggml-sycl.cpp
 // ggml_sycl_mul_mat_id. Every entry (a node's first pass) is accounted exactly once, under the path that finished it,
-// so the per-path rows always add up to the entry total, and an entry that throws or returns early is still counted.
+// and an entry that throws or returns early is still counted. The rows and the entry total are bumped together, so
+// they cannot disagree; what can show a miscount is the graphs' own node count and an unclassified entry (consistent()).
 // Decode (one token: src1->ne[2] == 1) and prompt entries are kept in separate tables.
 //
 // Nothing here waits, fences or reads a device clock: the host wall time of an entry is two steady_clock reads taken
@@ -27,7 +28,8 @@ enum moe_decode_census_path : int {
     MOE_DECODE_CENSUS_PAIR_GLU,          // fused pair-GLU decode block
     MOE_DECODE_CENSUS_PRECOMPUTED_SKIP,  // prompt node a precomputed island already answered
     MOE_DECODE_CENSUS_RETAINED,          // the main body: ids to host, host job or per-expert dispatch
-    MOE_DECODE_CENSUS_REENTRY_DEFERRED,  // first pass that asked for the direct re-entry; its second pass is not counted
+    MOE_DECODE_CENSUS_REENTRY_DEFERRED,  // first pass that asked for the direct re-entry; its second pass is not counted.
+                                         // It asks from the main body, so it takes precedence over RETAINED
     MOE_DECODE_CENSUS_EXCEPTION,  // the entry unwound with an exception (the resource-exhaustion fallback may follow)
     MOE_DECODE_CENSUS_PATH_COUNT
 };
@@ -121,16 +123,16 @@ struct moe_decode_census {
         r.gate_sleep_ns += e.gate_sleep_ns;
     }
 
-    uint64_t path_sum(int ph) const {
-        uint64_t s = 0;
-        for (int p = 0; p < MOE_DECODE_CENSUS_PATH_COUNT; ++p) {
-            s += rows[ph][p].entries;
-        }
-        return s;
+    // Decode entries beyond the decode graphs' own nodes: a node counted twice, or an entry outside any graph.
+    uint64_t entries_without_node() const { return entries[0] > graph_moe_nodes ? entries[0] - graph_moe_nodes : 0; }
+
+    uint64_t unclassified() const {
+        return rows[0][MOE_DECODE_CENSUS_UNCLASSIFIED].entries + rows[1][MOE_DECODE_CENSUS_UNCLASSIFIED].entries;
     }
 
-    // The per-path rows add up to the entries, in both phases.
-    bool consistent() const { return path_sum(0) == entries[0] && path_sum(1) == entries[1]; }
+    // False when a decode node was counted twice or an entry of either phase ended on a path no marker claims. A node
+    // that was never counted is not a fault by itself (a replay runs nodes without an entry): nodes_without_entry.
+    bool consistent() const { return entries_without_node() == 0 && unclassified() == 0; }
 
     // Decode nodes no entry accounts for: a recorded graph or another node's fused dispatch ran them. Exact in the
     // closing block; a periodic block printed inside a graph also counts that graph's nodes still to come.
@@ -157,18 +159,18 @@ struct moe_decode_census {
             (long long) r.gate_sleep_ns / 1000);
     }
 
-    // The totals line: entries per phase, the path sum, joins, replays and the nodes no entry accounts for.
+    // The totals line: entries per phase, joins, replays, and the two ways entries and graph nodes can differ.
     int format_total(char * buf, size_t n, bool final_line) const {
         return std::snprintf(
             buf, n,
-            "[MOE-DECODE-CENSUS]%s total decode=%llu decode_paths=%llu prompt=%llu prompt_paths=%llu joins=%llu "
-            "exposed_joins=%llu replays=%llu graph_moe_nodes=%llu nodes_without_entry=%llu wait_total_us=%lld "
+            "[MOE-DECODE-CENSUS]%s total decode=%llu prompt=%llu unclassified=%llu joins=%llu exposed_joins=%llu "
+            "replays=%llu graph_moe_nodes=%llu nodes_without_entry=%llu entries_without_node=%llu wait_total_us=%lld "
             "gate_sleep_total_us=%lld consistent=%d",
-            final_line ? " final" : "", (unsigned long long) entries[0], (unsigned long long) path_sum(0),
-            (unsigned long long) entries[1], (unsigned long long) path_sum(1), (unsigned long long) joins,
-            (unsigned long long) exposed_joins, (unsigned long long) replays, (unsigned long long) graph_moe_nodes,
-            (unsigned long long) moe_nodes_without_entry(), (long long) wait_ns_total / 1000,
-            (long long) gate_sleep_ns_total / 1000, consistent() ? 1 : 0);
+            final_line ? " final" : "", (unsigned long long) entries[0], (unsigned long long) entries[1],
+            (unsigned long long) unclassified(), (unsigned long long) joins, (unsigned long long) exposed_joins,
+            (unsigned long long) replays, (unsigned long long) graph_moe_nodes,
+            (unsigned long long) moe_nodes_without_entry(), (unsigned long long) entries_without_node(),
+            (long long) wait_ns_total / 1000, (long long) gate_sleep_ns_total / 1000, consistent() ? 1 : 0);
     }
 };
 

@@ -468,7 +468,9 @@ COMPOSITES = (
     # the indexer's per-part stream count (ns_ubatch) is s too, not the idx cache's own n_stream
     ("llama_memory_hybrid_idx_context", "llama-memory-hybrid-idx.cpp", 0,
      ("llama_memory_hybrid_context(mem, n_streams)", "std::vector<uint32_t>{ n_streams }",
-      "llama_kv_cache_context(mem->get_mem_idx(), n_streams)")),
+      "llama_kv_cache_context(mem->get_mem_idx(), n_streams)",
+      # the k-pool state the graph reads at a reserve is sized for the same s streams (llama.cpp-23e9)
+      " kpool_init_reserve(n_streams);")),
     ("llama_kv_cache_dsv4_context", "llama-kv-cache-dsv4.cpp", 3,
      ("llama_kv_cache_dsv4_raw_context>(kv->get_raw(), n_streams)",
       "llama_kv_cache_dsv4_comp_context>(kv->get_csa(), n_streams)",
@@ -532,7 +534,7 @@ def reserve_clause_violations(files):
             out.append((fname, 0, "%s has no s-stream constructor" % cls))
             continue
         first, chunk = ctor
-        calls = re.findall(r"init_reserve\(([^)]*)\)", chunk)
+        calls = re.findall(r"\binit_reserve\(([^)]*)\)", chunk)
         if len(calls) != n_calls or any(a.strip() != "n_streams" for a in calls):
             out.append((fname, first + 1, "%s must forward n_streams to its %d init_reserve calls, found %r" %
                         (cls, n_calls, calls)))

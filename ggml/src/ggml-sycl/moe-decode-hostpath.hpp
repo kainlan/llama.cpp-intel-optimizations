@@ -246,6 +246,49 @@ inline bool moe_shared_act_reusable(const moe_shared_act_record & r, const moe_s
            r.device == q.device;
 }
 
+// What the shared routed-expert id staging (one layer's ids, read by the host
+// experts of gate, up and down) currently holds.
+struct moe_shared_ids_record {
+    const void * ids_tensor     = nullptr;  // graph node the ids were copied from
+    uint64_t     graph_epoch    = 0;
+    uint64_t     serial         = 0;        // never repeats: one value per rewrite of the staging
+    uint64_t     scatter_serial = 0;        // CPU scatter flushes enqueued before the copy
+    size_t       view_offset    = 0;
+    size_t       bytes          = 0;
+    int          count          = 0;  // ids per token times tokens
+    int          device         = -1;
+    bool         valid          = false;
+};
+
+struct moe_shared_ids_query {
+    const void * ids_tensor               = nullptr;
+    bool         same_source              = false;  // the ids storage handle has the recorded identity
+    uint64_t     graph_epoch              = 0;
+    uint64_t     staging_serial           = 0;      // the staging's own rewrite counter now
+    uint64_t     scatter_serial           = 0;
+    size_t       view_offset              = 0;
+    size_t       bytes                    = 0;
+    int          count                    = 0;
+    int          device                   = -1;
+    // This op waits on an input copy it enqueued after the last scatter
+    // flush, so the job's pool writes follow every earlier scatter H2D even
+    // though no scatter serial matches.
+    bool         own_input_after_scatters = false;
+};
+
+// An op may skip its own routed-id copy when the staging already holds its
+// ids. Same rule as the activation row, with one more way to be ordered: the
+// recorded copy's completion orders every earlier scatter H2D ahead of this
+// job's pool writes only while no scatter was enqueued after it, unless this
+// op has an input copy of its own enqueued after those scatters (down's
+// activation gather) whose completion the job also waits for.
+inline bool moe_shared_ids_reusable(const moe_shared_ids_record & r, const moe_shared_ids_query & q) {
+    return r.valid && r.ids_tensor != nullptr && r.ids_tensor == q.ids_tensor && q.same_source &&
+           r.graph_epoch == q.graph_epoch && r.serial == q.staging_serial && r.view_offset == q.view_offset &&
+           r.bytes == q.bytes && r.count == q.count && r.device == q.device &&
+           (r.scatter_serial == q.scatter_serial || q.own_input_after_scatters);
+}
+
 // May this op's CPU job be issued while the pending job (gate, typically) is
 // still running, instead of joining and scattering it first? Each condition
 // guards a resource the two jobs would otherwise share.
