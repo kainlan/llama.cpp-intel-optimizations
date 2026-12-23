@@ -6,8 +6,9 @@ usage: check-int8-isa.py <libint8ffn.so> [--dump <kernel-substring> <out.asm>]
 Reads every uncompressed embedded GPU ELF image (as check-isa.py does), disassembles each
 glimmer_int8::Gemm text section with iga64 and prints, for the whole kernel, the counts of DPAS, send
 (by message), ALU, mad, sync and other instructions, plus the same counts inside the innermost hot loop
-(the largest basic loop body between two backward jumps). Exit 0 when the full kernels carry no scratch
-access (spill) and show the expected DPAS count per K256 block pair; use check-spill.py for grf_count.
+(the largest basic loop body between two backward jumps). Exit 0 when no Gemm kernel carries a scratch
+access (spill) and every hot loop holds the int8 DPAS count of its mode (HOT_LOOP_DPAS: 8 chained dpas per 16x8 tile, 2x2 tiles per
+thread in the 16-row shape, 4x2 in the wide shape, per K256 block); use check-spill.py for grf_count.
 Requires pyelftools and iga64 (oneAPI).
 """
 import io
@@ -19,6 +20,25 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from elftools.elf.elffile import ELFFile
+
+# int8 dpas of the hot loop per mode (see int8-ffn.hpp): 64 per K256 block in the wide (32-row) shape, 32 in the
+# 16-row shape. The loop body is two blocks for the arms with one block per barrier pair and for reg, the super-step
+# for the ring arms: x2 two blocks, x4 four.
+HOT_LOOP_DPAS = {
+    0: 128,  # 32r-early
+    1: 64,   # reg (16 rows)
+    2: 128,  # neg (32r-early)
+    3: 128,  # feed-32r
+    4: 128,  # feed-32r-nobar
+    5: 128,  # 32r-x2
+    6: 256,  # 32r-x4
+    7: 64,   # 16r-x2
+}
+
+
+def expected_dpas(name):
+    m = re.search(r"GemmILi(\d+)E", name)
+    return HOT_LOOP_DPAS[int(m.group(1))] if m else None
 
 
 def sections(data):
@@ -120,7 +140,11 @@ def main():
         print(f"  scratch (spill) messages: {spills}")
         if spills:
             ok = False
-    print("check-int8-isa " + ("OK" if ok else "FAIL (scratch access)"))
+        want = expected_dpas(name)
+        if loop["dpas"] != want:
+            print(f"  hot loop dpas {loop['dpas']} != {want}")
+            ok = False
+    print("check-int8-isa " + ("OK" if ok else "FAIL (scratch access or dpas count)"))
     return 0 if ok else 1
 
 
