@@ -727,3 +727,24 @@ sycl::event glimmer_project_hint(sycl::queue & queue,
     }
 }
 #endif
+
+#include "norm.hpp"
+
+// Post norm + residual + pre norm + half cast for 512 rows of 6656. The shape guard in norm-plan.hpp ran in
+// the caller; this entry repeats the device guard and the one shape the kernel was verified for.
+sycl::event glimmer_norm(sycl::queue & queue,
+                         const float * x,
+                         const float * w_post,
+                         const float * res,
+                         const float * w_pre,
+                         float *       r,
+                         void *        half_out,
+                         float         eps_post,
+                         float         eps_pre) {
+    auto & q = checked_queue(&queue);
+    if (!x || !w_post || !res || !w_pre || !r || !half_out || ((uintptr_t(half_out)) & 63)) {
+        throw std::runtime_error("unsupported Glimmer norm input");
+    }
+    return glimmer_norm_submit(q, x, w_post, res, w_pre, r, static_cast<sycl::half *>(half_out), 512, 6656, eps_post,
+                               eps_pre);
+}
