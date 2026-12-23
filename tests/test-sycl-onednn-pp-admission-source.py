@@ -483,6 +483,41 @@ def test_candidate_delegates_to_the_pure_predicate_and_asks_placement_once():
     assert admit < execu, "admission must be decided before executability (which may take the cache lock)"
 
 
+def test_q4_prompt_planners_take_the_ordinary_paths_onednn_route():
+    # The Q4_K prompt projections replace the ordinary f16-dequant + oneDNN GEMM, so they run only where that path
+    # would: the helper asks the shared admission (never the variables), and both planners ask the helper.
+    lo, hi = function_span(backend, "ggml_sycl_q4_prompt_onednn_route")
+    body = backend[lo:hi]
+    for callee in (
+        "ggml_sycl_onednn_pp_type_admitted",
+        "ggml_sycl_onednn_pp_mmq_types_enabled",
+        "ggml_sycl_onednn_pp_candidate",
+    ):
+        assert len(call_sites(body, callee)) == 1, f"ggml_sycl_q4_prompt_onednn_route must ask {callee} exactly once"
+    assert "getenv" not in body and "get_sycl_env" not in body, "the helper must not read a variable itself"
+    for planner in ("ggml_sycl_q4_prompt_plan", "ggml_sycl_q4_prompt_plan_out"):
+        plo, phi = function_span(backend, planner)
+        assert call_sites(backend[plo:phi], "ggml_sycl_q4_prompt_onednn_route"), (
+            f"{planner} does not ask ggml_sycl_q4_prompt_onednn_route: a Q4_K projection would run where the "
+            "ordinary path does not take the oneDNN route (GGML_SYCL_ONEDNN_PP_MIN_BATCH, ONEDNN_PP=0, "
+            "ONEDNN_PP_MMQ_TYPES=0)"
+        )
+
+
+def test_fused_prompt_norm_site_needs_the_sites_whose_kernels_it_reproduces():
+    sites = [m.start() for m in re.finditer(r"\bggml_sycl_norm_prompt_try\s*\(", backend)]
+    walk = [s for s in sites if "consumed" in backend[max(0, s - 40) : s]]
+    assert len(walk) == 1, f"expected one graph-walk call of ggml_sycl_norm_prompt_try, found {len(walk)}"
+    start = backend.rfind("if (", 0, walk[0])
+    cond = backend[start : backend.index("{", start)]
+    for bit in (9, 1, 4):
+        assert re.search(r"\bfusion_site_on\s*\(\s*" + str(bit) + r"\s*\)", cond), (
+            f"the fused prompt norm site does not require fusion_site_on({bit}): with that site cleared the "
+            "ordinary chain rounds differently and the norm is not bit-for-bit"
+        )
+    assert re.search(r"\bprompt_walk_ok\s*\(\s*GGML_OP_RMS_NORM\s*,\s*10\s*\)", cond), "bit 10 is not asked"
+
+
 def test_pure_predicate_lives_once_in_the_header():
     for name in ("onednn_pp_admission_decide", "onednn_pp_min_batch_for"):
         defs = re.findall(r"\binline\s+[\w:<>]+\s+" + name + r"\s*\(", placement)
