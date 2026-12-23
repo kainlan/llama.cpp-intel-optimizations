@@ -61,6 +61,30 @@ Shapes (fixed by the capture): smallest, median, largest 512-token micro-batch b
 17,152 rows) and the median 230-token tail (9,856). Routed rows are 4,096 per full shape and 1,840 for the tail, so
 padding is about 2.5-4.2x.
 
+## The dequant kernel
+
+The admitted follow-up replaced the kernel that handles one weight per work-item. Five sub-group variants were compared
+with it once per card at `3e3c44a81c`. The rule was fixed before the run: a variant wins only if it takes at most 85% of
+the reference's time on every timed shape. Every variant was bit-exact, over all 65,536 scale patterns and every quant
+byte, and none wrote outside its output.
+
+| Launch of 34 experts x 1,048,576 weights | B70 | B50 |
+|---|---:|---:|
+| reference | 0.476 ms | 1.094 ms |
+| `sg16_block` (adopted) | 0.254 ms (53%) | 0.633 ms (58%) |
+| `sg32_block` | 0.266 ms | 0.649 ms |
+| `sg16_block_x2` | 0.280 ms | 0.705 ms |
+| `sg32_block_x2` | 0.280 ms | 0.690 ms |
+| `sg16_vec` | 0.343 ms | 0.921 ms |
+
+`sg16_block` was best or near best on the 8-expert and 1-expert launches too, but those outputs are small enough to
+stay in cache: some rates there exceed the card's memory bandwidth, so only the 34-expert row prices the prompt. Its
+ratio applied to the traced 774.5 ms gives a saving of about 360 ms of the 5,158 ms prompt. That is an estimate until a
+model run shows it.
+
+Only the reference and `sg16_block` remain in the code (`ggml/src/ggml-sycl/dequant-q8-soa-plan.hpp`). Raw figures:
+`qwen4-b70-dequant-variants-3e3c44a81c.txt`. Command, on either card: `test-moe-pp-batched-dequant --dequant-variants`.
+
 ## Decision table
 
 Bar: a follow-up must be worth at least 5% of the prompt wall, 257.9 ms, as an upper bound (the stage's whole
