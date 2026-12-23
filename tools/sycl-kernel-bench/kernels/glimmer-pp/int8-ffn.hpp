@@ -3,16 +3,18 @@
 #include <cstdint>
 #include <sycl/sycl.hpp>
 
-// Offline int8 systolic trial for the Glimmer FFN: Q4_K weights, expanded to int8 with one scale per 256 block, x
-// Q8_K-style int8 activations on the B70.
+// Offline int8 systolic trial for the Glimmer FFN: Q4_K weights, expanded to int8 (16-bit fixed point) with one scale
+// per 256 block, x Q8_K-style int8 activations on the B70.
 // Same operand contract as the FP16 control (glimmer_joint / glimmer_project): 512 rows, AOS Q4_K weights, K 6656
 // for the joint pair and K 19968 for down. See README.md section "Int8 trial" for the design and the checks.
 namespace glimmer_int8 {
 
 // kernel variants: full is the measured kernel; reg replaces every weight, header and SLM feed with registers
 // (an upper bound, wrong results); neg adds 7 to exactly one K32 scale (block 0, group 3) before the expansion and
-// must fail the check.
-enum mode { MODE_FULL = 0, MODE_REG = 1, MODE_NEG = 2 };
+// must fail the check; feed runs the whole loop (the same slab loads, activation loads, barriers and accumulation) with
+// the expansion done once before it and no weight loads in it (wrong results): feed minus reg is the cost of the
+// SLM feed and the barriers, full minus feed the cost of the expansion and the scale stages.
+enum mode { MODE_FULL = 0, MODE_REG = 1, MODE_NEG = 2, MODE_FEED = 3 };
 
 constexpr int ROWS = 512;
 

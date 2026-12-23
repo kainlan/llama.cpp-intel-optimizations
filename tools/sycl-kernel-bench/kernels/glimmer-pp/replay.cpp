@@ -1299,7 +1299,7 @@ template <class G, class W> Diff compare_vectors(size_t n, G got, W want) {
 
 // Every Q4_K block of the up, gate and down tensors of the three checked layers goes through int8_ref::expand_block:
 // the int8 weights must stay in -127..127, never be NaN (a zero block gives zeros), and n * dw must stand within
-// half a step of the true weight d * sc * q - dmin * mn. Then a sample of output columns per tensor is dotted with
+// 0.55 step of the true weight d * sc * q - dmin * mn. Then a sample of output columns per tensor is dotted with
 // real-shaped quantised activations: the emulated chain must match ref_dot (the plain Q4_K dequantisation, double)
 // within the rounding bound int8_ref::emulate states.
 int check_int8_weights(const std::string & gguf) {
@@ -1348,7 +1348,7 @@ int check_int8_weights(const std::string & gguf) {
                             p.off_step += want != 0.0 || bw.n[e] != 0;
                         } else {
                             const double r = std::fabs(got - want) / double(bw.dw);
-                            p.off_step += !(r <= 0.5005);
+                            p.off_step += !(r <= 0.55);
                             p.worst = std::max(p.worst, r);
                         }
                     }
@@ -1918,13 +1918,15 @@ int run_int8_mode(const std::string & fixture, const std::string & gguf, int rou
     };
 
     const Row rows[] = {
-        { "joint",    -1            },
-        { "int8",     i8::MODE_FULL },
-        { "int8-reg", i8::MODE_REG  }
+        { "joint",     -1            },
+        { "int8",      i8::MODE_FULL },
+        { "int8-feed", i8::MODE_FEED },
+        { "int8-reg",  i8::MODE_REG  }
     };
+    constexpr size_t N_ROWS = sizeof(rows) / sizeof(rows[0]);
     for (int r = 0; r < rounds; ++r) {
-        for (size_t i = 0; i < 3; ++i) {
-            const Row & row = rows[r % 2 ? 2 - i : i];
+        for (size_t i = 0; i < N_ROWS; ++i) {
+            const Row & row = rows[r % 2 ? N_ROWS - 1 - i : i];
             unsigned    count, sum, flags;
             Train       t;
             if (row.mode < 0) {

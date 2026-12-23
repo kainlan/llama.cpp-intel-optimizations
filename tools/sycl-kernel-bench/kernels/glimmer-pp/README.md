@@ -466,58 +466,93 @@ backend path and not in `libexperiment.so` (`check-isa.py` pins that library's f
 
 32 threads per work-group own 512 rows (16 rows each, TM 2 x 8); a joint work-group covers 16 outputs of gate and up
 (TJ 2), a down work-group 32. The weight expansion is shared through SLM, double-buffered with split barriers
-(fence, signal, loads of the next half, wait): in step m every thread expands a slice of block m+1 and stores it to
-the other bank, then the 8-group dpas chain of block m reads the int8 B operand from SLM. The expansion is
-`n = floor(q * a + b) - 128`, with `s127 = 127 / amax`, `a = d * sc * s127`, `b = 128.5 - dmin * mn * s127` and
-`d_w = amax / 127`, where `amax` is the largest `|w|` of the block taken from the ends of each group's range (group
-scale times 0 and times 15, minus its minimum), so the 256 weights are not scanned. A block with `amax = 0` has
-`s127 = 0` and gives zeros, not NaN. The nibble to float to byte conversion truncates, so the value is the floor and
-needs no clamp; an XOR with 0x80 turns the unsigned `n + 128` into the signed `n`. The expansion of the scales (stage
-A: 12 scale bytes and d/dmin to `amax`, `d * sc`, `dmin * mn`, published through a small SLM meta bank two blocks
-ahead) runs on half the threads, the expansion of the payload (stage B) on all of them. Mode `reg` replaces every
-weight, header and SLM feed with registers (no loads, no barriers; wrong results; timing only, the "no-loop-loads"
-upper bound). Mode `neg` adds 7 to one scale (block 0, group 3) in the expansion only: the negative control of the
-accuracy check.
+(fence, signal, loads of the next steps, wait): in step m every thread expands a slice of block m+1 and stores it to
+the other bank, then the 8-group dpas chain of block m reads the int8 B operand from SLM. The expansion is integer
+only (round 2; round 1 went through float and measured 161 to 173 ms). Per block: `amax` is the largest `|w|`, taken
+from the ends of each group's range (group scale times 0 and times 15, minus its minimum), so the 256 weights are not
+scanned; `dw = amax / 127`; `s = 32512 * (1 / amax)`; per group the pair `a = rne(ds * s)`, `b = rne(128 - dm * s)` as
+16-bit integers (`ds = d * sc`, `dm = dmin * mn`); and each weight is `n = int16(q * a + b) >> 8`, the high byte of a
+16-bit wrapping multiply-add on the nibble `q`. That is three word instructions per 32 lanes, no float conversion, no
+clamp (the exact value never leaves -32392 .. 32648); the error is 0.531 step at most (half a step plus 0.031 of
+rounding in `a` and `b`). A block with `amax = 0` has `s = 0` and gives zeros, not NaN. The work is split in three
+stages over a pipeline of steps (the lead's round-2 plan: one spare stage so that no thread does a long stage twice):
+stage A (threads with `hi = 0`, step m+3) decodes the header of block m+3 (`ds`, `dm`, the group extremes) into a small
+SLM meta bank; stage A2 (threads with `hi = 1`, step m+2) takes the block extreme, then `s`, `a`, `b` and `dw` and
+publishes the pair as 16-bit words; stage B (all threads, step m+1) expands one nibble half of one payload quad from
+the pair. Stage code runs after the dpas of the block are issued and before the first read of a chain result (the
+systolic pipe drains meanwhile). Mode `reg` replaces every weight, header and SLM feed with registers (no loads, no
+barriers; wrong results; timing only, the "no-loop-loads" upper bound). Mode `feed` runs the whole loop with the same
+slab loads, activation loads, barriers and accumulation, with the expansion done once before it and no weight loads
+inside it (wrong results; timing only). Mode `neg` adds 7 to one scale (block 0, group 3) in the expansion only: the
+negative control of the accuracy check.
 
-### Instruction budget (written before any timing; measured on the device text)
+### Instruction budget (written before any round-2 timing; measured on the device text)
 
 `check-int8-isa.py` reads the GEN assembly of every Gemm variant and counts the hot loop (two K256 blocks = 64 int8
-dpas; 256 GRF in full and neg, 128 in reg; no scratch message in any of the six variants):
+dpas; 256 GRF in full and neg, 128 in reg and feed; no scratch message in any of the eight variants). The static count
+adds both `hi` paths of the stage code; a thread runs one of them. The dynamic bounds walk every branch path of the
+loop in the device text of the joint kernel (`cfg2.py` in the logs of this round): fewest and most instructions a
+thread can run per hot loop.
 
-| variant | dpas | ALU | of which mov / mad / mul / add | send | sync |
+| variant | dpas | static ALU (joint / down) | dynamic ALU, fewest to most | send | sync |
 |---|---|---|---|---|---|
-| full, joint and down | 64 | 585 | 286 / 84 / 80 / 15 | 70 | 51 |
-| neg | 64 | 610 | | 70 | 41 |
-| reg (no loop loads) | 64 | 217 | | 10 | 15 |
+| round 1 full (float expansion) | 64 | 585 | 585 (nearly branch free) | 70 | 51 |
+| round 2 full, stages before the dpas | 64 | 645 / 613 | 317 to 506 | 88 | 55 to 57 |
+| round 2 full, stages behind the dpas issue | 64 | 621 / 589 | 274 to 484 | 88 | 46 to 47 |
+| feed (new arm) | 64 | 259 | 259 | 50 | 32 to 34 |
+| reg (no loop loads) | 64 | 217 | 217 | 10 | 12 to 15 |
 
-Per int8 dpas that is 9.1 ALU (full) and 3.4 (reg), against 15.8 and 11.6 in the 2sde kernels (68 dpas, 1009 ALU
-full, 742 reg). The movs are mostly the expansion (byte to float and back conversions take two instructions per
-register) and the int32 to float conversion of the accumulate (64 per hot loop).
+What the device text shows: the expansion compiled to 32-lane word instructions (shr, and, mad, shr, bfn per register
+of the payload: no float and no byte round trip). The 32 dpas of a block issue in groups of four to five with a
+`sync.nop` or an SLM send between the groups; the chain-result reads (the conversion and the scaled add, about 107
+ALU per block) come after the last dpas and wait for the pipe to drain. In round 1 the stage code was in front of the
+dpas, so the thread ran its ALU before and after the systolic work and never in its shadow; it is now between the
+dpas and the result reads (round 2 text: the block of 32 dpas holds 32 ALU and the 107 of the epilogue are in one
+block behind the stage code). Whether the hardware hides stage ALU there is what the `int8` against `int8-feed` arms
+will say; the compiler does not interleave across the stage branches, so the overlap is only what the program order
+gives.
 
-### Predicted time, before measuring
+### Model, corrected with the round 1 and round 2 measurements
 
-Model per execution unit: a K16 int8 dpas of this shape is 4096 multiply-accumulates at 256 per clock = 16 cycles, so
-the hot loop is 1024 cycles of systolic work. Floor for the 51 FFNs: 51 x 832 core-panels x 4096 cycles = 77.9 ms at
-2231 MHz, 62.1 ms at 2800 MHz. The quantiser and requantiser add about 3.5 ms (about 40 MB moved per FFN, memory
-bound, so the same at both clocks).
+Floor: a K16 int8 dpas of this shape is 4096 multiply-accumulates at 256 per clock = 16 cycles, so the hot loop is
+1024 cycles of systolic work, 51 x 832 core-panels x 4096 cycles = 77.9 ms at 2231 MHz (62.1 ms at 2800 MHz); the
+quantisers add about 3.5 ms.
 
-The plan section 76 measurements calibrate the cost of an ALU instruction: with the 2sde loops, 1009 ALU gave 175 to
-192 ms and 742 ALU gave 127 to 136 ms, that is about 2.4 to 2.6 clocks per counted ALU instruction with the systolic
-work hidden underneath (a line through the two points has a negligible intercept). That is the scenario "calibrated".
+The round 1 prediction (109 to 117 ms at 2231 MHz, from 2.4 to 2.6 clocks per ALU instruction hidden under the
+systolic work) was wrong: measured 161 to 173 ms. The measured points, as ms for the 51 FFNs and the ALU count of the
+hot loop of the kernel that produced them:
 
-| scenario | cycles per hot loop | 2231 MHz | 2800 MHz |
-|---|---|---|---|
-| a: ALU 1 clock, fully overlapped (floor) | 1024 | about 81 ms | about 66 ms |
-| c: calibrated, 2.4 to 2.6 clocks per ALU, overlapped | 1386 to 1498 | about 109 to 117 ms | about 88 to 95 ms |
-| b: ALU 1 clock, no co-issue with the systolic pipe | 1609 | about 126 ms | about 101 ms |
+| kernel | hot-loop ALU | measured ms |
+|---|---|---|
+| int8-reg (round 1, 217 ALU, no loop loads) | 217 | 96.5 to 98.3 |
+| int8 (round 1) | 585 | 161 to 173 |
+| 2sde joint (the control for this work) | 1009 | 179.9 |
 
-Verdict of the budget: the 110 ms screen at 2231 MHz is not guaranteed and is the edge of the calibrated scenario.
-It is met in scenario a, missed in b and straddled by c. The card does not hold 2800 MHz with real operands (about
-2231 to 2440 measured earlier), so the 2231 column is the one to read. The `int8-reg` arm (217 ALU, scenario c: 1024
-cycles, so systolic-bound, about 82 ms) isolates the operand supply; if full is far above it, the expansion ALU is the
-limit, and the open follow-ups below are the first things to cut. The calibration is from a different instruction mix
-(int32 multiply-adds that this kernel no longer has); this mix is mostly float moves and multiply-adds, so scenario c
-is a guess, not a bound.
+The line through the first two is 0.18 to 0.19 ms per ALU instruction of the hot loop (the lead's cycle figures: about
+2200 against 1185 cycles per hot loop, 2.76 cycles per extra instruction). That is more than one clock per
+instruction, so the instructions are not hidden under the dpas: stage and epilogue ALU run in series with the systolic
+work of the same thread (the three-threads-per-pipe overlap that was assumed does not appear). The 2sde pair of section
+76 (1009 ALU 175 to 192 ms, 742 ALU 127 to 136 ms) has the same slope, 0.18 ms per instruction, with a different
+instruction mix. The joint kernel does not sit on that line (1009 ALU would give about 245 ms, it measures 180): a
+mix of mostly float and half instructions costs less per instruction, about half (the lower-slope scenario below).
+
+Prediction for the round 2 kernels, written before any timing: `int8-reg` stays at 97.4 ms (the same 217 ALU). For
+`int8`, `ms = 97.4 + c * (dynamic ALU - 217)` with the dynamic count between 400 (a typical path; the fewest is 274) and
+484 (the most):
+
+| scenario | c ms per ALU | `int8` ms (400 to 484 ALU) |
+|---|---|---|
+| measured slope (round 1 vs reg, and the 2sde pair) | 0.189 | 132 to 148 |
+| lower slope, as the joint kernel's mix (half) | 0.095 | 115 to 123 |
+| stage ALU fully hidden behind the dpas (the reorder works) | 0 for the stages | about 97 + the epilogue part, 100 to 110 |
+
+The sends (88 against 70 in round 1) and the sync (46 against 51) are not in the model; there is no measured price for
+a send, which the `feed` arm gives: `int8-feed` is 259 ALU and 50 sends, so `ms = 97.4 + 0.189 x 42 = 105` plus what
+the SLM feed and the barriers cost, which is the difference to read. The expected readings are: `int8-reg` 96 to 98,
+`int8-feed` 105 to 125, `int8` 115 to 150 with 130 to 140 the middle. The 110 ms screen is therefore expected to be
+missed and the 173.15 ms budget (the joint control measures 179.9) met by a margin of about 25 to 40 ms; the figure
+that decides the next step is `int8` minus `int8-feed` (the expansion and the scale stages, about 40 ALU worth of
+epilogue not included) against `int8-feed` minus `int8-reg` (the SLM feed and the barriers).
 
 ### One scale per 32 columns (the second arm the lead offered): left out
 
@@ -554,12 +589,14 @@ TMPDIR="$D" icpx -std=c++17 -O3 -fsycl -Iggml/src/ggml-sycl -I"$src" "$src/repla
 `check-int8-isa.py` needs pyelftools and the Intel GPU disassembler (`iga64`) from the oneAPI environment.
 
 Host-side results of this session (no device): `int8-ref-check` passes (309,072 blocks of the weight rule, `n` within
--127..127, worst `|n * d_w - w|` 0.5000 steps; ggml cross-check worst 0.546 of its tolerance; device emulation worst
-0.098 of its bound; the wrong-scale control leaves the fp32 noise of the emulation in 382 of 400 trials).
+-127..127, worst `|n * d_w - w|` 0.5311 steps against the 0.55 rule; ggml cross-check worst 0.546 of its tolerance;
+device emulation worst 0.090 of its bound; the wrong-scale control leaves the fp32 noise of the emulation in 391 of 400
+trials, and the exact-value bound in none).
 `replay --int8-weights` on `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` (layers 0, 25, 50; up, gate, down; 519,168 blocks
-each) passes: no `n` out of range, no non-finite value, no block further than 0.5005 steps from the Q4_K weight (zero
-blocks: none), and 96 sampled dot products per tensor stay within 0.089 of the rounding bound. `replay --self-test`
-passes.
+each) passes: no `n` out of range, no non-finite value, no block further than 0.55 steps from the Q4_K weight (worst
+0.5273; zero blocks: none; up to 63,748 blocks per tensor carry an element whose result may flip with the device's
+last-bit rounding of `a` or `b`, which the emulation budget includes), and 96 sampled dot products per tensor stay
+within 0.082 of the rounding bound. `replay --self-test` passes.
 
 `replay --int8 F M [--rounds n]` (device mode, the lead's GPU protocol; default 3 rounds) runs these phases in
 order; a failed check sets the exit code and the later phases still run, except that a control parity failure ends
@@ -576,9 +613,10 @@ the run:
    negative control: every sample where the emulated wrong scale moves the value by more than four emulation budgets
    must leave the emulation budget on the device (at least 20 such samples are required); otherwise exit 3. The
    difference from the FP16 control on the same layer is printed as relative L2 and max |diff|.
-4. Timing, interleaved, `rounds` rounds of three trains in an alternating order: `joint` (the FP16 control, 2 events
-   per FFN), `int8` (4 events per FFN: quantiser, joint, quantiser, down) and `int8-reg` (the no-loop-loads arm; its
-   results are wrong by construction and are not compared). The train verdict is the replay's own (gaps and inner
+4. Timing, interleaved, `rounds` rounds of four trains in an alternating (forward, then reverse) order: `joint` (the
+   FP16 control, 2 events per FFN), `int8` (4 events per FFN: quantiser, joint, quantiser, down), `int8-feed` (the
+   whole loop with the expansion done once before it: it prices the SLM feed and the barriers) and `int8-reg` (the
+   no-loop-loads arm); the results of the last two are wrong by construction and are not compared. The train verdict is the replay's own (gaps and inner
    time under 5 %, quantiser events at least 2 us, GEMM events at least 0.5 ms). After every `int8` train the
    whole-FFN output of all 51 layers is compared with the control (`half_rel_l2`, `down_rel_l2` on every row; sanity
    limits 0.05 for the SwiGLU half and 0.10 for the down output, exit 3 above them or on a non-finite value).
@@ -595,7 +633,8 @@ GLIMMER_R0NK=guarded GLIMMER_FREQ_DIR=<dir> ONEAPI_DEVICE_SELECTOR=level_zero:0 
 
 ### Open follow-ups
 
-Where the ALU goes (candidates if the measured time sits above the screen): the byte to float to byte conversions of
-the expansion (two instructions per register each, 286 movs in the loop); a fixed-point expansion that avoids the
-float round trip; expanding once per work-group pair instead of per thread slice; 4-bit dense systolic (u4/s4 dpas)
-would halve the weight feed. A 7-bit activation variant was rejected for accuracy.
+Round 2 took the byte conversions out (the 286 movs of round 1) and moved half of the expansion's second stage to a
+spare stage. If `int8` minus `int8-feed` is still the large part: interleave the stage slices between the dpas groups
+in the source (the stage branches keep the compiler from doing it); expand once per work-group pair instead of per
+thread slice; 4-bit dense systolic (u4/s4 dpas) would halve the weight feed. A 7-bit activation variant was rejected
+for accuracy.

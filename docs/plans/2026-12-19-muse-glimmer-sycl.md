@@ -3037,10 +3037,34 @@ true largest weight of each block; the bound from the group ends is a little coa
 
 The kernels of section 77 are in `tools/sycl-kernel-bench/kernels/glimmer-pp/int8-ffn.cpp`: eight chained int8 dpas per
 K256 block, one conversion and one scaled add, no minimum term, the Q4_K block expanded to int8 with one scale from the
-ends of each group's range, shared through double-buffered SLM. The hot loop (two blocks) is 64 dpas and 585 ordinary
-instructions (217 in the arm without loop loads), against 68 and 1009 (742) in section 76. Predicted time for the 51
-FFNs, from the section 76 calibration of about 2.4 to 2.6 clocks per ordinary instruction: 109 to 117 ms at 2231 MHz
-(88 to 95 ms at 2800 MHz), 81 ms if the instructions overlap fully, 126 ms without co-issue. The 110 ms screen is
-therefore at the edge and not guaranteed. The host checks pass (the weight rule on 309,072 extreme and random blocks
-and on the real weights of layers 0, 25 and 50, the dot against ggml's own Q4_K x Q8_K, the device emulation, the
-wrong-scale control). The measured result goes below when the lead has run `replay --int8`.
+ends of each group's range, shared through double-buffered SLM.
+
+Round 1 measured 161 to 173 ms (joint control 179.9 ms, the no-loop-loads arm 96.5 to 98.3 ms; floor 77.9 ms at
+2231 MHz). Its prediction of 109 to 117 ms was wrong: it used 2.4 to 2.6 clocks per hidden instruction from the
+section 76 calibration, but the measured slope between the 217-instruction arm and the 585-instruction kernel is
+0.19 ms per hot-loop instruction (about 2.8 clocks), and the instructions do not hide under the dpas.
+
+Round 2 (d4h3) expands in 16-bit fixed point, no float: per group `a = rne(ds * s)`, `b = rne(128 - dm * s)` with
+`s = 32512 / amax`, and `n = int16(q * a + b) >> 8` (word instructions, three per 32 lanes). The threads with `hi = 0`
+decode the header, the threads with `hi = 1` take the block extreme and make the pair (the spare stage), every thread
+expands one nibble half of a payload quad, and the stage code runs between the last dpas issue and the first
+chain-result read. Host checks: worst `|n * d_w - w|` 0.5311 steps (rule 0.55) on 309,072 blocks and 0.5273 on the
+real blocks of layers 0, 25 and 50; the dot against ggml's Q4_K x Q8_K 0.546 of its tolerance; the emulation 0.090 of
+its bound; the wrong-scale control caught in 391 of 400 trials.
+
+Instruction table of the hot loop (two K256 blocks, 64 dpas in every row), written before the lead measures:
+
+| variant | static ALU | dynamic ALU (fewest to most) | send | sync |
+|---|---|---|---|---|
+| round 1 full | 585 | 585 | 70 | 51 |
+| round 2 full, joint / down | 621 / 589 | 274 to 484 | 88 | 46 to 47 |
+| `int8-feed` (new arm) | 259 | 259 | 50 | 32 to 34 |
+| `int8-reg` | 217 | 217 | 10 | 12 to 15 |
+
+Predicted time for the 51 FFNs, `97.4 + c * (dynamic ALU - 217)` ms with 400 to 484 dynamic instructions on a typical
+path: the measured slope c = 0.19 ms gives 132 to 148 ms; a lower slope (0.095 ms, about 1.4 clocks, the mix of the
+joint kernel) gives 115 to 123 ms; full hiding of the stage ALU gives 100 to 110 ms. Central expectation 130 to 140 ms,
+`int8-feed` 105 to 125 ms, `int8-reg` 96 to 98 ms. The 110 ms screen is expected to be missed; the 173.15 ms budget is
+expected to be met by 25 to 40 ms. The sends (88 against 70) and the barriers are not in the model. The measured result
+goes below when the lead has run `replay --int8`; the `int8` minus `int8-feed` minus `int8-reg` split says whether the
+expansion or the SLM feed is the next target.

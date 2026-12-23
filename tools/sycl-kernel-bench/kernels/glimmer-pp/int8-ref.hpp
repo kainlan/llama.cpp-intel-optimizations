@@ -90,21 +90,56 @@ inline double ref_dot(const uint8_t * wrow, const int8_t * qa, const float * da,
 }
 
 // The weight rule of the int8 chain. One Q4_K block of one output column becomes 256 signed bytes n[k] with ONE
-// scale dw (a float), so the dequantised weight is n * dw:
+// scale dw (a float), so the dequantised weight is n * dw. In 8.8 fixed point, per group g of 32 elements:
 //   ds_g = d * sc_g, dm_g = dmin * mn_g          (weight of nibble q in group g is ds_g * q - dm_g)
 //   amax = max over the 8 groups of max(|15 ds_g - dm_g|, |dm_g|)   (the two ends of every group)
-//   dw   = amax / 127,  s127 = 127 * (1 / amax),  x = q * (ds_g * s127) + (128.5 - dm_g * s127),  n = trunc(x) - 128
-// x is positive (1.5 .. 255.5) so the truncation is round-half-up of the weight in units of dw. A zero block
-// (amax == 0) gives dw = 0 and n = 0 for every element, never NaN. `neg` adds 7 to the scale of group 3 (MODE_NEG;
-// the caller says whether this is block 0). `amb[k]` marks an element whose x lies within 2e-4 of an integer: the
-// device's own last-bit rounding of x may pick the other neighbour there.
-constexpr float TIE = 2e-4f;
+//   dw   = amax / 127,  s = 32512 * (1 / amax)   (32512 = 127 * 256)
+//   a_g  = rne(ds_g * s),  b_g = rne(128 - dm_g * s)             (16-bit integers; 128 is the rounding half step)
+//   v    = q * a_g + b_g  (16-bit wrapping arithmetic),  n = v >> 8 (arithmetic: the high byte of v)
+// v / 256 is the weight in units of dw plus a half, so n is the weight rounded half up; a and b carry rounding errors
+// of at most half a unit of 1/256 each (15 * 0.5 + 0.5 over 256 = 0.031 step at q = 15), so n stands within 0.531 step
+// of the weight, and the true v never leaves -32392 .. 32648 so the 16 bits hold it and n stays in -127..127. A zero
+// block (amax == 0) gives dw = 0, a = 0, b = 128 and n = 0 for every element, never NaN. `neg` adds 7 to the scale of
+// group 3 (MODE_NEG; the caller says whether this is block 0). `amb[k]` marks an element whose n changes when a or b of
+// its group is rounded the other way, which the device may do where 256 * A or 256 * B lies within the evaluation noise
+// of a half integer (its reciprocal and fused multiply-adds are not required to match the host's last bit).
+constexpr float TIE_REL = 1.5e-6f;  // relative noise of s * ds and s * dm
+constexpr float TIE_ABS = 1e-4f;
 
 struct block_weights {
     float  dw;
     int8_t n[QK];
     bool   amb[QK];
 };
+
+// The fixed-point pair of one group and the pair rounded the other way where the rounding is within the noise.
+struct group_fixed {
+    int a, b, a_alt, b_alt;
+};
+
+inline int round_alt(float x, int r, float tol) {
+    const float fl = std::floor(x);
+    if (std::fabs(x - fl - 0.5f) >= tol) {
+        return r;
+    }
+    return r == int(fl) ? int(fl) + 1 : int(fl);
+}
+
+inline group_fixed make_group_fixed(float ds, float dm, float s) {
+    group_fixed g;
+    const float xa = ds * s, xb = 128.f - dm * s;
+    g.a     = int(std::nearbyint(xa));
+    g.b     = int(std::nearbyint(xb));
+    g.a_alt = round_alt(xa, g.a, TIE_REL * std::fabs(xa) + TIE_ABS);
+    g.b_alt = round_alt(xb, g.b, TIE_REL * (std::fabs(dm * s) + 128.f) + TIE_ABS);
+    return g;
+}
+
+// n of nibble q under the 16-bit wrapping arithmetic of the device.
+inline int fixed_n(int q, int a, int b) {
+    const uint16_t v = uint16_t(q * a + b);
+    return int(int16_t(v)) >> 8;
+}
 
 inline void expand_block(const uint8_t * w, bool neg, block_weights & out) {
     uint16_t hd, hm;
@@ -122,24 +157,29 @@ inline void expand_block(const uint8_t * w, bool neg, block_weights & out) {
         dm[g] = dmin * float(mn);
         amax  = std::fmax(amax, std::fmax(std::fabs(15.f * ds[g] - dm[g]), std::fabs(dm[g])));
     }
-    const float s127 = amax != 0.f ? 127.f * (1.f / amax) : 0.f;
-    out.dw           = amax * (1.f / 127.f);
+    const float s = amax != 0.f ? 32512.f * (1.f / amax) : 0.f;
+    out.dw        = amax * (1.f / 127.f);
+    group_fixed gf[8];
+    for (int g = 0; g < 8; ++g) {
+        gf[g] = make_group_fixed(ds[g], dm[g], s);
+    }
     for (int k = 0; k < QK; ++k) {
-        const int   g = k / 32;
-        const float x = float(nibble(w, k)) * (ds[g] * s127) + (128.5f - dm[g] * s127);
-        out.n[k]      = int8_t(int(std::floor(x)) - 128);
-        out.amb[k]    = std::fabs(x - std::nearbyint(x)) < TIE;
+        const group_fixed & f = gf[k / 32];
+        const int           q = nibble(w, k);
+        const int           n = fixed_n(q, f.a, f.b);
+        out.n[k]              = int8_t(n);
+        out.amb[k] =
+            fixed_n(q, f.a_alt, f.b) != n || fixed_n(q, f.a, f.b_alt) != n || fixed_n(q, f.a_alt, f.b_alt) != n;
     }
 }
 
 // The device algorithm of the int8 chain in the same arithmetic. Per block: the expansion above, the exact int32
 // chain I = sum n * q_a (|I| < 2^23, so also exact as float), then acc += float(I) * da * dw in fp32.
 //  value  the emulated output;
-//  bound  how far the emulation may stand from ref_dot: every weight is rounded to a multiple of dw (half a step plus
-//         the float evaluation of x), plus the fp32 accumulation noise;
+//  bound  how far the emulation may stand from ref_dot: every weight is rounded to a multiple of dw (0.55 step: half a
+//         step plus the fixed-point error of a and b), plus the fp32 accumulation noise;
 //  fp32   how far a faithful device run may stray from the emulation: the fp32 accumulation noise plus, for every
-//         element whose x is within TIE of an integer, the value of one flipped weight step (the device may round
-//         that x the other way).
+//         element marked amb, the value of one flipped weight step (the device may round a or b the other way).
 inline result emulate(const uint8_t * wrow, const int8_t * qa, const float * da, int K, bool neg = false) {
     float         acc = 0;
     double        l1 = 0, round_bound = 0, flip = 0;
@@ -158,7 +198,7 @@ inline result emulate(const uint8_t * wrow, const int8_t * qa, const float * da,
         const float t = float(chain) * da[b];
         acc += t * bw.dw;
         l1 += std::fabs(double(t) * double(bw.dw));
-        round_bound += 0.5005 * double(bw.dw) * double(std::fabs(da[b])) * asum;
+        round_bound += 0.55 * double(bw.dw) * double(std::fabs(da[b])) * asum;
         flip += double(bw.dw) * double(std::fabs(da[b])) * aflip;
     }
     // up to three fp32 roundings per block (the two products and the accumulate), each half an ulp of the partial sum
