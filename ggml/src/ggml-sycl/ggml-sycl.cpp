@@ -119530,7 +119530,7 @@ struct ggml_sycl_q4_prompt_group {
 };
 
 // The FFN group's kernels are the 8-bit product unless GGML_SYCL_PP_FFN_INT8=0 (the exact FP16 path). Read once.
-// Unset, empty and 1 are on; any other value is the default (on) and says so once.
+// Unset, empty and 1 are on; any other value is off and says so once: whoever sets it most likely wants it off.
 static bool ggml_sycl_q4_prompt_int8_enabled() {
     static const bool on = [] {
         const char * v = std::getenv("GGML_SYCL_PP_FFN_INT8");
@@ -119539,10 +119539,10 @@ static bool ggml_sycl_q4_prompt_int8_enabled() {
                 return true;
             case GGML_SYCL_Q4_INT8_SWITCH_BAD:
                 GGML_LOG_WARN(
-                    "[SYCL] GGML_SYCL_PP_FFN_INT8=%s is not 0 or 1: the 8-bit prompt FFN stays on "
-                    "(0 turns it off)\n",
+                    "[SYCL] GGML_SYCL_PP_FFN_INT8=%s is not 0 or 1: the 8-bit prompt FFN is off "
+                    "(unset it or set 1 for the default)\n",
                     v);
-                return true;
+                break;
             case GGML_SYCL_Q4_INT8_SWITCH_OFF:
                 break;
         }

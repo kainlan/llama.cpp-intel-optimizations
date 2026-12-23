@@ -226,7 +226,7 @@ static void check_sweep() {
 }
 
 // GGML_SYCL_PP_FFN_INT8: the path is on by default. Unset, empty and "1" are on and silent; "0" turns it off; every
-// other value is on and warned about once. The verdict is of the exact text, so "00", "0 " and "false" are not "0".
+// other value is off and warned about once. The verdict is of the exact text, so "00", "0 " and "false" are not "0".
 static void check_switch() {
     struct row {
         const char *             value;

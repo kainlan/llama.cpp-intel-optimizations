@@ -3217,11 +3217,11 @@ changes tokens; the switch is read once and the first use prints one WARN. Atten
 - It was off by default at first: it changes the numbers, and turning it on was the user's decision.
 
 **Decision 2026-12-23 (llama.cpp-dw8e): on by default.** `GGML_SYCL_PP_FFN_INT8` unset, empty or `1` is on; `0` is the
-exact FP16 path; any other value is the default (on) with one WARN that names the value and says that `0` turns it off.
+exact FP16 path; any other value is off too, with one WARN that names the value.
 Reason: the CPU backend rounds activations the same way (one scale per 256 values), and decode on this card also
 multiplies 8-bit activations, so prompt processing now matches how the rest of the engine already treats activations.
-Limit: the CPU keeps the stored Q4_K weights as they are, while this kernel also re-rounds the weights to 16-bit fixed
-point per 256 block, which adds a KL of about 0.0002 (0.00130 against 0.00111 in section 75). The first use prints one INFO
+Limit: the CPU keeps the stored Q4_K weights as they are, while this kernel also re-rounds them to int8 with one
+scale per 256 block, which adds a KL of about 0.0002 (0.00130 against 0.00111 in section 75). The first use prints one INFO
 line that says how to get the exact path. Byte-exact captures are taken with the switch at 0 (section 74, ruling 6).
 
 **Gates on the merged tip (ed3c1c033e, switch unset).** The section 13 capture is unchanged and its log shows every
