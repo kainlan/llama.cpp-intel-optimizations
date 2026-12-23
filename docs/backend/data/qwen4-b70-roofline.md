@@ -543,9 +543,23 @@ this model is inferred, not measured here. Replay off moves the accepted run's l
 (1.58), so "byte-identical to the accepted run" also pins the replay history. Compare a change that re-plans against
 its control with `GGML_SYCL_DISABLE_GRAPH=1` on both arms.
 
-The two replay-off loads also ran the prompt in 4,340 and 4,304 ms. The five loads with replay on, across four builds,
-took 4,876 to 5,380 ms. Decode was slower without replay: median step 47.5 and 45.2 ms against 34.3 to 42.0. The cause
-of the prompt cost is not known yet. Data: `qwen4-b70-vmox-691572b2da.tsv`.
+With replay off packing saved 1.79 ms per step (paired median, 79% of 127 steps; the last quarter 0.35), against 2.42
+with replay on. One pair each, packing off first both times. Data: `qwen4-b70-vmox-691572b2da.tsv`.
+
+**Prompt time follows host CPU load, not graph replay (`llama.cpp-e7kj`, 2026-12-23).** The two replay-off loads above ran
+the prompt in 4,340 and 4,304 ms, five replay-on loads in 4,876 to 5,380. A second set at `6b47c83032`, one load per arm
+and replay off first, does not repeat that:
+
+| arm | prompt ms | host-tier splits ms | other splits ms | CPU expert compute ms | median decode step ms |
+|---|---|---|---|---|---|
+| replay off | 4,812 | 2,335 | 2,185 | 1,257 | 59.6 |
+| default | 4,500 | 2,159 | 2,064 | 1,157 | 35.9 |
+| `GGML_SYCL_NO_SEG_GRAPH=1` | 4,287 | 1,957 | 2,053 | 1,005 | 45.2 |
+
+The prompt records no graph in any arm. The difference sits mostly in the four host-tier splits of each micro-batch and
+moves with the CPU expert compute, while other processes used 1 to 7 cores. A single prompt time on this host therefore
+carries about 500 ms of load noise in the default arm alone (4,500 to 5,270 ms over builds). Decode does need replay:
+35.9 ms per step against 45 to 60 without it. The default arm's logits are byte-identical to the accepted run.
 
 ## Matched baseline and ranked ceilings (A2, `llama.cpp-31oy`)
 
