@@ -2933,3 +2933,11 @@ int8 x int8 systolic products. The rule for this path is therefore a measured qu
 2. *Speed, no model (2sde).* An isolated kernel for the 512 x 64 x K tile on real operands: J and D trains as in §59,
    against the exact control in the same process. A screen of 110 ms for the 51 FFNs is needed to be worth integrating.
 3. Only if both hold: a production package behind an opt-in switch, then the decision on the default.
+
+### 76. Int8 FFN kernel trial (2sde, design and screen)
+
+The isolated kernel pair, its instruction budget, the predicted time at 2231 and 2800 MHz (87 and 69 ms with full
+overlap, 126 and 100 ms with a half-rate integer multiply-add, 169 and 135 ms without co-issue) and the reason the
+one-scale-per-32 arm is left out (about 31 ALU per int8 dpas, about 160 ms at 2231 MHz even with perfect overlap) are in
+`tools/sycl-kernel-bench/kernels/glimmer-pp/README.md`, section "Int8 trial". The measured result goes below when the
+lead has run the arms.
