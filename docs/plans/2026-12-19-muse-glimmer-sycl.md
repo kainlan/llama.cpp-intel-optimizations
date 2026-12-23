@@ -3201,8 +3201,8 @@ changes tokens; the switch is read once and the first use prints one WARN. Atten
 - Quantising from the F16 half, not from the norm step: the half is what the exact path already reads, so no norm
   kernel changes. It adds one F16 rounding in front of the int8 rounding; section 75 rounded the F32 value straight to
   int8 with one scale per 256 columns. The F16 step is far finer than an int8 step (11 bits against 7), so it is
-  expected to be small next to the 8-bit error, but the quality figures of section 75 were not measured through it. The
-  quality run owed in the s9j7 report measures that. A norm that emitted int8 and scales itself would drop the round
+  expected to be small next to the 8-bit error. The quality runs below went through it and match the simulation of
+  section 75 (KL 0.00125 against 0.00130 on text 1). A norm that emitted int8 and scales itself would drop the round
   trip, and needs a change to the norm kernel.
 - Memory: no new allocation. The int8 data and the scales sit in the group's dead gate/up output slots. Every refusal
   (shape, layout, buffer, alias, size) comes before the first submission, and the exact group runs instead.
