@@ -295,8 +295,8 @@ int main(int argc, char ** argv) {
     for (const shape & c : cases) {
         run_case(q, c, seed++);
     }
-    for (size_t nb : { size_t(32), size_t(64), size_t(96), size_t(256), size_t(1024), size_t(32768 + 32),
-                           size_t(524288 - 32) }) {
+    for (size_t nb :
+         { size_t(32), size_t(64), size_t(96), size_t(256), size_t(1024), size_t(32768 + 32), size_t(524288 - 32) }) {
         run_small(q, nb, seed++);
     }
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
