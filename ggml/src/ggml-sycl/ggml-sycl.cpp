@@ -119530,11 +119530,21 @@ struct ggml_sycl_q4_prompt_group {
     float *                  down_d = nullptr;
 };
 
-// GGML_SYCL_PP_FFN_INT8=1 swaps the FFN group's kernels for the 8-bit product. Read once. It changes tokens.
+// GGML_SYCL_PP_FFN_INT8=1 swaps the FFN group's kernels for the 8-bit product. Read once. It changes tokens, so
+// only the value 1 turns it on; any other non-empty value other than 0 stays off and says so once.
 static bool ggml_sycl_q4_prompt_int8_enabled() {
     static const bool on = [] {
         const char * v = std::getenv("GGML_SYCL_PP_FFN_INT8");
-        return v && std::strcmp(v, "0") != 0 && *v;
+        switch (ggml_sycl_q4_int8_parse_switch(v)) {
+            case GGML_SYCL_Q4_INT8_SWITCH_ON:
+                return true;
+            case GGML_SYCL_Q4_INT8_SWITCH_BAD:
+                GGML_LOG_WARN("[SYCL] GGML_SYCL_PP_FFN_INT8=%s is not 1: the 8-bit prompt FFN stays off\n", v);
+                break;
+            case GGML_SYCL_Q4_INT8_SWITCH_OFF:
+                break;
+        }
+        return false;
     }();
     return on;
 }

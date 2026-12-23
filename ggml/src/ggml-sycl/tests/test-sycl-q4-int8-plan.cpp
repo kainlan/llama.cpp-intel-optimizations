@@ -155,8 +155,35 @@ static void check_sweep() {
     check_condition(ok == 4000 && refused == 0);
 }
 
+// GGML_SYCL_PP_FFN_INT8: only "1" turns the path on; unset, empty and "0" are off and silent; every other value is
+// off and warned about. The verdict is of the exact text, so "01", "1 " and "true" are not "1".
+static void check_switch() {
+    struct row {
+        const char *              value;
+        ggml_sycl_q4_int8_switch  want;
+    };
+    const row rows[] = {
+        { nullptr, GGML_SYCL_Q4_INT8_SWITCH_OFF }, { "", GGML_SYCL_Q4_INT8_SWITCH_OFF },
+        { "0", GGML_SYCL_Q4_INT8_SWITCH_OFF },     { "1", GGML_SYCL_Q4_INT8_SWITCH_ON },
+        { "2", GGML_SYCL_Q4_INT8_SWITCH_BAD },     { "yes", GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "on", GGML_SYCL_Q4_INT8_SWITCH_BAD },    { "off", GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "false", GGML_SYCL_Q4_INT8_SWITCH_BAD }, { "true", GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { " ", GGML_SYCL_Q4_INT8_SWITCH_BAD },     { "00", GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "01", GGML_SYCL_Q4_INT8_SWITCH_BAD },    { "0 ", GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "1 ", GGML_SYCL_Q4_INT8_SWITCH_BAD },    { "-1", GGML_SYCL_Q4_INT8_SWITCH_BAD },
+        { "11", GGML_SYCL_Q4_INT8_SWITCH_BAD },
+    };
+    for (const row & r : rows) {
+        const ggml_sycl_q4_int8_switch got = ggml_sycl_q4_int8_parse_switch(r.value);
+        printf("switch %-8s -> %d (want %d)\n", r.value ? (r.value[0] ? r.value : "<empty>") : "<unset>", int(got),
+               int(r.want));
+        check_condition(got == r.want);
+    }
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    check_switch();
     check_decisions();
     check_sweep();
     printf("test-sycl-q4-int8-plan OK (%d reasons)\n", int(GGML_SYCL_Q4_INT8_COUNT) - 1);
