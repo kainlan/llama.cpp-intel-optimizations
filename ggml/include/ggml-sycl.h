@@ -77,7 +77,6 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_buffer_type_fro
 // The buffer type over the device room of the decode KV that `dev` holds (GGML_SYCL_KV_DECODE_ROOM=1), with the cells
 // each layer's slot takes in *n_cells.  Null and 0 when no room is held. One buffer takes one layer's whole slot and
 // holds that layer's K, V and indexer rows; a request no free slot fits is refused, never served from elsewhere.
-// Nothing computes in the room yet.
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_room_buffer_type_from_dev(ggml_backend_dev_t dev,
                                                                                            uint32_t *         n_cells);
 

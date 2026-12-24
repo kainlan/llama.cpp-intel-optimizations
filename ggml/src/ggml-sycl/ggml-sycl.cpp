@@ -12480,14 +12480,14 @@ static void ggml_sycl_kv_decode_room_open(const ggml_backend_sycl_context * ctx,
     size_t                    displaced   = 0;
     {
         std::lock_guard lock(g_tensor_inventory_mutex);
-        const auto snapshot = ggml_sycl::lifecycle_select_placement_plan(model.model_id, model.load_txn_id, model.slot,
-                                                                         model.slot_generation);
-        if (!snapshot || !snapshot->plan) {
+        const auto      live = ggml_sycl::lifecycle_select_placement_plan(model.model_id, model.load_txn_id, model.slot,
+                                                                          model.slot_generation);
+        if (!live || !live->plan) {
             return;
         }
-        room        = snapshot->plan->decode_room;
-        plan_device = snapshot->plan->device_id;
-        displaced   = snapshot->plan->decode_room_displaced_triplets;
+        room        = live->plan->decode_room;
+        plan_device = live->plan->device_id;
+        displaced   = live->plan->decode_room_displaced_triplets;
     }
     if (room.refusal == ggml_sycl::kv_decode_room_refusal::OFF) {
         return;
@@ -12539,7 +12539,7 @@ static void ggml_sycl_kv_decode_room_open(const ggml_backend_sycl_context * ctx,
     if (said_held.insert(model.load_txn_id).second) {
         GGML_LOG_WARN(
             "[KV-ROOM] device %d: held the decode KV room: %zu layer slots of %u cells, %zu bytes (%.1f MiB), "
-            "%zu expert triplets displaced; no compute uses it yet\n",
+            "%zu expert triplets displaced; experimental, off by default until llama.cpp-ov7m\n",
             ctx->device, table->n_slots(), table->n_cells(), table->bytes(), table->bytes() / (1024.0 * 1024.0),
             displaced);
         if (table->n_cells() != room.n_cells || table->bytes() != room.bytes) {
@@ -12559,6 +12559,14 @@ static void ggml_sycl_kv_decode_room_drop(int device, uint64_t context_id) noexc
     ggml_sycl_kv_decode_room_hold(device).drop(context_id);
 }
 
+// The same for a context whose id the execution API ends.  That resets the bindings, so the backends' destructors
+// read no id afterwards.  A device the context never joined ignores it.
+static void ggml_sycl_kv_decode_room_drop_ended(uint64_t context_id) noexcept {
+    for (int device = 0; device < GGML_SYCL_MAX_DEVICES; ++device) {
+        ggml_sycl_kv_decode_room_drop(device, context_id);
+    }
+}
+
 // The end of an execution context is the end of its id, and the registry entries it keyed (the host
 // reservation and the published section) go with it: the backend destructor drops them too, but only
 // while the backend still carries the id, and finish_drain / close_if_idle reset that first.  The drop is
@@ -12571,7 +12579,6 @@ static void ggml_sycl_execution_drop_context_registry_entries(uint64_t context_i
         if (devices[device]) {
             ggml_sycl_published_section_erase(device, context_id);
             ggml_sycl_host_tenants_erase(device, context_id);
-            ggml_sycl_kv_decode_room_drop(device, context_id);
         }
     }
 }
@@ -15528,6 +15535,7 @@ ggml_sycl_execution_result ggml_backend_sycl_execution_context_finish_drain(ggml
             return ggml_sycl_execution_c_result(rc);
         }
         ggml_sycl_execution_clear_bindings_for_context(ticket.context_id.value);
+        ggml_sycl_kv_decode_room_drop_ended(ticket.context_id.value);
         std::unique_ptr<ggml_sycl_control_host_alloc_batch_storage> consume(storage);
         batch->opaque = nullptr;
         batch->count = 0;
@@ -15549,6 +15557,7 @@ ggml_sycl_execution_result ggml_backend_sycl_execution_context_close_if_idle(ggm
         const auto rc = ggml_sycl::execution::global_registry().close_context_if_idle({ context.value });
         if (rc == ggml_sycl::execution::error::OK) {
             ggml_sycl_execution_clear_bindings_for_context(context.value);
+            ggml_sycl_kv_decode_room_drop_ended(context.value);
         }
         return ggml_sycl_execution_c_result(rc);
     } catch (const std::bad_alloc &) {
@@ -55626,7 +55635,6 @@ static ggml_backend_buffer_type_t ggml_backend_sycl_kv_room_buffer_type(int devi
         auto * ctx = new ggml_backend_sycl_buffer_type_context(
             *static_cast<ggml_backend_sycl_buffer_type_context *>(types[device].context));
         ctx->name += "_KV_Room";
-        ctx->max_size_override           = SIZE_MAX;
         types[device].context            = ctx;
         types[device].iface.alloc_buffer = ggml_backend_sycl_kv_room_buffer_type_alloc_buffer;
     }
@@ -62746,8 +62754,8 @@ ggml_backend_sycl_context::~ggml_backend_sycl_context() {
     const uint64_t context_id = ggml_sycl_context_execution_id(this);
     ggml_sycl_published_section_erase(device, context_id);
     ggml_sycl_host_tenants_erase(device, context_id);
-    ggml_sycl_kv_decode_room_drop(device, context_id);
     ggml_sycl_execution_unbind_backend(this);
+    ggml_sycl_kv_decode_room_drop(device, context_id);
     {
         std::lock_guard<std::mutex> lock(g_backend_context_by_device_mutex);
         if (device >= 0 && device < GGML_SYCL_MAX_DEVICES) {
