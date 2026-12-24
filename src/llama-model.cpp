@@ -269,12 +269,13 @@ static bool llama_model_buft_backend_is_sycl(ggml_backend_buffer_type_t buft) {
     return llama_model_dev_is_sycl(dev);
 }
 
-// The shape every load-time measure of this model runs at: the context and micro-batch the caller told the load
-// (llama_model_params::n_ctx_hint, n_ubatch_hint). The measures and the inventory's n_ubatch_measure read the same
-// resolver over the same hints, so the backend credits the term at the micro-batch it was measured at.
+// The shape every load-time measure of this model runs at: the context, micro-batch and rollback sequences the caller
+// told the load (llama_model_params::n_ctx_hint, n_ubatch_hint, n_rs_seq_hint). The measures and the inventory's
+// n_ubatch_measure read the same resolver over the same hints, so the backend credits the term at the micro-batch it
+// was measured at.
 static llama_load_measure_shape llama_model_load_measure_shape(const llama_model & model) {
     return llama_load_measure_shape_resolve(model.get_n_ctx_hint(), model.get_n_ubatch_hint(),
-                                            model.hparams.n_ctx_train);
+                                            model.hparams.n_ctx_train, model.get_n_rs_seq_hint());
 }
 
 static ggml_sycl_placement_envelope llama_model_sycl_make_placement_envelope() {
@@ -5113,6 +5114,7 @@ llama_model_params llama_model_default_params() {
         /*.load_mtp                    =*/ false,
         /*.n_ctx_hint                  =*/ 0,
         /*.n_ubatch_hint               =*/ 0,
+        /*.n_rs_seq_hint               =*/ 0,
     };
     // clang-format on
 

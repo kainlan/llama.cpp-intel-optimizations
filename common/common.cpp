@@ -2230,6 +2230,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         mparams.n_ubatch_hint = params.n_ubatch > 0 ? std::min(n_batch, (uint32_t) params.n_ubatch) : n_batch;
     }
 
+    // the rollback sequences common_context_params_to_llama gives the context
+    mparams.n_rs_seq_hint = params.speculative.need_n_rs_seq();
+
     return mparams;
 }
 

@@ -1158,6 +1158,9 @@ struct llama_model {
     // llama_model_params::n_ubatch_hint, for the same builders.
     uint32_t get_n_ubatch_hint() const { return params.n_ubatch_hint; }
 
+    // llama_model_params::n_rs_seq_hint, for the load-time measures.
+    uint32_t get_n_rs_seq_hint() const { return params.n_rs_seq_hint; }
+
     // llama_model_params::load_mtp: a draft context will run beside the target.
     bool get_load_mtp() const { return params.load_mtp; }
 

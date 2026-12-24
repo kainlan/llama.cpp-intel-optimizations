@@ -384,6 +384,11 @@ extern "C" {
         // ring for this micro-batch and moves routed experts to the host tier when the ring needs their room. The
         // context may still be created with any n_ubatch.
         uint32_t n_ubatch_hint;
+
+        // the sequences the caller is about to create its context with for partial rollback of recurrent state
+        // (llama_context_params::n_rs_seq), 0 = none. A placement hint: a backend that plans device memory at load
+        // (SYCL) sizes the context state with it. The context may still be created with any n_rs_seq.
+        uint32_t n_rs_seq_hint;
     };
 
     struct llama_sampler_seq_config {

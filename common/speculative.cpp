@@ -3316,6 +3316,9 @@ common_speculative_init_result::common_speculative_init_result(
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
 
+    // the draft model's load sizes its context state for the rollback sequences of the draft context, not the target's
+    mparams.n_rs_seq_hint = cparams.n_rs_seq;
+
     std::string model_path;
     if (has_draft) {
         model_path = params.speculative.draft.mparams.path;

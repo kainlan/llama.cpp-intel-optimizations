@@ -1010,6 +1010,7 @@ static void test_draft_context_counted_with_the_head_only() {
     llama_load_measure_shape shape;
     shape.n_ctx    = 4096;
     shape.n_ubatch = 1024;
+    shape.n_rs_seq = 3;
 
     // no head asked for, or a model with none: nothing is measured and nothing changes
     for (const auto & c : { std::make_pair(false, 1u), std::make_pair(true, 0u) }) {
@@ -1026,6 +1027,8 @@ static void test_draft_context_counted_with_the_head_only() {
     CHECK(asked.size() == 1 && asked[0].n_ctx == 4096 && asked[0].n_ubatch == 1024 &&
               llama_load_measure_context_params(asked[0]).ctx_type == LLAMA_CONTEXT_TYPE_MTP,
           "the draft is measured once, at the target's shape, as an MTP context");
+    CHECK(!asked.empty() && llama_load_measure_context_params(asked[0]).n_rs_seq == 0,
+          "the draft context is created with no rollback sequence");
     CHECK(r.devices.size() == 3, "%zu devices", r.devices.size());
     if (r.devices.size() == 3) {
         const auto & d0 = r.devices[0];
@@ -1076,6 +1079,9 @@ static void test_measure_params_tie_to_the_ladder() {
           llama_auto_ubatch_ladder[0]);
     CHECK(p.n_batch >= p.n_ubatch, "n_batch %u below n_ubatch %u", p.n_batch, p.n_ubatch);
     CHECK(p.n_ctx == 4096, "n_ctx 0 did not become the training context: %u", p.n_ctx);
+    CHECK(p.n_rs_seq == 0, "no hint, no rollback sequence: %u", p.n_rs_seq);
+    CHECK(llama_load_measure_context_params(llama_load_measure_shape_resolve(0, 0, 4096, 3)).n_rs_seq == 3,
+          "the caller's rollback sequences reach the measure context");
     CHECK(llama_load_measure_context_params(llama_load_measure_shape_resolve(1234, 0, 4096)).n_ctx == 1280,
           "the caller's n_ctx, padded as the context pads it");
     const llama_context_params wide =

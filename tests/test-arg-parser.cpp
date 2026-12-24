@@ -517,6 +517,16 @@ static void test(const char * executable) {
                (default_params.n_ubatch_auto ? 0u : (uint32_t) default_params.n_ubatch));
     }
 
+    // A draft that rolls the target's recurrent state back reaches the load as the n_rs_seq the context is created with
+    {
+        common_params rs_params;
+        assert(common_model_params_to_llama(rs_params).n_rs_seq_hint == 0);
+        rs_params.speculative.types       = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        rs_params.speculative.draft.n_max = 3;
+        assert(common_model_params_to_llama(rs_params).n_rs_seq_hint == 3);
+        assert(common_context_params_to_llama(rs_params).n_rs_seq == 3);
+    }
+
 #ifndef _WIN32
     // --help and --version stay metadata-only with -c given: they exit inside the parse, so nothing after it (the
     // model parameters, the load) runs. Exec a fresh parser: fork alone inherits the logger's
