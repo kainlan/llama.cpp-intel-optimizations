@@ -2,8 +2,8 @@
 
 #include <sycl/sycl.hpp>
 
-// Fused post norm, residual add, pre norm and F32 -> F16 cast for the 512-row, 6656-column Glimmer prompt on the
-// B70 (Battlemage G31), in one kernel (norm-prompt.cpp):
+// Fused post norm, residual add, pre norm and F32 -> F16 cast for the 6656-column Glimmer prompt, up to 512 rows,
+// on the B70 (Battlemage G31), in one kernel (norm-prompt.cpp):
 //   r        = rms_norm(x, eps_post) * w_post + res     (the backend's rms_norm_mul_add_f32_slm_cached)
 //   half_out = half(rms_norm(r, eps_pre) * w_pre)       (rms_norm_mul_f32_slm_cached, then the F32 -> F16 cast)
 // r stays F32 because the next layer reads it. The F32 pre-norm product is never written: its readers take
@@ -21,4 +21,5 @@ sycl::event ggml_sycl_norm_prompt(sycl::queue & q,
                                   float *       r,
                                   sycl::half *  half_out,
                                   float         eps_post,
-                                  float         eps_pre);
+                                  float         eps_pre,
+                                  int           rows);

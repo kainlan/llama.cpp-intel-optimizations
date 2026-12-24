@@ -5,20 +5,23 @@
 // header turns them into ONE verdict, and tests/test-sycl-norm-prompt-plan.cpp exercises every refusal.
 // Nothing here writes: a refusal leaves the graph and every buffer untouched.
 
+#include "q4-prompt-split.hpp"
+
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
 
-// Only the PP512 B70 shape is planned. The kernel itself needs cols % 32 == 0 and cols <= 7168.
+// Only the Glimmer width on the B70 is planned, at any row count the Q4_K prompt path takes (q4-prompt-split.hpp).
+// The kernel itself needs cols % 32 == 0 and cols <= 7168.
 constexpr int ggml_sycl_norm_cols = 6656;
-constexpr int ggml_sycl_norm_rows = 512;
 
 enum ggml_sycl_norm_decline {
     GGML_SYCL_NORM_OK = 0,
     GGML_SYCL_NORM_OBSERVER,    // a diagnostic, recording or trace wants the intermediates
     GGML_SYCL_NORM_CHAIN,       // not RMS_NORM,MUL,ADD,RMS_NORM,MUL, each fed by the previous one (cvec, adapter)
     GGML_SYCL_NORM_CONSUMER,    // a dead intermediate has a reader outside the chain and the group, or is an output
-    GGML_SYCL_NORM_SHAPE,       // not 6656 x 512 (gather before the last layer, other batch), weight not one row
+    GGML_SYCL_NORM_SHAPE,       // not 6656 x rows (gather before the last layer, other batch), rows out of range,
+                                // weight not one row
     GGML_SYCL_NORM_TYPE,        // not F32
     GGML_SYCL_NORM_STRIDE,      // a view, or not contiguous
     GGML_SYCL_NORM_EPS,         // an epsilon that is not finite and positive
@@ -49,6 +52,7 @@ struct ggml_sycl_norm_tensor {
 
 // Node order is n0 RMS_NORM(x), n1 MUL(w_post), n2 ADD(res) = r, n3 RMS_NORM(r), n4 MUL(w_pre) = a.
 struct ggml_sycl_norm_facts {
+    int          rows             = 0;      // rows of the batch: every matrix of the chain has this many
     bool         observers        = false;
     bool         chain            = false;  // ops, order, edges and COMPUTE flags verified by the caller, no view_src
     // When chain is false: the caller's own text for the first mismatch (a string literal), else a generic one.
@@ -74,7 +78,7 @@ struct ggml_sycl_norm_plan {
     float                  eps_post   = 0.f;  // first reduction: before the weight and residual
     float                  eps_pre    = 0.f;  // second reduction: of the residual
     int                    cols       = ggml_sycl_norm_cols;
-    int                    rows       = ggml_sycl_norm_rows;
+    int                    rows       = 0;
     uint64_t               half_bytes = 0;
 };
 
@@ -132,8 +136,8 @@ inline const char * ggml_sycl_norm_alias_conflict(const ggml_sycl_norm_facts & f
     return nullptr;
 }
 
-inline bool ggml_sycl_norm_matrix_ok(const ggml_sycl_norm_tensor & t) {
-    return t.ne0 == ggml_sycl_norm_cols && t.ne1 == ggml_sycl_norm_rows && t.rows == ggml_sycl_norm_rows;
+inline bool ggml_sycl_norm_matrix_ok(const ggml_sycl_norm_tensor & t, int rows) {
+    return t.ne0 == ggml_sycl_norm_cols && t.ne1 == rows && t.rows == rows;
 }
 
 inline bool ggml_sycl_norm_weight_ok(const ggml_sycl_norm_tensor & t) {
@@ -197,10 +201,13 @@ inline ggml_sycl_norm_plan ggml_sycl_norm_decide(const ggml_sycl_norm_facts & f)
             return refuse(GGML_SYCL_NORM_TYPE, text[&n - all]);
         }
     }
-    static const char * const matrix_text[6] = { "x is not 6656 x 512", "", "res is not 6656 x 512",
-                                                 "r is not 6656 x 512", "", "a is not 6656 x 512" };
+    if (!q4_prompt_rows_ok(f.rows)) {
+        return refuse(GGML_SYCL_NORM_SHAPE, "the row count is outside the range of the path");
+    }
+    static const char * const matrix_text[6] = { "x is not 6656 x rows", "", "res is not 6656 x rows",
+                                                 "r is not 6656 x rows", "", "a is not 6656 x rows" };
     for (const int j : { 0, 2, 3, 5 }) {
-        if (!ggml_sycl_norm_matrix_ok(*all[j].t)) {
+        if (!ggml_sycl_norm_matrix_ok(*all[j].t, f.rows)) {
             return refuse(GGML_SYCL_NORM_SHAPE, matrix_text[j]);
         }
     }
@@ -225,7 +232,7 @@ inline ggml_sycl_norm_plan ggml_sycl_norm_decide(const ggml_sycl_norm_facts & f)
     if (!std::isfinite(f.eps_pre) || f.eps_pre <= 0.f) {
         return refuse(GGML_SYCL_NORM_EPS, "pre-norm epsilon is not finite and positive");
     }
-    const uint64_t            matrix             = uint64_t(ggml_sycl_norm_cols) * ggml_sycl_norm_rows * 4;
+    const uint64_t            matrix             = uint64_t(ggml_sycl_norm_cols) * f.rows * 4;
     const uint64_t            row                = uint64_t(ggml_sycl_norm_cols) * 4;
     static const char * const unresolved_text[3] = { "x has no device address, is misaligned or has the wrong size",
                                                      "res has no device address, is misaligned or has the wrong size",
@@ -242,7 +249,7 @@ inline ggml_sycl_norm_plan ggml_sycl_norm_decide(const ggml_sycl_norm_facts & f)
     if (!f.w_pre.lo || f.w_pre.lo % 4 || f.w_pre.bytes != row) {
         return refuse(GGML_SYCL_NORM_UNRESOLVED, "w_pre has no device address, is misaligned or has the wrong size");
     }
-    const uint64_t half_need = uint64_t(ggml_sycl_norm_cols) * ggml_sycl_norm_rows * 2;
+    const uint64_t half_need = uint64_t(ggml_sycl_norm_cols) * f.rows * 2;
     if (!f.half_lo) {
         return refuse(GGML_SYCL_NORM_SCRATCH, "the planned half buffer has no device address");
     }
@@ -250,7 +257,7 @@ inline ggml_sycl_norm_plan ggml_sycl_norm_decide(const ggml_sycl_norm_facts & f)
         return refuse(GGML_SYCL_NORM_SCRATCH, "the planned half buffer is not 64-byte aligned");
     }
     if (f.half_bytes < half_need) {
-        return refuse(GGML_SYCL_NORM_SCRATCH, "the planned half buffer is shorter than 512 x 6656 halves");
+        return refuse(GGML_SYCL_NORM_SCRATCH, "the planned half buffer is shorter than rows x 6656 halves");
     }
     if (const char * why = ggml_sycl_norm_alias_conflict(f)) {
         return refuse(GGML_SYCL_NORM_ALIAS, why);
@@ -258,6 +265,7 @@ inline ggml_sycl_norm_plan ggml_sycl_norm_decide(const ggml_sycl_norm_facts & f)
     if (!f.group_ok) {
         return refuse(GGML_SYCL_NORM_GROUP, "the projection group that reads the half would decline");
     }
+    p.rows       = f.rows;
     p.eps_post   = f.eps_post;
     p.eps_pre    = f.eps_pre;
     p.half_bytes = half_need;

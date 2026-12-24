@@ -15,15 +15,17 @@ static void check_condition(bool ok) {
     }
 }
 
-static ggml_sycl_norm_tensor matrix_tensor(uint64_t lo) {
+static constexpr int full_rows = 512;
+
+static ggml_sycl_norm_tensor matrix_tensor(uint64_t lo, int rows = full_rows) {
     ggml_sycl_norm_tensor t;
     t.f32        = true;
     t.contiguous = true;
     t.ne0        = ggml_sycl_norm_cols;
-    t.ne1        = ggml_sycl_norm_rows;
-    t.rows       = ggml_sycl_norm_rows;
+    t.ne1        = rows;
+    t.rows       = rows;
     t.lo         = lo;
-    t.bytes      = uint64_t(ggml_sycl_norm_cols) * ggml_sycl_norm_rows * 4;
+    t.bytes      = uint64_t(ggml_sycl_norm_cols) * rows * 4;
     return t;
 }
 
@@ -36,9 +38,10 @@ static ggml_sycl_norm_tensor weight_tensor(uint64_t lo) {
 }
 
 // The valid case: five distinct matrices, two weights, the half scratch and the group's side buffer apart.
-static ggml_sycl_norm_facts valid_facts() {
-    const uint64_t       M = uint64_t(ggml_sycl_norm_cols) * ggml_sycl_norm_rows * 4;
+static ggml_sycl_norm_facts valid_facts(int rows = full_rows) {
+    const uint64_t       M = uint64_t(ggml_sycl_norm_cols) * rows * 4;
     ggml_sycl_norm_facts f;
+    f.rows                  = rows;
     f.chain                 = true;
     // Readers per node: n0 -> n1, n1 -> n2, n2 -> n3 plus the next layer's reader, n3 -> n4, n4 -> the group.
     const int uses[5]       = { 1, 1, 2, 1, 3 };
@@ -48,10 +51,10 @@ static ggml_sycl_norm_facts valid_facts() {
         f.chain_uses[j] = chain_uses[j];
     }
     f.group_reads_of_a = 3;
-    f.x                = matrix_tensor(0x10000000);
-    f.res              = matrix_tensor(0x10000000 + M);
-    f.r                = matrix_tensor(0x10000000 + 2 * M);
-    f.a                = matrix_tensor(0x10000000 + 3 * M);
+    f.x                = matrix_tensor(0x10000000, rows);
+    f.res              = matrix_tensor(0x10000000 + M, rows);
+    f.r                = matrix_tensor(0x10000000 + 2 * M, rows);
+    f.a                = matrix_tensor(0x10000000 + 3 * M, rows);
     f.w_post           = weight_tensor(0x20000000);
     f.w_pre            = weight_tensor(0x20010000);
     f.eps_post         = 1e-8f;
@@ -80,7 +83,27 @@ static void check_decisions() {
     const ggml_sycl_norm_plan  ok   = ggml_sycl_norm_decide(base);
     check_condition(ok.reason == GGML_SYCL_NORM_OK);
     check_condition(ok.eps_post == 1e-8f && ok.eps_pre == 1e-5f);
-    check_condition(ok.half_bytes == uint64_t(ggml_sycl_norm_cols) * ggml_sycl_norm_rows * 2);
+    check_condition(ok.rows == 512 && ok.half_bytes == uint64_t(ggml_sycl_norm_cols) * 512 * 2);
+
+    // The row range of the path: the floor, counts that are no multiple of 32, one under and at 512.
+    for (const int rows : { 64, 65, 128, 257, 448, 511, 512 }) {
+        const ggml_sycl_norm_facts some = valid_facts(rows);
+        check_reason("row count inside the range", some, GGML_SYCL_NORM_OK);
+        const ggml_sycl_norm_plan plan = ggml_sycl_norm_decide(some);
+        check_condition(plan.rows == rows && plan.half_bytes == uint64_t(ggml_sycl_norm_cols) * rows * 2);
+    }
+    for (const int rows : { 1, 63, 513, 1024 }) {
+        check_reason("row count outside the range", valid_facts(rows), GGML_SYCL_NORM_SHAPE);
+    }
+    // Every matrix has the rows of the batch: one with another count refuses.
+    {
+        ggml_sycl_norm_facts some = valid_facts(448);
+        some.res                  = matrix_tensor(some.res.lo, 447);
+        check_reason("res has other rows", some, GGML_SYCL_NORM_SHAPE);
+        some      = valid_facts(448);
+        some.rows = 512;
+        check_reason("matrices shorter than the batch", some, GGML_SYCL_NORM_SHAPE);
+    }
 
     // r computed in place over x or over res is the one overlap the kernel supports.
     {
@@ -194,8 +217,8 @@ static void check_decisions() {
 
     // The edges of the overlap test: one element (4 bytes) of overlap refuses, ranges that only touch are disjoint.
     {
-        const uint64_t M    = uint64_t(ggml_sycl_norm_cols) * ggml_sycl_norm_rows * 4;
-        const uint64_t half = uint64_t(ggml_sycl_norm_cols) * ggml_sycl_norm_rows * 2;
+        const uint64_t M    = uint64_t(ggml_sycl_norm_cols) * full_rows * 4;
+        const uint64_t half = uint64_t(ggml_sycl_norm_cols) * full_rows * 2;
         f                   = base;
         f.r.lo              = base.x.lo + M - 4;
         check_reason("r overlaps the end of x by 4 bytes", f, GGML_SYCL_NORM_ALIAS);
