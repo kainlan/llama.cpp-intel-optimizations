@@ -143,6 +143,10 @@ public:
     llama_kv_form get_form()    const { return form; }
     void          set_form(llama_kv_form value) { form = value; }
 
+    // GGML_SYCL_KV_DECODE_ROOM_HOST=1, read when the room is made: the room is held, but every step runs in host
+    // form. The control that separates what the room's memory changes from what its decode attention changes.
+    bool is_host_only() const { return host_only; }
+
     // false once a second cache shares the host tensors: its writes cannot be recorded
     bool is_usable() const { return !retired; }
     void retire();
@@ -191,8 +195,9 @@ private:
 
     const uint32_t n_cells;
 
-    llama_kv_form form    = LLAMA_KV_FORM_HOST;
-    bool          retired = false;
+    llama_kv_form form      = LLAMA_KV_FORM_HOST;
+    bool          retired   = false;
+    bool          host_only = false;
 
     std::vector<twin> twins;
     llama_memory_bufs bufs;

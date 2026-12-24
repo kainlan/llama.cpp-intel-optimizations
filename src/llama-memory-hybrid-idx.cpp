@@ -739,7 +739,7 @@ bool llama_memory_hybrid_idx_context::room_apply() {
 
     // a move in that fails leaves the host with everything, so the step runs there
     llama_kv_form form = LLAMA_KV_FORM_HOST;
-    if (fits && room->move_in()) {
+    if (fits && !room->is_host_only() && room->move_in()) {
         form = LLAMA_KV_FORM_ROOM;
     } else if (!room->take_back()) {
         LLAMA_LOG_ERROR("%s: the KV could not be copied back from the decode room\n", __func__);

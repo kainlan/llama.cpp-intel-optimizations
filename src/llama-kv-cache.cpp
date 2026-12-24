@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -368,6 +369,13 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
     }
     for (llama_kv_cache * cache : caches) {
         cache->room = res.get();
+    }
+
+    const char * host_env = std::getenv("GGML_SYCL_KV_DECODE_ROOM_HOST");
+    if (host_env != nullptr && std::strcmp(host_env, "1") == 0) {
+        res->host_only = true;
+        LLAMA_LOG_WARN("%s: GGML_SYCL_KV_DECODE_ROOM_HOST=1: the decode room is held, every step runs in host form\n",
+                       __func__);
     }
 
     res->reset_host();

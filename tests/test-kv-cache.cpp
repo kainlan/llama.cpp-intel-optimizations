@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -421,7 +422,23 @@ static ggml_backend_buffer_t room_alloc_counted(ggml_backend_buffer_type_t, size
     return buffer;
 }
 
+// sets an environment variable, or clears it when value is null
+static void room_set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
 static void test_decode_room() {
+    // a room reads its hooks when it is made: a caller's environment must not change what is tested here
+    room_set_env("GGML_SYCL_KV_DECODE_ROOM_HOST", nullptr);
+
     std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
     init_model(*model, ROOM_N_LAYER);
     model->hparams.indexer_head_size = ROOM_POOLED;
@@ -441,6 +458,24 @@ static void test_decode_room() {
             m.step();
         }
         m.check_state();
+    }
+
+    // the control arm: the room is held but every step runs in host form, so no cell is copied
+    {
+        room_queue q;  // outlives the memory
+        const int  budget = INT_MAX;
+        int        used   = 0;
+        room_set_env("GGML_SYCL_KV_DECODE_ROOM_HOST", "1");
+        room_pair m(*model, "host-only control");
+        room_set_env("GGML_SYCL_KV_DECODE_ROOM_HOST", nullptr);
+        m.use_queue(&q, &budget, &used);
+
+        m.step(5);
+        for (int i = 0; i < 4; ++i) {
+            room_expect(m.step() == LLAMA_KV_FORM_HOST, "a decode step is not host form", m.name);
+        }
+        m.check_state();
+        room_expect(used == 0, "a cell was copied", m.name);
     }
 
     // a state read writes host bytes the room must pick up
