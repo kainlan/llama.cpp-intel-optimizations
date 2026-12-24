@@ -42055,6 +42055,9 @@ struct ggml_backend_sycl_buffer_context {
     // The TP host compute buffer's owner serial (§4.4 "Lifetimes"): its host allocation is registered CONTEXT with this
     // buffer as owner, and the destructor checks that no record of it outlives the buffer. 0 for every other buffer.
     uint64_t                                                       host_owner_id                      = 0;
+    // A buffer lent one slot of the decode KV room: the table it came from and the slot it gives back. Null otherwise.
+    std::shared_ptr<ggml_sycl::kv_decode_room_table>               room_table;
+    int                                                            room_slot = -1;
 
     ggml_backend_sycl_buffer_context(int                         device,
                                      void *                      dev_ptr,
@@ -42110,6 +42113,10 @@ struct ggml_backend_sycl_buffer_context {
 
         if (!managed_handle.valid() && !is_tp_compute_buffer && dev_ptr != nullptr && stream != nullptr) {
             GGML_ASSERT(false && "SYCL backend buffer missing mem_handle owner");
+        }
+        // The slot goes back after the wait above, so the next buffer that takes it is not written by this one.
+        if (room_table) {
+            room_table->vacate(room_slot);
         }
         // Drop this buffer's weight provenance before the extras go: the cache
         // entries it admitted, the identity rows it registered, and the owner
@@ -55566,6 +55573,69 @@ ggml_backend_buffer_type_t ggml_backend_sycl_buffer_type(int device) {
         ggml_backend_sycl_buffer_type_initialized = true;
     }
     return &ggml_backend_sycl_buffer_types[device];
+}
+
+// A buffer of the decode KV room is one whole slot of the room its device holds: no allocation here, and none when the
+// room is not held or no free slot is large enough.
+static ggml_backend_buffer_t ggml_backend_sycl_kv_room_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
+                                                                                size_t                     size) try {
+    auto *    buft_ctx = static_cast<ggml_backend_sycl_buffer_type_context *>(buft->context);
+    const int device   = buft_ctx->device;
+    size               = std::max(size, (size_t) 1);
+
+    auto table = ggml_sycl_kv_decode_room_hold(device).held();
+    if (!table) {
+        return nullptr;
+    }
+    ggml_sycl::kv_region_handle slot_handle;
+    const int                   slot = table->occupy(size, slot_handle);
+    if (slot < 0) {
+        return nullptr;
+    }
+    // The slot's handle is the mem_handle ggml_sycl_kv_decode_room_slot_alloc made.
+    auto       memory   = *static_cast<ggml_sycl::mem_handle *>(slot_handle.get());
+    const auto resolved = memory.resolve(device);
+    if (!resolved.ptr || !resolved.on_device) {
+        table->vacate(slot);
+        return nullptr;
+    }
+
+    auto * ctx = new ggml_backend_sycl_buffer_context(device, resolved.ptr, buft_ctx->stream, size);
+
+    ctx->managed_handle      = memory;
+    ctx->managed_meta.ptr    = resolved.ptr;
+    ctx->managed_meta.size   = memory.size();
+    ctx->managed_meta.device = device;
+    ctx->managed_meta.tier   = ggml_sycl::alloc_tier::DEVICE_VRAM;
+    ctx->managed_meta.zone   = "kv";
+    ctx->room_table          = std::move(table);
+    ctx->room_slot           = slot;
+    return ggml_backend_buffer_init(buft, ggml_backend_sycl_buffer_interface, ctx, size);
+} catch (const sycl::exception & exc) {
+    std::cerr << exc.what() << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
+    ggml_sycl_fatal_exit(ggml_sycl_fatal_exit_code(exc.what()), "ggml_backend_sycl_kv_room_buffer_type_alloc_buffer");
+}
+
+// The device buffer type over the decode KV room.  It keeps the regular type's get_name, so every residency test reads
+// its buffers as this device's memory; only where a buffer's bytes come from differs.
+static ggml_backend_buffer_type_t ggml_backend_sycl_kv_room_buffer_type(int device) {
+    static std::mutex mutex;
+
+    std::lock_guard<std::mutex> lock(mutex);
+
+    static struct ggml_backend_buffer_type types[GGML_SYCL_MAX_DEVICES];
+
+    if (types[device].context == nullptr) {
+        types[device] = *ggml_backend_sycl_buffer_type(device);
+
+        auto * ctx = new ggml_backend_sycl_buffer_type_context(
+            *static_cast<ggml_backend_sycl_buffer_type_context *>(types[device].context));
+        ctx->name += "_KV_Room";
+        ctx->max_size_override           = SIZE_MAX;
+        types[device].context            = ctx;
+        types[device].iface.alloc_buffer = ggml_backend_sycl_kv_room_buffer_type_alloc_buffer;
+    }
+    return &types[device];
 }
 
 #if defined(GGML_SYCL_PRIVATE_TESTING)
@@ -120678,6 +120748,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                        buft == ggml_backend_sycl_host_buffer_type() ||
                        buft == ggml_backend_sycl_cpu_offload_compute_buffer_type(sycl_ctx->device) ||
                        buft == ggml_backend_sycl_tiered_kv_buffer_type(sycl_ctx->device) ||
+                       buft == ggml_backend_sycl_kv_room_buffer_type(sycl_ctx->device) ||
                        buft == ggml_backend_sycl_kv_host_buffer_type();
             };
             if (!is_supported_buft(node->buffer->buft)) {
@@ -138466,6 +138537,25 @@ ggml_backend_buffer_type_t ggml_backend_sycl_kv_buffer_type_from_dev(ggml_backen
     return ggml_backend_sycl_kv_buffer_type(ctx->device);
 }
 
+ggml_backend_buffer_type_t ggml_backend_sycl_kv_room_buffer_type_from_dev(ggml_backend_dev_t dev, uint32_t * n_cells) {
+    if (n_cells) {
+        *n_cells = 0;
+    }
+    sycl_module_mutation_guard module_guard;
+    if (!module_guard || !dev || ggml_backend_dev_backend_reg(dev) != ggml_backend_sycl_reg()) {
+        return nullptr;
+    }
+    const int  device = static_cast<ggml_backend_sycl_device_context *>(dev->context)->device;
+    const auto table  = ggml_sycl_kv_decode_room_hold(device).held();
+    if (!table) {
+        return nullptr;
+    }
+    if (n_cells) {
+        *n_cells = table->n_cells();
+    }
+    return ggml_backend_sycl_kv_room_buffer_type(device);
+}
+
 // Whether layer `il`'s KV currently lives on-device per the active placement
 // plan (llama.cpp-uize c-qjb5 registry hook). No active plan preserves
 // today's behavior: every layer reports on-device (the tiered device buft).
@@ -141235,6 +141325,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_kv_buffer_type_from_dev") == 0) {
         return (void *) ggml_backend_sycl_kv_buffer_type_from_dev;
+    }
+    if (strcmp(name, "ggml_backend_sycl_kv_room_buffer_type_from_dev") == 0) {
+        return (void *) ggml_backend_sycl_kv_room_buffer_type_from_dev;
     }
     if (strcmp(name, "ggml_backend_sycl_push_kv_layer_mask_from_dev") == 0) {
         return (void *) ggml_backend_sycl_push_kv_layer_mask_from_dev;
