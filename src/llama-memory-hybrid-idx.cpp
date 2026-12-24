@@ -167,6 +167,16 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_reserve(uint32_t n_stream
     return std::make_unique<llama_memory_hybrid_idx_context>(this, n_streams);
 }
 
+llama_memory_context_ptr llama_memory_hybrid_idx::init_reserve_room() {
+    GGML_ASSERT(room != nullptr);
+
+    // the room takes one-token batches only, so one stream
+    auto res = std::make_unique<llama_memory_hybrid_idx_context>(this, 1);
+    res->cap_reserve(room->get_n_cells());
+
+    return res;
+}
+
 llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lctx, bool optimize) {
     return std::make_unique<llama_memory_hybrid_idx_context>(this, lctx, optimize);
 }
@@ -635,6 +645,14 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(
         new llama_kv_cache_context(mem->get_mem_idx(), std::move(sinfos_idx), ubatches)) {
     // Sequence edits force the touched positions to re-pool.
     mem_idx_stale_batch = mem->mem_idx_stale_get();
+}
+
+void llama_memory_hybrid_idx_context::cap_reserve(uint32_t n_cells) {
+    for (const llama_kv_cache_context * ctx : { get_attn(), get_idx() }) {
+        if (ctx != nullptr) {
+            const_cast<llama_kv_cache_context *>(ctx)->cap_reserve(n_cells);
+        }
+    }
 }
 
 llama_memory_hybrid_idx_context::~llama_memory_hybrid_idx_context() {

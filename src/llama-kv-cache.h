@@ -147,6 +147,8 @@ struct llama_kv_room_stay {
     // the authority is back with the host
     void end();
 
+    bool is_running() const { return n_steps > 0; }
+
   private:
     uint32_t n_steps = 0;  // steps of the stay in progress, 0 outside one, counted up to MIN_STAY
     uint32_t n_run   = 0;  // one-token batches in a row, counted up to MIN_STAY
@@ -719,6 +721,9 @@ public:
     llama_kv_cache_context(
             llama_kv_cache * kv,
             uint32_t n_streams);
+
+    // a worst-case context whose graph spans at most n_cells cells
+    void cap_reserve(uint32_t n_cells);
 
     // used to create an update context
     llama_kv_cache_context(

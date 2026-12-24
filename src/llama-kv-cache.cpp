@@ -3956,6 +3956,11 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
 }
 
+void llama_kv_cache_context::cap_reserve(uint32_t n_cells) {
+    n_kv      = std::min(n_kv, (int32_t) std::min<uint32_t>(n_cells, INT32_MAX));
+    n_kv_rows = std::min(n_kv_rows, n_cells);
+}
+
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }

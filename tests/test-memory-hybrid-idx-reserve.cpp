@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 static int n_failed = 0;
@@ -148,19 +149,32 @@ static bool count_kv_refs(ggml_tensor * t, bool ask, void * user_data) {
     return false;  // no tensor data wanted
 }
 
-// The same tiny model decoding twice: `host` without a room, `dev` with one of 256 cells on a CPU buffer.
+static void collect_log(ggml_log_level /*level*/, const char * text, void * user_data) {
+    static_cast<std::string *>(user_data)->append(text);
+}
+
+static int count_of(const std::string & text, const char * what) {
+    int n = 0;
+    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) {
+        n++;
+    }
+    return n;
+}
+
+// The same tiny model decoding twice: `host` without a room, `dev` with a room on a CPU buffer.
 struct room_fixture {
     kv_refs     refs;
     uint64_t    n_submits    = 0;
     bool        fail_move_in = false;
     llama_token token        = 1;
+    std::string dev_log;  // the lines of `dev`'s decodes
 
     llama_model_ptr   model;
     llama_context_ptr host;
     llama_context_ptr dev;
     llama_kv_room *   room = nullptr;  // of `dev`
 
-    bool init() {
+    bool init(uint32_t n_ctx = 512, uint32_t n_room = 256) {
         gguf_context_ptr gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, moe_mandatory(LLM_ARCH_QWEN4EXP));
 
         llama_model_params mp                   = llama_model_default_params();
@@ -179,7 +193,7 @@ struct room_fixture {
         }
 
         llama_context_params cp = llama_context_default_params();
-        cp.n_ctx                = 512;
+        cp.n_ctx                = n_ctx;
         cp.flash_attn_type      = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         cp.n_batch              = 64;
         cp.n_ubatch             = 64;
@@ -198,7 +212,7 @@ struct room_fixture {
         }
 
         auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(dev.get()));
-        CHECK(mem != nullptr && mem->room_create(ggml_backend_cpu_buffer_type(), 256), "no room");
+        CHECK(mem != nullptr && mem->room_create(ggml_backend_cpu_buffer_type(), n_room), "no room");
         if (!mem || !mem->get_room()) {
             return false;
         }
@@ -231,7 +245,13 @@ struct room_fixture {
         }
         refs = {};
         CHECK(llama_decode(host.get(), llama_batch_get_one(tokens.data(), n_tokens)) == 0, "step %d, host", i);
-        CHECK(llama_decode(dev.get(), llama_batch_get_one(tokens.data(), n_tokens)) == 0, "step %d, room", i);
+        ggml_log_callback log_callback  = nullptr;
+        void *            log_user_data = nullptr;
+        llama_log_get(&log_callback, &log_user_data);
+        llama_log_set(collect_log, &dev_log);
+        const int ret = llama_decode(dev.get(), llama_batch_get_one(tokens.data(), n_tokens));
+        llama_log_set(log_callback, log_user_data);
+        CHECK(ret == 0, "step %d, room", i);
         CHECK((refs.host > 0) != (refs.room > 0), "step %d names %u host and %u room tensors", i, refs.host, refs.room);
 
         const llama_kv_form form = refs.room > 0 ? LLAMA_KV_FORM_ROOM : LLAMA_KV_FORM_HOST;
@@ -339,7 +359,56 @@ static void run_room_stay() {
     fprintf(stderr, "test-memory-hybrid-idx-reserve: the stay rule checked\n");
 }
 
+// A stay reserves its graph at the whole room when it moves in, so the padding of the used cells growing under it
+// reallocates nothing. A re-reserve of the context during a stay is followed by one of the room.
+static void run_room_reserve() {
+    room_fixture f;
+    if (!f.init(1024, 512)) {
+        return;
+    }
+
+    int  i         = 0;
+    auto run_steps = [&](int n, int32_t n_tokens, llama_kv_form want) {
+        for (int k = 0; k < n; ++k, ++i) {
+            const llama_kv_form form = f.step(n_tokens, i);
+            CHECK(form == want, "step %d ran in %s form", i, form == LLAMA_KV_FORM_ROOM ? "room" : "host");
+        }
+    };
+    auto check_lines = [&](int n_move_in, int n_again, const char * when) {
+        CHECK(count_of(f.dev_log, "llama_kv_room: move in") == n_move_in, "%s: %d move-in lines, not %d", when,
+              count_of(f.dev_log, "llama_kv_room: move in"), n_move_in);
+        CHECK(count_of(f.dev_log, "llama_kv_room: reserve again") == n_again, "%s: %d reserve-again lines, not %d",
+              when, count_of(f.dev_log, "llama_kv_room: reserve again"), n_again);
+        CHECK(count_of(f.dev_log, "512 cells") == n_move_in + n_again, "%s: a line does not name the room's cells",
+              when);
+        CHECK(count_of(f.dev_log, "graph reallocation") == 0, "%s: %s", when, f.dev_log.c_str());
+    };
+
+    run_steps(10, 20, LLAMA_KV_FORM_HOST);  // 200 cells, the steps go past the 256th
+    check_lines(0, 0, "prompt");
+    run_steps(80, 1, LLAMA_KV_FORM_ROOM);
+    check_lines(1, 0, "first stay");
+
+    llama_set_embeddings(f.host.get(), true);
+    llama_set_embeddings(f.host.get(), false);
+    llama_set_embeddings(f.dev.get(), true);
+    llama_set_embeddings(f.dev.get(), false);
+    run_steps(4, 1, LLAMA_KV_FORM_ROOM);
+    check_lines(1, 1, "re-reserved stay");
+
+    run_steps(1, 2, LLAMA_KV_FORM_HOST);
+    f.fail_move_in = true;
+    run_steps(1, 1, LLAMA_KV_FORM_HOST);
+    f.fail_move_in = false;
+    check_lines(1, 1, "failed move in");
+    run_steps(2, 1, LLAMA_KV_FORM_ROOM);
+    check_lines(2, 1, "second stay");
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: the room's graph reserve checked\n");
+}
+
 int main() {
+    run_room_reserve();
     run_room_decode();
     run_room_stay();
     run(true, 1);

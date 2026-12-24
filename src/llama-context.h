@@ -29,6 +29,7 @@ class llama_moe_cache;
 
 class llama_io_read_i;
 class llama_io_write_i;
+class llama_kv_room;
 
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
@@ -334,6 +335,13 @@ struct llama_context {
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
                        ggml_status & ret);
+
+    // Reserves the graph of a one-token step over the whole decode room, so the used cells growing under a stay
+    // re-plan nothing. It synchronizes the scheduler and reports the compute buffer before and after.
+    void reserve_kv_room(llama_kv_room * room, const char * why);
+
+    // the scheduler's plan is the room's: false after a reserve of another graph
+    bool kv_room_planned = false;
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);

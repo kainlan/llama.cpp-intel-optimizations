@@ -6170,17 +6170,72 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+void llama_context::reserve_kv_room(llama_kv_room * room, const char * why) {
+    auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    GGML_ASSERT(mem != nullptr);
+
+    sched_sync_family();
+
+    std::vector<size_t> sizes_prev;
+    for (ggml_backend_t backend : backend_ptrs) {
+        sizes_prev.push_back(ggml_backend_sched_get_buffer_size(sched.get(), backend));
+    }
+
+    const llama_kv_form form = room->get_form();
+
+    bool reserved = false;
+    try {
+        const llama_memory_context_ptr mctx = mem->init_reserve_room();
+        room->set_form(LLAMA_KV_FORM_ROOM);
+        reserved = graph_reserve(1, 1, 1, mctx.get()) != nullptr;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+    }
+    // the reserve context left the host form behind
+    room->set_form(form);
+
+    if (!reserved) {
+        // the step still allocates its own graph, the next decode reserves the host worst case again
+        LLAMA_LOG_ERROR("%s: failed to reserve the graph of the decode room\n", __func__);
+        sched_need_reserve = true;
+        return;
+    }
+    kv_room_planned = true;
+
+    std::string sizes;
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        const size_t size = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+        if (size > sizes_prev[i]) {
+            backend_buf_exp_size[i] = size;
+        }
+        sizes += format(", %s compute %.2f -> %.2f MiB", ggml_backend_buft_name(backend_buft[i]),
+                        sizes_prev[i] / 1024.0 / 1024.0, size / 1024.0 / 1024.0);
+    }
+    LLAMA_LOG_WARN("llama_kv_room: %s: graph reserved at %u cells%s\n", why, room->get_n_cells(), sizes.c_str());
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    llama_kv_room * room_before      = llama_context_kv_room(memory.get());
+    const bool      room_was_running = room_before != nullptr && room_before->get_stay().is_running();
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
 
+    llama_kv_room * room = llama_context_kv_room(memory.get());
+
+    // apply() has chosen the form of this ubatch: a stay that begins, or a reserve since the last one, plans the room
+    if (room != nullptr && mctx != nullptr && room->get_form() == LLAMA_KV_FORM_ROOM) {
+        const bool entered = !room_was_running;
+        if (entered || !kv_room_planned) {
+            reserve_kv_room(room, entered ? "move in" : "reserve again");
+        }
+    }
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
-
-    llama_kv_room * room = llama_context_kv_room(memory.get());
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
@@ -7507,6 +7562,11 @@ ggml_cgraph * llama_context::graph_reserve(sched_reserve_state &          state,
     }
 
     ggml_backend_sched_reset(state.sched.get());
+
+    // this reserve replaces the plan of the decode room, if there was one
+    if (!state.measure) {
+        kv_room_planned = false;
+    }
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & res : state.gf_res_prev) {
