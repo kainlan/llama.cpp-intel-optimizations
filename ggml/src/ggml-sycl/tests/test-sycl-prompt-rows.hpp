@@ -2,12 +2,10 @@
 
 // Shared by the live device tests of the prompt path (test-sycl-q4-prompt-device, test-sycl-q4-int8-device,
 // test-sycl-norm-prompt-device): the row counts they run at, device buffers from the unified cache, output buffers
-// with guard rows behind the last real row, the buffer of a reference graph, and the timing of the ordinary oneDNN
-// route beside the kernels.
+// with guard rows behind the last real row, and the timing of the ordinary oneDNN route beside the kernels.
 
 #include "common.hpp"
 #include "ggml-backend.h"
-#include "ggml-sycl.h"
 #include "ggml.h"
 #include "mem-ops.hpp"
 #include "q4-prompt-split.hpp"
@@ -137,22 +135,6 @@ inline double median_ms(const std::function<void()> & run) {
     return ms[timed / 2];
 }
 
-// The buffer of a reference graph's tensors, asked for inside the scheduler's compute-allocation scope, as a llama
-// context asks for its compute buffers: the arena serves it, from the RUNTIME zone or else the KV zone. Outside the
-// scope a buffer that misses the RUNTIME zone is raw device memory, and unified_free_record releases a raw
-// allocation with sycl::free but keeps its alloc_registry entry. A later raw buffer over part of that address range
-// can then hold tensors the backend cannot resolve, and their MUL_MAT is not computed. A buffer inside the arena has
-// no registry entry of its own to go stale. Returns null when the allocation fails.
-inline ggml_backend_buffer_t alloc_reference_tensors(ggml_context * ctx, ggml_backend_t backend) {
-    struct compute_scope {
-        compute_scope() { ggml_backend_sycl_compute_alloc_scope(true); }
-
-        ~compute_scope() { ggml_backend_sycl_compute_alloc_scope(false); }
-    } scope;
-
-    return ggml_backend_alloc_ctx_tensors(ctx, backend);
-}
-
 struct q4_weight {
     std::vector<uint8_t> bytes;
     int64_t              k = 0;
@@ -198,7 +180,7 @@ inline double reference_group_ms(ggml_backend_t                         backend,
         ggml_build_forward_expand(gf, t);
     }
     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buf(
-        alloc_reference_tensors(ctx.get(), backend), &ggml_backend_buffer_free);
+        ggml_backend_alloc_ctx_tensors(ctx.get(), backend), &ggml_backend_buffer_free);
     require(buf != nullptr, "reference: ggml_backend_alloc_ctx_tensors failed");
     for (size_t i = 0; i < w.size(); ++i) {
         ggml_backend_tensor_set(wt[i], w[i]->bytes.data(), 0, w[i]->bytes.size());

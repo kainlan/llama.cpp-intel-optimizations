@@ -61,7 +61,6 @@
 #include <string>
 #include <vector>
 
-using prompt_rows_test::alloc_reference_tensors;
 using prompt_rows_test::compare_rows;
 using prompt_rows_test::gpu_io;
 using prompt_rows_test::guarded;
@@ -220,7 +219,7 @@ bool run_reference(ggml_backend_t               backend,
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, y);
 
-    ggml_backend_buffer_t buf = alloc_reference_tensors(ctx, backend);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
     if (!buf) {
         ggml_free(ctx);
         throw std::runtime_error("reference: ggml_backend_alloc_ctx_tensors failed");
