@@ -243,7 +243,6 @@
     {"code": "G-CATCH", "key": "common.hpp::staging_buffer_pool::acquire::catch_clause:all#0"},
     {"code": "G-CATCH", "key": "common.hpp::staging_buffer_pool::drain_all::catch_clause:all#0"},
     {"code": "G-CATCH", "key": "cpu-dispatch.cpp::append_dependency::catch_clause:all#0"},
-    {"code": "G-CATCH", "key": "cpu-dispatch.cpp::ggml_sycl_cpu_dispatch_register_host_ptr::catch_clause:all#0"},
     {"code": "G-CATCH", "key": "cpu-dispatch.cpp::is_host_accessible_usm::catch_clause:all#0"},
     {"code": "G-CATCH", "key": "cpu-dispatch.cpp::offload_event_waitable::catch_clause:all#0"},
     {"code": "G-CATCH", "key": "cpu-dispatch.cpp::staging_track_cpu_event::catch_clause:all#0"},

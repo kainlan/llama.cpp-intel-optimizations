@@ -132,7 +132,7 @@ const variant VARIANTS[] = {
     // V1any: same, weights format_tag::any -- does oneDNN want a blocked (repacked) layout?
     { "V1any_s8g_x_s8g_f32sc",   src_kind::s8_grouped, wei_kind::s8_grouped,    dt::f32,   dt::f32,   wei_scale_layout::plain,
      true,                                                                                                                            false },
-    // V5: V1 with weight scales strided the way Q8_0 SOA stores them ([N][K/32]).
+    // V5: V1 with weight scales strided the way Q8_0 SOA stored them before llama.cpp-2zsc ([N][K/32]).
     { "V5_s8g_x_s8g_soa_scales", src_kind::s8_grouped, wei_kind::s8_grouped,    dt::f16,   dt::f16,
      wei_scale_layout::strided_soa,                                                                                            false, false },
     // V2: per-row (per-token) src scale, grouped weights.

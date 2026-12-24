@@ -1,10 +1,11 @@
 #include "fused-gemm-esimd.hpp"
 
+#include "q8-scale-plane.hpp"
+#include "xmx-compat.hpp"
+
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
-
-#include "xmx-compat.hpp"
 
 // One thread owns MR rows of one expert's weight and one BN-wide tile of the schedule, over the
 // whole K. Per k step (32 values) it loads the rows' stored bits, dequantizes them in registers to
@@ -109,6 +110,18 @@ template <int MR, typename HW> struct slice {
 
     ESIMD_INLINE simd<uint16_t, MR> u16(const field & f, const int ib, const int inner) const {
         return gather<uint16_t, MR>((const uint16_t *) x, at(f, ib, inner));
+    }
+
+    // The d scales of block ib of the MR rows of a Q8_0 slice. In the SoA layout the plane is stored
+    // [bpr][M], so the MR scales of one block are adjacent, not bpr scales apart (q8-scale-plane.hpp).
+    ESIMD_INLINE simd<uint16_t, MR> u16_q8_0_scale_plane_kbn(const field & f, const int ib) const {
+        if (aos) {
+            return u16(f, ib, 0);
+        }
+        const size_t first = ggml_sycl_q8_0_soa_scale_plane_offset_bytes(M, bpr) +
+                             static_cast<size_t>(ggml_sycl_q8_0_soa_scale_kbn_index(m0, ib, M)) * sizeof(uint16_t);
+        simd<uint32_t, MR> o(0, (uint32_t) sizeof(uint16_t));
+        return gather<uint16_t, MR>((const uint16_t *) x, o + (uint32_t) first);
     }
 
     ESIMD_INLINE simd<uint32_t, MR> u32(const field & f, const int ib, const int inner) const {
@@ -320,7 +333,7 @@ template <int MR> struct grouped_gemm_esimd_a<block_q8_0, MR> {
     template <typename Sl> static ESIMD_INLINE void load_sb(sb_t &, const Sl &, const int) {}
     template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t &, const Sl & s, const int kb, const int) {
         r.q = s.template rows<8>(QS, kb, 0);
-        r.d = s.u16(D, kb, 0);
+        r.d = s.u16_q8_0_scale_plane_kbn(D, kb);
     }
     // all MR x 32 quants at once: int8 -> half, times the row's scale. q * d needs at most 19
     // significant bits, so the f32 product the joint_matrix stage rounds to half is exact and one

@@ -8,6 +8,8 @@
 //    output must stay untouched. The variant must be
 //    admitted by the host check there, so a silent fallback to the reference cannot pass. On a misaligned layout the
 //    host check must refuse and the output must still equal the reference.
+//    A second pass gives each expert several rows and compares every kernel with ggml's conversion of each block's
+//    own scale (check_dequant_variant_rows): with one row the two scale orders cannot be told apart.
 // 2. Time. The reference and each variant are timed with the slope method of --stage-profile (k_reps_lo and
 //    k_reps_hi repetitions, the slope of the host wall time), interleaved in a rotating order per trial. A plain
 //    device copy of the same bytes and a read-only pass over the quants are timed the same way as the ceiling.
@@ -38,6 +40,111 @@ constexpr shape k_shapes[] = {
     { "tail-2x96",        2,  96,         false },
 };
 
+// VALUES with more than one row. The parity above lays each expert out as one row, where the plane of
+// q8-scale-plane.hpp and a plane in block order give block b the same element. Here the plane is written by hand, block
+// (row, kb) at element kb * rows + row, and the expected halves are ggml's float-to-half of scale times quant, so no
+// expected value goes through the index functions the kernels call. Every source and output is aligned, so each
+// variant the device supports runs its own kernel. The row lengths are no multiple of a block kernel's step, except
+// the 2048-wide one.
+struct row_shape {
+    size_t blocks_per_row;
+    size_t rows;
+    size_t n_experts;
+};
+
+constexpr row_shape k_row_shapes[] = {
+    { 5,  96,  3  },
+    { 3,  160, 3  },
+    { 5,  9,   34 },
+    { 2,  37,  2  },
+    { 64, 17,  2  },
+};
+
+template <typename Alloc, typename Upload, typename Download, typename Run>
+bool check_dequant_variant_rows(sycl::queue & q,
+                                int           device,
+                                uint32_t      mask,
+                                Alloc         alloc_dev,
+                                Upload        upload,
+                                Download      download,
+                                Run           run) {
+    using ggml_sycl::q8_soa_dequant_variant;
+    constexpr int n_var = static_cast<int>(q8_soa_dequant_variant::count);
+    bool          ok    = true;
+    for (const row_shape & s : k_row_shapes) {
+        const size_t          ncols  = s.blocks_per_row * 32;
+        const size_t          nb     = s.blocks_per_row * s.rows;
+        const size_t          elems  = nb * 32;
+        const size_t          stride = (elems + nb * 2 + 15) / 16 * 16;
+        std::vector<uint8_t>  host(s.n_experts * stride, 0);
+        std::vector<uint16_t> expected(s.n_experts * elems);
+        for (size_t e = 0; e < s.n_experts; ++e) {
+            uint8_t * base = host.data() + e * stride;
+            for (size_t i = 0; i < elems; ++i) {
+                base[i] = static_cast<uint8_t>(i * 29 + e * 31 + i / 32 * 53);
+            }
+            // Element i of the plane: a scale of four significant bits, so that every product with an int8 is exact.
+            for (size_t i = 0; i < nb; ++i) {
+                const size_t n = i + e * 11;
+                const float  v = ((n / 56) % 2 ? -1.0f : 1.0f) * (1.0f + float(n % 8) / 8.0f) *
+                                std::ldexp(1.0f, int((n / 8) % 7) - 3);
+                const ggml_fp16_t d = ggml_fp32_to_fp16(v);
+                std::memcpy(base + elems + i * 2, &d, 2);
+            }
+            size_t old_order_differs = 0;
+            for (size_t row = 0; row < s.rows; ++row) {
+                for (size_t kb = 0; kb < s.blocks_per_row; ++kb) {
+                    const size_t b = row * s.blocks_per_row + kb;
+                    ggml_fp16_t  d, d_block_order;
+                    std::memcpy(&d, base + elems + (kb * s.rows + row) * 2, 2);
+                    std::memcpy(&d_block_order, base + elems + b * 2, 2);
+                    old_order_differs += d != d_block_order;
+                    for (size_t j = 0; j < 32; ++j) {
+                        const auto quant = static_cast<int8_t>(base[b * 32 + j]);
+                        expected[e * elems + b * 32 + j] =
+                            ggml_fp32_to_fp16(ggml_fp16_to_fp32(d) * static_cast<float>(quant));
+                    }
+                }
+            }
+            require(old_order_differs > 0, "the multi-row fixture cannot tell the scale orders apart");
+        }
+        auto src_h = alloc_dev(host.size());
+        auto dst_h = alloc_dev(expected.size() * 2);
+        upload(src_h, host.data(), host.size()).wait_and_throw();
+        const auto *              src_base = static_cast<const uint8_t *>(src_h.resolve(device).ptr);
+        auto *                    dst      = dst_h.resolve(device).ptr;
+        std::vector<const void *> srcs(s.n_experts);
+        for (size_t e = 0; e < s.n_experts; ++e) {
+            srcs[e] = src_base + e * stride;
+        }
+        std::vector<uint16_t> got(expected.size());
+        for (int vi = 0; vi < n_var; ++vi) {
+            const auto v   = static_cast<q8_soa_dequant_variant>(vi);
+            const auto shp = ggml_sycl::q8_soa_variant_shape_of(v);
+            if (vi > 0) {
+                if ((mask & ggml_sycl::q8_soa_sub_group_bit(shp.sub_group)) == 0) {
+                    continue;
+                }
+                require(ggml_sycl::q8_soa_dequant_variant_usable(v, srcs.data(), s.n_experts, dst,
+                                                                 static_cast<int64_t>(elems), mask),
+                        "the multi-row layout is not admitted, so its kernel would not run");
+            }
+            ggml_sycl::mem_fill_async(dst_h, 0x5a, got.size() * 2, q).wait_and_throw();
+            run(v, srcs, dst, static_cast<int64_t>(elems), static_cast<int64_t>(ncols), static_cast<int64_t>(s.rows))
+                .wait_and_throw();
+            download(got.data(), dst_h, got.size() * 2);
+            size_t mismatches = 0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                mismatches += got[i] != expected[i];
+            }
+            std::fprintf(stderr, "%s: values ne00=%zu ne01=%zu experts=%zu %s mismatches=%zu\n",
+                         mismatches == 0 ? "PASS" : "FAIL", ncols, s.rows, s.n_experts, shp.name, mismatches);
+            ok &= mismatches == 0;
+        }
+    }
+    return ok;
+}
+
 }  // namespace dequant_variants
 
 template <typename Alloc, typename Upload, typename Download>
@@ -57,12 +164,16 @@ bool bench_dequant_variants(ggml_sycl::unified_cache & cache, Alloc alloc_dev, U
     // The slice of a launch: sources `stride` bytes apart from `src_off`, destination `dst_off` bytes into the buffer.
     auto round16 = [](size_t x) { return (x + 15) / 16 * 16; };
 
-    auto run = [&](q8_soa_dequant_variant v, const std::vector<const void *> & srcs, void * dst, const shape & s) {
-        auto ev = ggml_sycl_dequant_batch_to_fp16(q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, srcs.data(), s.n_experts,
-                                                  static_cast<sycl::half *>(dst), static_cast<int64_t>(s.elems),
-                                                  static_cast<int64_t>(s.elems), 1, {}, v);
+    auto run_rows = [&](q8_soa_dequant_variant v, const std::vector<const void *> & srcs, void * dst, int64_t elems,
+                        int64_t ne00, int64_t ne01) {
+        auto ev = ggml_sycl_dequant_batch_to_fp16(q, GGML_TYPE_Q8_0, GGML_LAYOUT_SOA, srcs.data(), srcs.size(),
+                                                  static_cast<sycl::half *>(dst), elems, ne00, ne01, {}, v);
         require(ev.has_value(), "the batched Q8_0 SOA dequant refused the launch");
         return *ev;
+    };
+    // One row of the whole expert, for the scale-pattern parity and the timing.
+    auto run = [&](q8_soa_dequant_variant v, const std::vector<const void *> & srcs, void * dst, const shape & s) {
+        return run_rows(v, srcs, dst, static_cast<int64_t>(s.elems), static_cast<int64_t>(s.elems), 1);
     };
 
     // Parity on every shape, on the aligned layout and on a layout 2 bytes off.
@@ -156,6 +267,11 @@ bool bench_dequant_variants(ggml_sycl::unified_cache & cache, Alloc alloc_dev, U
     require(n_seen == 65536, "the parity shapes do not cover every scale pattern");
     if (!ok) {
         std::fprintf(stderr, "FAIL: a variant differs from the reference or the host check misjudged a layout\n");
+        return false;
+    }
+
+    if (!check_dequant_variant_rows(q, device, mask, alloc_dev, upload, download, run_rows)) {
+        std::fprintf(stderr, "FAIL: a kernel gives a block another block's scale when an expert has several rows\n");
         return false;
     }
 

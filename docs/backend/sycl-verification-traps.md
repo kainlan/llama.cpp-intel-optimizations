@@ -464,3 +464,28 @@ Rules for a hook or a script that scores a text md5:
   so, and do not report a text change.
 - When a text does not match, run the base tree first, before reading code. A base tree that gives the "new"
   text too means the cause is outside the change.
+
+## 13. A scratch backend can load alongside the stock backend
+
+On Linux, setting `LD_LIBRARY_PATH` to select a replacement
+`libggml-sycl.so.1` is not sufficient for `llama-bench`. The dynamic
+linker can select it correctly and `ldd` can confirm it, but
+`ggml_backend_load_all()` then searches for `libggml-sycl.so` beside
+the executable and in the working directory. It can load a second
+copy by absolute path. Check configured backend directories and
+variant libraries as well.
+
+In i780, two constructors from different libraries addressed the same
+global worker. The benchmark printed plausible JSON before aborting
+in `tp_device1_worker::~tp_device1_worker()` during process exit.
+Discard such results. The preceding cache high-water log did not
+identify the object being freed.
+
+Use an isolated bin directory containing a **copy**, not a symlink,
+of the executable. Make the discovered unversioned library and the
+linked soname resolve to the same file. Check with `test file1 -ef file2`.
+Before loading a model, the guarded, device-pinned `llama-bench --help`
+path exercises discovery: in GDB a pending breakpoint on
+`_GLOBAL__sub_I_ggml_sycl.cpp` hit twice before the fix and once
+after it. This symbol is compiler-specific. Check the actual loaded
+paths and process exit, not only the first loader lookup.

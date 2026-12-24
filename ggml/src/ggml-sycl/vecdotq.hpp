@@ -15,8 +15,10 @@
 
 #include "dpct/helper.hpp"
 #include "ggml.h"
-#include "type.hpp"
 #include "quants.hpp"
+#include "type.hpp"
+
+#include <cstring>
 
 typedef float (*vec_dot_q_sycl_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,
                                   const int & iqs);
@@ -470,9 +472,16 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q8_0> {
         int v[q8_0_traits::vdr_mmvq];
         int u[q8_0_traits::vdr_mmvq];
 
+        // The weight bytes of both dp4a operands in one load: get_int_from_int8 reads each int as two 16-bit
+        // halves.
+        static_assert(q8_0_traits::vdr_mmvq == 2, "the 64-bit weight load covers exactly two ints");
+        uint64_t qs_pair;
+        std::memcpy(&qs_pair, qs + sizeof(int) * iqs, sizeof(qs_pair));
+        v[0] = static_cast<int>(static_cast<uint32_t>(qs_pair));
+        v[1] = static_cast<int>(static_cast<uint32_t>(qs_pair >> 32));
+
 #pragma unroll
         for (size_t i = 0; i < q8_0_traits::vdr_mmvq; ++i) {
-            v[i] = get_int_from_int8(qs, iqs + i);
             u[i] = get_int_from_int8_aligned(q8_1_quant_ptr, iqs + i);
         }
 

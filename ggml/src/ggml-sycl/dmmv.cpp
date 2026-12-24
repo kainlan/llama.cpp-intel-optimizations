@@ -157,15 +157,19 @@ static void dequantize_mul_mat_vec_q4_0_soa_direct(const void * __restrict__ vx,
 }
 
 // Q8_0 SoA DMMV kernel - follows Q6_K pattern exactly
-// SoA layout: [all qs: nblocks * 32 bytes] [all d: nblocks * 2 bytes]
-static void dequantize_mul_mat_vec_q8_0_soa_direct(const void * __restrict__ vx,
-                                                   const dfloat * __restrict__ y,
-                                                   float * __restrict__ dst,
-                                                   const int                ncols,
-                                                   const int                nrows,
-                                                   const int64_t            d_offset,  // Pre-calculated on host
-                                                   const int                row_low,
-                                                   const sycl::nd_item<3> & item_ct1) {
+// SoA layout: [all qs: nblocks * 32 bytes] [per matrix d plane: [blocks_per_row][plane_rows] f16]
+// d_offset points at the d plane of the matrix this launch reads; the plane holds plane_rows rows and
+// d_row_low is the first launched row's index inside that plane (not inside the whole buffer).
+static void dequantize_mul_mat_vec_q8_0_soa_direct_kbn(const void * __restrict__ vx,
+                                                       const dfloat * __restrict__ y,
+                                                       float * __restrict__ dst,
+                                                       const int                ncols,
+                                                       const int                nrows,
+                                                       const int64_t            d_offset,  // Pre-calculated on host
+                                                       const int                row_low,
+                                                       const int                plane_rows,
+                                                       const int                d_row_low,
+                                                       const sycl::nd_item<3> & item_ct1) {
     const int row = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
     if (row >= nrows) {
         return;
@@ -185,7 +189,8 @@ static void dequantize_mul_mat_vec_q8_0_soa_direct(const void * __restrict__ vx,
     // Each thread processes blocks, similar to Q6_K pattern
     for (int block_in_row = tid; block_in_row < num_blocks_per_row; block_in_row += WARP_SIZE) {
         const int   block_idx = ib0 + block_in_row;
-        const float d         = static_cast<float>(d_base[block_idx]);
+        const float d =
+            static_cast<float>(d_base[ggml_sycl_q8_0_soa_scale_kbn_index(d_row_low + row, block_in_row, plane_rows)]);
 
         // SoA: calculate pointer for this block's qs
         const int8_t * qs = qs_base + block_idx * QK8_0;  // 32 bytes per block
@@ -422,7 +427,10 @@ static void dequantize_mul_mat_vec_q8_0_aos_debug_kernel(const void * __restrict
 // Simple reference SoA kernel - uses AoS-style iteration (iter_stride=64) but reads SoA data
 // Enable with GGML_SYCL_DMMV_SIMPLE_SOA=1 for debugging
 // d_offset: pre-calculated offset to scale values (calculated on host using storage tensor dimensions)
-template <int qk, int qr, dequantize_kernel_t_reorder dequantize_kernel_reorder>
+// d_kbn: scales are a [blocks_per_row][plane_rows] plane (Q8_0 SoA) and the scale index is
+// ggml_sycl_q8_0_soa_scale_kbn_index(d_row_low + row, block, plane_rows); otherwise it is the block index
+// (Q4_0 SoA), and plane_rows / d_row_low are unused.
+template <int qk, int qr, bool d_kbn, dequantize_kernel_t_reorder dequantize_kernel_reorder>
 static void dequantize_mul_mat_vec_reorder_simple(const void * __restrict__ vx,
                                                   const dfloat * __restrict__ y,
                                                   float * __restrict__ dst,
@@ -430,6 +438,8 @@ static void dequantize_mul_mat_vec_reorder_simple(const void * __restrict__ vx,
                                                   const int                nrows,
                                                   const int64_t            d_offset,
                                                   const int                row_low,
+                                                  const int                plane_rows,
+                                                  const int                d_row_low,
                                                   const sycl::nd_item<3> & item_ct1) {
     const int row = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
 
@@ -466,7 +476,10 @@ static void dequantize_mul_mat_vec_reorder_simple(const void * __restrict__ vx,
 #pragma unroll
         for (int j = 0; j < vals_per_iter; j += 2) {
             dfloat2 v;
-            dequantize_kernel_reorder((const void *) d_ptr, ib, (const void *) vx, ib * (qk / qr) + iqs + j / qr, v);
+            const int64_t d_index =
+                d_kbn ? (int64_t) ggml_sycl_q8_0_soa_scale_kbn_index(d_row_low + row, col / qk, plane_rows) : ib;
+            dequantize_kernel_reorder((const void *) d_ptr, d_index, (const void *) vx, ib * (qk / qr) + iqs + j / qr,
+                                      v);
 
             tmp += v.x() * y[iybs + iqs + j / qr + 0];
             tmp += v.y() * y[iybs + iqs + j / qr + y_offset];
@@ -484,7 +497,8 @@ static void dequantize_mul_mat_vec_reorder_simple(const void * __restrict__ vx,
 }
 
 // d_offset: pre-calculated offset to scale values (calculated on host using storage tensor dimensions)
-template <int qk, int qr, dequantize_kernel_t_reorder dequantize_kernel_reorder>
+// d_kbn, plane_rows, d_row_low: as in dequantize_mul_mat_vec_reorder_simple
+template <int qk, int qr, bool d_kbn, dequantize_kernel_t_reorder dequantize_kernel_reorder>
 static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx,
                                            const dfloat * __restrict__ y,
                                            float * __restrict__ dst,
@@ -492,6 +506,8 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx,
                                            const int                nrows,
                                            const int64_t            d_offset,
                                            const int                row_low,
+                                           const int                plane_rows,
+                                           const int                d_row_low,
                                            const sycl::nd_item<3> & item_ct1) {
     // qk = quantized weights per x block
     // qr = number of quantized weights per data value in x block
@@ -539,8 +555,11 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx,
 
             // dequantize
             // for qr = 2 the iqs needs to increase by 1 per j iter because 2 weights per data val
-            dfloat2 v;
-            dequantize_kernel_reorder((const void *) d_ptr, ib, (const void *) vx, ib * (qk / qr) + iqs + j / qr, v);
+            dfloat2       v;
+            const int64_t d_index =
+                d_kbn ? (int64_t) ggml_sycl_q8_0_soa_scale_kbn_index(d_row_low + row, col / qk, plane_rows) : ib;
+            dequantize_kernel_reorder((const void *) d_ptr, d_index, (const void *) vx, ib * (qk / qr) + iqs + j / qr,
+                                      v);
 
             // matrix multiplication
             // for qr = 2 the y index needs to increase by 1 per j iter because of y_offset = qk/2
@@ -567,74 +586,6 @@ static void dequantize_mul_mat_vec_reorder(const void * __restrict__ vx,
 #else
         dst[row] = tmp;
 #endif  // GGML_SYCL_F16
-    }
-}
-
-// Q8_0 SoA kernel - uses soa_base (full tensor) + row_low for correct slicing
-// Q8_0: 32 int8 values per block (32 bytes qs), unlike Q4_0 which packs 2 nibbles per byte
-// SoA layout: [all qs: storage_rows * ncols bytes][all d: storage_rows * (ncols/qk) * 2 bytes]
-// d_offset = pre-calculated byte offset from vx to scale values, row_low = starting row for this slice
-template <int qk, int qr, dequantize_kernel_t_reorder dequantize_kernel_reorder>
-static void dequantize_mul_mat_vec_q8_0_reorder_kernel(const void * __restrict__ vx,
-                                                       const dfloat * __restrict__ y,
-                                                       float * __restrict__ dst,
-                                                       const int                ncols,
-                                                       const int                nrows,
-                                                       const int64_t            d_offset,
-                                                       const int                row_low,
-                                                       const sycl::nd_item<3> & item_ct1) {
-    const int row = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
-
-    if (row >= nrows) {
-        return;
-    }
-
-    const int tid = item_ct1.get_local_id(2);
-
-    const int iter_stride   = 2 * GGML_SYCL_DMMV_X;
-    const int vals_per_iter = iter_stride / WARP_SIZE;
-    const int y_offset      = qr == 1 ? 1 : qk / 2;
-
-    float tmp = 0.0f;
-
-    // d_offset is pre-calculated on host using storage tensor dimensions
-    const char * d_ptr = (const char *) vx + d_offset;
-
-    // Global row index in full tensor (for correct block index in SoA layout)
-    const int global_row = row_low + row;
-
-    for (int i = 0; i < ncols; i += iter_stride) {
-        const int col = i + vals_per_iter * tid;
-
-        // Bounds check: skip if this thread's column is out of range
-        if (col >= ncols) {
-            continue;
-        }
-
-        // Use global_row for block index (correct for SoA layout)
-        const int ib   = (global_row * ncols + col) / qk;
-        const int iqs  = (col % qk) / qr;
-        const int iybs = col - col % qk;
-
-#pragma unroll
-        for (int j = 0; j < vals_per_iter; j += 2) {
-            dfloat2 v;
-            // Q8_0: each block has QK8_0 (32) bytes of qs data
-            dequantize_kernel_reorder((const void *) d_ptr, ib, (const void *) vx, ib * QK8_0 + iqs + j / qr, v);
-
-            tmp += v.x() * y[iybs + iqs + j / qr + 0];
-            tmp += v.y() * y[iybs + iqs + j / qr + y_offset];
-        }
-    }
-
-    // Warp reduction
-    const int mask_start = ncols > GGML_SYCL_DMMV_X ? WARP_SIZE >> 1 : WARP_SIZE >> 2;
-    for (int mask = mask_start; mask > 0; mask >>= 1) {
-        tmp += dpct::permute_sub_group_by_xor(item_ct1.get_sub_group(), tmp, mask);
-    }
-
-    if (tid == 0) {
-        dst[row] = tmp;
     }
 }
 
@@ -1222,72 +1173,6 @@ static void dequantize_mul_mat_vec_q8_0_sycl_q8_0(const void *       vx,
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                 dequantize_mul_mat_vec_q8_0_q8_0_aos(vx, y, dst, ncols, nrows, item_ct1);
-            });
-    });
-}
-
-static void dequantize_mul_mat_vec_q8_0_q8_0_soa(const void * __restrict__ vx,
-                                                 const block_q8_0 * __restrict__ y,
-                                                 float * __restrict__ dst,
-                                                 const int                ncols,
-                                                 const int                nrows,
-                                                 const int64_t            d_offset,
-                                                 const int                row_low,
-                                                 const sycl::nd_item<3> & item_ct1) {
-    const int row = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
-    if (row >= nrows) {
-        return;
-    }
-
-    const int tid                = item_ct1.get_local_id(2);
-    const int num_blocks_per_row = ncols / QK8_0;
-    const int global_row         = row_low + row;
-    const int ib0                = global_row * num_blocks_per_row;
-
-    const int8_t *    qs_base = static_cast<const int8_t *>(vx);
-    const ggml_half * d_base  = reinterpret_cast<const ggml_half *>(static_cast<const char *>(vx) + d_offset);
-
-    float tmp = 0.0f;
-    for (int block_in_row = tid; block_in_row < num_blocks_per_row; block_in_row += WARP_SIZE) {
-        const int          block_idx = ib0 + block_in_row;
-        const int8_t *     qs        = qs_base + block_idx * QK8_0;
-        const block_q8_0 * yb        = y + block_in_row;
-
-        int sumi = 0;
-        for (int j = 0; j < QK8_0; ++j) {
-            sumi += (int) qs[j] * yb->qs[j];
-        }
-
-        tmp += (float) sumi * (float) d_base[block_idx] * (float) yb->d;
-    }
-
-    for (int mask = WARP_SIZE >> 1; mask > 0; mask >>= 1) {
-        tmp += dpct::permute_sub_group_by_xor(item_ct1.get_sub_group(), tmp, mask);
-    }
-
-    if (tid == 0) {
-        dst[row] = tmp;
-    }
-}
-
-static void dequantize_mul_mat_vec_q8_0_sycl_reorder_q8_0(const void *       vx,
-                                                          const block_q8_0 * y,
-                                                          float *            dst,
-                                                          const int          ncols,
-                                                          const int          nrows,
-                                                          const int64_t      d_offset,
-                                                          const int          row_low,
-                                                          dpct::queue_ptr    stream) {
-    GGML_ASSERT(ncols % GGML_SYCL_DMMV_X == 0);
-    const int            block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
-    const sycl::range<3> block_nums(1, 1, block_num_y);
-    const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
-
-    stream->submit([&](sycl::handler & cgh) {
-        cgh.parallel_for<class dmmv_q8_0_soa_q8_0_kernel>(
-            sycl::nd_range<3>(block_nums * block_dims, block_dims),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                dequantize_mul_mat_vec_q8_0_q8_0_soa(vx, y, dst, ncols, nrows, d_offset, row_low, item_ct1);
             });
     });
 }
@@ -2619,8 +2504,8 @@ static void dequantize_mul_mat_vec_q4_0_sycl_reorder(const void *    vx,
                 cgh.parallel_for<class dmmv_q4_0_soa_simple_kernel>(
                     sycl::nd_range<3>(block_nums * block_dims, block_dims),
                     [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                        dequantize_mul_mat_vec_reorder_simple<QK4_0, QR4_0, dequantize_q4_0_reorder>(
-                            vx, y, dst, ncols, nrows, d_offset, row_low, item_ct1);
+                        dequantize_mul_mat_vec_reorder_simple<QK4_0, QR4_0, false, dequantize_q4_0_reorder>(
+                            vx, y, dst, ncols, nrows, d_offset, row_low, 0, 0, item_ct1);
                     });
             });
         } else if (use_direct) {
@@ -2636,8 +2521,8 @@ static void dequantize_mul_mat_vec_q4_0_sycl_reorder(const void *    vx,
                 cgh.parallel_for<class dmmv_q4_0_soa_reorder_kernel>(
                     sycl::nd_range<3>(block_nums * block_dims, block_dims),
                     [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                        dequantize_mul_mat_vec_reorder<QK4_0, QR4_0, dequantize_q4_0_reorder>(
-                            vx, y, dst, ncols, nrows, d_offset, row_low, item_ct1);
+                        dequantize_mul_mat_vec_reorder<QK4_0, QR4_0, false, dequantize_q4_0_reorder>(
+                            vx, y, dst, ncols, nrows, d_offset, row_low, 0, 0, item_ct1);
                     });
             });
         }
@@ -2646,16 +2531,20 @@ static void dequantize_mul_mat_vec_q4_0_sycl_reorder(const void *    vx,
 
 // Q8_0 SoA dispatch function - uses soa_base (full tensor) + row_low for correct slicing
 // vx: storage tensor base pointer from ggml_sycl_resolve_tensor_ptr()
-// d_offset: pre-calculated byte offset from vx to scale values (using storage tensor dimensions)
-// row_low: starting row for this slice (relative to storage tensor)
-static void dequantize_mul_mat_vec_q8_0_sycl_reorder(const void *    vx,
-                                                     const dfloat *  y,
-                                                     float *         dst,
-                                                     const int       ncols,
-                                                     const int       nrows,
-                                                     const int64_t   d_offset,
-                                                     const int       row_low,
-                                                     dpct::queue_ptr stream) {
+// d_offset: byte offset from vx to the d plane of the matrix this launch reads (q8-scale-plane.hpp)
+// row_low: starting row for this slice (relative to storage tensor, for the qs rows)
+// plane_rows: rows of that matrix, the plane's row count; d_row_low: first launched row inside that matrix
+// Returns the kernel it submitted.
+static dmmv_q8_0_soa_kernel dequantize_mul_mat_vec_q8_0_sycl_reorder_kbn(const void *    vx,
+                                                                         const dfloat *  y,
+                                                                         float *         dst,
+                                                                         const int       ncols,
+                                                                         const int       nrows,
+                                                                         const int64_t   d_offset,
+                                                                         const int       row_low,
+                                                                         const int       plane_rows,
+                                                                         const int       d_row_low,
+                                                                         dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % GGML_SYCL_DMMV_X == 0);
     const int            block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
     const sycl::range<3> block_nums(1, 1, block_num_y);
@@ -2671,30 +2560,83 @@ static void dequantize_mul_mat_vec_q8_0_sycl_reorder(const void *    vx,
                 cgh.parallel_for<class dmmv_q8_0_soa_simple_kernel>(
                     sycl::nd_range<3>(block_nums * block_dims, block_dims),
                     [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                        dequantize_mul_mat_vec_reorder_simple<QK8_0, QR8_0, dequantize_q8_0_reorder>(
-                            vx, y, dst, ncols, nrows, d_offset, row_low, item_ct1);
+                        dequantize_mul_mat_vec_reorder_simple<QK8_0, QR8_0, true, dequantize_q8_0_reorder_kbn>(
+                            vx, y, dst, ncols, nrows, d_offset, row_low, plane_rows, d_row_low, item_ct1);
                     });
             });
+            return DMMV_Q8_0_SOA_KERNEL_SIMPLE;
         } else if (use_direct) {
             stream->submit([&](sycl::handler & cgh) {
                 cgh.parallel_for<class dmmv_q8_0_soa_direct_kernel>(
                     sycl::nd_range<3>(block_nums * block_dims, block_dims),
                     [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                        dequantize_mul_mat_vec_q8_0_soa_direct(vx, y, dst, ncols, nrows, d_offset, row_low, item_ct1);
+                        dequantize_mul_mat_vec_q8_0_soa_direct_kbn(vx, y, dst, ncols, nrows, d_offset, row_low,
+                                                                   plane_rows, d_row_low, item_ct1);
                     });
             });
+            return DMMV_Q8_0_SOA_KERNEL_DIRECT;
         } else {
             stream->submit([&](sycl::handler & cgh) {
                 cgh.parallel_for<class dmmv_q8_0_soa_reorder_kernel>(
                     sycl::nd_range<3>(block_nums * block_dims, block_dims),
                     [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                        dequantize_mul_mat_vec_reorder<QK8_0, QR8_0, dequantize_q8_0_reorder>(
-                            vx, y, dst, ncols, nrows, d_offset, row_low, item_ct1);
+                        dequantize_mul_mat_vec_reorder<QK8_0, QR8_0, true, dequantize_q8_0_reorder_kbn>(
+                            vx, y, dst, ncols, nrows, d_offset, row_low, plane_rows, d_row_low, item_ct1);
                     });
             });
+            return DMMV_Q8_0_SOA_KERNEL_REORDER;
         }
     }
 }
+
+// The Q8_0 SOA matvec for the rows [layout_row_low, layout_row_low + row_diff) of a layout buffer that holds
+// layout_rows rows in matrices of layout_matrix_rows rows each. One launch reads the d plane of one matrix: the
+// plane of the matrix that holds the first launched row, found from the buffer row, then the launched rows' offset
+// inside it. Returns the kernel it submitted.
+static dmmv_q8_0_soa_kernel dmmv_q8_0_soa_launch_rows(const void *    layout_base,
+                                                      const dfloat *  y,
+                                                      float *         dst,
+                                                      const int64_t   ne00,
+                                                      const int64_t   row_diff,
+                                                      const int64_t   layout_rows,
+                                                      const int64_t   layout_row_low,
+                                                      const int64_t   layout_matrix_rows,
+                                                      dpct::queue_ptr stream) {
+    GGML_ASSERT(layout_matrix_rows > 0);
+    const int64_t blocks_per_row = ne00 / QK8_0;
+    const int64_t matrix_index   = layout_row_low / layout_matrix_rows;
+    const int64_t d_row_low      = layout_row_low - matrix_index * layout_matrix_rows;
+    GGML_ASSERT(d_row_low + row_diff <= layout_matrix_rows);
+    const int64_t d_offset = (int64_t) ggml_sycl_q8_0_soa_scale_plane_offset_bytes(layout_rows, blocks_per_row) +
+                             matrix_index * layout_matrix_rows * blocks_per_row * (int64_t) sizeof(ggml_half);
+
+    GGML_SYCL_KTRACE("dmmv_q8_0_soa",
+                     " ne00=%lld row_diff=%lld storage_rows=%lld global_row_low=%lld d_offset=%lld"
+                     " matrix_rows=%lld d_row_low=%lld",
+                     (long long) ne00, (long long) row_diff, (long long) layout_rows, (long long) layout_row_low,
+                     (long long) d_offset, (long long) layout_matrix_rows, (long long) d_row_low);
+    return dequantize_mul_mat_vec_q8_0_sycl_reorder_kbn(layout_base, y, dst, ne00, row_diff, d_offset, layout_row_low,
+                                                        (int) layout_matrix_rows, (int) d_row_low, stream);
+}
+
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+size_t dmmv_test_activation_bytes() {
+    return sizeof(dfloat);
+}
+
+dmmv_q8_0_soa_kernel dmmv_test_q8_0_soa_launch(sycl::queue & q,
+                                               const void *  vx,
+                                               const void *  y,
+                                               float *       dst,
+                                               int           ncols,
+                                               int           nrows,
+                                               int64_t       layout_rows,
+                                               int64_t       layout_row_low,
+                                               int64_t       layout_matrix_rows) {
+    return dmmv_q8_0_soa_launch_rows(vx, static_cast<const dfloat *>(y), dst, ncols, nrows, layout_rows, layout_row_low,
+                                     layout_matrix_rows, &q);
+}
+#endif
 
 static void dequantize_mul_mat_vec_q4_0_sycl(const void *    vx,
                                              const dfloat *  y,
@@ -3141,9 +3083,13 @@ void dequantize_mul_mat_vec_q6_K_sycl_soa(const void *    vx,
                          });
 }
 
+// One plane of the layout buffer. run_count is 1 for a plane stored row after row. The Q8_0 SOA d plane is
+// stored [blocks_per_row][matrix_rows] per matrix, so each row owns run_count runs of bytes_per_row / run_count
+// bytes, one per block, and the rows of a slice are not adjacent in the source.
 struct dmmv_stream_segment {
     size_t src_base      = 0;
     size_t bytes_per_row = 0;
+    size_t run_count     = 1;
 };
 
 struct dmmv_stream_ctx {
@@ -3155,6 +3101,7 @@ struct dmmv_stream_ctx {
     int64_t             dst_row_stride       = 0;
     int64_t             ne00                 = 0;
     int64_t             row_base             = 0;
+    int64_t             matrix_rows          = 0;  // rows of one matrix of the buffer (run_count > 1 planes)
     layout_mode         layout               = GGML_LAYOUT_AOS;
     const uint8_t *     src_base             = nullptr;
     size_t              row_total_bytes      = 0;
@@ -3254,10 +3201,11 @@ static bool dmmv_build_stream_segments(const ggml_tensor * src0,
 
     const size_t blocks_per_row = static_cast<size_t>(ncols) / ggml_blck_size(src0->type);
     size_t       src_base       = 0;
-    auto         add_segment    = [&](size_t bytes_per_row) {
+    auto         add_segment    = [&](size_t bytes_per_row, size_t run_count = 1) {
         GGML_ASSERT(ctx.segment_count < 4);
         ctx.segments[ctx.segment_count].src_base      = src_base;
         ctx.segments[ctx.segment_count].bytes_per_row = bytes_per_row;
+        ctx.segments[ctx.segment_count].run_count     = run_count;
         ctx.segment_count++;
         src_base += static_cast<size_t>(total_rows) * bytes_per_row;
         ctx.row_total_bytes += bytes_per_row;
@@ -3277,7 +3225,8 @@ static bool dmmv_build_stream_segments(const ggml_tensor * src0,
                 const size_t q_bytes = static_cast<size_t>(ncols);
                 const size_t d_bytes = blocks_per_row * sizeof(ggml_half);
                 add_segment(q_bytes);
-                add_segment(d_bytes);
+                // SOA d plane: one run per block (q8-scale-plane.hpp); COALESCED keeps it row after row.
+                add_segment(d_bytes, layout == GGML_LAYOUT_SOA ? blocks_per_row : 1);
             }
             break;
         case GGML_TYPE_Q6_K:
@@ -3318,8 +3267,11 @@ static void ggml_sycl_dmmv_dispatch(const ggml_tensor *              src0,
                                     const int64_t                    row_high,
                                     const int64_t                    layout_rows,
                                     const int64_t                    layout_row_low,
+                                    const int64_t                    layout_matrix_rows,
                                     const dpct::queue_ptr &          stream,
                                     const std::vector<sycl::event> * deps = nullptr) {
+    // layout_rows counts the rows of every matrix in the layout buffer and layout_matrix_rows those of one
+    // matrix: the Q8_0 SOA scale plane is stored per matrix (q8-scale-plane.hpp).
     const int64_t ne00     = src0->ne[0];
     const int64_t row_diff = row_high - row_low;
 
@@ -3395,16 +3347,8 @@ static void ggml_sycl_dmmv_dispatch(const ggml_tensor *              src0,
                 dequantize_mul_mat_vec_q8_0_sycl_coalesced(layout_base, src1_dfloat, dst_dd_i, ne00, row_diff,
                                                            layout_rows, layout_row_low, stream);
             } else if (use_layout == GGML_LAYOUT_SOA) {
-                const int64_t nblocks        = layout_rows * (ne00 / QK8_0);
-                const int64_t total_qs_bytes = nblocks * QK8_0;
-                const int64_t d_offset       = total_qs_bytes;
-
-                GGML_SYCL_KTRACE("dmmv_q8_0_soa",
-                                 " ne00=%lld row_diff=%lld storage_rows=%lld global_row_low=%lld d_offset=%lld",
-                                 (long long) ne00, (long long) row_diff, (long long) layout_rows,
-                                 (long long) layout_row_low, (long long) d_offset);
-                dequantize_mul_mat_vec_q8_0_sycl_reorder(layout_base, src1_dfloat, dst_dd_i, ne00, row_diff, d_offset,
-                                                         layout_row_low, stream);
+                dmmv_q8_0_soa_launch_rows(layout_base, src1_dfloat, dst_dd_i, ne00, row_diff, layout_rows,
+                                          layout_row_low, layout_matrix_rows, stream);
             } else {
                 dequantize_mul_mat_vec_q8_0_sycl(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             }
@@ -3451,6 +3395,26 @@ static void ggml_sycl_dmmv_dispatch(const ggml_tensor *              src0,
             printf("ggml_sycl_op_dequantize_mul_mat_vec unsupported GGML_TYPE %d\n", src0->type);
             GGML_ABORT("fatal error");
     }
+}
+
+// Source byte offset, from the segment base, of run `run` of the rows [src_row, src_row + row_count) of the
+// buffer, and the byte count of that run. A one-run plane is row after row. A multi-run plane is one
+// [run][matrix_rows] plane per matrix and the rows must stay inside one matrix.
+static size_t dmmv_stream_run_src_offset(const dmmv_stream_ctx &     ctx,
+                                         const dmmv_stream_segment & seg,
+                                         size_t                      src_row,
+                                         size_t                      row_count,
+                                         size_t                      run) {
+    if (seg.run_count == 1) {
+        return src_row * seg.bytes_per_row;
+    }
+    GGML_ASSERT(ctx.matrix_rows > 0);
+    const size_t matrix_rows = static_cast<size_t>(ctx.matrix_rows);
+    const size_t matrix      = src_row / matrix_rows;
+    const size_t row         = src_row % matrix_rows;
+    GGML_ASSERT(row + row_count <= matrix_rows);
+    return matrix * matrix_rows * seg.bytes_per_row +
+           ggml_sycl_soa_stream_run_offset_bytes(run, row, matrix_rows, seg.bytes_per_row / seg.run_count);
 }
 
 static sycl::event dmmv_stream_copy(sycl::queue &                    queue,
@@ -3514,14 +3478,14 @@ static sycl::event dmmv_stream_copy(sycl::queue &                    queue,
         }
         size_t dst_offset = 0;
         for (int i = 0; i < ctx->segment_count; ++i) {
-            const auto & seg   = ctx->segments[i];
-            const size_t bytes = row_count * seg.bytes_per_row;
-            if (bytes == 0) {
-                continue;
+            const auto & seg       = ctx->segments[i];
+            const size_t run_bytes = row_count * (seg.bytes_per_row / seg.run_count);
+            for (size_t run = 0; run < seg.run_count && run_bytes != 0; ++run) {
+                const uint8_t * src =
+                    ctx->src_base + seg.src_base + dmmv_stream_run_src_offset(*ctx, seg, src_row, row_count, run);
+                std::memcpy(host_slice + dst_offset, src, run_bytes);
+                dst_offset += run_bytes;
             }
-            const uint8_t * src = ctx->src_base + seg.src_base + src_row * seg.bytes_per_row;
-            std::memcpy(host_slice + dst_offset, src, bytes);
-            dst_offset += bytes;
         }
         GGML_ASSERT(dst_offset == slice_bytes);
         auto dst_handle = copy_handle_for_raw_ptr(device_slice, queue_device, true, slice_bytes);
@@ -3540,18 +3504,18 @@ static sycl::event dmmv_stream_copy(sycl::queue &                    queue,
     sycl::event              last_evt;
 
     for (int i = 0; i < ctx->segment_count; ++i) {
-        const auto & seg   = ctx->segments[i];
-        const size_t bytes = row_count * seg.bytes_per_row;
-        if (bytes == 0) {
-            continue;
+        const auto & seg       = ctx->segments[i];
+        const size_t run_bytes = row_count * (seg.bytes_per_row / seg.run_count);
+        for (size_t run = 0; run < seg.run_count && run_bytes != 0; ++run) {
+            const uint8_t * src =
+                ctx->src_base + seg.src_base + dmmv_stream_run_src_offset(*ctx, seg, src_row, row_count, run);
+            void * dst        = static_cast<uint8_t *>(device_slice) + dst_offset;
+            auto   dst_handle = copy_handle_for_raw_ptr(dst, queue_device, true, run_bytes);
+            auto   src_handle = copy_handle_for_raw_ptr(const_cast<uint8_t *>(src), queue_device, true, run_bytes);
+            last_evt          = ggml_sycl::mem_copy_async(dst_handle, src_handle, run_bytes, queue, cur_deps);
+            cur_deps.assign(1, last_evt);
+            dst_offset += run_bytes;
         }
-        const uint8_t * src        = ctx->src_base + seg.src_base + src_row * seg.bytes_per_row;
-        void *          dst        = static_cast<uint8_t *>(device_slice) + dst_offset;
-        auto            dst_handle = copy_handle_for_raw_ptr(dst, queue_device, true, bytes);
-        auto            src_handle = copy_handle_for_raw_ptr(const_cast<uint8_t *>(src), queue_device, true, bytes);
-        last_evt                   = ggml_sycl::mem_copy_async(dst_handle, src_handle, bytes, queue, cur_deps);
-        cur_deps.assign(1, last_evt);
-        dst_offset += bytes;
     }
 
     GGML_ASSERT(dst_offset == slice_bytes);
@@ -3582,7 +3546,7 @@ static sycl::event dmmv_stream_slice(sycl::queue &                    queue,
 
     ggml_sycl_dmmv_dispatch(ctx->src0, static_cast<const char *>(device_slice), layout_ptr, ctx->layout, nullptr,
                             ctx->src1_dfloat, ctx->src1_ddf_i, dst_ptr, 0, static_cast<int64_t>(row_count),
-                            static_cast<int64_t>(row_count), 0, &queue, &deps);
+                            static_cast<int64_t>(row_count), 0, static_cast<int64_t>(row_count), &queue, &deps);
 
     return ggml_sycl_submit_marker<ggml_sycl_dmmv_marker_kernel>(queue);
 }
@@ -3695,6 +3659,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(ggml_backend_sycl_context & ctx,
     const void *        layout_base    = nullptr;
     int64_t             layout_rows    = src0->ne[1];
     int64_t             layout_row_low = 0;
+    int64_t             layout_matrix_rows = src0->ne[1];  // rows of one matrix of the layout buffer
 
     // Reordered layouts default to enabled. Set GGML_SYCL_DMMV_USE_COALESCED=0
     // to force AoS for DMMV.
@@ -3708,6 +3673,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(ggml_backend_sycl_context & ctx,
         if (resolved && (resolved.layout == GGML_LAYOUT_SOA || resolved.layout == GGML_LAYOUT_COALESCED)) {
             layout                  = resolved.layout;
             layout_rows             = ggml_nrows(storage);
+            layout_matrix_rows      = storage->ne[1];
             layout_base             = resolved.ptr;
             dispatch_resolved       = resolved;
             int64_t view_row_offset = 0;
@@ -3765,7 +3731,8 @@ void ggml_sycl_op_dequantize_mul_mat_vec(ggml_backend_sycl_context & ctx,
         stream_ctx.ne00           = ne00;
         stream_ctx.row_base =
             (dispatch_layout == GGML_LAYOUT_SOA || dispatch_layout == GGML_LAYOUT_COALESCED) ? layout_row_low : 0;
-        stream_ctx.layout = dispatch_layout;
+        stream_ctx.matrix_rows = layout_matrix_rows;
+        stream_ctx.layout      = dispatch_layout;
 
         view = {};
         if (cache && cache_key.valid) {
@@ -3790,6 +3757,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(ggml_backend_sycl_context & ctx,
             layout_base         = nullptr;
             layout_rows         = src0->ne[1];
             layout_row_low      = 0;
+            layout_matrix_rows  = src0->ne[1];
             continue;
         }
         break;
@@ -3893,7 +3861,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(ggml_backend_sycl_context & ctx,
     if (src1_q8_owner.valid()) dmmv_owners.push_back(std::move(src1_q8_owner));
     auto retention = ggml_sycl::terminal_retention_ticket::prepare({ dispatch_resolved }, std::move(dmmv_owners));
     ggml_sycl_dmmv_dispatch(src0, dispatch_ptr, dispatch_base, dispatch_layout, src1_q8, src1_dfloat, src1_ddf_i,
-                            dst_dd_i, row_low, row_high, layout_rows, layout_row_low, stream,
+                            dst_dd_i, row_low, row_high, layout_rows, layout_row_low, layout_matrix_rows, stream,
                             dmmv_deps.empty() ? nullptr : &dmmv_deps);
     retention.mark_submitted(*stream);
     sycl::event done = ggml_sycl_submit_marker<ggml_sycl_dmmv_marker_kernel>(*stream);

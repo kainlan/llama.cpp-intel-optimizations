@@ -5,10 +5,13 @@
 #include "ggml.h"
 #include "mem-ops.hpp"
 #include "sycl-profiling.hpp"
+#include "unary-op-kernels.hpp"
 
 #if GGML_SYCL_DNNL
 #    include "dnnl-ops.hpp"
 #endif
+
+using namespace ggml_sycl_unary;
 
 #ifdef GGML_SYCL_FFN_PATH_DEBUG
 static ggml_sycl::mem_handle ggml_sycl_element_copy_handle_for_raw_ptr(
@@ -69,76 +72,6 @@ static void acc_f32(const float *            x,
 
 /* Unary OP funcs */
 template<typename T>
-static __dpct_inline__ T op_sgn(T x) {
-    return x > static_cast<T>(0.f) ? static_cast<T>(1.f) : ((x < static_cast<T>(0.f) ? static_cast<T>(-1.f) : static_cast<T>(0.f)));
-}
-
-template<typename T>
-static __dpct_inline__ T op_abs(T x) {
-    return sycl::fabs(x);
-}
-
-template<typename T>
-static __dpct_inline__ T op_elu(T x) {
-    return (x > static_cast<T>(0.f)) ? x : sycl::expm1(x);
-}
-
-template<typename T>
-static __dpct_inline__ T op_gelu(T x) {
-    const T GELU_COEF_A    = static_cast<T>(0.044715f);
-    const T SQRT_2_OVER_PI = static_cast<T>(0.79788456080286535587989211986876f);
-    return static_cast<T>(0.5f) * x *
-           (static_cast<T>(1.0f) +
-            sycl::tanh(SQRT_2_OVER_PI * x * (static_cast<T>(1.0f) + GELU_COEF_A * x * x)));
-}
-
-template<typename T>
-static __dpct_inline__ T op_silu(T x) {
-    // Use native::exp for better performance (2-3x faster)
-    // Precision is sufficient for neural network activations
-    return x / (static_cast<T>(1.0f) + sycl::native::exp(-x));
-}
-
-template<typename T>
-static __dpct_inline__ T op_gelu_quick(T x) {
-    const T GELU_QUICK_COEF_LOCAL = static_cast<T>(-1.702f);
-    // Use native::exp for better performance (2-3x faster)
-    // Precision is sufficient for neural network activations
-    return x * (static_cast<T>(1.0f) / (static_cast<T>(1.0f) + sycl::native::exp(GELU_QUICK_COEF_LOCAL * x)));
-}
-
-template<typename T>
-static __dpct_inline__ T op_gelu_erf(T x) {
-    const T SQRT_2_INV = static_cast<T>(0.70710678118654752440084436210484f);
-    return static_cast<T>(0.5f) * x * (static_cast<T>(1.0f) + sycl::erf(x * SQRT_2_INV));
-}
-
-template<typename T>
-static __dpct_inline__ T op_tanh(T x) {
-    return sycl::tanh(x);
-}
-
-template<typename T>
-static __dpct_inline__ T op_relu(T x) {
-    return sycl::fmax(x, static_cast<T>(0));
-}
-
-template<typename T>
-static __dpct_inline__ T op_sigmoid(T x) {
-    // Use native::exp for better performance (2-3x faster)
-    // Precision is sufficient for neural network activations
-    return static_cast<T>(1.0f) / (static_cast<T>(1.0f) + sycl::native::exp(-x));
-}
-
-template<typename T>
-static __dpct_inline__ T op_softplus(T x) {
-    // Same formula and large-x passthrough as the CPU backend's op_softplus
-    // (ggml-cpu/unary-ops.cpp); computed in f32 so f16 inputs cannot overflow exp().
-    const float xf = static_cast<float>(x);
-    return static_cast<T>(xf > 20.0f ? xf : sycl::log(1.0f + sycl::exp(xf)));
-}
-
-template<typename T>
 static __dpct_inline__ T op_sqrt(T x) {
     return sycl::sqrt(x);
 }
@@ -154,36 +87,11 @@ static __dpct_inline__ T op_cos(T x) {
 }
 
 template<typename T>
-static __dpct_inline__ T op_hardsigmoid(T x) {
-    return sycl::fmin(static_cast<T>(1.0f), sycl::fmax(static_cast<T>(0.0f), (x + static_cast<T>(3.0f)) / static_cast<T>(6.0f)));
-}
-
-template<typename T>
-static __dpct_inline__ T op_hardswish(T x) {
-    return x * sycl::fmin(static_cast<T>(1.0f), sycl::fmax(static_cast<T>(0.0f), (x + static_cast<T>(3.0f)) / static_cast<T>(6.0f)));
-}
-
-template<typename T>
-static __dpct_inline__ T op_exp(T x) {
-    return sycl::exp(x);
-}
-
-template<typename T>
 static __dpct_inline__ T op_log(T x) {
     if (x <= static_cast<T>(0)) {
         return neg_infinity<T>();
     }
     return sycl::log(x);
-}
-
-template<typename T>
-static __dpct_inline__ T op_neg(T x) {
-    return -x;
-}
-
-template<typename T>
-static __dpct_inline__ T op_step(T x) {
-    return (x > static_cast<T>(0.0f)) ? static_cast<T>(1.0f) : static_cast<T>(0.0f);
 }
 
 template<typename T>
@@ -196,11 +104,6 @@ static __dpct_inline__ T op_leaky_relu(T x, float negative_slope) {
 template<typename T>
 static __dpct_inline__ T op_sqr(T x) {
     return x * x;
-}
-
-template<typename T>
-static __dpct_inline__ T op_clamp(T x, float min_val, float max_val) {
-    return x < static_cast<T>(min_val) ? static_cast<T>(min_val) : (x > static_cast<T>(max_val) ? static_cast<T>(max_val) : x);
 }
 
 template<typename T>
@@ -221,34 +124,6 @@ static __dpct_inline__ T op_round(T x) {
 template<typename T>
 static __dpct_inline__ T op_trunc(T x) {
     return sycl::trunc(x);
-}
-
-template<typename T, typename F>
-static void unary_op_generic_kernel(
-        const T * x,
-        T * dst,
-        const int k,
-        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
-        const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3,
-        const size_t nbd0, const size_t nbd1, const size_t nbd2, const size_t nbd3,
-        const sycl::nd_item<1> & item_ct1,
-        F func) {
-
-        (void) ne3;
-    SYCL_GLOBAL_ID_LOOP(k, item_ct1) {
-        const int64_t i0 =  i % ne0;
-        const int64_t i1 = (i / ne0)        % ne1;
-        const int64_t i2 = (i / (ne0*ne1))  % ne2;
-        const int64_t i3 =  i / (ne0*ne1*ne2);
-
-        const char * src_base = (const char *) x;
-        char       * dst_base = (char *) dst;
-
-        const T * srcp = (const T *)(src_base + i0*nb0  + i1*nb1  + i2*nb2  + i3*nb3 );
-        T *       dstp = (T *)(dst_base + i0*nbd0 + i1*nbd1 + i2*nbd2 + i3*nbd3);
-
-        *dstp = func(*srcp);
-    }
 }
 
 template<typename T>
@@ -603,24 +478,29 @@ static inline void ggml_sycl_op_unary(
     const size_t  nbd2 = dst.nb(2);
     const size_t  nbd3 = dst.nb(3);
 
+    // Contiguous src0 and dst of one shape index linearly; strided views keep the 4-D index. The linear count is
+    // 64-bit, the generic count is the dispatcher's int.
+    const int64_t n_linear = dst.nelements();
+    const int64_t src_ne[4] = { src0.ne(0), src0.ne(1), src0.ne(2), src0.ne(3) };
+    const int64_t dst_ne[4] = { ne0, ne1, ne2, ne3 };
+    const size_t  src_nb[4] = { nb0, nb1, nb2, nb3 };
+    const size_t  dst_nb[4] = { nbd0, nbd1, nbd2, nbd3 };
+    const bool    linear    = n_linear > 0 && src_ne[0] == ne0 && src_ne[1] == ne1 && src_ne[2] == ne2 &&
+                              src_ne[3] == ne3 && unary_layout_is_linear(src_ne, src_nb, ggml_type_size(dst.type())) &&
+                              unary_layout_is_linear(dst_ne, dst_nb, ggml_type_size(dst.type()));
+
     ggml_sycl_detail::dispatch_ggml_sycl_op_unary(ctx, dst,
         [=](const auto* src, auto* dst_ptr, int k_elements, queue_ptr stream) {
-
-            const int num_blocks = ceil_div(k_elements, 256);
-
-            stream->parallel_for(
-                sycl::nd_range<1>(sycl::range<1>(num_blocks) * sycl::range<1>(256),
-                                  sycl::range<1>(256)),
-                [=](sycl::nd_item<1> item_ct1) {
-                    unary_op_generic_kernel(
-                        src, dst_ptr, k_elements,
-                        ne0, ne1, ne2, ne3,
-                        nb0, nb1, nb2, nb3,
-                        nbd0, nbd1, nbd2, nbd3,
-                        item_ct1,
-                        func
-                    );
-                });
+            if (linear) {
+                unary_op_launch_linear(*stream, src, dst_ptr, n_linear, func);
+                return;
+            }
+            unary_op_launch_generic(
+                *stream, src, dst_ptr, k_elements,
+                ne0, ne1, ne2, ne3,
+                nb0, nb1, nb2, nb3,
+                nbd0, nbd1, nbd2, nbd3,
+                func);
         });
 }
 

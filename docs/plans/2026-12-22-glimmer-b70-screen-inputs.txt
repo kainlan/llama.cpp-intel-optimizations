@@ -1,0 +1,92 @@
+# Inputs of the Glimmer whole-prompt screen (task 5q69), copied on 2026-12-22 from the lead logs under
+# /Apps/llama.cpp/.codescout/scratch/ (they do not survive a reboot). Every line names its source file and line.
+# BENCH: llama-bench PP512, B70, Glimmer Q4, samples_ts in tokens per second, one JSON line per run (n_prompt 512).
+BENCH arm=base run=0 build=c4f8a394a6 guard=VALID throttle=0/0 ts=[1909.48, 1813.17, 1799.27, 1795.63, 1791.53] src=llama.cpp-cue2-logs/overlay-bench-0-base.log:6861
+BENCH arm=all run=1 build=c4f8a394a6 guard=VALID throttle=0/1 ts=[1976.76, 1886.85, 1865.53, 1859.27, 1859.35] src=llama.cpp-cue2-logs/overlay-bench-1-all.log:6861
+BENCH arm=tile run=2 build=c4f8a394a6 guard=VALID throttle=0/0 ts=[1930.4, 1835.33, 1818.39, 1811.7, 1808.24] src=llama.cpp-cue2-logs/overlay-bench-2-tile.log:6861
+BENCH arm=norm run=3 build=c4f8a394a6 guard=VALID throttle=0/1 ts=[1967.31, 1862.91, 1849.32, 1845.16, 1842.95] src=llama.cpp-cue2-logs/overlay-bench-3-norm.log:6861
+BENCH arm=mask run=4 build=c4f8a394a6 guard=VALID throttle=0/0 ts=[1915.91, 1825.92, 1811.61, 1810.69, 1809.79] src=llama.cpp-cue2-logs/overlay-bench-4-mask.log:6861
+BENCH arm=mask run=5 build=c4f8a394a6 guard=VALID throttle=0/0 ts=[1915.5, 1820.25, 1808.63, 1804.14, 1800.35] src=llama.cpp-cue2-logs/overlay-bench-5-mask.log:6861
+BENCH arm=norm run=6 build=c4f8a394a6 guard=VALID throttle=0/0 ts=[1944.47, 1855.78, 1843.24, 1835.54, 1832.91] src=llama.cpp-cue2-logs/overlay-bench-6-norm.log:6861
+BENCH arm=tile run=7 build=c4f8a394a6 guard=VALID throttle=0/0 ts=[1929.72, 1833.88, 1821.9, 1819.09, 1818.42] src=llama.cpp-cue2-logs/overlay-bench-7-tile.log:6861
+BENCH arm=all run=8 build=c4f8a394a6 guard=VALID throttle=0/0 ts=[1982.53, 1886.02, 1868.99, 1862.29, 1856.27] src=llama.cpp-cue2-logs/overlay-bench-8-all.log:6861
+BENCH arm=base run=9 build=c4f8a394a6 guard=VALID throttle=0/1 ts=[1915.75, 1813.95, 1797.57, 1794.42, 1795.62] src=llama.cpp-cue2-logs/overlay-bench-9-base.log:6861
+# FFNTRAIN: replay of the 51 dependent FFNs, joint control and the two arms that tried to beat it (guard VALID 0/0, rc 0).
+FFNTRAIN round=0 arm=joint span_ns=179221875 joint_ns=109546871 down_ns=69630312 gap_ns=44692 inner_ns=0 mhz=2224 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-confirm.log:14
+FFNTRAIN round=0 arm=hint6 span_ns=179536875 joint_ns=109761559 down_ns=69730626 gap_ns=44690 inner_ns=0 mhz=2221 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-confirm.log:15
+FFNTRAIN round=0 arm=ckpt4 span_ns=182747605 joint_ns=109279695 down_ns=73422818 gap_ns=45092 inner_ns=11355 mhz=2235 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-confirm.log:16
+FFNTRAIN round=1 arm=ckpt4 span_ns=184358750 joint_ns=110302193 down_ns=74012602 gap_ns=43955 inner_ns=13231 mhz=2221 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-confirm.log:17
+FFNTRAIN round=1 arm=hint6 span_ns=179579792 joint_ns=110115318 down_ns=69419790 gap_ns=44684 inner_ns=0 mhz=2239 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-confirm.log:18
+FFNTRAIN round=1 arm=joint span_ns=178384895 joint_ns=108900628 down_ns=69438749 gap_ns=45518 inner_ns=0 mhz=2247 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-confirm.log:19
+FFNTRAIN round=2 arm=joint span_ns=179092188 joint_ns=109177608 down_ns=69870315 gap_ns=44265 inner_ns=0 mhz=2230 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-confirm.log:20
+FFNTRAIN round=2 arm=hint6 span_ns=179197187 joint_ns=109506667 down_ns=69647601 gap_ns=42919 inner_ns=0 mhz=2240 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-confirm.log:21
+FFNTRAIN round=2 arm=ckpt4 span_ns=182725312 joint_ns=109252916 down_ns=73428962 gap_ns=43434 inner_ns=12079 mhz=2233 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-confirm.log:22
+FFNTRAIN round=3 arm=ckpt4 span_ns=183677083 joint_ns=109889689 down_ns=73740005 gap_ns=47389 inner_ns=10934 mhz=2238 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-confirm.log:23
+FFNTRAIN round=3 arm=hint6 span_ns=181380625 joint_ns=110857085 down_ns=70478226 gap_ns=45314 inner_ns=0 mhz=2209 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-confirm.log:24
+FFNTRAIN round=3 arm=joint span_ns=178946562 joint_ns=109284477 down_ns=69618541 gap_ns=43544 inner_ns=0 mhz=2224 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-confirm.log:25
+# SHAPETIME: per-launch median of 32 launches of one projection shape, replay harness, no other work (guard VALID 0/0, rc 0).
+SHAPETIME shape=q ahead=0 round=0 median_ns=223229 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:28
+SHAPETIME shape=q ahead=2 round=0 median_ns=212708 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:29
+SHAPETIME shape=q ahead=4 round=0 median_ns=215209 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:30
+SHAPETIME shape=q ahead=6 round=0 median_ns=210104 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:31
+SHAPETIME shape=o ahead=0 round=0 median_ns=276980 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:32
+SHAPETIME shape=o ahead=2 round=0 median_ns=264583 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:33
+SHAPETIME shape=o ahead=4 round=0 median_ns=269063 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:34
+SHAPETIME shape=o ahead=6 round=0 median_ns=272708 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:35
+SHAPETIME shape=up ahead=0 round=0 median_ns=1056250 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:36
+SHAPETIME shape=up ahead=2 round=0 median_ns=1134479 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:37
+SHAPETIME shape=up ahead=4 round=0 median_ns=1071146 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:38
+SHAPETIME shape=up ahead=6 round=0 median_ns=1137083 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:39
+SHAPETIME shape=down ahead=0 round=0 median_ns=1530105 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:40
+SHAPETIME shape=down ahead=2 round=0 median_ns=1515834 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:41
+SHAPETIME shape=down ahead=4 round=0 median_ns=1511771 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:42
+SHAPETIME shape=down ahead=6 round=0 median_ns=1486041 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:43
+SHAPETIME shape=kv ahead=0 round=0 median_ns=27291 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:44
+SHAPETIME shape=kv ahead=2 round=0 median_ns=27188 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:45
+SHAPETIME shape=kv ahead=4 round=0 median_ns=27292 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:46
+SHAPETIME shape=kv ahead=6 round=0 median_ns=27396 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:47
+SHAPETIME shape=q ahead=6 round=1 median_ns=227188 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:48
+SHAPETIME shape=q ahead=4 round=1 median_ns=229166 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:49
+SHAPETIME shape=q ahead=2 round=1 median_ns=229271 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:50
+SHAPETIME shape=q ahead=0 round=1 median_ns=244896 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:51
+SHAPETIME shape=o ahead=6 round=1 median_ns=297083 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:52
+SHAPETIME shape=o ahead=4 round=1 median_ns=295833 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:53
+SHAPETIME shape=o ahead=2 round=1 median_ns=294375 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:54
+SHAPETIME shape=o ahead=0 round=1 median_ns=295104 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:55
+SHAPETIME shape=up ahead=6 round=1 median_ns=1205937 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:56
+SHAPETIME shape=up ahead=4 round=1 median_ns=1221875 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:57
+SHAPETIME shape=up ahead=2 round=1 median_ns=1313125 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:58
+SHAPETIME shape=up ahead=0 round=1 median_ns=1263855 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:59
+SHAPETIME shape=down ahead=6 round=1 median_ns=1635833 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:60
+SHAPETIME shape=down ahead=4 round=1 median_ns=1605000 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:61
+SHAPETIME shape=down ahead=2 round=1 median_ns=1560104 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:62
+SHAPETIME shape=down ahead=0 round=1 median_ns=1550625 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:63
+SHAPETIME shape=kv ahead=6 round=1 median_ns=28021 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:64
+SHAPETIME shape=kv ahead=4 round=1 median_ns=28020 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:65
+SHAPETIME shape=kv ahead=2 round=1 median_ns=27916 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:66
+SHAPETIME shape=kv ahead=0 round=1 median_ns=28021 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:67
+SHAPETIME shape=q ahead=0 round=2 median_ns=245833 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:68
+SHAPETIME shape=q ahead=2 round=2 median_ns=233333 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:69
+SHAPETIME shape=q ahead=4 round=2 median_ns=236667 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:70
+SHAPETIME shape=q ahead=6 round=2 median_ns=238646 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:71
+SHAPETIME shape=o ahead=0 round=2 median_ns=300105 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:72
+SHAPETIME shape=o ahead=2 round=2 median_ns=300000 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:73
+SHAPETIME shape=o ahead=4 round=2 median_ns=302604 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:74
+SHAPETIME shape=o ahead=6 round=2 median_ns=304375 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:75
+SHAPETIME shape=up ahead=0 round=2 median_ns=1216667 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:76
+SHAPETIME shape=up ahead=2 round=2 median_ns=1311041 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:77
+SHAPETIME shape=up ahead=4 round=2 median_ns=1251041 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:78
+SHAPETIME shape=up ahead=6 round=2 median_ns=1278021 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:79
+SHAPETIME shape=down ahead=0 round=2 median_ns=1676146 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:80
+SHAPETIME shape=down ahead=2 round=2 median_ns=1608958 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:81
+SHAPETIME shape=down ahead=4 round=2 median_ns=1569688 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:82
+SHAPETIME shape=down ahead=6 round=2 median_ns=1542292 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:83
+SHAPETIME shape=kv ahead=0 round=2 median_ns=27917 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:84
+SHAPETIME shape=kv ahead=2 round=2 median_ns=27812 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:85
+SHAPETIME shape=kv ahead=4 round=2 median_ns=27917 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:86
+SHAPETIME shape=kv ahead=6 round=2 median_ns=27917 exact=1 guard=VALID src=llama.cpp-p1vl-logs/time-shapes.log:87
+# F04T: sigmoid fast path, llama-bench PP512, one repeat each (-r 1, first clock), other build without the Glimmer overlay.
+F04T run=A1 build=d0ffbb64ee ts=[1192.97] src=llama.cpp-f04t-logs/glimmer-bench70-A1.log:6860
+F04T run=B1 build=8ef15bc0e0 ts=[1209.93] src=llama.cpp-f04t-logs/glimmer-bench70-B1.log:6860
+F04T run=B2 build=8ef15bc0e0 ts=[1212.01] src=llama.cpp-f04t-logs/glimmer-bench70-B2.log:6860
+F04T run=A2 build=d0ffbb64ee ts=[1195.86] src=llama.cpp-f04t-logs/glimmer-bench70-A2.log:6860

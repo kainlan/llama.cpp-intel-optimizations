@@ -39,11 +39,8 @@ void ggml_sycl_cpu_staging_release();
 // Call on graph shape change (new token count changes masks).
 void ggml_sycl_cpu_staging_cache_clear();
 
-// Register the original host (mmap) pointer for a weight tensor.
-// Called from set_tensor when weight data is uploaded to the device.
-// The CPU dispatch path uses this to access quantized weight data directly
-// from the mmap'd GGUF file, avoiding dequantization when using vec_dot.
-void ggml_sycl_cpu_dispatch_register_host_ptr(const char * name, const void * host_ptr, size_t size);
+// Only explicit CPU offload keeps an AOS copy of an upload. set_tensor's input is borrowed.
+ggml_sycl::mem_handle ggml_sycl_cpu_dispatch_register_host_ptr(int device, const void * host_ptr, size_t size);
 
 // Fused CPU operation handlers — eliminate intermediate staging round-trips.
 // Returns true if fusion was applied, false to fall back to individual dispatch.
@@ -92,9 +89,8 @@ struct cpu_vec_dot_batch_item {
 // share one quantized copy. Distributes work across all TBB threads.
 void ggml_sycl_cpu_vec_dot_batched(const cpu_vec_dot_batch_item * items, int n_items);
 
-// Lookup the registered host (mmap) pointer for a weight tensor by name.
-// Returns nullptr if not registered.
-const void * ggml_sycl_cpu_dispatch_get_host_ptr(const char * name);
+// Resolve the buffer's own copy, never another tensor with the same name. Keep lease through the last use.
+const void * ggml_sycl_cpu_dispatch_get_host_ptr(const ggml_tensor * tensor, ggml_sycl::mem_handle & lease);
 
 // HOST_COMPUTE host_task mode: when active, CPU ops run as host_task
 // callbacks on gpu_q instead of parallel_for on cpu_q.  Activated when

@@ -130,11 +130,11 @@ void bench_q8_mixed(ggml_backend_sycl_context & ctx,
             for (auto & x : block.qs) {
                 x = int(rng() % 15) - 7;
             }
-            if (id < 204) {
-                auto * plane = soa.data() + id * bytes;
-                std::memcpy(plane + b * 32, block.qs, 32);
-                std::memcpy(plane + elems + b * 2, &block.d, 2);
-            }
+        }
+        // One scale plane serves the three roles, which read an expert as [512][2048] or [2048][512]: that works
+        // because every scale is the same. The conversion cost does not depend on the scale values.
+        if (id < 204) {
+            ggml_sycl_q8_0_aos_to_soa_kbn_host(soa.data() + id * bytes, weights + id * (elems / 32), 2048, 512, 512);
         }
     }
     // Each activation block has amax 127/128. Quantization is exact, as are the FP16 inputs
@@ -344,8 +344,8 @@ void bench_q8_mixed(ggml_backend_sycl_context & ctx,
                         for (size_t i = lo; i < hi; ++i) {
                             const auto & e = l.experts[i];
                             if (i < l.resident) {
-                                dequantize_row_q8_0_soa_to_fp16_rowmajor(dev + e.id * bytes, dw + (i - lo) * elems,
-                                                                         k / 32, n, &q, nullptr);
+                                dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(dev + e.id * bytes, dw + (i - lo) * elems,
+                                                                             k / 32, n, n, &q, nullptr);
                             } else if (!cpu) {
                                 const size_t j = i - std::max(lo, l.resident);
                                 auto         ev =

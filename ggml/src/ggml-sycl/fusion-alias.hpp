@@ -65,6 +65,10 @@ enum ggml_sycl_fusion_alias_site {
     GGML_SYCL_FUSION_SITE_MUL_ADD,           // bit6: MUL, ADD               -> writes the ADD
     GGML_SYCL_FUSION_SITE_MUL_MAT_ADD,       // bit0: MUL_MAT + ADD          -> writes the ADD
     GGML_SYCL_FUSION_SITE_ROUTER,            // bit0: router MUL_MAT+ADD+ARGSORT -> writes probs and argsort
+    GGML_SYCL_FUSION_SITE_PROJECTIONS,       // bit8: sibling Q4_K matvecs, all outputs written
+    GGML_SYCL_FUSION_SITE_Q4_PREFIX,         // bits 1+4+8: write the residual and normalized activation
+    GGML_SYCL_FUSION_SITE_Q4_GATE,           // bit8: sigmoid and product or split SwiGLU
+    GGML_SYCL_FUSION_SITE_Q4_HEADS,          // bits 4+8: Q/K normalization and optional cache stores
     GGML_SYCL_FUSION_SITE_COUNT,
 };
 
@@ -82,6 +86,14 @@ static inline const char * ggml_sycl_fusion_alias_site_name(ggml_sycl_fusion_ali
             return "MUL_MAT+ADD";
         case GGML_SYCL_FUSION_SITE_ROUTER:
             return "router";
+        case GGML_SYCL_FUSION_SITE_PROJECTIONS:
+            return "Q4_K projections";
+        case GGML_SYCL_FUSION_SITE_Q4_PREFIX:
+            return "Q4_K residual and norm";
+        case GGML_SYCL_FUSION_SITE_Q4_GATE:
+            return "Q4_K gate pack";
+        case GGML_SYCL_FUSION_SITE_Q4_HEADS:
+            return "Q4_K heads";
         case GGML_SYCL_FUSION_SITE_COUNT:
             break;
     }
@@ -177,6 +189,43 @@ static inline ggml_sycl_fusion_alias_result ggml_sycl_fusion_alias_check(const g
         }
     }
     return { GGML_SYCL_FUSION_ALIAS_SAFE, nullptr, nullptr };
+}
+
+// One exception to the ordinary pair rule, only for ggml_sycl_q4_norm_pack.
+// The single workgroup finishes reading skip before the second reduction's
+// barrier. The normalized store follows it. Residual stores precede it.
+static inline ggml_sycl_fusion_alias_result ggml_sycl_q4_prefix_alias_check(const ggml_sycl_fusion_operand * writes,
+                                                                            int                              n_writes,
+                                                                            const ggml_sycl_fusion_operand * reads,
+                                                                            int                              n_reads) {
+    if (!writes || !reads || n_writes != 2 || n_reads != 4) {
+        return { GGML_SYCL_FUSION_ALIAS_UNRESOLVED, nullptr, nullptr };
+    }
+    const auto & residual   = writes[0];
+    const auto & normalized = writes[1];
+    const auto & skip       = reads[1];
+    if (residual.ptr && residual.ptr == normalized.ptr) {
+        return { GGML_SYCL_FUSION_ALIAS_INPLACE, residual.t, normalized.t };
+    }
+
+    // Check both live outputs against each other and x, post and pre, even
+    // when any of those inputs shares storage with skip.
+    const ggml_sycl_fusion_operand common[] = { reads[0], reads[2], reads[3] };
+    const auto                     result   = ggml_sycl_fusion_alias_check(writes, 2, common, 3);
+    if (result.verdict != GGML_SYCL_FUSION_ALIAS_SAFE) {
+        return result;
+    }
+    const auto early = ggml_sycl_fusion_alias_classify(residual, skip);
+    if (early != GGML_SYCL_FUSION_ALIAS_SAFE) {
+        return { early, residual.t, skip.t };
+    }
+    const auto late = ggml_sycl_fusion_alias_check(&normalized, 1, &skip, 1);
+    if (late.verdict == GGML_SYCL_FUSION_ALIAS_OVERLAP && normalized.t->type == GGML_TYPE_F32 &&
+        skip.t->type == GGML_TYPE_F32 && normalized.t->ne[0] == 6656 && ggml_nrows(normalized.t) == 1 &&
+        ggml_are_same_shape(normalized.t, skip.t) && ggml_is_contiguous(normalized.t) && ggml_is_contiguous(skip.t)) {
+        return { GGML_SYCL_FUSION_ALIAS_SAFE, nullptr, nullptr };
+    }
+    return late;
 }
 
 // Largest chain a site fuses, and the most operands such a chain can name.

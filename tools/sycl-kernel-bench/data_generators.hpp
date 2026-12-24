@@ -2,6 +2,7 @@
 
 #include "ggml-quants.h"
 #include "ggml-sycl/common.hpp"
+#include "ggml-sycl/q8-scale-plane.hpp"
 #include "ggml.h"
 
 #include <algorithm>
@@ -200,19 +201,6 @@ static bool reorder_q4_0_coalesced_cpu(void * dst_coalesced, const void * src_ao
         memcpy(coal_d + ib * sizeof(ggml_half), block_aos, sizeof(ggml_half));
     }
     return true;
-}
-
-static void reorder_q8_0_cpu(void * dst_soa, const void * src_aos, int ncols, int nrows) {
-    const size_t    blocks_per_row = ncols / QK8_0;
-    const size_t    nblocks        = blocks_per_row * nrows;
-    const uint8_t * aos            = (const uint8_t *) src_aos;
-    uint8_t *       soa_qs         = (uint8_t *) dst_soa;
-    uint8_t *       soa_d          = soa_qs + nblocks * QK8_0;
-    for (size_t ib = 0; ib < nblocks; ib++) {
-        const uint8_t * block_aos = aos + ib * sizeof(block_q8_0);
-        memcpy(soa_qs + ib * QK8_0, block_aos + sizeof(ggml_half), QK8_0);
-        memcpy(soa_d + ib * sizeof(ggml_half), block_aos, sizeof(ggml_half));
-    }
 }
 
 static bool reorder_q8_0_coalesced_cpu(void * dst_coalesced, const void * src_aos, int ncols, int nrows) {
@@ -494,7 +482,8 @@ static inline bool generate_quantized_weights(const ggml_type        type,
                     reorder_q4_0_cpu(out.layout.data(), out.aos.data(), (int) k, (int) m);
                     break;
                 case GGML_TYPE_Q8_0:
-                    reorder_q8_0_cpu(out.layout.data(), out.aos.data(), (int) k, (int) m);
+                    // one matrix of m rows: the scale plane is [k / 32][m]
+                    ggml_sycl_q8_0_aos_to_soa_kbn_host(out.layout.data(), out.aos.data(), k, m, m);
                     break;
                 case GGML_TYPE_Q6_K:
                     reorder_q6_k_cpu(out.layout.data(), out.aos.data(), (size_t) (m * (k / QK_K)));

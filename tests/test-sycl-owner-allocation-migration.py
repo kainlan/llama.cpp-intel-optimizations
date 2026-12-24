@@ -168,10 +168,10 @@ COMMON_IMPL_CODE = _blank_comments(COMMON_IMPL)
 # list is a plain per-line merge when two branches each add a site. The census counts the code with every named
 # function's body cut out, so the baseline stays at the reviewed 24 runtime sites. Each name must be listed once.
 # Each named function must hold exactly one owner-first allocation, refuse on failure (the `if (!allocation)` branch
-# must contain a return, throw or GGML_ABORT( token -- textual, so a return in a nested lambda or a string literal
-# satisfies it -- or, braceless, be one of those statements itself; an empty one does not count), and hand the owner over only
-# through mem_handle::from_owned_alloc, with no legacy unified_alloc( / from_legacy_owned_alloc and no raw SYCL
-# allocation or free in it. A function named
+# must contain a return or throw token -- textual, so a return in a nested lambda or a string literal satisfies it --
+# or be nothing but one GGML_ABORT( call, or, braceless, be a return, throw or GGML_ABORT( statement itself; an empty one
+# does not count), and hand the owner over only through mem_handle::from_owned_alloc, with no legacy unified_alloc( /
+# from_legacy_owned_alloc and no raw SYCL allocation or free in it. A function named
 # ggml_backend_sycl_test_* is a PRIVATE_TESTING seam and must sit inside an `#if defined(GGML_SYCL_PRIVATE_TESTING)`
 # block; several hooks may share one block. A function with any other name is production code, needs no guard, and
 # is not required to have one. The next adder is the L4 lane (impl/moua-l4).
@@ -245,9 +245,9 @@ def inside_private_testing(code: str, position: int) -> bool:
 
 def refusal_branch_refuses(body: str, start: int) -> bool:
     """The statement `if (!allocation)` that begins at `start` in `body` refuses. Either a braced block (matched from
-    its own `{`) that contains a return, throw or GGML_ABORT( TOKEN, or a braceless single statement, up to its `;`,
-    that is itself one of them (GGML_ABORT never returns). Textual: a return inside a nested lambda or a string
-    literal in the block also satisfies it.
+    its own `{`) containing a return or throw TOKEN or nothing but one GGML_ABORT call, or a braceless single
+    statement, up to its `;`, that is itself a return, throw or GGML_ABORT (which never returns). Textual: a return
+    inside a nested lambda or a string literal in the block also satisfies it.
     Anything that does not parse as one of those two shapes is False, never an exception."""
     head = re.compile(r"if\s*\(\s*!\s*allocation\s*\)\s*").match(body, start)
     if head is None:
@@ -261,7 +261,9 @@ def refusal_branch_refuses(body: str, start: int) -> bool:
             depth += (body[end] == "{") - (body[end] == "}")
             end += 1
             if depth == 0:
-                return re.search(r"\b(return\b|throw\b|GGML_ABORT\()", body[index:end]) is not None
+                block = body[index:end]
+                return (re.search(r"\b(return|throw)\b", block) is not None or
+                        re.fullmatch(r"\{\s*GGML_ABORT\s*\([^;{}]*\)\s*;\s*\}", block) is not None)
         return False
     semicolon = body.find(";", index)
     if semicolon < 0:
@@ -277,6 +279,11 @@ with gate("the raw SYCL allocation pattern of the named-site rule"):
         assert RAW_SYCL_ALLOC.search(_raw), _raw
     for _fine in ("unified_allocate_owner(req)", "unified_free(p)", "from_owned_alloc(std::move(allocation.owner))"):
         assert not RAW_SYCL_ALLOC.search(_fine), _fine
+with gate("only an unconditional abort statement counts as an abort refusal"):
+    assert refusal_branch_refuses('if (!allocation) { GGML_ABORT("no block"); }', 0)
+    assert not refusal_branch_refuses('if (!allocation) { if (debug) GGML_ABORT("no block"); }', 0)
+    assert not refusal_branch_refuses('if (!allocation) { log("GGML_ABORT()"); }', 0)
+
 
 RUNTIME_PRODUCTION_CODE = RUNTIME_CODE
 with gate("every named owner-first site in ggml-sycl.cpp is a guarded, owner-first site"):

@@ -81,7 +81,7 @@ extern thread_local sycl::queue * g_recording_queue_ptr;
 
 namespace sycl_ex = sycl::ext::oneapi::experimental;
 
-static const size_t MAX_PER_CONTEXT = 5;
+static const size_t MAX_PER_CONTEXT = 6;
 static const size_t SMALL_BYTES     = 64 * sizeof(float);
 static const size_t LARGE_BYTES     = 16 * SMALL_BYTES;
 
@@ -116,7 +116,7 @@ struct buffer_group {
 
 static const buffer_group BUFFER_GROUPS[] = {
     { "operand-staging slots", ggml_sycl_test_fattn_operand_stage_touch, ggml_sycl_test_fattn_operand_stage_allocs,
-     ggml_sycl_test_fattn_operand_stage_ids, 5 },
+     ggml_sycl_test_fattn_operand_stage_ids, 6 },
 };
 
 static const size_t N_BUFFER_GROUPS = sizeof(BUFFER_GROUPS) / sizeof(BUFFER_GROUPS[0]);
@@ -396,7 +396,7 @@ static size_t landed_copies_whole(const volatile uint8_t * landed, size_t n) {
 // the message says whether the replacement waited for the queue. Read once the queue has run, it shows that every copy
 // ran. `bytes` and `to` are the replacement: a larger size on `home` (`to` null), or the same size on another queue.
 // The slots must be on `home`, at least SMALL_BYTES. `expected` is the group's live count while the context holds its
-// five slots.
+// six slots.
 static bool operand_stage_check_retained(ggml_backend_t    backend,
                                          int               device,
                                          int               expected,

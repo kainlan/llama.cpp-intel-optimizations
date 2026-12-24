@@ -205,6 +205,9 @@ static inline void dequantize_V_f16(
 
 // Flash attention parameters structure
 struct fattn_params {
+    // Rows per tile when the oneDNN path may run this op as causal row tiles, each against its K/V prefix
+    // (fattn-causal-tile.hpp). Set only after the mask was read and proven to be the start-0 causal mask; 0 = untiled.
+    int32_t      causal_tile_rows = 0;
     const char * Q;
     const char * K;
     size_t K_handle_hash = 0;

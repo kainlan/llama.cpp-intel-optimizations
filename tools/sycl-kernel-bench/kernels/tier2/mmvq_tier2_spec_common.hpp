@@ -1,13 +1,13 @@
 #pragma once
 
-#include <string>
-#include <vector>
-
-#include <sycl/sycl.hpp>
-
-#include "ggml.h"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/ggml-sycl-bench.hpp"
+#include "ggml-sycl/q8-scale-plane.hpp"
+#include "ggml.h"
+
+#include <string>
+#include <sycl/sycl.hpp>
+#include <vector>
 
 #if __has_include(<sycl/ext/oneapi/matrix/matrix.hpp>)
 #    include <sycl/ext/oneapi/matrix/matrix.hpp>
@@ -401,7 +401,9 @@ static inline void decode_block_soa(const void * layout_base,
         const sycl::half * d_base =
             reinterpret_cast<const sycl::half *>(qs_base + nblocks_total * QK8_0);
         const int8_t * qs = reinterpret_cast<const int8_t *>(qs_base + global_block * QK8_0);
-        params.scale0 = float(d_base[global_block]);
+        // The scale plane is stored [K/32][rows]: the plane rows are the rows of the one matrix in the buffer.
+        const int64_t  matrix_rows = static_cast<int64_t>(nblocks_total / static_cast<size_t>(blocks_per_row));
+        params.scale0              = float(d_base[ggml_sycl_q8_0_soa_scale_kbn_index(row, block_idx, matrix_rows)]);
         params.offset0 = 0.0f;
 #pragma unroll
         for (int j = 0; j < XMX_K; j++) {

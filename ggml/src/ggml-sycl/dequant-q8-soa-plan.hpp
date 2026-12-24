@@ -22,8 +22,9 @@ enum class q8_soa_dequant_variant : int {
     count
 };
 
-// The variant production launches. It was the fastest of five on the B70 and the B50 and takes 53% and 58% of the
-// reference's time there (docs/backend/data/qwen4-b70-stage-profile.md, "The dequant kernel").
+// The variant production launches. It was the fastest of five on the B70 and the B50 and took 53% and 58% of the
+// reference's time there, measured with the [rows][K/32] scale order (docs/backend/data/qwen4-b70-stage-profile.md,
+// "The dequant kernel").
 constexpr q8_soa_dequant_variant k_q8_soa_dequant_variant = q8_soa_dequant_variant::sg16_block;
 
 struct q8_soa_variant_shape {

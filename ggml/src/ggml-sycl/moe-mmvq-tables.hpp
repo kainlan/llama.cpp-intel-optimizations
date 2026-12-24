@@ -308,8 +308,8 @@ inline bool moe_type_has_immutable_host_recipe(ggml_type type) {
 //
 // The rule for the f16 arm: a (type, layout) pair is admitted when a kernel exists that decodes one expert, in the
 // layout the cache materialized it in, to f16. That kernel is ggml_get_to_fp16_sycl_for_layout's answer for the
-// pair, except Q8_0 SOA, which uses dequantize_row_q8_0_soa_to_fp16_rowmajor because that table answers Q8_0 with
-// the AOS kernel for every layout. The executor picks the kernel from the layout the expert is loaded in, never
+// pair, except Q8_0 SOA, which uses dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor because that table answers Q8_0
+// with the AOS kernel for every layout. The executor picks the kernel from the layout the expert is loaded in, never
 // from a policy. Every quantized type that table decodes is listed, except the two below, and each is admitted on
 // AOS. Q4_0, Q8_0, Q4_K and Q6_K are admitted on SOA too, because each SOA plane is flat over one expert's blocks.
 // The planner materializes Q8_0 experts SOA on an XMX card and Q6_K experts SOA (the B50 loads both that way). It

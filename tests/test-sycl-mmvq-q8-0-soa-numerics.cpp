@@ -74,11 +74,9 @@
 // instruction-level scheduling (the quant load width/order per lane versus
 // the coalesced kernel's word-major single-load structure), which needs
 // GTPin/VTune-class instruction profiling, not another blind kernel
-// rewrite. Separately, llama.cpp-pktr (a parallel per-shape layout-choice
-// change merging around the same time) makes the motivation for chasing
-// this gap further moot: once layout choice is made per-shape, every shape
-// where COALESCED already wins stays on COALESCED automatically, and SOA
-// only needs to compete on shapes where it already wins.
+// rewrite. llama.cpp-2zsc made SOA the default for dense Q8_0 weights at
+// every width, so this gap is a decode cost of the default.
+// GGML_SYCL_Q8_DENSE_LAYOUT=coalesced keeps COALESCED on tile-aligned rows.
 
 #include "common.hpp"
 #include "ggml-backend.h"

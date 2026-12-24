@@ -160,7 +160,7 @@ def check(srcs):
         "const size_t chunk_budget = ggml_sycl::unified_cache_onednn_graph_scratch_direct_cap_bytes(ctx.device) / 2;"
         in dispatch)
     results["the row plan is asked for the op's rows, keys and heads at that budget"] = re.search(
-        r"const ggml_sycl::onednn_fa_row_chunks chunks = ggml_sycl::onednn_fa_plan_row_chunks\( ?"
+        r"ggml_sycl::onednn_fa_row_chunks chunks = ggml_sycl::onednn_fa_plan_row_chunks\( ?"
         r"active_params\.ne01, active_params\.ne11, H_q, ggml_type_size\(active_params\.Q_type\), chunk_budget\);",
         dispatch) is not None
     results["the partition keys are the chunk's and the last chunk's row counts"] = (
@@ -178,12 +178,12 @@ def check(srcs):
     ))
     results["the last chunk runs the tail partition"] = (
         "const bool is_tail = (c == chunks.n_chunks - 1);" in loop
-        and "sdpa_compiled_entry & part = is_tail ? *tail_entry : *entry;" in loop
+        and "sdpa_compiled_entry & part = tiled ? *tile_entries[c] : is_tail ? *tail_entry : *entry;" in loop
         and "sycl_interop::execute(part.cp," in loop)
     results["both partitions are acquired before any chunk is submitted"] = (
         loop_pos >= 0
         and 0 <= dispatch.find("cache->hits.find(k)") < loop_pos
-        and 0 <= dispatch.find("const sdpa_shape_key * keys[2] = { &key, &tail_key };") < loop_pos)
+        and 0 <= dispatch.find("keys[i] = tiled ? &tile_keys[i] : (i == 0 ? &key : &tail_key);") < loop_pos)
     results["the terminal event is the last chunk's"] = (
         "release_guard.terminal = exec_event;" in loop and "release_guard.terminal" not in dispatch.replace(loop, ""))
     results["the cap accessor makes the allocator callback's cache lookup"] = (
@@ -248,8 +248,8 @@ if args.self_test:
         ("the last chunk runs the tail partition", "onednn",
          "const bool is_tail = (c == chunks.n_chunks - 1);", "const bool is_tail = (c == 0);"),
         ("both partitions are acquired before any chunk is submitted", "onednn",
-         "const sdpa_shape_key * keys[2] = { &key, &tail_key };",
-         "const sdpa_shape_key * keys[2] = { &key, &key };"),
+         "(i == 0 ? &key : &tail_key);",
+         "(i == 0 ? &key : &key);"),
         ("the terminal event is the last chunk's", "onednn",
          "release_guard.terminal = exec_event;", "(void) exec_event;"),
         ("the cap accessor makes the allocator callback's cache lookup", "cache",

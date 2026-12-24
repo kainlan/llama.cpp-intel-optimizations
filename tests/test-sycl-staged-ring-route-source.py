@@ -264,7 +264,7 @@ EXEC_PTR_USES = (
     "append_pp_log_entries(pp_local_entries_for_log, expert.row_begin, expert.row_end, expert.expert_id, expert.ptr,",
 )
 EXEC_SRC_USES = (
-    "dequantize_row_q8_0_soa_to_fp16_rowmajor(expert_src,",
+    "dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(expert_src,",
     "ggml_sycl_dequant_single_to_fp16(profiled_queue, src0->type, expert.layout, expert_src,",
     "expert.to_fp16(expert_src,",
 )

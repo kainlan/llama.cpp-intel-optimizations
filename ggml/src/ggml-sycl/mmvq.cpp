@@ -25,6 +25,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -2386,7 +2387,7 @@ static void mul_mat_vec_q_reorder(const void * __restrict__ vx,
         const int ibx = (row_low + row) * blocks_per_row + i;  // x block index (global)
 
         const auto          bx_offset      = block_type::get_block_offset(ibx, nblocks);
-        const auto          d_offset       = block_type::get_d_offset(total_nrows, ncols, ibx);
+        const auto d_offset = ggml_sycl_reordered::soa_d_offset<block_type>(total_nrows, ncols, row_low + row, i);
         // Y block index that aligns with ibx
         const int           iby            = i * block_type::block_to_q8_1_ratio();
         const int8_t *      q8_1_quant_ptr = (const int8_t *) vy + iby * QK8_1;
@@ -2511,7 +2512,7 @@ static void mul_mat_vec_q_reorder_column_split(const void * __restrict__ vx,
             const int ibx = (row_low + row) * blocks_per_row + i;
 
             const auto          bx_offset      = block_type::get_block_offset(ibx, nblocks);
-            const auto          d_offset       = block_type::get_d_offset(total_nrows, ncols, ibx);
+            const auto d_offset = ggml_sycl_reordered::soa_d_offset<block_type>(total_nrows, ncols, row_low + row, i);
             const int           iby            = i * block_type::block_to_q8_1_ratio();
             const int8_t *      q8_1_quant_ptr = (const int8_t *) vy + iby * QK8_1;
             const sycl::half2 * q8_1_ds_ptr =
@@ -2599,7 +2600,7 @@ static void mul_mat_vec_q_reorder_slm(const void * __restrict__ vx,
         const int ibx = (row_low + row) * blocks_per_row + i;  // x block index (global)
 
         const auto bx_offset = block_type::get_block_offset(ibx, nblocks);
-        const auto d_offset  = block_type::get_d_offset(total_nrows, ncols, ibx);
+        const auto d_offset  = ggml_sycl_reordered::soa_d_offset<block_type>(total_nrows, ncols, row_low + row, i);
 
         // Y block index that aligns with ibx
         const int           iby            = i * block_type::block_to_q8_1_ratio();
@@ -4001,7 +4002,11 @@ static void convert_q4_0_to_coalesced_sycl(void * data, const int ncols, const i
 }
 
 // Forward declarations for type-specific coalesced conversion functions
-static void convert_q8_0_to_coalesced_sycl(void * data, const int ncols, const int nrows, dpct::queue_ptr stream);
+static void convert_q8_0_to_coalesced_sycl(void *          data,
+                                           const int       ncols,
+                                           const int       nrows,
+                                           const int       matrix_rows,
+                                           dpct::queue_ptr stream);
 static void convert_mxfp4_to_coalesced_sycl(void * data, const int ncols, const int nrows, dpct::queue_ptr stream);
 static void convert_q6_k_to_coalesced_sycl(void * data, const int ncols, const int nrows, dpct::queue_ptr stream);
 
@@ -4061,7 +4066,7 @@ bool convert_tensor_to_coalesced(const ggml_tensor * tensor, dpct::queue_ptr str
                 return false;  // Not tile-aligned
             }
             if (current_mode == reorder_mode::SOA) {
-                convert_q8_0_to_coalesced_sycl(tensor_ptr, ncols, nrows, stream);
+                convert_q8_0_to_coalesced_sycl(tensor_ptr, ncols, nrows, static_cast<int>(tensor->ne[1]), stream);
             } else if (current_mode == reorder_mode::NONE) {
                 reorder_q8_0_aos_to_coalesced_sycl(tensor_ptr, tensor_ptr, ncols, nrows, stream);
             } else {
@@ -4454,9 +4459,15 @@ static void convert_q8_0_to_coalesced_kernel(const uint8_t * __restrict__ src,  
     *((int *) (dst + dst_offset)) = *((const int *) (src + src_offset));
 }
 
-// Convert Q8_0 reordered tensor to coalesced layout in-place
-static void convert_q8_0_to_coalesced_sycl(void * data, const int ncols, const int nrows, dpct::queue_ptr stream) {
+// Convert Q8_0 reordered tensor to coalesced layout in-place. nrows counts the rows of every matrix of the
+// tensor, matrix_rows those of one matrix: the SOA scale plane is stored per matrix (q8-scale-plane.hpp).
+static void convert_q8_0_to_coalesced_sycl(void *          data,
+                                           const int       ncols,
+                                           const int       nrows,
+                                           const int       matrix_rows,
+                                           dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK8_0 == 0);
+    GGML_ASSERT(matrix_rows > 0 && nrows % matrix_rows == 0);
 
     const int blocks_per_row = ncols / QK8_0;
     const int total_words    = nrows * blocks_per_row * 8;  // 8 words per block
@@ -4489,8 +4500,19 @@ static void convert_q8_0_to_coalesced_sycl(void * data, const int ncols, const i
             });
     });
 
-    sycl::event scales_event = ggml_sycl::mem_copy_async(data_handle, dst_qs_bytes, temp_handle, src_qs_bytes,
-                                                         scale_bytes, *stream, { convert_event });
+    // The coalesced scale plane is row-major over all rows; the SOA one is [blocks_per_row][matrix_rows] per
+    // matrix, so the scales are gathered, not copied.
+    const ggml_half * src_d        = reinterpret_cast<const ggml_half *>(temp + src_qs_bytes);
+    ggml_half *       dst_d        = reinterpret_cast<ggml_half *>(static_cast<uint8_t *>(data) + dst_qs_bytes);
+    const size_t      n_scales     = scale_bytes / sizeof(ggml_half);
+    sycl::event       scales_event = stream->submit([&](sycl::handler & cgh) {
+        cgh.depends_on(convert_event);
+        cgh.parallel_for(sycl::range<1>(n_scales), [=](sycl::id<1> id) {
+            const int64_t row = static_cast<int64_t>(id[0]) / blocks_per_row;
+            const int64_t kb  = static_cast<int64_t>(id[0]) % blocks_per_row;
+            dst_d[id[0]] = src_d[ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer(row, kb, matrix_rows, blocks_per_row)];
+        });
+    });
 
     std::vector<ggml_sycl::mem_handle> retained;
     retained.push_back(std::move(temp_handle));
@@ -5395,6 +5417,243 @@ static void mul_mat_vec_q3_K_q8_1_sycl(const void *    vx,
     }
 }
 
+// Same eight products per nibble and lane as vec_dot_q4_K_q8_1_common. On G31, using
+// scalar packed operands doubled the number of native DP4As in the AOT kernel.
+// The rounded ds[1] is not a substitute for the two integer partial sums.
+template <bool Packed>
+static __dpct_inline__ float mmvq_q4_k_aos_dot_impl(const void * __restrict__ vx,
+                                                    const block_q8_1 * __restrict__ y,
+                                                    const int &              iqs,
+                                                    const ggml_sycl_q4_rhs * planes = nullptr) {
+    static_assert(QK_K == 256 && QK8_1 == 32 && QI4_K == 32 && VDR_Q4_K_Q8_1_MMVQ == 2);
+    const auto & x    = *static_cast<const block_q4_K *>(vx);
+    const int    pair = iqs / 8;
+    const int    part = (iqs / 2) % 4;
+    const auto * rhs  = y + 2 * pair;
+
+    // Two adjacent 6-bit scales and minima. Pairs 2 and 3 take their
+    // high bits from the first eight bytes and low nibbles from the last four.
+    const uint8_t * s = x.scales + 2 * (pair % 2);
+    uint16_t        lo, mid, hi;
+    std::memcpy(&lo, s, 2);
+    std::memcpy(&mid, s + 4, 2);
+    std::memcpy(&hi, s + 8, 2);
+    const int scale = pair < 2 ? lo & 0x3f3f : (hi & 0x0f0f) | ((lo & 0xc0c0) >> 2);
+    const int bias  = pair < 2 ? mid & 0x3f3f : ((hi >> 4) & 0x0f0f) | ((mid & 0xc0c0) >> 2);
+
+    int   dot0 = 0, dot1 = 0, sum0 = 0, sum1 = 0;
+    float d0, d1;
+    if constexpr (Packed) {
+        const int      index = iqs / 2;
+        const uint32_t md0   = planes->plane[4][index];
+        const uint32_t md1   = planes->plane[5][index];
+        sum0                 = int32_t(md0) >> 16;
+        sum1                 = int32_t(md1) >> 16;
+        d0                   = float(sycl::bit_cast<sycl::half>(uint16_t(md0)));
+        d1                   = float(sycl::bit_cast<sycl::half>(uint16_t(md1)));
+    } else {
+        d0 = rhs[0].ds[0];
+        d1 = rhs[1].ds[0];
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int offset = 4 * part + 16 * i;
+        int       a, b;
+        uint32_t  q;
+        if constexpr (Packed) {
+            a = int(planes->plane[i][iqs / 2]);
+            b = int(planes->plane[i + 2][iqs / 2]);
+        } else {
+            std::memcpy(&a, rhs[0].qs + offset, 4);
+            std::memcpy(&b, rhs[1].qs + offset, 4);
+            sum0 = dpct::dp4a(0x01010101, a, sum0);
+            sum1 = dpct::dp4a(0x01010101, b, sum1);
+        }
+        std::memcpy(&q, x.qs + 32 * pair + offset, 4);
+        dot0 = dpct::dp4a(int(q & 0x0f0f0f0fu), a, dot0);
+        dot1 = dpct::dp4a(int((q >> 4) & 0x0f0f0f0fu), b, dot1);
+    }
+    const float dot = d0 * (dot0 * (scale & 63)) + d1 * (dot1 * (scale >> 8));
+    const float sub = d0 * (sum0 * (bias & 63)) + d1 * (sum1 * (bias >> 8));
+    return float(x.dm[0]) * dot - float(x.dm[1]) * sub;
+}
+
+// Keep the three-argument callback for the generic mul_mat_vec_q path.
+static __dpct_inline__ float mmvq_q4_k_aos_dot(const void * __restrict__ vx,
+                                               const block_q8_1 * __restrict__ y,
+                                               const int & iqs) {
+    return mmvq_q4_k_aos_dot_impl<false>(vx, y, iqs, nullptr);
+}
+
+// Keep four independent sums, as in mul_mat_vec_q. Rotating them over one unrolled
+// loop body avoids the G31 compiler retry seen with four separate dot expressions.
+template <bool Packed = false>
+static inline float mmvq_q4_k_aos_row(const block_q4_K *       x,
+                                      const block_q8_1 *       y,
+                                      int                      blocks,
+                                      int                      lane,
+                                      const ggml_sycl_q4_rhs * planes = nullptr) {
+    auto dot = [&](int b) {
+        return mmvq_q4_k_aos_dot_impl<Packed>(x + b, y + 8 * b, 2 * (lane % 16), Packed ? planes + b : nullptr);
+    };
+    int       i   = lane / 16;
+    // A lane reads every second block. Round its trip count down independently:
+    // for seven blocks the first half has four steps, the second only three.
+    const int end = (blocks + 1 - i) & ~7;
+    float     a = 0, b = 0, c = 0, d = 0;
+#pragma nounroll
+    for (; i < end; i += 8) {
+#pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            const float next = a + dot(i + j);
+            a                = b;
+            b                = c;
+            c                = d;
+            d                = next;
+        }
+    }
+#pragma nounroll
+    for (; i < blocks; i += 2) {
+        a += dot(i);
+    }
+    return (a + b) + (c + d);
+}
+
+#ifdef GGML_SYCL_GRAPH
+// G31, 78 blocks per row. Split the four existing lane accumulators into (a,b) and
+// (c,d). Both lane halves have nine full iterations and three more terms for a.
+// SG1 computes the third tail term but must not add it to its own partials.
+static void mmvq_q4_split_down(sycl::queue & queue, const block_q8_1 * y, int blocks, ggml_sycl_q4_projection slice) {
+    queue.submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> exchange(64, h);
+        h.parallel_for(sycl::nd_range<1>(slice.rows * 64, 64),
+                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {
+                           const auto   sg    = it.get_sub_group();
+                           const int    id    = sg.get_group_linear_id();
+                           const int    lane  = sg.get_local_linear_id();
+                           const int    row   = it.get_group_linear_id();
+                           const auto * x     = slice.weight + row * blocks;
+                           const int    iqs   = 2 * (lane % 16);
+                           const int    start = lane / 16;
+                           const int    end   = (blocks + 1 - start) & ~7;
+                           float        lo = 0, hi = 0;
+#    pragma nounroll
+                           for (int i = start; i < end; i += 8) {
+#    pragma unroll
+                               for (int j = 0; j < 2; ++j) {
+                                   const int   b    = i + 4 * id + 2 * j;
+                                   const float next = lo + mmvq_q4_k_aos_dot(x + b, y + 8 * b, iqs);
+                                   lo               = hi;
+                                   hi               = next;
+                               }
+                           }
+                           const int   b    = 72 + start + 4 * id;
+                           const float tail = mmvq_q4_k_aos_dot(x + b, y + 8 * b, iqs);
+                           if (id == 0) {
+                               lo += tail;
+                               lo += mmvq_q4_k_aos_dot(x + b + 2, y + 8 * (b + 2), iqs);
+                           } else {
+                               exchange[32 + lane] = tail;
+                               exchange[lane]      = lo + hi;
+                           }
+                           sycl::group_barrier(it.get_group(), sycl::memory_scope::work_group);
+                           if (id == 0) {
+                               lo += exchange[32 + lane];
+                               float sum = (lo + hi) + exchange[lane];
+                               sum       = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+                               if (lane == 0) {
+                                   slice.dst[row] = sum + 0.0f;
+                               }
+                           }
+                       });
+    });
+}
+
+bool ggml_sycl_q4_g31(const sycl::queue & queue) {
+    namespace ex = sycl::ext::oneapi::experimental;
+    try {
+        return queue.get_device().get_info<ex::info::device::architecture>() == ex::architecture::intel_gpu_bmg_g31;
+    } catch (const sycl::exception &) {
+        return false;
+    }
+}
+
+// Sibling matvecs have different allocations, not a concatenated weight or destination.
+// Select one slice per subgroup; the lane arithmetic and the reduction are the ordinary AOS path.
+template <int Count, bool Packed = false>
+static void mmvq_q4_projections(sycl::queue &                   queue,
+                                const block_q8_1 *              activation,
+                                int                             blocks,
+                                const ggml_sycl_q4_projection * projections,
+                                const ggml_sycl_q4_rhs *        rhs = nullptr) {
+    std::array<ggml_sycl_q4_projection, Count> slices;
+    size_t                                     rows = 0;
+    for (int i = 0; i < Count; ++i) {
+        slices[i] = projections[i];
+        rows += slices[i].rows;
+    }
+    const sycl::range<3> local(1, 1, WARP_SIZE);
+    queue.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, rows) * local, local),
+                       [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                           int       row   = it.get_group(2);
+                           const int lane  = it.get_local_id(2);
+                           auto      slice = slices[0];
+#    pragma unroll
+                           for (int i = 1; i < Count; ++i) {
+                               if (row >= slice.rows) {
+                                   row -= slice.rows;
+                                   slice = slices[i];
+                               }
+                           }
+                           float sum =
+                               mmvq_q4_k_aos_row<Packed>(slice.weight + row * blocks, activation, blocks, lane, rhs);
+                           sum = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
+                           if (lane == 0) {
+                               slice.dst[row] = sum + 0.0f;
+                           }
+                       });
+}
+
+void ggml_sycl_mmvq_q4_projections(sycl::queue &                   queue,
+                                   const block_q8_1 *              activation,
+                                   int                             blocks,
+                                   const ggml_sycl_q4_projection * projections,
+                                   int                             count,
+                                   const ggml_sycl_q4_rhs *        rhs) {
+    if (rhs) {
+        GGML_ASSERT(blocks == 26 && count >= 2 && count <= 4);
+        if (count == 4) {
+            mmvq_q4_projections<4, true>(queue, activation, blocks, projections, rhs);
+        } else if (count == 3) {
+            mmvq_q4_projections<3, true>(queue, activation, blocks, projections, rhs);
+        } else {
+            mmvq_q4_projections<2, true>(queue, activation, blocks, projections, rhs);
+        }
+        return;
+    }
+    if (count == 4) {
+        mmvq_q4_projections<4>(queue, activation, blocks, projections);
+    } else if (count == 3) {
+        mmvq_q4_projections<3>(queue, activation, blocks, projections);
+    } else {
+        if (count == 2) {
+            mmvq_q4_projections<2>(queue, activation, blocks, projections);
+        } else {
+            GGML_ASSERT(count == 1);
+            if (blocks == 78 && projections[0].rows == 6656 && ggml_sycl_q4_g31(queue)) {
+                mmvq_q4_split_down(queue, activation, blocks, projections[0]);
+                const char * diag = std::getenv("GGML_SYCL_GRAPH_DIAG");
+                if (diag && std::atoi(diag)) {
+                    std::fprintf(stderr, "[SYCL-GRAPH] split Q4_K down: 78 blocks, 2 subgroups\n");
+                }
+            } else {
+                mmvq_q4_projections<1>(queue, activation, blocks, projections);
+            }
+        }
+    }
+}
+#endif
+
 static void mul_mat_vec_q4_K_q8_1_sycl(const void *    vx,
                                        const void *    vy,
                                        float *         dst,
@@ -5415,9 +5674,23 @@ static void mul_mat_vec_q4_K_q8_1_sycl(const void *    vx,
             cgh.parallel_for<mmvq_kernel_name<GGML_TYPE_Q4_K>>(
                 sycl::nd_range<3>(block_nums * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    mul_mat_vec_q<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1>(
-                        vx, vy, dst, ncols, nrows, item_ct1, fused_add, fused_add_ne0, fused_add_nb0,
-                        fused_add_row_base);
+                    if constexpr (WARP_SIZE == 32 && GGML_SYCL_MMV_Y == 1) {
+                        const int    row    = item_ct1.get_group(2);
+                        const int    lane   = item_ct1.get_local_id(2);
+                        const int    blocks = ncols / QK_K;
+                        const auto * x      = static_cast<const block_q4_K *>(vx) + row * blocks;
+                        const auto * y      = static_cast<const block_q8_1 *>(vy);
+                        float        sum    = mmvq_q4_k_aos_row(x, y, blocks, lane);
+                        sum = sycl::reduce_over_group(item_ct1.get_sub_group(), sum, sycl::plus<float>());
+                        if (lane == 0) {
+                            dst[row] = sum + mmvq_fused_add_value(fused_add, fused_add_ne0, fused_add_nb0,
+                                                                  fused_add_row_base + row);
+                        }
+                    } else {
+                        mul_mat_vec_q<QK_K, QI4_K, block_q4_K, VDR_Q4_K_Q8_1_MMVQ, mmvq_q4_k_aos_dot>(
+                            vx, vy, dst, ncols, nrows, item_ct1, fused_add, fused_add_ne0, fused_add_nb0,
+                            fused_add_row_base);
+                    }
                 });
         });
     };
@@ -6269,7 +6542,8 @@ static __dpct_inline__ void mxfp4_soa_q8_1_block_dot_pair_slm(const uint8_t * __
 
 // MoE dispatch: Q8_0 experts in the SOA layout the planner materialized them in.
 // Each entry of `expert_ptrs` is one expert's own SOA block, because the planner materializes and leases every expert
-// separately: the quant bytes of its nrows_per_expert * ncols / QK8_0 blocks, then their ggml_half scales. So block and
+// separately: the quant bytes of its nrows_per_expert * ncols / QK8_0 blocks, then its ggml_half scale plane, stored
+// [blocks_per_row][nrows_per_expert] (q8-scale-plane.hpp). So block and
 // scale offsets are relative to that expert's base, with that expert's row count. The activation is SOA Q8_1
 // (quantize_and_reorder_q8_1_soa): per row, ncols_y quant bytes, then one half2 (d, sum) per block.
 // One sub-group computes one row of one (expert, token) slot. Its lanes are spread over the row's blocks as the dense
@@ -6337,11 +6611,14 @@ static void mul_mat_vec_q8_0_q8_1_soa_id_kernel(const uint8_t * const * __restri
     const int lane_id     = item_ct1.get_local_id(2);
     float     partial_sum = 0.0f;
     for (int i = lane_id / block_elements_per_subgroup; i < blocks_per_row; i += blocks_per_subgroup) {
-        const int ibx    = row * blocks_per_row + i;
-        const int iscale = WRONG_SCALE_BLOCK ? (ibx + 1) % nblocks : ibx;
+        const int ibx        = row * blocks_per_row + i;
+        // The block whose scale is read: this one, or under the planted fault the next one in block order.
+        const int next_wraps = i + 1 == blocks_per_row;
+        const int scale_kb   = WRONG_SCALE_BLOCK ? (next_wraps ? 0 : i + 1) : i;
+        const int scale_row  = WRONG_SCALE_BLOCK && next_wraps ? (row + 1) % nrows_per_expert : row;
 
         const auto          bx_offset      = block_type::get_block_offset(ibx, nblocks);
-        const auto          d_offset       = block_type::get_d_offset(nrows_per_expert, ncols, iscale);
+        const auto          d_offset       = block_type::get_d_offset_kbn(nrows_per_expert, ncols, scale_row, scale_kb);
         const int           iby            = i * block_type::block_to_q8_1_ratio();
         const int8_t *      q8_1_quant_ptr = (const int8_t *) y_row + iby * QK8_1;
         const sycl::half2 * q8_1_ds_ptr    = (const sycl::half2 *) (y_row + ncols_y + iby * sizeof(sycl::half2));
@@ -22820,12 +23097,9 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
             ne02 > 0 && n_ids > 0 && num_tokens > 0 && total_batches > 0) {
             const int validate_idx = mmvq_id_validate_count.fetch_add(1, std::memory_order_relaxed);
             if (validate_idx < mmvq_id_validate_limit) {
-                const char * weight_base =
-                    src0 && src0->name ? static_cast<const char *>(ggml_sycl_cpu_dispatch_get_host_ptr(src0->name)) :
-                                         nullptr;
-                if (!weight_base) {
-                    weight_base = static_cast<const char *>(ggml_sycl_host_data(src0));
-                }
+                ggml_sycl::mem_handle weight_lease;
+                const char *          weight_base =
+                    static_cast<const char *>(ggml_sycl_cpu_dispatch_get_host_ptr(src0, weight_lease));
                 if (!weight_base) {
                     fprintf(stderr, "[MMVQ-ID-VALIDATE] tensor=%s layer=%d role=%s layout=%s failed=weight-host\n",
                             src0 && src0->name ? src0->name : "?", validate_layer,
@@ -23001,6 +23275,8 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
 struct mmvq_stream_segment {
     size_t src_base      = 0;
     size_t bytes_per_row = 0;
+    // Runs the bytes of one row are stored in (ggml_sycl_soa_stream_run_offset_bytes); 1 = contiguous.
+    size_t run_count     = 1;
 };
 
 struct mmvq_stream_ctx {
@@ -23132,10 +23408,11 @@ static bool mmvq_build_stream_segments(const ggml_tensor * src0,
 
     const size_t blocks_per_row = static_cast<size_t>(ncols) / ggml_blck_size(src0->type);
     size_t       src_base       = 0;
-    auto         add_segment    = [&](size_t bytes_per_row) {
+    auto         add_segment    = [&](size_t bytes_per_row, size_t run_count = 1) {
         GGML_ASSERT(ctx.segment_count < 4);
         ctx.segments[ctx.segment_count].src_base      = src_base;
         ctx.segments[ctx.segment_count].bytes_per_row = bytes_per_row;
+        ctx.segments[ctx.segment_count].run_count     = run_count;
         ctx.segment_count++;
         src_base += static_cast<size_t>(total_rows) * bytes_per_row;
         ctx.row_total_bytes += bytes_per_row;
@@ -23155,7 +23432,8 @@ static bool mmvq_build_stream_segments(const ggml_tensor * src0,
                 const size_t q_bytes = static_cast<size_t>(ncols);
                 const size_t d_bytes = blocks_per_row * sizeof(ggml_half);
                 add_segment(q_bytes);
-                add_segment(d_bytes);
+                // The SOA scale plane is stored [blocks_per_row][rows]; the COALESCED one is row-major.
+                add_segment(d_bytes, layout == GGML_LAYOUT_SOA ? blocks_per_row : 1);
             }
             break;
         case GGML_TYPE_Q4_K:
@@ -23670,14 +23948,20 @@ static sycl::event mmvq_stream_copy(sycl::queue &                    queue,
         }
         size_t dst_offset = 0;
         for (int i = 0; i < ctx->segment_count; ++i) {
-            const auto & seg   = ctx->segments[i];
-            const size_t bytes = row_count * seg.bytes_per_row;
+            const auto & seg       = ctx->segments[i];
+            const size_t run_bytes = seg.bytes_per_row / seg.run_count;
+            const size_t bytes     = row_count * run_bytes;
             if (bytes == 0) {
                 continue;
             }
-            const uint8_t * src = ctx->src_base + seg.src_base + src_row * seg.bytes_per_row;
-            std::memcpy(host_slice + dst_offset, src, bytes);
-            dst_offset += bytes;
+            // The slice is a compact buffer of row_count rows: its runs follow each other.
+            for (size_t run = 0; run < seg.run_count; ++run) {
+                const uint8_t * src = ctx->src_base + seg.src_base +
+                                      ggml_sycl_soa_stream_run_offset_bytes(
+                                          run, src_row, static_cast<size_t>(ctx->total_rows), run_bytes);
+                std::memcpy(host_slice + dst_offset, src, bytes);
+                dst_offset += bytes;
+            }
         }
         GGML_ASSERT(dst_offset == slice_bytes);
         auto dst_handle =
@@ -23706,15 +23990,20 @@ static sycl::event mmvq_stream_copy(sycl::queue &                    queue,
     GGML_ASSERT(src_handle.valid() && dst_handle.valid());
 
     for (int i = 0; i < ctx->segment_count; ++i) {
-        const auto & seg   = ctx->segments[i];
-        const size_t bytes = row_count * seg.bytes_per_row;
+        const auto & seg       = ctx->segments[i];
+        const size_t run_bytes = seg.bytes_per_row / seg.run_count;
+        const size_t bytes     = row_count * run_bytes;
         if (bytes == 0) {
             continue;
         }
-        const size_t src_offset = seg.src_base + src_row * seg.bytes_per_row;
-        last_evt = ggml_sycl::mem_copy_async(dst_handle, dst_offset, src_handle, src_offset, bytes, queue, cur_deps);
-        cur_deps.assign(1, last_evt);
-        dst_offset += bytes;
+        for (size_t run = 0; run < seg.run_count; ++run) {
+            const size_t src_offset = seg.src_base + ggml_sycl_soa_stream_run_offset_bytes(
+                                                         run, src_row, static_cast<size_t>(ctx->total_rows), run_bytes);
+            last_evt =
+                ggml_sycl::mem_copy_async(dst_handle, dst_offset, src_handle, src_offset, bytes, queue, cur_deps);
+            cur_deps.assign(1, last_evt);
+            dst_offset += bytes;
+        }
     }
 
     GGML_ASSERT(dst_offset == slice_bytes);

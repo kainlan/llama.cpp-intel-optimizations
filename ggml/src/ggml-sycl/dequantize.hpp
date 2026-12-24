@@ -660,14 +660,18 @@ static __dpct_inline__ void dequantize_q8_0(const void *vx, const int64_t ib,
 }
 
 // Q8_0 SoA (Structure of Arrays) dequantization
-// In SoA layout: all qs values first (nblocks * 32 bytes), then all d values (nblocks * 2 bytes)
-// d_ptr: pointer to the start of d values section
+// In SoA layout: all qs values first (nblocks * 32 bytes), then the scale plane of q8-scale-plane.hpp
+// d_ptr: pointer to the start of the scale plane
 // qs: pointer to the qs values for this block (already offset)
-// ib: block index (used to index into d values)
+// d_index: element of the scale plane holding this block's scale. The plane is stored
+//          [blocks_per_row][matrix_rows], so this is NOT the block index (ggml_sycl_q8_0_soa_scale_kbn_index)
 // iqs: index within the block's qs array (0 to 30, stepping by 2)
-static __dpct_inline__ void dequantize_q8_0_reorder(const void *d_ptr, const int64_t ib, const void *qs,
-                                            const int iqs, dfloat2 &v) {
-    const dfloat d = (const dfloat)*((const sycl::half*)d_ptr + ib);
+static __dpct_inline__ void dequantize_q8_0_reorder_kbn(const void *  d_ptr,
+                                                        const int64_t d_index,
+                                                        const void *  qs,
+                                                        const int     iqs,
+                                                        dfloat2 &     v) {
+    const dfloat d = (const dfloat) * ((const sycl::half *) d_ptr + d_index);
 
     const int8_t* qs_ptr = (const int8_t*)qs;
     v.x() = qs_ptr[iqs + 0];

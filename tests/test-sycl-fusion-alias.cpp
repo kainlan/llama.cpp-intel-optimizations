@@ -11,6 +11,9 @@
 // resolved a tensor twice fails it.
 
 #include "ggml-sycl/fusion-alias.hpp"
+#include "ggml-sycl/q4-gate.hpp"
+#include "ggml-sycl/q4-heads.hpp"
+#include "ggml-sycl/q4-norm-prefix.hpp"
 #include "ggml.h"
 
 #include <cstdint>
@@ -431,6 +434,28 @@ int main() {
         ggml_free(ctx);
     }
     {
+        // Sibling projections write every output from different subgroups, even for equal row counts.
+        ggml_context *           ctx      = ggml_init(params);
+        ggml_tensor *            q        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4096);
+        ggml_tensor *            k        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
+        ggml_tensor *            v        = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
+        ggml_sycl_fusion_operand writes[] = {
+            { q, at(hi),         false },
+            { k, at(hi + 16384), false },
+            { v, at(hi + 17408), false }
+        };
+        ggml_sycl_fusion_operand read = { q, at(hi + 18432), false };
+        CHECK(ggml_sycl_fusion_alias_check(writes, 3, &read, 1).verdict == GGML_SYCL_FUSION_ALIAS_SAFE,
+              "back-to-back projections must fuse");
+        writes[2].ptr = writes[1].ptr;
+        CHECK(ggml_sycl_fusion_alias_check(writes, 3, &read, 1).verdict == GGML_SYCL_FUSION_ALIAS_INPLACE,
+              "identical K/V outputs are not an in-place operation");
+        writes[2].ptr = at(hi + 17408 + 4);
+        CHECK(ggml_sycl_fusion_alias_check(writes, 3, &read, 1).verdict == GGML_SYCL_FUSION_ALIAS_OVERLAP,
+              "the last projection must not straddle a read");
+        ggml_free(ctx);
+    }
+    {
         // Router: other subgroups still read the activation while a lane writes probs, so the activation is
         // never in place; the bias is read and written by the same lane; the argsort is written last.
         ggml_context *           ctx       = ggml_init(params);
@@ -464,6 +489,312 @@ int main() {
         ggml_free(ctx);
     }
 
+    {
+        auto * ctx = ggml_init(params);
+        auto   row = [&]() {
+            return ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 6656);
+        };
+        auto * x        = row();
+        auto * skip     = row();
+        auto * post     = row();
+        auto * pre      = row();
+        auto * first    = ggml_rms_norm(ctx, x, 1e-8f);
+        auto * scaled   = ggml_mul(ctx, first, post);
+        auto * residual = ggml_add(ctx, scaled, skip);
+        auto * second   = ggml_rms_norm(ctx, residual, 1e-5f);
+        auto * norm     = ggml_mul(ctx, second, pre);
+        auto * w        = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 6656, 4096);
+        auto * proj     = ggml_mul_mat(ctx, w, norm);
+        auto * graph    = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, proj);
+        ggml_build_forward_expand(graph, ggml_add(ctx, residual, norm));
+        ggml_sycl_q4_prefix prefix{};
+        CHECK(ggml_sycl_q4_norm_prefix(graph, 0, prefix), "both live outputs are materialized");
+        CHECK(prefix.x == x && prefix.skip == skip && prefix.post == post && prefix.pre == pre &&
+                  prefix.residual == residual && prefix.normalized == norm && prefix.post_eps == 1e-8f &&
+                  prefix.pre_eps == 1e-5f,
+              "wrong prefix operands");
+        ggml_sycl_fusion_operand writes[] = {
+            { residual, at(hi),   true },
+            { norm,     at(base), true }
+        };
+        ggml_sycl_fusion_operand reads[] = {
+            { x,    at(hi),  true  },
+            { skip, at(lo),  true  },
+            { post, at(far), false },
+            { pre,  at(vec), false }
+        };
+        auto verdict = [&]() {
+            return ggml_sycl_q4_prefix_alias_check(writes, 2, reads, 4).verdict;
+        };
+        for (int delta : { -26620, -8192, -4, 4, 8192, 26620 }) {
+            writes[1].ptr = at(lo + delta);
+            CHECK(ggml_sycl_fusion_alias_check(writes, 2, reads, 4).verdict == GGML_SYCL_FUSION_ALIAS_OVERLAP,
+                  "ordinary kernels cannot reuse shifted skip");
+            CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_SAFE, "one group consumes skip before the final store");
+            for (int j : { 0, 2, 3 }) {
+                const auto saved = reads[j].ptr;
+                reads[j].ptr     = at(lo);
+                CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_OVERLAP, "a second conflict must still decline");
+                reads[j].ptr = saved;
+            }
+        }
+        writes[1].ptr = at(base);
+        writes[0].ptr = at(lo + 22000);
+        CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_OVERLAP, "residual races a shifted skip");
+        writes[0].ptr = at(lo);
+        CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_OVERLAP, "partial overlap of live outputs");
+        writes[0].ptr = at(base);
+        CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_INPLACE, "identical live outputs");
+        writes[0].ptr = at(hi);
+        reads[1].ptr  = nullptr;
+        CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_UNRESOLVED, "unresolved skip");
+        reads[1].ptr = at(lo);
+        reads[1].t   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3328, 2);
+        CHECK(verdict() == GGML_SYCL_FUSION_ALIAS_OVERLAP, "shifted skip needs a single matching row");
+        CHECK(ggml_sycl_q4_prefix_alias_check(writes, 2, reads, 3).verdict == GGML_SYCL_FUSION_ALIAS_UNRESOLVED,
+              "incomplete prefix");
+        proj->src[1] = residual;
+        CHECK(!ggml_sycl_q4_norm_prefix(graph, 0, prefix), "projection must use final multiply");
+        proj->src[1] = norm;
+
+        // All uses stay within the chain, but the fused kernel never stores the first RMS.
+        residual->src[1] = first;
+        ggml_graph_clear(graph);
+        ggml_build_forward_expand(graph, proj);
+        CHECK(!ggml_sycl_q4_norm_prefix(graph, 0, prefix), "residual cannot read an elided intermediate");
+        residual->src[1] = skip;
+        for (auto * internal : { first, scaled, residual }) {
+            norm->src[1] = internal;
+            ggml_graph_clear(graph);
+            ggml_build_forward_expand(graph, proj);
+            CHECK(!ggml_sycl_q4_norm_prefix(graph, 0, prefix), "second scale must be an external input");
+        }
+        norm->src[1] = pre;
+        ggml_graph_clear(graph);
+        ggml_build_forward_expand(graph, proj);
+        CHECK(ggml_sycl_q4_norm_prefix(graph, 0, prefix), "restored chain");
+        auto split = ggml_graph_view(graph, 0, graph->n_nodes);
+        CHECK(ggml_sycl_q4_norm_prefix(&split, 0, prefix), "eligible split");
+        ggml_build_forward_expand(graph, ggml_add(ctx, first, skip));
+        CHECK(!ggml_sycl_q4_norm_prefix(graph, 0, prefix), "external RMS consumer");
+        CHECK(!ggml_sycl_q4_norm_prefix(&split, 0, prefix), "consumer outside the split");
+        ggml_free(ctx);
+    }
+    for (bool rope : { false, true }) {
+        auto * ctx     = ggml_init(params);
+        auto * graph   = ggml_new_graph(ctx);
+        auto * x       = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 6656);
+        auto * pos     = rope ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
+        auto   project = [&](int heads) {
+            auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 6656, 128 * heads);
+            auto * p = ggml_mul_mat(ctx, w, x);
+            ggml_build_forward_expand(graph, p);
+            return ggml_reshape_3d(ctx, p, 128, heads, 1);
+        };
+        auto * q = project(32);
+        auto * k = project(2);
+        auto * v = project(2);
+
+        // Expand each branch separately, as in build_attn. The match starts after Q's reshape.
+        auto normalize = [&](ggml_tensor * t) {
+            auto * rms = ggml_rms_norm(ctx, t, 1e-5f);
+            return ggml_mul(ctx, rms, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 128));
+        };
+        auto expand = [&](ggml_tensor * mul) {
+            auto * out = rope ? ggml_rope_ext(ctx, mul, pos, nullptr, 128, GGML_ROPE_TYPE_NORMAL, 8192, 500000.0f, 1.0f,
+                                              0.0f, 1.0f, 32.0f, 1.0f) :
+                                mul;
+            ggml_build_forward_expand(graph, out);
+            return out;
+        };
+        const int i     = graph->n_nodes + 1;
+        auto *    q_mul = normalize(q);
+        auto *    q_out = expand(q_mul);
+        auto *    k_mul = normalize(k);
+        auto *    k_out = expand(k_mul);
+        const int heads = graph->n_nodes;
+        ggml_build_forward_expand(graph, v);
+        auto store = [&](ggml_tensor * t) {
+            auto * row   = ggml_view_2d(ctx, t, 256, 1, t->nb[2], 0);
+            auto * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256, 256);
+            auto * idx   = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+            auto * set   = ggml_set_rows(ctx, cache, row, idx);
+            ggml_build_forward_expand(graph, set);
+            return set;
+        };
+        auto *    ks   = store(k_out);
+        auto *    vs   = store(v);
+        const int kv   = graph->n_nodes;
+        auto *    view = ggml_view_4d(ctx, q_out, 128, 32, 1, 1, q_out->nb[1], q_out->nb[2], q_out->nb[3], 0);
+        auto *    cast = ggml_cast(ctx, ggml_permute(ctx, view, 0, 2, 1, 3), GGML_TYPE_F16);
+        ggml_build_forward_expand(graph, cast);
+        const int full = graph->n_nodes;
+
+        // Only RMS results are elided. Consumers outside the split still count.
+        ggml_build_forward_expand(graph, ggml_add(ctx, q_mul, q_out));
+        ggml_build_forward_expand(graph, ggml_add(ctx, k_mul, k_out));
+        auto               split = ggml_graph_view(graph, 0, full);
+        ggml_sycl_q4_heads match{};
+        auto               eligible = [&] {
+            return ggml_sycl_q4_heads_match(&split, i, match);
+        };
+        auto through = [&](int end) {
+            return eligible() && match.length == end - i && match.norm_length == heads - i &&
+                   match.store_length == (end >= kv ? kv - i : 0) && match.q == q && match.k == k &&
+                   match.q_mul == q_mul && match.k_mul == k_mul && match.q_out == q_out && match.k_out == k_out &&
+                   match.pos == pos && match.v == (end >= kv ? v : nullptr) && match.ks == (end >= kv ? ks : nullptr) &&
+                   match.vs == (end >= kv ? vs : nullptr) && match.cast == (end == full ? cast : nullptr);
+        };
+        CHECK(through(full), "head, cache and cast bindings");
+        CHECK(!ggml_sycl_q4_heads_match(&split, i - 1, match), "Q reshape is not the fusion start");
+        split.n_nodes = heads - 1;
+        CHECK(!eligible(), "split before K output");
+        for (int end = heads; end < full; ++end) {
+            split.n_nodes = end;
+            CHECK(through(end < kv ? heads : kv), "never swallow a partial KV pair or cast");
+        }
+        split.n_nodes = full;
+        for (int j = i; j < heads; ++j) {
+            auto * node = split.nodes[j];
+            node->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            CHECK(!eligible(), "disabled head op");
+            node->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        }
+        for (auto * node : { v, ks, vs, cast }) {
+            node->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            CHECK(through(node == cast ? kv : heads), "disabled optional op");
+            node->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        }
+        q->src[0]->src[0]->type = GGML_TYPE_Q5_K;
+        CHECK(!eligible(), "non-Q4 projection");
+        q->src[0]->src[0]->type = GGML_TYPE_Q4_K;
+        k->src[0]->src[1]       = ggml_dup_tensor(ctx, x);
+        CHECK(!eligible(), "different K activation");
+        k->src[0]->src[1] = x;
+        q->nb[1] += sizeof(float);
+        CHECK(!eligible(), "strided Q heads");
+        q->nb[1] -= sizeof(float);
+        auto * weight = k_mul->src[1];
+        k_mul->src[1] = k;
+        CHECK(!eligible(), "K scale must be a single head vector");
+        k_mul->src[1] = weight;
+        auto * q_rms  = q_mul->src[0];
+        auto * k_rms  = k_mul->src[0];
+        ggml_set_op_params_f32(k_rms, 0, 1e-6f);
+        CHECK(!eligible(), "invalid K epsilon");
+        ggml_set_op_params_f32(k_rms, 0, 1e-5f);
+        if (rope) {
+            k_out->src[1] = ggml_dup_tensor(ctx, pos);
+            CHECK(!eligible(), "different K positions");
+            k_out->src[1] = pos;
+            ggml_set_op_params_i32(q_out, 2, GGML_ROPE_TYPE_NEOX);
+            CHECK(!eligible(), "non-normal Q rotation");
+            ggml_set_op_params_i32(q_out, 2, GGML_ROPE_TYPE_NORMAL);
+            ggml_set_op_params_i32(k_out, 1, 64);
+            CHECK(!eligible(), "partial K rotation");
+            ggml_set_op_params_i32(k_out, 1, 128);
+            for (auto * rotation : { q_out, k_out }) {
+                ggml_rope_set_offset(rotation, 2);
+                CHECK(!eligible(), "offset head rotation");
+                ggml_rope_set_offset(rotation, 0);
+                CHECK(through(full), "zero-offset head rotation");
+            }
+            for (int p : { 5, 6, 7, 8 }) {  // base, scale, extension, attention factor
+                const float saved = ggml_get_op_params_f32(k_out, p);
+                ggml_set_op_params_f32(k_out, p, saved + 1.0f);
+                CHECK(!eligible(), "nonstandard K rotation parameters");
+                ggml_set_op_params_f32(k_out, p, saved);
+            }
+        }
+        v->src[0]->src[1] = ggml_dup_tensor(ctx, x);
+        CHECK(through(heads), "different V activation");
+        v->src[0]->src[1]  = x;
+        vs->src[0]->src[0] = k_out;
+        CHECK(through(heads), "V store wired to K");
+        vs->src[0]->src[0] = v;
+        ks->src[1]->type   = GGML_TYPE_I32;
+        CHECK(through(heads), "unsupported cache index type");
+        ks->src[1]->type = GGML_TYPE_I64;
+        view->view_offs  = sizeof(float);
+        CHECK(through(kv), "offset query view keeps both stores");
+        view->view_offs = 0;
+        cast->type      = GGML_TYPE_BF16;
+        CHECK(through(kv), "unsupported cast keeps both stores");
+        cast->type = GGML_TYPE_F16;
+        CHECK(through(full), "restored heads");
+        ggml_set_output(k_rms);
+        CHECK(!eligible(), "K RMS must not be an output");
+        k_rms->flags &= ~GGML_TENSOR_FLAG_OUTPUT;
+        ggml_build_forward_expand(graph, ggml_add(ctx, q_rms, q));
+        CHECK(!eligible(), "Q RMS consumed outside split");
+        ggml_free(ctx);
+    }
+    for (bool attention : { false, true }) {
+        auto * ctx   = ggml_init(params);
+        int    width = attention ? 4096 : 19968;
+        auto * gate  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+        auto * value = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, width);
+        auto * sig   = attention ? ggml_sigmoid(ctx, gate) : nullptr;
+        auto * act   = sig ? ggml_mul(ctx, value, sig) : ggml_swiglu_split(ctx, gate, value);
+        auto * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, width, 6656);
+        auto * out   = ggml_mul_mat(ctx, w, act);
+        auto * graph = ggml_new_graph(ctx);
+        ggml_set_output(act);
+        if (sig) {
+            ggml_set_output(sig);
+        }
+        ggml_build_forward_expand(graph, out);
+        const int count = graph->n_nodes;
+        ggml_build_forward_expand(graph, ggml_add(ctx, act, value));
+        auto              split = ggml_graph_view(graph, 0, count);
+        ggml_sycl_q4_gate match{};
+        auto              eligible = [&] {
+            return ggml_sycl_q4_gate_match(&split, 0, match);
+        };
+        CHECK(eligible(), "all intermediate outputs survive, including across splits");
+        CHECK(match.gate == gate && match.value == value && match.sig == sig && match.product == act &&
+                  match.length == count,
+              "gate bindings");
+        --split.n_nodes;
+        CHECK(!eligible(), "projection outside range");
+        ++split.n_nodes;
+        for (int j = 0; j < count; ++j) {
+            auto * node = split.nodes[j];
+            node->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+            CHECK(!eligible(), "disabled gate node");
+            node->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        }
+        value->ne[0] /= 2;
+        CHECK(!eligible(), "broadcast");
+        value->ne[0] *= 2;
+        out->src[1] = value;
+        CHECK(!eligible(), "unrelated projection");
+        out->src[1] = act;
+        if (sig) {
+            act->src[1] = gate;
+            CHECK(!eligible(), "missing sigmoid edge");
+            act->src[1] = sig;
+            act->src[0] = sig;
+            CHECK(!eligible(), "internal attention input");
+            act->src[0] = value;
+            ggml_set_op_params_i32(sig, 0, GGML_UNARY_OP_SILU);
+            CHECK(!eligible(), "not sigmoid");
+            ggml_set_op_params_i32(sig, 0, GGML_UNARY_OP_SIGMOID);
+        } else {
+            act->src[1] = nullptr;
+            CHECK(!eligible(), "packed GLU");
+            act->src[1] = value;
+            ggml_set_op_params_i32(act, 1, 1);
+            CHECK(!eligible(), "swapped GLU");
+            ggml_set_op_params_i32(act, 1, 0);
+            ggml_set_op_params_i32(act, 0, GGML_GLU_OP_GEGLU);
+            CHECK(!eligible(), "not SwiGLU");
+            ggml_set_op_params_i32(act, 0, GGML_GLU_OP_SWIGLU);
+        }
+        CHECK(eligible(), "restored gate");
+        ggml_free(ctx);
+    }
     std::printf("test-sycl-fusion-alias: PASS\n");
     return 0;
 }

@@ -28,6 +28,7 @@
 
 #include "mmvq-launch-geometry.hpp"
 #include "mmvq.hpp"
+#include "q8-scale-plane.hpp"
 #include "quants.hpp"
 #include "test-skip.h"
 #include "test-sycl-mmvq-q8-0-column-split-cases.h"
@@ -121,8 +122,31 @@ q8_1_vector make_activations(std::mt19937 & rng, int ncols) {
     return y;
 }
 
-// SOA: every block's 32 quants in block order, then every block's fp16 scale (block_q_t<Q8_0>::get_d_offset).
-std::vector<uint8_t> soa_bytes(const q8_0_matrix & m) {
+// The matrix as AOS block_q8_0 records (the fp16 scale, then the 32 quants): the input of the SOA host producer.
+std::vector<uint8_t> aos_bytes(const q8_0_matrix & m) {
+    constexpr size_t     block_bytes = sizeof(sycl::half) + QK;
+    const size_t         blocks      = m.d.size();
+    std::vector<uint8_t> out(blocks * block_bytes);
+    for (size_t b = 0; b < blocks; ++b) {
+        std::memcpy(out.data() + b * block_bytes, &m.d[b], sizeof(sycl::half));
+        std::memcpy(out.data() + b * block_bytes + sizeof(sycl::half), m.qs.data() + b * QK, QK);
+    }
+    return out;
+}
+
+// SOA: every block's 32 quants in block order, then the scale plane [blocks_per_row][total_rows] (q8-scale-plane.hpp).
+// The buffer is one matrix of total_rows rows, which is what the launcher takes as total_nrows.
+std::vector<uint8_t> soa_bytes(const q8_0_matrix & m, int total_rows, int ncols) {
+    std::vector<uint8_t>       out(m.qs.size() + m.d.size() * sizeof(sycl::half));
+    const std::vector<uint8_t> aos = aos_bytes(m);
+    ggml_sycl_q8_0_aos_to_soa_kbn_host(out.data(), aos.data(), ncols, total_rows, total_rows);
+    return out;
+}
+
+// Old-order control, not a layout the kernels read any more: the plane in block-major order, the scale of (row, kb)
+// at row * blocks_per_row + kb, as before the plane became [blocks_per_row][total_rows]. The case must fail on this
+// buffer: if it passed, the case could not tell the two orders apart and would pin nothing.
+std::vector<uint8_t> soa_bytes_old_order_control(const q8_0_matrix & m) {
     std::vector<uint8_t> out(m.qs.size() + m.d.size() * sizeof(sycl::half));
     std::memcpy(out.data(), m.qs.data(), m.qs.size());
     std::memcpy(out.data() + m.qs.size(), m.d.data(), m.d.size() * sizeof(sycl::half));
@@ -268,7 +292,10 @@ int main() {
         for (const test_case & tc : cases) {
             const q8_0_matrix          m = make_weights(rng, tc.total_rows, tc.ncols);
             const q8_1_vector          y = make_activations(rng, tc.ncols);
-            const std::vector<uint8_t> x = tc.coalesced ? coalesced_bytes(m, tc.total_rows, tc.ncols) : soa_bytes(m);
+            const std::vector<uint8_t> x =
+                tc.coalesced ? coalesced_bytes(m, tc.total_rows, tc.ncols) : soa_bytes(m, tc.total_rows, tc.ncols);
+            // SOA cases also run the row form on the old-order buffer: it has to miss the reference.
+            const std::vector<uint8_t> x_old = tc.coalesced ? std::vector<uint8_t>() : soa_bytes_old_order_control(m);
             std::vector<float>         addend(static_cast<size_t>(tc.total_rows));
             std::uniform_real_distribution<float> a(-4.0f, 4.0f);
             for (auto & v : addend) {
@@ -276,18 +303,29 @@ int main() {
             }
 
             void *  x_d      = sycl::malloc_device(x.size(), q);
+            void *  x_old_d  = tc.coalesced ? nullptr : sycl::malloc_device(x_old.size(), q);
             void *  y_d      = sycl::malloc_device(y.bytes.size(), q);
             float * addend_d = sycl::malloc_device<float>(addend.size(), q);
             float * dst_d    = sycl::malloc_device<float>(static_cast<size_t>(tc.nrows) + DST_GUARD, q);
             q.memcpy(x_d, x.data(), x.size());
+            if (x_old_d != nullptr) {
+                q.memcpy(x_old_d, x_old.data(), x_old.size());
+            }
             q.memcpy(y_d, y.bytes.data(), y.bytes.size());
             q.memcpy(addend_d, addend.data(), addend.size() * sizeof(float));
             q.wait();
 
             const device_run row   = run(q, tc, x_d, y_d, addend_d, dst_d, 0);
             const device_run split = run(q, tc, x_d, y_d, addend_d, dst_d, compute_units);
+            device_run       old_order;
+            if (x_old_d != nullptr) {
+                old_order = run(q, tc, x_old_d, y_d, addend_d, dst_d, 0);
+            }
 
             sycl::free(x_d, q);
+            if (x_old_d != nullptr) {
+                sycl::free(x_old_d, q);
+            }
             sycl::free(y_d, q);
             sycl::free(addend_d, q);
             sycl::free(dst_d, q);
@@ -296,6 +334,10 @@ int main() {
             const compare_result     row_ref   = compare(row.out, ref, REF_REL_TOL, REF_ABS_TOL);
             const compare_result     split_row = compare(split.out, row.out, KERNEL_REL_TOL, KERNEL_ABS_TOL);
             const compare_result     split_ref = compare(split.out, ref, REF_REL_TOL, REF_ABS_TOL);
+            // A read of the old order puts every scale one plane position off, and the scales differ by up to 4x between
+            // neighbours, so the output moves by O(|ref|) against a tolerance of 1e-3 relative plus 1e-2 absolute.
+            const compare_result     old_ref =
+                tc.coalesced ? compare_result{} : compare(old_order.out, ref, REF_REL_TOL, REF_ABS_TOL);
             const int                want      = ggml_sycl::mmvq_column_split_chunks(
                 tc.nrows, tc.ncols / QK, tc.coalesced ? COALESCED_STEP : SOA_STEP_BLOCKS, compute_units);
 
@@ -315,6 +357,9 @@ int main() {
             if (!split_ref.ok) {
                 why += " split-vs-ref";
             }
+            if (!tc.coalesced && old_ref.ok) {
+                why += " old-order-control-passed(case cannot tell the orders apart)";
+            }
             if (!row.guard_clean || !split.guard_clean) {
                 why += " wrote-past-slice";
             }
@@ -325,10 +370,11 @@ int main() {
             std::printf(
                 "CASE name=%s layout=%s rows=%d/%d row_low=%d ncols=%d fused=%d chunks=%d (rule %d) padded=%d "
                 "row-vs-ref max_diff=%.3e viol=%zu split-vs-row max_diff=%.3e viol=%zu split-vs-ref max_diff=%.3e "
-                "-> %s%s\n",
+                "old-order-control max_diff=%.3e viol=%zu -> %s%s\n",
                 tc.name, tc.coalesced ? "coalesced" : "soa", tc.nrows, tc.total_rows, tc.row_low, tc.ncols,
                 tc.fused ? 1 : 0, split.chunks, want, padded, row_ref.max_diff, row_ref.violations, split_row.max_diff,
-                split_row.violations, split_ref.max_diff, ok ? "PASS" : "FAIL:", why.c_str());
+                split_row.violations, split_ref.max_diff, old_ref.max_diff, old_ref.violations,
+                ok ? "PASS" : "FAIL:", why.c_str());
             ++ran;
             if (!ok) {
                 ++failed;

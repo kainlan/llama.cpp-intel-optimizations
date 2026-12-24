@@ -126,31 +126,6 @@ static inline __m256i ggml_sycl_dot_i8(__m256i qx, __m256i qy) {
 }
 #endif
 
-// ---------------------------------------------------------------------------
-// Host pointer registry: stores original mmap pointers for weight tensors.
-// Populated during set_tensor (when the host data from the GGUF mmap is still
-// available) and read during CPU dispatch to access quantized weight data
-// directly without dequantization.
-// ---------------------------------------------------------------------------
-
-struct cpu_dispatch_host_ptr_entry {
-    const void *          raw_ptr = nullptr;  // External mmap/plain host pointer; not owned by this registry
-    ggml_sycl::mem_handle handle;             // Owned host-pinned copy when CPU offload needs stable residency
-
-    const void * ptr() const {
-        if (handle.valid()) {
-            auto resolved = handle.resolve();
-            if (resolved.ptr) {
-                return resolved.ptr;
-            }
-        }
-        return raw_ptr;
-    }
-};
-
-static std::mutex                                                              g_host_ptr_mutex;
-static std::unordered_map<std::string, cpu_dispatch_host_ptr_entry> g_host_ptr_map;
-
 // Generation counter for activation quantization cache invalidation.
 // Bumped at the start of each graph compute to prevent stale cache hits
 // across tokens (same tensor pointer, different data due to buffer reuse).
@@ -307,73 +282,30 @@ static inline void cpu_wait_chain_event() {
     g_cpu_chain_event_valid = false;
 }
 
-void ggml_sycl_cpu_dispatch_register_host_ptr(const char * name, const void * host_ptr, size_t size) {
-    if (!name || !host_ptr || size == 0) {
-        return;
+ggml_sycl::mem_handle ggml_sycl_cpu_dispatch_register_host_ptr(int device, const void * host_ptr, size_t size) {
+    if (!ggml_sycl_cpu_offload_enabled() || !host_ptr || !size || size > SIZE_MAX - 63 ||
+        ggml_sycl_get_alloc_type(host_ptr) == sycl::usm::alloc::device) {
+        return {};
     }
-    std::lock_guard<std::mutex> lock(g_host_ptr_mutex);
-    const std::string           key(name);
 
-    if (ggml_sycl_cpu_offload_enabled()) {
-        // CPU offload mode: copy weight data to persistent host memory.
-        // The original mmap pointer may be released by the model loader after
-        // set_tensor completes, so we need our own copy for inference.
-        // The pinned pool returns at least 256-byte aligned slices, preserving
-        // AVX-512 alignment for vec_dot while keeping ownership in unified_alloc.
-        size_t                   aligned_size = (size + 63) & ~size_t(63);
-        ggml_sycl::alloc_request req{};
-        req.queue                               = &ggml_sycl_get_device(0).default_queue();
-        req.device                              = 0;
-        req.size                                = aligned_size;
-        req.intent.role                         = ggml_sycl::alloc_role::WEIGHT;
-        req.intent.category                     = ggml_sycl::runtime_category::HOST_COMPUTE;
-        req.intent.cohort_id                    = "cpu-dispatch:host-weight-copy";
-        req.intent.constraints.must_host_pinned = true;
-        req.intent.constraints.use_pinned_pool  = true;
+    size_t                   aligned_size = (size + 63) & ~size_t(63);
+    ggml_sycl::alloc_request req{};
+    req.queue                               = &ggml_sycl_get_device(device).default_queue();
+    req.device                              = device;
+    req.size                                = aligned_size;
+    req.intent.role                         = ggml_sycl::alloc_role::WEIGHT;
+    req.intent.category                     = ggml_sycl::runtime_category::HOST_COMPUTE;
+    req.intent.cohort_id                    = "cpu-dispatch:host-weight-copy";
+    req.intent.constraints.must_host_pinned = true;
+    req.intent.constraints.use_pinned_pool  = true;
 
-        ggml_sycl::mem_handle copy_handle = ggml_sycl::unified_allocate(req);
-        auto                  resolved    = copy_handle.resolve();
-        void *                copy        = resolved.ptr;
-        if (copy) {
-            memcpy(copy, host_ptr, size);
-            cpu_dispatch_host_ptr_entry entry{};
-            entry.handle    = std::move(copy_handle);
-            g_host_ptr_map[key] = std::move(entry);
-        }
-    } else {
-        // Non-offload mode: store the raw pointer only if it is host-accessible.
-        // The `data` parameter from set_tensor is normally the original mmap pointer,
-        // but on SYCL backends the pointer could be device USM.  Device pointers are
-        // readable by the SYCL runtime (page-fault zero-copy) but AVX-512 vec_dot
-        // will deadlock or stall indefinitely when accessing them from the CPU.
-        try {
-            sycl::usm::alloc alloc = ggml_sycl_get_alloc_type(host_ptr);
-            if (alloc == sycl::usm::alloc::device) {
-                // Device-only USM — not safe for CPU vec_dot.  Skip registration.
-                return;
-            }
-        } catch (...) {
-            // If pointer type query fails, assume the pointer is a plain host
-            // allocation (e.g. mmap) and register it.  This is the common case
-            // for non-USM pointers which are invisible to the SYCL runtime.
-        }
-        cpu_dispatch_host_ptr_entry entry{};
-        entry.raw_ptr = host_ptr;
-        g_host_ptr_map[key] = std::move(entry);
+    ggml_sycl::mem_handle copy_handle = ggml_sycl::unified_allocate(req);
+    auto                  resolved    = copy_handle.resolve();
+    if (!resolved.ptr || resolved.on_device) {
+        return {};
     }
-}
-
-static const void * cpu_dispatch_lookup_host_ptr(const char * name) {
-    if (!name) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(g_host_ptr_mutex);
-    auto                        it = g_host_ptr_map.find(name);
-    return (it != g_host_ptr_map.end()) ? it->second.ptr() : nullptr;
-}
-
-const void * ggml_sycl_cpu_dispatch_get_host_ptr(const char * name) {
-    return cpu_dispatch_lookup_host_ptr(name);
+    memcpy(resolved.ptr, host_ptr, size);
+    return copy_handle;
 }
 
 // Forward declarations for TBB arena used by vec_dot_rows below.
@@ -3235,17 +3167,10 @@ static void * get_host_ptr(const ggml_tensor *     t,
                         *out_lease = ggml_sycl::mem_handle::from_weight_lease_snapshot(
                             key, device, leased.ptr, leased.layout, leased.on_device, leased.entry,
                             std::move(leased.storage_owner), leased.has_ready_event, leased.ready_event);
-                        // Return pointer regardless of location: HOST_PINNED
-                        // is host-accessible (PCIe zero-copy), and device
-                        // is NOT host-accessible so callers that need
-                        // host-accessible storage will fall through below.
-                        if (leased.on_device == false) {
+                        if (!leased.on_device) {
                             return leased.ptr;
                         }
-                        // Device-resident: leased is held but we can't
-                        // return a device pointer as if it were host.
-                        // Fall through to mmap path; the lease will be
-                        // harmlessly released when out_lease drops.
+                        // Drop the device lease before trying the buffer's CPU copy.
                         *out_lease = ggml_sycl::mem_handle{};
                     }
                 } else {
@@ -3255,34 +3180,10 @@ static void * get_host_ptr(const ggml_tensor *     t,
                     }
                 }
             }
-
-            // Host-pinned AOS weight data is managed by unified_cache.
-            // If the unified cache view above didn't find it, fall through
-            // to mmap or staging path below.
         }
 
-        // Fallback: retrieve original mmap host pointer from our static registry.
-        // During set_tensor, we store the host data pointer (from the mmap'd GGUF
-        // file) before the SYCL backend copies it to device memory.
-        // mmap pointers live for the full model lifetime — no lease needed.
-        //
-        // llama.cpp-0k543: if the caller passed an out_lease and the registry
-        // pointer happens to fall inside a host-arena chunk (rare — the
-        // registry primarily holds mmap and aligned_alloc pointers), acquire
-        // a chunk lease via from_chunk_ptr.  Degrades to DIRECT (no-op) for
-        // non-arena pointers, preserving existing behaviour for the common
-        // mmap case.
-        if (t->name) {
-            const void * mmap_ptr = cpu_dispatch_lookup_host_ptr(t->name);
-            if (mmap_ptr) {
-                if (out_lease) {
-                    *out_lease = ggml_sycl::mem_handle::from_chunk_ptr(const_cast<void *>(mmap_ptr), device,
-                                                                       GGML_LAYOUT_AOS, false);
-                }
-                return const_cast<void *>(mmap_ptr);
-            }
-        }
-        return nullptr;
+        ggml_sycl::mem_handle local;
+        return const_cast<void *>(ggml_sycl_cpu_dispatch_get_host_ptr(t, out_lease ? *out_lease : local));
     }
 
     // Non-weight tensors (activations, compute buffers).
@@ -4654,8 +4555,8 @@ static inline void simd_fused_gate_up_silu_q4_0_q8_0(int                        
 
 #if GGML_SYCL_DNNL
 // A host copy of the scale_a of a scaled MUL_MAT (upstream ggml_mul_mat_ext, ggml_get_src_scale) in `out`, empty for a
-// node without one. It is a weight, so it is read once, on the submitting thread: from the host copy the CPU dispatch
-// registry holds for the weight, else from host memory the scale resolves to. False when neither exists: cpu_mul_mat
+// node without one. Read it once on the submitting thread from its buffer's offload copy or the host memory
+// the scale resolves to. False when neither exists: cpu_mul_mat
 // then declines before it stages anything, and the node takes the device route, whose
 // ggml_sycl_mul_mat_scale_epilogue (ggml-sycl.cpp) applies the scale there. scale_b is not read; why is stated there.
 static bool cpu_mul_mat_host_scale(const ggml_tensor * dst, int device, std::vector<float> * out) {
@@ -4667,7 +4568,9 @@ static bool cpu_mul_mat_host_scale(const ggml_tensor * dst, int device, std::vec
     if (scale->type != GGML_TYPE_F32 || !ggml_is_contiguous(scale)) {
         return false;
     }
-    const void * host = cpu_dispatch_lookup_host_ptr(scale->name);
+    ggml_sycl_host_executor_region host_executor;
+    ggml_sycl::mem_handle          lease;
+    const void *                   host = ggml_sycl_cpu_dispatch_get_host_ptr(scale, lease);
     if (host == nullptr) {
         const ggml_sycl::resolved_ptr resolved = ggml_sycl_resolve(scale, device);
         if (resolved.ptr != nullptr && !resolved.on_device && is_host_accessible_usm(resolved.ptr, device)) {
@@ -4795,35 +4698,11 @@ static bool cpu_mul_mat(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
          cpu_tensor_is_moe_routing_chain(src1));
     const bool async_mode = async_requested && gpu_q && !force_sync_for_moe_routing;
 
-    // llama.cpp-vtf7f: acquire a lifetime lease on the unified-cache weight
-    // view so it cannot be evicted / sycl::free'd during the downstream DNNL
-    // call.  The lease lives in a local mem_handle whose dtor releases
-    // exactly once.  For async path, the lease is copied into `run_mul_mat`'s
-    // lambda capture (and subsequently into the outer host_task lambda),
-    // bumping the refcount so the lease outlives the sync return and is
-    // only released when the async task completes.
-    ggml_sycl::mem_handle src0_lease{};
-    // Async path safety: prefer persistent registered host copy for weights.
-    // Host cache/unified-cache views are not lease-pinned for async task lifetime.
-    const void *          src0_data = nullptr;
-    if (async_mode) {
-        src0_data = cpu_dispatch_lookup_host_ptr(src0->name);
-        // llama.cpp-0k543: wrap the registry pointer in a CHUNK_LEASE handle.
-        // Most registry entries are mmap-backed (process-lifetime) or
-        // aligned_alloc'd (registry-lifetime) — from_chunk_ptr falls back to
-        // DIRECT for those, a safe no-op.  When a caller has registered a
-        // pointer that happens to live inside a pinned-pool chunk, the
-        // handle acquires a chunk lease that travels into run_mul_mat's
-        // lambda capture and survives the host_task submission.
-        if (src0_data) {
-            src0_lease =
-                ggml_sycl::mem_handle::from_chunk_ptr(const_cast<void *>(src0_data), device, GGML_LAYOUT_AOS, false);
-        }
-    }
-    if (!src0_data) {
-        src0_data = get_host_ptr(src0, device, 0, gpu_q, &e0, &src0_lease);
-    }
-    const void * src1_data = get_host_ptr(src1, device, 1, gpu_q, &e1);
+    // Resolve the actual operand, including its host buffer or cache lease, before consulting the
+    // optional offload copy. A same-named weight in another buffer is unrelated.
+    ggml_sycl::mem_handle src0_lease;
+    const void *          src0_data = get_host_ptr(src0, device, 0, gpu_q, &e0, &src0_lease);
+    const void *          src1_data = get_host_ptr(src1, device, 1, gpu_q, &e1);
 
     bool   retained_output;
     void * dst_data = get_retained_or_staging_output(dst, device, gpu_q, &retained_output);
@@ -4832,11 +4711,7 @@ static bool cpu_mul_mat(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
         return false;
     }
 
-    // A7L5W Site 1-entry: validate src0_data covers the full tensor extent
-    // before per-batch arithmetic.  If `cpu_dispatch_lookup_host_ptr(src0->name)`
-    // returned a pointer whose registered size is smaller than the full
-    // ne00*ne01*ne02*ne03 extent, the per-batch (i02*nb02 + i03*nb03) indexing
-    // will later produce an OOB pointer.
+    // Check the full weight extent before per-batch indexing.
     GGML_SYCL_A7L5W_ASSERT_TENSOR("cpu_mul_mat/src0_entry", src0, src0_data, ggml_nbytes(src0));
 
     // Batch dimensions (broadcast src0 if ne02/ne03 < ne12/ne13)
@@ -4872,6 +4747,8 @@ static bool cpu_mul_mat(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
         cpu_dispatch_src1_q_fits(static_cast<size_t>(M), ggml_row_size(cpu_traits->vec_dot_type, K));
 
     auto run_mul_mat = [=]() {
+        // Capturing src0_data alone does not capture its owner. Keep the lease through host_task completion.
+        (void) src0_lease;
 #    if GGML_SYCL_A7L5W_INSTRUMENT
         {
             static std::atomic<int> a7l5w_rmm_log_count{ 0 };

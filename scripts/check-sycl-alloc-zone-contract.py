@@ -3228,7 +3228,7 @@ O_ROWS = (
      "decls": (("dnnl_stream", "ctx.stream_dnnl(stream)"), ("stream", "ctx.stream()")), "callee_decls": ()},
     {"term": "onednn_pp_a", "token": "acquire_onednn_pp_scratch", "file": "ggml-sycl.cpp", "func": "ggml_sycl_op_mul_mat_sycl",
      "consumers": (("to_fp16_sycl", "dst_f16", 3, "stream"),
-                   ("dequantize_row_q8_0_soa_to_fp16_rowmajor", "dst_f16", 4, "stream"),
+                   ("dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor", "dst_f16", 5, "stream"),
                    ("dequantize_row_q8_0_coalesced_to_fp16_rowmajor", "dst_f16", 4, "stream"),
                    ("row_gemm", None, 10, "stream")), "decls": (), "callee_decls": ()},
     {"term": "onednn_pp_a", "token": "acquire_onednn_pp_scratch", "file": "ggml-sycl.cpp", "func": "ggml_sycl_mul_mat",
