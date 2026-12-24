@@ -39207,7 +39207,7 @@ void * ggml_sycl_get_data_ptr_slow(const ggml_tensor * tensor, int device) {
                 view_ctx = nullptr;
             }
             if (view_ctx != nullptr) {
-                const auto *     base_alloc_info = ggml_sycl::alloc_registry::instance().lookup(base->data);
+                const auto       base_alloc_info = ggml_sycl::alloc_registry::instance().lookup_copy(base->data);
                 sycl::usm::alloc base_ptr_type   = ggml_sycl_get_alloc_type(base->data);
                 GGML_SYCL_DEBUG("ggml_sycl_get_data_ptr_slow: base=%s data=%p ptr_type=%d\n",
                                 base->name ? base->name : "(null)", base->data, (int) base_ptr_type);
@@ -39243,7 +39243,8 @@ void * ggml_sycl_get_data_ptr_slow(const ggml_tensor * tensor, int device) {
         // Fast check via alloc_registry before falling back to sycl::get_pointer_type.
         // Per-layer KV allocations may be in a different SYCL context, causing
         // get_pointer_type to return 'unknown'.  alloc_registry always knows.
-        const auto * alloc_info = ggml_sycl::alloc_registry::instance().lookup(tensor->data);
+        // A copy: another thread's free moves the registry's entries while this function still reads the result.
+        const auto alloc_info = ggml_sycl::alloc_registry::instance().lookup_copy(tensor->data);
         if (alloc_info && alloc_info->type == ggml_sycl::alloc_type::DEVICE && alloc_info->device_id == device) {
             ggml_sycl_data_ptr_cache_store(tensor, device, tensor->data, ggml_sycl_data_ptr_on_device(tensor->data));
             return tensor->data;

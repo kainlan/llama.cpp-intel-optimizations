@@ -22288,7 +22288,7 @@ static bool unified_free_record(runtime_alloc_record & rec) {
         // The alloc_registry tracks these as HOST_MALLOC.  Using sycl::free on them
         // would crash, so use ::free instead. Only HOST_MALLOC reaches ::free: a
         // HOST_OWNED_ELSEWHERE registration is never freed here.
-        const auto * reg_info = ggml_sycl::alloc_registry::instance().lookup(rec.handle.ptr);
+        const auto reg_info = ggml_sycl::alloc_registry::instance().lookup_copy(rec.handle.ptr);
         if (reg_info && reg_info->type == ggml_sycl::alloc_type::HOST_MALLOC) {
             ggml_sycl::alloc_registry::instance().unregister_alloc(rec.handle.ptr);
 #if defined(GGML_SYCL_PRIVATE_TESTING)
