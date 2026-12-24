@@ -59,6 +59,8 @@ GEMM = Path(os.environ.get("GGML_SYCL_WOQ_Q8_GEMM_SOURCE", str(ROOT / "ggml/src/
 gemm = GEMM.read_text()
 
 ARM_SIG = "static bool ggml_sycl_onednn_woq_q8_enabled() {"
+CREATE_SIG = ("entry_ptr get_or_create_with(const char * caller, const DnnlPrimitiveKey & key, "
+              "const dnnl::engine & eng, Create && create) {")
 SOA_ELIGIBILITY_SIG = "static bool ggml_sycl_q8_0_onednn_soa_enabled() {"
 SOA_SERVES_SIG = "static bool ggml_sycl_q8_0_onednn_soa_serves(const ggml_tensor * dst) {"
 HELPER_SIG = "static layout_mode ggml_sycl_q8_0_dense_planned_layout(const ggml_sycl::resolved_ptr & loaded) {"
@@ -686,8 +688,8 @@ def test_walk_asks_for_what_the_dispatch_will_do():
             "const queue_ptr q = ctx.stream(d, 0); "
             "const DnnlGemmWrapper::woq_q8_0_plan plan = DnnlGemmWrapper::woq_q8_0_prepare( "
             "ctx, static_cast<int>(src1->ne[1]), static_cast<int>(src0->ne[1]), static_cast<int>(src1->ne[0]), q, ldc);",
-            "return plan.ready && (plan.prim.scratchpad_size == 0 || "
-            "ctx.get_scratchpad_mem(plan.prim.scratchpad_md, ctx.engine_dnnl(q), q).get(true) != nullptr);",
+            "return plan.ready && (plan.prim->scratchpad_size == 0 || "
+            "ctx.get_scratchpad_mem(plan.prim->scratchpad_md, ctx.engine_dnnl(q), q).get(true) != nullptr);",
             "src0->name, e.what()); return false; }",
         ),
         "the walk's question",
@@ -715,10 +717,28 @@ def test_a_declined_woq_shape_is_remembered():
         function_body(gemm, PREPARE_SIG),
         (
             "if (cache.creation_failed(key, eng)) { return plan; }",
-            "if (!cached) { cache.note_creation_failed(key, eng);",
+            "auto cached = cache.get_or_create(\"woq_q8_0\", key, eng, a_md, b_md, c_md, attr);",
+            "plan.prim = std::move(cached);",
         ),
         "woq_q8_0_prepare",
     )
+    # The cache remembers, and only a shape that cannot be built: by the failure's status, or by a runtime_error that
+    # repeats (llama.cpp-3rgf). No caller can write the memo, so none can keep a passing failure.
+    assert_statements(
+        function_body(gemm, CREATE_SIG),
+        (
+            "state.runtime_errors = e.status == dnnl_runtime_error ? state.runtime_errors + 1 : 0;",
+            "const bool remember = ggml_sycl_dnnl_status_is_unbuildable(e.status) || "
+            "state.runtime_errors >= max_runtime_errors_in_row;",
+            "if (remember) { std::vector<dnnl::engine> & engines = failed_[key];",
+            "engines.push_back(eng);",
+        ),
+        "the cache's failed creation",
+    )
+    assert gemm.count("failed_[") == 1, "the memo must have one writer"
+    for writer in ("failed_.emplace", "failed_.try_emplace", "failed_.insert"):
+        assert writer not in gemm, f"the memo must have one writer, not also {writer}"
+    assert "note_creation_failed" not in gemm, "a caller must not be able to write the memo"
 
 
 def test_no_per_call_scale_staging_exists():

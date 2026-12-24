@@ -2992,6 +2992,37 @@ set_tests_properties(sycl-onednn-pp-placement PROPERTIES
     TIMEOUT 60
 )
 
+# The oneDNN primitive cache (gemm.hpp, llama.cpp-3rgf): an entry a caller holds outlives its replacement by another
+# engine's call, and only a creation failure that says the descriptor cannot be built is remembered. It builds real
+# matmul primitives on oneDNN's CPU engine under a pinned opencl:cpu selector, so no work goes to a GPU and Level Zero
+# is not loaded (the OpenCL loader still lists the GPUs' render nodes).
+if (NOT GGML_BACKEND_DL AND GGML_SYCL_DNNL)
+    add_executable(test-sycl-onednn-primitive-cache
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-onednn-primitive-cache.cpp
+    )
+    target_include_directories(test-sycl-onednn-primitive-cache PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests
+        ${SYCL_INCLUDE_DIR}
+    )
+    target_compile_options(test-sycl-onednn-primitive-cache PRIVATE "-fsycl" "-Wno-narrowing")
+    target_link_options(test-sycl-onednn-primitive-cache PRIVATE "-fsycl")
+    target_compile_definitions(test-sycl-onednn-primitive-cache PRIVATE
+        GGML_SYCL_WARP_SIZE=32
+        GGML_SYCL_DNNL=${GGML_SYCL_DNNL}
+    )
+    target_link_libraries(test-sycl-onednn-primitive-cache PRIVATE ggml-sycl ggml-base DNNL::dnnl)
+    add_test(NAME sycl-onednn-primitive-cache COMMAND test-sycl-onednn-primitive-cache)
+    set_tests_properties(sycl-onednn-primitive-cache PROPERTIES
+        LABELS "sycl;onednn;hostonly"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 60
+    )
+endif()
+
 # Layer-streaming auto-activation gate (llama.cpp-40j4). Same arrangement as
 # test-kv-runtime-demotion above: layer-streaming-gate.hpp is header-only and
 # includes no SYCL header, so this target builds without -fsycl or ggml-base.
