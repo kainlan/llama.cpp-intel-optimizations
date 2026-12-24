@@ -108,12 +108,13 @@ sycl::event ggml_sycl_norm_prompt(sycl::queue & q,
                                   float *       r,
                                   sycl::half *  half_out,
                                   float         eps_post,
-                                  float         eps_pre) {
+                                  float         eps_pre,
+                                  int           rows) {
     return q.submit([&](sycl::handler & h) {
         sycl::local_accessor<float, 1> s_post(sycl::range<1>(norm_threads / norm_sub_group), h);
         sycl::local_accessor<float, 1> s_pre(sycl::range<1>(norm_threads / norm_sub_group), h);
         h.parallel_for(
-            sycl::nd_range<1>(size_t(ggml_sycl_norm_rows) * norm_threads, norm_threads),
+            sycl::nd_range<1>(size_t(rows) * norm_threads, norm_threads),
             norm_fused{ x, w_post, res, w_pre, r, half_out, ggml_sycl_norm_cols, eps_post, eps_pre, s_post, s_pre });
     });
 }

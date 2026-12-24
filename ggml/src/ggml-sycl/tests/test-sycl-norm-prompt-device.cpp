@@ -12,11 +12,17 @@
 //   random unit scale; per-row scales 2^-8 .. 2^8; x zeros; x and res zeros; denormals (1e-39 scale); large
 //   (x scale 3e15); sign mixes; outlier columns (300 x every 997th); residual dominating (4000 x); cancellation
 //   (res = -0.01 x); tiny x (1e-4 scale, where the first epsilon decides the result).
-// Each case must show 0 differing bits in r and in the half output. Two of them also run in place (r over x, and
-// r over res), which the plan admits and the kernel must serve.
+// Each case must show 0 differing bits in r and in the half output, at each row count of
+// prompt_rows_test::compare_rows (the chain graph is built at that row count, and the kernel gets the first rows of
+// the inputs). The guard rows behind the last row of r and of the half output must come back unchanged; the inputs
+// behind their last row are NaN. Two cases also run in place (r over x, and r over res), which the plan admits and
+// the kernel must serve.
 //
 // Negative controls, which must differ: the two epsilons swapped on the unit case (r and half), and on the tiny
 // case (r). They show the comparison can tell a wrong epsilon from the right one.
+//
+// With --time the test compares nothing: it prints the median wall time of the chain at each row count of
+// prompt_rows_test::timing_rows, for the kernel and for the backend's own chain with its F32 -> F16 cast.
 //
 // The process exits 1 on any failure, 77 when there is no SYCL GPU or the device is not a G31.
 #include "../../../../tests/test-skip.h"  // LLAMA_TEST_EXIT_SKIP: the one definition of "77 means skip"
@@ -27,6 +33,7 @@
 #include "ggml.h"
 #include "mem-ops.hpp"
 #include "norm-prompt.hpp"
+#include "test-sycl-prompt-rows.hpp"
 #include "unified-cache.hpp"
 
 #include <cmath>
@@ -40,20 +47,21 @@
 #include <string>
 #include <vector>
 
+using prompt_rows_test::compare_rows;
+using prompt_rows_test::gpu_io;
+using prompt_rows_test::guard_rows;
+using prompt_rows_test::median_ms;
+using prompt_rows_test::require;
+using prompt_rows_test::timing_rows;
+
 namespace {
 
 constexpr int64_t cols = 6656;
-constexpr int64_t rows = 512;
+constexpr int64_t rows = q4_prompt_rows_max;  // rows of every input case
 constexpr size_t  n    = size_t(cols) * size_t(rows);
 
 constexpr float eps_post = 1e-8f;
 constexpr float eps_pre  = 1e-5f;
-
-void require(bool ok, const char * what) {
-    if (!ok) {
-        throw std::runtime_error(what);
-    }
-}
 
 struct xorshift {
     uint64_t s = 0x9E3779B97F4A7C15ull;
@@ -118,15 +126,17 @@ uint32_t bits_of(float v) {
     return b;
 }
 
-// The backend's own chain on the same inputs. The graph is built once; each case sets its inputs and reads r and
-// a (both outputs, so no later node reuses them).
+// The backend's own chain on the first `n_rows` rows of the same inputs. The graph is built once; each case sets
+// its inputs and reads r and a (both outputs, so no later node reuses them).
 struct reference_graph {
     ggml_context *        ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
     ggml_cgraph *         gf  = nullptr;
     ggml_tensor *         x = nullptr, *res = nullptr, *w_post = nullptr, *w_pre = nullptr, *r = nullptr, *a = nullptr;
+    size_t                values = 0;
 
-    reference_graph(ggml_backend_t backend, float e_post, float e_pre) {
+    reference_graph(ggml_backend_t backend, float e_post, float e_pre, int n_rows) :
+        values(size_t(cols) * size_t(n_rows)) {
         ggml_init_params params = {
             /*.mem_size   =*/ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 4096,
             /*.mem_buffer =*/nullptr,
@@ -134,8 +144,8 @@ struct reference_graph {
         };
         ctx = ggml_init(params);
         require(ctx != nullptr, "ggml_init failed");
-        x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cols, rows);
-        res    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cols, rows);
+        x      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cols, n_rows);
+        res    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cols, n_rows);
         w_post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cols, 1);
         w_pre  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cols, 1);
         ggml_set_name(x, "normprompt.ref.x");
@@ -165,23 +175,36 @@ struct reference_graph {
         ggml_free(ctx);
     }
 
-    // Returns r and a as the backend computes them.
-    void run(ggml_backend_t backend, const input_case & c, std::vector<float> & r_out, std::vector<float> & a_out) {
-        ggml_backend_tensor_set(x, c.x.data(), 0, n * sizeof(float));
-        ggml_backend_tensor_set(res, c.res.data(), 0, n * sizeof(float));
+    void set_inputs(const input_case & c) {
+        ggml_backend_tensor_set(x, c.x.data(), 0, values * sizeof(float));
+        ggml_backend_tensor_set(res, c.res.data(), 0, values * sizeof(float));
         ggml_backend_tensor_set(w_post, c.w_post.data(), 0, size_t(cols) * sizeof(float));
         ggml_backend_tensor_set(w_pre, c.w_pre.data(), 0, size_t(cols) * sizeof(float));
+    }
+
+    void compute(ggml_backend_t backend) {
         require(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "reference graph failed");
-        r_out.resize(n);
-        a_out.resize(n);
-        ggml_backend_tensor_get(r, r_out.data(), 0, n * sizeof(float));
-        ggml_backend_tensor_get(a, a_out.data(), 0, n * sizeof(float));
+    }
+
+    // Returns r and a as the backend computes them.
+    void run(ggml_backend_t backend, const input_case & c, std::vector<float> & r_out, std::vector<float> & a_out) {
+        set_inputs(c);
+        compute(backend);
+        r_out.resize(values);
+        a_out.resize(values);
+        ggml_backend_tensor_get(r, r_out.data(), 0, values * sizeof(float));
+        ggml_backend_tensor_get(a, a_out.data(), 0, values * sizeof(float));
     }
 };
 
 }  // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    const bool timing = argc == 2 && std::strcmp(argv[1], "--time") == 0;
+    if (argc > 1 && !timing) {
+        std::fprintf(stderr, "usage: %s [--time]\n", argv[0]);
+        return 1;
+    }
     try {
         // Before the backend starts: the reference runs the ordinary sites, never the fused one (bit 10).
         setenv("GGML_SYCL_FUSION_MASK", "0xFFFFFBFF", 1);
@@ -212,91 +235,117 @@ int main() {
         std::fprintf(stderr, "device %s, driver %s\n", q.get_device().get_info<sycl::info::device::name>().c_str(),
                      driver.c_str());
 
-        auto alloc_dev = [&](size_t bytes) -> ggml_sycl::mem_handle {
-            ggml_sycl::alloc_request req{};
-            req.queue                          = &q;
-            req.device                         = device;
-            req.size                           = bytes;
-            req.intent.role                    = ggml_sycl::alloc_role::COMPUTE;
-            req.intent.category                = ggml_sycl::runtime_category::COMPUTE;
-            req.intent.constraints.must_device = true;
-            ggml_sycl::mem_handle         h    = ggml_sycl::unified_allocate(req);
-            const ggml_sycl::resolved_ptr r    = h.resolve(device);
-            require(h.valid() && r.on_device && r.ptr != nullptr, "device compute allocation failed");
-            return h;
-        };
-        auto ptr_of = [&](const ggml_sycl::mem_handle & h) {
-            return h.resolve(device).ptr;
-        };
-        auto upload = [&](const ggml_sycl::mem_handle & dst, const void * src, size_t bytes) {
-            ggml_sycl::mem_handle src_h =
-                ggml_sycl_memcpy_handle_for_raw_ptr(src, -1, GGML_LAYOUT_AOS, false, false, bytes);
-            ggml_sycl::mem_copy_async(dst, src_h, bytes, q).wait_and_throw();
-        };
-        auto download = [&](void * dst, const ggml_sycl::mem_handle & src, size_t bytes) {
-            ggml_sycl::mem_handle dst_h =
-                ggml_sycl_memcpy_handle_for_raw_ptr(dst, -1, GGML_LAYOUT_AOS, false, false, bytes);
-            ggml_sycl::mem_copy_async(dst_h, src, bytes, q).wait_and_throw();
+        const gpu_io gpu{ q, device };
+        auto         ptr_of = [&](const ggml_sycl::mem_handle & h) {
+            return gpu.ptr(h);
         };
 
-        const size_t          mat_bytes = n * sizeof(float);
-        const size_t          row_bytes = size_t(cols) * sizeof(float);
-        ggml_sycl::mem_handle h_x = alloc_dev(mat_bytes), h_res = alloc_dev(mat_bytes), h_r = alloc_dev(mat_bytes),
-                              h_half = alloc_dev(n * sizeof(uint16_t)), h_wpo = alloc_dev(row_bytes),
-                              h_wpr = alloc_dev(row_bytes), h_a = alloc_dev(mat_bytes),
-                              h_ref_half = alloc_dev(n * sizeof(uint16_t));
+        // Every matrix buffer has guard rows behind the 512th, so a batch of any row count has some.
+        const size_t                all       = size_t(cols) * size_t(rows + guard_rows);
+        const size_t                mat_bytes = all * sizeof(float);
+        const size_t                row_bytes = size_t(cols) * sizeof(float);
+        const ggml_sycl::mem_handle h_x = gpu.alloc(mat_bytes), h_res = gpu.alloc(mat_bytes),
+                                    h_r = gpu.alloc(mat_bytes), h_half = gpu.alloc(all * sizeof(uint16_t)),
+                                    h_wpo = gpu.alloc(row_bytes), h_wpr = gpu.alloc(row_bytes),
+                                    h_a = gpu.alloc(mat_bytes), h_ref_half = gpu.alloc(all * sizeof(uint16_t));
 
         const auto cases  = make_cases();
         int        failed = 0;
 
-        reference_graph      ref(backend.get(), eps_post, eps_pre);
+        std::vector<std::unique_ptr<reference_graph>> refs;
+        for (const int n_rows : compare_rows) {
+            refs.push_back(std::make_unique<reference_graph>(backend.get(), eps_post, eps_pre, n_rows));
+        }
         // ggml_get_to_fp16_sycl wants the node that will consume the cast: its source 0 is the second norm.
-        const to_fp16_sycl_t cast = ggml_get_to_fp16_sycl(GGML_TYPE_F32, ref.a);
+        const to_fp16_sycl_t cast = ggml_get_to_fp16_sycl(GGML_TYPE_F32, refs.front()->a);
         require(cast != nullptr, "no F32 to F16 cast");
 
         struct reference_result {
             std::vector<float>    r, a;
             std::vector<uint16_t> half;
+            bool                  inside = true;  // guard rows unchanged (kernel runs)
         };
 
-        const auto reference_of = [&](const input_case & c) {
+        const auto reference_of = [&](reference_graph & ref, const input_case & c) {
             reference_result out;
             ref.run(backend.get(), c, out.r, out.a);
-            upload(h_a, out.a.data(), mat_bytes);
-            cast(ptr_of(h_a), static_cast<sycl::half *>(ptr_of(h_ref_half)), int64_t(n), &q);
+            gpu.upload(h_a, out.a.data(), ref.values * sizeof(float));
+            cast(ptr_of(h_a), static_cast<sycl::half *>(ptr_of(h_ref_half)), int64_t(ref.values), &q);
             q.wait_and_throw();
-            out.half.resize(n);
-            download(out.half.data(), h_ref_half, n * sizeof(uint16_t));
+            out.half.resize(ref.values);
+            gpu.download(out.half.data(), h_ref_half, ref.values * sizeof(uint16_t));
             return out;
         };
 
-        // Runs the kernel. `alias`: 0 r separate, 1 r over x, 2 r over res. Returns r and the half.
-        const auto fused_of = [&](const input_case & c, float e_post, float e_pre, int alias, reference_result & out) {
-            upload(h_x, c.x.data(), mat_bytes);
-            upload(h_res, c.res.data(), mat_bytes);
-            upload(h_wpo, c.w_post.data(), row_bytes);
-            upload(h_wpr, c.w_pre.data(), row_bytes);
-            const std::vector<uint8_t> poison(mat_bytes, 0xFF);  // unwritten F32 reads as NaN, unwritten half too
-            upload(h_r, poison.data(), mat_bytes);
-            upload(h_half, poison.data(), n * sizeof(uint16_t));
-            float * r_ptr = alias == 1 ? static_cast<float *>(ptr_of(h_x)) :
-                            alias == 2 ? static_cast<float *>(ptr_of(h_res)) :
-                                         static_cast<float *>(ptr_of(h_r));
+        // The inputs of the first `n_rows` rows, NaN behind them; unwritten F32 and half outputs read as NaN.
+        const auto load_inputs = [&](const input_case & c, int n_rows) {
+            const size_t               live = size_t(cols) * size_t(n_rows) * sizeof(float);
+            const std::vector<uint8_t> poison(mat_bytes, 0xFF);
+            gpu.upload(h_x, poison.data(), mat_bytes);
+            gpu.upload(h_res, poison.data(), mat_bytes);
+            gpu.upload(h_x, c.x.data(), live);
+            gpu.upload(h_res, c.res.data(), live);
+            gpu.upload(h_wpo, c.w_post.data(), row_bytes);
+            gpu.upload(h_wpr, c.w_pre.data(), row_bytes);
+            gpu.upload(h_r, poison.data(), mat_bytes);
+            gpu.upload(h_half, poison.data(), all * sizeof(uint16_t));
+        };
+
+        const auto run_kernel = [&](float e_post, float e_pre, float * r_ptr, int n_rows) {
             ggml_sycl_norm_prompt(q, static_cast<const float *>(ptr_of(h_x)), static_cast<const float *>(ptr_of(h_wpo)),
                                   static_cast<const float *>(ptr_of(h_res)), static_cast<const float *>(ptr_of(h_wpr)),
-                                  r_ptr, static_cast<sycl::half *>(ptr_of(h_half)), e_post, e_pre)
+                                  r_ptr, static_cast<sycl::half *>(ptr_of(h_half)), e_post, e_pre, n_rows)
                 .wait_and_throw();
-            out.r.resize(n);
-            out.half.resize(n);
-            ggml_sycl::mem_handle & rh = alias == 1 ? h_x : alias == 2 ? h_res : h_r;
-            download(out.r.data(), rh, mat_bytes);
-            download(out.half.data(), h_half, n * sizeof(uint16_t));
         };
+
+        // Runs the kernel. `alias`: 0 r separate, 1 r over x, 2 r over res. Returns r and the half.
+        const auto fused_of = [&](const input_case & c, float e_post, float e_pre, int alias, int n_rows,
+                                  reference_result & out) {
+            load_inputs(c, n_rows);
+            const ggml_sycl::mem_handle & rh = alias == 1 ? h_x : alias == 2 ? h_res : h_r;
+            run_kernel(e_post, e_pre, static_cast<float *>(ptr_of(rh)), n_rows);
+            const size_t          live = size_t(cols) * size_t(n_rows);
+            std::vector<float>    r(all);
+            std::vector<uint16_t> half(all);
+            gpu.download(r.data(), rh, mat_bytes);
+            gpu.download(half.data(), h_half, all * sizeof(uint16_t));
+            out.inside = true;
+            for (size_t i = live; i < all; ++i) {
+                if (bits_of(r[i]) != 0xFFFFFFFFu || half[i] != 0xFFFF) {
+                    std::fprintf(stderr, "  OUT OF BOUNDS rows %d: element %zu past the last row was written\n", n_rows,
+                                 i - live);
+                    out.inside = false;
+                    break;
+                }
+            }
+            out.r.assign(r.begin(), r.begin() + static_cast<std::ptrdiff_t>(live));
+            out.half.assign(half.begin(), half.begin() + static_cast<std::ptrdiff_t>(live));
+        };
+
+        if (timing) {
+            std::printf("ms per chain, median of 7\n%6s  %10s %10s\n", "rows", "fused", "ordinary");
+            for (const int n_rows : timing_rows) {
+                const input_case & c = cases.front();
+                reference_graph    ref(backend.get(), eps_post, eps_pre, n_rows);
+                ref.set_inputs(c);
+                load_inputs(c, n_rows);
+                const double fused =
+                    median_ms([&]() { run_kernel(eps_post, eps_pre, static_cast<float *>(ptr_of(h_r)), n_rows); });
+                const double ordinary = median_ms([&]() {
+                    ref.compute(backend.get());
+                    cast(ptr_of(h_a), static_cast<sycl::half *>(ptr_of(h_ref_half)), int64_t(ref.values), &q);
+                    q.wait_and_throw();
+                });
+                std::printf("%6d  %10.2f %10.2f\n", n_rows, fused, ordinary);
+                std::fflush(stdout);
+            }
+            return 0;
+        }
 
         const auto count_differ = [&](const char * label, const reference_result & got, const reference_result & want,
                                       size_t & r_differ, size_t & h_differ) {
             r_differ = h_differ = 0;
-            for (size_t i = 0; i < n; ++i) {
+            for (size_t i = 0; i < want.r.size(); ++i) {
                 if (bits_of(got.r[i]) != bits_of(want.r[i])) {
                     if (r_differ == 0) {
                         std::fprintf(stderr,
@@ -320,37 +369,40 @@ int main() {
         };
 
         for (size_t ci = 0; ci < cases.size(); ++ci) {
-            const input_case &     c        = cases[ci];
-            const reference_result want     = reference_of(c);
+            const input_case & c        = cases[ci];
             // In place twice: only on two cases, the unit scale one and the residual-dominated one.
-            const bool             in_place = c.name == "random unit scale" || c.name == "residual dominates";
-            for (int alias = 0; alias < (in_place ? 3 : 1); ++alias) {
-                reference_result got;
-                fused_of(c, eps_post, eps_pre, alias, got);
-                size_t r_differ = 0, h_differ = 0;
-                count_differ(c.name.c_str(), got, want, r_differ, h_differ);
-                std::fprintf(stderr, "case %-24s %-12s r_differ=%zu half_differ=%zu\n", c.name.c_str(),
-                             alias == 0 ? "separate r" :
-                             alias == 1 ? "r over x" :
-                                          "r over res",
-                             r_differ, h_differ);
-                if (r_differ || h_differ) {
-                    ++failed;
+            const bool         in_place = c.name == "random unit scale" || c.name == "residual dominates";
+            for (size_t ri = 0; ri < refs.size(); ++ri) {
+                const int              n_rows = compare_rows[ri];
+                const reference_result want   = reference_of(*refs[ri], c);
+                for (int alias = 0; alias < (in_place ? 3 : 1); ++alias) {
+                    reference_result got;
+                    fused_of(c, eps_post, eps_pre, alias, n_rows, got);
+                    size_t r_differ = 0, h_differ = 0;
+                    count_differ(c.name.c_str(), got, want, r_differ, h_differ);
+                    std::fprintf(stderr, "case %-24s rows %3d %-12s r_differ=%zu half_differ=%zu\n", c.name.c_str(),
+                                 n_rows,
+                                 alias == 0 ? "separate r" :
+                                 alias == 1 ? "r over x" :
+                                              "r over res",
+                                 r_differ, h_differ);
+                    if (r_differ || h_differ || !got.inside) {
+                        ++failed;
+                    }
                 }
-            }
 
-            // Negative controls: the same kernel with the epsilons swapped must NOT match.
-            if (c.name == "random unit scale" || c.name == "tiny x") {
-                const reference_result want_c = c.name == "tiny x" ? want : want;
-                reference_result       got;
-                fused_of(c, eps_pre, eps_post, 0, got);
-                size_t r_differ = 0, h_differ = 0;
-                count_differ("control", got, want_c, r_differ, h_differ);
-                std::fprintf(stderr, "control %-22s epsilons swapped: r_differ=%zu half_differ=%zu (must be > 0)\n",
-                             c.name.c_str(), r_differ, h_differ);
-                if (r_differ == 0 || (c.name == "random unit scale" && h_differ == 0)) {
-                    std::fprintf(stderr, "  FAIL: the comparison cannot tell a wrong epsilon from the right one\n");
-                    ++failed;
+                // Negative controls, at 512 rows: the same kernel with the epsilons swapped must NOT match.
+                if (n_rows == rows && (c.name == "random unit scale" || c.name == "tiny x")) {
+                    reference_result got;
+                    fused_of(c, eps_pre, eps_post, 0, n_rows, got);
+                    size_t r_differ = 0, h_differ = 0;
+                    count_differ("control", got, want, r_differ, h_differ);
+                    std::fprintf(stderr, "control %-22s epsilons swapped: r_differ=%zu half_differ=%zu (must be > 0)\n",
+                                 c.name.c_str(), r_differ, h_differ);
+                    if (r_differ == 0 || (c.name == "random unit scale" && h_differ == 0)) {
+                        std::fprintf(stderr, "  FAIL: the comparison cannot tell a wrong epsilon from the right one\n");
+                        ++failed;
+                    }
                 }
             }
         }
@@ -359,7 +411,9 @@ int main() {
             std::fprintf(stderr, "FAIL: %d checks failed (driver %s)\n", failed, driver.c_str());
             return 1;
         }
-        std::fprintf(stderr, "PASS: fused norm equals the backend's chain in bits on %zu inputs, controls differ\n",
+        std::fprintf(stderr,
+                     "PASS: fused norm equals the backend's chain in bits on %zu inputs at every row count, controls "
+                     "differ\n",
                      cases.size());
         return 0;
     } catch (const std::exception & e) {  // a sycl::exception is a std::exception: a device failure is a failure

@@ -523,6 +523,25 @@ size_t zone_dense_src1_planned_bytes_per_token(bool   f16_drawable,
 // holds. Pure.
 bool zone_dequant_f16_planned_when_unsupplied(bool pp_scratch_type_enabled, bool pair_eligible);
 
+// The facts that decide whether the oneDNN WoQ int8 arm of ggml_sycl_op_mul_mat_sycl serves a dense Q8_0 weight. A
+// served weight's stored int8 plane is bound as it is, so no f16 copy of it is made and none is planned or counted;
+// its activations are still converted to f16. The load planner, the graph-entry walk and the dispatch arm ask this one
+// question (ggml_sycl_q8_0_woq_decline fills in the build and env facts), each with the layout it has: the planner the
+// one it plans, the walk and the dispatch the one that is loaded.
+struct zone_q8_0_woq_facts {
+    bool    build_has_arm     = false;  // the build compiles the arm (oneDNN and GGML_SYCL_F16)
+    bool    soa_route_enabled = false;  // GGML_SYCL_Q8_ONEDNN_SOA
+    bool    woq_enabled       = false;  // GGML_SYCL_ONEDNN_WOQ_Q8
+    bool    layout_soa        = false;  // the weight's plane is the SOA one
+    bool    is_expert         = false;  // an expert stack, which MUL_MAT_ID executes
+    int64_t k                 = 0;      // ne[0]
+    int64_t ne2               = 1;      // 0 or 1: 2-D
+    int64_t ne3               = 1;
+};
+
+// Null when the arm serves the weight, else the name of the fact that stops it.
+const char * zone_q8_0_woq_decline(const zone_q8_0_woq_facts & facts);
+
 // The four figures the oneDNN PP scratch's verdict on one device is computed from (zone_onednn_pp_scratch_supplies):
 // whether the device has an arena, the pair bound, and the planned pair's two halves, as
 // unified_cache_get_onednn_pp_pair_bound reads them from the zone the arena was built with. The planner reads them

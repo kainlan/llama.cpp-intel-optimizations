@@ -14889,7 +14889,6 @@ ggml_sycl_cache_id ggml_backend_sycl_get_tensor_cache_key(const ggml_tensor * te
     return id;
 }
 
-static bool ggml_sycl_layout_override_active(layout_mode & override_layout);
 static bool ggml_sycl_can_use_layout_for_kernel(const ggml_tensor * tensor, layout_mode layout, int device);
 
 // Tensor inventory storage for tiered memory placement
@@ -16430,9 +16429,10 @@ static size_t get_system_memory_bytes() {
 // its dispatch arm are compiled only with oneDNN and GGML_SYCL_F16; without them nothing ever draws the planned f16
 // buffers, so planning them would reserve RUNTIME bytes for nothing. Where it is true, whether a given model draws
 // them is the zone adapter's candidate set and the route at run time. The adapter claims four kinds of dense weight,
-// listed under "Who the dense f16 dequant plan covers" in docs/backend/sycl-memory-design.md: Q8_0; Q4_0 and MXFP4
-// when the oneDNN PP scratch will not supply them; the quantized types no MMQ, coalesced or unified kernel serves;
-// and the MMQ types dense_pp_route_prefers_f16_dequant_arm lists.
+// listed under "Who the dense f16 dequant plan covers" in docs/backend/sycl-memory-design.md: Q8_0 (activations; the
+// weight copy unless the WoQ int8 arm serves the weight, ggml_sycl_q8_0_woq_decline); Q4_0 and MXFP4 when the oneDNN
+// PP scratch will not supply them; the quantized types no MMQ, coalesced or unified kernel serves; and the MMQ types
+// dense_pp_route_prefers_f16_dequant_arm lists.
 // ONE source for that condition: the planning site reads the constexpr below, and the f16 walk and both acquisitions
 // of the planned f16 buffers in the dispatch arm (ggml_sycl_op_mul_mat_sycl) are compiled under the same macro, so
 // they cannot drift apart. (The arm itself is also gated at run time by use_fp16, which is GGML_SYCL_F16.)
@@ -17039,8 +17039,8 @@ static void populate_inventory_globals(ggml_backend_sycl_context * ctx, const gg
     const char *                          unplanned =
         owned ? " -- sizing overflowed, nothing planned" : " -- no staged load owns it, nothing planned";
     // The dense f16 dequant buffers (src0 and src1 copies) are planned the same way, from the inventory maxima the
-    // adapter marked (dense Q8_0 weights, and Q4_0 / MXFP4 weights the oneDNN PP scratch will not supply), in the same
-    // RUNTIME zone (ggml_sycl_plan_load_dense_scratch). The weights the scratch is planned to supply are kept as pair
+    // adapter marked (dense Q8_0 activations, and the weight copy where the WoQ int8 arm does not serve; Q4_0 / MXFP4
+    // weights the oneDNN PP scratch will not supply), in the RUNTIME zone. The weights it is planned to supply are pair
     // figures: the runtime-context transaction counts them at a context's n_ubatch where the zone refuses their pair.
     {
         const uint32_t                        dense_n_ubatch = ggml_sycl::placement_load_n_ubatch(inventory->n_ubatch);
@@ -21399,8 +21399,8 @@ static void ggml_sycl_optional_layouts_retired() {
 //
 // All three buffers are held from the first plan, by one rule: a buffer short of its plan holds the whole plan.
 // Q8: a decode graph of any quantized dense model draws from it. f16: the plan exists only where something can draw
-// it. The load-time plan is zero for a build without the oneDNN f16 arm and for a model with no dense Q8_0 weight
-// (ggml_sycl_dequant_f16_scratch_drawable and the zone adapter), and where it is not zero the f16 arm is reachable:
+// it. The load-time plan is zero for a build without the oneDNN f16 arm and for a model with no weight the zone adapter
+// claims (ggml_sycl_dequant_f16_scratch_drawable and the adapter), and where it is not zero the f16 arm is reachable:
 // the oneDNN PP route supplies its own copies from the ONEDNN zone only for a batch at or above its floor, a smaller
 // batch (a short prompt, the last chunk of a long one) and GGML_SYCL_ONEDNN_PP=0 go through the dequant arm, and so
 // does a node the unified kernel declines at run time. The hold, the fit check and the ring's pending RUNTIME demand
@@ -22395,7 +22395,11 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     if (!ggml_sycl_check_nonfa_attn_scratch(ctx->device, n_ctx, next_kv_info.n_ubatch, next_plan.planner_n_head_all_max,
                                             flash_attn_enabled,
                                             /*allow_replan=*/!probe_mode, probe_mode, &hold_query)) {
-        return refuse("non-FA attention scratch exceeds the device's outside-arena headroom");
+        // With flash attention on, the check asks only the dense scratch hold's spill, so the reason must not name the
+        // non-FA path. With it off, the two demands are judged as one sum.
+        return refuse(flash_attn_enabled ?
+                          "the planned dense scratch's worst-case spill exceeds the device's outside-arena headroom" :
+                          "non-FA attention scratch exceeds the device's outside-arena headroom");
     }
     if (!ggml_sycl_check_onednn_graph_scratch(ctx->device, next_plan, flash_attn_enabled, probe_mode, hold_query)) {
         return refuse("oneDNN Graph attention scratch exceeds the ONEDNN zone and the device's outside-arena headroom");
@@ -39596,7 +39600,7 @@ void * ggml_sycl_get_data_ptr_slow(const ggml_tensor * tensor, int device) {
                 view_ctx = nullptr;
             }
             if (view_ctx != nullptr) {
-                const auto *     base_alloc_info = ggml_sycl::alloc_registry::instance().lookup(base->data);
+                const auto       base_alloc_info = ggml_sycl::alloc_registry::instance().lookup_copy(base->data);
                 sycl::usm::alloc base_ptr_type   = ggml_sycl_get_alloc_type(base->data);
                 GGML_SYCL_DEBUG("ggml_sycl_get_data_ptr_slow: base=%s data=%p ptr_type=%d\n",
                                 base->name ? base->name : "(null)", base->data, (int) base_ptr_type);
@@ -39632,7 +39636,8 @@ void * ggml_sycl_get_data_ptr_slow(const ggml_tensor * tensor, int device) {
         // Fast check via alloc_registry before falling back to sycl::get_pointer_type.
         // Per-layer KV allocations may be in a different SYCL context, causing
         // get_pointer_type to return 'unknown'.  alloc_registry always knows.
-        const auto * alloc_info = ggml_sycl::alloc_registry::instance().lookup(tensor->data);
+        // A copy: another thread's free moves the registry's entries while this function still reads the result.
+        const auto alloc_info = ggml_sycl::alloc_registry::instance().lookup_copy(tensor->data);
         if (alloc_info && alloc_info->type == ggml_sycl::alloc_type::DEVICE && alloc_info->device_id == device) {
             ggml_sycl_data_ptr_cache_store(tensor, device, tensor->data, ggml_sycl_data_ptr_on_device(tensor->data));
             return tensor->data;
@@ -56178,13 +56183,14 @@ static void tiered_kv_buffer_free(ggml_backend_buffer_t buffer) {
         for (auto & la : ctx->layer_allocs) {
             ggml_sycl_fattn_xmx_unregister_packed_k_range(la.ptr, la.size);
         }
-        ctx->vmem_pool->destroy();
-        ctx->vmem_pool.reset();
-        // alloc_base was the vmem virtual address — already freed by vmem_pool.destroy()
+        // alloc_base is the vmem range's virtual address. Its registry entry goes before the range does: once destroy()
+        // returns, the driver can hand the same address to another thread.
         if (ctx->alloc_base) {
             ggml_sycl::alloc_registry::instance().unregister_alloc(ctx->alloc_base);
             ctx->alloc_base = nullptr;
         }
+        ctx->vmem_pool->destroy();
+        ctx->vmem_pool.reset();
         delete ctx;
         return;
     }
@@ -65200,8 +65206,9 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                 decline = "k_not_block_multiple";
             } else if (!q8_0_soa_ptr) {
                 decline = "soa_plane_not_resident";
-            } else if (!ggml_sycl_onednn_woq_q8_enabled()) {
-                decline = "woq_disabled";
+            } else {
+                // The question the planner and the graph-entry walk ask; the plane in hand is the SOA one.
+                decline = ggml_sycl_q8_0_woq_decline(src0->name, src0->ne, true);
             }
             if (!decline) {
                 const int64_t      blocks_per_row = ne00 / QK8_0;
@@ -82704,6 +82711,21 @@ static bool ggml_sycl_q8_0_onednn_soa_serves(const ggml_tensor * dst) {
 #endif
 }
 
+// Non-static and declared in common.hpp because the planner cannot see this TU's env gates.
+const char * ggml_sycl_q8_0_woq_decline(const char * name, const int64_t * ne, bool layout_soa) {
+    const auto                     role = ggml_sycl::expert_tensor_role_from_tensor_name(name);
+    ggml_sycl::zone_q8_0_woq_facts facts;
+    facts.build_has_arm     = GGML_SYCL_DEQUANT_F16_ARM != 0;
+    facts.soa_route_enabled = ggml_sycl_q8_0_onednn_soa_enabled();
+    facts.woq_enabled       = ggml_sycl_onednn_woq_q8_enabled();
+    facts.layout_soa        = layout_soa;
+    facts.is_expert         = role != ggml_sycl::expert_tensor_role::UNKNOWN;
+    facts.k                 = ne[0];
+    facts.ne2               = ne[2];
+    facts.ne3               = ne[3];
+    return ggml_sycl::zone_q8_0_woq_decline(facts);
+}
+
 static layout_mode ggml_sycl_mul_mat_kernel_layout(ggml_sycl_mul_mat_kernel kernel) {
     const auto * caps = ggml_sycl_mul_mat_kernel_get_caps(kernel);
     if (!caps) {
@@ -83405,7 +83427,7 @@ static bool ggml_sycl_select_mul_mat_layout(ggml_backend_sycl_context & ctx,
     return true;
 }
 
-static bool ggml_sycl_layout_override_active(layout_mode & override_layout) {
+bool ggml_sycl_layout_override_active(layout_mode & override_layout) {
 #if defined(GGML_SYCL_PRIVATE_TESTING)
     ggml_layout_mode override = GGML_LAYOUT_AOS;
     if (ggml_sycl::test_get_layout_override(&override)) {
@@ -120386,8 +120408,9 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Q4_K prompt projections at 512 rows on the G31 (q4-prompt.hpp). The kernels match the deterministic oneDNN
-// matmul in bits, so this site replaces the oneDNN call, not a fusion of other ops. Three groups:
+// Q4_K prompt projections at 64 to 512 rows (q4_prompt_rows_ok) on the G31 (q4-prompt.hpp). The site replaces the
+// oneDNN call, not a fusion of other ops. At 512 rows the exact kernels match the deterministic oneDNN matmul in
+// bits; at fewer rows some shapes differ from it by rounding (q4-prompt-split.hpp). Three groups:
 //   ffn   gate, up, SwiGLU, down (four nodes)           K 6656 -> N 19968, then K 19968 -> N 6656
 //   attn  Q, K, V and optionally the attention gate     K 6656 -> N 4096 / 256 / 256 / 4096
 //   out   O alone                                       K 4096 -> N 6656
@@ -120399,6 +120422,7 @@ enum ggml_sycl_q4_prompt_kind { GGML_SYCL_Q4_PROMPT_FFN, GGML_SYCL_Q4_PROMPT_ATT
 struct ggml_sycl_q4_prompt_group {
     ggml_sycl_q4_prompt_kind kind       = GGML_SYCL_Q4_PROMPT_FFN;
     int                      count      = 0;        // graph nodes the group consumes
+    int                      rows       = 0;        // batch rows of every matrix of the group
     int                      gate       = 0;        // ffn: which of the first two nodes is the gate
     to_fp16_sycl_t           cast       = nullptr;
     float *                  input      = nullptr;  // F32 activation, cast to `half`
@@ -120417,8 +120441,8 @@ struct ggml_sycl_q4_prompt_group {
     float *                  down_d = nullptr;
 };
 
-// GGML_SYCL_PP_FFN_INT8=1 swaps the FFN group's kernels for the 8-bit product. Read once. It changes tokens, so
-// only the value 1 turns it on; any other non-empty value other than 0 stays off and says so once.
+// The FFN group's kernels are the 8-bit product unless GGML_SYCL_PP_FFN_INT8=0 (the exact FP16 path). Read once.
+// Unset, empty and 1 are on; any other value is off and says so once: whoever sets it most likely wants it off.
 static bool ggml_sycl_q4_prompt_int8_enabled() {
     static const bool on = [] {
         const char * v = std::getenv("GGML_SYCL_PP_FFN_INT8");
@@ -120426,7 +120450,10 @@ static bool ggml_sycl_q4_prompt_int8_enabled() {
             case GGML_SYCL_Q4_INT8_SWITCH_ON:
                 return true;
             case GGML_SYCL_Q4_INT8_SWITCH_BAD:
-                GGML_LOG_WARN("[SYCL] GGML_SYCL_PP_FFN_INT8=%s is not 1: the 8-bit prompt FFN stays off\n", v);
+                GGML_LOG_WARN(
+                    "[SYCL] GGML_SYCL_PP_FFN_INT8=%s is not 0 or 1: the 8-bit prompt FFN is off "
+                    "(unset it or set 1 for the default)\n",
+                    v);
                 break;
             case GGML_SYCL_Q4_INT8_SWITCH_OFF:
                 break;
@@ -120436,22 +120463,23 @@ static bool ggml_sycl_q4_prompt_int8_enabled() {
     return on;
 }
 
-static bool ggml_sycl_q4_prompt_dense(const ggml_tensor * t, int width) {
-    return t && !t->view_src && t->type == GGML_TYPE_F32 && t->ne[0] == width && t->ne[1] == 512 &&
-           ggml_nrows(t) == 512 && ggml_is_contiguous(t);
+static bool ggml_sycl_q4_prompt_dense(const ggml_tensor * t, int width, int rows) {
+    return t && !t->view_src && t->type == GGML_TYPE_F32 && t->ne[0] == width && t->ne[1] == rows &&
+           ggml_nrows(t) == rows && ggml_is_contiguous(t);
 }
 
-// One MUL_MAT of the group: a Q4_K weight of rows x k read as `act`, a dense F32 result of `rows`.
+// One MUL_MAT of the group: a Q4_K weight of n_out x k read as `act`, a dense F32 result of rows x n_out.
 static bool ggml_sycl_q4_prompt_matmul_ok(const ggml_tensor * dst,
                                           const ggml_tensor * act,
                                           int                 k,
+                                          int                 n_out,
                                           int                 rows,
                                           const char *        name) {
     const auto * weight = dst->src[0];
-    return dst->op == GGML_OP_MUL_MAT && dst->src[1] == act && ggml_sycl_q4_prompt_dense(dst, rows) &&
+    return dst->op == GGML_OP_MUL_MAT && dst->src[1] == act && ggml_sycl_q4_prompt_dense(dst, n_out, rows) &&
            !ggml_sycl_mul_mat_has_scale(dst) && ggml_get_op_params_i32(dst, 0) == GGML_PREC_UNDEFINED && weight &&
-           weight->type == GGML_TYPE_Q4_K && weight->ne[0] == k && weight->ne[1] == rows &&
-           ggml_nrows(weight) == rows && std::strstr(weight->name, name);
+           weight->type == GGML_TYPE_Q4_K && weight->ne[0] == k && weight->ne[1] == n_out &&
+           ggml_nrows(weight) == n_out && std::strstr(weight->name, name);
 }
 
 // Whether the ordinary walk would run this Q4_K MUL_MAT through oneDNN at prompt batch, asked of the shared
@@ -120571,7 +120599,9 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
     auto *        a     = first->src[1];
     const bool    ffn   = first->ne[0] == 19968;
     constexpr int k     = 6656;
-    if ((!ffn && first->ne[0] != 4096) || !ggml_sycl_q4_prompt_dense(a, k) || !first->src[0] ||
+    // Every matrix of the group has the rows of the activation.
+    const int     rows  = a && q4_prompt_rows_ok(a->ne[1]) ? int(a->ne[1]) : 0;
+    if ((!ffn && first->ne[0] != 4096) || !rows || !ggml_sycl_q4_prompt_dense(a, k, rows) || !first->src[0] ||
         first->src[0]->type != GGML_TYPE_Q4_K) {
         return false;
     }
@@ -120604,7 +120634,7 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
         auto * mid = nodes[2];
         if (!ggml_can_fuse_subgraph(graph, index, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT },
                                     { index + 3 }) ||
-            !ggml_sycl_q4_prompt_dense(mid, 19968) || ggml_get_glu_op(mid) != GGML_GLU_OP_SWIGLU ||
+            !ggml_sycl_q4_prompt_dense(mid, 19968, rows) || ggml_get_glu_op(mid) != GGML_GLU_OP_SWIGLU ||
             ggml_get_op_params_i32(mid, 1)) {
             return decline("not a plain SwiGLU feed-forward block");
         }
@@ -120631,8 +120661,8 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
     for (int j = 0; j < matrices; ++j) {
         const bool down = ffn && j == 2;
         auto *     dst  = nodes[down ? 3 : j];
-        const int  rows = down ? 6656 : ffn ? 19968 : j == 0 || j == 3 ? 4096 : 256;
-        if (!ggml_sycl_q4_prompt_matmul_ok(dst, down ? nodes[2] : a, down ? 19968 : k, rows,
+        const int  n_out = down ? 6656 : ffn ? 19968 : j == 0 || j == 3 ? 4096 : 256;
+        if (!ggml_sycl_q4_prompt_matmul_ok(dst, down ? nodes[2] : a, down ? 19968 : k, n_out, rows,
                                            ffn ? ".ffn_" : ".attn_")) {
             return decline("projection shape, type or name does not match");
         }
@@ -120667,8 +120697,8 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
 
     // Source 1 holds the shared cast. Source 0 is either eight K/V leaves or the half input to down. Joint
     // reads and writes these concurrently.
-    const size_t half_bytes = size_t(512) * k * sizeof(sycl::half);
-    const size_t side_bytes = ffn ? size_t(512) * 19968 * sizeof(sycl::half) : ggml_sycl_q4_prompt_leaf_bytes;
+    const size_t half_bytes = size_t(rows) * k * sizeof(sycl::half);
+    const size_t side_bytes = ffn ? size_t(rows) * 19968 * sizeof(sycl::half) : ggml_sycl_q4_prompt_leaf_bytes;
     g.cast                  = norm_a ? nullptr : ggml_get_to_fp16_sycl(a->type, first);
     if (!norm_a && !g.cast) {
         return decline("no F32 to F16 cast");
@@ -120683,6 +120713,7 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
     if (ffn && ggml_sycl_q4_prompt_int8_enabled()) {
         // Every refusal is decided here, before the first submission; the exact group runs instead.
         ggml_sycl_q4_int8_facts facts;
+        facts.rows      = rows;
         facts.dead[0]   = { uint64_t(uintptr_t(out[0])), ggml_nbytes(nodes[0]) };
         facts.dead[1]   = { uint64_t(uintptr_t(out[1])), ggml_nbytes(nodes[1]) };
         facts.keep[0]   = { uint64_t(uintptr_t(out[2])), ggml_nbytes(nodes[3]) };
@@ -120698,15 +120729,16 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
             g.int8   = true;
             g.up_q   = reinterpret_cast<int8_t *>(uintptr_t(plan.up_act));
             g.up_d   = reinterpret_cast<float *>(uintptr_t(plan.up_act) +
-                                                 ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_up));
+                                                 ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_up, rows));
             g.down_q = reinterpret_cast<int8_t *>(uintptr_t(plan.down_act));
             g.down_d = reinterpret_cast<float *>(uintptr_t(plan.down_act) +
-                                                 ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_down));
+                                                 ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_down, rows));
         }
     }
 
     g.kind       = ffn ? GGML_SYCL_Q4_PROMPT_FFN : GGML_SYCL_Q4_PROMPT_ATTN;
     g.count      = count;
+    g.rows       = rows;
     g.gate       = gate;
     g.input      = input;
     g.half_ready = norm_a != nullptr;
@@ -120726,15 +120758,17 @@ static bool ggml_sycl_q4_prompt_plan_out(ggml_backend_sycl_context & ctx,
     auto * node = graph->nodes[index];
     auto * a    = node->src[1];
     auto * w    = node->src[0];
-    if (!w || w->type != GGML_TYPE_Q4_K || !std::strstr(w->name, ".attn_output.") ||
-        !ggml_sycl_q4_prompt_dense(a, 4096) || !ggml_sycl_q4_prompt_dense(node, 6656)) {
+    const int rows = a && q4_prompt_rows_ok(a->ne[1]) ? int(a->ne[1]) : 0;
+    if (!w || w->type != GGML_TYPE_Q4_K || !std::strstr(w->name, ".attn_output.") || !rows ||
+        !ggml_sycl_q4_prompt_dense(a, 4096, rows) || !ggml_sycl_q4_prompt_dense(node, 6656, rows)) {
         return false;
     }
     const auto decline = [&](const char * reason) {
         why = reason;
         return false;
     };
-    if (!ggml_sycl_q4_prompt_device_ok(ctx) || !ggml_sycl_q4_prompt_matmul_ok(node, a, 4096, 6656, ".attn_output.")) {
+    if (!ggml_sycl_q4_prompt_device_ok(ctx) ||
+        !ggml_sycl_q4_prompt_matmul_ok(node, a, 4096, 6656, rows, ".attn_output.")) {
         return decline("not a G31 in-order queue with deterministic oneDNN, or the matmul does not match");
     }
     if (!ggml_sycl_q4_prompt_onednn_route(node, ctx.device, why)) {
@@ -120771,7 +120805,7 @@ static bool ggml_sycl_q4_prompt_plan_out(ggml_backend_sycl_context & ctx,
         return decline("the output aliases an operand");
     }
     g.cast                  = ggml_get_to_fp16_sycl(a->type, node);
-    const size_t half_bytes = size_t(512) * 4096 * sizeof(sycl::half);
+    const size_t half_bytes = size_t(rows) * 4096 * sizeof(sycl::half);
     if (!g.cast) {
         return decline("no F32 to F16 cast");
     }
@@ -120783,6 +120817,7 @@ static bool ggml_sycl_q4_prompt_plan_out(ggml_backend_sycl_context & ctx,
     }
     g.kind  = GGML_SYCL_Q4_PROMPT_OUT;
     g.count = 1;
+    g.rows  = rows;
     g.input = input;
     return true;
 }
@@ -120800,7 +120835,9 @@ static void ggml_sycl_q4_prompt_note(const char * path, const char * name) {
         if (n == 1) {
             GGML_LOG_WARN("Q4_K prompt projections: %s path active (first at %s)\n", path, name);
             if (i == 5) {
-                GGML_LOG_WARN("prompt FFN is approximate (GGML_SYCL_PP_FFN_INT8=1: 8-bit weights and activations)\n");
+                GGML_LOG_INFO(
+                    "prompt FFN runs in 8-bit weights and activations; GGML_SYCL_PP_FFN_INT8=0 selects the "
+                    "exact FP16 path\n");
             }
         }
         if (ggml_sycl_graph_diag_enabled()) {
@@ -120820,34 +120857,36 @@ static sycl::event ggml_sycl_q4_prompt_run(ggml_backend_sycl_context & ctx,
     constexpr int k     = 6656;
     split_merge_drain();
     if (!g.half_ready) {
-        g.cast(g.input, g.half, g.kind == GGML_SYCL_Q4_PROMPT_OUT ? 512 * 4096 : 512 * k, q);
+        g.cast(g.input, g.half, g.rows * (g.kind == GGML_SYCL_Q4_PROMPT_OUT ? 4096 : k), q);
     }
     sycl::event done;
     if (g.kind == GGML_SYCL_Q4_PROMPT_FFN && g.int8) {
         // quantise the half activation, gate and up with SwiGLU into the half side buffer, quantise that, down.
         // The in-order queue serialises the four kernels; the activations sit in the dead gate and up outputs.
-        ggml_sycl_q4_int8_quantize(*q, g.half, ggml_sycl_q4_int8_k_up, g.up_q, g.up_d);
-        ggml_sycl_q4_int8_joint(*q, g.w[g.gate], g.w[1 - g.gate], g.up_q, g.up_d, static_cast<sycl::half *>(g.side));
+        ggml_sycl_q4_int8_quantize(*q, g.half, ggml_sycl_q4_int8_k_up, g.up_q, g.up_d, g.rows);
+        ggml_sycl_q4_int8_joint(*q, g.w[g.gate], g.w[1 - g.gate], g.up_q, g.up_d, static_cast<sycl::half *>(g.side),
+                                g.rows);
         ggml_sycl_q4_int8_quantize(*q, static_cast<const sycl::half *>(g.side), ggml_sycl_q4_int8_k_down, g.down_q,
-                                   g.down_d);
-        done = ggml_sycl_q4_int8_down(*q, g.w[2], g.down_q, g.down_d, g.out[2]);
+                                   g.down_d, g.rows);
+        done = ggml_sycl_q4_int8_down(*q, g.w[2], g.down_q, g.down_d, g.out[2], g.rows);
         ggml_sycl_q4_prompt_note("ffn_int8", nodes[0]->name);
     } else if (g.kind == GGML_SYCL_Q4_PROMPT_FFN) {
-        ggml_sycl_q4_prompt_joint(*q, g.w[g.gate], g.w[1 - g.gate], g.half, g.out[g.gate], g.out[1 - g.gate], g.side);
-        done = ggml_sycl_q4_prompt_project(*q, g.w[2], g.side, g.out[2], 19968, 6656);
+        ggml_sycl_q4_prompt_joint(*q, g.w[g.gate], g.w[1 - g.gate], g.half, g.out[g.gate], g.out[1 - g.gate], g.side,
+                                  g.rows);
+        done = ggml_sycl_q4_prompt_project(*q, g.w[2], g.side, g.out[2], 19968, 6656, g.rows);
         ggml_sycl_q4_prompt_note("ffn", nodes[0]->name);
     } else if (g.kind == GGML_SYCL_Q4_PROMPT_ATTN) {
         for (int j = 0; j < g.count; ++j) {
             if (j == 1 || j == 2) {
-                done = ggml_sycl_q4_prompt_project_kv(*q, g.w[j], g.half, g.side, g.out[j]);
+                done = ggml_sycl_q4_prompt_project_kv(*q, g.w[j], g.half, g.side, g.out[j], g.rows);
                 ggml_sycl_q4_prompt_note("kv", nodes[j]->name);
             } else {
-                done = ggml_sycl_q4_prompt_project_hint(*q, g.w[j], g.half, g.out[j]);
+                done = ggml_sycl_q4_prompt_project_hint(*q, g.w[j], g.half, g.out[j], g.rows);
                 ggml_sycl_q4_prompt_note(j == 0 ? "q" : "gate", nodes[j]->name);
             }
         }
     } else {
-        done = ggml_sycl_q4_prompt_project(*q, g.w[0], g.half, g.out[0], 4096, 6656);
+        done = ggml_sycl_q4_prompt_project(*q, g.w[0], g.half, g.out[0], 4096, 6656, g.rows);
         ggml_sycl_q4_prompt_note("out", nodes[0]->name);
     }
     ggml_sycl::retain_handles_until_event(std::move(g.bindings.owners), done);
@@ -120922,8 +120961,8 @@ static ggml_sycl_norm_tensor ggml_sycl_norm_describe(const ggml_tensor * t, cons
 }
 
 // Returns the nodes consumed (the five of the chain and the group's), or 0 with nothing submitted. A node that
-// is not a 6656 x 512 F32 RMS_NORM is not this site's business and is left silently. The caller has already
-// decided that the walk is eager, single-device and unobserved.
+// is not an F32 RMS_NORM of 6656 columns and a row count the path takes is not this site's business and is left
+// silently. The caller has already decided that the walk is eager, single-device and unobserved.
 static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                     ctx,
                                      ggml_cgraph *                                   graph,
                                      int                                             index,
@@ -120931,9 +120970,10 @@ static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                
     constexpr int chain = 5;
     auto **       n     = graph->nodes + index;
     if (n[0]->op != GGML_OP_RMS_NORM || n[0]->type != GGML_TYPE_F32 || n[0]->ne[0] != ggml_sycl_norm_cols ||
-        n[0]->ne[1] != ggml_sycl_norm_rows) {
+        !q4_prompt_rows_ok(n[0]->ne[1])) {
         return 0;
     }
+    const int          rows    = int(n[0]->ne[1]);
     const char * const name    = n[0]->name;
     const auto         decline = [&](ggml_sycl_norm_decline why, const char * detail) {
         ggml_sycl_norm_prompt_decline(why, detail, name);
@@ -120987,6 +121027,7 @@ static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                
     }
 
     ggml_sycl_norm_facts f;
+    f.rows  = rows;
     f.chain = true;
     for (int j = 0; j < chain; ++j) {
         f.uses[j]   = ggml_node_get_use_count(graph, index + j);
@@ -121032,9 +121073,9 @@ static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                
     f.eps_post                = ggml_get_op_params_f32(n[0], 0);
     f.eps_pre                 = ggml_get_op_params_f32(n[3], 0);
     f.half_lo                 = uint64_t(uintptr_t(g.half));
-    f.half_bytes              = uint64_t(ggml_sycl_norm_cols) * ggml_sycl_norm_rows * sizeof(sycl::half);
+    f.half_bytes              = uint64_t(ggml_sycl_norm_cols) * rows * sizeof(sycl::half);
     f.side_lo                 = uint64_t(uintptr_t(g.side));
-    f.side_bytes              = g.kind == GGML_SYCL_Q4_PROMPT_FFN ? size_t(512) * 19968 * sizeof(sycl::half) :
+    f.side_bytes              = g.kind == GGML_SYCL_Q4_PROMPT_FFN ? size_t(g.rows) * 19968 * sizeof(sycl::half) :
                                                                     ggml_sycl_q4_prompt_leaf_bytes;
 
     const auto plan = ggml_sycl_norm_decide(f);
@@ -121063,7 +121104,7 @@ static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                
     split_merge_drain();
     // The kernel's own event is not kept: the queue is in order, so the group's last event covers it, and the
     // norm bindings are released with that one.
-    ggml_sycl_norm_prompt(*q, xp, wpo, rp, wpr, out, g.half, plan.eps_post, plan.eps_pre);
+    ggml_sycl_norm_prompt(*q, xp, wpo, rp, wpr, out, g.half, plan.eps_post, plan.eps_pre, plan.rows);
     const sycl::event done = ggml_sycl_q4_prompt_run(ctx, graph, index + chain, g);
     ggml_sycl::retain_handles_until_event(std::move(nb.owners), done);
     ggml_sycl_norm_prompt_note(name);
@@ -121692,7 +121733,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     //   bit6 MUL + ADD                         (2-way, ggml_sycl_op_mul_add_fused)
     //   bit7 FFN/GLU (gate+up+SwiGLU)          (only live when GGML_SYCL_FFN_FUSION=1 anyway)
     //   bit8 adjacent decode projections in a recorded graph
-    //   bit9 512-row Q4_K prompt projections (q4-prompt.hpp) in an eager graph
+    //   bit9 Q4_K prompt projections of 64 to 512 rows (q4-prompt.hpp) in an eager graph
     //   bit10 fused post norm, residual, pre norm and half cast ahead of those projections (norm-prompt.hpp);
     //         needs bits 9, 1 and 4 on too, the sites whose kernels the chain reproduces
     static const unsigned fusion_site_mask = [] {
@@ -122156,13 +122197,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 }
             }
 #ifdef GGML_SYCL_GRAPH
-            // Bit 9: the 512-row Q4_K prompt projections (ggml_sycl_q4_prompt_try). Bit 10: the fused post norm,
-            // residual, pre norm and half cast that feeds them (ggml_sycl_norm_prompt_try), tried first because
-            // it consumes the projections' own cast. Eager, single-device and unobserved only: a recorded
-            // graph, an offload or split, a NaN check, a trace or any profiler leaves the nodes to the
-            // ordinary path.
+            // Bit 9: the Q4_K prompt projections (ggml_sycl_q4_prompt_try), q4_prompt_rows_floor to 512 rows.
+            // Bit 10: the fused post norm, residual, pre norm and half cast that feeds them
+            // (ggml_sycl_norm_prompt_try), tried first because it consumes the projections' own cast. Eager,
+            // single-device and unobserved only: a recorded graph, an offload or split, a NaN check, a trace
+            // or any profiler leaves the nodes to the ordinary path.
             const auto prompt_walk_ok = [&](ggml_op op, unsigned bit) {
-                return node->op == op && node->ne[1] == 512 && fusion_site_on(bit) && !cpu_offload_active &&
+                return node->op == op && q4_prompt_rows_ok(node->ne[1]) && fusion_site_on(bit) && !cpu_offload_active &&
                        !host_compute_enabled && !dense_run.ranges_active() && !sycl_ctx->graph_recording_dispatch &&
                        !ggml_sycl_graph_recording_this_thread() && !g_sycl_tp_config.enabled &&
                        !g_sycl_tp_config.is_multiprocess && ggml_sycl_info().total_gpu_count == 1 &&
@@ -128918,7 +128959,8 @@ static bool ggml_sycl_mmq_src1_ensure_for_graph(ggml_backend_sycl_context & ctx,
 // the shape of the plan figure; each target is max(plan, demand) so a buffer is never smaller than the planner
 // said once a node that uses it appears (the one exception is a zone that cannot hold even the plan when only the
 // BF16 route below draws the buffer: the route declines). The f16 arm only runs on a device that holds every row of
-// the weight (row_diff == ne01), so a row-split device that holds a slice is not counted. Decode (one src1 row) is
+// the weight (row_diff == ne01), so a row-split device that holds a slice is not counted. A Q8_0 node the WoQ int8 arm
+// serves adds its activations and no weight copy (ggml_sycl_q8_0_woq_serves_node). Decode (one src1 row) is
 // skipped before the router is asked, which keeps the walk off the token-generation hot path. The router is asked
 // inside a quiet scope: it would otherwise repeat, once per node per graph, the "kernel not eligible" WARNs that the
 // dispatch itself logs for the same node.
@@ -128931,6 +128973,41 @@ static bool ggml_sycl_mmq_src1_ensure_for_graph(ggml_backend_sycl_context & ctx,
 // the native tiled kernel computes the op), the f16 arm has none. So a route demand the RUNTIME zone cannot hold
 // caps the buffer at max(plan, f16 demand) and the route declines, loudly; the graph is refused only for an f16
 // demand (zone_walk_ensure_dense_buffer).
+#    if GGML_SYCL_DEQUANT_F16_ARM
+// Whether the oneDNN WoQ int8 arm of ggml_sycl_op_mul_mat_sycl serves this Q8_0 node on device `d`, asked the way the
+// arm asks: the loaded layout, the shared rule, a oneDNN primitive for exactly this shape and its scratchpad. The
+// primitive is the cached one the dispatch then takes, so the ask builds it once per shape and submits no work. The
+// scratchpad is the context's own, which the dispatch asks for next; one of 0 bytes, as every matmul measured on
+// Battlemage has, allocates nothing.
+static bool ggml_sycl_q8_0_woq_serves_node(ggml_backend_sycl_context & ctx, const ggml_tensor * node, int d) {
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+    if (src0->view_src && ggml_nbytes(src0) != ggml_nbytes(src0->view_src)) {
+        return false;  // the arm owns no SOA plane for part of a weight (ggml_sycl_own_soa_plane)
+    }
+    if (ggml_sycl_q8_0_dense_planned_layout(ggml_sycl_resolve(src0, ctx.device)) != GGML_LAYOUT_SOA ||
+        ggml_sycl_q8_0_woq_decline(src0->name, src0->ne, true) != nullptr) {
+        return false;
+    }
+    const int64_t ldc = d == ctx.device ? node->ne[0] : src0->ne[1];
+    try {
+        const queue_ptr                      q    = ctx.stream(d, 0);
+        const DnnlGemmWrapper::woq_q8_0_plan plan = DnnlGemmWrapper::woq_q8_0_prepare(
+            ctx, static_cast<int>(src1->ne[1]), static_cast<int>(src0->ne[1]), static_cast<int>(src1->ne[0]), q, ldc);
+        // Not asked through ggml_sycl_scratchpad_declined: its test seam counts the dispatch's calls.
+        return plan.ready &&
+               (plan.prim.scratchpad_size == 0 ||
+                ctx.get_scratchpad_mem(plan.prim.scratchpad_md, ctx.engine_dnnl(q), q).get(true) != nullptr);
+    } catch (const ggml_sycl_fallback_error &) {
+        throw;  // ends the graph at graph_compute's handler, as it would at the dispatch
+    } catch (const std::exception & e) {
+        GGML_LOG_WARN("[DEQUANT-F16] device %d: oneDNN WoQ-Q8 prepare for %s threw, counting its f16 copy: %s\n", d,
+                      src0->name, e.what());
+        return false;
+    }
+}
+#    endif
+
 static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph) {
 #    if GGML_SYCL_DNNL
     struct device_demand_t {
@@ -129059,7 +129136,10 @@ static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & c
             if (row_high - row_low != src0->ne[1]) {
                 continue;
             }
-            if (src0_bytes > demand[d].src0_bytes) {
+            // A weight the WoQ int8 arm serves gets no f16 copy, only its activations do.
+            const bool woq_serves = legacy_draws && !unified_draws && src0->type == GGML_TYPE_Q8_0 &&
+                                    ggml_sycl_q8_0_woq_serves_node(ctx, node, d);
+            if (!woq_serves && src0_bytes > demand[d].src0_bytes) {
                 demand[d].src0_bytes = src0_bytes;
                 demand[d].node       = node;
             }

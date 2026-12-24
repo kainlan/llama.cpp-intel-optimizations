@@ -2,7 +2,16 @@
 
 #include "llama-kv-cache.h"
 
+#include <algorithm>
 #include <vector>
+
+// Cells of the SWA cache (per stream): the windows that must stay live plus one micro-batch, never more than the base
+// cache holds. Padded to 256 for performance (https://github.com/ggml-org/llama.cpp/issues/17037).
+// Every SWA cache is sized here, and the SYCL auto micro-batch trial asks it how wide a micro-batch that cache holds.
+static inline uint32_t llama_kv_cache_iswa_size_swa(
+        uint32_t size_base, uint32_t n_swa, uint32_t n_seq_max, bool unified, uint32_t n_ubatch) {
+    return GGML_PAD(std::min(size_base, n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+}
 
 //
 // llama_kv_cache_iswa
