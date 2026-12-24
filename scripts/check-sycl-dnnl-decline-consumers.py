@@ -146,7 +146,7 @@ MAIN_PINS = (
     ("if (b_a == 0) { return false; } throw ggml_sycl_fallback_error(\"dnnl_decline_after_write:dnnl_gemm\");", 1),
     # the MXFP4 PP and the unified PP sites fall to their kernels
     ("DnnlGemmWrapper::to_dt<float>(), ctx.stream())) { used_onednn = false; break; }", 2),
-    ("DnnlGemmWrapper::to_dt<float>(), ctx.stream()) .has_value(); if (used_onednn_fp16) { unified_dispatched = true; }", 1),
+    ("DnnlGemmWrapper::to_dt<float>(), ctx.stream(), -1, detail) .has_value(); if (used_onednn_fp16) { unified_dispatched = true; }", 1),
     # the MoE batched arm: a declined group stops the loop and takes the stage-failure path the catch takes
     ("if (!group_event) { gemm_declined = true; break; }", 1),
     ('if (gemm_declined) { return gemm_stage_failed("oneDNN scratchpad declined"); }', 1),
@@ -721,8 +721,8 @@ def gemm_mutants(files, edit):
             ("an MXFP4 PP decline does not leave the loop", "DnnlGemmWrapper::to_dt<float>(), ctx.stream())) { used_onednn = false; break; }",
              "DnnlGemmWrapper::to_dt<float>(), ctx.stream())) { used_onednn = false; }"),
             ("the unified PP marks the op dispatched after a decline",
-             "DnnlGemmWrapper::to_dt<float>(), ctx.stream()) .has_value(); if (used_onednn_fp16) { unified_dispatched = true; }",
-             "DnnlGemmWrapper::to_dt<float>(), ctx.stream()) .has_value(); unified_dispatched = true;"),
+             "DnnlGemmWrapper::to_dt<float>(), ctx.stream(), -1, detail) .has_value(); if (used_onednn_fp16) { unified_dispatched = true; }",
+             "DnnlGemmWrapper::to_dt<float>(), ctx.stream(), -1, detail) .has_value(); unified_dispatched = true;"),
             ("the MoE group loop goes on after a decline", "if (!group_event) { gemm_declined = true; break; }",
              "if (!group_event) { gemm_declined = true; }"),
             ("the MoE decline is not a failure", 'if (gemm_declined) { return gemm_stage_failed("oneDNN scratchpad declined"); }',
