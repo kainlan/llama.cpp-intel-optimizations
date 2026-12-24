@@ -55642,13 +55642,14 @@ static void tiered_kv_buffer_free(ggml_backend_buffer_t buffer) {
         for (auto & la : ctx->layer_allocs) {
             ggml_sycl_fattn_xmx_unregister_packed_k_range(la.ptr, la.size);
         }
-        ctx->vmem_pool->destroy();
-        ctx->vmem_pool.reset();
-        // alloc_base was the vmem virtual address — already freed by vmem_pool.destroy()
+        // alloc_base is the vmem range's virtual address. Its registry entry goes before the range does: once destroy()
+        // returns, the driver can hand the same address to another thread.
         if (ctx->alloc_base) {
             ggml_sycl::alloc_registry::instance().unregister_alloc(ctx->alloc_base);
             ctx->alloc_base = nullptr;
         }
+        ctx->vmem_pool->destroy();
+        ctx->vmem_pool.reset();
         delete ctx;
         return;
     }

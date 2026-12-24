@@ -9561,6 +9561,22 @@ if (BUILD_TESTING AND NOT GGML_BACKEND_DL)
             TIMEOUT 30)
     endif()
 
+    # Raw USM handed back to the driver leaves the allocation registry with it (llama.cpp-otcb). The real free
+    # functions run on opencl:cpu, so no GPU, model or unified cache is touched; pinned there so an unpinned ctest
+    # never enumerates the iGPU. SKIP_RETURN_CODE 77 is a host without that device.
+    add_executable(test-sycl-raw-free-unregisters
+        tests/test-raw-free-unregisters.cpp)
+    target_link_libraries(test-sycl-raw-free-unregisters PRIVATE
+        ggml-sycl-private-fixtures)
+    set_target_properties(test-sycl-raw-free-unregisters PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME test-sycl-raw-free-unregisters COMMAND test-sycl-raw-free-unregisters)
+    set_tests_properties(test-sycl-raw-free-unregisters PROPERTIES
+        LABELS "sycl;allocator;owner;host;hostonly"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 60)
+
     # The host WEIGHT zone is exact bytes plus named terms. Arm 1 sizes a synthetic Q2_K-shaped inventory through the
     # real planner under a mocked device table; arm 2, the census, constructs the unified cache and allocates through
     # it, so the binary is registered like the tier tests above: cache and gpu-serial, serial, selector pinned, and a

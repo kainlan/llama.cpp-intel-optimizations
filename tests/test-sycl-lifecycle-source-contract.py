@@ -1538,7 +1538,8 @@ checks = {
     and "tracked = arena_non_weight_used_locked(d)" in cache_cpp
     and "Validation is observational: never create a cache" in cache_cpp,
     "cache exit path makes no device lookup": not _shutdown_path_lookup_failures(cache_cpp, cache_hpp, device_pool_hpp),
-    "explicit arena shutdown releases registered chunks": "alloc_registry::instance().unregister_alloc(c.ptr);" in cache_cpp
+    "explicit arena shutdown releases registered chunks":
+        "alloc_registry::instance().release_registered(c.ptr, [&] {" in cache_cpp
     and "sycl::free(c.ptr, arena_queue_->get_context())" in cache_cpp
     and "pre-destroy queue drain failed" in cache_cpp
     and "logical unload retained device memory" in

@@ -22272,11 +22272,12 @@ static bool unified_free_record(runtime_alloc_record & rec) {
                 // rec.queue may dangle by now; only the keepalive copy is safe.
                 for (const auto & seg : rec.owned_segments) {
                     if (rec.queue_keepalive.has_value() && seg.ptr != nullptr) {
-                        sycl::free(seg.ptr, *rec.queue_keepalive);
+                        alloc_registry::instance().release_registered(
+                            seg.ptr, [&] { sycl::free(seg.ptr, *rec.queue_keepalive); });
                     } else if (seg.ptr != nullptr && rec.handle.device >= 0 &&
                                rec.handle.device < GGML_SYCL_MAX_DEVICES) {
                         auto & q = ggml_sycl_get_device(rec.handle.device).default_queue();
-                        sycl::free(seg.ptr, q);
+                        alloc_registry::instance().release_registered(seg.ptr, [&] { sycl::free(seg.ptr, q); });
                     }
                 }
             }
@@ -22309,13 +22310,14 @@ static bool unified_free_record(runtime_alloc_record & rec) {
 #if defined(GGML_SYCL_PRIVATE_TESTING)
             g_test_free_branch_sycl_free.fetch_add(1, std::memory_order_acq_rel);
 #endif
-            sycl::free(rec.handle.ptr, *rec.queue_keepalive);
+            alloc_registry::instance().release_registered(rec.handle.ptr,
+                                                          [&] { sycl::free(rec.handle.ptr, *rec.queue_keepalive); });
         } else if (rec.handle.ptr != nullptr && rec.handle.device >= 0 && rec.handle.device < GGML_SYCL_MAX_DEVICES) {
 #if defined(GGML_SYCL_PRIVATE_TESTING)
             g_test_free_branch_sycl_free.fetch_add(1, std::memory_order_acq_rel);
 #endif
             auto & q = ggml_sycl_get_device(rec.handle.device).default_queue();
-            sycl::free(rec.handle.ptr, q);
+            alloc_registry::instance().release_registered(rec.handle.ptr, [&] { sycl::free(rec.handle.ptr, q); });
         }
     } catch (const sycl::exception & e) {
         GGML_LOG_ERROR("[UNIFIED-ALLOC] free failed ptr=%p size=%zu dev=%d tier=%s: %s\n", rec.handle.ptr,
@@ -22332,6 +22334,25 @@ static bool unified_free_record(runtime_alloc_record & rec) {
     }
     return ok;
 }
+
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+bool unified_cache_test_free_raw_record(void *                      ptr,
+                                        size_t                      size,
+                                        const sycl::queue &         queue,
+                                        const std::vector<void *> & segments) {
+    runtime_alloc_record rec{};
+    rec.handle.ptr      = ptr;
+    rec.handle.size     = size;
+    rec.handle.tier     = alloc_tier::DEVICE_VRAM;
+    rec.queue_keepalive = queue;
+    for (void * segment : segments) {
+        buffer_segment seg{};
+        seg.ptr = segment;
+        rec.owned_segments.push_back(seg);
+    }
+    return unified_free_record(rec);
+}
+#endif
 
 [[maybe_unused]] static void runtime_reset_reclaimed_note_locked(const runtime_alloc_record & rec) {
     if (rec.handle.alloc_id == 0) {
@@ -27635,8 +27656,7 @@ bool unified_cache_raw_free_device(void * ptr, const sycl::queue & queue) {
         return true;
     }
     try {
-        sycl::free(ptr, queue);
-        alloc_registry::instance().unregister_alloc(ptr);
+        alloc_registry::instance().release_registered(ptr, [&] { sycl::free(ptr, queue); });
         return true;
     } catch (...) {
         return false;
@@ -33873,7 +33893,14 @@ bool unified_cache::arena_destroy() {
             GGML_LOG_ERROR("[VRAM-ARENA] deterministic test free failure for chunk %p\n", c.ptr);
         } else {
             try {
-                sycl::free(c.ptr, arena_queue_->get_context());
+                alloc_registry::instance().release_registered(c.ptr, [&] {
+                    if (alloc_registry::instance().lookup(c.ptr) != nullptr) {
+                        GGML_LOG_ERROR(
+                            "[VRAM-ARENA] arena chunk remained registered after unregister: chunk %zu, device %d\n", ci,
+                            dev_id);
+                    }
+                    sycl::free(c.ptr, arena_queue_->get_context());
+                });
                 freed = true;
             } catch (const sycl::exception & e) {
                 GGML_LOG_ERROR("[VRAM-ARENA] free of chunk %p (%.1f MB) failed: %s\n", c.ptr,
@@ -33894,11 +33921,6 @@ bool unified_cache::arena_destroy() {
             continue;
         }
         // The chunk is freed, so a broken invariant below is reported, not aborted on: the teardown goes on.
-        alloc_registry::instance().unregister_alloc(c.ptr);
-        if (alloc_registry::instance().lookup(c.ptr) != nullptr) {
-            GGML_LOG_ERROR("[VRAM-ARENA] arena chunk remained registered after unregister: chunk %zu, device %d\n", ci,
-                           dev_id);
-        }
         const size_t live_before = g_live_arena_chunks.fetch_sub(1, std::memory_order_acq_rel);
         if (live_before == 0) {
             GGML_LOG_ERROR("[VRAM-ARENA] the live arena chunk count underflowed freeing chunk %zu on device %d\n", ci,
