@@ -989,6 +989,7 @@ struct edge_opts {
     bool idx_cpu =
         false;  // the indexer, its top-k and its mask on the CPU, where the pooled keys are: no keys up, no mask down
     bool kv_dev = false;  // the caches live in device memory (a device-KV layer): every cache op runs on the device
+    bool room   = false;  // a decode step in the decode room: no op and no list is pinned to the host
 };
 
 struct edge_census {
@@ -1035,7 +1036,10 @@ static edge_census run_edge_census(const edge_opts & mode, int count, int count_
 
     auto build = [&](ggml_context * ctx, ggml_cgraph * graph, int n_pools, std::vector<ggml_tensor *> & before_nodes) {
         auto pin = [&](ggml_tensor * t, ggml_backend_t b) {
-            ggml_backend_sched_set_tensor_backend(sched.get(), t, b);
+            // in the room the scheduler places what the plain layer pins to the host, from the buffers alone
+            if (!(mode.room && b == host)) {
+                ggml_backend_sched_set_tensor_backend(sched.get(), t, b);
+            }
             return t;
         };
         // device: the block input and the weights. host: the caches and the index lists the host computes
@@ -1234,6 +1238,29 @@ static void check_edge_census_device_kv() {
     }
 }
 
+// A decode step in the decode room: the indexer rows, K and V are one device layer's memory, so the layer has no copy
+// and the graph one split. The same graph with the caches left in host memory must show copies, or the count is blind.
+static void check_edge_census_room() {
+    for (int count : { 1, 129, 512 }) {
+        edge_opts room;
+        room.room       = true;
+        room.kv_dev     = true;
+        edge_opts stale = room;
+        stale.kv_dev    = false;
+        const auto a    = run_edge_census(room, count, 512);
+        const auto b    = run_edge_census(stale, count, 512);
+        std::fprintf(stderr, "census room count=%d inputs=%zu bytes=%zu splits=%d replans=%d, host caches inputs=%zu\n",
+                     count, a.inputs, a.bytes, a.splits, a.replans, b.inputs);
+        for (const auto & name : a.names) {
+            std::fprintf(stderr, "census room copy: %s\n", name.c_str());
+        }
+        GGML_ASSERT(a.inputs == 0);
+        GGML_ASSERT(a.splits == 1);
+        GGML_ASSERT(a.replans == 0);
+        GGML_ASSERT(b.inputs > 0);
+    }
+}
+
 int main() {
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         for (int count : { 1, 7, 130 }) {
@@ -1244,6 +1271,7 @@ int main() {
     check_kpool_reduce_graph();
     check_edge_census();
     check_edge_census_device_kv();
+    check_edge_census_room();
     check_split(true, false);
     check_split(false, true);
     check_split(true, true);

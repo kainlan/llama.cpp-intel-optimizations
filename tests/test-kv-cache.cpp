@@ -1,9 +1,17 @@
+#include "../ggml/src/ggml-backend-impl.h"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "llama-batch.h"
+#include "llama-io.h"
 #include "llama-kv-cache.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-memory-recurrent.h"
 #include "llama-model.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -19,6 +27,714 @@ static void init_model(llama_model & model, uint32_t n_layer) {
     model.hparams.n_head_kv_arr.fill(1);
     std::iota(model.hparams.kv_source_impl.begin(), model.hparams.kv_source_impl.end(), 0);
     model.layers.resize(n_layer);
+}
+
+//
+// The decode room (llama_kv_room): a memory with a room and a twin without one take the same operations, and every
+// way to see the bytes agrees. A CPU buffer type stands for the room.
+//
+
+static constexpr uint32_t ROOM_KV_SIZE = 512;
+static constexpr uint32_t ROOM_CELLS   = 256;  // the padded KV length of a short sequence
+static constexpr uint32_t ROOM_N_LAYER = 2;
+static constexpr uint32_t ROOM_POOLED  = 4;    // indexer_head_size: the pooled key at the end of an indexer row
+
+struct room_io_write : llama_io_write_i {
+    std::vector<uint8_t> data;
+
+    void write(const void * src, size_t size) override {
+        const uint8_t * p = (const uint8_t *) src;
+        data.insert(data.end(), p, p + size);
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        const size_t at = data.size();
+        data.resize(at + size);
+        ggml_backend_tensor_get(tensor, data.data() + at, offset, size);
+    }
+
+    size_t n_bytes() override { return data.size(); }
+};
+
+struct room_io_read : llama_io_read_i {
+    const std::vector<uint8_t> & data;
+    size_t                       at = 0;
+
+    explicit room_io_read(const std::vector<uint8_t> & data) : data(data) {}
+
+    void read(void * dst, size_t size) override {
+        GGML_ASSERT(at + size <= data.size());
+        memcpy(dst, data.data() + at, size);
+        at += size;
+    }
+
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        GGML_ASSERT(at + size <= data.size());
+        ggml_backend_tensor_set(tensor, data.data() + at, offset, size);
+        at += size;
+    }
+
+    size_t n_bytes() override { return at; }
+};
+
+// tokens of one sequence at consecutive positions
+struct room_ubatch {
+    std::vector<llama_token>    token;
+    std::vector<llama_pos>      pos;
+    std::vector<int32_t>        n_seq_id;
+    std::vector<llama_seq_id *> seq_id;
+    std::vector<int32_t>        seq_idx;
+    std::vector<int8_t>         output;
+    llama_seq_id                seq;
+
+    llama_ubatch ubatch = {};
+
+    room_ubatch(llama_seq_id seq, llama_pos p0, uint32_t n) :
+        token(n, 1),
+        pos(n),
+        n_seq_id(n, 1),
+        seq_id(n, nullptr),
+        seq_idx(LLAMA_MAX_SEQ, -1),
+        output(n, 1),
+        seq(seq) {
+        std::iota(pos.begin(), pos.end(), p0);
+        std::fill(seq_id.begin(), seq_id.end(), &this->seq);
+        seq_idx[seq] = 0;
+
+        ubatch.b_equal_seqs = true;
+        ubatch.n_tokens     = n;
+        ubatch.n_seq_tokens = n;
+        ubatch.n_seqs       = 1;
+        ubatch.n_seqs_unq   = 1;
+        ubatch.n_pos        = 1;
+        ubatch.token        = token.data();
+        ubatch.pos          = pos.data();
+        ubatch.n_seq_id     = n_seq_id.data();
+        ubatch.seq_id       = seq_id.data();
+        ubatch.seq_id_unq   = &this->seq;
+        ubatch.seq_idx      = seq_idx.data();
+        ubatch.output       = output.data();
+    }
+};
+
+static std::unique_ptr<llama_memory_hybrid_idx> room_memory(const llama_model & model, bool with_room) {
+    const llama_memory_hybrid::layer_filter_cb all = [](int32_t) {
+        return true;
+    };
+    const llama_memory_hybrid::layer_filter_cb none = [](int32_t) {
+        return false;
+    };
+
+    auto mem = std::make_unique<llama_memory_hybrid_idx>(model, false, GGML_TYPE_F16, GGML_TYPE_F16, false,
+                                                         ROOM_KV_SIZE, 0, LLAMA_SWA_TYPE_NONE, GGML_TYPE_F16,
+                                                         GGML_TYPE_F16, 2, 2, 0, false, false, true, all, none, all);
+    if (with_room) {
+        GGML_ASSERT(mem->room_create(ggml_backend_cpu_buffer_type(), ROOM_CELLS));
+    }
+    return mem;
+}
+
+// bytes that name what wrote them
+static std::vector<uint8_t> room_pattern(uint32_t salt, uint32_t il, uint32_t kind, uint32_t cell, size_t size) {
+    std::vector<uint8_t> res(size);
+    for (size_t i = 0; i < size; ++i) {
+        res[i] = (uint8_t) (salt * 31 + il * 7 + kind * 13 + cell * 3 + i + 1);
+    }
+    return res;
+}
+
+static ggml_tensor * room_storage(ggml_tensor * t) {
+    if (t->view_src) {
+        GGML_ASSERT(t->view_offs == 0);
+        return t->view_src;
+    }
+    return t;
+}
+
+// the K and V a graph of the current form names: attention K, attention V and indexer K of each layer
+static std::vector<ggml_tensor *> room_graph_tensors(ggml_context *                 ctx,
+                                                     const llama_kv_cache_context * attn,
+                                                     const llama_kv_cache_context * idx) {
+    std::vector<ggml_tensor *> res;
+    for (uint32_t il = 0; il < ROOM_N_LAYER; ++il) {
+        res.push_back(room_storage(attn->get_k(ctx, il)));
+        res.push_back(room_storage(attn->get_v(ctx, il)));
+        res.push_back(room_storage(idx->get_k(ctx, il)));
+    }
+    return res;
+}
+
+struct room_step_res {
+    bool                       ok   = false;
+    llama_kv_form              form = LLAMA_KV_FORM_HOST;
+    std::vector<ggml_tensor *> graph;  // what the step's graph names, valid while ctx lives
+    ggml_context_ptr           ctx;
+};
+
+// One ubatch through the memory as its graph would see it: apply, then each token's rows and the pooled keys go into
+// the tensors of the form. With `write` off the graph never ran.
+static room_step_res room_step(llama_memory_hybrid_idx & mem,
+                               llama_seq_id              seq,
+                               llama_pos                 p0,
+                               uint32_t                  n,
+                               uint32_t                  salt,
+                               bool                      write = true) {
+    room_ubatch ub(seq, p0, n);
+
+    mem.get_mem_recr()->prepare({ ub.ubatch });
+    const auto sinfos = mem.get_mem_attn()->prepare({ ub.ubatch });
+    GGML_ASSERT(!sinfos.empty());
+
+    llama_memory_hybrid_idx_context mctx(&mem, sinfos, sinfos, { ub.ubatch });
+
+    room_step_res res;
+    res.ok = mctx.apply();
+    if (!res.ok) {
+        return res;
+    }
+    res.form = mctx.get_kv_form();
+
+    const llama_kv_cache_context * attn = mctx.get_attn();
+    const llama_kv_cache_context * idx  = mctx.get_idx();
+
+    ggml_context_ptr ctx_inp(ggml_init({ 16 * ggml_tensor_overhead(), nullptr, true }));
+
+    const uint32_t kpool  = mem.get_kpool();
+    const uint32_t n_pool = mctx.get_n_kpool();
+    const uint32_t n_new  = mctx.get_n_kpool_new();
+
+    ggml_tensor *           k_idxs        = ggml_new_tensor_1d(ctx_inp.get(), GGML_TYPE_I64, n);
+    ggml_tensor *           pool_cells    = ggml_new_tensor_1d(ctx_inp.get(), GGML_TYPE_I32, n_pool);
+    ggml_tensor *           pool_idxs     = ggml_new_tensor_2d(ctx_inp.get(), GGML_TYPE_I32, kpool, n_pool);
+    ggml_tensor *           pool_mask     = ggml_new_tensor_2d(ctx_inp.get(), GGML_TYPE_F16, n_pool, n);
+    ggml_tensor *           tail_idxs     = ggml_new_tensor_2d(ctx_inp.get(), GGML_TYPE_I32, kpool - 1, n);
+    ggml_tensor *           new_pool_idxs = ggml_new_tensor_2d(ctx_inp.get(), GGML_TYPE_I32, kpool, n_new);
+    ggml_tensor *           new_pool_rep  = ggml_new_tensor_1d(ctx_inp.get(), GGML_TYPE_I64, n_new);
+    ggml_backend_buffer_ptr buf(
+        ggml_backend_alloc_ctx_tensors_from_buft(ctx_inp.get(), ggml_backend_cpu_buffer_type()));
+
+    attn->set_input_k_idxs(k_idxs, &ub.ubatch);
+    mctx.set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep, &ub.ubatch);
+
+    res.ctx.reset(ggml_init({ 32 * ggml_tensor_overhead(), nullptr, true }));
+    res.graph = room_graph_tensors(res.ctx.get(), attn, idx);
+
+    if (write) {
+        const int64_t * cells = (const int64_t *) k_idxs->data;
+        const int64_t * reps  = (const int64_t *) new_pool_rep->data;
+
+        for (uint32_t il = 0; il < ROOM_N_LAYER; ++il) {
+            for (uint32_t kind = 0; kind < 3; ++kind) {
+                ggml_tensor * t = res.graph[3 * il + kind];
+
+                const size_t row = ggml_row_size(t->type, t->ne[0]);
+
+                for (uint32_t i = 0; i < n; ++i) {
+                    const uint32_t cell = (uint32_t) cells[i];
+                    const auto     data = room_pattern(salt, il, kind, cell, row);
+                    ggml_backend_tensor_set(t, data.data(), cell * t->nb[1], row);
+                }
+            }
+
+            // the pooled key of each re-pooled block, in the tail of the indexer row of its representative cell
+            ggml_tensor * t      = res.graph[3 * il + 2];
+            const size_t  pooled = ggml_row_size(t->type, ROOM_POOLED);
+            for (uint32_t i = 0; i < n_new; ++i) {
+                const uint32_t cell = (uint32_t) reps[i];
+                const auto     data = room_pattern(salt + 101, il, 3, cell, pooled);
+                ggml_backend_tensor_set(t, data.data(), cell * t->nb[1] + ggml_row_size(t->type, t->ne[0]) - pooled,
+                                        pooled);
+            }
+        }
+    }
+
+    return res;
+}
+
+static void room_expect(bool ok, const char * what, const char * name) {
+    if (!ok) {
+        fprintf(stderr, "decode room, %s: %s\n", name, what);
+        GGML_ABORT("decode room");
+    }
+}
+
+static std::vector<uint8_t> room_state(const llama_memory_hybrid_idx & mem) {
+    room_io_write io;
+    mem.state_write(io);
+    return io.data;
+}
+
+struct room_pair {
+    const char * name;
+
+    std::unique_ptr<llama_memory_hybrid_idx> dev;   // with a room
+    std::unique_ptr<llama_memory_hybrid_idx> host;  // without
+
+    uint32_t  salt     = 0;
+    llama_pos next[2]  = { 0, 0 };
+    bool      may_fail = false;  // apply() may fail for the memory with the room
+    uint32_t  n_failed = 0;      // the times it did
+
+    room_pair(const llama_model & model, const char * name) :
+        name(name),
+        dev(room_memory(model, true)),
+        host(room_memory(model, false)) {}
+
+    // the same ubatch through both; then the tensors the two graphs name hold the same rows in every used cell
+    llama_kv_form step(uint32_t n = 1, llama_seq_id seq = 0, bool write = true) {
+        ++salt;
+        const room_step_res d = room_step(*dev, seq, next[seq], n, salt, write);
+        // a graph that the memory with the room could not build did not run in the twin either
+        const room_step_res h = room_step(*host, seq, next[seq], n, salt, write && d.ok);
+        room_expect((d.ok || may_fail) && h.ok, "apply() failed", name);
+        room_expect(h.form == LLAMA_KV_FORM_HOST, "a memory without a room left the host form", name);
+        // as llama_context does after a failed step
+        if (!d.ok) {
+            ++n_failed;
+            seq_rm(seq, next[seq], -1);
+            return LLAMA_KV_FORM_HOST;
+        }
+        next[seq] += n;
+
+        const int64_t used = host->get_mem_attn()->get_cells(seq).used_max_p1();
+        for (size_t t = 0; t < d.graph.size(); ++t) {
+            const size_t         row = ggml_row_size(d.graph[t]->type, d.graph[t]->ne[0]);
+            std::vector<uint8_t> a(row);
+            std::vector<uint8_t> b(row);
+            for (int64_t cell = 0; cell < std::min(used, d.graph[t]->ne[1]); ++cell) {
+                ggml_backend_tensor_get(d.graph[t], a.data(), cell * d.graph[t]->nb[1], row);
+                ggml_backend_tensor_get(h.graph[t], b.data(), cell * h.graph[t]->nb[1], row);
+                if (a != b) {
+                    fprintf(stderr, "tensor %s, cell %d, token %u\n", d.graph[t]->name, (int) cell, salt);
+                    room_expect(false, "the graph of the step reads other bytes than the host twin", name);
+                }
+            }
+        }
+
+        return d.form;
+    }
+
+    // what a state save sees, which first copies back what only the room holds
+    void check_state() const {
+        room_expect(room_state(*dev) == room_state(*host), "the saved state differs from the host twin's", name);
+    }
+
+    void seq_rm(llama_seq_id seq, llama_pos p0, llama_pos p1) {
+        room_expect(dev->seq_rm(seq, p0, p1) == host->seq_rm(seq, p0, p1), "seq_rm differs", name);
+    }
+};
+
+// copies like the room's own, failing once `budget` copies are spent
+static llama_kv_room::copy_t room_copy_limited(const int * budget, int * used) {
+    return [budget, used](const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
+        if (*used >= *budget) {
+            return false;
+        }
+        ++*used;
+        std::vector<uint8_t> tmp(size);
+        ggml_backend_tensor_get(src, tmp.data(), offset, size);
+        ggml_backend_tensor_set(dst, tmp.data(), offset, size);
+        return true;
+    };
+}
+
+// the CPU buffer type, with room for `room_buffers_left` buffers
+static int room_buffers_left = 0;
+
+static ggml_backend_buffer_t room_alloc_limited(ggml_backend_buffer_type_t, size_t size) {
+    if (room_buffers_left <= 0) {
+        return nullptr;
+    }
+    --room_buffers_left;
+
+    return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+}
+
+static void test_decode_room() {
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
+    init_model(*model, ROOM_N_LAYER);
+    model->hparams.indexer_head_size = ROOM_POOLED;
+    model->hparams.indexer_kpool     = 2;
+    model->hparams.indexer_kpool_row = 2;
+
+    // a prompt in host form, decode steps in the room, the state save reads what the room wrote
+    {
+        room_pair m(*model, "write in the room, save the state");
+        room_expect(m.step(5) == LLAMA_KV_FORM_HOST, "a prompt ubatch is not host form", m.name);
+        for (int i = 0; i < 6; ++i) {
+            room_expect(m.step() == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", m.name);
+        }
+        m.check_state();
+        // the records are cleared by the copies, the next steps are still complete
+        for (int i = 0; i < 3; ++i) {
+            m.step();
+        }
+        m.check_state();
+    }
+
+    // a state read writes host bytes the room must pick up
+    {
+        room_pair m(*model, "state read");
+        m.step(5);
+        const std::vector<uint8_t> saved = room_state(*m.host);
+        const llama_pos            end   = m.next[0];
+        for (int i = 0; i < 4; ++i) {
+            m.step();
+        }
+        for (llama_memory_hybrid_idx * mem : { m.dev.get(), m.host.get() }) {
+            room_io_read io(saved);
+            mem->state_read(io);
+        }
+        m.next[0] = end;
+        room_expect(m.step() == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", m.name);
+        m.check_state();
+    }
+
+    // a sequence state read writes host cells of which the room holds newer bytes: the full read above clears the
+    // cache first, which records every cell, so only this one needs the record of the read itself
+    {
+        room_pair m(*model, "sequence state read");
+        m.step(3, 0);
+        m.step(2, 1);
+        m.step(1, 0);
+        room_io_write saved;
+        m.host->state_write(saved, 0, 0);
+        const llama_pos end = m.next[0];
+        // other bytes go into the cells the sequence held, in the room
+        m.seq_rm(0, 0, -1);
+        m.next[0] = 0;
+        for (int i = 0; i < 4; ++i) {
+            room_expect(m.step(1, 0) == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", m.name);
+        }
+        for (llama_memory_hybrid_idx * mem : { m.dev.get(), m.host.get() }) {
+            room_io_read io(saved.data);
+            mem->state_read(io, 0, 0);
+        }
+        m.next[0] = end;
+        room_expect(m.step(1, 0) == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", m.name);
+        m.check_state();
+    }
+
+    // clear zeroes the host bytes, the room must not keep the old ones
+    {
+        room_pair m(*model, "clear");
+        m.step(9);
+        m.step();
+        m.step();
+        m.dev->clear(true);
+        m.host->clear(true);
+        m.next[0] = 0;
+        m.step(3);
+        m.step();
+        m.check_state();
+    }
+
+    // removed cells are refilled by later steps
+    {
+        room_pair m(*model, "seq_rm and refill");
+        m.step(8);
+        m.step();
+        m.step();
+        m.seq_rm(0, 4, -1);
+        m.next[0] = 4;
+        for (int i = 0; i < 5; ++i) {
+            m.step();
+        }
+        m.check_state();
+    }
+
+    // a removed middle range stales the pools above it: a step then writes the pooled key of a block whose
+    // representative cell is below the cells it appends
+    {
+        room_pair m(*model, "pooled row below the frontier");
+        m.step(10);
+        m.step();
+        m.check_state();
+        m.seq_rm(0, 2, 4);
+        room_expect(m.step() == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", m.name);
+        m.step();
+        m.check_state();
+    }
+
+    // a step that applied but never ran leaves the bytes as they were
+    {
+        room_pair m(*model, "failed step");
+        m.step(6);
+        m.step();
+        m.step(1, 0, false);
+        m.next[0] -= 1;
+        m.seq_rm(0, m.next[0], -1);
+        m.check_state();
+    }
+
+    // a copy that fails leaves the call repeatable: before the room is used, and before a host reader
+    {
+        room_pair m(*model, "failed copies");
+        int       budget = 1000000;
+        int       used   = 0;
+        m.dev->get_room()->set_copy(room_copy_limited(&budget, &used));
+
+        m.step(5);
+        // every point a move into the room can fail at, one copy later each time: the step falls back to the host
+        // tensors, and the failed move is repeated in full
+        int n_failed = 0;
+        for (;; ++n_failed) {
+            budget = used + n_failed;
+            if (m.step() == LLAMA_KV_FORM_ROOM) {
+                break;
+            }
+            room_expect(n_failed < 100, "no move into the room succeeds", m.name);
+        }
+        room_expect(n_failed > 1, "a move into the room with no copies to spend passed", m.name);
+        budget = 1000000;
+        m.step();
+        m.step();
+
+        // and every point a move back can fail at, for a host-form step: apply() fails and can be repeated
+        budget                     = used;
+        const room_step_res failed = room_step(*m.dev, 0, m.next[0] + 100, 2, m.salt, false);
+        room_expect(!failed.ok, "apply() passed although the room's cells could not be copied back", m.name);
+        budget                   = used + 1;
+        const room_step_res half = room_step(*m.dev, 0, m.next[0] + 200, 2, m.salt, false);
+        room_expect(!half.ok, "apply() passed after a part of the room's cells was copied back", m.name);
+        budget     = used;
+        bool threw = false;
+        try {
+            room_state(*m.dev);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        room_expect(threw, "a state save passed although the room's cells could not be copied back", m.name);
+        budget = 1000000;
+        m.seq_rm(0, m.next[0], -1);
+        m.check_state();
+    }
+
+    // a sequence state read and a state clear that cannot take the room's cells back change nothing
+    {
+        room_pair m(*model, "failed take back before a host write");
+        int       budget = INT_MAX;
+        int       used   = 0;
+        m.dev->get_room()->set_copy(room_copy_limited(&budget, &used));
+
+        m.step(3, 0);
+        m.step(2, 1);
+        room_io_write saved;
+        m.host->state_write(saved, 0, 0);
+        m.seq_rm(0, 0, -1);
+        m.next[0] = 0;
+        // one cell more than was saved, so a read that stops half way shows in the cells
+        for (int i = 0; i < 4; ++i) {
+            m.step();
+        }
+
+        budget     = used;
+        bool threw = false;
+        try {
+            room_io_read io(saved.data);
+            m.dev->state_read(io, 0, 0);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        room_expect(threw, "a sequence state read passed although the room's cells could not be copied back", m.name);
+        budget = INT_MAX;
+        m.check_state();
+        m.step();
+
+        budget = used;
+        threw  = false;
+        try {
+            m.dev->get_mem_attn()->state_clear(0);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        room_expect(threw, "a state clear passed although the room's cells could not be copied back", m.name);
+        budget = INT_MAX;
+        m.check_state();
+        m.step();
+        m.check_state();
+    }
+
+    // a clear that cannot take the room's cells back drops them: the memory works on while copies keep failing
+    {
+        room_pair m(*model, "clear with failing copies");
+        int       budget = INT_MAX;
+        int       used   = 0;
+        m.dev->get_room()->set_copy(room_copy_limited(&budget, &used));
+
+        m.step(5);
+        m.step();
+        budget = used;
+        m.dev->clear(true);
+        m.host->clear(true);
+        m.next[0] = 0;
+        m.step(3);
+        budget = INT_MAX;
+        m.step();
+        m.check_state();
+    }
+
+    // a room that not every layer gets a buffer for is not made
+    {
+        struct ggml_backend_buffer_type buft = *ggml_backend_cpu_buffer_type();
+        buft.iface.alloc_buffer              = room_alloc_limited;
+
+        auto mem          = room_memory(*model, false);
+        room_buffers_left = ROOM_N_LAYER - 1;
+        room_expect(!mem->room_create(&buft, ROOM_CELLS) && mem->get_room() == nullptr,
+                    "a room came up without a buffer for every layer", "too few buffers");
+        room_buffers_left = ROOM_N_LAYER;
+        room_expect(mem->room_create(&buft, ROOM_CELLS), "no room with a buffer for every layer", "too few buffers");
+    }
+
+    // past the room's cells the steps run on the host tensors, with the room's cells copied back
+    {
+        room_pair m(*model, "step past the room");
+        m.step(ROOM_CELLS - 3);
+        for (uint32_t i = 0; i < 6; ++i) {
+            const llama_kv_form expected = i < 3 ? LLAMA_KV_FORM_ROOM : LLAMA_KV_FORM_HOST;
+            room_expect(m.step() == expected, "wrong form at the room's last cell", m.name);
+        }
+        m.check_state();
+    }
+
+    // random prompts, decode steps, edits, state saves and restores and failures of two sequences, with copies that
+    // fail in either direction
+    uint32_t n_refused_steps = 0;
+    uint32_t n_refused_reads = 0;
+    for (uint32_t seed = 1; seed <= 20; ++seed) {
+        room_pair m(*model, "random");
+        uint32_t  rng  = seed;
+        auto      rand = [&](uint32_t n) {
+            rng = rng * 1664525u + 1013904223u;
+            return (rng >> 16) % n;
+        };
+        int budget = INT_MAX;
+        int used   = 0;
+        m.dev->get_room()->set_copy(room_copy_limited(&budget, &used));
+        m.may_fail = true;
+        // the next copy, or one a few copies later, fails
+        auto limit = [&]() {
+            budget = used + rand(8);
+        };
+
+        std::vector<uint8_t> saved;
+        llama_pos            saved_next[2] = { 0, 0 };
+        std::vector<uint8_t> saved_seq;
+        llama_pos            saved_seq_next = 0;
+        uint32_t             n_room         = 0;
+
+        m.step(2, 0);
+        m.step(2, 1);
+        for (int op = 0; op < 120; ++op) {
+            const llama_seq_id seq = rand(2);
+            budget                 = INT_MAX;
+            switch (rand(24)) {
+                case 0:
+                    m.step(2 + rand(6), seq);
+                    break;
+                case 1:
+                    {
+                        const llama_pos p0 = rand(m.next[seq] + 1);
+                        m.seq_rm(seq, p0, -1);
+                        m.next[seq] = p0;
+                    }
+                    break;
+                case 2:
+                    {
+                        // a middle range: fails for nothing, stales the pools from p0
+                        const llama_pos p0 = rand(m.next[seq] + 1);
+                        m.seq_rm(seq, p0, p0 + 1 + rand(3));
+                    }
+                    break;
+                case 3:
+                    m.check_state();
+                    break;
+                case 4:
+                    saved = room_state(*m.host);
+                    std::copy(m.next, m.next + 2, saved_next);
+                    break;
+                case 5:
+                    if (!saved.empty()) {
+                        limit();
+                        {
+                            room_io_read io(saved);
+                            m.dev->state_read(io);
+                        }
+                        room_io_read io(saved);
+                        m.host->state_read(io);
+                        std::copy(saved_next, saved_next + 2, m.next);
+                    }
+                    break;
+                case 6:
+                    limit();
+                    m.dev->clear(true);
+                    m.host->clear(true);
+                    m.next[0] = 0;
+                    m.next[1] = 0;
+                    break;
+                case 7:
+                    {
+                        room_io_write io;
+                        m.host->state_write(io, seq, 0);
+                        saved_seq      = io.data;
+                        saved_seq_next = m.next[seq];
+                    }
+                    break;
+                case 8:
+                case 9:
+                    // one sequence's state, into either sequence
+                    if (saved_seq_next > 0) {
+                        if (rand(2) == 0) {
+                            limit();
+                        }
+                        try {
+                            room_io_read io(saved_seq);
+                            m.dev->state_read(io, seq, 0);
+                        } catch (const std::runtime_error & err) {
+                            room_expect(strstr(err.what(), "decode room") != nullptr,
+                                        "a sequence state read failed for another reason", m.name);
+                            ++n_refused_reads;
+                            break;
+                        }
+                        room_io_read io(saved_seq);
+                        m.host->state_read(io, seq, 0);
+                        m.next[seq] = saved_seq_next;
+                    }
+                    break;
+                case 10:
+                    // a step that applied but never ran
+                    {
+                        const llama_pos p0 = m.next[seq];
+                        m.step(1 + rand(2), seq, false);
+                        m.seq_rm(seq, p0, -1);
+                        m.next[seq] = p0;
+                    }
+                    break;
+                case 11:
+                case 12:
+                    limit();
+                    m.step(rand(3) == 0 ? 2 : 1, seq);
+                    break;
+                case 13:
+                    limit();
+                    try {
+                        room_state(*m.dev);
+                    } catch (const std::runtime_error &) {
+                    }
+                    break;
+                default:
+                    n_room += m.step(1, seq) == LLAMA_KV_FORM_ROOM;
+                    break;
+            }
+        }
+        budget = INT_MAX;
+        m.check_state();
+        room_expect(n_room > 0, "no step of the run was in the room", m.name);
+        n_refused_steps += m.n_failed;
+    }
+    room_expect(n_refused_steps > 0 && n_refused_reads > 0, "no copy of the run failed a step and a state read",
+                "random");
 }
 
 int main() {
@@ -55,6 +771,8 @@ int main() {
     }
 
     llama_backend_init();
+
+    test_decode_room();
 
     {
         std::string errors;
@@ -129,7 +847,8 @@ int main() {
                 GGML_ASSERT(source.get_v_scale(2) == (type_v == GGML_TYPE_F8_E4M3 ? target->layers[2].v_cache_s : nullptr));
                 GGML_ASSERT(source.get_k_scale(0) == source.get_k_scale(2));
                 GGML_ASSERT(source.get_v_scale(0) == source.get_v_scale(2));
-                GGML_ASSERT(shared.get_k_storage(0) == source.get_k_storage(2));
+                GGML_ASSERT(shared.get_k_storage(0, LLAMA_KV_INTENT_HOST_BYTES) ==
+                            source.get_k_storage(2, LLAMA_KV_INTENT_HOST_BYTES));
                 GGML_ASSERT(shared.get_k_scale(0) == source.get_k_scale(2));
                 GGML_ASSERT(shared.get_v_scale(0) == source.get_v_scale(2));
                 GGML_ASSERT(shared.get_k_scale(1) == nullptr);

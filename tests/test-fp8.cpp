@@ -508,7 +508,7 @@ static void check_fp8_context_shift(llama_model * model) {
 
         auto * kv = dynamic_cast<llama_kv_cache *>(llama_get_memory(lctx.get()));
         GGML_ASSERT(kv && kv->get_can_shift());
-        ggml_tensor * k = kv->get_k_storage(0);
+        ggml_tensor * k = kv->get_k_storage(0, LLAMA_KV_INTENT_HOST_BYTES);
         std::vector<uint8_t> before(ggml_nbytes(k));
         ggml_backend_tensor_get(k, before.data(), 0, before.size());
 
