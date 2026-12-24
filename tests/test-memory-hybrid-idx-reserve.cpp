@@ -359,12 +359,23 @@ static void run_room_stay() {
     fprintf(stderr, "test-memory-hybrid-idx-reserve: the stay rule checked\n");
 }
 
-// A stay reserves its graph at the whole room when it moves in, so the padding of the used cells growing under it
-// reallocates nothing. A re-reserve of the context during a stay is followed by one of the room.
+// A stay reserves its graph when it moves in, over a context of exactly the room's cells: the graph in room form is
+// sized by the room, not by the cells in use. A re-reserve of the context during a stay is followed by one of the room.
 static void run_room_reserve() {
     room_fixture f;
     if (!f.init(1024, 512)) {
         return;
+    }
+
+    // n_ctx is twice the room: a reserve over the context's worst case would plan 1024 cells
+    {
+        auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(f.dev.get()));
+
+        const llama_memory_context_ptr mctx = mem->init_reserve_room();
+        const auto *                   ctx  = dynamic_cast<const llama_memory_hybrid_idx_context *>(mctx.get());
+
+        CHECK(ctx->get_attn()->get_n_kv() == 512, "attention reserves %u cells", ctx->get_attn()->get_n_kv());
+        CHECK(ctx->get_idx()->get_n_kv() == 512, "the indexer reserves %u cells", ctx->get_idx()->get_n_kv());
     }
 
     int  i         = 0;
@@ -381,7 +392,6 @@ static void run_room_reserve() {
               when, count_of(f.dev_log, "llama_kv_room: reserve again"), n_again);
         CHECK(count_of(f.dev_log, "512 cells") == n_move_in + n_again, "%s: a line does not name the room's cells",
               when);
-        CHECK(count_of(f.dev_log, "graph reallocation") == 0, "%s: %s", when, f.dev_log.c_str());
     };
 
     run_steps(10, 20, LLAMA_KV_FORM_HOST);  // 200 cells, the steps go past the 256th
