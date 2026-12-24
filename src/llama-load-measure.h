@@ -234,8 +234,9 @@ inline uint32_t llama_load_measure_n_ctx(uint32_t n_ctx, uint32_t n_ctx_train) {
 // measure's params, the reservation, the record and the micro-batch the backend credits the term at can share one
 // shape.
 struct llama_load_measure_shape {
-    uint32_t n_ctx    = 0;
-    uint32_t n_ubatch = 0;
+    uint32_t                n_ctx    = 0;
+    uint32_t                n_ubatch = 0;
+    enum llama_context_type ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;  // MTP: the draft context beside the target
 };
 
 inline llama_load_measure_shape llama_load_measure_shape_resolve(uint32_t n_ctx_hint,
@@ -262,6 +263,7 @@ inline llama_context_params llama_load_measure_context_params(const llama_load_m
     params.n_ctx                = shape.n_ctx;
     params.n_ubatch             = shape.n_ubatch;
     params.n_batch              = std::max(params.n_batch, params.n_ubatch);
+    params.ctx_type             = shape.ctx_type;
     return params;
 }
 
@@ -300,7 +302,48 @@ struct llama_load_measure_result {
     // shape and its KV residency, as INFO lines. The measure-only context is quiet while it lives, so
     // llama_load_measure prints them once the context is gone.
     std::vector<std::string>               trace;
+    // why a loaded draft head's context is missing from `devices`; empty when it is counted or there is none
+    std::string                            draft_uncounted;
 };
+
+// A load that carries an MTP head (llama_model_params::load_mtp) is followed by a second context, the draft, with
+// its own compute buffer (and state) beside the target's. Measures it through `measure` at the target's shape and
+// appends its chunks and totals to the target's per device. The target's KV residency stays the answer. A draft the
+// measure cannot take leaves the target's term as it is and says why in `draft_uncounted`.
+template <typename measure_fn>
+inline void llama_load_measure_count_draft(llama_load_measure_result & measured,
+                                           bool                        load_mtp,
+                                           uint32_t                    n_layer_nextn,
+                                           llama_load_measure_shape    shape,
+                                           measure_fn &&               measure) {
+    if (!load_mtp || n_layer_nextn == 0 || !measured.ok || measured.devices.empty()) {
+        return;
+    }
+    shape.ctx_type                        = LLAMA_CONTEXT_TYPE_MTP;
+    const llama_load_measure_result draft = measure(shape);
+    if (!draft.ok) {
+        measured.draft_uncounted = draft.refusal;
+        return;
+    }
+    for (const auto & d : draft.devices) {
+        llama_load_measure_device * mine = nullptr;
+        for (auto & m : measured.devices) {
+            if (m.device == d.device && m.host == d.host) {
+                mine = &m;
+            }
+        }
+        if (mine == nullptr) {
+            measured.devices.push_back(d);
+            continue;
+        }
+        mine->chunk_bytes.insert(mine->chunk_bytes.end(), d.chunk_bytes.begin(), d.chunk_bytes.end());
+        mine->total += d.total;
+        mine->state_bytes += d.state_bytes;
+        mine->cap = d.cap > mine->cap ? d.cap : mine->cap;
+    }
+    measured.n_splits = draft.n_splits > measured.n_splits ? draft.n_splits : measured.n_splits;
+    measured.trace.insert(measured.trace.end(), draft.trace.begin(), draft.trace.end());
+}
 
 // Whether a context of this model cannot be built without a second context to read from: the gemma4 assistant
 // shares its target's KV cache, and an EAGLE3 or DFLASH draft without its own embedding or output tensors

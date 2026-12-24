@@ -213,6 +213,11 @@ size decide nothing, and a device-KV layer, or a cache without a buffer, builds 
 unpacked reduction at every pool count, so the reserve and every decode graph have the same nodes. The
 packing switch it once won over was removed on 2026-12-23 (`llama.cpp-afvr`), so a device-KV layer builds the plain graph.
 
+The load plan counts the draft context too (`llama.cpp-9gah`): when the load carries an MTP head, each load-time measure
+runs a second time as an MTP context at the same shape and adds that context's compute buffer chunks and state to the
+target's (`llama_load_measure_count_draft`, `src/llama-load-measure.h`). Without a head the plan is as before. A draft
+the measure cannot take keeps the target's term, with a `[LOAD-PLAN]` WARN.
+
 Why it is correct (code): the pooled keys are `((r0 + r1) + r2) + r3`, scaled by `1/4` (`qwen4_kpool_mean`,
 `qwen4-kpool.h`). The rows come from `gather_key_gate`, a `get_rows` of the host cache, so they are host data. The
 reduction sits on the device only because the next op, `build_norm` with `index_k_norm`, has a device weight and the
