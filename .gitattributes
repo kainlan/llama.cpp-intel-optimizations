@@ -11,3 +11,6 @@
 vendor/wuffs/wuffs-v0.4.c linguist-generated=true -diff
 vendor/miniaudio/miniaudio.h linguist-generated=true
 tests/pre-tokenizer/** linguist-generated=true
+
+# A blank context line of a patch is one space: part of the format, not a whitespace error.
+*.patch -whitespace
