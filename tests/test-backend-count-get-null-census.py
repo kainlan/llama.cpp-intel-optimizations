@@ -40,10 +40,6 @@ EXPECTED_BY_FILE = {
     "tests/test-planner-canary-cpy-visibility.cpp": 2,
     "tests/test-sycl-lifecycle-gpu-sequential.cpp": 1,
     "tests/test-sycl-lifecycle-runtime-wrapper.cpp": 8,
-    # llama.cpp-tsfl: the probe harness's SYCL-device registry walk (finds
-    # the single pinned GPU device to call
-    # ggml_backend_sycl_probe_runtime_context_for_model() against).
-    "tests/test-sycl-runtime-context-probe.cpp": 1,
     "tests/test-sleep.cpp": 1,
     "tests/test-thread-safety.cpp": 1,
     "tools/llama-bench/llama-bench.cpp": 4,
