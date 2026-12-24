@@ -213,20 +213,22 @@ MAIN_PINS = (
     # mul_mat_id's f16-input PP helper reports a decline as "not done"
     ("DnnlGemmWrapper::to_dt<float>(), ctx.stream())) { return false; }", 1),
 )
-# gemm()'s memo of a failed primitive creation: opt-in (the default throws, as every other caller expects), read before
-# the cache is asked, written and declined on a failed creation, and forgotten with the cache. text -> how many.
+# gemm()'s memo of a failed primitive creation: declining on it is opt-in (the default throws, as every other caller
+# expects), the memo is read before the cache is asked, written by the cache alone and only for a shape oneDNN cannot
+# build, and forgotten with the cache. text -> how many.
 GEMM_MEMO_PINS = (
     ("ggml_sycl_dnnl_create_failure on_create_failure = GGML_SYCL_DNNL_CREATE_FAILURE_THROW, bool cached_only = false) {", 1),
     ("const bool decline_on_create_failure = on_create_failure == GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE; "
      "if (decline_on_create_failure && cache.creation_failed(key, eng)) { return std::nullopt; } "
-     "const auto warm = cached_only ? cache.recordable(key, eng) : std::nullopt; "
-     "if (cached_only && !warm) { return std::nullopt; } "
-     "const DnnlCachedPrimitive * cached = warm ? &*warm : cache.get_or_create(key, eng, a_in_md, b_in_md, c_md, attr); "
-     "if (!cached && decline_on_create_failure) { if (cache.note_creation_failed(key, eng)) {", 1),
-    ("op_context ? op_context : \"?\"); } return std::nullopt; } if (!cached) {", 1),
+     "const auto cached = cached_only ? cache.recordable(key, eng) : "
+     "cache.get_or_create(key, eng, a_in_md, b_in_md, c_md, attr); "
+     "if (cached_only && !cached) { return std::nullopt; } "
+     "if (!cached && decline_on_create_failure) { return std::nullopt; } if (!cached) {", 1),
+    ("const bool unbuildable = ggml_sycl_dnnl_status_is_unbuildable(e.status);", 1),
+    ("if (unbuildable) { std::vector<dnnl::engine> & engines = failed_[key];", 1),
     ("cache_.clear(); failed_.clear();", 1),
-    ("if (it == cache_.end() || !(it->second.engine == eng) || it->second.scratchpad_size != 0) { "
-     "return std::nullopt; } return it->second;", 1),
+    ("if (it == cache_.end() || !(it->second->engine == eng) || it->second->scratchpad_size != 0) { "
+     "return nullptr; } return it->second;", 1),
 )
 OUTPROD_PIN = 'throw ggml_sycl_fallback_error("dnnl_gemm declined in out_prod'
 OUTPROD_GUARD = "if (!DnnlGemmWrapper::gemm("
@@ -810,13 +812,15 @@ def gemm_mutants(files, edit):
     for label, old, new in (
             ("gemm()'s default declines on a failed creation", "on_create_failure = GGML_SYCL_DNNL_CREATE_FAILURE_THROW,",
              "on_create_failure = GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE,"),
-            ("capture accepts a foreign engine", "!(it->second.engine == eng)", "false"),
-            ("capture grows the scratchpad", "it->second.scratchpad_size != 0", "false"),
-            ("cold capture compiles a primitive", "if (cached_only && !warm) {", "if (false && !warm) {"),
+            ("capture accepts a foreign engine", "!(it->second->engine == eng)", "false"),
+            ("capture grows the scratchpad", "it->second->scratchpad_size != 0", "false"),
+            ("cold capture compiles a primitive", "if (cached_only && !cached) {", "if (false && !cached) {"),
+            ("the cache remembers every failed creation", "if (unbuildable) {\n", "if (true) {\n"),
             ("gemm() declines for the callers that throw", "on_create_failure == GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE;",
              "on_create_failure != GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE;"),
             ("gemm() retries a remembered failed creation", memo_lookup, ""),
-            ("gemm() throws after noting a failed creation", memo_return, "        }\n\n        if (!cached) {"),
+            ("gemm() creates directly, and throws, for a declining caller", memo_return,
+             "        }\n\n        if (!cached) {"),
             ("the cache's clear keeps the remembered failures", "        failed_.clear();\n", "")):
         assert gt.count(old) == 1, "mutant anchor: %r in %s" % (old, g)
         out.append((label, edit(g, old, new)))

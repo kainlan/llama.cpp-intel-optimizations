@@ -84634,10 +84634,10 @@ static constexpr size_t ggml_sycl_dequant_f16_walk_limit() {
 //     the other). A copy wider than the plan is counted against the plan (zone_sizing_record_underestimate under the
 //     buffer's cohort); a copy within the plan that the buffer cannot hold is a zone short of its plan (the walk
 //     capped the buffer), which the WARN names and which is not the plan's under-estimate;
-//   * when gemm() declines: its scratchpad, or a primitive oneDNN cannot create (remembered per shape, with one WARN,
-//     so the creation is not retried per op). gemm() is asked first with query_only, before the conversion, so such a
-//     decline writes nothing at all. A decline of the second call, after the query passed, leaves the conversion's
-//     write in the buffer only.
+//   * when gemm() declines: its scratchpad, or a primitive oneDNN fails to create (a shape it cannot build is
+//     remembered, with one WARN, so that creation is not retried per op; any other failure declines that call only).
+//     gemm() is asked first with query_only, before the conversion, so such a decline writes nothing at all. A decline
+//     of the second call, after the query passed, leaves the conversion's write in the buffer only.
 [[nodiscard]] static bool ggml_sycl_mul_mat_bf16_onednn(ggml_backend_sycl_context & ctx,
                                                         const ggml_tensor *         src0,
                                                         const uint16_t *            weight,
@@ -128155,8 +128155,8 @@ static bool ggml_sycl_q8_0_woq_serves_node(ggml_backend_sycl_context & ctx, cons
             ctx, static_cast<int>(src1->ne[1]), static_cast<int>(src0->ne[1]), static_cast<int>(src1->ne[0]), q, ldc);
         // Not asked through ggml_sycl_scratchpad_declined: its test seam counts the dispatch's calls.
         return plan.ready &&
-               (plan.prim.scratchpad_size == 0 ||
-                ctx.get_scratchpad_mem(plan.prim.scratchpad_md, ctx.engine_dnnl(q), q).get(true) != nullptr);
+               (plan.prim->scratchpad_size == 0 ||
+                ctx.get_scratchpad_mem(plan.prim->scratchpad_md, ctx.engine_dnnl(q), q).get(true) != nullptr);
     } catch (const ggml_sycl_fallback_error &) {
         throw;  // ends the graph at graph_compute's handler, as it would at the dispatch
     } catch (const std::exception & e) {
