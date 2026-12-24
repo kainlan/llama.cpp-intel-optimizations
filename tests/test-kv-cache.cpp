@@ -403,6 +403,24 @@ static ggml_backend_buffer_t room_alloc_limited(ggml_backend_buffer_type_t, size
     return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
 }
 
+// the CPU buffer type, counting the buffers it freed
+static int room_buffers_freed                       = 0;
+static void (*room_free_cpu)(ggml_backend_buffer_t) = nullptr;
+
+static void room_free_counted(ggml_backend_buffer_t buffer) {
+    ++room_buffers_freed;
+    room_free_cpu(buffer);
+}
+
+static ggml_backend_buffer_t room_alloc_counted(ggml_backend_buffer_type_t, size_t size) {
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    if (buffer != nullptr) {
+        room_free_cpu             = buffer->iface.free_buffer;
+        buffer->iface.free_buffer = room_free_counted;
+    }
+    return buffer;
+}
+
 static void test_decode_room() {
     std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
     init_model(*model, ROOM_N_LAYER);
@@ -732,6 +750,42 @@ static void test_decode_room() {
         const uint32_t n_waits = q.n_waits;
         m.dev.reset();
         room_expect(q.n_waits == n_waits + 1, "the room's buffers went without waiting for the queued step", m.name);
+    }
+
+    // a release drops the recordings once, after the queued steps and before the buffers go, and copies nothing back:
+    // by the destructor alone, and by a release before it
+    for (const bool release_first : { false, true }) {
+        struct ggml_backend_buffer_type buft = *ggml_backend_cpu_buffer_type();
+        buft.iface.alloc_buffer              = room_alloc_counted;
+
+        room_queue q;  // outlives the memory
+        int        budget  = INT_MAX;
+        int        used    = 0;
+        uint32_t   n_drops = 0;
+        room_pair  m(*model, release_first ? "release, then destroy" : "destroy with recordings");
+        m.dev = room_memory(*model, false);
+        room_expect(m.dev->room_create(&buft, ROOM_CELLS), "no room", m.name);
+        m.use_queue(&q, &budget, &used);
+        room_buffers_freed = 0;
+        m.dev->get_room()->set_drop_recordings([&]() {
+            ++n_drops;
+            room_expect(q.ops.empty(), "the recordings were dropped while a step was queued", m.name);
+            room_expect(room_buffers_freed == 0, "the recordings were dropped after a buffer of the room", m.name);
+        });
+
+        m.step(5);
+        m.step();
+        const int           copies = used;
+        const room_step_res last   = room_step(*m.dev, 0, m.next[0], 1, ++m.salt, true, &q);
+        room_expect(last.ok && last.form == LLAMA_KV_FORM_ROOM && !q.ops.empty(), "no room step is queued", m.name);
+        if (release_first) {
+            m.dev->get_room()->drop_recordings();
+            room_expect(n_drops == 1, "a release did not drop the recordings", m.name);
+        }
+        m.dev.reset();
+        room_expect(n_drops == 1, "the recordings were not dropped exactly once", m.name);
+        room_expect(room_buffers_freed == (int) ROOM_N_LAYER, "not every buffer of the room was freed", m.name);
+        room_expect(used == copies, "a release copied cells back", m.name);
     }
 
     // random prompts, decode steps, edits, state saves and restores and failures of two sequences, with queued copies

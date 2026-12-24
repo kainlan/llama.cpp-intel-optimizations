@@ -887,6 +887,15 @@ private:
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
+    // Releases the memory's decode room while the backends, which hold the graph recordings that name the room's
+    // tensors, are still alive: declared after them, so it goes before them.
+    struct kv_room_release {
+        llama_memory_ptr & memory;
+        ~kv_room_release();
+    };
+
+    kv_room_release room_release{ memory };
+
     // training
     ggml_opt_context_t opt_ctx = nullptr;
 

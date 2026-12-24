@@ -226,11 +226,29 @@ llama_kv_room::llama_kv_room(uint32_t n_cells) : n_cells(n_cells), bufs(/* no_al
     };
 }
 
-// TODO: graph recordings that name the room's tensors have to be dropped before its buffers go
 llama_kv_room::~llama_kv_room() {
+    drop_recordings();
+}
+
+void llama_kv_room::drop_recordings() {
     // the queued steps and copies still use the buffers
-    if (!sync()) {
-        LLAMA_LOG_ERROR("%s: the queued steps and copies of the decode room may not have run\n", __func__);
+    try {
+        if (!sync()) {
+            LLAMA_LOG_ERROR("%s: the queued steps and copies of the decode room may not have run\n", __func__);
+        }
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: waiting for the decode room failed: %s\n", __func__, err.what());
+    }
+    // once: the hook is taken before it runs, so a second release finds none
+    std::function<void()> hook;
+    hook.swap(drop);
+    if (!hook) {
+        return;
+    }
+    try {
+        hook();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: dropping the graph recordings failed: %s\n", __func__, err.what());
     }
 }
 

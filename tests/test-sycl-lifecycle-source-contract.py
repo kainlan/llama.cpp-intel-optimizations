@@ -943,6 +943,9 @@ def _definition_body(source, signature):
 kv_room_queue_body = _definition_body(backend, "static sycl::queue * ggml_sycl_kv_room_queue(")
 kv_room_copy_body = _definition_body(backend, "bool ggml_backend_sycl_kv_room_copy(")
 kv_room_wait_body = _definition_body(backend, "bool ggml_backend_sycl_kv_room_wait(")
+context_class_body = _definition_body((root / "src/llama-context.h").read_text(), "struct llama_context {")
+context_cpp = _strip_cpp_comments((root / "src/llama-context.cpp").read_text())
+context_memory_creates = list(re.finditer(r"(?<![A-Za-z0-9_])memory\.reset\(model\.create_memory\([^;]*;", context_cpp))
 
 checks = {
     "full slot token": re.search(r"struct SlotToken\s*\{\s*uint32_t\s+slot", hpp) is not None
@@ -1901,6 +1904,15 @@ checks = {
         and 0 <= kv_room_wait_body.find("ggml_sycl_kv_room_queue(ctx->device)")
         < kv_room_wait_body.find("ext_oneapi_submit_barrier()")
         < kv_room_wait_body.find("wait_and_throw()"),
+    # The room's hook calls into the context's backends, so the guard that runs it has to be destroyed before them:
+    # members go in reverse order of declaration. No test without a model reaches this wiring.
+    "the context releases the decode KV room while its backends live":
+        0 <= context_class_body.find("std::vector<ggml_backend_ptr> backends;")
+        < context_class_body.find("kv_room_release room_release")
+        and "room->drop_recordings()" in _definition_body(context_cpp, "llama_context::kv_room_release::~kv_room_release()")
+        and len(context_memory_creates) > 0
+        and all(re.match(r"\s*llama_context_wire_kv_room\(memory\.get\(\), backends\);", context_cpp[m.end():])
+                for m in context_memory_creates),
 }
 failed = [name for name, ok in checks.items() if not ok]
 

@@ -18,6 +18,7 @@
 #include "llama-kv-cache.h"
 #include "llama-load-measure.h"
 #include "llama-measure-plan.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -178,6 +179,40 @@ static void * llama_context_sycl_proc_addr(ggml_backend_dev_t dev, const char * 
         return nullptr;
     }
     return ggml_backend_reg_get_proc_address(reg, name);
+}
+
+// the decode room of the KV, only the hybrid memory with the indexer has one
+static llama_kv_room * llama_context_kv_room(llama_memory_t memory) {
+    const auto * mem = dynamic_cast<const llama_memory_hybrid_idx *>(memory);
+    return mem != nullptr ? mem->get_room() : nullptr;
+}
+
+// The graph recordings of the SYCL backends name the decode room's tensors: its release drops them.
+static void llama_context_wire_kv_room(llama_memory_t memory, const std::vector<ggml_backend_ptr> & backends) {
+    llama_kv_room * room = llama_context_kv_room(memory);
+    if (room == nullptr) {
+        return;
+    }
+    using invalidate_t = void (*)(ggml_backend_t, const char *);
+    std::vector<std::pair<ggml_backend_t, invalidate_t>> recorders;
+    for (const auto & backend : backends) {
+        auto invalidate = reinterpret_cast<invalidate_t>(
+            llama_context_sycl_proc_addr(ggml_backend_get_device(backend.get()), "ggml_backend_sycl_graph_invalidate"));
+        if (invalidate != nullptr) {
+            recorders.emplace_back(backend.get(), invalidate);
+        }
+    }
+    room->set_drop_recordings([recorders]() {
+        for (const auto & [backend, invalidate] : recorders) {
+            invalidate(backend, "kv-decode-room-release");
+        }
+    });
+}
+
+llama_context::kv_room_release::~kv_room_release() {
+    if (llama_kv_room * room = llama_context_kv_room(memory.get())) {
+        room->drop_recordings();
+    }
 }
 
 static bool llama_context_backend_is_sycl(ggml_backend_t backend) {
@@ -2128,6 +2163,7 @@ llama_context::llama_context(
 
         // a measure-only context's memory sits on dummy buffers too, whatever the model's no_alloc
         memory.reset(model.create_memory(params_mem, cparams, measure_only));
+        llama_context_wire_kv_room(memory.get(), backends);
 
         // llama.cpp-p6i0: the state this context's memory allocated against the state term the load planned. A
         // measure-only context is the measure itself and allocates nothing.
@@ -4282,6 +4318,7 @@ sched_reserve_result llama_context::sched_reserve_impl(sched_reserve_mode mode, 
         mctx.reset();
         memory.reset();
         memory.reset(model.create_memory(params_mem, state.cparams));
+        llama_context_wire_kv_room(memory.get(), backends);
         mctx = memory->init_full();
         if (!mctx) {
             return { sched_reserve_status::FAILED, "failed to initialize memory with transposed V" };

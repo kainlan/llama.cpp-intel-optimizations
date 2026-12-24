@@ -136,6 +136,7 @@ public:
     static std::unique_ptr<llama_kv_room> create(
             ggml_backend_buffer_type_t buft, uint32_t n_cells, const std::vector<llama_kv_cache *> & caches);
 
+    // drop_recordings(), then the buffers go
     ~llama_kv_room();
 
     uint32_t      get_n_cells() const { return n_cells; }
@@ -171,6 +172,12 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // `value` drops the graph recordings that name the room's tensors
+    void set_drop_recordings(std::function<void()> value) { drop = std::move(value); }
+
+    // Waits for the queued steps and copies, then runs the hook above, once. A release copies nothing back.
+    void drop_recordings();
+
 private:
     llama_kv_room(uint32_t n_cells);
 
@@ -196,6 +203,8 @@ private:
     copy_t copy;
     wait_t wait;
     bool   queued = false;  // copies or room graphs may not have run yet
+
+    std::function<void()> drop;
 };
 
 class llama_kv_cache : public llama_memory_i {
