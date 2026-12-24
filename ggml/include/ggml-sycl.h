@@ -74,6 +74,12 @@ GGML_BACKEND_API void ggml_backend_sycl_shutdown(void);
 // KV buffer type for a backend device (falls back to default buffer type if not SYCL)
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_buffer_type_from_dev(ggml_backend_dev_t device);
 
+// The buffer type over the device room of the decode KV that `dev` holds (GGML_SYCL_KV_DECODE_ROOM=1), with the cells
+// each layer's slot takes in *n_cells.  Null and 0 when no room is held. One buffer takes one layer's whole slot and
+// holds that layer's K, V and indexer rows; a request no free slot fits is refused, never served from elsewhere.
+GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_room_buffer_type_from_dev(ggml_backend_dev_t dev,
+                                                                                           uint32_t *         n_cells);
+
 // Whether layer `il`'s KV currently lives on-device per the active placement
 // plan. Returns true (today's tiered-device behavior) when no plan is active.
 GGML_BACKEND_API bool ggml_backend_sycl_kv_layer_on_device_from_dev(ggml_backend_dev_t dev, int32_t il);

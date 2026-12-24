@@ -254,7 +254,7 @@ def test_shift_mutants():
 
 def test_the_graph_builder_is_reachable_from_the_context():
     # build_graph_shift sits in llama_kv_cache's public section, so the context can call it
-    h = KV_H
+    h = KV_H[KV_H.index("class llama_kv_cache : public llama_memory_i {"):]
     public = h.index("public:")
     private = h.index("private:", public)
     assert "ggml_cgraph * build_graph_shift(" in h[public:private]

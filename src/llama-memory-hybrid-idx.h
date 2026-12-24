@@ -81,6 +81,13 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
+    // A second set of K and V, n_cells cells a layer in buffers of buft, that a one-token decode step runs on
+    // (llama_kv_room). False, and no room, if the caches cannot have one. The constructor asks the backend for the
+    // buffer type; this is also the test's way in.
+    bool room_create(ggml_backend_buffer_type_t buft, uint32_t n_cells);
+
+    llama_kv_room * get_room() const { return room.get(); }
+
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
@@ -133,6 +140,8 @@ private:
     const llama_hparams hparams_idx;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    std::unique_ptr<llama_kv_room> room;
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
@@ -205,6 +214,9 @@ public:
     bool next()  override;
     bool apply() override;
 
+    // The K and V tensors the graph of the current ubatch names: the host ones, or the decode room's.
+    llama_kv_form get_kv_form() const;
+
     llama_memory_status get_status() const override;
 
     //
@@ -249,6 +261,9 @@ private:
 
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;
+
+    bool                room_apply();
+    void                room_form_reset() const;
     kpool_state kpool_build_sizes() const;
     void kpool_init_reserve(uint32_t n_streams);
     void kpool_build_state(const llama_ubatch & ubatch);
