@@ -14,7 +14,7 @@ With comments blanked, in ggml-sycl.cpp, ggml_sycl_dequant_f16_from_loaded_layou
   4. After the SOA converter call the function passes std::move(owner) to retain_handles_until_event.
   5. The function body has no .wait(, ->wait( and no wait_and_throw(.
 In ggml_sycl_own_soa_plane:
-  L. An answer that is not an SOA plane on the device returns first, with the plane left null.
+  L. A partial view, then an answer that is not an SOA plane on the device, returns first, with the plane left null.
   R. An answer with a retention of its own (the resolver's fallback to a cache pointer) is held by that retention.
   O. A plane in the tensor's own range is held by make_data_ptr_handle's handle for that pointer.
   W. Any other plane is held by a cache lease, and is read through that lease, not from the resolver's answer, whose
@@ -48,7 +48,10 @@ TAKE = r"ggml_sycl::mem_handle\s+owner\s*=\s*ggml_sycl_own_soa_plane\(src0, ctx\
 # The forms the token owner may appear in, each exactly once (string literals blanked).
 OWNER_FORMS = (TAKE, r"retain_handles_until_event\(\s*\{\s*std::move\(owner\)\s*\}")
 REFUSE_NULL = re.compile(r"if \(plane == nullptr\) \{\s*" + re.escape(NO_OWNER) + r"\s*\}")
-NOT_SOA = re.compile(r"\*plane = nullptr;\s*if \(!loaded \|\| !loaded\.on_device \|\| loaded\.layout != GGML_LAYOUT_SOA\) "
+PARTIAL = (r"if \(src0->view_src && ggml_nbytes\(src0\) != ggml_nbytes\(src0->view_src\)\) "
+           r"\{\s*return \{\};\s*\}")
+NOT_SOA = re.compile(r"\*plane = nullptr;\s*" + PARTIAL + r"\s*if \(!loaded "
+                     r"\|\| !loaded\.on_device \|\| loaded\.layout != GGML_LAYOUT_SOA\) "
                      r"\{\s*return \{\};\s*\}")
 RETAINED = re.compile(r"if \(loaded\.retention\) \{\s*\*plane = loaded\.ptr;\s*return \*loaded\.retention;\s*\}")
 OWN_RANGE = re.compile(r"if \(loaded\.ptr == src0->data\) \{\s*\*plane = loaded\.ptr;\s*"
@@ -69,7 +72,7 @@ C2 = "2 a null plane is refused by name ahead of the converter"
 C3 = "3 the ready event is chained, same-queue aware, before the converter"
 C4_RETAIN = "4 the owner is retained until the converter's read"
 C5 = "5 no host wait in the arm"
-CL = "L a non-SOA or off-device answer returns first, plane null"
+CL = "L a partial view and a non-SOA or off-device answer return first, plane null"
 CR = "R a resolver retention holds its plane"
 CO = "O an own-range plane is held by the data pointer's handle"
 CW = "W a cache plane is read through the lease that holds it"
@@ -198,6 +201,7 @@ def mutants(sycl):
          arm(CHAIN.pattern, "ggml_sycl_chain_ready_event_if_needed(*stream, loaded);")),
         ("owner not retained", C4_RETAIN, arm(r"\{\s*std::move\(owner\)\s*\}", "{}")),
         ("host wait added", C5, arm(re.escape(CONVERTER), CONVERTER + " stream->wait();")),
+        ("helper takes a plane for a partial view", CL, own(PARTIAL, "")),
         ("helper accepts an off-device answer", CL, own(r"!loaded\.on_device \|\|\s*", "")),
         ("helper drops the resolver's retention", CR, own(r"return \*loaded\.retention;", "return {};")),
         ("helper leaves an own-range plane unheld", CO,

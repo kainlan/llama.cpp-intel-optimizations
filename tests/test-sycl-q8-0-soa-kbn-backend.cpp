@@ -796,9 +796,10 @@ int main(int, char ** argv) {
         run_mul_mat_case(backend, route, 1024, 45, 24);
         run_mul_mat_case(backend, route, 224, 37, 24);
         run_mul_mat_case(backend, route, 800, 19, 40);
-        // A prompt whose op sets an accumulator precision, on a width that is not tile-aligned.
+        // A prompt whose op sets an accumulator precision: a width that is not tile-aligned, and one that is.
         run_mul_mat_case(backend, route, 224, 37, 24, GGML_PREC_BF16);
         run_mul_mat_case(backend, route, 224, 37, 24, GGML_PREC_F32);
+        run_mul_mat_case(backend, route, 1024, 45, 24, GGML_PREC_BF16);
 
         run_mul_mat_3d_case(backend, route, 224, 37, 3, 24);
         // 8 blocks per row reach the sg4 converter per matrix when one matrix has a multiple of 4 rows. With 37 rows

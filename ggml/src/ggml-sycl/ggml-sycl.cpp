@@ -64006,12 +64006,16 @@ static layout_mode ggml_sycl_q8_0_dense_planned_layout(const ggml_sycl::resolved
 // answered with in `loaded`; `plane` receives its address. A plane in the tensor's own range (a weight in a backend
 // buffer) takes an arena chunk lease where one exists; elsewhere the buffer owns those bytes, as for every reader of
 // tensor->data. A plane the cache placed takes a cache lease, since resolving a WEIGHT handle retains nothing. Empty,
-// with a null plane, when `loaded` is no SOA plane on the device or the cache has none to lease.
+// with a null plane, when `loaded` is no SOA plane on the device or the cache has none to lease, and for a partial view:
+// the resolver reports the root's layout for it, but part of an SOA plane is no SOA plane of the view's own shape.
 static ggml_sycl::mem_handle ggml_sycl_own_soa_plane(const ggml_tensor *             src0,
                                                      int                             device,
                                                      const ggml_sycl::resolved_ptr & loaded,
                                                      void **                         plane) {
     *plane = nullptr;
+    if (src0->view_src && ggml_nbytes(src0) != ggml_nbytes(src0->view_src)) {
+        return {};
+    }
     if (!loaded || !loaded.on_device || loaded.layout != GGML_LAYOUT_SOA) {
         return {};
     }
