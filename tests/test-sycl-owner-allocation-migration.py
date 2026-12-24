@@ -207,6 +207,10 @@ NAMED_OWNER_FIRST_SITES = (
      "the device copy of a host-resident matmul scale (must_device, SCRATCH zone, spill forbidden), held in the "
      "epilogue's list until its event; a refused block aborts, as the epilogue has no other route, handed over via "
      "from_owned_alloc"),
+    ("ggml_sycl_kv_decode_room_slot_alloc",
+     "llama.cpp-0f3w: one layer slot of the decode KV's device room (must_device, role KV, KV zone, spill forbidden), "
+     "its mem_handle held by the device's kv_decode_room_table until the last context that joined the room ends; "
+     "refuses on failure, handed over via from_owned_alloc"),
 )
 
 
