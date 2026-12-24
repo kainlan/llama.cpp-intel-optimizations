@@ -946,6 +946,11 @@ kv_room_wait_body = _definition_body(backend, "bool ggml_backend_sycl_kv_room_wa
 context_class_body = _definition_body((root / "src/llama-context.h").read_text(), "struct llama_context {")
 context_cpp = _strip_cpp_comments((root / "src/llama-context.cpp").read_text())
 context_memory_creates = list(re.finditer(r"(?<![A-Za-z0-9_])memory\.reset\(model\.create_memory\([^;]*;", context_cpp))
+# Only the state-excess comparison may come between a create and its wiring: test-sycl-load-measure-source keeps
+# that comparison right after the memory.
+context_memory_wire = re.compile(
+    r"\s*(?:#if[^\n]*\n\s*if \([^\n]*\)\s*\{\s*llama_context_sycl_warn_state_excess\([^;]*;\s*\}\s*#endif\s*)?"
+    r"llama_context_wire_kv_room\(memory\.get\(\), backends\);")
 
 checks = {
     "full slot token": re.search(r"struct SlotToken\s*\{\s*uint32_t\s+slot", hpp) is not None
@@ -1911,8 +1916,7 @@ checks = {
         < context_class_body.find("kv_room_release room_release")
         and "room->drop_recordings()" in _definition_body(context_cpp, "llama_context::kv_room_release::~kv_room_release()")
         and len(context_memory_creates) > 0
-        and all(re.match(r"\s*llama_context_wire_kv_room\(memory\.get\(\), backends\);", context_cpp[m.end():])
-                for m in context_memory_creates),
+        and all(context_memory_wire.match(context_cpp, m.end()) for m in context_memory_creates),
 }
 failed = [name for name, ok in checks.items() if not ok]
 
