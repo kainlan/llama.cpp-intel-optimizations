@@ -503,7 +503,8 @@ each writer and see the refusal, and condition 2 below must catch a writer nobod
 ([KV on the device](../backend/data/qwen4-decode-kv-on-device.md)) shows 12.94 ms a step when all KV of the ten layers,
 the indexer included, is on the B70, at nearly the same expert count. This mirror holds K and V only and removes 3 of
 the 12 scheduler copies a layer, so its estimate stays 3.5 to 3.9 ms. The same data show that giving up experts for KV
-room costs little. K5 waits for a revised design that moves the whole decode KV of a layer.
+room costs little. K5 waits for a revised design that moves the whole decode KV of a layer. That design is
+section 8, and it replaces this one.
 
 For: every reader and writer of a host-KV layer is listed, and each hazard found has a refusal with a host test. The way
 back needs no copy and no allocation. K and V of the 1,766-token run fit in room the planner left free. Against: the
@@ -521,3 +522,318 @@ K6 may start when K5 and K5b have closed their open proofs. It stops, and the st
 | 5 | Expert placement with and without the mirror | a triplet moves off the card and check 3 did not include that cost |
 | 6 | The 4,493-token gate prompt on the same day as master | the mirror binds, or the text differs |
 | 7 | Destroy with a kernel queued and a recording alive | the mirror is released before either is done |
+
+## 8. K4b: the whole decode KV of the host layers in a device room, one authority at a time (`5n7k`)
+
+Question: can one-token decode of the ten host-KV layers run with all of their KV on the B70, at the full default
+context (1,048,576 cells), with a proven way back to host memory? This is a design review with host-only tests. It
+changes no production code. The signed verdict is in 8.10: **GO with conditions**, for ten layers at once, opt-in.
+
+Why again after section 7: with all KV on the device a decode step takes 22.57 ms against 35.51 ms at nearly equal
+experts (measured, [data](../backend/data/qwen4-decode-kv-on-device.md)). The mirror of section 7 keeps the host row
+writes and the indexer on the host, so it reaches 3 of the 12 copies a layer.
+
+Terms, beside those of section 7. The *room* is device memory for K, V and the indexer rows (raw key and pooled key)
+of the ten layers. It is reserved when the context opens and never moves. The *authority* is the side whose bytes are
+the truth: host or room, for all ten layers together. A *stay* is the time between a move in (host to room) and the
+next move back. *Marks* are two sets of cells: those the room wrote and the host does not have, and the reverse.
+Figures are marked measured, derived (arithmetic on measured figures) or inferred (reasoning no run has checked).
+Files without a directory are in `src/`; `ggml-sycl.cpp` is in `ggml/src/ggml-sycl/`. Lines were read at `b803a634e0`.
+
+### 8.1 The shape, and what broke in the others
+
+**Chosen.** After a prompt, the first one-token batch moves the marked cells to the room, and decode reads and writes
+only there. Any access to the bytes of the host tensors takes the authority back first and copies the marked cells.
+The hook is on the bytes, not on a list of calls.
+
+The lead's candidate has this shape. Six points of it did not hold:
+
+| Candidate | What is wrong | Instead |
+|---|---|---|
+| hand back at a list of calls | a caller nobody listed reads stale bytes. That is the dangerous direction | one accessor for the bytes (8.2) |
+| hand back before a sequence edit | `seq_rm` and `seq_cp` in one stream change metadata only (`llama-kv-cache.cpp:683`, `:740`) | no move. The K-shift that a `seq_add` causes touches bytes and goes through the accessor |
+| hand back before teardown | the contents die with the context | drain, drop the recordings, release |
+| copy "the cells written since" | they are not the cells above a frontier. A re-pooled block writes the row of its last member, and a step that completes no pool still writes the first cell that ends no pool, normally cell 0 (`llama-memory-hybrid-idx.cpp:1005-1018`) | a set of marks: the row list and the pooled row list of each step |
+| mark after the step | a failed step may have rewritten live pooled rows | mark before the step runs |
+| copy the filled cells at each move in | repeats the whole context every turn | copy the cells the host wrote since the last stay |
+
+**The alternative: device form, and the host kept complete by an asynchronous write-back at most N cells behind.**
+
+| | Chosen | Write-back |
+|---|---|---|
+| KV bytes copied in a decode step | 0 | 25,600 B, in 30 or more copies every N steps |
+| Truth | one side | both sides, so each cell needs a version: a pooled row can be rewritten while its copy is in flight |
+| Move back | the cells of the stay | at most N cells and the copies in flight |
+| Device lost | the context is lost | the context is lost too: the recurrent state of the other 30 layers is in device buffers (`llama-memory-recurrent.cpp:105-110`), and a SYCL error in a tensor copy ends the process (`ggml-sycl.cpp:110906-110910`) |
+
+Its only gain is a shorter move back: 25.6 MB after 1,000 steps, about 1.1 ms once (derived, at the 23.8 GB/s of the
+staging probe in [roofline](../backend/data/qwen4-b70-roofline.md)). It is not worth a second truth. It can be added
+later, because it only clears marks early.
+
+Section 7's mirror is the third shape. It stays on hold, and this section replaces it.
+
+### 8.2 Authority
+
+**The choke point** has two parts.
+
+1. *Bytes.* `llama_kv_cache::layers` is private (`llama-kv-cache.h:377`, `:455`), and every reader and writer below
+   gets its tensor from it. K5b replaces the direct uses of `.k`, `.v`, `.k_stream` and `.v_stream` by one accessor
+   with two intents. `HOST_BYTES` takes the authority back, then returns the host tensor. `GRAPH` returns the tensor
+   of the form the current step was given and moves nothing, because a worst-case graph is also built from it. `clear`
+   reaches the buffers through `ctxs_bufs` (`llama-kv-cache.cpp:677`) and asks for `HOST_BYTES` as well.
+2. *Form.* The step's form is chosen in `llama_memory_hybrid_idx_context::apply()`. It runs for every ubatch before
+   the graph is reused or built (`llama-context.cpp:6116`, `:6130`), and it already knows the pools the step writes.
+   The padded pool entry is picked later, when the inputs are set (`llama-memory-hybrid-idx.cpp:1005`). K5b moves that
+   choice into `apply()`, so that the write list is complete before the check. If the move back fails, `apply()` fails
+   and the decode returns an error. The authority and all marks are as before (8.3), and `llama_context::decode` then
+   removes the cells of the batch, as after any failed step (`llama-context.cpp:6750`).
+
+The attention cache and the indexer cache are two `llama_kv_cache` objects of one `llama_memory_hybrid_idx`. That object
+owns the one authority, and both caches point to it.
+
+| # (section 7) | Reader or writer | Needs | What moves the authority |
+|---|---|---|---|
+| W1 | `cpy_k`, `cpy_v` | side of the step's form | `apply()` |
+| W2 | `clear(true)` | host | accessor |
+| W3 | `state_read_data` | host; the bytes land later, in the reader's destructor, before the call returns | accessor, and it marks the cells it restores |
+| W4 | `state_clear` | host | accessor, marks |
+| W5 | stream copy in `update` | not reachable: the room asks for one stream | accessor all the same |
+| W6 | K-shift in `update` | host, a CPU graph | accessor at the start of `update`, marks every used cell |
+| R1 | `get_k`, `get_v`, masked attention | side of the step's form | `apply()` |
+| R2 | the same, row lists | host form only: no SYCL kernel takes a list (`fattn.cpp:2728-2732`) | `apply()`; device form turns lists off (8.4) |
+| R3 | `state_write_data` | host; the bytes are read in the writer's destructor | accessor. No decode runs in between |
+| R4 | on-device sequence state | host; it keeps a view of the host tensor between calls | accessor. The host tensor never moves, so the view stays valid |
+| R5 | device attention | room | `apply()` |
+| I1, I3 | raw key row, pooled row (`models/qwen4exp.cpp:1053`, `:1075`) | side of the step's form | `apply()` |
+| I2, I4 | gather of raw and pooled rows (`models/qwen4exp.cpp:1059`, `:1076`) | side of the step's form; padded pool reads name a cell of the batch | `apply()` |
+| new | `get_k_storage`, `get_layer_tensors` (`llama-kv-cache.cpp:1556`, `:1562`) | hand the tensor out | `get_k_storage` is `GRAPH` for the pool views; `get_layer_tensors` serves tests |
+
+Two readers stay outside the accessor. A cache that shares another cache's cells copies the tensor pointers when it is
+built (`llama-kv-cache.cpp:313-323`), so a context with a shared cache gets no room. Qwen4 shares none today; K5b checks
+it. A checkpoint with `PARTIAL_ONLY` skips the KV (`llama-kv-cache.cpp:2687`), so it causes no move.
+
+### 8.3 The two moves
+
+**When device form is allowed.** The batch is one ubatch of one token. The cache has one stream, F16 K and V and flash
+attention. All ten layers have their slots. Every row, every pooled row, every pool read and the padded extent are below
+the room size. The stay rule of 8.6 allows it. Otherwise the step runs in host form, which is today's graph.
+
+**Move in** (host to room):
+
+1. Take the claim of all ten slots. If one is missing or busy, give the others back and stay in host form.
+2. Queue the copies of the host marks below the room size on the context's compute queue, one for each run of cells,
+   tenant and layer. The host rows are complete: the CPU backend has finished its splits when the last host step
+   returns. No host writer can change them, because every one goes through the accessor.
+3. Clear those marks and set the authority to the room.
+4. Build and queue the decode step on the same in-order queue. The queue is the event that orders it after the copies,
+   so the submit thread waits for nothing.
+
+**Move back** (room to host):
+
+1. Wait once for the queue. This is the only wait of the design, and a prompt, a state save or a K-shift needs a quiet
+   queue anyway.
+2. Copy the room marks to the host tensors and wait for these copies.
+3. Clear the marks, set the authority to the host and release the claims with the last event.
+
+| Failure | Result |
+|---|---|
+| before either copy (claim refused, staging refused) | nothing changed; host form, or the caller gets an error on the way back |
+| during the move in | the host still has the authority, and its marks stay. The room holds a partial copy nobody reads |
+| during the move back | the room still has the authority and all its marks. Some host cells already hold the new bytes, which nobody reads. The caller gets an error, and the move can be repeated |
+| after the copy, before the publication | the same as during: authority and marks change together, last, in host memory |
+| a decode step fails | its cells were marked before it ran, so they come back |
+| the device is lost | all cells of the stay are lost, 25,600 B each, and the context with them (8.1) |
+
+Today a SYCL error inside a copy ends the process, so the two middle rows cover refusals that return. The rule holds for
+both. The prompt's cells keep a host copy, but it cannot be used without the recurrent state.
+
+### 8.4 The graph
+
+**Copies.** With all four tenants in the room, all 12 copies a layer of [decode
+edges](../backend/data/qwen4-decode-edges.md) disappear: rows 1 and 6 to 8 write to the room, rows 2 to 5 and 9 read
+from it, and rows 10 to 12 only served the CPU attention. The 12 copies once per step stay. The row lists of the KV
+writes now have to reach the device too, once per step and not per layer (inferred). The expert jobs on the CPU stay,
+about 45 a step. They are not scheduler copies.
+
+**Names.** The room has its own tensors with the row strides of the host tensors and `room` cells. `get_k`, `get_v`,
+`cpy_k`, `cpy_v` and `get_k_storage` return them in device form. The pool views take their cell count from the tensor
+(`llama-memory-hybrid-idx.cpp:684-689`), and `qwen4exp.cpp` needs no second path. Their names must contain `cache_k`
+or `cache_v`, which the attention code looks for (`ggml-sycl.cpp:71425-71432`), and must differ from the host names.
+
+**Executor.** `supports_op` sends a KV op to the CPU by the buffer type of its operand, not by the plan
+(`ggml-sycl.cpp:138718-138722`, `:138769`, `:138790`). A room tensor in a normal device buffer therefore runs on the GPU
+with no new plan published. But the KV buffer type cannot make the room: it follows the plan's owner of each layer, and
+that is the host (`ggml-sycl.cpp:56493`). K5 needs its own allocation.
+
+**Attention form.** The default host form uses row lists. Device form must set `n_group` to 0 in `sel_group`
+(`models/qwen4exp.cpp:891`) and use the mask, as the measured arms did.
+
+**Reuse.** `can_reuse` of the pool input compares sizes and `n_group` (`models/qwen4exp.cpp:865-873`), not the side.
+With row lists disabled both forms have equal sizes, so a graph of the other form would be reused. K5b adds the form
+there.
+
+**Replay.** Decode splits replay from keyed slots. The key holds every tensor name and the identity and offset of its
+buffer (`ggml-sycl.cpp:124588`), so a slot of one form cannot match the other. The room never moves, so a slot stays
+valid when the context comes back to it. Checked and not a problem: the default context turns whole-graph recording
+off for good at the first split-copy name, but keyed slots are exempt (`ggml-sycl.cpp:124513-124521`). Both measured
+arms recorded no expert op and so used keyed slots, about 40 and 1 a step (inferred from the code and their counters).
+The slot cache has a permanent off switch of its own, 512 warm-ups with no replay between them
+(`graph-segment-cache.hpp:117-147`). The stay rule keeps form changes far below that. Before the room is released, the
+recordings are dropped with `ggml_backend_sycl_graph_invalidate` (`ggml-sycl.cpp:128859`), which waits for the queue
+and has no production caller today.
+
+**Re-plans.** The scheduler plans again when a node changes its backend (`ggml/src/ggml-backend.cpp:3049-3066`): once
+at a move in and once at the first host step after a move back. A state save in the middle of decode causes none,
+because no host graph is built. Every 256 cells the read extent grows and the graph is rebuilt, as today. K6 reserves
+the device graph at the full room size at the move in, so that growth needs no larger plan. The extra time of the
+three slow steps at such a growth was 206 ms with KV on the device and 132 ms in the default arm (measured, one growth
+each). That is 0.3 ms a step more, spread over 256 steps (derived).
+
+**Comparing bits.** A re-plan changes logits through replay history (`wz1v`), and the two forms use different attention
+kernels. So "device form equals the default run" is never the test. Three checks replace it, each with
+`GGML_SYCL_DISABLE_GRAPH=1` in both arms:
+
+1. *The moves.* Force a move in and a move back at chosen steps and run decode in host form. The logits must equal the
+   plain host run in every bit.
+2. *The room.* Device form with a forced move back and in every k steps against device form without. Equal in every bit.
+3. *The kernels.* A shadow in one step: the same query, K, V and mask through both attentions, under the ruling of
+   section 6. The K and V writes, the pooled rows, the picks and the mask of that step must be equal in every bit for
+   the same inputs. Across steps the forms may drift, because attention feeds the later layers.
+
+### 8.5 Capacity
+
+A cell of ten layers takes 25,600 B. The planner leaves 90,072,678 B free, which holds 3,518 cells, or 3,328 as a
+multiple of
+256. A triplet is 3,342,336 B and costs 0.0006 ms a decode step (measured, one pair, and small against the noise).
+
+| Room, cells | MiB | Triplets displaced | Decode price, ms a step | Attention over the full room, ms a step more than at 2,048 cells |
+|---:|---:|---:|---:|---:|
+| 3,328 | 81.2 | 0 | 0 | 0.2 |
+| **8,192** | **200** | **36** | **0.02** | **0.8** |
+| 16,384 | 400 | 99 | 0.06 | 2.0 |
+| 32,768 | 800 | 225 | 0.14 | 4.2 |
+| 65,536 | 1,600 | 476 | 0.29 | 8.7 |
+
+All derived. The last column is a line through two measured points (84.6 us at 1,792 cells and 88.1 us at 2,048, a
+layer), so the lower rows are far extrapolations. It matters because the masked kernel reads every cell of the extent,
+while a CPU row list reads at most the 2,048 selected cells and a tail. Above some fill, device form loses to the
+default host form. The line puts that near 90,000 cells. The expert price never sets a limit in decode; this does.
+
+**Rule.** `room = 256 * floor(min(n_ctx, wanted) / 256)`, with `wanted` = **8,192 cells** in the first version. The
+planner takes the room before it places experts, as `hold_kv_context_room` does for contexts whose KV fits
+(`ggml/src/ggml-sycl/unified-cache.cpp:40408`). If the KV is on the device already, there is no room. If the bytes
+cannot be reserved, the context opens as today. 8,192 cells hold the 4,493-token gate prompt and a long answer for 36
+triplets, 0.5 percent of those resident. A larger room waits for the prompt price, which is **not known** (condition
+2).
+
+**Graph memory.** The device compute buffer is already reserved for the host form at the full context: 2,754.6 MiB
+(measured). The whole short arm, prompts of 512 tokens included, needed 528.2 MiB at 2,048 cells (measured). A
+one-token graph over 8,192 cells should fit in the existing buffer (inferred), and the allocator replaces a buffer
+only when it has to grow (`ggml/src/ggml-alloc.c:1016-1024`). So the plan charges nothing extra, and K6 stops if the
+buffer grows. Attention scratch outside that buffer is not known. K5 has to name it.
+
+### 8.6 Several turns
+
+| Event | Cells | Bytes | Copies | Time at 23.8 GB/s |
+|---|---|---:|---:|---:|
+| Move in after a prompt of 1,766 tokens | the prompt | 45.2 MB | 30 | 1.9 ms |
+| 128 decode steps | none | 0 | 0 | 0 |
+| Move back for the next prompt | 128, and cell 0 | 3.3 MB | 60 | 0.1 ms |
+| Move in after a second prompt of 500 tokens | 500 | 12.8 MB | 30 | 0.5 ms |
+| State save during decode | the cells of the stay | 25,600 B each | 60 | as above |
+| Largest move in, the whole room | 8,192 | 209.7 MB | 30 | 8.8 ms |
+
+Derived. A copy is one run of cells in one tenant (K, V or indexer row) of one layer. The fixed cost of a copy is not
+in the time; at the 16 us of a scheduler edge, 60 copies are 1 ms. The host memory is not pinned for the device, so
+the real rate may be lower.
+
+**The stay rule.** The first decode step after a prompt is slow in every arm (260 and 124 ms in the default arm, 192
+and 96 in the device arm, measured), so a move in at that step adds no slow step. Leaving and coming back in the
+middle of steady decode does: about 132 + 206 ms if a form change costs what a growth costs (inferred), which is 26
+steps of gain. So: a stay shorter than 32 steps makes the next move in wait for 32 one-token batches in a row.
+Otherwise the first one-token batch moves in. A draft model that alternates one-token and longer batches then moves
+twice and stays on the host.
+
+This differs from rule 3 of the plan ("no automatic re-promotion in the initial version"). Without a move back in, the
+gain ends at the first turn. The stay rule is the protection against ping-pong that rule 3 wanted. The plan text needs
+that change.
+
+### 8.7 Scope of the first version
+
+**All ten layers and all tenants, or nothing.** The measured gain belongs to a step with one split. One layer in the
+room removes one CPU island of ten and leaves the graph cut around the other nine, so it could show at most a tenth of
+the gain, about 1.3 ms (inferred). That is inside the 1.7 ms by which the default arm moves between loads. One layer
+is still useful as a correctness test, but not as a stop rule. The marks, the choke point and the moves do not depend
+on the number of layers.
+
+Not in the first version: a room that grows, a write-back, several streams, shared caches, more than one token in device
+form, FP8 or transposed V. All of these stay in host form.
+
+### 8.8 Hazards and tests
+
+The model is `kv_loan_test::room` in `ggml/src/ggml-sycl/tests/kv-loan-preflight.hpp`. The cases are `room_*` in
+`test-kv-runtime-demotion.cpp`. Host memory only. Device steps wait in a queue until something drains it, so a copy
+that starts too early reads old bytes. Every case compares the host bytes and what each step read with a second run
+that never leaves host form.
+
+| Rule | Hazard | Case |
+|---|---|---|
+| A | a host reader or writer that nobody taught about the room | `room_a_host_access` |
+| B | a pooled row below the frontier is not brought back | `room_b_pool_row` |
+| C | a failed step changed live rows and nobody marked them | `room_c_failed_step` |
+| D | a row, pooled row, pool read or padded read past the room | `room_d_past_room` |
+| E | a prompt batch runs in device form | `room_e_batch_shape` |
+| F | the room keeps old rows after a removal and a new prompt, or a restore | `room_f_host_mark` |
+| G | a copy fails and the authority or the marks have already changed | `room_g_partial_move`, each of the 18 copies in turn |
+| H | a graph of the other form is reused | `room_h_graph_form` |
+| I | the move back starts before the last step has run | `room_i_queued_work` |
+| J | the room is released under a queued step or a recording | `room_j_release` |
+| K | one layer has no slot and the others move | `room_k_all_layers` |
+| L | the authority moves at every change of batch shape | `room_l_short_stay` |
+
+`room_turns` checks the bytes and copies of 8.6, and that decode copies nothing. `room_random` runs 400 random mixes
+of prompts, decode steps, removals, edits, state reads and failures against the host-only run. Each case failed before
+any rule was written, and each of A to L fails again when only its own rule is off (`KRT_ROOM_OFF=<1 to 12>`). The
+model proves the decision rules. It does not prove a device queue, a real graph or a lifetime.
+
+### 8.9 What each later package implements
+
+The expected gain is **4.9 to 12.9 ms a step** of 35.5 (14 to 36 percent). The upper end is measured, as the
+difference of two arms. The device arm had a 2,048-cell context, so its prompt attention and compute buffer differed
+too. The lower end is derived: 3.0 ms of attention with a warm cache (section 7) and 120 copies at 16 us. It counts
+nothing for the single split. Both are for fills near 2,048 cells and against the masked host arm. Against the
+row-list host arm the gain is not known.
+
+| Package | Implements | Files | Test that fails first | Stops when |
+|---|---|---|---|---|
+| **K5** `0f3w` | The room: one slot a layer for K, V and indexer rows, taken by the planner before the experts, reserved through `unified_allocate_owner` and held as `mem_handle`. Named attention scratch | `unified-cache.cpp:40408`, `ggml-sycl.cpp:12284`, `kv-region-registry.hpp` | `test-kv-region-registry`: the n-th slot is refused, and no slot, claim or byte stays taken. `test-kv-runtime-demotion`: 8,192 cells cost 36 triplets | host admission or the default plan changes by one byte with the room off |
+| **K5b** `rs5a` | The accessor, the marks, the form in `apply()`, room tensors in the graph, `n_group` 0, the form in `can_reuse`. Off by default. No move yet | `llama-kv-cache.{h,cpp}`, `llama-memory-hybrid-idx.{h,cpp}`, `models/qwen4exp.cpp` | `test-kv-cache` with a CPU buffer as the room: write in device form, then save the state. `test-qwen4-kpool` edge census: device form has no copy per layer and one split | an access to the bytes cannot go through the accessor, or a layer keeps a copy |
+| **K6** `ov7m` | Both moves for ten layers, the stay rule, the device graph reserved at the room size, the recordings dropped before release. Then the shadow and the measurement | `llama-memory-hybrid-idx.cpp`, `llama-context.cpp`, `ggml-sycl.cpp` | `test-sycl-replan-hooks`: a delayed step and a fault at the n-th copy, on a device | a condition of 8.10 fails |
+| **K7** `mcgv` | Every row of the table in 8.2 driven on real caches: save, restore, clear, K-shift, removal, two contexts, both teardown orders, crossing the room size | `test-kv-cache`, `test-sycl-kv-view-resolution`, `test-kv-runtime-demotion` | each writer and reader during a stay, with the bytes compared | one of them sees or leaves bytes that differ from the host-only run |
+
+The title of K6 ("a single layer") and rule 3 of the plan have to change with this verdict.
+
+### 8.10 Verdict
+
+**GO with conditions**, for K5 and K5b now and for K6 when their tests pass. Signed: `llama.cpp-5n7k` design review,
+2026-12-23.
+
+For: one accessor covers every reader and writer found, all 12 copies a layer go, decode copies nothing and waits for
+nothing, a failed move loses nothing, and 200 MiB cost 36 of 6,604 triplets. No fixed rule is bent: the host
+reservation at open stays whole, prompt attention stays on the CPU, nothing is evicted, and the default does not
+change. Against: the full gain rests on one pair of runs, the comparison with the row-list default is missing, and the
+prompt price is missing.
+
+The verdict replaces the mirror of section 7. Its `mirror_*` cases can be retired when K5 starts.
+
+| # | Condition, measured by the lead | It fails when |
+|---|---|---|
+| 1 | Before K5: the default host arm with row lists against the masked arm, one load each | the row-list step is within 10 percent of 22.57 ms |
+| 2 | With K5: prompt t/s with and without the 36 triplets, paired | the prompt loses more than the noise of the pair |
+| 3 | Bit checks 1 and 2 of 8.4 | one bit differs |
+| 4 | Shadow run, check 3 of 8.4 | the ruling of section 6 is not met, or one generated token differs |
+| 5 | Scheduler splits, copies and replays of a decode step in the room | more than one split, one KV copy, or clearly more than one replay a step |
+| 6 | Device compute buffer and unified-cache allocations after the open | the buffer grows, or a move allocates device memory |
+| 7 | Paired interleaved runs against the fastest default host arm, moves included | the step is not more than 10 percent shorter |
+| 8 | A fill near 8,192 cells, the same comparison | device form is slower; then the room is made smaller |
+| 9 | The 4,493-token gate prompt, a second turn, and destroy with a queued step | text or bytes differ, or the kernel log is not clean |
