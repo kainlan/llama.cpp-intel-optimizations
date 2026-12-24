@@ -10,6 +10,7 @@
 //        attach reads the owner device's registry; four contexts x two buffers on
 //        four threads, every thread's slots checked, one thread parked mid-attach
 //        and its own result read after the release, with a global-scope control;
+//   K5   the decode room's slot table and hold (kv-decode-room-slots.hpp);
 //   H9   the lock witness and its controls; registry copy-in/copy-out and drops
 //        outside the lock; the outermost-only token; the two-phase guard; the
 //        release proc (steps 1-3 of §2.4.2) with its fence hand-off, idempotence,
@@ -43,6 +44,7 @@
 //
 // The build is -DNDEBUG, so CHECK is explicit and always runs.
 
+#include "../kv-decode-room-slots.hpp"
 #include "../kv-region-registry.hpp"
 
 #include <atomic>
@@ -1556,6 +1558,152 @@ int case_slot_events_are_two_facts() {
     return 0;
 }
 
+// A held plan of one slot per byte count, KV slots 0, 1, ...
+kv_decode_room room_of(const std::vector<size_t> & sizes) {
+    kv_decode_room room;
+    room.refusal = kv_decode_room_refusal::NONE;
+    room.n_cells = 8192;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        kv_decode_room_slot s;
+        s.slot    = static_cast<uint32_t>(i);
+        s.k_bytes = sizes[i];
+        room.bytes += s.bytes();
+        room.slots.push_back(s);
+    }
+    return room;
+}
+
+kv_decode_room_table::make_slot make_room_slot(drop_log & log) {
+    return [&log](const kv_decode_room_slot &) {
+        return make_handle(log);
+    };
+}
+
+// The room is reserved all or none: a refusal at the n-th slot drops the n-1 made before it and makes no later one.
+int case_decode_room_all_or_none() {
+    drop_log   log;
+    int        made    = 0;
+    uint32_t   refused = 99;
+    const auto make    = [&](const kv_decode_room_slot & s) -> kv_region_handle {
+        if (s.slot == 2) {
+            return nullptr;
+        }
+        ++made;
+        return make_handle(log);
+    };
+    auto table = kv_decode_room_table::reserve(room_of({ 100, 200, 300, 400 }), make, &refused);
+    CHECK(!table, "a refused slot refuses the room");
+    CHECK_EQ(refused, 2, "and names the slot that was refused");
+    CHECK_EQ(made, 2, "nothing is made after the refusal");
+    CHECK_EQ(log.drops.load(), 2, "every slot made before it is dropped");
+
+    kv_decode_room off;  // refusal OFF
+    CHECK(!kv_decode_room_table::reserve(off, make), "a plan that holds no room reserves none");
+    CHECK_EQ(made, 2, "and allocates nothing");
+
+    auto held = kv_decode_room_table::reserve(room_of({ 100, 200 }), make);
+    CHECK(held != nullptr, "control: the same maker fills a room it does not refuse");
+    CHECK_EQ(held->n_slots(), 2, "one slot a layer");
+    CHECK_EQ(held->bytes(), 300, "the bytes are the slots' sum");
+    CHECK_EQ(held->n_cells(), 8192, "the cells are the plan's");
+    CHECK_EQ(log.drops.load(), 2, "and nothing of it is dropped while it is held");
+    held.reset();
+    CHECK_EQ(log.drops.load(), 4, "its release drops both");
+    return 0;
+}
+
+// Two contexts that hold the same room never get the same slot, and a buffer takes the smallest slot that fits it.
+int case_decode_room_one_holder() {
+    drop_log            log;
+    kv_decode_room_hold hold;
+    CHECK(!hold.join(1), "nothing is held yet");
+    const auto make  = make_room_slot(log);
+    auto       first = hold.install(1, kv_decode_room_table::reserve(room_of({ 300, 100, 200 }), make));
+    CHECK(first != nullptr, "context 1 holds the room");
+    auto second = hold.join(2);
+    CHECK(second == first, "context 2 joins the same room");
+
+    kv_region_handle a, b, c, d;
+    CHECK_EQ(first->occupy(150, a), 2, "150 bytes take the 200-byte slot, the smallest that fits");
+    CHECK_EQ(second->occupy(150, b), 0, "the other context gets another slot, the 300-byte one");
+    CHECK_EQ(second->occupy(150, c), -1, "no free slot holds 150 bytes");
+    CHECK(!c, "and a refused caller gets no handle");
+    CHECK_EQ(first->occupy(50, c), 1, "a smaller buffer still fits the free slot");
+    CHECK_EQ(first->occupy(1, d), -1, "every slot is held");
+    CHECK(a && b && c && a != b && a != c && b != c, "three holders, three extents");
+    second->vacate(0);
+    CHECK_EQ(first->occupy(1, d), 0, "a vacated slot can be taken again");
+    CHECK(d == b, "with the same extent");
+    CHECK_EQ(log.drops.load(), 0, "occupying and vacating frees nothing");
+    return 0;
+}
+
+// The room lives while a context that joined it lives, and a buffer's slot handle keeps its own extent after that.
+int case_decode_room_release() {
+    drop_log            log;
+    kv_decode_room_hold hold;
+    const auto          make = make_room_slot(log);
+
+    hold.drop(1);  // a context that joined nothing
+    auto table = hold.install(1, kv_decode_room_table::reserve(room_of({ 100, 100 }), make));
+    CHECK(hold.join(2) == table, "context 2 joins");
+    CHECK(hold.install(3, kv_decode_room_table::reserve(room_of({ 100 }), make)) == table,
+          "a second reservation joins the held room");
+    CHECK_EQ(log.drops.load(), 1, "and its own slots are dropped");
+
+    kv_region_handle buffer;
+    CHECK(table->occupy(100, buffer) >= 0, "a buffer takes a slot");
+    table.reset();
+
+    hold.drop(1);
+    hold.drop(1);
+    hold.drop(7);
+    hold.drop(2);
+    CHECK(hold.held() != nullptr, "context 3 still holds the room");
+    CHECK_EQ(log.drops.load(), 1, "so nothing of it is dropped");
+    hold.drop(3);
+    CHECK(hold.held() == nullptr, "the last context releases the room");
+    CHECK_EQ(log.drops.load(), 2, "the free slot is dropped and the buffer's is not");
+    buffer.reset();
+    CHECK_EQ(log.drops.load(), 3, "the buffer's last drop frees its extent");
+
+    CHECK(hold.install(4, nullptr) == nullptr, "a refused reservation installs nothing");
+    CHECK(hold.join(4) == nullptr, "and leaves nothing to join");
+    return 0;
+}
+
+// Two threads that allocate and free room buffers never hold one slot at the same time.
+int case_decode_room_occupy_race() {
+    drop_log         log;
+    auto             table      = kv_decode_room_table::reserve(room_of({ 100, 100 }), make_room_slot(log));
+    std::atomic<int> holders[2] = { { 0 }, { 0 } };
+    std::atomic<int> overlap{ 0 };
+    std::atomic<int> won{ 0 };
+    const auto       churn = [&] {
+        for (int i = 0; i < 20000; ++i) {
+            kv_region_handle h;
+            const int        slot = table->occupy(100, h);
+            if (slot < 0) {
+                continue;
+            }
+            won.fetch_add(1);
+            if (holders[slot].fetch_add(1) != 0) {
+                overlap.fetch_add(1);
+            }
+            std::this_thread::yield();
+            holders[slot].fetch_sub(1);
+            table->vacate(slot);
+        }
+    };
+    std::thread a(churn), b(churn), c(churn);
+    a.join();
+    b.join();
+    c.join();
+    CHECK(won.load() > 0, "control: the slots are taken");
+    CHECK_EQ(overlap.load(), 0, "no two threads hold one slot");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1585,6 +1733,10 @@ int main() {
         { "claim_vs_table_race",             case_claim_vs_table_race             },
         { "stale_release_race",              case_stale_release_race              },
         { "slot_events_are_two_facts",       case_slot_events_are_two_facts       },
+        { "decode_room_all_or_none",         case_decode_room_all_or_none         },
+        { "decode_room_one_holder",          case_decode_room_one_holder          },
+        { "decode_room_release",             case_decode_room_release             },
+        { "decode_room_occupy_race",         case_decode_room_occupy_race         },
     };
     for (const test_case & c : cases) {
         if (c.fn() != 0) {
