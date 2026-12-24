@@ -5,9 +5,10 @@
 // the backend refuses a live device pointer.
 //
 // The first arms drive the registry alone. The others free real USM through unified_free_record and
-// unified_cache_raw_free_device on the opencl:cpu device, so no GPU, model or unified cache is touched. Exit 77 when
-// there is no opencl:cpu device.
+// unified_cache_raw_free_device on the opencl:cpu device, so no GPU, model or unified cache is touched. It reports a
+// skip when there is no opencl:cpu device.
 
+#include "../../../../tests/test-skip.h"  // LLAMA_TEST_EXIT_SKIP: the one definition of "77 means skip"
 #include "../alloc-registry.hpp"
 #include "../unified-cache.hpp"
 
@@ -156,7 +157,7 @@ int main() {
         q = std::make_unique<sycl::queue>(sycl::cpu_selector_v);
     } catch (const sycl::exception & e) {
         std::printf("SKIP: no opencl:cpu device (%s); registry arms: %d failure(s)\n", e.what(), failures);
-        return failures == 0 ? 77 : 1;
+        return failures == 0 ? LLAMA_TEST_EXIT_SKIP : 1;
     }
     free_record_of_one_allocation(*q);
     free_record_of_segments(*q);
