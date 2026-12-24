@@ -2,7 +2,7 @@
 //
 // Each of the five shapes the normal build runs is built on synthetic Q4_K weights (ggml's own quantiser over
 // pseudo-random floats, so every block has real scales) and an F16-exact activation, then run at each row count of
-// `compare_rows` (the floor, counts that are no multiple of 32, both sides of the one-row-tile limit, 512) three
+// `compare_rows` (the floor, counts that are no multiple of 32, both sides of the one-row-tile limit, 512) four
 // ways:
 //   * the kernel under test, called directly on device buffers from the unified cache;
 //   * the reference the kernel must equal in bits: a ggml graph on the SYCL backend, MUL_MAT of the same Q4_K
@@ -11,7 +11,11 @@
 //     not run the kernels under test as the reference. The joint shape's reference is SWIGLU of the two matmuls,
 //     cast to F16;
 //   * a host reference, sampled tokens (the last row of each count among them) by every column, with ggml's Q4_K
-//     row decode rounded to F16 and a double accumulation, which bounds the error without saying anything about bits.
+//     row decode rounded to F16 and a double accumulation, which bounds the error without saying anything about bits;
+//   * the kernel's own longer runs, which it must equal in bits. An element the kernel cuts as at 512 rows
+//     (q4-prompt-split.hpp) is compared with the 512-row run. Down, O, and gate and up cut differently at 256 rows or
+//     fewer: the elements that differ so are compared with the 256-row run, and at 256 rows with none. The joint
+//     kernel's two F32 prefixes are compared as its output is.
 // Every buffer a kernel writes carries guard rows behind its last row, which must come back unchanged, and the
 // activation carries guard rows of F16 NaN, which reach a result if a kernel reads past the last row and uses it.
 // Shapes: FFN down (k 19968, n 6656), attention output (k 4096, n 6656), query / attention gate with the 6-panel
@@ -21,12 +25,14 @@
 // at each row count of `timing_rows`, for the kernels and for the same matmuls on the ordinary oneDNN route (which
 // includes its own F32 -> F16 cast of the activation; the kernels take F16).
 //
-// The negative control runs the down shape at 512 rows with no cut (one linear reduction over k). It is correct to
-// the tolerance and must differ from the reference in bits, which shows the bit comparison can tell the cut
-// from no cut, and so that the cut is what the kernels reproduce.
+// There are two negative controls, both on the down shape. The run at 512 rows with no cut (one linear reduction
+// over k) is correct to the tolerance and must differ from the reference in bits, which shows the bit comparison can
+// tell the cut from no cut, and so that the cut is what the kernels reproduce. The 256-row run compared whole with
+// the 512-row run, the cuts ignored, must differ, which shows the comparison with the kernel's own runs can fail.
 //
-// On a mismatch the shape, the first differing element, both values and the driver version are printed. The
-// process exits 1 on any failure, 77 when there is no SYCL GPU or the device is not a G31.
+// On a mismatch the shape, the first differing element and, against oneDNN, both values and the driver version are
+// printed, and the run goes on to the next row count and shape. The process exits 1 on any failure, 77 when there is
+// no SYCL GPU or the device is not a G31.
 //
 // The reference path runs the backend's own dequantisation and oneDNN, with no planned slots in this bare
 // fixture: a mismatch can therefore come from the reference not taking the path production takes, which the
@@ -295,6 +301,145 @@ std::vector<double> sample_doubles(const std::vector<float> & v) {
     return std::vector<double>(v.begin(), v.end());
 }
 
+struct shape_case {
+    const char * name;
+    int64_t      k;
+    int64_t      n;
+    int          kind;  // 0 project, 1 hint, 2 kv, 3 joint
+};
+
+// The real rows of the buffers one kernel run wrote.
+struct kernel_run {
+    int                   rows   = 0;     // 0: no run
+    bool                  inside = true;  // the guard rows behind every buffer are unchanged
+    std::vector<float>    f32;            // a projection's output
+    std::vector<uint16_t> f16;            // the joint kernel's output
+    std::vector<float>    prefix;         // the joint kernel's two F32 scratch buffers
+    std::vector<float>    up_prefix;
+};
+
+// Runs the kernel of shape `c` on `rows` rows and reads back what it wrote. `wu` is the joint shape's up weight.
+kernel_run run_kernel(const gpu_io &                gpu,
+                      const shape_case &            c,
+                      const ggml_sycl::mem_handle & w,
+                      const ggml_sycl::mem_handle & wu,
+                      const ggml_sycl::mem_handle & a,
+                      int                           rows) {
+    const size_t values = static_cast<size_t>(rows) * static_cast<size_t>(c.n);
+    kernel_run   run;
+    run.rows = rows;
+    if (c.kind == 3) {
+        const guarded prefix(gpu, c.n * sizeof(float), rows);
+        const guarded up_prefix(gpu, c.n * sizeof(float), rows);
+        const guarded out(gpu, c.n * sizeof(uint16_t), rows);
+        ggml_sycl_q4_prompt_joint(gpu.q, gpu.ptr(w), gpu.ptr(wu), gpu.ptr(a), static_cast<float *>(gpu.ptr(prefix.h)),
+                                  static_cast<float *>(gpu.ptr(up_prefix.h)), gpu.ptr(out.h), rows)
+            .wait_and_throw();
+        run.f16.resize(values);
+        run.prefix.resize(values);
+        run.up_prefix.resize(values);
+        run.inside = out.read(gpu, run.f16.data(), c.name, rows);
+        run.inside &= prefix.read(gpu, run.prefix.data(), c.name, rows);
+        run.inside &= up_prefix.read(gpu, run.up_prefix.data(), c.name, rows);
+        return run;
+    }
+    const guarded out(gpu, c.n * sizeof(float), rows);
+    float *       y = static_cast<float *>(gpu.ptr(out.h));
+    if (c.kind == 0) {
+        ggml_sycl_q4_prompt_project(gpu.q, gpu.ptr(w), gpu.ptr(a), y, static_cast<int>(c.k), static_cast<int>(c.n),
+                                    rows)
+            .wait_and_throw();
+    } else if (c.kind == 1) {
+        ggml_sycl_q4_prompt_project_hint(gpu.q, gpu.ptr(w), gpu.ptr(a), y, rows).wait_and_throw();
+    } else {
+        const ggml_sycl::mem_handle leaves = gpu.alloc(ggml_sycl_q4_prompt_leaf_bytes);
+        ggml_sycl_q4_prompt_project_kv(gpu.q, gpu.ptr(w), gpu.ptr(a), gpu.ptr(leaves), y, rows).wait_and_throw();
+    }
+    run.f32.resize(values);
+    run.inside = out.read(gpu, run.f32.data(), c.name, rows);
+    return run;
+}
+
+// The earlier run that element `i` (row-major, rows x n) of a `rows`-row batch must equal in bits, or null. The
+// kernel reduces an element in the order its cut gives (q4_prompt_split; K and V have no cut, and the function
+// returns k for their shape), so it is the 512-row run where the batch cuts the element as that run does, else the
+// kept shorter run, if that one cuts it the same.
+const kernel_run * same_order_run(const shape_case & c,
+                                  int                rows,
+                                  size_t             i,
+                                  const kernel_run & full,
+                                  const kernel_run & shorter) {
+    const int k   = static_cast<int>(c.k);
+    const int n   = static_cast<int>(c.n);
+    const int row = static_cast<int>(i / static_cast<size_t>(n));
+    const int col = static_cast<int>(i % static_cast<size_t>(n));
+    const int cut = q4_prompt_split(k, n, row, col, rows);
+    if (full.rows != 0 && cut == q4_prompt_split(k, n, row, col)) {
+        return &full;
+    }
+    if (shorter.rows != 0 && cut == q4_prompt_split(k, n, row, col, shorter.rows)) {
+        return &shorter;
+    }
+    return nullptr;
+}
+
+struct own_count {
+    size_t differ     = 0;  // elements whose bits differ from the run they were compared with
+    size_t uncompared = 0;  // elements with no earlier run of the same order
+    size_t first      = 0;  // the first differing element
+    int    first_rows = 0;  // and the rows of the run it was compared with
+};
+
+// Compares one buffer of a run, element for element, with the earlier run `pick` names for it (null: none).
+template <class T, class Pick>
+own_count compare_own(const std::vector<T> & got, std::vector<T> kernel_run::* buffer, const Pick & pick) {
+    own_count count;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const kernel_run * ref = pick(i);
+        if (ref == nullptr) {
+            ++count.uncompared;
+        } else if (std::memcmp(&got[i], &(ref->*buffer)[i], sizeof(T)) != 0) {
+            if (count.differ++ == 0) {
+                count.first      = i;
+                count.first_rows = ref->rows;
+            }
+        }
+    }
+    return count;
+}
+
+// The kernel against its own earlier runs, over every buffer it wrote. Prints the counts and returns their sums.
+own_count check_own(const shape_case & c, const kernel_run & run, const kernel_run & full, const kernel_run & shorter) {
+    const auto pick = [&](size_t i) {
+        return same_order_run(c, run.rows, i, full, shorter);
+    };
+    own_count  total;
+    const auto check = [&](const char * what, const auto buffer) {
+        const auto & got = run.*buffer;
+        if (got.empty()) {
+            return;
+        }
+        const own_count count = compare_own(got, buffer, pick);
+        if (count.differ != 0) {
+            std::fprintf(stderr,
+                         "  MISMATCH %s rows %d %s: first difference from the %d-row run at token %zu column %zu\n",
+                         c.name, run.rows, what, count.first_rows, count.first / static_cast<size_t>(c.n),
+                         count.first % static_cast<size_t>(c.n));
+        }
+        std::fprintf(stderr,
+                     "  rows %d %s: %zu of %zu elements differ from the kernel's longer runs; %zu have no run of "
+                     "their order\n",
+                     run.rows, what, count.differ, got.size() - count.uncompared, count.uncompared);
+        total.differ += count.differ;
+        total.uncompared += count.uncompared;
+    };
+    check("output", &kernel_run::f32);
+    check("output", &kernel_run::f16);
+    check("gate prefix", &kernel_run::prefix);
+    check("up prefix", &kernel_run::up_prefix);
+    return total;
+}
+
 // --time: the three groups of the prompt path at each row count, kernels beside the ordinary route.
 void run_timing(const gpu_io & gpu, ggml_backend_t backend, xorshift & rng) {
     constexpr int64_t k    = 6656;
@@ -391,13 +536,6 @@ int main(int argc, char ** argv) {
             return 0;
         }
 
-        struct shape_case {
-            const char * name;
-            int64_t      k;
-            int64_t      n;
-            int          kind;  // 0 project, 1 hint, 2 kv, 3 joint
-        };
-
         const shape_case cases[] = {
             { "down k19968 n6656",                 19968, 6656,  0 },
             { "out k4096 n6656",                   4096,  6656,  0 },
@@ -406,86 +544,106 @@ int main(int argc, char ** argv) {
             { "joint gate+up+swiglu k6656 n19968", 6656,  19968, 3 },
         };
 
-        // Kept from the down case for the negative control.
+        // Kept from the down case for the control with no cut.
         std::vector<float>    down_ref;
         ggml_sycl::mem_handle down_w, down_a;
+        bool                  own_control_ran = false;
 
         for (const shape_case & c : cases) {
             std::fprintf(stderr, "%s\n", c.name);
-            const std::vector<uint8_t>  w     = make_weight(rng, c.n, c.k);
-            std::vector<uint8_t>        w2v   = c.kind == 3 ? make_weight(rng, c.n, c.k) : std::vector<uint8_t>();
-            const std::vector<float>    act   = make_activation(rng, c.k);
-            const std::vector<uint16_t> act_h = to_f16_bits(act);
+            try {
+                const std::vector<uint8_t>  w     = make_weight(rng, c.n, c.k);
+                std::vector<uint8_t>        w2v   = c.kind == 3 ? make_weight(rng, c.n, c.k) : std::vector<uint8_t>();
+                const std::vector<float>    act   = make_activation(rng, c.k);
+                const std::vector<uint16_t> act_h = to_f16_bits(act);
 
-            const ggml_sycl::mem_handle hw       = gpu.alloc_bytes(w);
-            const ggml_sycl::mem_handle hwu      = c.kind == 3 ? gpu.alloc_bytes(w2v) : ggml_sycl::mem_handle();
-            const std::vector<double>   host_ref = host_reference(w, c.kind == 3 ? &w2v : nullptr, act, c.k, c.n);
+                const ggml_sycl::mem_handle hw       = gpu.alloc_bytes(w);
+                const ggml_sycl::mem_handle hwu      = c.kind == 3 ? gpu.alloc_bytes(w2v) : ggml_sycl::mem_handle();
+                const std::vector<double>   host_ref = host_reference(w, c.kind == 3 ? &w2v : nullptr, act, c.k, c.n);
 
-            for (const int rows : compare_rows) {
-                std::vector<float>    ref_f32;
-                std::vector<uint16_t> ref_f16;
-                require(run_reference(backend.get(), w, c.kind == 3 ? &w2v : nullptr, act, c.k, c.n, rows, ref_f32,
-                                      ref_f16),
-                        "reference graph failed");
-                const ggml_sycl::mem_handle ha     = gpu.alloc_activation(act_h, c.k, rows);
-                const size_t                values = static_cast<size_t>(rows) * static_cast<size_t>(c.n);
-                size_t                      differ = 0;
-                double                      nmse   = 0;
-                double                      limit  = 0;
-                bool                        inside = true;
+                // The runs later batches are compared with: the 512-row one, and the first after it with elements
+                // that the 512-row batch cuts differently.
+                kernel_run full, shorter;
 
-                if (c.kind == 3) {
-                    const guarded prefix(gpu, c.n * sizeof(float), rows);
-                    const guarded up_prefix(gpu, c.n * sizeof(float), rows);
-                    const guarded out(gpu, c.n * sizeof(uint16_t), rows);
-                    ggml_sycl_q4_prompt_joint(q, gpu.ptr(hw), gpu.ptr(hwu), gpu.ptr(ha),
-                                              static_cast<float *>(gpu.ptr(prefix.h)),
-                                              static_cast<float *>(gpu.ptr(up_prefix.h)), gpu.ptr(out.h), rows)
-                        .wait_and_throw();
-                    std::vector<uint16_t> got(values);
-                    std::vector<float>    scratch(values);
-                    inside = out.read(gpu, got.data(), c.name, rows);
-                    inside &= prefix.read(gpu, scratch.data(), c.name, rows);
-                    inside &= up_prefix.read(gpu, scratch.data(), c.name, rows);
-                    differ = compare_f16(c.name, got, ref_f16, c.n, driver);
-                    std::vector<double> gotd(got.size());
-                    for (size_t i = 0; i < got.size(); ++i) {
-                        gotd[i] = ggml_fp16_to_fp32(got[i]);
+                for (const int rows : compare_rows) {
+                    try {
+                        const ggml_sycl::mem_handle ha  = gpu.alloc_activation(act_h, c.k, rows);
+                        const kernel_run            run = run_kernel(gpu, c, hw, hwu, ha, rows);
+
+                        std::vector<double> got = sample_doubles(run.f32);
+                        for (const uint16_t h : run.f16) {
+                            got.push_back(ggml_fp16_to_fp32(h));
+                        }
+                        const double nmse  = nmse_sampled(got, host_ref, c.n, rows);
+                        const double limit = c.kind == 3 ? 1e-5 : 1e-6;
+                        bool         bad   = !run.inside || !(nmse <= limit);
+
+                        // The kernel's own runs first: a reference graph that aborts the process cannot hide them.
+                        bool keep = false;
+                        if (rows != max_rows) {
+                            if (full.rows == 0) {
+                                std::fprintf(stderr, "  FAIL %s rows %d: no 512-row run to compare with\n", c.name,
+                                             rows);
+                                bad = true;
+                            }
+                            const own_count own = check_own(c, run, full, shorter);
+                            bad |= own.differ != 0;
+                            keep = shorter.rows == 0 && own.uncompared != 0;
+                        }
+                        // Negative control of that comparison: whole against the 512-row run, down must differ.
+                        if (keep && full.rows != 0 && c.kind == 0 && c.k == 19968) {
+                            const own_count wrong =
+                                compare_own(run.f32, &kernel_run::f32, [&](size_t) { return &full; });
+                            std::fprintf(stderr,
+                                         "  control: rows %d against the 512-row run with the cuts ignored: %zu of %zu "
+                                         "elements differ\n",
+                                         rows, wrong.differ, run.f32.size());
+                            if (wrong.differ == 0) {
+                                std::fprintf(stderr,
+                                             "  FAIL: the comparison with the kernel's own runs cannot tell the two "
+                                             "orders apart\n");
+                                bad = true;
+                            }
+                            own_control_ran = true;
+                        }
+                        if (rows == max_rows) {
+                            full = run;
+                        } else if (keep) {
+                            shorter = run;
+                        }
+
+                        std::vector<float>    ref_f32;
+                        std::vector<uint16_t> ref_f16;
+                        require(run_reference(backend.get(), w, c.kind == 3 ? &w2v : nullptr, act, c.k, c.n, rows,
+                                              ref_f32, ref_f16),
+                                "reference graph failed");
+                        const size_t differ = c.kind == 3 ? compare_f16(c.name, run.f16, ref_f16, c.n, driver) :
+                                                            compare_f32(c.name, run.f32, ref_f32, c.n, driver);
+                        std::fprintf(stderr,
+                                     "  rows %d: %zu of %zu elements differ from the oneDNN reference; NMSE vs host "
+                                     "%.3g\n",
+                                     rows, differ, static_cast<size_t>(rows) * static_cast<size_t>(c.n), nmse);
+                        if (differ != 0 || bad) {
+                            ++failed;
+                        }
+                        if (c.kind == 0 && c.k == 19968 && rows == max_rows) {
+                            down_ref = ref_f32;
+                            down_w   = hw;
+                            down_a   = ha;
+                        }
+                    } catch (const std::exception & e) {
+                        std::fprintf(stderr, "  FAIL %s rows %d: %s\n", c.name, rows, e.what());
+                        ++failed;
                     }
-                    nmse  = nmse_sampled(gotd, host_ref, c.n, rows);
-                    limit = 1e-5;
-                } else {
-                    const guarded out(gpu, c.n * sizeof(float), rows);
-                    float *       y = static_cast<float *>(gpu.ptr(out.h));
-                    if (c.kind == 0) {
-                        ggml_sycl_q4_prompt_project(q, gpu.ptr(hw), gpu.ptr(ha), y, static_cast<int>(c.k),
-                                                    static_cast<int>(c.n), rows)
-                            .wait_and_throw();
-                    } else if (c.kind == 1) {
-                        ggml_sycl_q4_prompt_project_hint(q, gpu.ptr(hw), gpu.ptr(ha), y, rows).wait_and_throw();
-                    } else {
-                        const ggml_sycl::mem_handle hl = gpu.alloc(ggml_sycl_q4_prompt_leaf_bytes);
-                        ggml_sycl_q4_prompt_project_kv(q, gpu.ptr(hw), gpu.ptr(ha), gpu.ptr(hl), y, rows)
-                            .wait_and_throw();
-                    }
-                    std::vector<float> got(values);
-                    inside = out.read(gpu, got.data(), c.name, rows);
-                    differ = compare_f32(c.name, got, ref_f32, c.n, driver);
-                    nmse   = nmse_sampled(sample_doubles(got), host_ref, c.n, rows);
-                    limit  = 1e-6;
                 }
-                std::fprintf(stderr,
-                             "  rows %d: %zu of %zu elements differ from the oneDNN reference; NMSE vs host %.3g\n",
-                             rows, differ, values, nmse);
-                if (differ != 0 || !inside || !(nmse <= limit)) {
-                    ++failed;
-                }
-                if (c.kind == 0 && c.k == 19968 && rows == max_rows) {
-                    down_ref = ref_f32;
-                    down_w   = hw;
-                    down_a   = ha;
-                }
+            } catch (const std::exception & e) {
+                std::fprintf(stderr, "  FAIL %s: %s\n", c.name, e.what());
+                ++failed;
             }
+        }
+        if (!own_control_ran) {
+            std::fprintf(stderr, "FAIL: the control of the comparison with the kernel's own runs did not run\n");
+            ++failed;
         }
 
         // Negative control: the down shape with no cut must be correct to the tolerance yet differ in bits.
@@ -525,8 +683,8 @@ int main(int argc, char ** argv) {
             return 1;
         }
         std::fprintf(stderr,
-                     "PASS: five Q4_K prompt projections equal deterministic oneDNN in bits at every row count, "
-                     "control differs\n");
+                     "PASS: five Q4_K prompt projections equal deterministic oneDNN and their own longer runs in bits "
+                     "at every row count, controls differ\n");
         return 0;
     } catch (const std::exception & e) {  // a sycl::exception is a std::exception: a device failure is a failure
         std::fprintf(stderr, "FAIL: %s\n", e.what());
