@@ -2163,7 +2163,6 @@ llama_context::llama_context(
 
         // a measure-only context's memory sits on dummy buffers too, whatever the model's no_alloc
         memory.reset(model.create_memory(params_mem, cparams, measure_only));
-        llama_context_wire_kv_room(memory.get(), backends);
 
         // llama.cpp-p6i0: the state this context's memory allocated against the state term the load planned. A
         // measure-only context is the measure itself and allocates nothing.
@@ -2173,6 +2172,7 @@ llama_context::llama_context(
                                                  memory->memory_breakdown(), cparams.n_seq_max);
         }
 #endif
+        llama_context_wire_kv_room(memory.get(), backends);
     }
 
     // the measure-only context's one MEASURE, on a scheduler of its own: no ALLOC, no ladder, no publish
