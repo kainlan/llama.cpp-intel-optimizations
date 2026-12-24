@@ -224,14 +224,16 @@ void dequantize_row_q8_0_coalesced_to_fp32_rowmajor(
     dpct::queue_ptr stream);
 
 // Q8_0 SOA to row-major f16. src is a complete SOA buffer of total_rows rows whose scale planes have
-// matrix_rows rows each (q8-scale-plane.hpp); total_rows % matrix_rows == 0.
+// matrix_rows rows each (q8-scale-plane.hpp); total_rows % matrix_rows == 0. matrix < 0 converts every row;
+// otherwise dst receives the matrix_rows rows of that matrix only.
 void dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(const void *    src,
                                                   sycl::half *    dst,
                                                   int             blocks_per_row,
                                                   int             total_rows,
                                                   int             matrix_rows,
                                                   dpct::queue_ptr stream,
-                                                  sycl::event *   out_event = nullptr);
+                                                  sycl::event *   out_event = nullptr,
+                                                  int             matrix    = -1);
 
 // llama.cpp-hz8c: the sg4 kernel of the converter above, submitted alone. The caller guarantees the geometry
 // ggml_sycl_q8_0_soa_fp16_sg4_eligible(blocks_per_row, total_rows, src, dst) checks (q8-soa-fp16-sg4.hpp); the
@@ -241,7 +243,8 @@ sycl::event dequantize_q8_0_soa_kbn_to_fp16_sg4(const void *    src,
                                                 int             blocks_per_row,
                                                 int             total_rows,
                                                 int             matrix_rows,
-                                                dpct::queue_ptr stream);
+                                                dpct::queue_ptr stream,
+                                                int             matrix = -1);
 
 // Convert rows [first, first + count) of a complete contiguous one-matrix Q8_0 SOA
 // weight [rows][k] (scale plane of `rows` rows) to a compact [count][k] f16 buffer. Pass the unshifted

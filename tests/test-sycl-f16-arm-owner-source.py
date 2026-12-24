@@ -2,32 +2,23 @@
 """The f16 dequant arm reads an SOA plane through the owner the resolver names, and a refusal fails the graph.
 
 With comments blanked, in ggml-sycl.cpp, ggml_sycl_dequant_f16_from_loaded_layout:
-  1. Every call to ggml_sycl_acquire_weight_layout sits inside the branch whose condition names the handle kind
-     mem_handle_kind::WEIGHT: the cache lease is asked only for a weight the cache placed.
-  D. The function declares owner exactly once (a shadowing declaration in a branch would leave the retained owner
-     empty), assigns owner exactly twice (once per owner branch) and plane exactly three times (its declaration and
-     once per owner branch), so nothing reassigns either between the owner branches and the converter. With string
-     literals blanked too, the token owner occurs exactly 6 times, each inside one of six allowed forms used once
-     each: the declaration, the two owner assignments, the WEIGHT branch's plane = owner.resolve(ctx.device).ptr;,
-     the identity check and { std::move(owner) } in the retain call. So nothing moves, swaps or empties owner.
-  W. The WEIGHT branch reads plane = owner.resolve(ctx.device).ptr;: the plane comes from the lease it holds, not
-     from the resolver's answer, whose retention ends at return.
-  H. The tensor's handle is &extra->data_handle[ctx.device] and no other data_handle slot is named.
-  2. The condition of the branch that names mem_handle_kind::CHUNK_LEASE is, whitespace-normalized, exactly
-     tensor_handle->kind() == ggml_sycl::mem_handle_kind::CHUNK_LEASE && tensor_handle->device() == ctx.device &&
-     loaded.layout == GGML_LAYOUT_SOA && loaded.retention == nullptr. A resolution that carries its own retention
-     (the resolver's fallback to a cache pointer) did not come from the tensor's handle. The layout conjunct
-     restates what holds there already (a layout other than SOA is refused before the branches); it is pinned as a
-     restatement, not as load-bearing.
-  I. In that branch, after owner = *tensor_handle and before plane = loaded.ptr, the copy is tied to the pointer the
-     kernel reads: if (owner.resolve(ctx.device).ptr != loaded.ptr) refuses with the named refusal.
-  3. That branch chains the ready event with ggml_sycl_chain_ready_event_if_needed(*stream, loaded,
-     ggml_sycl_chain_same_queue_identity(*stream, &stream_identity), GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT), and
-     the branch precedes the SOA converter call to_fp16(plane, ...).
-  4. The CHUNK_LEASE branch assigns owner = *tensor_handle, the WEIGHT branch owner = ggml_sycl_acquire_weight_layout(
-     ...), and after the SOA converter call the function passes std::move(owner) to retain_handles_until_event.
-  O. The else after the CHUNK_LEASE branch refuses by name: "the SOA plane has no owner the arm can hold".
+  1. The function asks for no owner of its own: it names neither ggml_sycl_acquire_weight_layout nor a data_handle
+     slot, and calls ggml_sycl_own_soa_plane(src0, ctx.device, loaded, &plane) once, on the resolver's answer.
+  D. The function declares owner exactly once, initialized by that call, and never assigns it again; plane is assigned
+     only by its nullptr declaration. With string literals blanked, the token owner occurs only in the declaration and
+     in { std::move(owner) } in the retain call, so nothing moves, swaps or empties owner.
+  2. A null plane is refused by name, "the SOA plane has no owner the arm can hold", ahead of the converter.
+  3. The ready event is chained with ggml_sycl_chain_ready_event_if_needed(*stream, loaded,
+     ggml_sycl_chain_same_queue_identity(*stream, &stream_identity), GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT) ahead
+     of the SOA converter call to_fp16(plane, ...).
+  4. After the SOA converter call the function passes std::move(owner) to retain_handles_until_event.
   5. The function body has no .wait(, ->wait( and no wait_and_throw(.
+In ggml_sycl_own_soa_plane:
+  L. An answer that is not an SOA plane on the device returns first, with the plane left null.
+  R. An answer with a retention of its own (the resolver's fallback to a cache pointer) is held by that retention.
+  O. A plane in the tensor's own range is held by make_data_ptr_handle's handle for that pointer.
+  W. Any other plane is held by a cache lease, and is read through that lease, not from the resolver's answer, whose
+     retention ends at return.
 And in ggml_sycl_op_mul_mat_call and ggml_sycl_op_mul_mat:
   6. The helper's body is one try around call() whose first catch is catch (const ggml_sycl_fallback_error &) with a
      body of throw; alone (the form check-sycl-alloc-zone-contract accepts as a guard), followed by a
@@ -48,45 +39,40 @@ SYCL = ROOT / "ggml/src/ggml-sycl/ggml-sycl.cpp"
 F16_SIG = "static void ggml_sycl_dequant_f16_from_loaded_layout("
 MUL_MAT_SIG = "static bool ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx,"
 HELPER_SIG = "static void ggml_sycl_op_mul_mat_call(call_t && call)"
+OWN_SIG = "static ggml_sycl::mem_handle ggml_sycl_own_soa_plane("
 OP_CALL = re.compile(r"\bop\(ctx, src0, src1, dst,")
 GUARDED_CALL = re.compile(r"\bggml_sycl_op_mul_mat_call\(\[&\]\s*\{\s*op\(ctx, src0, src1, dst,")
 CONVERTER = "to_fp16(plane, dst_f16, ne, stream);"
 NO_OWNER = 'refuse("f16 dequant arm: the SOA plane has no owner the arm can hold");'
-KIND = "tensor_handle->kind() == ggml_sycl::mem_handle_kind::CHUNK_LEASE"
-DEVICE = "tensor_handle->device() == ctx.device"
-CHUNK_CONDITION = ("if (" + KIND + " && " + DEVICE + " && loaded.layout == GGML_LAYOUT_SOA && "
-                   "loaded.retention == nullptr)")
-# The six forms the token owner may appear in, each exactly once (string literals blanked).
-OWNER_FORMS = (r"ggml_sycl::mem_handle\s+owner\s*;", r"\bowner\s*=\s*ggml_sycl_acquire_weight_layout\(",
-               r"\bplane\s*=\s*owner\.resolve\(ctx\.device\)\.ptr;", r"\bowner\s*=\s*\*tensor_handle;",
-               r"if\s*\(\s*owner\.resolve\(ctx\.device\)\.ptr\s*!=\s*loaded\.ptr\s*\)",
-               r"retain_handles_until_event\(\s*\{\s*std::move\(owner\)\s*\}")
-WEIGHT_PLANE = r"\bplane\s*=\s*owner\.resolve\(ctx\.device\)\.ptr;"
-IDENTITY = re.compile(r"if \(owner\.resolve\(ctx\.device\)\.ptr != loaded\.ptr\) \{\s*" + re.escape(NO_OWNER) +
-                      r"\s*\}")
+TAKE = r"ggml_sycl::mem_handle\s+owner\s*=\s*ggml_sycl_own_soa_plane\(src0, ctx\.device, loaded, &plane\);"
+# The forms the token owner may appear in, each exactly once (string literals blanked).
+OWNER_FORMS = (TAKE, r"retain_handles_until_event\(\s*\{\s*std::move\(owner\)\s*\}")
+REFUSE_NULL = re.compile(r"if \(plane == nullptr\) \{\s*" + re.escape(NO_OWNER) + r"\s*\}")
+NOT_SOA = re.compile(r"\*plane = nullptr;\s*if \(!loaded \|\| !loaded\.on_device \|\| loaded\.layout != GGML_LAYOUT_SOA\) "
+                     r"\{\s*return \{\};\s*\}")
+RETAINED = re.compile(r"if \(loaded\.retention\) \{\s*\*plane = loaded\.ptr;\s*return \*loaded\.retention;\s*\}")
+OWN_RANGE = re.compile(r"if \(loaded\.ptr == src0->data\) \{\s*\*plane = loaded\.ptr;\s*"
+                       r"return make_data_ptr_handle\(src0, device, loaded\.ptr\);\s*\}")
+LEASE = re.compile(r"ggml_sycl::mem_handle lease = ggml_sycl_acquire_weight_layout\(src0, device, GGML_LAYOUT_SOA\);"
+                   r"\s*\*plane\s*= lease\.resolve\(device\)\.ptr;\s*return lease;\s*\}")
 CHAIN = re.compile(r"ggml_sycl_chain_ready_event_if_needed\(\*stream,\s*loaded,\s*ggml_sycl_chain_same_queue_identity\("
                    r"\*stream,\s*&stream_identity\),\s*GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT\);")
 HELPER_BODY = re.compile(r"\{\s*try\s*\{\s*call\(\);\s*\}\s*"
                          r"catch \(const ggml_sycl_fallback_error &\) \{(?P<guard>[^{}]*)\}"
                          r"\s*catch \(const std::exception & e\) \{(?P<general>[^{}]*)\}\s*\}")
-OWNER_ASSIGNMENTS = 2
-PLANE_ASSIGNMENTS = 3
-
-C1 = "1 the cache lease is asked only on the WEIGHT branch"
-CD = "D owner is declared once"
-CA = f"D owner is assigned {OWNER_ASSIGNMENTS} times"
-CP = f"D plane is assigned {PLANE_ASSIGNMENTS} times"
-CH = "H the tensor's handle is data_handle[ctx.device]"
-CU = "D owner occurs only in its six allowed forms, each once"
-CW = "W the WEIGHT branch reads the plane through the lease it holds"
-C2 = "2 the CHUNK_LEASE condition is exactly: CHUNK_LEASE kind, this device, SOA, no retention of its own"
-CI = "I the handle copy is tied to the pointer the kernel reads"
-C3 = "3 the CHUNK_LEASE branch chains the ready event, same-queue aware, before the converter"
-C4_CHUNK = "4 the CHUNK_LEASE branch takes an owner"
-C4_WEIGHT = "4 the WEIGHT branch takes an owner"
+C1 = "1 the arm takes its owner from ggml_sycl_own_soa_plane alone"
+CD = "D owner is declared once, from that call"
+CA = "D owner is never assigned again"
+CP = "D plane is assigned once, by its declaration"
+CU = "D owner occurs only in its two allowed forms, each once"
+C2 = "2 a null plane is refused by name ahead of the converter"
+C3 = "3 the ready event is chained, same-queue aware, before the converter"
 C4_RETAIN = "4 the owner is retained until the converter's read"
-CO = "O any other kind is refused by name"
 C5 = "5 no host wait in the arm"
+CL = "L a non-SOA or off-device answer returns first, plane null"
+CR = "R a resolver retention holds its plane"
+CO = "O an own-range plane is held by the data pointer's handle"
+CW = "W a cache plane is read through the lease that holds it"
 C6_GUARD = "6 the helper rethrows a refusal ahead of the general catch"
 C6_GENERAL = "6 the helper's general catch still aborts through ggml_sycl_error"
 C6_CALLS = "6 both op calls go through the helper"
@@ -119,19 +105,6 @@ def body(text, signature):
     return text[open_at:end] if end >= 0 else ""
 
 
-def branch(text, marker):
-    """(condition, body) of the if / else-if whose condition contains `marker`, or ('', '')."""
-    at = text.find(marker)
-    if at < 0:
-        return "", ""
-    start = text.rfind("if (", 0, at)
-    open_at = text.find("{", at)
-    if start < 0 or open_at < 0 or re.search(r"[;{}]", text[start:at]):
-        return "", ""
-    end = block_end(text, open_at)
-    return text[start:open_at], (text[open_at:end] if end >= 0 else "")
-
-
 def blank_strings(text):
     return re.sub(r'"(?:\\.|[^"\\\n])*"', lambda m: '"' + " " * (len(m.group(0)) - 2) + '"', text)
 
@@ -151,35 +124,30 @@ def owner_only_in_forms(f):
 
 def claims(sycl):
     f = body(sycl, F16_SIG)
-    w_cond, w_body = branch(f, "mem_handle_kind::WEIGHT")
-    c_cond, c_body = branch(f, "mem_handle_kind::CHUNK_LEASE")
-    c_at = f.find(c_body) if c_body else -1
+    own = body(sycl, OWN_SIG)
     converter_at = f.find(CONVERTER)
+    refusal = REFUSE_NULL.search(f)
+    chain = CHAIN.search(f)
     retain = re.search(r"retain_handles_until_event\(\{\s*std::move\(owner\)\s*\}", f)
-    copy = re.search(r"\bowner\s*=\s*\*tensor_handle;", c_body)
-    identity = IDENTITY.search(c_body)
-    plane_read = re.search(r"\bplane\s*=\s*loaded\.ptr;", c_body)
     helper = HELPER_BODY.fullmatch(body(sycl, HELPER_SIG))
     m = body(sycl, MUL_MAT_SIG)
+    order = [NOT_SOA.search(own), RETAINED.search(own), OWN_RANGE.search(own), LEASE.search(own)]
+    in_order = all(order) and [x.start() for x in order] == sorted(x.start() for x in order)
     return {
-        C1: w_body != "" and f.count("ggml_sycl_acquire_weight_layout(") >= 1 and
-            f.count("ggml_sycl_acquire_weight_layout(") == w_body.count("ggml_sycl_acquire_weight_layout("),
-        CD: len(re.findall(r"\bmem_handle\s+owner\b", f)) == 1,
-        CA: len(re.findall(r"\bowner\s*=(?!=)", f)) == OWNER_ASSIGNMENTS,
-        CP: len(re.findall(r"\bplane\s*=(?!=)", f)) == PLANE_ASSIGNMENTS,
-        CH: "&extra->data_handle[ctx.device]" in f and f.count("data_handle[") == 1,
+        C1: "ggml_sycl_acquire_weight_layout(" not in f and "data_handle[" not in f and
+            f.count("ggml_sycl_own_soa_plane(") == 1,
+        CD: len(re.findall(r"\bmem_handle\s+owner\b", f)) == 1 and re.search(TAKE, f) is not None,
+        CA: len(re.findall(r"\bowner\s*=(?!=)", f)) == 1,
+        CP: len(re.findall(r"\bplane\s*=(?!=)", f)) == 1 and "plane = nullptr;" in " ".join(f.split()),
         CU: owner_only_in_forms(f),
-        CW: re.search(WEIGHT_PLANE, w_body) is not None,
-        C2: " ".join(c_cond.split()) == CHUNK_CONDITION,
-        CI: copy is not None and identity is not None and plane_read is not None and
-            copy.start() < identity.start() < plane_read.start(),
-        C3: CHAIN.search(c_body) is not None and 0 <= c_at < converter_at,
-        C4_CHUNK: copy is not None,
-        C4_WEIGHT: re.search(r"\bowner\s*=\s*ggml_sycl_acquire_weight_layout\(", w_body) is not None,
+        C2: refusal is not None and refusal.start() < converter_at,
+        C3: chain is not None and 0 <= chain.start() < converter_at,
         C4_RETAIN: retain is not None and 0 <= converter_at < retain.start(),
-        CO: c_at >= 0 and re.match(
-            r"\s*else\s*\{\s*" + re.escape(NO_OWNER) + r"\s*\}", f[c_at + len(c_body):]) is not None,
         C5: f != "" and re.search(r"(\.|->)wait\(|wait_and_throw\(", f) is None,
+        CL: in_order,
+        CR: RETAINED.search(own) is not None,
+        CO: OWN_RANGE.search(own) is not None,
+        CW: LEASE.search(own) is not None,
         C6_GUARD: helper is not None and re.fullmatch(r"\s*throw;\s*", helper.group("guard")) is not None,
         C6_GENERAL: helper is not None and "ggml_sycl_error(" in helper.group("general"),
         C6_CALLS: len(OP_CALL.findall(m)) == 2 and len(GUARDED_CALL.findall(m)) == 2,
@@ -210,53 +178,32 @@ def mutants(sycl):
     arm = lambda pattern, repl, nth=0: mutate(sycl, F16_SIG, pattern, repl, nth)
     helper = lambda pattern, repl: mutate(sycl, HELPER_SIG, pattern, repl)
     mul_mat = lambda pattern, repl, nth=0: mutate(sycl, MUL_MAT_SIG, pattern, repl, nth)
-    acquire = "ggml_sycl_acquire_weight_layout(src0, ctx.device, GGML_LAYOUT_SOA)"
+    own = lambda pattern, repl: mutate(sycl, OWN_SIG, pattern, repl)
+    lease = "ggml_sycl_acquire_weight_layout(src0, ctx.device, GGML_LAYOUT_SOA)"
     return [
-        ("acquire outside the WEIGHT branch", C1,
-         arm(r"ggml_sycl::mem_handle\s+owner;", f"ggml_sycl::mem_handle owner = {acquire};")),
-        ("shadowing owner in the CHUNK_LEASE branch", CD,
-         arm(r"\bowner\s*=\s*\*tensor_handle;", "ggml_sycl::mem_handle owner = *tensor_handle;")),
-        ("shadowing owner in the WEIGHT branch (the pre-task line)", CD,
-         arm(r"\bowner\s*=\s*ggml_sycl_acquire_weight_layout\(", "ggml_sycl::mem_handle owner = "
-             "ggml_sycl_acquire_weight_layout(")),
-        ("owner emptied after the copy", CA,
-         arm(r"\bowner\s*=\s*\*tensor_handle;", "owner = *tensor_handle; owner = {};")),
+        ("arm takes its own cache lease", C1,
+         arm(TAKE, f"ggml_sycl::mem_handle owner = {lease}; plane = owner.resolve(ctx.device).ptr;")),
+        ("shadowing owner before the converter", CD,
+         arm(re.escape(CONVERTER), "{ ggml_sycl::mem_handle owner; } " + CONVERTER)),
+        ("owner emptied after the call", CA, arm(re.escape(CONVERTER), "owner = {}; " + CONVERTER)),
         ("plane reassigned before the converter", CP,
          arm(re.escape(CONVERTER), "plane = (void *) src0_dd_i; " + CONVERTER)),
-        ("handle taken from data_handle[0]", CH, arm(r"data_handle\[ctx\.device\]", "data_handle[0]")),
-        ("owner moved out in the CHUNK_LEASE branch", CU,
-         arm(r"\bplane\s*=\s*loaded\.ptr;",
-             "{ ggml_sycl::mem_handle dropped = std::move(owner); } plane = loaded.ptr;")),
-        ("owner moved out in the WEIGHT branch", CU,
-         arm(WEIGHT_PLANE, "plane = owner.resolve(ctx.device).ptr; { auto dropped = std::move(owner); }")),
         ("owner moved into a temporary before the converter", CU,
          arm(re.escape(CONVERTER), "(void) ggml_sycl::mem_handle(std::move(owner)); " + CONVERTER)),
         ("owner swapped with an empty handle", CU,
-         arm(r"\bowner\s*=\s*\*tensor_handle;",
-             "owner = *tensor_handle; { ggml_sycl::mem_handle empty; std::swap(owner, empty); }")),
-        ("WEIGHT branch reads the resolver's pointer", CW, arm(WEIGHT_PLANE, "plane = loaded.ptr;")),
-        ("kind widened to DIRECT", C2,
-         arm(re.escape(KIND), f"({KIND} || tensor_handle->kind() == ggml_sycl::mem_handle_kind::DIRECT)")),
-        ("kind negated", C2, arm(re.escape(KIND), KIND.replace("==", "!="))),
-        ("kind test made vacuous", C2, arm(re.escape(KIND), f"!({KIND} && false)")),
-        ("device test made vacuous", C2, arm(re.escape(DEVICE), f"({DEVICE} || true)")),
-        ("device compare dropped", C2, arm(re.escape(DEVICE) + r"\s*&&", "")),
-        ("retention test dropped", C2, arm(r"&&\s*loaded\.retention\s*==\s*nullptr", "")),
-        ("layout compare dropped", C2, arm(r"loaded\.layout == GGML_LAYOUT_SOA\s*&&", "")),
-        ("identity check removed", CI, arm(IDENTITY.pattern, "")),
-        ("identity check after the plane read", CI,
-         arm(IDENTITY.pattern + r"(\s*)plane(\s*)= loaded\.ptr;", "plane = loaded.ptr; if (owner.resolve(ctx.device)"
-             ".ptr != loaded.ptr) { " + NO_OWNER + " }")),
+         arm(re.escape(CONVERTER), "{ ggml_sycl::mem_handle empty; std::swap(owner, empty); } " + CONVERTER)),
+        ("null plane accepted", C2, arm(REFUSE_NULL.pattern, "")),
         ("ready event not chained", C3, arm(CHAIN.pattern, "")),
         ("ready event chained without the same-queue identity", C3,
          arm(CHAIN.pattern, "ggml_sycl_chain_ready_event_if_needed(*stream, loaded);")),
-        ("CHUNK_LEASE branch holds no owner", C4_CHUNK,
-         arm(r"\bowner\s*=\s*\*tensor_handle;", "(void) tensor_handle;")),
-        ("WEIGHT branch holds no owner", C4_WEIGHT,
-         arm(r"\bowner\s*=\s*ggml_sycl_acquire_weight_layout\(", "(void) ggml_sycl_acquire_weight_layout(")),
         ("owner not retained", C4_RETAIN, arm(r"\{\s*std::move\(owner\)\s*\}", "{}")),
-        ("other kinds accepted", CO, arm(r"else\s*\{\s*" + re.escape(NO_OWNER) + r"\s*\}", "else { }")),
         ("host wait added", C5, arm(re.escape(CONVERTER), CONVERTER + " stream->wait();")),
+        ("helper accepts an off-device answer", CL, own(r"!loaded\.on_device \|\|\s*", "")),
+        ("helper drops the resolver's retention", CR, own(r"return \*loaded\.retention;", "return {};")),
+        ("helper leaves an own-range plane unheld", CO,
+         own(r"return make_data_ptr_handle\(src0, device, loaded\.ptr\);", "return {};")),
+        ("helper reads the resolver's pointer past the lease", CW,
+         own(r"lease\.resolve\(device\)\.ptr", "loaded.ptr")),
         ("helper loses its rethrow", C6_GUARD,
          helper(r"catch \(const ggml_sycl_fallback_error &\) \{\s*throw;\s*\}\s*", "")),
         ("helper's rethrow does more than rethrow", C6_GUARD,

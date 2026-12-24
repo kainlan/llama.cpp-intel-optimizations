@@ -9,7 +9,8 @@ could scramble correct bytes. With comments and string literals blanked:
   A. Under ggml/src/ggml-sycl (tests/ excluded), every own_data_layout = ... is at one of these sites, with exactly
      this right-hand side (the whole text up to ;), and nowhere else: the declaration in common.hpp (GGML_LAYOUT_AOS);
      in ggml_backend_sycl_buffer_set_tensor, GGML_LAYOUT_AOS, GGML_LAYOUT_SOA and GGML_LAYOUT_COALESCED once each; in
-     ggml_backend_sycl_set_tensor_async, GGML_LAYOUT_AOS once; in reorder_tensor_to_soa, GGML_LAYOUT_SOA once; in
+     ggml_backend_sycl_set_tensor_async, GGML_LAYOUT_AOS once; in ggml_backend_sycl_buffer_cpy_tensor, the source's own
+     range order (ggml_sycl_own_range_layout(src), or AOS for part of a source); in reorder_tensor_to_soa, GGML_LAYOUT_SOA once; in
      convert_tensor_to_coalesced (mmvq.cpp), GGML_LAYOUT_COALESCED once.
   R. Every other occurrence of the token own_data_layout is one of an explicit list of forms: the declaration, a
      write spelled extra->own_data_layout = <value>; the one read
@@ -53,6 +54,8 @@ SET_SIG = "static void ggml_backend_sycl_buffer_set_tensor("
 ASYNC_SIG = "static void ggml_backend_sycl_set_tensor_async("
 SOA_SIG = "bool reorder_tensor_to_soa(const ggml_tensor * tensor, dpct::queue_ptr stream, const char * caller) {"
 COAL_SIG = "bool convert_tensor_to_coalesced(const ggml_tensor * tensor, dpct::queue_ptr stream, const char * caller) {"
+CPY_SIG = "static bool ggml_backend_sycl_buffer_cpy_tensor("
+CPY_VALUE = "whole_src ? ggml_sycl_own_range_layout(src) : GGML_LAYOUT_AOS"
 CACHE_SIG = "static void ggml_sycl_update_layout_from_cache("
 GET_SIG = "static void ggml_backend_sycl_buffer_get_tensor("
 OWN_RANGE_SIG = "inline ggml_layout_mode ggml_sycl_own_range_layout(const ggml_tensor * tensor) {"
@@ -98,6 +101,7 @@ SITES = (
     (COMMON, EXTRA_SIG, ["GGML_LAYOUT_AOS"]),
     (SYCL, SET_SIG, ["GGML_LAYOUT_AOS", "GGML_LAYOUT_COALESCED", "GGML_LAYOUT_SOA"]),
     (SYCL, ASYNC_SIG, ["GGML_LAYOUT_AOS"]),
+    (SYCL, CPY_SIG, [CPY_VALUE]),
     (SYCL, SOA_SIG, ["GGML_LAYOUT_SOA"]),
     (MMVQ, COAL_SIG, ["GGML_LAYOUT_COALESCED"]),
 )
@@ -316,6 +320,8 @@ def mutants(files):
     coal_assign = r"\bown_data_layout\s*=\s*GGML_LAYOUT_COALESCED\s*;"
     return [
         ("reorder_tensor_to_soa no longer records SOA", CA, s(SOA_SIG, soa_assign, "(void) 0;")),
+        ("cpy_tensor no longer carries the source's order", CA,
+         s(CPY_SIG, r"ggml_sycl_own_range_layout\(src\)", "GGML_LAYOUT_AOS")),
         ("a stray writer in get_tensor", CA,
          s(GET_SIG, r"\bif \(size == 0", "const_cast<ggml_tensor_extra_gpu *>(extra)->own_data_layout = "
            "GGML_LAYOUT_AOS; if (size == 0")),

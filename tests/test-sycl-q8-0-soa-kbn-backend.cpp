@@ -5,7 +5,8 @@
 //   readback    set_tensor then get_tensor: the whole tensor and windows that start and end inside blocks, 2-D and
 //               3-D, byte-exact (the backend reorders on the CPU at set_tensor and must invert it)
 //   mul_mat     MUL_MAT with one to a few activation columns (the decode kernels) and with a batch (the prompt route),
-//               on a tile-aligned and on non-aligned shapes
+//               on a tile-aligned and on non-aligned shapes; and a batch whose op sets an accumulator precision
+//               (BF16, F32), which the oneDNN arm does not serve
 //   get_rows    GET_ROWS with rows in mixed order, repeats included (on the device-buffer route the 1024-column
 //               weight carries a dense weight's name, because an embedding of that width is not stored SOA there)
 //
@@ -546,6 +547,8 @@ struct stderr_capture {
         }
     }
 
+    bool capturing() const { return file && saved >= 0; }
+
     std::string finish() {
         std::string text;
         std::fflush(stderr);
@@ -579,16 +582,17 @@ struct stderr_capture {
 };
 
 // Which arm served the MUL_MAT. With GGML_SYCL_ONEDNN_WOQ_Q8 on, a prompt case must have run the oneDNN arm that
-// reads the stored int8 plane; with it off, no case may have. Numerics alone do not tell: the dequantising fallback
-// gives the same result.
+// reads the stored int8 plane; with it off, no case may have. An op that sets an accumulator precision must not run
+// it either way. Numerics alone do not tell: the dequantising fallback gives the same result.
 void check_woq_arm(const char *        name,
                    const std::string & trace,
                    bool                prompt_route,
                    int64_t             ncols,
                    int64_t             rows,
-                   int64_t             batch) {
+                   int64_t             batch,
+                   bool                prec_set) {
     const char *      env    = std::getenv("GGML_SYCL_ONEDNN_WOQ_Q8");
-    const bool        woq_on = !env || std::atoi(env) != 0;
+    const bool        woq_on = !prec_set && (!env || std::atoi(env) != 0);
     const std::string shape =
         " M=" + std::to_string(batch) + " K=" + std::to_string(ncols) + " N=" + std::to_string(rows) + " arm=woq_q8";
     bool        ran = false;
@@ -609,19 +613,31 @@ void check_woq_arm(const char *        name,
     }
     fail_case(name, "%s",
               woq_on ? "GGML_SYCL_ONEDNN_WOQ_Q8 is on and the oneDNN WoQ arm did not run" :
-                       "GGML_SYCL_ONEDNN_WOQ_Q8 is off and the oneDNN WoQ arm ran");
+                       (prec_set ? "the op sets an accumulator precision and the oneDNN WoQ arm ran" :
+                                   "GGML_SYCL_ONEDNN_WOQ_Q8 is off and the oneDNN WoQ arm ran"));
     std::printf("%s", seen.empty() ? "     (no onednn_woq_q8 trace line)\n" : seen.c_str());
 }
 
-void run_mul_mat_case(ggml_backend_t backend, weight_route route, int64_t ncols, int64_t rows, int64_t batch) {
-    const std::string name = case_label("mul_mat", route, ncols, rows, batch);
-    weight_fixture    fx(backend, route, name.c_str());
+void run_mul_mat_case(ggml_backend_t backend,
+                      weight_route   route,
+                      int64_t        ncols,
+                      int64_t        rows,
+                      int64_t        batch,
+                      ggml_prec      prec = GGML_PREC_UNDEFINED) {
+    const bool        prec_set = prec != GGML_PREC_UNDEFINED;
+    const std::string name     = case_label("mul_mat", route, ncols, rows, batch) +
+                             (prec_set ? " prec=" + std::to_string(static_cast<int>(prec)) : std::string());
+    weight_fixture fx(backend, route, name.c_str());
     if (!fx.make_weight("blk.0.attn_q.weight", ncols, rows, 1)) {
         return;
     }
     ggml_tensor * input = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, ncols, batch);
     ggml_set_name(input, "q8_kbn_input");
     ggml_tensor * out = ggml_mul_mat(fx.ctx, fx.weight, input);
+    if (prec_set && !ggml_prec_set_acc(out, prec)) {
+        fail_case(name.c_str(), "ggml_prec_set_acc refused the op");
+        return;
+    }
 
     const std::vector<block_q8_0_test> aos     = make_q8_0_aos(ncols, rows, 1, 21);
     const std::vector<block_q8_0_test> old_aos = old_order_control_aos(aos, ncols, rows, 1);
@@ -630,7 +646,11 @@ void run_mul_mat_case(ggml_backend_t backend, weight_route route, int64_t ncols,
         return;
     }
     ggml_backend_tensor_set(input, act.data(), 0, act.size() * sizeof(float));
-    stderr_capture    capture;
+    stderr_capture capture;
+    if (!capture.capturing()) {
+        fail_case(name.c_str(), "stderr capture failed (tmpfile or dup), so the arm check has no trace");
+        return;
+    }
     const bool        computed = fx.compute(out);
     const std::string trace    = capture.finish();
     if (!computed || !fx.assert_soa("after compute")) {
@@ -639,15 +659,73 @@ void run_mul_mat_case(ggml_backend_t backend, weight_route route, int64_t ncols,
 
     // Up to the MMVQ batch limit the weight meets Q8_1 activations; a larger batch is the prompt route, which
     // dequantises the weight (or reads the int8 plane) against F32 or F16 activations.
+    // A prompt whose op sets a precision keeps MMQ_SOA, which meets Q8_1 activations as the decode kernels do.
     const bool               prompt_route = batch > 8;
-    const tolerance          tol          = prompt_route ? tolerance{ 1e-2f, 5e-2f } : tolerance{ 1e-3f, 1e-2f };
+    const bool               q8_1_act     = !prompt_route || prec_set;
+    const tolerance          tol          = q8_1_act ? tolerance{ 1e-3f, 1e-2f } : tolerance{ 1e-2f, 5e-2f };
     const std::vector<float> ref_true =
-        reference_mul_mat(dequantize_aos(aos, ncols, rows), act, ncols, rows, batch, !prompt_route);
+        reference_mul_mat(dequantize_aos(aos, ncols, rows), act, ncols, rows, batch, q8_1_act);
     const std::vector<float> ref_old =
-        reference_mul_mat(dequantize_aos(old_aos, ncols, rows), act, ncols, rows, batch, !prompt_route);
+        reference_mul_mat(dequantize_aos(old_aos, ncols, rows), act, ncols, rows, batch, q8_1_act);
     check_against_references(name.c_str(), read_f32(out), ref_true, ref_old, tol,
                              prompt_route ? "prompt-route" : "decode-route");
-    check_woq_arm(name.c_str(), trace, prompt_route, ncols, rows, batch);
+    check_woq_arm(name.c_str(), trace, prompt_route, ncols, rows, batch, prec_set);
+}
+
+// A prompt through a 3-D weight runs one GEMM per matrix, each on its own rows of the one stored plane. The WoQ arm
+// takes whole weights only, so the f16 dequant serves every matrix.
+void run_mul_mat_3d_case(ggml_backend_t backend,
+                         weight_route   route,
+                         int64_t        ncols,
+                         int64_t        rows,
+                         int64_t        mats,
+                         int64_t        batch) {
+    const std::string name = case_label("mul_mat_3d", route, ncols, rows, batch);
+    weight_fixture    fx(backend, route, name.c_str());
+    if (!fx.make_weight("blk.0.attn_k_b.weight", ncols, rows, mats)) {
+        return;
+    }
+    ggml_tensor * input = ggml_new_tensor_3d(fx.ctx, GGML_TYPE_F32, ncols, batch, mats);
+    ggml_set_name(input, "q8_kbn_input_3d");
+    ggml_tensor * out = ggml_mul_mat(fx.ctx, fx.weight, input);
+
+    const std::vector<block_q8_0_test> aos     = make_q8_0_aos(ncols, rows, mats, 41);
+    const std::vector<block_q8_0_test> old_aos = old_order_control_aos(aos, ncols, rows, mats);
+    const std::vector<float>           act     = make_activations(ncols, batch * mats, 42);
+    if (!fx.upload(aos, true) || !fx.assert_soa("after upload")) {
+        return;
+    }
+    ggml_backend_tensor_set(input, act.data(), 0, act.size() * sizeof(float));
+    stderr_capture capture;
+    if (!capture.capturing()) {
+        fail_case(name.c_str(), "stderr capture failed (tmpfile or dup), so the arm check has no trace");
+        return;
+    }
+    const bool        computed = fx.compute(out);
+    const std::string trace    = capture.finish();
+    if (!computed || !fx.assert_soa("after compute")) {
+        return;
+    }
+    if (trace.find("arm=woq_q8") != std::string::npos) {
+        fail_case(name.c_str(), "the oneDNN WoQ arm ran on one matrix of a 3-D weight");
+    }
+
+    const std::vector<float> w     = dequantize_aos(aos, ncols, rows * mats);
+    const std::vector<float> w_old = dequantize_aos(old_aos, ncols, rows * mats);
+    std::vector<float>       ref_true;
+    std::vector<float>       ref_old;
+    for (int64_t m = 0; m < mats; ++m) {
+        const std::vector<float> a(act.begin() + m * batch * ncols, act.begin() + (m + 1) * batch * ncols);
+        for (const bool old_order : { false, true }) {
+            const std::vector<float> & src = old_order ? w_old : w;
+            const std::vector<float>   wm(src.begin() + m * rows * ncols, src.begin() + (m + 1) * rows * ncols);
+            const std::vector<float>   r = reference_mul_mat(wm, a, ncols, rows, batch, false);
+            std::vector<float> &       d = old_order ? ref_old : ref_true;
+            d.insert(d.end(), r.begin(), r.end());
+        }
+    }
+    check_against_references(name.c_str(), read_f32(out), ref_true, ref_old, tolerance{ 1e-2f, 5e-2f },
+                             "prompt-route 3d");
 }
 
 void run_get_rows_case(ggml_backend_t backend, weight_route route, int64_t ncols, int64_t rows) {
@@ -718,6 +796,11 @@ int main(int, char ** argv) {
         run_mul_mat_case(backend, route, 1024, 45, 24);
         run_mul_mat_case(backend, route, 224, 37, 24);
         run_mul_mat_case(backend, route, 800, 19, 40);
+        // A prompt whose op sets an accumulator precision, on a width that is not tile-aligned.
+        run_mul_mat_case(backend, route, 224, 37, 24, GGML_PREC_BF16);
+        run_mul_mat_case(backend, route, 224, 37, 24, GGML_PREC_F32);
+
+        run_mul_mat_3d_case(backend, route, 224, 37, 3, 24);
 
         run_get_rows_case(backend, route, 224, 37);
         run_get_rows_case(backend, route, 1024, 45);

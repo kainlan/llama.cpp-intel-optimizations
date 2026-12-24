@@ -53433,6 +53433,13 @@ static bool ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
                            dst_ctx->device);
             return false;  // Signal copy failure to ggml backend
         }
+        // A whole-tensor copy carries the order of the bytes with them. Part of a source holds no plane of its own, so
+        // its bytes are read as AOS.
+        if (!dst->view_src && size == ggml_nbytes(dst) && dst->extra) {
+            const bool whole_src   = !src->view_src || size == ggml_nbytes(src->view_src);
+            auto *     extra       = static_cast<ggml_tensor_extra_gpu *>(dst->extra);
+            extra->own_data_layout = whole_src ? ggml_sycl_own_range_layout(src) : GGML_LAYOUT_AOS;
+        }
         if (size == ggml_nbytes(dst) && dst->extra &&
             static_cast<ggml_tensor_extra_gpu *>(dst->extra)->layout.mode == GGML_LAYOUT_AOS) {
             (void) ggml_sycl_publish_backend_aos_expert_handles(dst_ctx, dst);
@@ -63976,35 +63983,31 @@ static bool ggml_sycl_q8_0_onednn_soa_enabled();
 // finding 1 caused a real B50 regression this way -- see the commit
 // history on llama.cpp-pktr for the full incident, not repeated here).
 // Decide a Q8_0 weight's materialized layout ONCE, from
-// ggml_sycl_resolve() -- not get_effective_layout_mode(extra), which is
+// ggml_sycl_resolve()'s answer -- not get_effective_layout_mode(extra), which is
 // lazily written only as a side effect of this same getter and can read
 // stale AOS for a weight the unified cache staged straight to a device
 // plane. Every Q8_0-specific lookup in ggml_sycl_op_mul_mat_sycl must gate
 // on the EXACT layout it requests (SOA lookup on == SOA, COALESCED lookup
 // on == COALESCED) -- never one as the fallback of the other, and never
 // both live for one dispatch (one layout per weight). Non-Q8_0 callers
-// return GGML_LAYOUT_AOS without touching the cache at all. The residual
+// return GGML_LAYOUT_AOS. The residual
 // divergence between this resolution and ggml_sycl_op_mul_mat's own
 // weight-handle read (its "layout_ptr" fallback branch and multi-device/
 // TP-buffer src0_dd_i sources) is tracked on llama.cpp-ftnh, not closed
 // here.
-static layout_mode ggml_sycl_q8_0_dense_planned_layout(const ggml_tensor * src0, int device) {
-    if (!src0 || src0->type != GGML_TYPE_Q8_0) {
-        return GGML_LAYOUT_AOS;
-    }
-    const ggml_sycl::resolved_ptr resolved = ggml_sycl_resolve(src0, device);
-    return (resolved && resolved.on_device) ? resolved.layout : GGML_LAYOUT_AOS;
+static layout_mode ggml_sycl_q8_0_dense_planned_layout(const ggml_sycl::resolved_ptr & loaded) {
+    return (loaded && loaded.on_device) ? loaded.layout : GGML_LAYOUT_AOS;
 }
 
-// The owner that keeps a Q8_0 SOA plane's bytes in place while queued work reads them, for the plane the resolver
+// The owner that keeps an SOA plane's bytes in place while queued work reads them, for the plane the resolver
 // answered with in `loaded`; `plane` receives its address. A plane in the tensor's own range (a weight in a backend
 // buffer) takes an arena chunk lease where one exists; elsewhere the buffer owns those bytes, as for every reader of
 // tensor->data. A plane the cache placed takes a cache lease, since resolving a WEIGHT handle retains nothing. Empty,
 // with a null plane, when `loaded` is no SOA plane on the device or the cache has none to lease.
-static ggml_sycl::mem_handle ggml_sycl_own_q8_0_soa_plane(const ggml_tensor *             src0,
-                                                          int                             device,
-                                                          const ggml_sycl::resolved_ptr & loaded,
-                                                          void **                         plane) {
+static ggml_sycl::mem_handle ggml_sycl_own_soa_plane(const ggml_tensor *             src0,
+                                                     int                             device,
+                                                     const ggml_sycl::resolved_ptr & loaded,
+                                                     void **                         plane) {
     *plane = nullptr;
     if (!loaded || !loaded.on_device || loaded.layout != GGML_LAYOUT_SOA) {
         return {};
@@ -64299,42 +64302,15 @@ static void ggml_sycl_dequant_f16_from_loaded_layout(ggml_backend_sycl_context &
     if (to_fp16 == nullptr) {
         refuse("f16 dequant arm: no SOA f16 converter for this type");
     }
-    // The plane's owner is whoever the resolver's handle says it is. A weight the cache placed (WEIGHT) is read
-    // through a cache lease, which is what stops an eviction under the read. A weight in a plain backend buffer
-    // (CHUNK_LEASE: test-backend-ops, or any graph whose weights were never registered with the cache) is held by a
-    // copy of the tensor's handle. The copy takes its own lease on the same arena chunk: that keeps the chunk alive,
-    // not the tensor's sub-allocation, which is the strength of the tensor's own handle (ggml synchronizes before it
-    // frees a buffer). An owning DIRECT handle or an arena handle with an authority could be held the same way, but
-    // nothing installs an SOA plane in one, so those kinds are refused by name. A resolution that carries its own
-    // retention (the resolver's fallback to a cache pointer) did not come from the tensor's handle.
-    const auto *                  extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
-    const ggml_sycl::mem_handle * tensor_handle =
-        (extra != nullptr && ggml_sycl_valid_device_index(ctx.device)) ? &extra->data_handle[ctx.device] : nullptr;
-    ggml_sycl::mem_handle owner;
     void *                plane = nullptr;
-    if (tensor_handle == nullptr || !tensor_handle->valid() ||
-        tensor_handle->kind() == ggml_sycl::mem_handle_kind::WEIGHT) {
-        owner = ggml_sycl_acquire_weight_layout(src0, ctx.device, GGML_LAYOUT_SOA);
-        plane = owner.resolve(ctx.device).ptr;
-        if (plane == nullptr) {
-            refuse("f16 dequant arm: the SOA plane is not staged on this device");
-        }
-    } else if (tensor_handle->kind() == ggml_sycl::mem_handle_kind::CHUNK_LEASE &&
-               tensor_handle->device() == ctx.device && loaded.layout == GGML_LAYOUT_SOA &&
-               loaded.retention == nullptr) {
-        owner = *tensor_handle;
-        // The retention test says the answer did not come from the cache; this says it came from this handle.
-        if (owner.resolve(ctx.device).ptr != loaded.ptr) {
-            refuse("f16 dequant arm: the SOA plane has no owner the arm can hold");
-        }
-        plane                  = loaded.ptr;
-        size_t stream_identity = 0;
-        ggml_sycl_chain_ready_event_if_needed(*stream, loaded,
-                                              ggml_sycl_chain_same_queue_identity(*stream, &stream_identity),
-                                              GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT);
-    } else {
+    ggml_sycl::mem_handle owner = ggml_sycl_own_soa_plane(src0, ctx.device, loaded, &plane);
+    if (plane == nullptr) {
         refuse("f16 dequant arm: the SOA plane has no owner the arm can hold");
     }
+    size_t stream_identity = 0;
+    ggml_sycl_chain_ready_event_if_needed(*stream, loaded,
+                                          ggml_sycl_chain_same_queue_identity(*stream, &stream_identity),
+                                          GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT);
     const sycl::usm::alloc ptr_type = ggml_sycl_get_alloc_type(plane);
     if (ptr_type != sycl::usm::alloc::device && ptr_type != sycl::usm::alloc::shared) {
         refuse("f16 dequant arm: the SOA plane is not device-resident");
@@ -64386,9 +64362,9 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
     // (that branch's else) gate their Q8_0 layout lookups on the same
     // value -- see ggml_sycl_q8_0_dense_planned_layout's own comment above
     // for why and what it does not (yet) cover.
-    const layout_mode q8_0_dense_planned_layout = ggml_sycl_q8_0_dense_planned_layout(src0, ctx.device);
     const ggml_sycl::resolved_ptr q8_0_loaded =
         src0->type == GGML_TYPE_Q8_0 ? ggml_sycl_resolve(src0, ctx.device) : ggml_sycl::resolved_ptr{};
+    const layout_mode q8_0_dense_planned_layout = ggml_sycl_q8_0_dense_planned_layout(q8_0_loaded);
     // Whether the bytes at src0_dd_i are an SOA plane. A matrix of a 3-D weight is addressed by AOS offset arithmetic,
     // which stays inside the plane; an AOS copy lies outside it.
     const char * q8_0_plane_begin   = static_cast<const char *>(q8_0_loaded.ptr);
@@ -64607,23 +64583,18 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
         // reason of "woq_disabled", never "soa_plane_not_resident", because
         // the plane WAS found.
         //
-        // It applies the codebase's standard eligibility predicate,
-        // ggml_sycl_can_use_layout_for_kernel, before the lookup -- the same
-        // gate every kernel-selection site uses. That is not a proof the
-        // getter cannot materialize (for an evictable host-buffered weight
-        // the predicate accepts any layout); it is the same exposure every
-        // other selection site carries. Probe llama.cpp-ovkn's V4
-        // form: f16 activations x the stored int8 qs plane read as-is, K/32
+        // The plane comes from the resolver's answer (q8_0_loaded) together with
+        // an owner, so this arm never asks for a layout the weight is not in.
+        // Probe llama.cpp-ovkn's V4 form: f16 activations x the stored int8 qs plane read as-is, K/32
         // grouped f16 scales, f16 fpmath apply_to_int. Both planes are bound
         // as stored: the d plane is materialized in [K/32][N] order, so the
         // arm stages nothing per call and reads no f16 copy of the weight: it
-        // runs with or without the oneDNN PP scratch. Declines -- never
-        // errors -- into the SOA f16 dequant + row_gemm below when the rows
-        // are partial, K is not a block multiple, the SOA plane is not
-        // resident, WoQ execute is disabled, or oneDNN refuses the primitive /
-        // throws.
-        // INVARIANT: q8_0_soa_ptr is non-null only when full_rows && k_blocked
-        // hold, because the SOA-aware fallback dequant is full-tensor/row-0-based.
+        // runs with or without the oneDNN PP scratch. Declines into the SOA f16
+        // dequant + row_gemm below when WoQ execute is disabled, or oneDNN
+        // refuses the primitive or throws. Partial rows of a matrix, or a plane
+        // with no owner, leave q8_0_soa_ptr null and abort below.
+        // INVARIANT: q8_0_soa_ptr is non-null only when k_blocked holds and this
+        // dispatch reads whole matrices: all of them, or exactly one.
         //
         // llama.cpp-pktr: gated on q8_0_dense_planned_layout == SOA (see
         // that helper's comment above the function for why).
@@ -64639,20 +64610,19 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
         };
         if (!used_woq && src0->type == GGML_TYPE_Q8_0 && q8_0_dense_planned_layout == GGML_LAYOUT_SOA && row_diff > 0 &&
             ggml_is_contiguous(src0)) {
-            // Full-rows test FIRST, and the SOA plane is looked up only when it
-            // holds (same shape as the Q4_0 WoQ arm above): the SOA-aware
-            // fallback dequant below is full-tensor/row-0-based, so a
-            // partial-row dispatch (a 3-D/4-D src0 sliced per i02/i03) must
-            // leave q8_0_soa_ptr null and fall through to the pre-existing path
-            // byte-for-byte rather than mis-address the d plane. (Spec review
-            // finding 1, nz1k c-uihb.)
+            // Row test FIRST, and the SOA plane is looked up only when it holds:
+            // the SOA-aware dequant below reads from row 0 of a matrix, so any
+            // other slice must leave q8_0_soa_ptr null and abort below, rather
+            // than mis-address the d plane. (Spec review finding 1, nz1k c-uihb.)
             const int64_t total_rows = ggml_nrows(src0);
             const bool    full_rows  = (row_low == 0 && row_diff == total_rows);
             const bool    k_blocked  = (ne00 % QK8_0) == 0;
-            // This is the ONLY writer of q8_0_soa_ptr.
-            if (full_rows && k_blocked) {
+            // This is the ONLY writer of q8_0_soa_ptr. One matrix of a 3-D weight takes the plane too, when src0_dd_i
+            // lies in it and so names the matrix: the f16 dequant below converts that matrix, the WoQ arm declines it.
+            const bool    one_matrix = row_low == 0 && row_diff == src0->ne[1] && q8_0_bytes_are_soa;
+            if ((full_rows || one_matrix) && k_blocked) {
                 void * candidate = nullptr;
-                q8_0_soa_owner   = ggml_sycl_own_q8_0_soa_plane(src0, ctx.device, q8_0_loaded, &candidate);
+                q8_0_soa_owner   = ggml_sycl_own_soa_plane(src0, ctx.device, q8_0_loaded, &candidate);
                 if (candidate) {
                     const sycl::usm::alloc ptr_type = ggml_sycl_get_alloc_type(candidate);
                     if (ptr_type == sycl::usm::alloc::device || ptr_type == sycl::usm::alloc::shared) {
@@ -64764,11 +64734,14 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                     // SOA plane (ONEDNN_SOA's layout), so the AOS to_fp16 dispatch
                     // below would read scale bytes as quants -- use the SOA-aware
                     // row-major dequant (same GEMM as every other arm afterwards).
-                    // full_rows held for q8_0_soa_ptr to be set: one matrix of row_diff rows.
+                    // src0_dd_i is the plane base advanced by AOS matrix sizes, which names the matrix.
                     const int blocks_per_row = static_cast<int>(ne00 / QK8_0);
+                    const int matrix         = row_diff == ggml_nrows(src0) ?
+                                                   -1 :
+                                                   static_cast<int>((src0_dd_i - q8_0_plane_begin) / src0->nb[2]);
                     dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(q8_0_soa_ptr, dst_f16, blocks_per_row,
-                                                                 static_cast<int>(row_diff), static_cast<int>(row_diff),
-                                                                 stream);
+                                                                 static_cast<int>(ggml_nrows(src0)),
+                                                                 static_cast<int>(row_diff), stream, nullptr, matrix);
                     hold_q8_0_soa_plane();
                 } else if (q8_0_coalesced_ptr) {
                     const int blocks_per_row = static_cast<int>(ne00 / QK8_0);
@@ -64927,13 +64900,9 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
             // which could hand a tile-misaligned/SOA-planned weight's SOA
             // plane to this coalesced dequant. No SOA-aware fp32 dequant
             // kernel exists (only dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor,
-            // no _to_fp32 sibling), so a planned-SOA weight here declines
-            // and falls to the generic to_fp32_sycl() path below, same as
-            // any other decline reason; that path's own correctness for a
-            // genuinely SOA-materialized weight, and the src0_full_tensor
-            // gap noted above, are separate pre-existing questions tracked
-            // as llama.cpp-zq23 (dkw0 full_tensor gap) and llama.cpp-kpvf
-            // (planned-SOA fp32 path), not fixed here.
+            // no _to_fp32 sibling), so a planned-SOA weight aborts below
+            // (abort_on_q8_0_soa; llama.cpp-kpvf). The src0_full_tensor gap
+            // noted above is tracked as llama.cpp-zq23.
             void * dkw0_q8_0_coalesced_ptr = nullptr;
             if (q8_0_dense_planned_layout == GGML_LAYOUT_COALESCED && src0->type == GGML_TYPE_Q8_0) {
                 void * dkw0_candidate = ggml_sycl_get_weight_layout_ptr(src0, ctx.device, GGML_LAYOUT_COALESCED);
@@ -82095,6 +82064,17 @@ static bool ggml_sycl_q8_0_onednn_soa_enabled() {
     return enabled != 0;
 }
 
+// The oneDNN SOA arm reads a Q8_0 plane only in the f16 branch of ggml_sycl_op_mul_mat_sycl, which an op that sets
+// an accumulator precision, and a build without GGML_SYCL_F16, do not take. Such an op keeps MMQ_SOA.
+static bool ggml_sycl_q8_0_onednn_soa_serves(const ggml_tensor * dst) {
+#if GGML_SYCL_F16
+    return ggml_sycl_q8_0_onednn_soa_enabled() && (!dst || dst->op_params[0] == GGML_PREC_UNDEFINED);
+#else
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
 static layout_mode ggml_sycl_mul_mat_kernel_layout(ggml_sycl_mul_mat_kernel kernel) {
     const auto * caps = ggml_sycl_mul_mat_kernel_get_caps(kernel);
     if (!caps) {
@@ -82469,12 +82449,12 @@ std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel(
                 case ggml_sycl_mul_mat_kernel::ONEDNN_SOA:
 #if GGML_SYCL_DNNL
                     // llama.cpp-pktr: Q8_0 only, SOA-capable type, default-ON
-                    // eligibility gate (see ggml_sycl_q8_0_onednn_soa_enabled()
+                    // eligibility gate (see ggml_sycl_q8_0_onednn_soa_serves()
                     // for why this is no longer the WoQ-execute env).
                     // llama.cpp-h9c8: or an SOA weight of an MMQ type the f16 dequant arm serves, so a re-pick
                     // from pick_kernel_for_layout validates here.
                     if ((src0->type != GGML_TYPE_Q8_0 || !ggml_sycl_layout_supports_soa(src0->type) ||
-                         !ggml_sycl_q8_0_onednn_soa_enabled()) &&
+                         !ggml_sycl_q8_0_onednn_soa_serves(dst)) &&
                         !ggml_sycl_dense_f16_arm_serves_pp(src0, src1, dst, device, GGML_LAYOUT_SOA)) {
                         override_ok = false;
                     }
@@ -82627,7 +82607,7 @@ std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel(
                 // listed types with an SOA layout and an SOA f16 converter), which reaches this entry ahead of
                 // MMQ_SOA.
                 if ((src0->type == GGML_TYPE_Q8_0 && ggml_sycl_layout_supports_soa(src0->type) &&
-                     ggml_sycl_q8_0_onednn_soa_enabled()) ||
+                     ggml_sycl_q8_0_onednn_soa_serves(dst)) ||
                     ggml_sycl_dense_f16_arm_serves_pp(src0, src1, dst, device, GGML_LAYOUT_SOA)) {
                     return kernel;
                 }
@@ -83010,7 +82990,7 @@ MatmulDecision UnifiedMatmulOrchestrator::select(const ggml_tensor *            
                     layout_kernel = ggml_sycl_mul_mat_kernel::MMVQ_SOA;
 #if GGML_SYCL_DNNL
                 } else if ((src0->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
-                            ggml_sycl_q8_0_onednn_soa_enabled()) ||
+                            ggml_sycl_q8_0_onednn_soa_serves(dst)) ||
                            ggml_sycl_dense_f16_arm_serves_pp(src0, src1, dst, ctx_.device, GGML_LAYOUT_SOA)) {
                     // llama.cpp-h9c8: the second term is an SOA weight of an MMQ type the f16 dequant arm serves,
                     // the same answer the priority walk's ONEDNN_SOA entry gives it.
