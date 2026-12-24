@@ -10436,7 +10436,8 @@ if not [l for l in compiled.splitlines() if "failpoint" in l.lower()]:
         test-q8-0-layout-cache-path-mmvq
         test-mmq-q6k-gpu
         test-dmmv-q6k-coalesced
-        test-dmmv-q4-0-coalesced)
+        test-dmmv-q4-0-coalesced
+        test-sycl-raw-free-unregisters)
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         list(APPEND _ggml_sycl_private_fixture_consumers test-sycl-file-mapped-tier test-sycl-host-cpu-tier)
     endif()
