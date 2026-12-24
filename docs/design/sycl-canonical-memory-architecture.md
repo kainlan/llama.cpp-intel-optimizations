@@ -669,11 +669,13 @@ Keep these cases separate:
   the process-global `g_graph_compute_active` eviction guard
   (`unified-cache.cpp:719`, setter at `unified-cache.cpp:13899`). It is not
   per-device or per-context state (bead `llama.cpp-2mt5`).
-- Independently, the process-global `g_sycl_graph_compute_mutex` has exactly one
-  acquisition site, the current graph-compute entry point
-  (`ggml-sycl.cpp:99095`, `std::unique_lock<std::mutex>
-  global_graph_lock(g_sycl_graph_compute_mutex)`), but it does not
-  universally serialize submission. `ggml-sycl.cpp:99285-99286`
+- Independently, the process-global `g_sycl_graph_compute_mutex` is taken by the
+  current graph-compute entry point (`ggml-sycl.cpp:99095`,
+  `std::unique_lock<std::mutex> global_graph_lock(g_sycl_graph_compute_mutex)`)
+  and by the decode KV room's copy and wait (`ggml_backend_sycl_kv_room_copy`,
+  `ggml_backend_sycl_kv_room_wait`), which hold it to check the execution queue
+  and submit, and wait outside it. It does not universally serialize
+  submission. In graph compute, `ggml-sycl.cpp:99285-99286`
   (`if (global_graph_lock.owns_lock()) global_graph_lock.unlock();`) is the
   ONLY unlock site in the whole function, and it lives inside the
   `compute_impl_unlocked` lambda — direct/fallback paths that call that lambda
@@ -1792,8 +1794,9 @@ All five are known non-conformances, not exemptions.
     - a read of the graph in-flight counter;
     - a synchronize call;
     - an event or condition wait.
-    L2 and L3 are taken only in `ggml_backend_sycl_graph_compute_unchecked`, and
-    none of those walks reaches it. The waits reached under L1 wait for one of
+    L3 is taken only in `ggml_backend_sycl_graph_compute_unchecked`, and L2 there
+    and in the decode KV room's copy and wait, which nothing inside the backend
+    calls; none of those walks reaches any of them. The waits reached under L1 wait for one of
     three things: submitted device work, the retained-handle drain worker
     (which takes only the store mutex), or CPU expert-pool job gates. No
     `host_task` body (25 sites) and no CPU-job or host-attention source

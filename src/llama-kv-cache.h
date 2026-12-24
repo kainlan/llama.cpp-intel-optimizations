@@ -125,8 +125,11 @@ enum llama_kv_intent {
 // accessor that takes the room's cells back first.
 class llama_kv_room {
 public:
-    // copies size bytes at offset of src to the same offset of dst; false if it could not
+    // Copies size bytes at offset of src to the same offset of dst; false if it could not. The copy may be queued: it
+    // then runs after the graphs and copies queued before it and before those queued after it, and wait_t returns once
+    // they have all run.
     using copy_t = std::function<bool(const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size)>;
+    using wait_t = std::function<bool()>;
 
     // Copies of the host K and V of `caches`, one buffer of buft per model layer, n_cells cells each. All layers or
     // none: null if no layer has host KV, a cache cannot have a room, or a buffer is refused.
@@ -151,13 +154,20 @@ public:
     // Bring the host up to date. False: a copy failed, the room still holds everything and the call can be repeated.
     bool take_back();
 
+    // Waits for the queued copies and room graphs. False: they may not have run.
+    bool sync();
+
     // Records a cell the side `side` is about to write. Call it before the write runs.
     void mark(llama_kv_form side, uint32_t cell);
 
     // The host holds everything: the room's records are dropped and every cell is new for it.
     void reset_host();
 
-    void set_copy(copy_t value) { copy = std::move(value); }
+    // no value_wait: the copies and the room's graphs run at once
+    void set_copy(copy_t value, wait_t value_wait = {}) {
+        copy = std::move(value);
+        wait = std::move(value_wait);
+    }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
@@ -170,7 +180,7 @@ private:
     };
 
     // copy the cells of `marks` of every twin to the room or back to the host
-    bool move(const std::set<uint32_t> & marks, bool to_room) const;
+    bool move(const std::set<uint32_t> & marks, bool to_room);
 
     const uint32_t n_cells;
 
@@ -184,6 +194,8 @@ private:
     std::set<uint32_t> room_marks;  // the room wrote them, the host lacks them
 
     copy_t copy;
+    wait_t wait;
+    bool   queued = false;  // copies or room graphs may not have run yet
 };
 
 class llama_kv_cache : public llama_memory_i {

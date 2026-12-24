@@ -45,6 +45,9 @@ saveable_mutating_procs = {
     "ggml_backend_split_buffer_type": "ggml_backend_sycl_split_buffer_type",
     "ggml_backend_tp_buffer_type": "ggml_backend_sycl_tp_buffer_type",
     "ggml_backend_sycl_kv_buffer_type_from_dev": "ggml_backend_sycl_kv_buffer_type_from_dev",
+    "ggml_backend_sycl_kv_room_buffer_type_from_dev": "ggml_backend_sycl_kv_room_buffer_type_from_dev",
+    "ggml_backend_sycl_kv_room_copy": "ggml_backend_sycl_kv_room_copy",
+    "ggml_backend_sycl_kv_room_wait": "ggml_backend_sycl_kv_room_wait",
     "ggml_backend_sycl_push_kv_layer_mask_from_dev": "ggml_backend_sycl_push_kv_layer_mask_from_dev",
     "ggml_backend_sycl_cancel_kv_layer_mask_from_dev": "ggml_backend_sycl_cancel_kv_layer_mask_from_dev",
     "ggml_backend_sycl_kv_host_buffer_type": "ggml_backend_sycl_kv_host_buffer_type",
@@ -928,6 +931,18 @@ def _wrapper_sites():
 # and ends at the next column-0 brace a few lines on, so a check of the preload would read none of its body.
 _preload_match = re.search(r"static void ggml_sycl_preload_model_weights\(\)\s*\{.*?\n\}", backend, re.S)
 preload_body = _preload_match.group(0) if _preload_match else ""
+
+
+def _definition_body(source, signature):
+    """The brace body of the definition starting with signature, comments stripped; empty when absent."""
+    active = _strip_cpp_comments(source)
+    start = active.find(signature)
+    return _balanced_body(active, active.find("{", start)) if start >= 0 else ""
+
+
+kv_room_queue_body = _definition_body(backend, "static sycl::queue * ggml_sycl_kv_room_queue(")
+kv_room_copy_body = _definition_body(backend, "bool ggml_backend_sycl_kv_room_copy(")
+kv_room_wait_body = _definition_body(backend, "bool ggml_backend_sycl_kv_room_wait(")
 
 checks = {
     "full slot token": re.search(r"struct SlotToken\s*\{\s*uint32_t\s+slot", hpp) is not None
@@ -1874,6 +1889,18 @@ checks = {
     and "M7b" in (root / "ggml/src/ggml-sycl/tests/test-sycl-lifecycle-event-lease.cpp").read_text()
     and "submit_quarantined_invocation(" in execution
     and "M7_SUBMIT_RELEASES_DEVICES_EARLY" in execution,
+    # The room buffers' own stream is not ordered with the graphs, so the copy and its wait go on the graphs' queue,
+    # asked for and submitted under the graph mutex.
+    "decode KV room copies keep their place among the graphs":
+        "ggml_sycl_execution_queue_for_device(device)" in kv_room_queue_body
+        and "is_in_order()" in kv_room_queue_body
+        and "queue_state::recording" in kv_room_queue_body
+        and 0 <= kv_room_copy_body.find("lock(g_sycl_graph_compute_mutex)")
+        < kv_room_copy_body.find("ggml_sycl_kv_room_queue(ctx->device)")
+        < kv_room_copy_body.find("size, *queue)")
+        and 0 <= kv_room_wait_body.find("ggml_sycl_kv_room_queue(ctx->device)")
+        < kv_room_wait_body.find("ext_oneapi_submit_barrier()")
+        < kv_room_wait_body.find("wait_and_throw()"),
 }
 failed = [name for name, ok in checks.items() if not ok]
 

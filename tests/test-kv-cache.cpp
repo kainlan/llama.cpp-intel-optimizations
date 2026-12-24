@@ -12,6 +12,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -143,6 +144,25 @@ static std::vector<uint8_t> room_pattern(uint32_t salt, uint32_t il, uint32_t ki
     return res;
 }
 
+// a device queue: what it is given runs later, in order
+struct room_queue {
+    std::vector<std::function<void()>> ops;
+    uint32_t                           n_waits = 0;
+
+    void run() {
+        for (const auto & op : ops) {
+            op();
+        }
+        ops.clear();
+    }
+
+    bool wait() {
+        ++n_waits;
+        run();
+        return true;
+    }
+};
+
 static ggml_tensor * room_storage(ggml_tensor * t) {
     if (t->view_src) {
         GGML_ASSERT(t->view_offs == 0);
@@ -165,20 +185,22 @@ static std::vector<ggml_tensor *> room_graph_tensors(ggml_context *             
 }
 
 struct room_step_res {
-    bool                       ok   = false;
-    llama_kv_form              form = LLAMA_KV_FORM_HOST;
-    std::vector<ggml_tensor *> graph;  // what the step's graph names, valid while ctx lives
+    bool                       ok        = false;
+    bool                       host_busy = false;  // the host graph wrote while the queue had work
+    llama_kv_form              form      = LLAMA_KV_FORM_HOST;
+    std::vector<ggml_tensor *> graph;              // what the step's graph names, valid while ctx lives
     ggml_context_ptr           ctx;
 };
 
 // One ubatch through the memory as its graph would see it: apply, then each token's rows and the pooled keys go into
-// the tensors of the form. With `write` off the graph never ran.
+// the tensors of the form. With `write` off the graph never ran. With a queue, a room graph runs on it.
 static room_step_res room_step(llama_memory_hybrid_idx & mem,
                                llama_seq_id              seq,
                                llama_pos                 p0,
                                uint32_t                  n,
                                uint32_t                  salt,
-                               bool                      write = true) {
+                               bool                      write = true,
+                               room_queue *              queue = nullptr) {
     room_ubatch ub(seq, p0, n);
 
     mem.get_mem_recr()->prepare({ ub.ubatch });
@@ -223,6 +245,18 @@ static room_step_res room_step(llama_memory_hybrid_idx & mem,
         const int64_t * cells = (const int64_t *) k_idxs->data;
         const int64_t * reps  = (const int64_t *) new_pool_rep->data;
 
+        auto set = [&](ggml_tensor * t, const std::vector<uint8_t> & data, size_t offset) {
+            auto run = [t, data, offset]() {
+                ggml_backend_tensor_set(t, data.data(), offset, data.size());
+            };
+            if (queue != nullptr && res.form == LLAMA_KV_FORM_ROOM) {
+                queue->ops.push_back(run);
+            } else {
+                res.host_busy = res.host_busy || (queue != nullptr && !queue->ops.empty());
+                run();
+            }
+        };
+
         for (uint32_t il = 0; il < ROOM_N_LAYER; ++il) {
             for (uint32_t kind = 0; kind < 3; ++kind) {
                 ggml_tensor * t = res.graph[3 * il + kind];
@@ -232,7 +266,7 @@ static room_step_res room_step(llama_memory_hybrid_idx & mem,
                 for (uint32_t i = 0; i < n; ++i) {
                     const uint32_t cell = (uint32_t) cells[i];
                     const auto     data = room_pattern(salt, il, kind, cell, row);
-                    ggml_backend_tensor_set(t, data.data(), cell * t->nb[1], row);
+                    set(t, data, cell * t->nb[1]);
                 }
             }
 
@@ -242,8 +276,7 @@ static room_step_res room_step(llama_memory_hybrid_idx & mem,
             for (uint32_t i = 0; i < n_new; ++i) {
                 const uint32_t cell = (uint32_t) reps[i];
                 const auto     data = room_pattern(salt + 101, il, 3, cell, pooled);
-                ggml_backend_tensor_set(t, data.data(), cell * t->nb[1] + ggml_row_size(t->type, t->ne[0]) - pooled,
-                                        pooled);
+                set(t, data, cell * t->nb[1] + ggml_row_size(t->type, t->ne[0]) - pooled);
             }
         }
     }
@@ -264,6 +297,27 @@ static std::vector<uint8_t> room_state(const llama_memory_hybrid_idx & mem) {
     return io.data;
 }
 
+// copies like the room's own, failing once `budget` copies are spent; with a queue, they run on it
+static llama_kv_room::copy_t room_copy_limited(const int * budget, int * used, room_queue * queue = nullptr) {
+    return [budget, used, queue](const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
+        if (*used >= *budget) {
+            return false;
+        }
+        ++*used;
+        auto run = [src, dst, offset, size]() {
+            std::vector<uint8_t> tmp(size);
+            ggml_backend_tensor_get(src, tmp.data(), offset, size);
+            ggml_backend_tensor_set(dst, tmp.data(), offset, size);
+        };
+        if (queue != nullptr) {
+            queue->ops.push_back(run);
+        } else {
+            run();
+        }
+        return true;
+    };
+}
+
 struct room_pair {
     const char * name;
 
@@ -272,22 +326,35 @@ struct room_pair {
 
     uint32_t  salt     = 0;
     llama_pos next[2]  = { 0, 0 };
-    bool      may_fail = false;  // apply() may fail for the memory with the room
-    uint32_t  n_failed = 0;      // the times it did
+    bool      may_fail = false;    // apply() may fail for the memory with the room
+    uint32_t  n_failed = 0;        // the times it did
+
+    room_queue * queue = nullptr;  // runs the room's copies and graphs, when set
 
     room_pair(const llama_model & model, const char * name) :
         name(name),
         dev(room_memory(model, true)),
         host(room_memory(model, false)) {}
 
+    // the room's copies and graphs go through `q`, the copies failing once `budget` are spent
+    void use_queue(room_queue * q, const int * budget, int * used) {
+        queue = q;
+        dev->get_room()->set_copy(room_copy_limited(budget, used, q), [q]() { return q->wait(); });
+    }
+
     // the same ubatch through both; then the tensors the two graphs name hold the same rows in every used cell
     llama_kv_form step(uint32_t n = 1, llama_seq_id seq = 0, bool write = true) {
         ++salt;
-        const room_step_res d = room_step(*dev, seq, next[seq], n, salt, write);
+        const room_step_res d = room_step(*dev, seq, next[seq], n, salt, write, queue);
         // a graph that the memory with the room could not build did not run in the twin either
         const room_step_res h = room_step(*host, seq, next[seq], n, salt, write && d.ok);
         room_expect((d.ok || may_fail) && h.ok, "apply() failed", name);
         room_expect(h.form == LLAMA_KV_FORM_HOST, "a memory without a room left the host form", name);
+        room_expect(!d.host_busy, "the host graph wrote while the queue had work", name);
+        // the device gets to the room step on its own
+        if (queue != nullptr && d.form == LLAMA_KV_FORM_ROOM) {
+            queue->run();
+        }
         // as llama_context does after a failed step
         if (!d.ok) {
             ++n_failed;
@@ -323,20 +390,6 @@ struct room_pair {
         room_expect(dev->seq_rm(seq, p0, p1) == host->seq_rm(seq, p0, p1), "seq_rm differs", name);
     }
 };
-
-// copies like the room's own, failing once `budget` copies are spent
-static llama_kv_room::copy_t room_copy_limited(const int * budget, int * used) {
-    return [budget, used](const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
-        if (*used >= *budget) {
-            return false;
-        }
-        ++*used;
-        std::vector<uint8_t> tmp(size);
-        ggml_backend_tensor_get(src, tmp.data(), offset, size);
-        ggml_backend_tensor_set(dst, tmp.data(), offset, size);
-        return true;
-    };
-}
 
 // the CPU buffer type, with room for `room_buffers_left` buffers
 static int room_buffers_left = 0;
@@ -598,20 +651,104 @@ static void test_decode_room() {
         m.check_state();
     }
 
-    // random prompts, decode steps, edits, state saves and restores and failures of two sequences, with copies that
-    // fail in either direction
+    // queued copies and room graphs: no wait to move in, one wait to move back, before the host touches the KV
+    {
+        room_queue q;  // outlives the memory
+        int        budget = INT_MAX;
+        int        used   = 0;
+        room_pair  m(*model, "queued moves");
+        m.use_queue(&q, &budget, &used);
+
+        m.step(5);
+        for (int i = 0; i < 4; ++i) {
+            room_expect(m.step() == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", m.name);
+        }
+        room_expect(q.n_waits == 0, "a move into the room or a room step waited", m.name);
+        m.step(2);
+        room_expect(q.n_waits == 1, "a move back did not wait once", m.name);
+        for (int i = 0; i < 3; ++i) {
+            m.step();
+        }
+        m.check_state();
+        room_expect(q.n_waits == 2, "a state save did not wait once for the room", m.name);
+    }
+
+    // a move into the room that fails part way has queued copies that read the host: the host step waits for them
+    {
+        room_queue q;
+        int        budget = INT_MAX;
+        int        used   = 0;
+        room_pair  m(*model, "queued move in that fails");
+        m.use_queue(&q, &budget, &used);
+
+        m.step(5);
+        budget = used + 1;
+        room_expect(m.step() == LLAMA_KV_FORM_HOST, "a step ran in the room after a failed move in", m.name);
+        room_expect(q.n_waits == 1, "the host step did not wait for the queued copies", m.name);
+        budget = INT_MAX;
+        room_expect(m.step() == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", m.name);
+        m.check_state();
+    }
+
+    // a move back that fails part way waits for what it queued, so nothing writes the host later
+    {
+        room_queue q;
+        int        budget = INT_MAX;
+        int        used   = 0;
+        room_pair  m(*model, "queued move back that fails");
+        m.use_queue(&q, &budget, &used);
+
+        m.step(5);
+        m.step();
+        m.step();
+        budget     = used + 1;
+        bool threw = false;
+        try {
+            room_state(*m.dev);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        room_expect(threw, "a state save passed although the room's cells could not be copied back", m.name);
+        room_expect(q.n_waits == 1 && q.ops.empty(), "a failed move back left copies queued", m.name);
+        budget = INT_MAX;
+        m.check_state();
+    }
+
+    // the room's buffers go only after the queued room steps, one that needed no copy too
+    {
+        room_queue q;
+        int        budget = INT_MAX;
+        int        used   = 0;
+        room_pair  m(*model, "destroy with a queued step");
+        m.use_queue(&q, &budget, &used);
+
+        m.step(5);
+        m.step();
+        m.check_state();  // the room now has every cell
+        const int           copies = used;
+        const room_step_res last   = room_step(*m.dev, 0, m.next[0], 1, ++m.salt, true, &q);
+        room_expect(last.ok && last.form == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", m.name);
+        room_expect(used == copies && !q.ops.empty(), "the step was not queued alone", m.name);
+        const uint32_t n_waits = q.n_waits;
+        m.dev.reset();
+        room_expect(q.n_waits == n_waits + 1, "the room's buffers went without waiting for the queued step", m.name);
+    }
+
+    // random prompts, decode steps, edits, state saves and restores and failures of two sequences, with queued copies
+    // that fail in either direction
     uint32_t n_refused_steps = 0;
     uint32_t n_refused_reads = 0;
     for (uint32_t seed = 1; seed <= 20; ++seed) {
-        room_pair m(*model, "random");
-        uint32_t  rng  = seed;
-        auto      rand = [&](uint32_t n) {
+        room_queue q;  // outlives the memory
+        room_pair  m(*model, "random");
+        uint32_t   rng  = seed;
+        auto       rand = [&](uint32_t n) {
             rng = rng * 1664525u + 1013904223u;
             return (rng >> 16) % n;
         };
         int budget = INT_MAX;
         int used   = 0;
-        m.dev->get_room()->set_copy(room_copy_limited(&budget, &used));
+        m.use_queue(&q, &budget, &used);
         m.may_fail = true;
         // the next copy, or one a few copies later, fails
         auto limit = [&]() {
