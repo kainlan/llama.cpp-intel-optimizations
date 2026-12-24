@@ -2555,6 +2555,7 @@ set_tests_properties(sycl-dsv4-hc-kernels PROPERTIES
 add_executable(test-sycl-kv-layer-sizing
     tests/test-sycl-kv-layer-sizing.cpp
     kv-tier-manager.cpp
+    kv-runtime-demotion.cpp
 )
 target_include_directories(test-sycl-kv-layer-sizing PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -2671,8 +2672,9 @@ set_tests_properties(sycl-kv-runtime-demotion PROPERTIES
     TIMEOUT 60
 )
 
-# KV region registry, scope and guard (llama.cpp-moua L3c): header-only
-# (kv-region-registry.hpp), SYCL-free like test-kv-runtime-demotion above, so it
+# KV region registry, scope and guard (llama.cpp-moua L3c) and the decode room's
+# slot table: header-only (kv-region-registry.hpp, kv-decode-room-slots.hpp),
+# SYCL-free like test-kv-runtime-demotion above, so it
 # needs neither SYCL_LINK_ONLY_TEST_OPTIONS nor ggml-base. The tests run threads
 # (the scope is thread_local, the lock witness is per thread), hence Threads.
 add_executable(test-kv-region-registry
@@ -2724,8 +2726,8 @@ set_tests_properties(sycl-stage-trace-sampling PROPERTIES
 # registry's guarantees -- the slot table's shared_lock pin in claim(), the slot
 # spin lock's acquire/release ordering and the generation read under that lock --
 # are visible only as data races, so a plain build passes a regression of any of
-# them. The closure is the one header (kv-region-registry.hpp) and the test, both
-# compiled into this target with -fsanitize=thread; nothing prebuilt (ggml-sycl,
+# them. The closure is the test and the headers it includes, all compiled into
+# this target with -fsanitize=thread; nothing prebuilt (ggml-sycl,
 # the SYCL runtime) is linked, so no un-instrumented object can hide a race.
 # detect_deadlocks=0: the suite's descending-order lock controls are deliberate
 # lock-order inversions, which TSan's deadlock detector would report on a clean

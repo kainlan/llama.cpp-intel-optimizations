@@ -1,4 +1,5 @@
 #include "../../../../tests/test-skip.h"  // LLAMA_TEST_EXIT_SKIP: the one definition of "77 means skip"
+#include "../kv-decode-room.hpp"
 #include "../kv-runtime-demotion.hpp"
 #include "../tlsf-allocator.hpp"
 #include "kv-loan-preflight.hpp"
@@ -3534,361 +3535,120 @@ static int case_kv_loan_preflight() {
     return 0;
 }
 
-// llama.cpp-tlsj: the mirror preflight model. 16 cells of 4 B per layer, a mirror cap of 8 cells.
-namespace mirror_fixture {
+// llama.cpp-0f3w: the planner's device room for the decode KV (design section 8). Ten host-tier layers with Qwen4's
+// row widths on device 0, under an 8 GiB budget the routed experts fill up to 90,072,678 free bytes.
+namespace decode_room_fixture {
 
-using kv_loan_test::mirror;
-using kv_loan_test::mirror_answer;
-using kv_loan_test::mirror_class;
-using kv_loan_test::mirror_step;
+static constexpr size_t   K_ROW = 1024, V_ROW = 1024, IDX_ROW = 512;  // bytes per cell of one layer
+static constexpr size_t   LAYER_ROW = K_ROW + V_ROW + IDX_ROW;
+static constexpr size_t   FREE      = 90072678;
+static constexpr size_t   TRIPLET   = 3342336;  // one routed expert's three tensors
+static constexpr uint32_t N_CTX     = 100096;
 
-static constexpr size_t   CELLS = 16;
-static constexpr size_t   CAP   = 8;
-static constexpr size_t   ROW   = 4;
-static constexpr uint32_t LAYER = 3;
-
-struct fixture {
-    ggml_sycl::kv_tenant_slots slots;
-    std::unique_ptr<mirror>    m;
-    bool                       ready = false;
-
-    fixture() {
-        (void) slots.add("kv_mirror", LAYER, std::make_shared<int>(0), CAP * ROW);
-        (void) slots.add("kv_host", LAYER, std::make_shared<int>(0), CELLS * ROW);
-        m = std::make_unique<mirror>(slots, LAYER, CELLS, ROW);
-        // KRT_MIRROR_OFF=<check number> skips one check, to capture the RED line of its case.
-        if (const char * off = std::getenv("KRT_MIRROR_OFF")) {
-            m->disabled_check = std::atoi(off);
-        }
-        // cells 0..3 hold data before the first fill, so an unfilled mirror differs from the host
-        m->edit_host(0, 4, 7);
-        ready = m->refill();
-    }
-};
-
-// A decode step that writes `cell` in both forms and reads `extent` cells.
-static mirror_step step_at(size_t cell, size_t extent, uint8_t value) {
-    mirror_step s;
-    s.host_writes   = { cell };
-    s.device_writes = { cell };
-    s.read_extent   = extent;
-    s.value         = value;
+static ggml_sycl::kv_decode_room_slot_input layer_slot(uint32_t n_ctx) {
+    ggml_sycl::kv_decode_room_slot_input s;
+    s.executes_on_device = true;
+    s.kv_bytes           = LAYER_ROW * n_ctx;
+    s.kv_device          = -1;
+    s.k_row              = K_ROW;
+    s.v_row              = V_ROW;
+    s.idx_row            = IDX_ROW;
     return s;
 }
 
-// The preflight refuses `bad` with `want` and changes no byte of either copy, and takes no claim.
-static int refuses(fixture & f, const mirror_step & bad, mirror_class want) {
-    const std::vector<uint8_t> host   = f.m->host_bytes();
-    const std::vector<uint8_t> device = f.m->mirror_bytes();
-    const mirror_answer        answer = f.m->preflight(bad);
-    CHECK_EQ(answer.refused, want, "the hazard step is refused with its class");
-    CHECK(f.m->host_bytes() == host && f.m->mirror_bytes() == device, "a refusal changes no byte");
-    CHECK(!f.slots.claimed("kv_mirror", LAYER), "a refusal takes no claim");
+static ggml_sycl::kv_decode_room_input ten_layers(uint32_t n_ctx = N_CTX) {
+    ggml_sycl::kv_decode_room_input in;
+    in.wanted_cells  = ggml_sycl::KV_DECODE_ROOM_CELLS;
+    in.n_ctx_context = n_ctx;
+    in.device        = 0;
+    in.remaining     = 8ull << 30;
+    in.pack_bound    = in.remaining - FREE;
+    in.slots.assign(10, layer_slot(n_ctx));
+    return in;
+}
+
+}  // namespace decode_room_fixture
+
+static int case_decode_room_cost() {
+    using namespace decode_room_fixture;
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(ten_layers());
+    CHECK(room.held(), "host-tier KV gets a room");
+    CHECK_EQ(room.n_cells, 8192, "the room holds 8,192 cells a layer");
+    CHECK_EQ(room.slots.size(), 10, "one slot a layer");
+    CHECK_EQ(room.bytes, 209715200, "ten layers of 25,600 bytes a cell in all");
+    CHECK_EQ(room.slots[9].slot, 9, "the slot names its layer");
+    CHECK_EQ(room.slots[9].bytes(), 8192 * LAYER_ROW, "a layer's K, V and indexer rows");
+    const size_t displaced = (room.bytes - FREE + TRIPLET - 1) / TRIPLET;
+    CHECK_EQ(displaced, 36, "36 expert triplets give way to the room");
+    case_figure("%u cells, %zu B, %zu triplets displaced", room.n_cells, room.bytes, displaced);
     return 0;
 }
 
-// The same step without the hazard binds, runs inside the cap and leaves the mirror equal to the host below it.
-static int binds(fixture & f, const mirror_step & good) {
-    const mirror_answer answer = f.m->preflight(good);
-    CHECK_EQ(answer.refused, kv_loan_test::MIRROR_CLASS_BIND, "the step without the hazard binds");
-    f.m->run_bound(good);
-    CHECK(f.m->release(answer, 1), "the bound step releases its claim");
-    CHECK_EQ(f.m->escaped(), 0, "a bound step stays inside the cap");
-    CHECK(f.m->mirror_current(), "a bound step leaves the mirror equal to the host");
+static int case_decode_room_switch_off() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room_input in   = ten_layers();
+    in.wanted_cells                      = 0;
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
+    CHECK_EQ(room.refusal, ggml_sycl::kv_decode_room_refusal::OFF, "nobody asked");
+    CHECK(room.bytes == 0 && room.n_cells == 0 && room.slots.empty(), "the switch off takes nothing from the plan");
     return 0;
 }
 
-}  // namespace mirror_fixture
-
-// A: the device write list is not the host write list, here the same two cells in another order.
-static int case_mirror_a_noncontiguous_edit() {
-    using namespace mirror_fixture;
-    fixture f;
-    CHECK(f.ready, "the fixture fills its mirror");
-    mirror_step good   = step_at(5, 8, 20);
-    good.host_writes   = { 5, 2 };
-    good.device_writes = { 5, 2 };
-    mirror_step bad    = good;
-    bad.device_writes  = { 2, 5 };
-    if (int rc = refuses(f, bad, kv_loan_test::MIRROR_CLASS_A_NONCONTIGUOUS_EDIT)) {
-        return rc;
+static int case_decode_room_kv_on_device() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room_input in = ten_layers();
+    for (auto & s : in.slots) {
+        s.kv_device = 0;
     }
-    if (int rc = binds(f, good)) {
-        return rc;
-    }
-    case_figure("reordered write list refused, the same list binds");
+    in.kv_capacity                       = 10 * LAYER_ROW * N_CTX + ggml_sycl::KV_DECODE_ROOM_CELLS * 10 * LAYER_ROW;
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
+    CHECK_EQ(room.refusal, ggml_sycl::kv_decode_room_refusal::KV_ON_DEVICE, "KV that stays on device needs none");
+    CHECK(room.bytes == 0 && room.slots.empty(), "and nothing is taken");
     return 0;
 }
 
-// B: the padded read extent is above the cap although every written cell is below it.
-static int case_mirror_b_padded_read() {
-    using namespace mirror_fixture;
-    fixture f;
-    CHECK(f.ready, "the fixture fills its mirror");
-    if (int rc = refuses(f, step_at(4, CAP + 1, 20), kv_loan_test::MIRROR_CLASS_B_PADDED_READ)) {
-        return rc;
-    }
-    if (int rc = binds(f, step_at(4, CAP, 20))) {
-        return rc;
-    }
-    case_figure("read extent %zu refused, %zu binds", CAP + 1, CAP);
+static int case_decode_room_small_context() {
+    using namespace decode_room_fixture;
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(ten_layers(2048)).n_cells, 2048, "a small context gets its own cells");
+    const ggml_sycl::kv_decode_room odd = ggml_sycl::kv_decode_room_plan(ten_layers(1000));
+    CHECK_EQ(odd.n_cells, 768, "rounded down to a multiple of 256");
+    CHECK_EQ(odd.bytes, 10 * 768 * LAYER_ROW, "and costs those cells only");
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(ten_layers(200)).refusal, ggml_sycl::kv_decode_room_refusal::NO_CONTEXT,
+             "under one step there is no room");
     return 0;
 }
 
-// C: a step built in host form rewrites a slot below the frontier, as the indexer re-pool step does.
-static int case_mirror_c_repool() {
-    using namespace mirror_fixture;
-    fixture f;
-    CHECK(f.ready, "the fixture fills its mirror");
-    if (int rc = binds(f, step_at(5, CAP, 20))) {
-        return rc;
-    }
-    if (int rc = binds(f, step_at(5, CAP, 30))) {
-        return rc;
-    }
-    f.m->run_host(step_at(2, CAP, 40));
-    CHECK(!f.m->mirror_current(), "the host-form step left the mirror behind");
-    if (int rc = refuses(f, step_at(6, CAP, 50), kv_loan_test::MIRROR_CLASS_C_REPOOL)) {
-        return rc;
-    }
-    CHECK(f.m->refill(), "a refill brings the mirror back");
-    if (int rc = binds(f, step_at(6, CAP, 50))) {
-        return rc;
-    }
-    case_figure("refused after a host-form rewrite, binds after a refill");
+// The room takes budget from the KV fit, so a layer the plan kept on device can move to the host: it needs a slot too.
+static int case_decode_room_covers_the_layers_it_demotes() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room_input in = ten_layers();
+    in.slots.resize(2);
+    in.slots[0].kv_device = 0;
+    in.pack_bound         = in.remaining - LAYER_ROW * N_CTX;  // the experts leave layer 0's KV free, no more
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
+    CHECK(room.held(), "the room is held");
+    CHECK_EQ(room.slots.size(), 2, "both layers get a slot");
+    CHECK_EQ(room.bytes, 2 * 8192 * LAYER_ROW, "and both are charged");
     return 0;
 }
 
-// D: a write at the first cell past the cap, with a read extent that is still below it.
-static int case_mirror_d_cross_chunk() {
-    using namespace mirror_fixture;
-    fixture f;
-    CHECK(f.ready, "the fixture fills its mirror");
-    if (int rc = refuses(f, step_at(CAP, CAP, 20), kv_loan_test::MIRROR_CLASS_D_CROSS_CHUNK)) {
-        return rc;
-    }
-    if (int rc = binds(f, step_at(CAP - 1, CAP, 20))) {
-        return rc;
-    }
-    case_figure("write at cell %zu refused, cell %zu binds", CAP, CAP - 1);
-    return 0;
-}
+static int case_decode_room_refusals() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room_input swa = ten_layers();
+    swa.slots[3].swa                    = true;
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(swa).refusal, ggml_sycl::kv_decode_room_refusal::SWA_LAYER,
+             "a sliding-window layer refuses the whole room");
 
-// E: a writer outside the decode graph (a restore) changes host cells after the fill.
-static int case_mirror_e_restore() {
-    using namespace mirror_fixture;
-    fixture f;
-    CHECK(f.ready, "the fixture fills its mirror");
-    if (int rc = binds(f, step_at(5, CAP, 20))) {
-        return rc;
-    }
-    f.m->edit_host(1, 2, 99);
-    CHECK(!f.m->mirror_current(), "the restore left the mirror behind");
-    if (int rc = refuses(f, step_at(6, CAP, 30), kv_loan_test::MIRROR_CLASS_E_RESTORE)) {
-        return rc;
-    }
-    CHECK(f.m->refill(), "a refill brings the mirror back");
-    if (int rc = binds(f, step_at(6, CAP, 30))) {
-        return rc;
-    }
-    case_figure("refused after a restore, binds after a refill");
-    return 0;
-}
+    ggml_sycl::kv_decode_room_input full = ten_layers();
+    full.remaining                       = 209715200 - 1;
+    full.pack_bound                      = SIZE_MAX;
+    const ggml_sycl::kv_decode_room none = ggml_sycl::kv_decode_room_plan(full);
+    CHECK_EQ(none.refusal, ggml_sycl::kv_decode_room_refusal::DOES_NOT_FIT, "one byte short is no room");
+    CHECK(none.bytes == 0 && none.slots.empty(), "and never part of one");
 
-// F: a device write that has no edge from the host write of the same row.
-static int case_mirror_f_no_durable_copy() {
-    using namespace mirror_fixture;
-    fixture f;
-    CHECK(f.ready, "the fixture fills its mirror");
-    mirror_step bad = step_at(5, CAP, 20);
-    bad.ordered     = false;
-    if (int rc = refuses(f, bad, kv_loan_test::MIRROR_CLASS_F_NO_DURABLE_COPY)) {
-        return rc;
-    }
-    if (int rc = binds(f, step_at(5, CAP, 20))) {
-        return rc;
-    }
-    case_figure("unordered twin refused, ordered twin binds");
-    return 0;
-}
-
-// G: the reader claim of the step before is still held, so a kernel may still read the mirror.
-static int case_mirror_g_busy_reader() {
-    using namespace mirror_fixture;
-    fixture f;
-    CHECK(f.ready, "the fixture fills its mirror");
-    const mirror_step   first = step_at(5, CAP, 20);
-    const mirror_answer held  = f.m->preflight(first);
-    CHECK_EQ(held.refused, kv_loan_test::MIRROR_CLASS_BIND, "the first step binds");
-    f.m->run_bound(first);
-
-    const std::vector<uint8_t> host   = f.m->host_bytes();
-    const std::vector<uint8_t> device = f.m->mirror_bytes();
-    CHECK_EQ(f.m->preflight(step_at(6, CAP, 30)).refused, kv_loan_test::MIRROR_CLASS_G_BUSY_READER,
-             "the next step is refused while the reader runs");
-    CHECK(!f.m->refill(), "a refill is refused while the reader runs");
-    CHECK(f.m->host_bytes() == host && f.m->mirror_bytes() == device, "a refusal changes no byte");
-
-    CHECK(f.m->release(held, 41), "the reader ends");
-    const mirror_answer next = f.m->preflight(step_at(6, CAP, 30));
-    CHECK_EQ(next.refused, kv_loan_test::MIRROR_CLASS_BIND, "the next step binds once the reader ended");
-    CHECK_EQ(next.wait_event, 41, "the next step chains on the reader's event");
-    CHECK(f.m->release(next, 42), "the next step releases its claim");
-    case_figure("refused while claimed, then binds after event %d", 41);
-    return 0;
-}
-
-// H: the host slot is one row smaller than the layer, so host form cannot hold every cell.
-static int case_mirror_h_no_rollback() {
-    using namespace mirror_fixture;
-    fixture f;
-    CHECK(f.ready, "the fixture fills its mirror");
-    (void) f.slots.add("kv_host", LAYER, std::make_shared<int>(0), CELLS * ROW - ROW);
-    if (int rc = refuses(f, step_at(5, CAP, 20), kv_loan_test::MIRROR_CLASS_H_NO_ROLLBACK)) {
-        return rc;
-    }
-    (void) f.slots.add("kv_host", LAYER, std::make_shared<int>(0), CELLS * ROW);
-    if (int rc = binds(f, step_at(5, CAP, 20))) {
-        return rc;
-    }
-    case_figure("%zu B host slot refused, %zu B binds", CELLS * ROW - ROW, CELLS * ROW);
-    return 0;
-}
-
-// Where two hazards apply the class is the first in the order A, B, C, D, E, F, H, G.
-static int case_mirror_refusal_order() {
-    using namespace mirror_fixture;
-    using namespace kv_loan_test;
-    fixture f;
-    CHECK(f.ready, "the fixture fills its mirror");
-
-    mirror_step ab   = step_at(5, CAP + 1, 20);
-    ab.device_writes = { 6 };
-    CHECK_EQ(f.m->preflight(ab).refused, MIRROR_CLASS_A_NONCONTIGUOUS_EDIT, "A before B");
-    CHECK_EQ(f.m->preflight(step_at(CAP, CAP + 1, 20)).refused, MIRROR_CLASS_B_PADDED_READ, "B before D");
-
-    f.m->run_host(step_at(2, CAP, 30));
-    CHECK_EQ(f.m->preflight(step_at(CAP, CAP, 20)).refused, MIRROR_CLASS_C_REPOOL, "C before D");
-    f.m->edit_host(1, 1, 99);
-    CHECK_EQ(f.m->preflight(step_at(5, CAP, 20)).refused, MIRROR_CLASS_C_REPOOL, "C before E");
-
-    CHECK(f.m->refill(), "a refill clears both epochs");
-    f.m->edit_host(1, 1, 98);
-    mirror_step ef = step_at(5, CAP, 20);
-    ef.ordered     = false;
-    CHECK_EQ(f.m->preflight(step_at(CAP, CAP, 20)).refused, MIRROR_CLASS_D_CROSS_CHUNK, "D before E");
-    CHECK_EQ(f.m->preflight(ef).refused, MIRROR_CLASS_E_RESTORE, "E before F");
-
-    CHECK(f.m->refill(), "a refill clears the host epoch");
-    (void) f.slots.add("kv_host", LAYER, std::make_shared<int>(0), CELLS * ROW - ROW);
-    CHECK_EQ(f.m->preflight(ef).refused, MIRROR_CLASS_F_NO_DURABLE_COPY, "F before H");
-
-    const ggml_sycl::kv_claim reader = f.slots.claim("kv_mirror", LAYER, CAP * ROW);
-    CHECK(reader.result == ggml_sycl::kv_claim_result::OK, "a reader takes the mirror");
-    CHECK_EQ(f.m->preflight(step_at(5, CAP, 20)).refused, MIRROR_CLASS_H_NO_ROLLBACK, "H before G");
-    CHECK(f.slots.release_claim("kv_mirror", LAYER, reader.generation), "the reader ends");
-    CHECK(!f.slots.claimed("kv_mirror", LAYER), "no refusal above left a claim");
-    case_figure("A, B, C, D, E, F, H, G");
-    return 0;
-}
-
-// The way back from device form: after a refusal the step runs on the host tensor, which already holds every row
-// that the bound steps wrote. Nothing is copied and the host slot is the one the context opened with.
-static int case_mirror_way_back() {
-    using namespace mirror_fixture;
-    fixture f;
-    CHECK(f.ready, "the fixture fills its mirror");
-    std::vector<uint8_t> want  = f.m->host_bytes();
-    const auto           write = [&](const mirror_step & s) {
-        for (size_t i = 0; i < s.host_writes.size(); ++i) {
-            for (size_t b = 0; b < ROW; ++b) {
-                want[s.host_writes[i] * ROW + b] = static_cast<uint8_t>(s.value + i);
-            }
-        }
-    };
-    for (size_t cell = 4; cell < CAP; ++cell) {
-        const mirror_step s = step_at(cell, CAP, static_cast<uint8_t>(20 + cell));
-        if (int rc = binds(f, s)) {
-            return rc;
-        }
-        write(s);
-    }
-    const size_t                      copied = f.m->copied_bytes();
-    const ggml_sycl::kv_region_handle host   = f.slots.handle("kv_host", LAYER);
-
-    const mirror_step over = step_at(CAP, CAP + 4, 40);
-    if (int rc = refuses(f, over, kv_loan_test::MIRROR_CLASS_B_PADDED_READ)) {
-        return rc;
-    }
-    f.m->run_host(over);
-    write(over);
-    CHECK(f.m->host_bytes() == want, "the host tensor holds every row written in either form");
-    CHECK_EQ(f.m->copied_bytes(), copied, "going back copies nothing");
-    CHECK(f.slots.handle("kv_host", LAYER) == host, "going back takes no new host slot");
-    case_figure("%zu rows written on the device path are on the host, 0 B copied", CAP - 4);
-    return 0;
-}
-
-// The way into device form again after an epoch change is one refill of the whole cap.
-static int case_mirror_refill_after_epoch() {
-    using namespace mirror_fixture;
-    fixture f;
-    CHECK(f.ready, "the fixture fills its mirror");
-    f.m->edit_host(0, CELLS, 55);
-    CHECK_EQ(f.m->preflight(step_at(5, CAP, 20)).refused, kv_loan_test::MIRROR_CLASS_E_RESTORE,
-             "the stale mirror is refused");
-    const size_t copied = f.m->copied_bytes();
-    CHECK(f.m->refill(), "the refill runs with no reader");
-    CHECK_EQ(f.m->copied_bytes() - copied, CAP * ROW, "one refill copies the cap once");
-    CHECK(f.m->mirror_current(), "the mirror holds the host bytes below the cap");
-    if (int rc = binds(f, step_at(5, CAP, 20))) {
-        return rc;
-    }
-    case_figure("%zu B copied, then binds", CAP * ROW);
-    return 0;
-}
-
-// A prompt grows one cell per step with the read extent padded to 4 cells. The step whose extent crosses the cap
-// and all later steps run on the host. A later removal brings the extent back under the cap, but the mirror has
-// missed the host-form rows and binds again only after a refill.
-static int case_mirror_growth() {
-    using namespace mirror_fixture;
-    fixture f;
-    CHECK(f.ready, "the fixture fills its mirror");
-    std::vector<uint8_t> device;
-    size_t               bound = 0;
-    size_t               host  = 0;
-    for (size_t cell = 4; cell < CELLS - 4; ++cell) {
-        const size_t      extent = (cell + 4) / 4 * 4;
-        const mirror_step s      = step_at(cell, extent, static_cast<uint8_t>(20 + cell));
-        if (extent <= CAP) {
-            if (int rc = binds(f, s)) {
-                return rc;
-            }
-            device = f.m->mirror_bytes();
-            ++bound;
-        } else {
-            if (int rc = refuses(f, s, kv_loan_test::MIRROR_CLASS_B_PADDED_READ)) {
-                return rc;
-            }
-            f.m->run_host(s);
-            CHECK(f.m->mirror_bytes() == device, "a host-form step leaves the mirror alone");
-            ++host;
-        }
-        CHECK_EQ(f.m->host_bytes()[cell * ROW], 20 + cell, "the host tensor holds the step's row");
-    }
-    CHECK_EQ(bound, 4, "cells 4 to 7 run on the device");
-    CHECK_EQ(host, 4, "cells 8 to 11 run on the host");
-
-    if (int rc = refuses(f, step_at(2, 4, 90), kv_loan_test::MIRROR_CLASS_C_REPOOL)) {
-        return rc;
-    }
-    CHECK(f.m->refill(), "a refill brings the mirror back");
-    if (int rc = binds(f, step_at(2, 4, 90))) {
-        return rc;
-    }
-    CHECK_EQ(f.m->escaped(), 0, "no bound step left the cap");
-    case_figure("%zu steps bound, %zu on the host, rebound after a refill", bound, host);
+    ggml_sycl::kv_decode_room_input other = ten_layers();
+    other.slots[0].executes_on_device     = false;
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(other).slots.size(), 9, "a layer another processor runs needs no slot");
     return 0;
 }
 
@@ -5285,42 +5045,6 @@ int main() {
     if (int rc = run_case("kv_loan_preflight", case_kv_loan_preflight)) {
         return rc;
     }
-    if (int rc = run_case("mirror_a_noncontiguous_edit", case_mirror_a_noncontiguous_edit)) {
-        return rc;
-    }
-    if (int rc = run_case("mirror_b_padded_read", case_mirror_b_padded_read)) {
-        return rc;
-    }
-    if (int rc = run_case("mirror_c_repool", case_mirror_c_repool)) {
-        return rc;
-    }
-    if (int rc = run_case("mirror_d_cross_chunk", case_mirror_d_cross_chunk)) {
-        return rc;
-    }
-    if (int rc = run_case("mirror_e_restore", case_mirror_e_restore)) {
-        return rc;
-    }
-    if (int rc = run_case("mirror_f_no_durable_copy", case_mirror_f_no_durable_copy)) {
-        return rc;
-    }
-    if (int rc = run_case("mirror_g_busy_reader", case_mirror_g_busy_reader)) {
-        return rc;
-    }
-    if (int rc = run_case("mirror_h_no_rollback", case_mirror_h_no_rollback)) {
-        return rc;
-    }
-    if (int rc = run_case("mirror_refusal_order", case_mirror_refusal_order)) {
-        return rc;
-    }
-    if (int rc = run_case("mirror_way_back", case_mirror_way_back)) {
-        return rc;
-    }
-    if (int rc = run_case("mirror_refill_after_epoch", case_mirror_refill_after_epoch)) {
-        return rc;
-    }
-    if (int rc = run_case("mirror_growth", case_mirror_growth)) {
-        return rc;
-    }
     if (int rc = run_case("room_a_host_access", case_room_a_host_access)) {
         return rc;
     }
@@ -5361,6 +5085,24 @@ int main() {
         return rc;
     }
     if (int rc = run_case("room_random", case_room_random)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_cost", case_decode_room_cost)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_switch_off", case_decode_room_switch_off)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_kv_on_device", case_decode_room_kv_on_device)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_small_context", case_decode_room_small_context)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_covers_the_layers_it_demotes", case_decode_room_covers_the_layers_it_demotes)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_refusals", case_decode_room_refusals)) {
         return rc;
     }
     if (int rc = run_case("t31b_host_room_refusal_device", case_t31b_host_room_refusal_device)) {

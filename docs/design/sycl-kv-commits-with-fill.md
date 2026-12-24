@@ -344,10 +344,10 @@ mirror. Nothing else decides: the device kernel has no bounds logic of its own, 
 nothing about the mirror except that it moves the host epoch. A refill takes the same claim, copies host cells
 `[0, cap)` to the mirror at a decode boundary after the last reader, and remembers both counters.
 
-The model of this preflight was `kv_loan_test::mirror`, over the production claim table (`kv_tenant_slots`) and host
-memory only. Its `mirror_*` cases covered each class, the refusal order, the way back, the refill and growth up to the
-cap. Section 8 replaces the mirror, so package K5 removed the model and its cases. The model proved the decision rule.
-It did not prove a device queue, a graph or a lifetime.
+A host-only model of this preflight (`kv_loan_test::mirror` and the `mirror_*` cases of
+`test-kv-runtime-demotion.cpp`) covered each class, the refusal order, the way back, the refill and growth up to the
+cap. It proved the decision rule, not a device queue, a graph or a lifetime. Section 8 replaces this shape, and K5
+removed the model and its cases.
 
 ### 1. Readers and writers of a host-KV layer
 
@@ -730,10 +730,14 @@ triplets, 0.5 percent of those resident. A larger room waits for the prompt pric
 (measured). The whole short arm, prompts of 512 tokens included, needed 528.2 MiB at 2,048 cells (measured). A
 one-token graph over 8,192 cells should fit in the existing buffer (inferred), and the allocator replaces a buffer
 only when it has to grow (`ggml/src/ggml-alloc.c:1016-1024`). So the plan charges nothing extra, and K6 stops if the
-buffer grows. K5 read the attention scratch outside that buffer: a one-token decode allocates nothing. Only operands
-that are not in USM memory (mask, sinks, relative positions) go through a staging slot in the RUNTIME zone, 16 KiB of
-mask at 8,192 cells (32 KiB in f32). That slot exists today, and the zone holds at least 512 MiB. Three opt-in paths
-are not charged: `PAGED_V2`, the packed K sidecar and the XMX split.
+buffer grows.
+
+**Attention scratch outside that buffer.** One-token decode (`fattn_esimd_f16`, `launch_fattn_vec_f16`) allocates
+none. The one device allocation is the operand staging slot, made for a mask, sinks or relative-position operand that
+is not USM (`ggml_sycl_fattn_operand_stage_reserve`, `ggml-sycl/fattn.cpp`): 16 KiB for the mask at 8,192 cells
+(32 KiB in f32) and 32,768 B for the relative positions, in the RUNTIME zone, whose floor is 512 MiB. The host form
+makes the same slot today. The opt-ins (`GGML_SYCL_PAGED_V2`, the packed-K sidecar, the XMX-v2 split) are not
+charged.
 
 ### 8.6 Several turns
 
@@ -827,7 +831,7 @@ reservation at open stays whole, prompt attention stays on the CPU, nothing is e
 change. Against: the full gain rests on one pair of runs, the comparison with the row-list default is missing, and the
 prompt price is missing.
 
-The verdict replaces the mirror of section 7. Its `mirror_*` cases can be retired when K5 starts.
+The verdict replaces the mirror of section 7. K5 removed its model and its `mirror_*` cases.
 
 | # | Condition, measured by the lead | It fails when |
 |---|---|---|
