@@ -22163,7 +22163,11 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     if (!ggml_sycl_check_nonfa_attn_scratch(ctx->device, n_ctx, next_kv_info.n_ubatch, next_plan.planner_n_head_all_max,
                                             flash_attn_enabled,
                                             /*allow_replan=*/!probe_mode, probe_mode, &hold_query)) {
-        return refuse("non-FA attention scratch exceeds the device's outside-arena headroom");
+        // With flash attention on, the check asks only the dense scratch hold's spill, so the reason must not name the
+        // non-FA path. With it off, the two demands are judged as one sum.
+        return refuse(flash_attn_enabled ?
+                          "the planned dense scratch's worst-case spill exceeds the device's outside-arena headroom" :
+                          "non-FA attention scratch exceeds the device's outside-arena headroom");
     }
     if (!ggml_sycl_check_onednn_graph_scratch(ctx->device, next_plan, flash_attn_enabled, probe_mode, hold_query)) {
         return refuse("oneDNN Graph attention scratch exceeds the ONEDNN zone and the device's outside-arena headroom");

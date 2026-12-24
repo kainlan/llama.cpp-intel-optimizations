@@ -3,6 +3,8 @@
 //   "probe(512) on B50 GPT-OSS returns accepted with no demotion and leaves
 //    the published plan byte-identical ...; probe(8192) returns refused
 //    with the ring reason and prints no ERROR (lead-run)"
+//   (the headroom check that now runs before the ring refuses 8192 first; see
+//    the assertion at the end)
 // -- had no caller anywhere in the tree: the probe is not called by any
 // binary, test-sycl-runtime-alloc loads no model, and llama_context's own
 // `backends` member is private. This harness is that caller, so the lead
@@ -314,14 +316,16 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "[PROBE-HARNESS] FAIL: probe(512) did not accept cleanly\n");
         ok = false;
     }
-    // n_ctx=8192 changes this context's KV shape, so its KV is re-fitted (with a
-    // WARN, its own allocated KV counted as used) and whatever the card cannot
-    // take goes to the host tier, which has the room: KV refuses nothing. The
-    // PP MoE oneDNN ring at n_ubatch=8192 then fits neither the RUNTIME zone
-    // nor what KV leaves of the shared zone, so the ring is the refusal.
+    // n_ctx=8192 changes this context's KV shape, so its KV is re-fitted and whatever the card cannot take goes to the
+    // host tier: KV refuses nothing. The transaction then asks what the device can take outside the arena before it
+    // looks at the PP MoE oneDNN ring. The compute buffer scaled to n_ubatch=8192 (404 MiB at 512) is several GiB, more
+    // than a 16 GB card has left beside this model, so the hold's spill is the refusal and the ring is not reached.
+    // Flash attention is on, so the reason must not be the non-FA one.
     if (!(rc8192 == GGML_SYCL_LIFECYCLE_PLAN_REJECTED && !out8192.accepted && out8192.reason &&
-          std::strcmp(out8192.reason, "PP MoE oneDNN scratch ring does not fit") == 0)) {
-        fprintf(stderr, "[PROBE-HARNESS] FAIL: probe(8192) did not refuse for the PP MoE oneDNN scratch ring\n");
+          std::strcmp(out8192.reason,
+                      "the planned dense scratch's worst-case spill exceeds the device's outside-arena headroom") ==
+              0)) {
+        fprintf(stderr, "[PROBE-HARNESS] FAIL: probe(8192) did not refuse for the planned dense scratch's spill\n");
         ok = false;
     }
     if (decode_rc != 0) {
