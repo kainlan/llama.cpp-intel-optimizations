@@ -6838,8 +6838,9 @@ set_tests_properties(test-moe-pp-batched-dequant-nvfp4-f16 PROPERTIES
 )
 
 # The Q4_K prompt projection kernels on the B70 (llama.cpp-3m0d): the five shapes at row counts of 64 to 512 against
-# deterministic oneDNN (in bits at 512 rows, a count of differences below that), against the kernel's own longer runs
-# in bits, against a host reference in tolerance, and two controls that must differ in bits. It allocates device
+# deterministic oneDNN (in bits at 512 rows and for the elements no longer kernel run orders alike, else a count of
+# differences), against the kernel's own longer runs in bits, against a host reference in tolerance, and two controls
+# that must differ in bits. It allocates device
 # buffers through the unified cache and loads a weight the size of a model layer, so it carries the model label, which
 # keeps it out of the unattended ctest sweep. Pinned to the B70; a run with no G31 exits 77.
 add_executable(test-sycl-q4-prompt-device

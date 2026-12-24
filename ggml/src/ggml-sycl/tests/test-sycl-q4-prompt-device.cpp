@@ -8,16 +8,21 @@
 //   * the oneDNN reference: a ggml graph on the SYCL backend, MUL_MAT of the same Q4_K bytes by the same
 //     activation (deterministic oneDNN, GGML_SYCL_ONEDNN_DETERMINISTIC at its default). The weight tensor carries a
 //     name outside the ".ffn_" / ".attn_" families, so the backend's own group path does not run the kernels under
-//     test as the reference. The joint shape's reference is SWIGLU of the two matmuls, cast to F16. At 512 rows the
-//     kernel must equal it in bits. At fewer rows the number of differing elements is printed and does not fail the
-//     test: oneDNN changes its own summation order with the row count, and the kernel does not follow it for every
-//     shape (q4-prompt-split.hpp);
+//     test as the reference. The joint shape's reference is SWIGLU of the two matmuls, cast to F16. What is required
+//     of the comparison depends on the row count:
+//       - 512 rows: every output element equals it in bits;
+//       - 500, 448 and 257 rows, and below 256: the number of differing elements is printed and does not fail the
+//         test. oneDNN changes its own summation order with the row count, and the kernel does not follow it for
+//         every shape (q4-prompt-split.hpp);
+//       - 256 rows: the elements that no longer run of the kernel reduces in the same order (below) equal it in bits,
+//         and the rest are printed only. Those are elements of down, O, and gate and up; the joint shape's F32 prefixes
+//         have no oneDNN value to compare with;
 //   * a host reference, sampled tokens (the last row of each count among them) by every column, with ggml's Q4_K
 //     row decode rounded to F16 and a double accumulation, which bounds the error without saying anything about bits;
 //   * the kernel's own longer runs, which it must equal in bits. An element the kernel cuts as at 512 rows
 //     (q4-prompt-split.hpp) is compared with the 512-row run. Down, O, and gate and up cut differently at 256 rows or
-//     fewer: the elements that differ so are compared with the 256-row run, and at 256 rows with none. The joint
-//     kernel's two F32 prefixes are compared as its output is.
+//     fewer: the elements that differ so are compared with the 256-row run, and at 256 rows with none, where
+//     oneDNN's bits are required of them instead. The joint kernel's two F32 prefixes are compared as its output is.
 // Every buffer a kernel writes carries guard rows behind its last row, which must come back unchanged, and the
 // activation carries guard rows of F16 NaN, which reach a result if a kernel reads past the last row and uses it.
 // Shapes: FFN down (k 19968, n 6656), attention output (k 4096, n 6656), query / attention gate with the 6-panel
@@ -587,7 +592,10 @@ int main(int argc, char ** argv) {
                         bool         bad   = !run.inside || !(nmse <= limit);
 
                         // The kernel's own runs first: a reference graph that aborts the process cannot hide them.
-                        bool keep = false;
+                        bool                keep = false;
+                        // The output elements no earlier run reduces in this run's order; oneDNN is their reference.
+                        // Listed before this run is kept as one of the earlier runs.
+                        std::vector<size_t> alone;
                         if (rows != max_rows) {
                             if (full.rows == 0) {
                                 std::fprintf(stderr, "  FAIL %s rows %d: no 512-row run to compare with\n", c.name,
@@ -596,7 +604,13 @@ int main(int argc, char ** argv) {
                             }
                             const own_count own = check_own(c, run, full, shorter);
                             bad |= own.differ != 0;
-                            keep = shorter.rows == 0 && own.uncompared != 0;
+                            keep                = shorter.rows == 0 && own.uncompared != 0;
+                            const size_t values = static_cast<size_t>(rows) * static_cast<size_t>(c.n);
+                            for (size_t i = 0; i < values; ++i) {
+                                if (same_order_run(c, rows, i, full, shorter) == nullptr) {
+                                    alone.push_back(i);
+                                }
+                            }
                         }
                         // Negative control of that comparison: whole against the 512-row run, down must differ.
                         if (keep && full.rows != 0 && c.kind == 0 && c.k == 19968) {
@@ -625,13 +639,35 @@ int main(int argc, char ** argv) {
                         require(run_reference(backend.get(), w, c.kind == 3 ? &w2v : nullptr, act, c.k, c.n, rows,
                                               ref_f32, ref_f16),
                                 "reference graph failed");
-                        const size_t differ = c.kind == 3 ? compare_f16(c.name, run.f16, ref_f16, c.n, driver) :
-                                                            compare_f32(c.name, run.f32, ref_f32, c.n, driver);
+                        const size_t differ  = c.kind == 3 ? compare_f16(c.name, run.f16, ref_f16, c.n, driver) :
+                                                             compare_f32(c.name, run.f32, ref_f32, c.n, driver);
+                        const char * verdict = rows == max_rows ? "" :
+                                               alone.empty()    ? " (not a failure below 512 rows)" :
+                                                                  " (the next line says which of them can fail)";
                         std::fprintf(stderr,
                                      "  rows %d: %zu of %zu elements differ from the oneDNN reference%s; NMSE vs host "
                                      "%.3g\n",
-                                     rows, differ, static_cast<size_t>(rows) * static_cast<size_t>(c.n),
-                                     rows == max_rows ? "" : " (not a failure below 512 rows)", nmse);
+                                     rows, differ, static_cast<size_t>(rows) * static_cast<size_t>(c.n), verdict, nmse);
+                        if (!alone.empty()) {
+                            size_t alone_differ = 0, first = 0;
+                            for (const size_t i : alone) {
+                                const bool same =
+                                    c.kind == 3 ? run.f16[i] == ref_f16[i] : bits_of(run.f32[i]) == bits_of(ref_f32[i]);
+                                if (!same && alone_differ++ == 0) {
+                                    first = i;
+                                }
+                            }
+                            std::fprintf(stderr,
+                                         "  rows %d: %zu of the %zu output elements with no run of their order differ "
+                                         "from the oneDNN reference\n",
+                                         rows, alone_differ, alone.size());
+                            if (alone_differ != 0) {
+                                std::fprintf(stderr, "  MISMATCH %s rows %d: the first is at token %zu column %zu\n",
+                                             c.name, rows, first / static_cast<size_t>(c.n),
+                                             first % static_cast<size_t>(c.n));
+                                bad = true;
+                            }
+                        }
                         if ((rows == max_rows && differ != 0) || bad) {
                             ++failed;
                         }
@@ -692,8 +728,8 @@ int main(int argc, char ** argv) {
             return 1;
         }
         std::fprintf(stderr,
-                     "PASS: five Q4_K prompt projections equal deterministic oneDNN in bits at 512 rows and their own "
-                     "longer runs at every row count, controls differ\n");
+                     "PASS: five Q4_K prompt projections equal deterministic oneDNN in bits at 512 rows, their own "
+                     "longer runs at every row count and oneDNN where they have no such run, controls differ\n");
         return 0;
     } catch (const std::exception & e) {  // a sycl::exception is a std::exception: a device failure is a failure
         std::fprintf(stderr, "FAIL: %s\n", e.what());
