@@ -378,7 +378,7 @@ struct room_step {
 class room {
   public:
     static constexpr size_t K_ROW = 4, V_ROW = 4, INDEX_HALF = 1;  // as 1,024 B, 1,024 B and 2 x 256 B
-    static constexpr size_t ROW      = K_ROW + V_ROW + 2 * INDEX_HALF;
+    static constexpr size_t ROW = K_ROW + V_ROW + 2 * INDEX_HALF;
 
     // Steps. A shorter stay does not repay its two moves.
     static constexpr size_t MIN_STAY = 8;
