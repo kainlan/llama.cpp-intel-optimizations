@@ -4,6 +4,9 @@
 // context over fewer streams than the cache owns must carry them as well as the full context. With a split
 // (non kv_unified) cache and several sequences the per-stream reserve is the one the measure and the scheduler
 // reserve take.
+//
+// The same model also decodes with its KV in a decode room (llama_kv_room, here a CPU buffer), against itself without
+// one.
 
 #include "../src/llama-context.h"
 #include "../src/llama-memory-hybrid-idx.h"
@@ -13,10 +16,13 @@
 #include "llama.h"
 #include "test-tiny-model.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <vector>
 
 static int n_failed = 0;
 
@@ -124,7 +130,138 @@ static void run(bool kv_unified, uint32_t n_seq_max) {
             n_seq_max, n_stream);
 }
 
+// the K and V leaves that the nodes of a graph name, by form
+struct kv_refs {
+    uint32_t host = 0;
+    uint32_t room = 0;
+};
+
+static bool count_kv_refs(ggml_tensor * t, bool ask, void * user_data) {
+    if (ask) {
+        auto * refs = static_cast<kv_refs *>(user_data);
+        for (const ggml_tensor * src : t->src) {
+            if (src && !src->view_src && (strstr(src->name, "cache_k") || strstr(src->name, "cache_v"))) {
+                (strstr(src->name, "_room_") ? refs->room : refs->host)++;
+            }
+        }
+    }
+    return false;  // no tensor data wanted
+}
+
+// One-token steps in the room give the logits of the host tensors, and each step's graph names the K and V of its own
+// form. One step falls back to the host tensors between two room steps of the same shape, so a graph reused across the
+// forms would name the wrong ones.
+static void run_room_decode() {
+    gguf_context_ptr gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, moe_mandatory(LLM_ARCH_QWEN4EXP));
+
+    llama_model_params mp                   = llama_model_default_params();
+    mp.progress_callback                    = silent_model_load_progress;
+    static ggml_backend_dev_t no_devices[1] = { nullptr };
+    mp.devices                              = no_devices;
+    mp.n_gpu_layers                         = 0;
+    mp.load_mode                            = LLAMA_LOAD_MODE_NONE;
+    mp.use_extra_bufts                      = false;
+
+    tensor_data_params tp = { 1234, 0.1f };
+    llama_model_ptr    model(llama_model_init_from_user(gguf.get(), set_tensor_data, &tp, mp));
+    CHECK(model != nullptr, "the model did not build");
+    if (!model) {
+        return;
+    }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx                = 512;
+    cp.flash_attn_type      = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.n_batch              = 64;
+    cp.n_ubatch             = 64;
+    cp.n_threads            = 1;
+    cp.n_threads_batch      = 1;
+
+    llama_context_ptr host(llama_init_from_model(model.get(), cp));
+
+    kv_refs refs;
+    cp.cb_eval           = count_kv_refs;
+    cp.cb_eval_user_data = &refs;
+    llama_context_ptr dev(llama_init_from_model(model.get(), cp));
+
+    CHECK(host != nullptr && dev != nullptr, "a context did not build");
+    if (!host || !dev) {
+        return;
+    }
+
+    auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(dev.get()));
+    CHECK(mem != nullptr && mem->room_create(ggml_backend_cpu_buffer_type(), 256), "no room");
+    if (!mem || !mem->get_room()) {
+        return;
+    }
+    llama_kv_room * room = mem->get_room();
+
+    bool fail_move_in = false;
+    room->set_copy([&](const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
+        if (fail_move_in && strstr(dst->name, "_room_")) {
+            return false;
+        }
+        std::vector<uint8_t> tmp(size);
+        ggml_backend_tensor_get(src, tmp.data(), offset, size);
+        ggml_backend_tensor_set(dst, tmp.data(), offset, size);
+        return true;
+    });
+
+    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+
+    llama_token token = 1;
+    auto        step  = [&](int32_t n_tokens, int i) {
+        std::vector<llama_token> tokens;
+        for (int32_t t = 0; t < n_tokens; ++t) {
+            tokens.push_back(1 + (token++ % (n_vocab - 1)));
+        }
+        refs = {};
+        CHECK(llama_decode(host.get(), llama_batch_get_one(tokens.data(), n_tokens)) == 0, "step %d, host", i);
+        CHECK(llama_decode(dev.get(), llama_batch_get_one(tokens.data(), n_tokens)) == 0, "step %d, room", i);
+
+        const float * a = llama_get_logits_ith(host.get(), -1);
+        const float * b = llama_get_logits_ith(dev.get(), -1);
+        CHECK(a != nullptr && b != nullptr, "step %d has no logits", i);
+        if (a == nullptr || b == nullptr) {
+            return;
+        }
+        // the masked attention of the room adds in another order than the row lists of the host
+        for (int32_t t = 0; t < n_vocab; ++t) {
+            if (std::fabs(a[t] - b[t]) > 1e-3f * (1.0f + std::fabs(a[t]))) {
+                CHECK(false, "step %d, token %d: logit %g against %g", i, t, b[t], a[t]);
+                break;
+            }
+        }
+    };
+
+    step(20, 0);
+    CHECK(refs.host > 0 && refs.room == 0, "the prompt names %u host and %u room tensors", refs.host, refs.room);
+
+    for (int i = 1; i <= 12; ++i) {
+        const bool to_host = i == 4 || i == 8;
+        if (to_host) {
+            // a host write of one cell, and a copy of it into the room that fails
+            CHECK(room->take_back(), "step %d: no take back", i);
+            room->mark(LLAMA_KV_FORM_HOST, 0);
+        }
+        fail_move_in = to_host;
+        step(1, i);
+        fail_move_in = false;
+
+        if (to_host) {
+            CHECK(refs.host > 0 && refs.room == 0, "step %d names %u host and %u room tensors", i, refs.host,
+                  refs.room);
+        } else {
+            CHECK(refs.room > 0 && refs.host == 0, "step %d names %u host and %u room tensors", i, refs.host,
+                  refs.room);
+        }
+    }
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: decode in the room checked\n");
+}
+
 int main() {
+    run_room_decode();
     run(true, 1);
     run(false, 3);
     run(true, 3);

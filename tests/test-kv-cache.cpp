@@ -1,3 +1,4 @@
+#include "../ggml/src/ggml-backend-impl.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "llama-batch.h"
@@ -337,6 +338,18 @@ static llama_kv_room::copy_t room_copy_limited(const int * budget, int * used) {
     };
 }
 
+// the CPU buffer type, with room for `room_buffers_left` buffers
+static int room_buffers_left = 0;
+
+static ggml_backend_buffer_t room_alloc_limited(ggml_backend_buffer_type_t, size_t size) {
+    if (room_buffers_left <= 0) {
+        return nullptr;
+    }
+    --room_buffers_left;
+
+    return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+}
+
 static void test_decode_room() {
     std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
     init_model(*model, ROOM_N_LAYER);
@@ -510,7 +523,8 @@ static void test_decode_room() {
         m.host->state_write(saved, 0, 0);
         m.seq_rm(0, 0, -1);
         m.next[0] = 0;
-        for (int i = 0; i < 3; ++i) {
+        // one cell more than was saved, so a read that stops half way shows in the cells
+        for (int i = 0; i < 4; ++i) {
             m.step();
         }
 
@@ -539,6 +553,38 @@ static void test_decode_room() {
         m.check_state();
         m.step();
         m.check_state();
+    }
+
+    // a clear that cannot take the room's cells back drops them: the memory works on while copies keep failing
+    {
+        room_pair m(*model, "clear with failing copies");
+        int       budget = INT_MAX;
+        int       used   = 0;
+        m.dev->get_room()->set_copy(room_copy_limited(&budget, &used));
+
+        m.step(5);
+        m.step();
+        budget = used;
+        m.dev->clear(true);
+        m.host->clear(true);
+        m.next[0] = 0;
+        m.step(3);
+        budget = INT_MAX;
+        m.step();
+        m.check_state();
+    }
+
+    // a room that not every layer gets a buffer for is not made
+    {
+        struct ggml_backend_buffer_type buft = *ggml_backend_cpu_buffer_type();
+        buft.iface.alloc_buffer              = room_alloc_limited;
+
+        auto mem          = room_memory(*model, false);
+        room_buffers_left = ROOM_N_LAYER - 1;
+        room_expect(!mem->room_create(&buft, ROOM_CELLS) && mem->get_room() == nullptr,
+                    "a room came up without a buffer for every layer", "too few buffers");
+        room_buffers_left = ROOM_N_LAYER;
+        room_expect(mem->room_create(&buft, ROOM_CELLS), "no room with a buffer for every layer", "too few buffers");
     }
 
     // past the room's cells the steps run on the host tensors, with the room's cells copied back
@@ -801,7 +847,8 @@ int main() {
                 GGML_ASSERT(source.get_v_scale(2) == (type_v == GGML_TYPE_F8_E4M3 ? target->layers[2].v_cache_s : nullptr));
                 GGML_ASSERT(source.get_k_scale(0) == source.get_k_scale(2));
                 GGML_ASSERT(source.get_v_scale(0) == source.get_v_scale(2));
-                GGML_ASSERT(shared.get_k_storage(0, LLAMA_KV_INTENT_HOST_BYTES) == source.get_k_storage(2, LLAMA_KV_INTENT_HOST_BYTES));
+                GGML_ASSERT(shared.get_k_storage(0, LLAMA_KV_INTENT_HOST_BYTES) ==
+                            source.get_k_storage(2, LLAMA_KV_INTENT_HOST_BYTES));
                 GGML_ASSERT(shared.get_k_scale(0) == source.get_k_scale(2));
                 GGML_ASSERT(shared.get_v_scale(0) == source.get_v_scale(2));
                 GGML_ASSERT(shared.get_k_scale(1) == nullptr);

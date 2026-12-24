@@ -2959,7 +2959,8 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
             continue;
         }
 
-        ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k(LLAMA_KV_INTENT_HOST_BYTES), inp->k_shift, layer.k_rot, il);
+        ggml_tensor * cur =
+            build_rope_shift(cparams, ctx, layer.k(LLAMA_KV_INTENT_HOST_BYTES), inp->k_shift, layer.k_rot, il);
 
         ggml_build_forward_expand(gf, cur);
     }
