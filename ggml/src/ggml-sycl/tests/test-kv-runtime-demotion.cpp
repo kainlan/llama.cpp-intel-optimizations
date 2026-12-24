@@ -1,4 +1,5 @@
 #include "../../../../tests/test-skip.h"  // LLAMA_TEST_EXIT_SKIP: the one definition of "77 means skip"
+#include "../kv-decode-room.hpp"
 #include "../kv-runtime-demotion.hpp"
 #include "../tlsf-allocator.hpp"
 #include "kv-loan-preflight.hpp"
@@ -3534,6 +3535,123 @@ static int case_kv_loan_preflight() {
     return 0;
 }
 
+// llama.cpp-0f3w: the planner's device room for the decode KV (design section 8). Ten host-tier layers with Qwen4's
+// row widths on device 0, under an 8 GiB budget the routed experts fill up to 90,072,678 free bytes.
+namespace decode_room_fixture {
+
+static constexpr size_t   K_ROW = 1024, V_ROW = 1024, IDX_ROW = 512;  // bytes per cell of one layer
+static constexpr size_t   LAYER_ROW = K_ROW + V_ROW + IDX_ROW;
+static constexpr size_t   FREE      = 90072678;
+static constexpr size_t   TRIPLET   = 3342336;  // one routed expert's three tensors
+static constexpr uint32_t N_CTX     = 100096;
+
+static ggml_sycl::kv_decode_room_slot_input layer_slot(uint32_t n_ctx) {
+    ggml_sycl::kv_decode_room_slot_input s;
+    s.executes_on_device = true;
+    s.kv_bytes           = LAYER_ROW * n_ctx;
+    s.kv_device          = -1;
+    s.k_row              = K_ROW;
+    s.v_row              = V_ROW;
+    s.idx_row            = IDX_ROW;
+    return s;
+}
+
+static ggml_sycl::kv_decode_room_input ten_layers(uint32_t n_ctx = N_CTX) {
+    ggml_sycl::kv_decode_room_input in;
+    in.wanted_cells = ggml_sycl::KV_DECODE_ROOM_CELLS;
+    in.n_ctx        = n_ctx;
+    in.device       = 0;
+    in.remaining    = 8ull << 30;
+    in.pack_bound   = in.remaining - FREE;
+    in.slots.assign(10, layer_slot(n_ctx));
+    return in;
+}
+
+}  // namespace decode_room_fixture
+
+static int case_decode_room_cost() {
+    using namespace decode_room_fixture;
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(ten_layers());
+    CHECK(room.held(), "host-tier KV gets a room");
+    CHECK_EQ(room.n_cells, 8192, "the room holds 8,192 cells a layer");
+    CHECK_EQ(room.slots.size(), 10, "one slot a layer");
+    CHECK_EQ(room.bytes, 209715200, "ten layers of 25,600 bytes a cell in all");
+    CHECK_EQ(room.slots[9].slot, 9, "the slot names its layer");
+    CHECK_EQ(room.slots[9].bytes(), 8192 * LAYER_ROW, "a layer's K, V and indexer rows");
+    const size_t displaced = (room.bytes - FREE + TRIPLET - 1) / TRIPLET;
+    CHECK_EQ(displaced, 36, "36 expert triplets give way to the room");
+    case_figure("%u cells, %zu B, %zu triplets displaced", room.n_cells, room.bytes, displaced);
+    return 0;
+}
+
+static int case_decode_room_switch_off() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room_input in   = ten_layers();
+    in.wanted_cells                      = 0;
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
+    CHECK_EQ(room.refusal, ggml_sycl::kv_decode_room_refusal::OFF, "nobody asked");
+    CHECK(room.bytes == 0 && room.n_cells == 0 && room.slots.empty(), "the switch off takes nothing from the plan");
+    return 0;
+}
+
+static int case_decode_room_kv_on_device() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room_input in = ten_layers();
+    for (auto & s : in.slots) {
+        s.kv_device = 0;
+    }
+    in.kv_capacity                       = 10 * LAYER_ROW * N_CTX + ggml_sycl::KV_DECODE_ROOM_CELLS * 10 * LAYER_ROW;
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
+    CHECK_EQ(room.refusal, ggml_sycl::kv_decode_room_refusal::KV_ON_DEVICE, "KV that stays on device needs none");
+    CHECK(room.bytes == 0 && room.slots.empty(), "and nothing is taken");
+    return 0;
+}
+
+static int case_decode_room_small_context() {
+    using namespace decode_room_fixture;
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(ten_layers(2048)).n_cells, 2048, "a small context gets its own cells");
+    const ggml_sycl::kv_decode_room odd = ggml_sycl::kv_decode_room_plan(ten_layers(1000));
+    CHECK_EQ(odd.n_cells, 768, "rounded down to a multiple of 256");
+    CHECK_EQ(odd.bytes, 10 * 768 * LAYER_ROW, "and costs those cells only");
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(ten_layers(200)).refusal, ggml_sycl::kv_decode_room_refusal::NO_CONTEXT,
+             "under one step there is no room");
+    return 0;
+}
+
+// The room takes budget from the KV fit, so a layer the plan kept on device can move to the host: it needs a slot too.
+static int case_decode_room_covers_the_layers_it_demotes() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room_input in = ten_layers();
+    in.slots.resize(2);
+    in.slots[0].kv_device = 0;
+    in.pack_bound         = in.remaining - LAYER_ROW * N_CTX;  // the experts leave layer 0's KV free, no more
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
+    CHECK(room.held(), "the room is held");
+    CHECK_EQ(room.slots.size(), 2, "both layers get a slot");
+    CHECK_EQ(room.bytes, 2 * 8192 * LAYER_ROW, "and both are charged");
+    return 0;
+}
+
+static int case_decode_room_refusals() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room_input swa = ten_layers();
+    swa.slots[3].swa                    = true;
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(swa).refusal, ggml_sycl::kv_decode_room_refusal::SWA_LAYER,
+             "a sliding-window layer refuses the whole room");
+
+    ggml_sycl::kv_decode_room_input full = ten_layers();
+    full.remaining                       = 209715200 - 1;
+    full.pack_bound                      = SIZE_MAX;
+    const ggml_sycl::kv_decode_room none = ggml_sycl::kv_decode_room_plan(full);
+    CHECK_EQ(none.refusal, ggml_sycl::kv_decode_room_refusal::DOES_NOT_FIT, "one byte short is no room");
+    CHECK(none.bytes == 0 && none.slots.empty(), "and never part of one");
+
+    ggml_sycl::kv_decode_room_input other = ten_layers();
+    other.slots[0].executes_on_device     = false;
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(other).slots.size(), 9, "a layer another processor runs needs no slot");
+    return 0;
+}
+
 // llama.cpp-tlsj: the mirror preflight model. 16 cells of 4 B per layer, a mirror cap of 8 cells.
 namespace mirror_fixture {
 
@@ -5361,6 +5479,24 @@ int main() {
         return rc;
     }
     if (int rc = run_case("room_random", case_room_random)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_cost", case_decode_room_cost)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_switch_off", case_decode_room_switch_off)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_kv_on_device", case_decode_room_kv_on_device)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_small_context", case_decode_room_small_context)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_covers_the_layers_it_demotes", case_decode_room_covers_the_layers_it_demotes)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_refusals", case_decode_room_refusals)) {
         return rc;
     }
     if (int rc = run_case("t31b_host_room_refusal_device", case_t31b_host_room_refusal_device)) {
