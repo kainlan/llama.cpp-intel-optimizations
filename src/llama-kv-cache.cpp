@@ -247,7 +247,8 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
         n_cells = std::min(n_cells, cache->get_size());
 
         for (auto & layer : cache->layers) {
-            if (layer.shared || layer.type_k() != GGML_TYPE_F16 || !layer.has_v() || layer.type_v() != GGML_TYPE_F16) {
+            // an indexer cache has no V
+            if (layer.shared || layer.type_k() != GGML_TYPE_F16 || (layer.has_v() && layer.type_v() != GGML_TYPE_F16)) {
                 return nullptr;
             }
 
@@ -281,15 +282,20 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
         }
 
         for (auto & [cache, layer] : group) {
-            const char * tag = cache->is_indexer ? "idx_" : "";
+            GGML_UNUSED(cache);
 
+            // named after the host tensor: the attention code looks for cache_k and cache_v in a name
             ggml_tensor * k = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, layer->k_host->ne[0], res->n_cells, 1);
-            ggml_tensor * v = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, layer->v_host->ne[0], res->n_cells, 1);
-            ggml_format_name(k, "cache_k_room_%sl%u", tag, il);
-            ggml_format_name(v, "cache_v_room_%sl%u", tag, il);
-
+            ggml_format_name(k, "cache_k_room_%s", layer->k_host->name);
             res->twins.push_back({ layer->k_host, k });
-            res->twins.push_back({ layer->v_host, v });
+
+            ggml_tensor * v = nullptr;
+            if (layer->has_v()) {
+                v = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, layer->v_host->ne[0], res->n_cells, 1);
+                ggml_format_name(v, "cache_v_room_%s", layer->v_host->name);
+                res->twins.push_back({ layer->v_host, v });
+            }
+
             layers.push_back({ layer, k, v });
         }
 
@@ -324,25 +330,56 @@ void llama_kv_room::retire() {
 }
 
 bool llama_kv_room::move(const std::set<uint32_t> & marks, bool to_room) const {
-    GGML_UNUSED(marks);
-    GGML_UNUSED(to_room);
+    // one copy for each run of cells and tensor
+    for (auto it = marks.begin(); it != marks.end();) {
+        const uint32_t first = *it;
+
+        uint32_t n = 0;
+        for (; it != marks.end() && *it == first + n; ++it) {
+            ++n;
+        }
+
+        for (const twin & t : twins) {
+            const ggml_tensor * src = to_room ? t.host : t.room;
+            ggml_tensor *       dst = to_room ? t.room : t.host;
+
+            if (!copy(src, dst, first * t.host->nb[1], n * t.host->nb[1])) {
+                return false;
+            }
+        }
+    }
+
     return true;
 }
 
 bool llama_kv_room::move_in() {
+    if (!move(host_marks, /* to_room */ true)) {
+        return false;
+    }
+    host_marks.clear();
     return true;
 }
 
 bool llama_kv_room::take_back() {
+    if (!move(room_marks, /* to_room */ false)) {
+        return false;
+    }
+    room_marks.clear();
     return true;
 }
 
 void llama_kv_room::mark(llama_kv_form side, uint32_t cell) {
-    GGML_UNUSED(side);
-    GGML_UNUSED(cell);
+    // the room never holds a cell past its size
+    if (cell < n_cells) {
+        (side == LLAMA_KV_FORM_ROOM ? room_marks : host_marks).insert(cell);
+    }
 }
 
 void llama_kv_room::reset_host() {
+    room_marks.clear();
+    for (uint32_t i = 0; i < n_cells; ++i) {
+        host_marks.insert(i);
+    }
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_room::memory_breakdown() const {
@@ -3762,6 +3799,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+const llama_kv_cache::slot_info * llama_kv_cache_context::get_sinfo() const {
+    return i_cur < sinfos.size() ? &sinfos[i_cur] : nullptr;
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

@@ -870,7 +870,9 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
-        res &= n_group           == sel_group(params.cparams, params.ubatch);
+        // the graph names the K and V tensors of one form
+        res &= form              == mctx->get_kv_form();
+        res &= n_group           == sel_group(params.cparams, params.ubatch, form);
 
         return res;
     }
@@ -886,10 +888,11 @@ public:
     // sequences of a unified cache cost nothing
     // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per 8 tokens,
     // the query tile of the flash attention kernels
-    // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
-    // the growing graphs of a prompt then re-plan it at every ubatch
-    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
-        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+    // every graph of the host K and V takes the lists, at any cache size: a graph of another shape replaces the
+    // reserved allocation, and the growing graphs of a prompt then re-plan it at every ubatch
+    // the K and V of the decode room take the mask: no SYCL kernel reads a row list
+    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch, llama_kv_form form) {
+        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask || form == LLAMA_KV_FORM_ROOM) {
             return 0;
         }
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
@@ -911,6 +914,7 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+    llama_kv_form form = LLAMA_KV_FORM_HOST;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -942,7 +946,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->form    = mctx_hyb->get_kv_form();
+    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, inp->form);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);

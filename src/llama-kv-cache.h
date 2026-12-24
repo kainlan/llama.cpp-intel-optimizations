@@ -675,6 +675,11 @@ public:
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
+    // the slots of the current ubatch; null for a cache update, which has no ubatch
+    const llama_kv_cache::slot_info * get_sinfo() const;
+
+    size_t get_n_ubatch() const { return ubatches.size(); }
+
     ggml_type type_k() const;
     ggml_type type_v() const;
 
