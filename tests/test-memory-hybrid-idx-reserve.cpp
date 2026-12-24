@@ -359,8 +359,8 @@ static void run_room_stay() {
     fprintf(stderr, "test-memory-hybrid-idx-reserve: the stay rule checked\n");
 }
 
-// A stay reserves its graph when it moves in, over a context of exactly the room's cells: the graph in room form is
-// sized by the room, not by the cells in use. A re-reserve of the context during a stay is followed by one of the room.
+// A stay reserves its graph when it moves in, over a context of exactly the room's cells: a step spans the cells in
+// use, which stay below that count. A re-reserve of the context during a stay is followed by one of the room.
 static void run_room_reserve() {
     room_fixture f;
     if (!f.init(1024, 512)) {

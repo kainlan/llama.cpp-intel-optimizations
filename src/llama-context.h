@@ -336,8 +336,8 @@ struct llama_context {
             llama_memory_context_i * mctx,
                        ggml_status & ret);
 
-    // Reserves the graph of a one-token step over the whole decode room, so the used cells growing under a stay
-    // re-plan nothing. It synchronizes the scheduler and reports the compute buffer before and after.
+    // Reserves the graph of a one-token step at the decode room's cell count, which bounds the cells a step of a
+    // stay spans. It synchronizes the scheduler and reports the compute buffer before and after.
     void reserve_kv_room(llama_kv_room * room, const char * why);
 
     // the scheduler's plan is the room's: false after a reserve of another graph
