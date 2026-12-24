@@ -353,6 +353,23 @@ check batch as a decode step. Experts on the host are read once per batch, not o
 **Gate:** `ctest --test-dir build -R '^(test-kv-cache|test-memory-hybrid-idx-reserve)$' --output-on-failure`
 **Risks / gotchas:** data loss class: own review. Batch width moves near ties, so compare quality, not text.
 
+### Package 7a: The draft context fits, and the plan counts it
+
+Added 2026-12-24 as `llama.cpp-9gah`, found by package 6. It is not a node of the graph above: it blocks 7, starts at once
+and lands before 7.
+
+**Track:** B
+**Fact:** at the full context the draft context did not fit on the B70. Four strided copies of the k-pool member views take
+2 GiB of its compute buffer, and of the target's. `LLAMA_QWEN4_KPOOL_CPU=1` removes them: target 2,610.7 to 946.8 MiB, draft
+934.0 MiB, MTP drafts. The load plan still reserves 2,734.6 MiB, so no expert gains from it yet.
+**Do:** make the CPU reduction the default where the key rows are host data, with `LLAMA_QWEN4_KPOOL_CPU=0` as the off
+switch; make the load measure see it; count the draft context at load when the caller loads the MTP head.
+**File scope:** `src/llama-context.cpp` (the switch and the measure), `src/models/qwen4-kpool.h`, `src/models/qwen4exp.cpp`,
+the load measure; validate `tests/test-qwen4-kpool.cpp`. K6 edits `src/llama-context.cpp` too, so this lands after K6.
+**Acceptance:** `ctest -R '^test-qwen4-kpool$'` with a measured size equal to the reserved one; MANUAL lead: plain decode on the
+B70 bit-equal to the switch off, more resident experts, not slower; MTP drafts with its context inside the plan.
+**Later, if worth it:** the two contexts share one compute buffer, which would give the draft's 934 MiB back to experts.
+
 ### Package 8: MTP on by default for Qwen4
 
 **Track:** B
