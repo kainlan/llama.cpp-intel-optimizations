@@ -15,7 +15,7 @@ dequant. These claims pin that shape:
       without a pin is red), and every type it lists has a case in convert.cpp's
       ggml_get_to_fp16_sycl_for_layout; that case decodes SOA with a reorder kernel for Q4_0, Q4_K and Q6_K, and
       since it answers Q8_0 with the AOS kernel for every layout, the lambda takes Q8_0 SOA to
-      dequantize_row_q8_0_soa_to_fp16_rowmajor and never asks it; the WOQ table is MXFP4 on SOA and XMX_TILED and
+      dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor and never asks it; the WOQ table is MXFP4 on SOA and XMX_TILED and
       NVFP4 on AOS, one row per type;
   (c) the Q4_K device-weight CPU fallback (a D2H copy per dispatch) does not fire for a prompt the executor claims,
       and the mechanism is precedence, not a term on the fallback: a claimed prompt drops the planner's prompt route
@@ -725,9 +725,9 @@ def claim_b_table_types(s):
     q8_soa = ("return src0->type == GGML_TYPE_Q8_0 && expert.layout == GGML_LAYOUT_SOA;")
     if q8_soa not in lam or "active_experts.front().layout" in lam:
         fails.append("the lambda does not name each expert's Q8_0 SOA layout (pp_q8_0_soa(expert))")
-    q8_kernel = lam.find("dequantize_row_q8_0_soa_to_fp16_rowmajor(")
+    q8_kernel = lam.find("dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(")
     if q8_kernel < 0 or (enclosing_if_condition(lam, q8_kernel) or "").strip() != "pp_q8_0_soa(expert)":
-        fails.append("the lambda does not take Q8_0 SOA experts to dequantize_row_q8_0_soa_to_fp16_rowmajor")
+        fails.append("the lambda does not take Q8_0 SOA experts to dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor")
     getter = lam.find("expert.to_fp16 = ggml_get_to_fp16_sycl_for_layout(src0->type, expert.layout);")
     if getter < 0 or "!pp_q8_0_soa(expert)" not in (enclosing_if_condition(lam, getter) or ""):
         fails.append("the lambda does not ask ggml_get_to_fp16_sycl_for_layout per expert, and never for Q8_0 SOA, "

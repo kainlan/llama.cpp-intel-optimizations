@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-from pathlib import Path
 import re
 import sys
 from collections import Counter
+from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 hpp = (root / "ggml/src/ggml-sycl/model-lifecycle.hpp").read_text()
@@ -174,7 +174,7 @@ def raw_snapshot_reader_allowlist_ok(sources, backend_text):
         if raw_snapshot_reader_re.search(text)
     }
     active = _strip_cpp_comments(backend_text)
-    per_site = {}
+    per_site: dict[str, int] = {}
     for site, _ in raw_snapshot_reader_roles:
         per_site[site] = per_site.get(site, 0) + 1
     return (found == {BACKEND_PATH: len(raw_snapshot_reader_roles)}
@@ -269,7 +269,7 @@ def _raw_snapshot_escape_failures(source):
             continue
         for assignment in assignments:
             owner = assignment.group("owner")
-            raw = set()
+            raw: set[str] = set()
             changed = True
             while changed:
                 changed = False
@@ -416,70 +416,77 @@ def _shutdown_path_lookup_failures(cache_source, cache_header, pool_header):
     return failures
 
 
+def _required_match(pattern: str, source: str, flags: int) -> re.Match[str]:
+    match = re.search(pattern, source, flags)
+    if match is None:
+        raise SystemExit(f"lifecycle source contract: missing required pattern: {pattern}")
+    return match
+
+
 # Positive controls prove the census expressions still detect both prohibited
 # reader families rather than passing because of an accidentally-empty regex.
 census_fixture = (
     "if (g_has_placement_plan) use(g_placement_plan); cache->get_placement_plan();"
 )
-resolve_expert_body = re.search(
+resolve_expert_body = _required_match(
     r"expert_resolve_result unified_cache::resolve_expert\(.*?^}\n", cache_cpp, re.S | re.M
 ).group(0)
-register_usage_body = re.search(
+register_usage_body = _required_match(
     r"bool ggml_backend_sycl_try_register_weight_usage\(.*?^}\n", backend, re.S | re.M
 ).group(0)
-exact_runtime_body = re.search(
+exact_runtime_body = _required_match(
     r"static ggml_sycl_lifecycle_result ggml_sycl_set_runtime_context_for_model_impl\(.*?^}\n",
     backend, re.S | re.M
 ).group(0)
-begin_graph_body = re.search(
+begin_graph_body = _required_match(
     r"static bool ggml_sycl_execution_begin_graph\(.*?^}\n",
     backend, re.S | re.M
 ).group(0)
-expected_participants_locked_body = re.search(
+expected_participants_locked_body = _required_match(
     r"static std::vector<int> ggml_sycl_execution_expected_participants_locked\(.*?^}\n",
     backend, re.S | re.M
 ).group(0)
-for_each_bound_backend_body = re.search(
+for_each_bound_backend_body = _required_match(
     r"template<typename F>\nstatic void ggml_sycl_execution_for_each_bound_backend\(.*?^}\n",
     backend, re.S | re.M
 ).group(0)
-owner_rollback_guard_body = re.search(
+owner_rollback_guard_body = _required_match(
     r"struct owner_rollback_guard \{.*?\} rollback\{ effect\.owner, false, false \};",
     backend, re.S | re.M
 ).group(0)
-abort_owner_effects_noexcept_body = re.search(
+abort_owner_effects_noexcept_body = _required_match(
     r"static bool ggml_sycl_abort_owner_effects_noexcept\(.*?^}\n",
     backend, re.S | re.M
 ).group(0)
-extract_control_host_allocs_body = re.search(
+extract_control_host_allocs_body = _required_match(
     r"ggml_sycl_execution_result ggml_backend_sycl_execution_context_extract_control_host_allocs\(.*?^}\n",
     backend, re.S | re.M
 ).group(0)
-execution_unbind_body = re.search(
+execution_unbind_body = _required_match(
     r"static void ggml_sycl_execution_unbind_backend\(.*?^}\n",
     backend, re.S | re.M
 ).group(0)
-execution_seal_body = re.search(
+execution_seal_body = _required_match(
     r"static void ggml_sycl_execution_seal_graph\(.*?^}\n",
     backend, re.S | re.M
 ).group(0)
-execution_quarantine_body = re.search(
+execution_quarantine_body = _required_match(
     r"static void ggml_sycl_execution_quarantine_graph\(.*?^}\n",
     backend, re.S | re.M
 ).group(0)
-execution_complete_body = re.search(
+execution_complete_body = _required_match(
     r"static bool ggml_sycl_execution_release_graph\(.*?^}\n",
     backend, re.S | re.M
 ).group(0)
-cache_abort_body = re.search(
+cache_abort_body = _required_match(
     r"bool unified_cache::note_model_load_abort\(.*?^}\n",
     cache_cpp, re.S | re.M
 ).group(0)
-cache_finalize_retired_body = re.search(
+cache_finalize_retired_body = _required_match(
     r"size_t unified_cache::finalize_retired_entries_locked\(.*?^}\n",
     cache_cpp, re.S | re.M
 ).group(0)
-backend_destructor_body = re.search(
+backend_destructor_body = _required_match(
     r"ggml_backend_sycl_context::~ggml_backend_sycl_context\(\) \{.*?^}\n",
     backend, re.S | re.M
 ).group(0)
@@ -639,6 +646,8 @@ OWNING_READER_SITES = {
         # published plan, since every copy to the device refuses without it: one coherent read that decides only the
         # case's verdict.
         "return cache_placement_coherence(fx.cache).coherence == placement_cache_coherence::MATCH;": 1,
+        # test_iq4_move checks the cache against the new publication after the move.
+        "cache_placement_coherence(get_unified_cache_for_device(0)).coherence != placement_cache_coherence::MATCH) {": 1,
     }),
     "ggml/src/ggml-sycl/mmvq.cpp": Counter({
         "const auto plan_owner = ggml_sycl::coherent_cache_placement_plan_owner(route_cache);": 1,
@@ -677,7 +686,7 @@ def _owning_reader_sites():
     sites = {}
     for path, text in placement_sources.items():
         code = _strip_cpp_comments(text)
-        lines = Counter()
+        lines: Counter[str] = Counter()
         for name in OWNING_READER_NAMES:
             for match in re.finditer(re.escape(name) + r"\(", code):
                 start = code.rfind("\n", 0, match.start()) + 1
@@ -795,6 +804,9 @@ INTERNAL_WRAPPER_SITES = {
     }),
     "ggml_sycl_global_plan_snapshot": Counter({
         "const auto active = ggml_sycl_global_plan_snapshot();": 1,
+        # ef17da49e4: test_iq4_move holds the old snapshot and verifies it was replaced.
+        "const auto before = ggml_sycl_global_plan_snapshot();": 1,
+        "const auto now = ggml_sycl_global_plan_snapshot();": 1,
         # llama.cpp-mwmr took this from 3 to 4: the expert loan transaction's one acquire load, held for the whole
         # transaction as the runtime context transaction holds its own.
         "const auto current = ggml_sycl_global_plan_snapshot();": 5,  # llama.cpp-kjef: +1, the ring helper
@@ -898,7 +910,7 @@ def _wrapper_sites():
     code = _strip_cpp_comments(backend)
     sites = {}
     for name in INTERNAL_WRAPPER_SITES:
-        lines = Counter()
+        lines: Counter[str] = Counter()
         for match in re.finditer(re.escape(name) + r"\(", code):
             start = code.rfind("\n", 0, match.start()) + 1
             end = code.find("\n", match.start())
@@ -1025,7 +1037,7 @@ checks = {
     "provisional exhaustion is typed": "ggml_sycl_placement_publication_exhausted" in backend
     and "GGML_ABORT(\"[SYCL-PLAN] placement publication ID exhausted\")" not in backend,
     "global owner has no cache dependency": "return ggml_sycl::global_placement_plan_owner();" in backend,
-    "hot global owner one atomic load": re.search(
+    "hot global owner one atomic load": _required_match(
         r"global_placement_plan_owner\(\) noexcept \{(?P<body>.*?)\n\}", backend, re.S
     ).group("body").count("atomic_load_explicit")
     == 1,
@@ -1042,7 +1054,7 @@ checks = {
         and "g_model_n_layer" not in body
         and "ggml_sycl_cache_plan_owner" not in body
     )(
-        re.search(
+        _required_match(
             r"tiered_kv_buft_alloc_buffer\(.*?\n\}", backend, re.S
         ).group(0)
     ),
@@ -1272,10 +1284,10 @@ checks = {
     # The host bufts' alloc_buffer delegates to one shared allocator (design 5efe section 4.4), so both bodies are
     # read, and the device statement is matched across the alignment the formatter gives it.
     "exact-device host allocation": "ggml_backend_sycl_host_buffer_type_for_device" in public
-    and re.search(r"\breq\.device\s*=\s*exact_device;", re.search(
+    and re.search(r"\breq\.device\s*=\s*exact_device;", _required_match(
         r"static ggml_backend_buffer_t ggml_sycl_host_buft_alloc\(.*?\n\}", backend, re.S
     ).group(0)) is not None
-    and all("get_current_device_id()" not in re.search(sig + r"\(.*?\n\}", backend, re.S).group(0) for sig in (
+    and all("get_current_device_id()" not in _required_match(sig + r"\(.*?\n\}", backend, re.S).group(0) for sig in (
         r"ggml_backend_sycl_host_buffer_type_alloc_buffer",
         r"static ggml_backend_buffer_t ggml_sycl_host_buft_alloc",
     )),
@@ -1295,7 +1307,7 @@ checks = {
     (root / "src/llama-context.cpp").read_text(),
     "no global host registry clear on load": "Host-weight rows are exact-owner state" in backend
     and "ggml_sycl_release_host_weight_extras(ggml_sycl_host_weight_release_mode::release_registry_refs);" not in
-        re.search(r"ggml_sycl_model_loading_effects\(.*?\n\}", backend, re.S).group(0),
+        _required_match(r"ggml_sycl_model_loading_effects\(.*?\n\}", backend, re.S).group(0),
     "bound transaction uses exact effect admission": "const auto txn      = registry.bound_candidate()" in cache_cpp
     and "registry.acquire_load_effect(txn)" in cache_cpp
     and "lifecycle_find_candidate_placement_plan(effect.owner.load.value)" in cache_cpp,
@@ -1526,7 +1538,8 @@ checks = {
     and "tracked = arena_non_weight_used_locked(d)" in cache_cpp
     and "Validation is observational: never create a cache" in cache_cpp,
     "cache exit path makes no device lookup": not _shutdown_path_lookup_failures(cache_cpp, cache_hpp, device_pool_hpp),
-    "explicit arena shutdown releases registered chunks": "alloc_registry::instance().unregister_alloc(c.ptr);" in cache_cpp
+    "explicit arena shutdown releases registered chunks":
+        "alloc_registry::instance().release_registered(c.ptr, [&] {" in cache_cpp
     and "sycl::free(c.ptr, arena_queue_->get_context())" in cache_cpp
     and "pre-destroy queue drain failed" in cache_cpp
     and "logical unload retained device memory" in

@@ -86,6 +86,11 @@ endif()
 file(GLOB   GGML_SOURCES_SYCL "*.cpp")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_joint_matrix.*\\.cpp$")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_tensor_parallel\\.cpp$")
+# q4-prompt.cpp is the Q4_K prompt projection kernels, norm-prompt.cpp the fused norm kernel that feeds them and
+# q4-int8-prompt.cpp the 8-bit FFN product (the default, GGML_SYCL_PP_FFN_INT8=0 turns it off): their
+# own shared library when the AOT large-GRF link is available (ggml-sycl-prompt, below), else compiled into ggml-sycl
+# there.
+list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "/(q4|norm)-prompt\\.cpp$|/q4-int8-prompt\\.cpp$")
 
 if (GGML_SYCL_MMQ_XMX)
     message(STATUS "Compiling with experimental GGML_SYCL_MMQ_XMX kernels.")
@@ -238,6 +243,36 @@ if (BUILD_TESTING)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_test(NAME sycl-fusion-alias COMMAND test-sycl-fusion-alias)
     set_tests_properties(sycl-fusion-alias PROPERTIES LABELS "sycl;fusion;host")
+
+    # The Q4_K prompt projections' cut map and K/V leaf coverage (q4-prompt-split.hpp, llama.cpp-3m0d): a header with no
+    # dependency, so host-only.
+    add_executable(test-sycl-q4-prompt-split
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-q4-prompt-split.cpp)
+    target_include_directories(test-sycl-q4-prompt-split PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    set_target_properties(test-sycl-q4-prompt-split PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME test-sycl-q4-prompt-split COMMAND test-sycl-q4-prompt-split)
+    set_tests_properties(test-sycl-q4-prompt-split PROPERTIES LABELS "sycl;fusion;host")
+
+    # The fused post norm, residual, pre norm and half cast decision (norm-prompt-plan.hpp, llama.cpp-2anq): a header
+    # with no dependency, so host-only.
+    add_executable(test-sycl-norm-prompt-plan
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-norm-prompt-plan.cpp)
+    target_include_directories(test-sycl-norm-prompt-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    set_target_properties(test-sycl-norm-prompt-plan PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME test-sycl-norm-prompt-plan COMMAND test-sycl-norm-prompt-plan)
+    set_tests_properties(test-sycl-norm-prompt-plan PROPERTIES LABELS "sycl;fusion;host")
+
+    # Where the 8-bit FFN product (GGML_SYCL_PP_FFN_INT8) puts its int8 activations, carved from the two dead F32
+    # graph outputs of the group (q4-int8-plan.hpp, llama.cpp-s9j7): a header with no SYCL and no ggml in it.
+    add_executable(test-sycl-q4-int8-plan
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-q4-int8-plan.cpp)
+    target_include_directories(test-sycl-q4-int8-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    set_target_properties(test-sycl-q4-int8-plan PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME test-sycl-q4-int8-plan COMMAND test-sycl-q4-int8-plan)
+    set_tests_properties(test-sycl-q4-int8-plan PROPERTIES LABELS "sycl;fusion;host")
 
     # The FILE_MAPPED tier's raw file-mapping primitives (llama.cpp-5efe C2). file-mapping.cpp includes no SYCL
     # header, so this target links it alone: no device, no model, no ggml. The test needs POSIX (mmap, /proc/self/maps),
@@ -1230,6 +1265,11 @@ if (GGML_SYCL_ASAN_PARTIAL)
     target_link_options(ggml-sycl PRIVATE "-fsanitize=address")
 endif()
 
+# The Glimmer Q4_K prompt projections (q4-prompt.cpp) must match the deterministic oneDNN result bit for bit, so the
+# translation unit is compiled with -fp-model=precise (so is norm-prompt.cpp, the fused norm kernel); icpx defaults to fast, which contracts and reassociates.
+# No other file in this target changes its flags.
+set_source_files_properties(q4-prompt.cpp norm-prompt.cpp q4-int8-prompt.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+
 if (WIN32)
     # To generate a Visual Studio solution, using Intel C++ Compiler for ggml-sycl is mandatory
     if( ${CMAKE_GENERATOR} MATCHES "Visual Studio" AND NOT (${CMAKE_GENERATOR_TOOLSET} MATCHES "Intel C"))
@@ -1411,6 +1451,70 @@ if (NOT WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.21)
     ggml_sycl_defer_device_link_routing()
 endif()
 target_link_options(ggml-sycl PRIVATE ${_ggml_sycl_device_link_options})
+
+# The Q4_K prompt projection kernels (q4-prompt.cpp) are ESIMD kernels written for the 256-register file. In an AOT
+# build the grf_size<256> property does not reach an ESIMD kernel (a plain SYCL kernel gets it), and
+# -ze-opt-large-grf-kernel does not either: without the auto large-GRF mode those kernels come out at 128 registers
+# with about 10 KiB of scratch spill per thread. The mode lets IGC retry a spilling kernel with 256 registers, so on
+# a device link it recompiles every kernel of that link that spills at 128. It therefore goes on a link of its own:
+# ggml-sycl-prompt holds the prompt kernels and nothing else (further prompt kernels join it), and the device code
+# of ggml-sycl stays as it was. It is always a shared library, whatever BUILD_SHARED_LIBS says, because a static
+# archive has no device link of its own. Only the G31 image gets the mode; G21 is left alone.
+#
+# It needs the BMG AOT targets (the option names a BMG target) and Linux (its entry points are exported by default
+# symbol visibility, with no dllexport). Without them q4-prompt.cpp is compiled into ggml-sycl and the kernels run at
+# 128 registers, as the other ESIMD kernels do.
+if (GGML_SYCL_BMG_AOT_ENABLED AND GGML_SYCL_TARGET STREQUAL "INTEL" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(ggml-sycl-prompt SHARED q4-prompt.cpp q4-prompt.hpp q4-prompt-split.hpp xmx-compat.hpp
+                                        norm-prompt.cpp norm-prompt.hpp norm-prompt-plan.hpp
+                                        q4-int8-prompt.cpp q4-int8-prompt.hpp q4-int8-plan.hpp)
+    set_target_properties(ggml-sycl-prompt PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        VERSION ${GGML_VERSION}
+        SOVERSION ${GGML_VERSION_MAJOR})
+    if (GGML_BACKEND_DL)
+        # Beside the backend module, as it sits beside libggml-base.
+        set_target_properties(ggml-sycl-prompt PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_RUNTIME_OUTPUT_DIRECTORY})
+        if (GGML_BACKEND_DIR)
+            install(TARGETS ggml-sycl-prompt LIBRARY DESTINATION ${GGML_BACKEND_DIR})
+        else()
+            install(TARGETS ggml-sycl-prompt LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR})
+        endif()
+    else()
+        install(TARGETS ggml-sycl-prompt LIBRARY)
+    endif()
+    # The library depends on the SYCL runtime only (no ggml symbol), so no ggml library is linked.
+    target_compile_options(ggml-sycl-prompt PRIVATE "-Wno-narrowing" "-fsycl-targets=${GGML_SYCL_INTEL_TARGETS}")
+    target_link_options(ggml-sycl-prompt PRIVATE
+        "-fsycl-targets=${GGML_SYCL_INTEL_TARGETS}"
+        -Xsycl-target-backend=spir64 "-cl-intel-greater-than-4GB-buffer-required"
+        "SHELL:-Xspirv-translator=spir64 -spirv-ext=+SPV_INTEL_split_barrier"
+        "SHELL:-Xspirv-translator=intel_gpu_bmg_g21 -spirv-ext=+SPV_INTEL_split_barrier"
+        "SHELL:-Xspirv-translator=intel_gpu_bmg_g31 -spirv-ext=+SPV_INTEL_split_barrier"
+        ${_ggml_sycl_device_link_options}
+        "SHELL:-Xsycl-target-backend=intel_gpu_bmg_g31 -options -Xsycl-target-backend=intel_gpu_bmg_g31 -ze-opt-enable-auto-large-GRF-mode")
+    if (GGML_SYCL_CPU_DEVICE)
+        target_link_options(ggml-sycl-prompt PRIVATE
+            "SHELL:-Xspirv-translator=spir64_x86_64 -spirv-ext=+SPV_INTEL_split_barrier")
+    endif()
+    if (GGML_SYCL_PROFILING_DEBUG)
+        target_compile_options(ggml-sycl-prompt PRIVATE "-g" "-fsycl-device-code-split=per_kernel"
+                               "-fsycl-instrument-device-code" "-fdebug-info-for-profiling" "-gline-tables-only")
+        target_link_options(ggml-sycl-prompt PRIVATE "-fsycl-instrument-device-code")
+    endif()
+    if (IntelSYCL_FOUND)
+        target_link_libraries(ggml-sycl-prompt PRIVATE IntelSYCL::SYCL_CXX)
+    else()
+        target_compile_options(ggml-sycl-prompt PRIVATE "-fsycl")
+        target_link_options(ggml-sycl-prompt PRIVATE "-fsycl")
+    endif()
+    if (COMMAND ggml_sycl_route_device_link)
+        ggml_sycl_route_device_link(ggml-sycl-prompt)
+    endif()
+    target_link_libraries(ggml-sycl PRIVATE ggml-sycl-prompt)
+else()
+    target_sources(ggml-sycl PRIVATE q4-prompt.cpp norm-prompt.cpp q4-int8-prompt.cpp)
+endif()
 
 # Link against oneDNN (primary math backend for Intel targets)
 set(GGML_SYCL_DNNL 0)
@@ -2480,6 +2584,26 @@ set_tests_properties(sycl-kv-slice-sizing PROPERTIES
     TIMEOUT 60
 )
 
+# llama.cpp-2jim: the compute-extra recycling pool (compute-extra-recycle.hpp) that lets a COMPUTE buffer's reset park
+# its stale per-tensor extras and the next rebuild adopt them, driven on the host with buffer_reset's generation rule:
+# key separation, adopt-once, no creation in an alternating-shape steady state, every extra released exactly once and
+# at most three graphs held. Header-only and free of SYCL: plain C++, no queue, no device, no model, so it is safe at
+# any parallelism and safe in a subagent.
+add_executable(test-sycl-compute-extra-recycle
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-compute-extra-recycle.cpp
+)
+target_include_directories(test-sycl-compute-extra-recycle PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+set_target_properties(test-sycl-compute-extra-recycle PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME sycl-compute-extra-recycle COMMAND test-sycl-compute-extra-recycle)
+set_tests_properties(sycl-compute-extra-recycle PROPERTIES
+    LABELS "sycl;alloc;hostonly"
+    TIMEOUT 60
+)
+
 # llama.cpp-9qjy: the native BF16-weight MUL_MAT kernels (mul-mat-bf16.hpp) and
 # the shape contract that admits them, checked against a double-precision
 # reference. The kernels are header-only and need no backend state, so the test
@@ -2539,6 +2663,34 @@ set_tests_properties(sycl-dsv4-hc-kernels PROPERTIES
     SKIP_RETURN_CODE 77
     LABELS "sycl;dsv4;hostonly"
     TIMEOUT 300
+)
+
+# llama.cpp-f04t: the linear kernel ggml_sycl_op_unary uses for a contiguous src and dst gives the same bits as the
+# strided generic kernel, for every op that goes through it, F32 and F16. The kernels and functors are header-only
+# (unary-op-kernels.hpp), so the test compiles the SAME code element_wise.cpp launches. It allocates a few MB of USM on
+# one device and loads no model; no ggml library is linked. Pinned to the B50 like the other device tests here; exit 77
+# (ctest SKIP) when no GPU is visible. `test-sycl-unary-contiguous --timing` is the manual A/B, not a ctest.
+add_executable(test-sycl-unary-contiguous
+    tests/test-unary-contiguous.cpp
+)
+target_include_directories(test-sycl-unary-contiguous PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+target_compile_options(test-sycl-unary-contiguous PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+target_link_options(test-sycl-unary-contiguous PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-unary-contiguous PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+set_target_properties(test-sycl-unary-contiguous PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME sycl-unary-contiguous COMMAND test-sycl-unary-contiguous)
+set_tests_properties(sycl-unary-contiguous PROPERTIES
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    SKIP_RETURN_CODE 77
+    LABELS "sycl;elementwise;device"
+    TIMEOUT 600
 )
 
 # llama.cpp-3aos: per-layer KV sizing (placement_kv_info::kv_bytes_for_layer(),
@@ -6684,6 +6836,118 @@ set_tests_properties(test-moe-pp-batched-dequant-nvfp4-f16 PROPERTIES
     ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_MOE_PP_WOQ_NVFP4=0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
     TIMEOUT 600
 )
+
+# The Q4_K prompt projection kernels on the B70 (llama.cpp-3m0d): the five shapes at row counts of 64 to 512 against
+# deterministic oneDNN (in bits at 512 rows and for the elements that none of the kernel's longer runs reduces in the
+# same order, else a count of differences), against the kernel's own longer runs in bits, against a host reference in
+# tolerance, and two controls that must differ in bits. It allocates device
+# buffers through the unified cache and loads a weight the size of a model layer, so it carries the model label, which
+# keeps it out of the unattended ctest sweep. Pinned to the B70; a run with no G31 exits 77.
+add_executable(test-sycl-q4-prompt-device
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-q4-prompt-device.cpp
+)
+target_include_directories(test-sycl-q4-prompt-device PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-sycl-q4-prompt-device PRIVATE "-fsycl" "-Wno-narrowing")
+target_link_options(test-sycl-q4-prompt-device PRIVATE "-fsycl")
+target_link_libraries(test-sycl-q4-prompt-device PRIVATE ggml-base ggml ggml-cpu ggml-sycl)
+if (TARGET ggml-sycl-prompt)
+    target_link_libraries(test-sycl-q4-prompt-device PRIVATE ggml-sycl-prompt)
+endif()
+if (GGML_SYCL_DNNL)
+    target_compile_definitions(test-sycl-q4-prompt-device PRIVATE GGML_SYCL_DNNL=1)
+    target_link_libraries(test-sycl-q4-prompt-device PRIVATE DNNL::dnnl)
+endif()
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-q4-prompt-device PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+set_target_properties(test-sycl-q4-prompt-device PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME test-sycl-q4-prompt-device COMMAND test-sycl-q4-prompt-device)
+set_tests_properties(test-sycl-q4-prompt-device PROPERTIES
+    LABELS "sycl;fusion;device;B70;model"
+    SKIP_RETURN_CODE 77
+    RUN_SERIAL TRUE
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 600
+)
+
+# The fused post norm, residual, pre norm and half cast kernel on the B70 (llama.cpp-2anq): its residual and half output
+# against the backend's own chain in bits, over small, large and denormal magnitudes and the in-place forms, and
+# negative controls that must differ. Allocates device buffers through the unified cache and runs the backend's own
+# graph on the card, so it carries the model label, which keeps it out of the unattended ctest sweep. Pinned to the
+# B70; a run with no G31 exits 77.
+add_executable(test-sycl-norm-prompt-device
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-norm-prompt-device.cpp
+)
+target_include_directories(test-sycl-norm-prompt-device PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-sycl-norm-prompt-device PRIVATE "-fsycl" "-Wno-narrowing")
+target_link_options(test-sycl-norm-prompt-device PRIVATE "-fsycl")
+target_link_libraries(test-sycl-norm-prompt-device PRIVATE ggml-base ggml ggml-cpu ggml-sycl)
+if (TARGET ggml-sycl-prompt)
+    target_link_libraries(test-sycl-norm-prompt-device PRIVATE ggml-sycl-prompt)
+endif()
+if (GGML_SYCL_DNNL)
+    target_compile_definitions(test-sycl-norm-prompt-device PRIVATE GGML_SYCL_DNNL=1)
+    target_link_libraries(test-sycl-norm-prompt-device PRIVATE DNNL::dnnl)
+endif()
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-norm-prompt-device PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+set_target_properties(test-sycl-norm-prompt-device PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME test-sycl-norm-prompt-device COMMAND test-sycl-norm-prompt-device)
+set_tests_properties(test-sycl-norm-prompt-device PROPERTIES
+    LABELS "sycl;fusion;device;B70;model"
+    SKIP_RETURN_CODE 77
+    RUN_SERIAL TRUE
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 600
+)
+
+# The 8-bit FFN kernels (q4-int8-prompt.cpp, llama.cpp-s9j7) on the B70: the quantiser, the joint gate+up+SwiGLU
+# kernel and the down kernel against the host reference of the trial, over random, extreme and zero-block
+# activations, with a wrong-scale control that must be caught. Allocates device buffers through the unified cache,
+# so it carries the model label, which keeps it out of the unattended ctest sweep. Pinned to the B70; a run with no
+# G31 exits 77.
+add_executable(test-sycl-q4-int8-device
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-q4-int8-device.cpp
+)
+target_include_directories(test-sycl-q4-int8-device PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-sycl-q4-int8-device PRIVATE "-fsycl" "-Wno-narrowing")
+target_link_options(test-sycl-q4-int8-device PRIVATE "-fsycl")
+target_link_libraries(test-sycl-q4-int8-device PRIVATE ggml-base ggml ggml-cpu ggml-sycl)
+if (TARGET ggml-sycl-prompt)
+    target_link_libraries(test-sycl-q4-int8-device PRIVATE ggml-sycl-prompt)
+endif()
+if (GGML_SYCL_DNNL)
+    target_compile_definitions(test-sycl-q4-int8-device PRIVATE GGML_SYCL_DNNL=1)
+    target_link_libraries(test-sycl-q4-int8-device PRIVATE DNNL::dnnl)
+endif()
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-q4-int8-device PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+set_target_properties(test-sycl-q4-int8-device PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME test-sycl-q4-int8-device COMMAND test-sycl-q4-int8-device)
+set_tests_properties(test-sycl-q4-int8-device PROPERTIES
+    LABELS "sycl;fusion;device;B70;model"
+    SKIP_RETURN_CODE 77
+    RUN_SERIAL TRUE
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 900
+)
 endif() # static SYCL backend fixture
 
 # Task 8g (Inkling 2 Mini): a BF16 MUL_MAT_ID on planned models loaded the way libllama loads one runs on the card
@@ -9298,6 +9562,22 @@ if (BUILD_TESTING AND NOT GGML_BACKEND_DL)
             TIMEOUT 30)
     endif()
 
+    # Raw USM handed back to the driver leaves the allocation registry with it (llama.cpp-otcb). The real free
+    # functions run on opencl:cpu, so no GPU, model or unified cache is touched; pinned there so an unpinned ctest
+    # never enumerates the iGPU. SKIP_RETURN_CODE 77 is a host without that device.
+    add_executable(test-sycl-raw-free-unregisters
+        tests/test-raw-free-unregisters.cpp)
+    target_link_libraries(test-sycl-raw-free-unregisters PRIVATE
+        ggml-sycl-private-fixtures)
+    set_target_properties(test-sycl-raw-free-unregisters PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME test-sycl-raw-free-unregisters COMMAND test-sycl-raw-free-unregisters)
+    set_tests_properties(test-sycl-raw-free-unregisters PROPERTIES
+        LABELS "sycl;allocator;owner;host;hostonly"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 60)
+
     # The host WEIGHT zone is exact bytes plus named terms. Arm 1 sizes a synthetic Q2_K-shaped inventory through the
     # real planner under a mocked device table; arm 2, the census, constructs the unified cache and allocates through
     # it, so the binary is registered like the tier tests above: cache and gpu-serial, serial, selector pinned, and a
@@ -10156,7 +10436,8 @@ if not [l for l in compiled.splitlines() if "failpoint" in l.lower()]:
         test-q8-0-layout-cache-path-mmvq
         test-mmq-q6k-gpu
         test-dmmv-q6k-coalesced
-        test-dmmv-q4-0-coalesced)
+        test-dmmv-q4-0-coalesced
+        test-sycl-raw-free-unregisters)
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         list(APPEND _ggml_sycl_private_fixture_consumers test-sycl-file-mapped-tier test-sycl-host-cpu-tier)
     endif()

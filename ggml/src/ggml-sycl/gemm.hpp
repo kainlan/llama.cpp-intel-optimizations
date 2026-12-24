@@ -651,19 +651,19 @@ class DnnlGemmWrapper {
     // STORED, K/32 grouped f16 scales, f16 fpmath apply_to_int.
     //   A: [m, k] f16 row-major (activations)     -> logical (m,k)    strides {k,1}
     //   B: [n, k] s8 row-major = the SOA qs plane -> logical (k,n)    strides {1,k}
-    //   S: [k/32, n] f16 (q8_0_soa_scale_plane_to_kbn_sycl output)
+    //   S: [k/32, n] f16 = the SOA d plane as stored
     //                                             -> logical (k/32,n) strides {n,1}
     //   C: [m, n] f32 with row stride ldc          -> logical (m,n)    strides {ldc,1}
-    // The SOA d-plane order [n][k/32] bound through strides {1,k/32} is
+    // An [n][k/32] scale plane bound through strides {1,k/32} is
     // accepted-but-GARBAGE (probe V5) and must never be passed here; the
-    // caller stages the transpose. Returns false (nothing submitted) when a
+    // materialized plane is [k/32][n], so the caller binds it in place. Returns false (nothing submitted) when a
     // precondition or primitive creation fails; throws only what
     // dnnl::sycl_interop::execute throws. Same cache idiom as
     // woq_gemm_q4_0_impl: key = shapes/dtypes/strides only (ruling 2, no
     // addresses); no host wait (ruling 6). Split into woq_q8_0_prepare
     // (descriptors + cached primitive -> a woq_q8_0_plan the caller holds)
     // and woq_gemm_q8_0 (bind + submit that plan), both public: one dispatch
-    // prepares exactly once and stages its scales only when the plan is ready.
+    // prepares exactly once and binds its operands only when the plan is ready.
   public:
     // One prepared woq_gemm_q8_0 shape. Holds a VALUE COPY of the cached
     // primitive record (dnnl handles are ref-counted), never a pointer into
@@ -735,9 +735,15 @@ class DnnlGemmWrapper {
         key.woq_scales_mask = mask;
         key.woq_zp_mask     = 0;
 
-        auto &                      cache  = get_dnnl_primitive_cache();
+        auto & cache = get_dnnl_primitive_cache();
+        // A shape oneDNN could not build is not built again on this engine: the graph-entry walk and the dispatch both
+        // ask, on every graph.
+        if (cache.creation_failed(key, eng)) {
+            return plan;
+        }
         const DnnlCachedPrimitive * cached = cache.get_or_create(key, eng, a_md, b_md, c_md, attr);
         if (!cached) {
+            cache.note_creation_failed(key, eng);
             if (g_ggml_sycl_debug) {
                 std::fprintf(stderr, "[ONEDNN][WOQ-Q8] primitive creation failed m=%d n=%d k=%d\n", m, n, k);
             }
@@ -822,8 +828,8 @@ class DnnlGemmWrapper {
             gemm_label.metadata = label_metadata.c_str();
         }
         // Exactly one record per submit; no host wait (ruling 6) -- the
-        // in-order queue orders this behind the scale staging and the
-        // activation conversion the caller already submitted.
+        // in-order queue orders this behind the activation conversion the
+        // caller already submitted.
         (void) ggml_sycl_profile_submit(*q, gemm_label, [&](sycl::queue &) {
             return dnnl::sycl_interop::execute(cached->primitive, stream, args, {});
         });

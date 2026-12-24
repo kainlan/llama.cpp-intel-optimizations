@@ -3,6 +3,8 @@
 //   "probe(512) on B50 GPT-OSS returns accepted with no demotion and leaves
 //    the published plan byte-identical ...; probe(8192) returns refused
 //    with the ring reason and prints no ERROR (lead-run)"
+//   (the headroom check that now runs before the ring refuses 8192 first; see
+//    the assertion at the end)
 // -- had no caller anywhere in the tree: the probe is not called by any
 // binary, test-sycl-runtime-alloc loads no model, and llama_context's own
 // `backends` member is private. This harness is that caller, so the lead
@@ -33,7 +35,11 @@
 // comment on why it does NOT odr-use these symbols) also requires
 // ggml-sycl to be linked in statically rather than loaded as a
 // GGML_BACKEND_DL module.
+// llama-context.h is private for the same reason: get_sched() is how the probe
+// reaches the context's own SYCL backend.
+#include "../src/llama-context.h"
 #include "../src/llama-model.h"
+#include "ggml-backend.h"
 #include "ggml-sycl.h"
 
 #include <cstdio>
@@ -153,40 +159,25 @@ int main(int argc, char ** argv) {
     // The constructor's own runtime-context call (inside llama_init_from_model
     // above) is THE publish -- the plan under test is whatever it committed.
 
-    // Step 4: a SYCL backend for the SAME device the context uses. The
-    // transaction (ggml_sycl_run_runtime_context_transaction(), ggml-sycl.cpp)
-    // reads only `((ggml_backend_sycl_context *) backend->context)->device`,
-    // so a SECOND ggml_backend_t instance for the same device is equivalent
-    // for this purpose -- it does not need to be the context's own internal
-    // backend object (which llama_context does not expose). With the
+    // Step 4: the context's OWN SYCL backend, taken from its scheduler and owned
+    // by the context (never freed here). The probe's answer depends on which
+    // backend asks: KV residency is kept only for a context whose KV is already
+    // admitted and whose KV shape is unchanged, and every other ask is fitted as
+    // a NEW context against what the live contexts leave free
+    // (kv_residency_needs_refit()). A second ggml_backend_t on the same device
+    // is such a new context, so it does not answer for this one. With the
     // registration's ONEAPI_DEVICE_SELECTOR pinned to a single GPU
-    // (level_zero:1), at most one SYCL GPU device is enumerated in this
-    // process, so "first device whose reg==sycl_reg && type==GPU" is
-    // unambiguously that same device.
-    ggml_backend_dev_t sycl_dev = nullptr;
-    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        if (!dev) {
-            // raced-null safety (fork 51d116467): enumeration can return null
-            // slots while backends register; skip rather than deref.
-            continue;
-        }
-        if (ggml_backend_dev_backend_reg(dev) == ggml_backend_sycl_reg() &&
-            ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-            sycl_dev = dev;
+    // (level_zero:1) the scheduler holds exactly one SYCL backend.
+    ggml_backend_t       backend = nullptr;
+    ggml_backend_sched_t sched   = ctx->get_sched();
+    for (int i = 0; sched != nullptr && i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        if (ggml_backend_is_sycl(ggml_backend_sched_get_backend(sched, i))) {
+            backend = ggml_backend_sched_get_backend(sched, i);
             break;
         }
     }
-    if (!sycl_dev) {
-        fprintf(stderr, "[PROBE-HARNESS] FAIL: no SYCL GPU device enumerated\n");
-        llama_free(ctx);
-        llama_model_free(model);
-        llama_backend_free();
-        return 1;
-    }
-    ggml_backend_t backend = ggml_backend_dev_init(sycl_dev, nullptr);
     if (!backend) {
-        fprintf(stderr, "[PROBE-HARNESS] FAIL: ggml_backend_dev_init failed\n");
+        fprintf(stderr, "[PROBE-HARNESS] FAIL: the context's scheduler holds no SYCL backend\n");
         llama_free(ctx);
         llama_model_free(model);
         llama_backend_free();
@@ -197,12 +188,8 @@ int main(int argc, char ** argv) {
     const auto & owner = model->get_sycl_model_token();
     if (owner.model_id == 0 || owner.load_txn_id == 0) {
         fprintf(stderr, "[PROBE-HARNESS] FAIL: no sycl model token\n");
-        // llama.cpp-tsfl round 2 G4: llama_free(ctx)/llama_model_free(model)
-        // BEFORE ggml_backend_free(backend) -- see the final cleanup's own
-        // comment for why the order matters.
         llama_free(ctx);
         llama_model_free(model);
-        ggml_backend_free(backend);
         llama_backend_free();
         return 1;
     }
@@ -329,8 +316,16 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "[PROBE-HARNESS] FAIL: probe(512) did not accept cleanly\n");
         ok = false;
     }
-    if (!(rc8192 == GGML_SYCL_LIFECYCLE_PLAN_REJECTED && !out8192.accepted && out8192.reason)) {
-        fprintf(stderr, "[PROBE-HARNESS] FAIL: probe(8192) did not refuse as expected\n");
+    // n_ctx=8192 changes this context's KV shape, so its KV is re-fitted and whatever the card cannot take goes to the
+    // host tier: KV refuses nothing. The transaction then asks what the device can take outside the arena before it
+    // looks at the PP MoE oneDNN ring. The compute buffer scaled to n_ubatch=8192 (404 MiB at 512) is several GiB, more
+    // than a 16 GB card has left beside this model, so the hold's spill is the refusal and the ring is not reached.
+    // Flash attention is on, so the reason must not be the non-FA one.
+    if (!(rc8192 == GGML_SYCL_LIFECYCLE_PLAN_REJECTED && !out8192.accepted && out8192.reason &&
+          std::strcmp(out8192.reason,
+                      "the planned dense scratch's worst-case spill exceeds the device's outside-arena headroom") ==
+              0)) {
+        fprintf(stderr, "[PROBE-HARNESS] FAIL: probe(8192) did not refuse for the planned dense scratch's spill\n");
         ok = false;
     }
     if (decode_rc != 0) {
@@ -338,19 +333,8 @@ int main(int argc, char ** argv) {
         ok = false;
     }
 
-    // llama.cpp-tsfl round 2 G4: llama_free(ctx) and llama_model_free(model)
-    // -- which tear down the CONTEXT's own SYCL backend -- must run BEFORE
-    // ggml_backend_free(backend) frees this harness's auxiliary one.
-    // ggml_backend_sycl_free() (ggml-sycl.cpp, the static function of that
-    // name; line cites into that file rot every commit) tears down
-    // PROCESS-GLOBAL state (the prestage thread, pipeline copy queues,
-    // tp_free, the pinned-owner shutdown GGML_ASSERT, the FP16 cache, split
-    // rings) regardless of which ggml_backend_t instance triggers it, so
-    // freeing the auxiliary backend FIRST would tear that global state down
-    // while the context's own SYCL backend is still live.
     llama_free(ctx);
     llama_model_free(model);
-    ggml_backend_free(backend);
     llama_backend_free();
 
     return ok ? 0 : 1;

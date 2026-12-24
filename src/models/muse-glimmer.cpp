@@ -93,6 +93,39 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
+            ggml_tensor * gate = nullptr;
+            // Schedule the independent projections before any of their consumers, at every batch size: decode
+            // fuses them into one launch, and the prompt group (Q, K, V and the gate as consecutive
+            // MUL_MATs) is found only in this order. The ops are the same and every consumer still follows its
+            // producers, so no result changes. The cost is the gate's output staying live through attention
+            // (one n_tokens x 4096 F32 tensor), which the compute buffer reserve sees because it plans from a
+            // graph built the same way.
+            // Do this before allocation: moving K/V past Q's norm later can overwrite live storage.
+            // Leave transformed branches (including adapters) alone.
+            if (!model.layers[il].wqkv) {
+                const auto direct = [&](ggml_tensor * t, ggml_tensor * w) {
+                    const auto * mm = t->op == GGML_OP_RESHAPE ? t->src[0] : nullptr;
+                    return w && mm && mm->op == GGML_OP_MUL_MAT && mm->src[0] == w && mm->src[1] == cur &&
+                           w->type == GGML_TYPE_Q4_K;
+                };
+                if (direct(Qcur, model.layers[il].wq) && direct(Kcur, model.layers[il].wk) &&
+                    direct(Vcur, model.layers[il].wv)) {
+                    ggml_build_forward_expand(gf, Qcur->src[0]);
+                    ggml_build_forward_expand(gf, Kcur->src[0]);
+                    ggml_build_forward_expand(gf, Vcur->src[0]);
+
+                    // The gate reads the same normalized input, except after the final output gather.
+                    // Extend its output lifetime through attention before the allocator assigns slices.
+                    const auto * w = model.layers[il].wqkv_gate;
+                    if (!(il == n_layer - 1 && inp_out_ids) && w->type == GGML_TYPE_Q4_K) {
+                        gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+                        if (gate->op == GGML_OP_MUL_MAT && gate->src[0] == w && gate->src[1] == attn_inp) {
+                            ggml_build_forward_expand(gf, gate);
+                        }
+                    }
+                }
+            }
+
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
@@ -119,7 +152,9 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             }
 
             // gate = wqkv_gate @ attn_inp (from pre-attn hidden state)
-            ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+            if (!gate) {
+                gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
+            }
             cb(gate, "attn_gate_proj", il);
 
             gate = ggml_sigmoid(ctx0, gate);

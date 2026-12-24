@@ -5,7 +5,9 @@
 # parent SYCL executable -- or one in a sibling directory whose path merely
 # starts with the root's -- keeps its link as written, with no launcher, job
 # pool or device-link options, while the embedded project's device-linking
-# targets are routed (llama.cpp-vuy0).
+# targets are routed (llama.cpp-vuy0). A target the embedded project routed
+# itself, as ggml-sycl does its Q4_K prompt library (which carries a link
+# option of its own), stays routed and keeps exactly the options it was given.
 #
 # Host-only: configures small fixture projects that include the real routing
 # module, ggml/src/ggml-sycl/sycl-device-link-routing.cmake, with the host C
@@ -62,6 +64,11 @@ function(check_routing)
     expect_routed(embedded-xmx)
     expect_routed(embedded-fixture-consumer)
     expect_routed(embedded-late-consumer)
+    expect_routed(embedded-prompt)
+    get_target_property(prompt_options embedded-prompt LINK_OPTIONS)
+    if (NOT prompt_options STREQUAL "-fsycl;-fsycl-targets=spir64;-own-device-link-option")
+        message(FATAL_ERROR "EMBED-CHECK: embedded-prompt link options changed: '\${prompt_options}'")
+    endif()
     get_target_property(options embedded-xmx LINK_OPTIONS)
     if (NOT "-fsycl-max-parallel-link-jobs=8" IN_LIST options)
         message(FATAL_ERROR "EMBED-CHECK: embedded-xmx did not get the device-link options: '\${options}'")
@@ -86,6 +93,9 @@ EOF
 set_property(GLOBAL PROPERTY GGML_SYCL_DEVICE_LINK_LAUNCHER "mock-launcher;--")
 set_property(GLOBAL PROPERTY GGML_SYCL_DEVICE_LINK_OPTIONS "-fsycl-max-parallel-link-jobs=8")
 include("${MODULE}")
+add_library(embedded-prompt SHARED ../../main.c)
+target_link_options(embedded-prompt PRIVATE -fsycl -fsycl-targets=spir64 -own-device-link-option)
+ggml_sycl_route_device_link(embedded-prompt)
 add_executable(embedded-xmx ../../main.c)
 target_link_options(embedded-xmx PRIVATE -fsycl -fsycl-targets=spir64)
 add_library(ggml-sycl-private-fixtures INTERFACE)

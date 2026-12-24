@@ -9678,6 +9678,13 @@ alloc_request kv_host_buft_request_for_testing(int device, size_t size, uint64_t
 // unmapped from one that fell through to another branch.
 void unified_cache_test_free_branch_counts(uint64_t * malloc_free, uint64_t * sycl_free) noexcept;
 
+// Releases raw USM through unified_free_record, as a registry row with no zone, pool or arena behind it is released:
+// the allocation at `ptr`, or, when `segments` is not empty, each of the segments.
+bool unified_cache_test_free_raw_record(void *                      ptr,
+                                        size_t                      size,
+                                        const sycl::queue &         queue,
+                                        const std::vector<void *> & segments);
+
 // How many times a model-scoped reclaim has copied the queued frees it then waits and releases, so a test can tell
 // that the copy is taken.
 uint64_t unified_cache_test_model_release_snapshots() noexcept;

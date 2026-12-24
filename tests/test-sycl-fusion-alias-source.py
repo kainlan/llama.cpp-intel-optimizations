@@ -12,12 +12,15 @@ gate does not admit its layout; the unfused kernels are correct for any layout.
 Gated sites (the host test tests/test-sycl-fusion-alias.cpp pins what each admits and declines):
   bit1 RMS_NORM+MUL+ADD, bit4 RMS_NORM+MUL, bit5 ADD+RMS_NORM, bit6 MUL+ADD   (chains in graph_compute_impl)
   bit0 MUL_MAT+ADD (ggml_sycl_try_fuse_tg_mul_mat_add), bit0 router (ggml_sycl_try_fuse_tg_router_f32_add_argsort)
+  bit8 Q4_K decode projections (ggml_sycl_try_fuse_q4_projections)
 Not gated, by design and stated in the commit: bit2/bit3 (the activation is quantised to scratch by a
 separate kernel before the MMQ kernel runs), and the opt-in fusions (MoE down-weighted-sum,
 GGML_SYCL_FFN_FUSION, GGML_SYCL_PERSISTENT_TG_RMS_FUSION), which are tracked on a follow-up ticket.
 """
-from pathlib import Path
+from __future__ import annotations
+
 import re
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "ggml/src/ggml-sycl/ggml-sycl.cpp"
@@ -32,6 +35,27 @@ CHAIN_SITES = [
 ]
 FUNCTION_SITES = [
     (
+        "GGML_SYCL_FUSION_SITE_Q4_HEADS",
+        "static bool ggml_sycl_try_fuse_q4_heads(",
+        ["ggml_sycl::retain_handles_until_event(", "split_merge_drain();", "ggml_sycl_q4_prepare_heads("],
+    ),
+    (
+        "GGML_SYCL_FUSION_SITE_Q4_GATE",
+        "static bool ggml_sycl_try_fuse_q4_projections(",
+        ["ggml_sycl_planned_scratch_acquire(", "split_merge_drain();", "ggml_sycl_q4_gate_pack("],
+    ),
+    (
+        "GGML_SYCL_FUSION_SITE_Q4_PREFIX",
+        "static bool ggml_sycl_try_fuse_q4_projections(",
+        ["ggml_sycl_planned_scratch_acquire(", "split_merge_drain();", "ggml_sycl_q4_norm_pack("],
+    ),
+    (
+        "GGML_SYCL_FUSION_SITE_PROJECTIONS",
+        "static bool ggml_sycl_try_fuse_q4_projections(",
+        ["ggml_sycl_planned_scratch_acquire(", "split_merge_drain();", "quantize_row_q8_1_sycl<quantize_q8_1>(",
+         "ggml_sycl_mmvq_q4_projections("],
+    ),
+    (
         "GGML_SYCL_FUSION_SITE_MUL_MAT_ADD",
         "static bool ggml_sycl_try_fuse_tg_mul_mat_add(",
         ["split_merge_drain();", "ggml_sycl_mmvq_set_fused_add("],
@@ -44,12 +68,41 @@ FUNCTION_SITES = [
 ]
 
 
-# What each bit0 site must hand to the gate, whitespace-insensitive: the output it writes (and, for the router,
+# What each standalone site must hand to the gate, whitespace-insensitive: the output it writes (and, for the router,
 # the argsort), the operands it reads, whether each may be in place, and the counts; and the decline itself, as the
 # whole `if (!gate(...)) { return ...; }` statement, so a decline cannot be dead behind `&& false`. A different
 # tensor, a dropped operand or `in_place_ok` flipped on the router activation (read by every subgroup) is a wiring
 # bug the host test cannot see.
 FUNCTION_PINS = {
+    "GGML_SYCL_FUSION_SITE_Q4_HEADS": [
+        "writes[]={{h.q_out,q.out,true},{h.k_out,k.out,true},{h.q_mul,q.mul,true},{h.k_mul,k.mul,true},{},{},{}};",
+        "reads[]={{h.q,q.x,true},{h.k,k.x,true},{h.q_mul->src[1],q.weight,false},{h.k_mul->src[1],k.weight,false},{h.pos,pos,false},{},{},{}};",
+        "intnw=h.pos?4:2;intnr=h.pos?5:4;",
+        "reads[nr++]={h.v,value,false};reads[nr++]={h.ks->src[1],ks.index,false};reads[nr++]={h.vs->src[1],vs.index,false};",
+        "writes[nw++]={h.ks,ks.dst,false};writes[nw++]={h.vs,vs.dst,false};",
+        "writes[nw]={h.cast,cast,false};",
+        "if(!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_Q4_HEADS,h.q_out->name,writes,nw,reads,nr)){returnfalse;}",
+        "ggml_sycl_q4_prepare_heads(*queue,q,k,pos,v,ks,vs,cast);",
+    ],
+    "GGML_SYCL_FUSION_SITE_Q4_GATE": [
+        "gate_writes[]={{act,input,true},{gating->sig,sig,true}};",
+        "gate_reads[]={{gating->gate,gate,true},{gating->value,value,true},reads[1]};",
+        "if(!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_Q4_GATE,first->name,gate_writes,sig?2:1,gate_reads,3)){returnfalse;}",
+        "ggml_sycl_q4_gate_pack(*queue,gate,value,sig,input,q8);",
+    ],
+    "GGML_SYCL_FUSION_SITE_Q4_PREFIX": [
+        "prefix_writes[]={{prefix->residual,residual,true},{act,input,true}};",
+        "prefix_reads[]={{prefix->x,x,true},{prefix->skip,skip,true},{prefix->post,post,false},{prefix->pre,pre,false}};",
+        "if(!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_Q4_PREFIX,first->name,prefix_writes,2,prefix_reads,4)){returnfalse;}",
+        "ggml_sycl_q4_norm_pack(*queue,x,post,skip,pre,residual,input,q8,prefix->post_eps,prefix->pre_eps,k,rhs);",
+    ],
+    "GGML_SYCL_FUSION_SITE_PROJECTIONS": [
+        "reads[0]={act,input,false};",
+        "writes[j]={dst,output,false};",
+        "reads[j+1]={w,weight,false};",
+        "slices[j]={weight,output,rows};",
+        "if(!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_PROJECTIONS,first->name,writes,count,reads,count+1)){returnfalse;}",
+    ],
     "GGML_SYCL_FUSION_SITE_MUL_MAT_ADD": [
         "constggml_sycl_fusion_operandwrites={add,out_ptr,true};",
         "constggml_sycl_fusion_operandreads={addend,addend_ptr,true};",
@@ -100,6 +153,10 @@ static bool ggml_sycl_fusion_alias_account(ggml_sycl_fusion_alias_site site, con
 static bool ggml_sycl_fusion_alias_admit(ggml_sycl_fusion_alias_site site, const char * start_name,
                                          const ggml_sycl_fusion_operand * writes, int n_writes,
                                          const ggml_sycl_fusion_operand * reads, int n_reads) {
+    if (site == GGML_SYCL_FUSION_SITE_Q4_PREFIX) {
+        return ggml_sycl_fusion_alias_account(site, start_name,
+                                              ggml_sycl_q4_prefix_alias_check(writes, n_writes, reads, n_reads));
+    }
     return ggml_sycl_fusion_alias_account(site, start_name,
                                           ggml_sycl_fusion_alias_check(writes, n_writes, reads, n_reads));
 }
@@ -246,7 +303,7 @@ def strip_comments(text: str) -> str:
     return re.sub(r"//[^\n]*", lambda m: " " * len(m.group(0)), text)
 
 
-def gate_call(site: str) -> re.Pattern:
+def gate_call(site: str) -> re.Pattern[str]:
     return re.compile(r"ggml_sycl_fusion_alias_admit(?:_chain)?\(\s*" + re.escape(site) + r"\b")
 
 
@@ -402,7 +459,8 @@ def gate_violations(source: str) -> list[str]:
                 found.append(f"{site}: the operands handed to the gate changed; expected `{pin}` in {signature}")
         # A declined fusion must return false (the router's `reject` helper returns false) so the unfused
         # kernels run.
-        tail = body[gates[0]:gates[0] + 700]
+        # A later scratch allocation refusal must not mask a missing alias refusal.
+        tail = body[gates[0]:body.find("}", gates[0])]
         if "return false;" not in tail and "return reject(" not in tail:
             found.append(f"{site}: no `return false;` follows the gate call, so a decline would still launch")
 
@@ -432,6 +490,18 @@ def gate_violations(source: str) -> list[str]:
             )
 
     return found
+
+
+def test_q4_skip_reuse_is_ordered() -> None:
+    kernel = strip_comments(SOURCE.with_name("sycl-q4-norm-pack.hpp").read_text())
+    body = function(kernel, "static inline void ggml_sycl_q4_norm_pack(")
+    assert body is not None
+    code = squash(body)
+    assert "sycl::nd_range<3>(r,r)" in code
+    scale = function(body, "scale =")
+    assert scale and "sycl::group_barrier(it.get_group(),sycl::memory_scope::work_group);" in squash(scale)
+    assert code.count("skip[") == code.count("normalized[") == 1
+    assert code.index("skip[col]") < code.index("scale(32,pre_eps)") < code.index("normalized[col]=")
 
 
 def test_every_fused_site_calls_the_gate() -> None:
@@ -512,7 +582,7 @@ def test_an_ignored_decline_is_witnessed() -> None:
         )
 
 
-def chain_call_regex(site: str) -> re.Pattern:
+def chain_call_regex(site: str) -> re.Pattern[str]:
     return re.compile(
         r"ggml_sycl_fusion_alias_admit_chain\(\s*" + re.escape(site) + r"\s*,\s*cgraph\s*,\s*i\s*,\s*sycl_ctx->device\s*\)"
     )
@@ -707,8 +777,104 @@ def test_macro_redefinitions_of_anything_a_helper_uses_are_witnessed() -> None:
         assert any(v.startswith("gate helper:") and "preprocessor" in v for v in violations), f"`{name}` survived: {violations}"
 
 
-def test_miswired_bit0_operands_are_witnessed() -> None:
-    """The bit0 sites keep their gate call but hand it the wrong tensor, a flipped in-place flag or a short list."""
+def test_projection_replay_requires_ownership_and_no_observers() -> None:
+    code = strip_comments(SOURCE.read_text())
+    admission = squash(code.split("const bool   group_projections =", 1)[1].split(";", 1)[0])
+    for guard in ("fusion_site_on(8)", "ggml_sycl_graph_recording_this_thread()", "ggml_sycl::graph_retention_token()!=0",
+                  "!timeline_spans_enabled", "!ggml_sycl_op_timing_mode()", "!ggml_sycl_tensor_trace_pattern()",
+                  "!ggml_sycl_kernel_profile_enabled()", "!ggml_sycl_debug_sync_any_enabled()"):
+        assert guard in admission
+    body = function(code, "static bool ggml_sycl_try_fuse_q4_projections(")
+    assert body is not None
+    assert "ggml_sycl_q4_bindings bindings" in body
+    assert "bindings.bind_weight(w)" in body and "bindings.bind_compute(t)" in body
+    shared = function(code, "struct ggml_sycl_q4_bindings")
+    assert shared is not None
+    body = shared + body
+    ordered = ("buf->managed_handle.owns_allocation()", "owners.push_back(buf->managed_handle)",
+               "cache->get_weight_ptr(", "!lease.on_device", "owners.push_back(std::move(*lease.retained_handle))",
+               "ggml_sycl_fusion_alias_admit(", "ggml_sycl_planned_scratch_acquire(",
+               "ggml_sycl::retain_handles_until_event(", "scratch.slot(device).invalidate()",
+               "quantize_row_q8_1_sycl<quantize_q8_1>(", "ggml_sycl_mmvq_q4_projections(")
+    positions = [body.index(marker) for marker in ordered]
+    assert positions == sorted(positions)
+
+
+def test_q4_lane_planes_only_use_existing_prefix_capacity() -> None:
+    body = squash(required_body(strip_comments(SOURCE.read_text()), "static bool ggml_sycl_try_fuse_q4_projections("))
+    assert "combined=bytes+size_t(k/QK_K)*sizeof(ggml_sycl_q4_rhs);" in body
+    assert ("use_rhs=prefix&&k==6656&&combined<=planned&&combined<=scratch.capacity(device)&&"
+            "ggml_sycl_q4_g31(*queue);") in body
+    assert 'ggml_sycl_planned_scratch_acquire(scratch,device,*queue,use_rhs?combined:bytes,planned,' in body
+    assert "rhs=use_rhs?reinterpret_cast<ggml_sycl_q4_rhs*>(q8+k/QK8_1):nullptr;" in body
+    assert "ggml_sycl_mmvq_q4_projections(*queue,q8,k/QK_K,slices,count,rhs);" in body
+
+
+def test_q4_prefix_requires_both_norm_sites_and_live_bindings() -> None:
+    code = strip_comments(SOURCE.read_text())
+    body = function(code, "static bool ggml_sycl_try_fuse_q4_projections(")
+    assert body is not None
+    compact = squash(body)
+    for binding in ("x=bind_compute(prefix->x);", "skip=bind_compute(prefix->skip);",
+                    "residual=bind_compute(prefix->residual);", "post=static_cast<constfloat*>(bind_weight(prefix->post));",
+                    "pre=static_cast<constfloat*>(bind_weight(prefix->pre));"):
+        assert compact.index(binding) < compact.index("ggml_sycl_planned_scratch_acquire(")
+    assert compact.index("scratch.slot(device).invalidate()") < compact.index("ggml_sycl_q4_norm_pack(")
+    dispatch = squash(code)
+    assert "group_projections&&fusion_site_on(1)&&fusion_site_on(4)" in dispatch
+    guards = dispatch.split("if(group_projections&&fusion_site_on(1)", 1)[1].split("){", 1)[0]
+    for guard in ("!fusion_bit1_reach_debug", "!fusion_use_count_debug", "!(fusion_skip_mul_prefix&&*fusion_skip_mul_prefix)",
+                  "!g_pending_scatter.active", "!g_pending_scatter_sibling.active", "!g_pending_secondary_scatter.active",
+                  "!g_pending_attn_dispatch[sycl_ctx->device].active"):
+        assert guard in guards
+    assert "ggml_sycl_graph_is_decode(cgraph,false)" in dispatch
+    assert "ggml_sycl_q4_norm_prefix(cgraph,i,prefix)&&ggml_sycl_try_fuse_q4_projections(*sycl_ctx,cgraph,i+5,count,&prefix)" in dispatch
+    assert "i+=5+count-1;" in dispatch
+
+
+def required_body(code: str, signature: str) -> str:
+    body = function(code, signature)
+    assert body is not None, signature
+    return squash(body)
+
+
+def test_gate_pack_requires_recording_and_live_bindings() -> None:
+    code = strip_comments(SOURCE.read_text())
+    body = required_body(code, "static bool ggml_sycl_try_fuse_q4_projections(")
+    for binding in ("gate=bind_compute(gating->gate);", "sig=bind_compute(gating->sig);",
+                    "value=bind_compute(", "ggml_sycl_fusion_alias_classify("):
+        assert body.index(binding) < body.index("ggml_sycl_planned_scratch_acquire(")
+    assert body.index("scratch.slot(device).invalidate()") < body.index("ggml_sycl_q4_gate_pack(")
+    dispatch = required_body(code, "static void ggml_backend_sycl_graph_compute_impl(")
+    guards = dispatch.split("if(group_projections&&(node->op==GGML_OP_GLU", 1)[1].split("){", 1)[0]
+    for guard in ("!g_sycl_tg_dump_mul", "!ggml_sycl::e2e_tg_profile_enabled()", "!fusion_use_count_debug",
+                  "!(fusion_skip_mul_prefix&&*fusion_skip_mul_prefix)", "!g_pending_scatter.active",
+                  "!g_pending_scatter_sibling.active", "!g_pending_secondary_scatter.active",
+                  "!g_pending_attn_dispatch[sycl_ctx->device].active"):
+        assert guard in guards
+    key = required_body(code, "static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(")
+    assert "node->op==GGML_OP_GLU" in key and "GGML_UNARY_OP_SIGMOID" in key
+
+
+def test_head_replay_requires_live_inputs_and_tiered_owners() -> None:
+    code = strip_comments(SOURCE.read_text())
+    body = required_body(code, "static bool ggml_sycl_try_fuse_q4_heads(")
+    for marker in ("ggml_sycl_graph_input_staged_ptr(", "bindings.owners.push_back(std::move(handle))",
+                   "ggml_sycl_plan_set_rows(", "plan.src0_needs_staging", "bindings.owners.push_back(layer->zone_handle)",
+                   "bind_input(h.pos)", "bind_input(dst->src[1])", "GGML_SYCL_PACKED_K_SIDECAR", "GGML_SYCL_FA_FORCE_PATH"):
+        assert body.index(marker) < body.index("ggml_sycl_q4_prepare_heads(")
+    key = required_body(code, "static ggml_backend_sycl_context::sycl_exec_graph_key sycl_exec_graph_make_key(")
+    for marker in ("GGML_OP_ROPE", "GGML_OP_CPY", "GGML_OP_SET_ROWS", "ggml_node_get_use_count(cgraph,i)",
+                   "mix(moe_segment_handle_identity(layer->zone_handle));mix(offset);", "binding(t->buffer)",
+                   "moe_segment_slot_input_staging(&ctx,input)", "moe_segment_handle_identity(staged)"):
+        assert marker in key
+    compute = required_body(code, "static ggml_status ggml_backend_sycl_graph_compute_unchecked(")
+    assert compute.count("mark_recorded();") == 2
+    assert "stage_generation==sycl_ctx->graph_input_staging_generation?graph_key:sycl_exec_graph_make_key(" in compute
+
+
+def test_miswired_operands_are_witnessed() -> None:
+    """The sites keep their gate call but hand it the wrong tensor, a flipped in-place flag or a short list."""
     source = SOURCE.read_text()
 
     def mutate(signature: str, old: str, new: str) -> str:
@@ -721,6 +887,14 @@ def test_miswired_bit0_operands_are_witnessed() -> None:
         return source.replace(body, mutated_body, 1)
 
     cases = [
+        ("static bool ggml_sycl_try_fuse_q4_projections(", "GGML_SYCL_FUSION_SITE_Q4_PREFIX",
+         "prefix_reads, 4)", "prefix_reads, 3)"),
+        ("static bool ggml_sycl_try_fuse_q4_projections(", "GGML_SYCL_FUSION_SITE_Q4_GATE",
+         "gate_reads, 3)", "gate_reads, 2)"),
+        ("static bool ggml_sycl_try_fuse_q4_projections(", "GGML_SYCL_FUSION_SITE_PROJECTIONS",
+         "writes[j] = { dst, output, false }", "writes[j] = { dst, output, true }"),
+        ("static bool ggml_sycl_try_fuse_q4_projections(", "GGML_SYCL_FUSION_SITE_PROJECTIONS",
+         "writes, count, reads, count + 1)", "writes, count, reads, count)"),
         ("static bool ggml_sycl_try_fuse_tg_mul_mat_add(", "GGML_SYCL_FUSION_SITE_MUL_MAT_ADD",
          "writes  = { add, out_ptr, true }", "writes  = { addend, addend_ptr, true }"),
         ("static bool ggml_sycl_try_fuse_tg_mul_mat_add(", "GGML_SYCL_FUSION_SITE_MUL_MAT_ADD",

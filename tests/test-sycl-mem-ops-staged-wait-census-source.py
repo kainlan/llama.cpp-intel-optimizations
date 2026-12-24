@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """The census of mem_copy_submit's synchronous waits (llama.cpp-qwn5).
 
 Companion of test-sycl-chain-same-queue-source.py (the ready-query census on the
@@ -36,7 +35,8 @@ THE CONTRACT.  With comments blanked:
      the census; the copy note does NOT test it (llama.cpp-36j0): the staged-copy
      counts are what the H2D probe reads to refuse a staged rate, and every user runs
      untraced, so they count unconditionally and no trace test encloses the
-     increment; mem-ops.cpp reads no GGML_SYCL_MOE_IDS_COPY_TRACE of its own.
+     increment. Only the cached level-5 copy-site guard may read the trace knob
+     here. Its per-wait records reuse the census timestamps, not another wait.
   R. (mem-ops.cpp staged_wait_record) a wait adds to its kind's count and time and to
      its site's row, matched on line, kind and file text; a free slot is claimed for
      a new site; a full table counts into overflow.
@@ -74,7 +74,9 @@ from __future__ import annotations
 import functools
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import NoReturn
 
 ROOT = Path(__file__).resolve().parent.parent
 SYCL = ROOT / "ggml" / "src" / "ggml-sycl"
@@ -107,17 +109,17 @@ class ContractError(Exception):
     pass
 
 
-def fail(pin: str, msg: str) -> None:
+def fail(pin: str, msg: str) -> NoReturn:
     raise ContractError(f"FAIL [pin {pin}]: {msg} {TAG}")
 
 
-_TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n]){1,4}\'', re.S)
+_TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n]){1,4}\'', re.DOTALL)
 
 
 @functools.lru_cache(maxsize=256)
 def blank_comments(src: str) -> str:
     """Blank // and /* */ comments, keeping string literals and offsets."""
-    def rep(m: re.Match) -> str:
+    def rep(m: re.Match[str]) -> str:
         s = m.group(0)
         if s.startswith("//"):
             return " " * len(s)
@@ -149,7 +151,6 @@ def span_of(code: str, signature: str, pin: str) -> tuple[int, int, int]:
             if depth == 0:
                 return m.start(), i + 1, j
     fail(pin, f"unbalanced body for {signature!r}")
-    return 0, 0, 0
 
 
 def body_of(code: str, signature: str, pin: str) -> str:
@@ -172,7 +173,7 @@ NOTE_H2D = "staged_copy_note( false);"
 NOTE_D2H = "staged_copy_note( true);"
 
 
-def check_kinds(s: dict) -> None:
+def check_kinds(s: dict[str, str]) -> None:
     hpp = blank_comments(s["ops_hpp"])
     m = re.search(r"enum mem_copy_staged_wait_kind\s*\{([^}]*)\}", hpp)
     if not m:
@@ -189,7 +190,7 @@ def check_kinds(s: dict) -> None:
         fail("K", f"the kinds' names are {names}, not {dict(KINDS)}")
 
 
-def check_storage(s: dict) -> None:
+def check_storage(s: dict[str, str]) -> None:
     hpp = blank_comments(s["ops_hpp"])
     fields = flat(body_of(hpp, r"struct mem_copy_staged_wait_census\s*\{", "S"))
     for want in ("uint64_t count[" + KIND + "COUNT] = {};",
@@ -209,8 +210,8 @@ def check_storage(s: dict) -> None:
         if want not in site:
             fail("S", f"a site row does not hold {want!r}")
     for decl in (r"mem_copy_staged_wait_census & mem_copy_staged_wait_census_this_thread\(\);",
-                 r"void mem_copy_staged_wait_census_format\(const mem_copy_staged_wait_census & census,\s*"
-                 r"mem_copy_staged_wait_text & out\);"):
+                 (r"void mem_copy_staged_wait_census_format\(const mem_copy_staged_wait_census & census,\s*"
+                  r"mem_copy_staged_wait_text & out\);")):
         if not re.search(decl, hpp):
             fail("S", f"mem-ops.hpp does not declare {decl!r}")
     body = flat_body(blank_comments(s["ops_cpp"]), THIS_THREAD_SIG, "S")
@@ -218,23 +219,27 @@ def check_storage(s: dict) -> None:
         fail("S", "mem_copy_staged_wait_census_this_thread does not return one function-local thread_local census")
 
 
-def check_guard(s: dict) -> None:
+def check_guard(s: dict[str, str]) -> None:
     code = blank_comments(s["ops_cpp"])
-    body = flat_body(code, EVENT_SIG, "G")
-    if not body.startswith("if (!" + TRACE_GUARD + ") { event.wait_and_throw(); return; } "
-                           "const auto t0 = std::chrono::steady_clock::now(); event.wait_and_throw(); "
-                           "staged_wait_record(kind, file, line, staged_wait_us_since(t0));"):
-        fail("G", "staged_wait_event does not test the trace first and wait without a clock when it is off")
-    body = flat_body(code, DEPS_SIG, "G")
-    if not body.startswith("if (deps.empty()) { return; } if (!" + TRACE_GUARD + ") { wait_deps(deps); return; } "
-                           "const auto t0 = std::chrono::steady_clock::now(); wait_deps(deps); "
-                           "staged_wait_record(kind, file, line, staged_wait_us_since(t0));"):
-        fail("G", "staged_wait_deps does not skip an empty list, then test the trace and wait without a clock off")
+    for signature, prefix, wait in ((EVENT_SIG, "", "event.wait_and_throw();"),
+                                    (DEPS_SIG, "if (deps.empty()) { return; } ", "wait_deps(deps);")):
+        want = (prefix + "if (!" + TRACE_GUARD + ") { " + wait + " return; } "
+                "const auto t0 = std::chrono::steady_clock::now(); " + wait + " "
+                "const auto t1 = std::chrono::steady_clock::now(); "
+                "staged_wait_record(kind, file, line, std::chrono::duration<double, std::micro>(t1 - t0).count()); "
+                "if (q4r_copy_trace_enabled()) { "
+                "q4r_wait_record(t0, t1, file, line, mem_copy_staged_wait_kind_name(kind)); }")
+        if flat_body(code, signature, "G") != want:
+            fail("G", f"{wait} must run once, untimed when off, with shared census and level-5 timestamps when on")
     body = flat_body(code, NOTE_SIG, "G")
     if TRACE_GUARD in body or "trace" in body.lower() or not body.startswith("mem_copy_staged_wait_census & c = "):
         fail("G", "staged_copy_note is guarded by the trace: the staged counts must count untraced (llama.cpp-36j0)")
-    if "GGML_SYCL_MOE_IDS_COPY_TRACE" in code:
-        fail("G", "mem-ops.cpp reads GGML_SYCL_MOE_IDS_COPY_TRACE itself instead of the trace's one reader")
+    guard = flat_body(code, r"static bool q4r_copy_trace_enabled\(\)\s*\{", "G")
+    if guard != ('static const bool enabled = [] { const char * trace = std::getenv("GGML_SYCL_MOE_IDS_COPY_TRACE"); '
+                 'return trace && std::atoi(trace) >= 5 && mem_copy_site_census_enabled(); }(); return enabled;'):
+        fail("G", "copy tracing must cache the level-5 and site census guards together")
+    if code.count("GGML_SYCL_MOE_IDS_COPY_TRACE") != 1:
+        fail("G", "only q4r_copy_trace_enabled may read the trace level in mem-ops.cpp")
     # The census is written only by the guarded wrappers, by the record they call and by its own accessor.
     allowed = []
     for sig in (EVENT_SIG, DEPS_SIG, NOTE_SIG, RECORD_SIG, THIS_THREAD_SIG):
@@ -246,7 +251,7 @@ def check_guard(s: dict) -> None:
                 fail("G", f"{fn} is reached outside the trace-guarded wrappers")
 
 
-def check_record(s: dict) -> None:
+def check_record(s: dict[str, str]) -> None:
     body = flat_body(blank_comments(s["ops_cpp"]), RECORD_SIG, "R")
     want = ("mem_copy_staged_wait_census & c = mem_copy_staged_wait_census_this_thread(); c.count[kind] += 1; "
             "c.us[kind] += us; file = file != nullptr ? file : \"?\"; for (mem_copy_staged_wait_site & s : c.sites) "
@@ -258,7 +263,7 @@ def check_record(s: dict) -> None:
                   "claiming a free slot and counting overflow")
 
 
-def check_waits(s: dict) -> None:
+def check_waits(s: dict[str, str]) -> None:
     code = blank_comments(s["ops_cpp"])
     submit = flat_body(code, SUBMIT_SIG, "W")
     direct = flat_body(code, DIRECT_SIG, "W")
@@ -300,7 +305,7 @@ def check_waits(s: dict) -> None:
         fail("W", "mem_copy_direct_submit makes a census wait other than its host->host one")
 
 
-def check_copies(s: dict) -> None:
+def check_copies(s: dict[str, str]) -> None:
     code = flat(blank_comments(s["ops_cpp"]))
     notes = re.findall(r"staged_copy_note\(\s*(\w+)\s*\);", code)
     if sorted(notes) != ["false", "true"]:
@@ -315,20 +320,20 @@ def check_copies(s: dict) -> None:
         fail("C", "staged_copy_note does not count the direction it is given")
 
 
-def check_format(s: dict) -> None:
+def check_format(s: dict[str, str]) -> None:
     body = flat_body(blank_comments(s["ops_cpp"]), FORMAT_SIG, "F")
     pins = (
-        ("std::snprintf(out.copies, sizeof(out.copies), \"d2h:%\" PRIu64 \",h2d:%\" PRIu64, census.staged_d2h, "
-         "census.staged_h2d);", "copies as d2h:N,h2d:N"),
+        (("std::snprintf(out.copies, sizeof(out.copies), \"d2h:%\" PRIu64 \",h2d:%\" PRIu64, census.staged_d2h, "
+          "census.staged_h2d);"), "copies as d2h:N,h2d:N"),
         ("if (census.count[kind] == 0 || at >= (int) sizeof(out.waits)) { continue; }",
          "the kinds that waited only"),
-        ("\"%s%s:%\" PRIu64 \"/%.0fus\", at > 0 ? \",\" : \"\", mem_copy_staged_wait_kind_name(kind), "
-         "census.count[kind], census.us[kind]);", "each kind as kind:N/USus"),
+        (("\"%s%s:%\" PRIu64 \"/%.0fus\", at > 0 ? \",\" : \"\", mem_copy_staged_wait_kind_name(kind), "
+          "census.count[kind], census.us[kind]);"), "each kind as kind:N/USus"),
         ("if (at == 0) { std::snprintf(out.waits, sizeof(out.waits), \"none\"); }", "waits as none when empty"),
         ("if (s.file == nullptr || s.count == 0 || at >= (int) sizeof(out.sites)) { continue; }",
          "the used rows only"),
-        ("\"%s%s:%d:%s=%\" PRIu64 \"/%.0fus\", at > 0 ? \",\" : \"\", mem_copy_site_short_file(s.file), s.line, "
-         "mem_copy_staged_wait_kind_name(s.kind), s.count, s.us);", "each site as file:line:kind=N/USus"),
+        (("\"%s%s:%d:%s=%\" PRIu64 \"/%.0fus\", at > 0 ? \",\" : \"\", mem_copy_site_short_file(s.file), s.line, "
+          "mem_copy_staged_wait_kind_name(s.kind), s.count, s.us);"), "each site as file:line:kind=N/USus"),
         ("if (census.overflow_count != 0 && at < (int) sizeof(out.sites)) {", "the overflow when non-zero"),
         ("\"%soverflow=%\" PRIu64 \"/%.0fus\", at > 0 ? \",\" : \"\", census.overflow_count, census.overflow_us);",
          "the overflow as overflow=N/USus"),
@@ -339,7 +344,7 @@ def check_format(s: dict) -> None:
             fail("F", f"the formatter does not print {what}")
 
 
-def check_print(s: dict) -> None:
+def check_print(s: dict[str, str]) -> None:
     body = flat_body(blank_comments(s["backend"]), READBACK_SIG, "P")
     m = re.search(r'GGML_LOG_WARN\( ((?:"[^"]*" ?)+)', body)
     fmt = "".join(re.findall(r'"([^"]*)"', m.group(1))) if m else ""
@@ -348,11 +353,11 @@ def check_print(s: dict) -> None:
         fail("P", "the [MOE-HOSTPATH-WAITS] line does not print staged_copies=, staged_waits= and staged_sites= "
                   "between ready_query_us= and devsig=")
     for want, what in (
-            ("ggml_sycl::mem_copy_staged_wait_census & sw = ggml_sycl::mem_copy_staged_wait_census_this_thread(); "
-             "ggml_sycl::mem_copy_staged_wait_text st; ggml_sycl::mem_copy_staged_wait_census_format(sw, st);",
+            (("ggml_sycl::mem_copy_staged_wait_census & sw = ggml_sycl::mem_copy_staged_wait_census_this_thread(); "
+              "ggml_sycl::mem_copy_staged_wait_text st; ggml_sycl::mem_copy_staged_wait_census_format(sw, st);"),
              "formats the submitting thread's census"),
-            ("other_sites, rq.pending_us, st.copies, st.waits, st.sites, (unsigned long long) w.joins_device_signal, "
-             "joinq);", "prints the three fields in order"),
+            (("other_sites, rq.pending_us, st.copies, st.waits, st.sites, (unsigned long long) w.joins_device_signal, "
+              "joinq);"), "prints the three fields in order"),
             ("sw = ggml_sycl::mem_copy_staged_wait_census{};", "resets the census with the token's counts")):
         if want not in body:
             fail("P", f"the [MOE-HOSTPATH-WAITS] line does not {what}")
@@ -376,7 +381,7 @@ def check_doc(doc: str) -> None:
             fail("D", f"the GGML_SYCL_MOE_IDS_COPY_TRACE row does not state {what} ({needle!r})")
 
 
-def check(s: dict) -> None:
+def check(s: dict[str, str]) -> None:
     check_kinds(s)
     check_storage(s)
     check_guard(s)
@@ -388,7 +393,7 @@ def check(s: dict) -> None:
     check_doc(s["doc"])
 
 
-def read_sources(root: Path) -> dict:
+def read_sources(root: Path) -> dict[str, str]:
     out = {}
     for key, path in FILES + (("doc", DOC),):
         p = root / path.relative_to(ROOT)
@@ -396,13 +401,13 @@ def read_sources(root: Path) -> dict:
     return out
 
 
-def sub(pattern: str, repl: str, flags: int = 0, count: int = 1):
+def sub(pattern: str, repl: str, flags: int = 0, count: int = 1) -> Callable[[str], str]:
     def mutate(text: str) -> str:
         return re.sub(pattern, repl, text, count=count, flags=flags)
     return mutate
 
 
-def self_test(s: dict) -> int:
+def self_test(s: dict[str, str]) -> int:
     K = KIND
     mutants = [
         ("K", "ops_hpp", "a kind dropped", sub(r"\n\s*" + K + r"CROSS,", "")),
@@ -425,6 +430,15 @@ def self_test(s: dict) -> int:
         ("G", "ops_cpp", "copy note counts only under the trace",
          sub(r"(static void staged_copy_note\(bool device_to_host\) \{\n)",
              r"\1    if (!ggml_sycl_cpu_expert_trace_enabled()) {\n        return;\n    }\n")),
+        ("G", "ops_cpp", "per-wait trace enabled at level 4",
+         sub(r"std::atoi\(trace\) >= 5", "std::atoi(trace) >= 4")),
+        ("G", "ops_cpp", "per-wait trace without the site census",
+         sub(r">= 5 && mem_copy_site_census_enabled\(\)", ">= 5")),
+        ("G", "ops_cpp", "deps wait repeated for tracing",
+         sub(r"wait_deps\(deps\);\n    const auto t1", "wait_deps(deps); wait_deps(deps);\n    const auto t1")),
+        ("G", "ops_cpp", "per-wait trace loses its end timestamp",
+         sub(r"q4r_wait_record\(t0, t1, file, line, mem_copy_staged_wait_kind_name",
+             "q4r_wait_record(t0, t0, file, line, mem_copy_staged_wait_kind_name")),
         ("G", "ops_cpp", "a second reader of the trace knob",
          sub(r"(static bool mem_copy_trace_enabled\(\) \{)",
              r'static bool staged_trace_local() { return std::getenv("GGML_SYCL_MOE_IDS_COPY_TRACE") != nullptr; }\n\n\1')),

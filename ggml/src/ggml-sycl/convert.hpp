@@ -129,13 +129,15 @@ void reorder_q4_0_aos_to_soa_sycl(
     int64_t ne01,
     dpct::queue_ptr stream);
 
-// Convert Q8_0 from AoS (block_q8_0) to SoA layout
-void reorder_q8_0_aos_to_soa_sycl(
-    const void * src,
-    void * dst,
-    int64_t ne00,
-    int64_t ne01,
-    dpct::queue_ptr stream);
+// Convert Q8_0 from AoS (block_q8_0) to the SoA layout of q8-scale-plane.hpp: the quants in block order, then
+// one [ne00/32][matrix_rows] scale plane per matrix. total_rows counts the rows of every matrix in the buffer
+// (total_rows % matrix_rows == 0). src and dst must not overlap.
+void reorder_q8_0_aos_to_soa_kbn_sycl(const void *    src,
+                                      void *          dst,
+                                      int64_t         ne00,
+                                      int64_t         total_rows,
+                                      int64_t         matrix_rows,
+                                      dpct::queue_ptr stream);
 
 // Convert Q4_K from AoS (block_q4_K) to SoA layout
 void reorder_q4_k_aos_to_soa_sycl(
@@ -221,25 +223,44 @@ void dequantize_row_q8_0_coalesced_to_fp32_rowmajor(
     int nrows,
     dpct::queue_ptr stream);
 
-void dequantize_row_q8_0_soa_to_fp16_rowmajor(
-    const void * src,
-    sycl::half * dst,
-    int blocks_per_row,
-    int nrows,
-    dpct::queue_ptr stream,
-    sycl::event * out_event = nullptr);
+// Q8_0 SOA to row-major f16. src is a complete SOA buffer of total_rows rows whose scale planes have
+// matrix_rows rows each (q8-scale-plane.hpp); total_rows % matrix_rows == 0. matrix < 0 converts every row;
+// otherwise dst receives the matrix_rows rows of that matrix only.
+void dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(const void *    src,
+                                                  sycl::half *    dst,
+                                                  int             blocks_per_row,
+                                                  int             total_rows,
+                                                  int             matrix_rows,
+                                                  dpct::queue_ptr stream,
+                                                  sycl::event *   out_event = nullptr,
+                                                  int             matrix    = -1);
 
-// llama.cpp-nz1k (prefill L2b phase 1): stage the Q8_0 SOA d plane
-// ([nrows][K/32] f16, located at ggml_sycl_q8_0_soa_scale_plane_offset_bytes
-// from `soa_base`) into the [K/32][nrows] f16 order oneDNN's K/32 grouped
-// weight scales require (index mapping: q8-scale-plane.hpp). `dst` must hold
-// nrows*blocks_per_row halves; the caller passes a sub-range of the existing
-// oneDNN PP weights scratch. Submits one profiled kernel, no host wait.
-void q8_0_soa_scale_plane_to_kbn_sycl(const void *    soa_base,
-                                      sycl::half *    dst,
-                                      int             blocks_per_row,
-                                      int             nrows,
-                                      dpct::queue_ptr stream);
+// llama.cpp-hz8c: the sg4 kernel of the converter above, submitted alone. The caller guarantees the geometry
+// ggml_sycl_q8_0_soa_fp16_sg4_eligible() checks for the rows it launches (q8-soa-fp16-sg4.hpp); the
+// production converter dispatches to it, and the device test calls it directly. Records nothing.
+sycl::event dequantize_q8_0_soa_kbn_to_fp16_sg4(const void *    src,
+                                                sycl::half *    dst,
+                                                int             blocks_per_row,
+                                                int             total_rows,
+                                                int             matrix_rows,
+                                                dpct::queue_ptr stream,
+                                                int             matrix = -1);
+
+// Convert rows [first, first + count) of a complete contiguous one-matrix Q8_0 SOA
+// weight [rows][k] (scale plane of `rows` rows) to a compact [count][k] f16 buffer. Pass the unshifted
+// source and the actual capacities of the two disjoint, device-accessible
+// buffers in bytes. The caller owns both buffers through completion. Returns
+// the raw conversion event, or nullopt on rejection before submission.
+std::optional<sycl::event> ggml_sycl_dequant_q8_0_window_to_fp16(sycl::queue & stream,
+                                                                 layout_mode   layout,
+                                                                 const void *  src,
+                                                                 size_t        src_bytes,
+                                                                 sycl::half *  dst,
+                                                                 size_t        dst_bytes,
+                                                                 int64_t       k,
+                                                                 int64_t       rows,
+                                                                 int64_t       first,
+                                                                 int64_t       count);
 
 // Dequantize MXFP4 SOA→row-major FP16 (for oneDNN PP path)
 void dequantize_row_mxfp4_soa_to_fp16_rowmajor(
@@ -437,8 +458,8 @@ constexpr size_t GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS = 128;
 // Dequantizes n_experts identically-shaped experts from srcs[e] into
 // dst_base + e * weight_elems (in halves) in a single SYCL kernel launch.
 // Each source must be a complete expert in the same materialized layout:
-// Q8_0 SOA has its own signed-byte plane followed by its own half scales,
-// never a row slice or a shared scale plane across experts. srcs is a host
+// Q8_0 SOA has its own signed-byte plane followed by its own [ne00/32][ne01]
+// half scale plane, never a row slice or a plane shared across experts. srcs is a host
 // array of 1 to GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS device pointers; the launch
 // copies it into its kernel arguments, so the array need not outlive the call
 // and the device reads no pointer table. Returns an engaged event on success,

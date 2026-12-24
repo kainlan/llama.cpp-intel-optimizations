@@ -461,6 +461,21 @@ constexpr size_t k_zone_dequant_f16_align      = 256;  // buffer and plan figure
 // f16 bytes of a dequantized 2-D weight slice of ne0 x ne1. False on a non-positive extent or overflow.
 bool zone_dequant_f16_weight_bytes(int64_t ne0, int64_t ne1, size_t * out);
 
+// Hypothetical Q8_0 head demand (o56h). Only a caller that has proved tiled coverage for every use of this
+// weight may set tile_certified. Otherwise count the full copy. These are raw src0 bytes, before alignment
+// and before taking the maximum with other weights. Even a tile needs a representable full source plane.
+constexpr int64_t k_zone_q8_head_tile_rows = 16384;
+bool              zone_q8_head_weight_bytes(int64_t k, int64_t rows, bool tile_certified, size_t * out);
+
+// Validate a nonempty window of the full Q8_0 matrix and return its compact f16 destination bytes.
+// No layout or route is implied. The caller must separately validate the source storage and layout.
+bool zone_q8_head_window_bytes(int64_t  k,
+                               int64_t  rows,
+                               int64_t  first,
+                               int64_t  count,
+                               size_t   capacity_bytes,
+                               size_t * out);
+
 // f16 activation bytes per token for a weight whose K is `ne0`, times ne2 * ne3 for a batched operand.
 bool zone_dequant_f16_src1_bytes_per_token(int64_t ne0, int64_t ne2, int64_t ne3, size_t * out);
 
@@ -507,6 +522,25 @@ size_t zone_dense_src1_planned_bytes_per_token(bool   f16_drawable,
 // supplies at the planning micro-batch; planning them at none would leave an op that neither the scratch nor the plan
 // holds. Pure.
 bool zone_dequant_f16_planned_when_unsupplied(bool pp_scratch_type_enabled, bool pair_eligible);
+
+// The facts that decide whether the oneDNN WoQ int8 arm of ggml_sycl_op_mul_mat_sycl serves a dense Q8_0 weight. A
+// served weight's stored int8 plane is bound as it is, so no f16 copy of it is made and none is planned or counted;
+// its activations are still converted to f16. The load planner, the graph-entry walk and the dispatch arm ask this one
+// question (ggml_sycl_q8_0_woq_decline fills in the build and env facts), each with the layout it has: the planner the
+// one it plans, the walk and the dispatch the one that is loaded.
+struct zone_q8_0_woq_facts {
+    bool    build_has_arm     = false;  // the build compiles the arm (oneDNN and GGML_SYCL_F16)
+    bool    soa_route_enabled = false;  // GGML_SYCL_Q8_ONEDNN_SOA
+    bool    woq_enabled       = false;  // GGML_SYCL_ONEDNN_WOQ_Q8
+    bool    layout_soa        = false;  // the weight's plane is the SOA one
+    bool    is_expert         = false;  // an expert stack, which MUL_MAT_ID executes
+    int64_t k                 = 0;      // ne[0]
+    int64_t ne2               = 1;      // 0 or 1: 2-D
+    int64_t ne3               = 1;
+};
+
+// Null when the arm serves the weight, else the name of the fact that stops it.
+const char * zone_q8_0_woq_decline(const zone_q8_0_woq_facts & facts);
 
 // The four figures the oneDNN PP scratch's verdict on one device is computed from (zone_onednn_pp_scratch_supplies):
 // whether the device has an arena, the pair bound, and the planned pair's two halves, as

@@ -32,6 +32,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -937,14 +938,15 @@ int main() {
                   mh.dequant_f16_pairs.pair[1].weight_bytes == 0,
               "neither a type the scratch is off for nor the head is a pair");
 
-        // The unconditional marks (dense Q8_0) still count, and the two sources take the larger.
+        // Marks the adapter sets directly (a dense Q8_0 the WoQ arm does not serve) still count, and the two sources
+        // take the larger.
         std::vector<zone_tensor_desc> mixed = layers;
         zone_tensor_desc              q8    = desc("blk.1.attn_q.weight", 1000, TYPE_Q8_0, 6144, 5120, 1, 1);
         q8.dequant_f16_weight_bytes         = 62914560;
         q8.dequant_f16_src1_bytes_per_token = 12288;
         mixed.push_back(q8);
         CHECK(zone_scoped_maxima(mixed).dequant_f16_weight_bytes == 62914560,
-              "an unconditionally planned Q8_0 weight counts although the Q4_0 layers do not");
+              "a directly marked Q8_0 weight counts although the Q4_0 layers do not");
         mixed.push_back(marked("output.weight", 4096, 32000, head_w, true));
         CHECK(zone_scoped_maxima(mixed).dequant_f16_weight_bytes == head_w, "the larger of the two sources");
 
@@ -1004,7 +1006,7 @@ int main() {
         CHECK(zone_scoped_maxima(embd_only).dequant_f16_weight_bytes == 0,
               "the gather-only embedding alone leaves the plan empty");
 
-        // The unconditional Q8_0 marks are held to the same rule.
+        // The direct Q8_0 marks are held to the same rule.
         zone_tensor_desc q8_embd                 = desc("token_embd.weight", 1000, TYPE_Q8_0, 2880, 201088, 1, 1);
         q8_embd.dequant_f16_weight_bytes         = 1159372800;
         q8_embd.dequant_f16_src1_bytes_per_token = 2880 * F16_BYTES;
@@ -1037,7 +1039,7 @@ int main() {
             CHECK(!ggml_sycl::dense_pp_route_is_f16_dequant_arm(ty),
                   "an MMQ type is not the AOS claim's (the MMQ claim of Case 14l covers the measured ones)");
         }
-        CHECK(!ggml_sycl::dense_pp_route_is_f16_dequant_arm(GGML_TYPE_Q8_0), "Q8_0 keeps its own unconditional mark");
+        CHECK(!ggml_sycl::dense_pp_route_is_f16_dequant_arm(GGML_TYPE_Q8_0), "Q8_0 keeps its own mark");
         CHECK(!ggml_sycl::dense_pp_route_is_f16_dequant_arm(GGML_TYPE_Q4_0), "Q4_0 keeps the unified-kernel mark");
         CHECK(!ggml_sycl::dense_pp_route_is_f16_dequant_arm(GGML_TYPE_MXFP4),
               "MXFP4 is coalesced-capable (and keeps the unified-kernel mark)");
@@ -2791,6 +2793,67 @@ int main() {
         CHECK(ggml_sycl::zone_hold_spill_raw_demand(536 * MiB, ggml_sycl::zone_kv_room_for_compute(900 * MiB, 600 * MiB)) ==
                   236 * MiB,
               "un-netted the same bound reads as 0 raw demand and F3 checks nothing");
+    }
+
+    // Glimmer Q8_0 head (o56h). Hypothetical certified demand only; the full-reserve fixture below still applies.
+    {
+        using ggml_sycl::zone_q8_head_weight_bytes;
+        using ggml_sycl::zone_q8_head_window_bytes;
+        constexpr size_t  MiB   = 1024 * 1024;
+        constexpr int64_t k     = 6656;
+        constexpr int64_t rows  = 202048;
+        constexpr int64_t cap   = 16384;
+        constexpr size_t  tile  = 208 * MiB;
+        size_t            bytes = 0;
+        CHECK(ggml_sycl::k_zone_q8_head_tile_rows == cap, "Q8 head row cap");
+        CHECK(zone_q8_head_weight_bytes(k, 1, true, &bytes) && bytes == 13312, "one row is not a whole tile");
+        CHECK(zone_q8_head_weight_bytes(k, cap - 1, true, &bytes) && bytes == tile - 13312, "odd short head");
+        CHECK(zone_q8_head_weight_bytes(k, cap, true, &bytes) && bytes == tile, "exact tile");
+        CHECK(zone_q8_head_weight_bytes(k, cap + 1, true, &bytes) && bytes == tile, "one-row tail reuses the tile");
+        CHECK(zone_q8_head_weight_bytes(k, rows, true, &bytes) && bytes == tile, "Glimmer head tile");
+        CHECK(!zone_q8_head_weight_bytes(k, 0, true, &bytes) && !zone_q8_head_weight_bytes(k, -1, true, &bytes) &&
+                  !zone_q8_head_weight_bytes(k, 1, true, nullptr),
+              "no empty head or missing result");
+        CHECK(!zone_q8_head_weight_bytes(0, rows, true, &bytes) &&
+                  !zone_q8_head_weight_bytes(-32, rows, true, &bytes) &&
+                  !zone_q8_head_weight_bytes(k + 1, rows, true, &bytes),
+              "Q8_0 needs a positive K made of whole blocks");
+        CHECK(!zone_q8_head_weight_bytes(k, INT64_MAX, true, &bytes) &&
+                  !zone_q8_head_weight_bytes(INT64_MAX - 31, 2, true, &bytes),
+              "a cap must not mask overflow of the full plane or a tile");
+
+        CHECK(zone_q8_head_window_bytes(k, rows, 0, cap, tile, &bytes) && bytes == tile, "first tile fits exactly");
+        CHECK(zone_q8_head_window_bytes(k, rows, 12 * cap, 5440, tile, &bytes) && bytes == 5440 * 13312,
+              "last partial tile uses its actual rows, not the full row count");
+        CHECK(zone_q8_head_window_bytes(32, cap + 1, cap, 1, 64, &bytes) && bytes == 64,
+              "compact destination capacity counts raw bytes, not arena padding");
+        CHECK(!zone_q8_head_window_bytes(k, rows, 0, cap, tile - 1, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, 12 * cap, 5440, 5440 * 13312 - 1, &bytes),
+              "short scratch must fail before conversion, including the tail");
+        CHECK(!zone_q8_head_window_bytes(k, rows, -1, 1, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, rows, 1, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, 12 * cap, 5441, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, INT64_MAX, 2, tile, &bytes),
+              "window must fit the full plane without adding unchecked endpoints");
+        CHECK(!zone_q8_head_window_bytes(k, rows, 0, 0, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, 0, -1, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, 0, cap + 1, SIZE_MAX, &bytes) &&
+                  !zone_q8_head_window_bytes(k + 1, rows, 0, 1, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, INT64_MAX, 0, 1, tile, &bytes) &&
+                  !zone_q8_head_window_bytes(k, rows, 0, 1, tile, nullptr),
+              "reject invalid count, shape or result even for a roomy destination");
+
+        ggml_sycl::zone_dequant_f16_inputs owners[2];
+        CHECK(zone_q8_head_weight_bytes(k, rows, true, &owners[0].weight_bytes), "certified head owner");
+        owners[0].src1_bytes_per_token = 13312;
+        CHECK(ggml_sycl::zone_dequant_f16_weight_bytes(19968, k, &owners[1].weight_bytes), "ordinary FFN down");
+        owners[1].src1_bytes_per_token = 39936;
+        size_t w = 0, row = 0;
+        ggml_sycl::zone_dequant_f16_planned_at_merged(owners, 2, {}, 64, &w, &row);
+        CHECK(w == 253 * MiB + MiB / 2 && row == 39936, "non-head maximum exceeds one tile; keep the widest row");
+        CHECK(zone_q8_head_weight_bytes(k, rows, false, &owners[0].weight_bytes), "uncertified route");
+        ggml_sycl::zone_dequant_f16_planned_at_merged(owners, 2, {}, 64, &w, &row);
+        CHECK(w == 2626624ull * 1024 && row == 39936, "unsupported route keeps H0 full src0 and other owner's row");
     }
 
     // Glimmer Q8_0, B70, -c 4096 -ub 64 (en6e). The load planned all three buffers in RUNTIME, but packed
@@ -5528,6 +5591,73 @@ int main() {
         enough.capacity = 700;
         CHECK(walk(enough, 200, 600, 300) == ZONE_WALK_BUFFER_RESULT_HELD && enough.asked.empty(),
               "a buffer that already holds max(plan, demand) is not grown");
+    }
+
+    // ---- Case 54: which dense Q8_0 weights the oneDNN WoQ int8 arm serves (llama.cpp-ipk5) -------------------------
+    // The planner, the graph-entry walk and the dispatch arm ask this one question. A served weight's int8 plane is
+    // bound as stored, so it gets no f16 weight copy; its activations are still converted to f16. Each row below takes
+    // one fact away from the served weight and must be refused by that fact's name.
+    {
+        using ggml_sycl::zone_q8_0_woq_decline;
+        using ggml_sycl::zone_q8_0_woq_facts;
+        zone_q8_0_woq_facts served;
+        served.build_has_arm     = true;
+        served.soa_route_enabled = true;
+        served.woq_enabled       = true;
+        served.layout_soa        = true;
+        served.is_expert         = false;
+        served.k                 = 2880;
+        CHECK(zone_q8_0_woq_decline(served) == nullptr, "a dense SOA Q8_0 weight is served");
+
+        const auto declines = [](const zone_q8_0_woq_facts & facts, const char * reason) {
+            const char * got = zone_q8_0_woq_decline(facts);
+            return got != nullptr && std::strcmp(got, reason) == 0;
+        };
+        zone_q8_0_woq_facts m = served;
+        m.build_has_arm       = false;
+        CHECK(declines(m, "build_without_arm"), "no oneDNN or no f16: the arm is not compiled");
+        m           = served;
+        m.is_expert = true;
+        CHECK(declines(m, "expert_weight"), "an expert stack is MUL_MAT_ID's");
+        m                   = served;
+        m.soa_route_enabled = false;
+        CHECK(declines(m, "q8_soa_route_disabled"), "GGML_SYCL_Q8_ONEDNN_SOA=0");
+        m             = served;
+        m.woq_enabled = false;
+        CHECK(declines(m, "woq_disabled"), "GGML_SYCL_ONEDNN_WOQ_Q8=0");
+        m            = served;
+        m.layout_soa = false;
+        CHECK(declines(m, "layout_not_soa"), "a coalesced or AOS weight keeps its f16 copy");
+        m     = served;
+        m.ne2 = 4;
+        CHECK(declines(m, "not_2d"), "a 3-D weight");
+        m     = served;
+        m.ne3 = 2;
+        CHECK(declines(m, "not_2d"), "a 4-D weight");
+        m     = served;
+        m.ne2 = 0;
+        m.ne3 = 0;
+        CHECK(zone_q8_0_woq_decline(m) == nullptr, "the inventory leaves an unset trailing extent 0: still 2-D");
+        m   = served;
+        m.k = 2881;
+        CHECK(declines(m, "k_not_block_multiple"), "K that is not a whole number of 32-element blocks");
+        m   = served;
+        m.k = 0;
+        CHECK(declines(m, "k_not_block_multiple"), "no K, no arm");
+
+        // What the plan does with a served weight: it has activations to convert and no weight copy, so the src1 buffer
+        // is planned and the src0 buffer is not.
+        zone_tensor_desc head                 = desc("output.weight", 615329280, TYPE_Q8_0, 2880, 201088, 1, 1);
+        head.dequant_f16_src1_bytes_per_token = 2880 * F16_BYTES;
+        const path_scoped_maxima mh           = zone_scoped_maxima({ head });
+        CHECK(mh.dequant_f16_weight_bytes == 0 && mh.dequant_f16_src1_bytes_per_token == 2880 * F16_BYTES,
+              "a served weight plans activations only");
+        size_t plan0 = 1;
+        size_t plan1 = 0;
+        CHECK(ggml_sycl::zone_dequant_f16_plan_bytes(mh.dequant_f16_weight_bytes, mh.dequant_f16_src1_bytes_per_token,
+                                                     512, &plan0, &plan1) &&
+                  plan0 == 0 && plan1 == 2880 * F16_BYTES * 512,
+              "no weight copy is reserved, the activation rows are");
     }
 
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");

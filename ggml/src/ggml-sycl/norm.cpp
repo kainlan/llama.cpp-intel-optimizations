@@ -1,6 +1,7 @@
 #include "norm.hpp"
 
 #include "ggml-sycl/common.hpp"
+#include "ggml-sycl/gpu-arch.hpp"
 #include "ggml-sycl/mem-ops.hpp"
 #include "ggml-sycl/presets.hpp"
 
@@ -1074,6 +1075,63 @@ static void rms_norm_f32_sycl(const float * x,
 // Maximum ncols for SLM caching (32KB limit to leave room in 64KB SLM)
 constexpr int SLM_CACHE_MAX_NCOLS = 8192;
 
+static bool rms_norm_register_row(const sycl::queue &    queue,
+                                  const sycl::range<3> & rows,
+                                  int                    ncols,
+                                  int                    mul_ncols,
+                                  int                    work_group_size) {
+    return WARP_SIZE == 32 && work_group_size == 1024 && rows.size() == 1 && ncols == 6656 && mul_ncols == ncols &&
+           ggml_sycl::family_from_device(queue.get_device()) == ggml_sycl::sycl_gpu_family::ARC_BATTLEMAGE;
+}
+
+template <bool Add>
+static void rms_norm_mul_registers(sycl::handler & h,
+                                   const float *   x,
+                                   const float *   mul,
+                                   const float *   add,
+                                   float *         dst,
+                                   float           eps,
+                                   int             ncols) {
+    // Keep the SLM kernel's strided sums and two SG32 reductions. Each thread owns
+    // its six or seven values until the final store, so only the 32 partials need SLM.
+
+    sycl::local_accessor<float, 1> partial(sycl::range<1>(32), h);
+    sycl::range<3>                 r(1, 1, 1024);
+    h.parallel_for(sycl::nd_range<3>(r, r), [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(32)]] {
+        const int     tid   = it.get_local_id(2);
+        constexpr int count = (6656 + 1023) / 1024;
+        float         v[count];
+        float         sum = 0;
+#pragma unroll
+        for (int j = 0; j < count; ++j) {
+            const int col = tid + j * 1024;
+            if (col < 6656) {
+                v[j] = x[col];
+                sum += v[j] * v[j];
+            }
+        }
+        const auto sg = it.get_sub_group();
+        sum           = warp_reduce_sum(sum, it);
+        if (sg.leader()) {
+            partial[sg.get_group_linear_id()] = sum;
+        }
+        sycl::group_barrier(it.get_group(), sycl::memory_scope::work_group);
+        sum               = warp_reduce_sum(partial[sg.get_local_linear_id()], it);
+        const float scale = sycl::rsqrt(sum / ncols + eps);
+#pragma unroll
+        for (int j = 0; j < count; ++j) {
+            const int col = tid + j * 1024;
+            if (col < 6656) {
+                if constexpr (Add) {
+                    dst[col] = scale * v[j] * mul[col] + add[col];
+                } else {
+                    dst[col] = scale * v[j] * mul[col];
+                }
+            }
+        }
+    });
+}
+
 // Fused RMS norm + multiply SYCL host function
 static void rms_norm_mul_f32_sycl(const float * x,
                                   const float * mul,
@@ -1137,6 +1195,10 @@ static void rms_norm_mul_f32_sycl(const float * x,
         const sycl::range<3> block_dims(1, 1, work_group_size);
         evt = ggml_sycl_profile_submit(*stream, rms_norm_mul_label, [&](sycl::queue &) {
             return stream->submit([&](sycl::handler & cgh) {
+                if (rms_norm_register_row(*stream, global_dims, ncols, mul_ncols, work_group_size)) {
+                    rms_norm_mul_registers<false>(cgh, x, mul, nullptr, dst, eps, ncols);
+                    return;
+                }
                 sycl::local_accessor<float, 1> s_sum_acc(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
                 sycl::local_accessor<float, 1> s_x_acc(sycl::range<1>(ncols), cgh);  // Cache for input row
                 cgh.parallel_for(sycl::nd_range<3>(global_dims * block_dims, block_dims),
@@ -1246,6 +1308,11 @@ static void rms_norm_mul_add_f32_sycl(const float * x,
         const sycl::range<3> block_dims(1, 1, work_group_size);
         ggml_sycl_profile_submit(*stream, rms_norm_mul_add_label, [&](sycl::queue &) {
             return stream->submit([&](sycl::handler & cgh) {
+                if (add_ncols == ncols &&
+                    rms_norm_register_row(*stream, global_dims, ncols, mul_ncols, work_group_size)) {
+                    rms_norm_mul_registers<true>(cgh, x, mul, add, dst, eps, ncols);
+                    return;
+                }
                 sycl::local_accessor<float, 1> s_sum_acc(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
                 sycl::local_accessor<float, 1> s_x_acc(sycl::range<1>(ncols), cgh);  // Cache for input row
                 cgh.parallel_for(sycl::nd_range<3>(global_dims * block_dims, block_dims),

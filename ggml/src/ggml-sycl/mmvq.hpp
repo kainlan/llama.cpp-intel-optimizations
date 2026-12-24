@@ -30,6 +30,30 @@ inline bool mmvq_q1_nvfp4_aos_id_batch_shape_valid(int total_batches, int n_ids,
 
 #if !defined(GGML_SYCL_MMVQ_VALIDATION_STANDALONE)
 
+// Optional companion in the same Q8_1 scratch slot, one record per K256.
+// Each plane is contiguous for the 16 lanes consuming a block. Indices 0..3
+// hold the packed activation words, 4..5 the half scale and signed lane sum.
+struct ggml_sycl_q4_rhs {
+    uint32_t plane[6][16];
+};
+
+#    ifdef GGML_SYCL_GRAPH
+struct ggml_sycl_q4_projection {
+    const block_q4_K * weight;
+    float *            dst;
+    int                rows;
+};
+
+bool ggml_sycl_q4_g31(const sycl::queue & queue);
+
+void ggml_sycl_mmvq_q4_projections(sycl::queue &                   queue,
+                                   const block_q8_1 *              activation,
+                                   int                             blocks,
+                                   const ggml_sycl_q4_projection * projections,
+                                   int                             count,
+                                   const ggml_sycl_q4_rhs *        rhs = nullptr);
+#    endif
+
 void ggml_sycl_op_mul_mat_vec_q(ggml_backend_sycl_context & ctx,
                                 const ggml_tensor *         src0,
                                 const ggml_tensor *         src1,

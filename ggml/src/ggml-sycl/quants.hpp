@@ -14,11 +14,13 @@
 #ifndef GGML_SYCL_QUANTS_HPP
 #define GGML_SYCL_QUANTS_HPP
 
-#include <cstddef>
-#include <utility>
-
 #include "ggml-common.h"
 #include "ggml.h"
+#include "q8-scale-plane.hpp"
+
+#include <cstddef>
+#include <type_traits>
+#include <utility>
 
 namespace ggml_sycl_reordered {
 
@@ -272,7 +274,9 @@ template <ggml_type type> inline float iq4_group_scale(const uint8_t * tail, con
 }
 
 // Q8_0: 32 int8 quants (32 bytes) + fp16 scale (2 bytes) = 34 bytes per block
-// Reordered: [qs0..qsN] [d0..dN] - all quants contiguous, then all scales
+// Reordered: all quants contiguous in block order, then the scale plane of q8-scale-plane.hpp, which is NOT in
+// block order: it is stored [blocks_per_row][nrows]. So this type has no get_d_offset(nrows, ncols,
+// block_index); a reader names the row and the block within it.
 template <> struct block_q_t<GGML_TYPE_Q8_0> {
     struct traits {
         static constexpr uint32_t qk       = QK8_0;
@@ -286,18 +290,20 @@ template <> struct block_q_t<GGML_TYPE_Q8_0> {
         return { block_index * QK8_0, 0 };
     }
 
-    // Scale offset: after all quants
-    static constexpr std::pair<int, int> get_d_offset(int nrows, int ncols, const int block_index) {
-        // Q8_0: 32 int8 quants = 32 bytes per block
-        // Memory layout: [qs: nblocks * 32 bytes][d: nblocks * 2 bytes]
-        auto nblocks = (nrows * (ncols / traits::qk));  // nrows * (ncols / 32)
-        auto total_qs_bytes = nblocks * traits::qk;  // nblocks * 32
-        auto d_offset = total_qs_bytes + block_index * sizeof(ggml_half);
-        return { d_offset, 0 };
+    // Scale offset of block kb of row `row` in a one-matrix buffer of nrows rows: after all quants.
+    static constexpr std::pair<int, int> get_d_offset_kbn(int nrows, int ncols, int row, int kb) {
+        const int blocks_per_row = ncols / (int) traits::qk;
+        return { (int) ggml_sycl_q8_0_soa_scale_plane_offset_bytes(nrows, blocks_per_row) +
+                     (int) ggml_sycl_q8_0_soa_scale_kbn_index(row, kb, nrows) * (int) sizeof(ggml_half),
+                 0 };
     }
 
     static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; }
 };
+
+// q8-scale-plane.hpp is ggml-free; tie its constants to the Q8_0 definitions.
+static_assert(GGML_SYCL_Q8_SCALE_PLANE_QK == QK8_0, "q8-scale-plane.hpp block width must equal QK8_0");
+static_assert(sizeof(ggml_half) == sizeof(uint16_t), "q8-scale-plane.hpp scale width must equal ggml_half");
 
 // MXFP4: 32 4-bit elements packed in 16 bytes + 1 byte E8M0 exponent = 17 bytes per block
 // Reordered: [qs0..qsN] [scale0..scaleN] - all quants contiguous, then all scales
@@ -321,6 +327,17 @@ template <> struct block_q_t<GGML_TYPE_MXFP4> {
 
     static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; }
 };
+
+// Scale offset of block kb of row `row` (both counted over the whole buffer of nrows rows) for a kernel that
+// serves several reordered types: Q8_0 keeps a [blocks_per_row][nrows] plane, every other type keeps its
+// per-block records in block order.
+template <typename block_type> constexpr std::pair<int, int> soa_d_offset(int nrows, int ncols, int row, int kb) {
+    if constexpr (std::is_same_v<block_type, block_q_t<GGML_TYPE_Q8_0>>) {
+        return block_type::get_d_offset_kbn(nrows, ncols, row, kb);
+    } else {
+        return block_type::get_d_offset(nrows, ncols, row * (ncols / (int) block_type::traits::qk) + kb);
+    }
+}
 
 }  // namespace ggml_sycl_reordered
 

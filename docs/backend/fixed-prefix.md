@@ -198,6 +198,32 @@ Archived SHA-256 values from `tp42-ra16/logs/grouped.{run,hashes}`:
 
 These historical hashes are not a complete sidecar or a new reference run.
 
+## Qwen4 transfer and resident projection diagnostics
+
+For a predeclared **plain** B70 Qwen4 Q8_0 diagnostic, set `GGML_SYCL_MOE_IDS_COPY_TRACE=5`
+and `GGML_SYCL_MEMCPY_SITE_CENSUS=1` before startup. Keep the entire stderr stream, including
+warmup, worker records and the final cumulative site table. This is high-volume instrumentation,
+not a throughput arm. Do not repeat a load to collect a missing artifact.
+
+```sh
+python3 scripts/parse-sycl-sched-census.py RUN.stderr --transfers OUT/manifest.json --placement baseline > transfer.json
+python3 scripts/parse-sycl-profile-ledger.py --fixed-prefix --resident-soa --ids-log RUN.stderr OUT/manifest.json RAW.json
+```
+
+In the first command, use `baseline` only to establish the control. For a matched candidate,
+pass the control's `placement` digest instead. This checks observed split and request placement,
+not the underlying expert or KV allocation plan; retain the separate A0 evidence. The ledger
+assumes 40 layers and eight int32 IDs per token. A copy of a view counts only when backed by a
+resolved leg. A reused snapshot is not another DMA. A worker's `ready_upper_ns` includes all job
+inputs. Host waits are interval unions, not device time. Outside-split waits and unmatched bytes
+are separate; no observed copy waits in a graph means insufficient evidence, not zero cost.
+
+The second command also requires raw kernel profile JSON with profiling timestamps from that
+invocation. It brackets resident prompt projections from one gate refresh end to the next.
+`coverage_status` describes observed, explicitly tagged batched SOA launches only. Reject
+`unknown` for scoring. The oneDNN completion event need not cover the GEMM itself:
+`gemm_service_ns` stays null. Neither unattributed time nor a shorter host submission proves a win.
+
 ## Capture format
 
 `manifest.json` v1 contains the settings, exact prompt, EOG set, target and greedy IDs.

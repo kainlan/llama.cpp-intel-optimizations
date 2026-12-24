@@ -761,13 +761,25 @@ template <typename block_q_t> struct fg_soa {
     static constexpr bool supported = false;
 };
 
+// true when the SoA scale plane is stored [bpr][rows of the matrix] and the stage takes (row, block) apart
+template <typename block_q_t> inline constexpr bool fg_soa_kbn_scale_plane             = false;
+template <> inline constexpr bool                   fg_soa_kbn_scale_plane<block_q8_0> = true;
+
 template <> struct fg_soa<block_q8_0> {
     static constexpr bool supported = true;
-    // [qs][d]
+
+    // [qs][d]; x is one matrix of plane_rows rows (the whole weight, or one expert slice). The d plane is
+    // [bpr][plane_rows], not block order, so there is no stage(): the row and the block of the row come apart.
     template <typename E>
-    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib, const int,
-                                      typename E::pair * a) {
-        const float d = (float) ((const sycl::half *) (x + nblocks * QK8_0))[ib];
+    static __dpct_inline__ void stage_kbn(const uint8_t *    x,
+                                          const size_t       nblocks,
+                                          const size_t       row,
+                                          const size_t       kb_blk,
+                                          const size_t       bpr,
+                                          const size_t       plane_rows,
+                                          typename E::pair * a) {
+        const size_t ib = row * bpr + kb_blk;
+        const float  d  = (float) ((const sycl::half *) (x + nblocks * QK8_0))[kb_blk * plane_rows + row];
         fg_decode_q8_0<E>((const int8_t *) x + ib * QK8_0, d, a);
     }
 };
@@ -911,13 +923,15 @@ static void fused_dequant_gemm_tile(
         const size_t          bpr     = K / fg_block_traits<block_q_t>::qk;
         const size_t          nblocks = (size_t) M * bpr;
         size_t                row_blk[S::RPL];
+        size_t                row_id[S::RPL];
         bool                  row_ok[S::RPL];
         typename EA::pair *   a[S::RPL];
 #pragma unroll
         for (int r = 0; r < S::RPL; ++r) {
             const int row = m0 + r * S::SG + lane;
             row_ok[r]  = row < M;
-            row_blk[r] = (size_t) (row_ok[r] ? row : 0) * bpr;
+            row_id[r]     = (size_t) (row_ok[r] ? row : 0);
+            row_blk[r]    = row_id[r] * bpr;
             a[r]       = (typename EA::pair *) &tile_a[a_base + (r * S::SG + lane) * FG_BK];
         }
 
@@ -931,7 +945,10 @@ static void fused_dequant_gemm_tile(
 #pragma unroll
             for (int r = 0; r < S::RPL; ++r) {
                 if (row_ok[r]) {
-                    if constexpr (reordered) {
+                    if constexpr (reordered && fg_soa_kbn_scale_plane<block_q_t>) {
+                        fg_soa<block_q_t>::template stage_kbn<EA>((const uint8_t *) x, nblocks, row_id[r], kb / KPB,
+                                                                  bpr, (size_t) M, a[r]);
+                    } else if constexpr (reordered) {
                         fg_soa<block_q_t>::template stage<EA>((const uint8_t *) x, nblocks, row_blk[r] + kb / KPB, kb,
                                                               a[r]);
                     } else {

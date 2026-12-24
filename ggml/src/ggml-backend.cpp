@@ -2020,12 +2020,16 @@ struct ggml_backend_sched {
 
 // Level 3 joins scheduler and SYCL records offline by submitting thread, backend and enclosing steady-clock
 // interval. No tensor pointers retained across calls, and no backend ABI or callbacks for tracing.
-static bool ggml_backend_trace_edges() {
-    static const bool enabled = [] {
+static int ggml_backend_trace_level() {
+    static const int level = [] {
         const char * env = getenv("GGML_SYCL_MOE_IDS_COPY_TRACE");
-        return env && atoi(env) >= 3;
+        return env ? atoi(env) : 0;
     }();
-    return enabled;
+    return level;
+}
+
+static bool ggml_backend_trace_edges() {
+    return ggml_backend_trace_level() >= 3;
 }
 
 static long long ggml_backend_trace_ns() {
@@ -2047,6 +2051,33 @@ static const char * ggml_backend_trace_name(const ggml_tensor * tensor, char (&n
     return name;
 }
 
+// A copy's source may be older than the last graph on this queue. Leaves have no producer split.
+static int ggml_backend_trace_producer(ggml_backend_sched_t sched, int split_id, const ggml_tensor * input) {
+    for (int i = split_id - 1; i >= 0; --i) {
+        const auto & graph = sched->splits[i].graph;
+        if (graph.n_nodes &&
+            std::find(graph.nodes, graph.nodes + graph.n_nodes, input) != graph.nodes + graph.n_nodes) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// The scheduler rewrites src[] to point at the copy. Find its first computed reader, not just node zero.
+static const ggml_tensor * ggml_backend_trace_consumer(const ggml_backend_sched_split * split,
+                                                       const ggml_tensor *              copy) {
+    for (int i = 0; split && i < split->graph.n_nodes; ++i) {
+        const ggml_tensor * node = split->graph.nodes[i];
+        if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            continue;
+        }
+        if (!copy || std::find(node->src, node->src + GGML_MAX_SRC, copy) != node->src + GGML_MAX_SRC) {
+            return node;
+        }
+    }
+    return nullptr;
+}
+
 static void ggml_backend_trace_edge(ggml_backend_t                   backend,
                                     const char *                     site,
                                     ggml_backend_sched_t             sched,
@@ -2055,28 +2086,9 @@ static void ggml_backend_trace_edge(ggml_backend_t                   backend,
                                     const ggml_tensor *              copy,
                                     long long                        begin,
                                     long long                        end) {
-    // A copy's source may be older than the last graph on this queue. Leaves have no producer split.
-    const int split_id     = split ? (int) (split - sched->splits) : -1;
-    int       source_split = -1;
-    for (int i = split_id - 1; copy && i >= 0; --i) {
-        const auto & graph = sched->splits[i].graph;
-        if (graph.n_nodes &&
-            std::find(graph.nodes, graph.nodes + graph.n_nodes, input) != graph.nodes + graph.n_nodes) {
-            source_split = i;
-            break;
-        }
-    }
-    // The scheduler rewrites src[] to point at the copy. Find its first computed reader, not just node zero.
-    const ggml_tensor * consumer = nullptr;
-    for (int i = 0; split && !consumer && i < split->graph.n_nodes; ++i) {
-        const ggml_tensor * node = split->graph.nodes[i];
-        if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
-            continue;
-        }
-        if (!copy || std::find(node->src, node->src + GGML_MAX_SRC, copy) != node->src + GGML_MAX_SRC) {
-            consumer = node;
-        }
-    }
+    const int           split_id     = split ? (int) (split - sched->splits) : -1;
+    const int           source_split = copy ? ggml_backend_trace_producer(sched, split_id, input) : -1;
+    const ggml_tensor * consumer     = ggml_backend_trace_consumer(split, copy);
     // Same backing buffer is a reuse clue, not a proof of overlapping byte ranges or of last use.
     const char * alias = "unknown";
     if (input && copy && input->buffer && copy->buffer) {
@@ -3092,8 +3104,14 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
     return true;
 }
 
-// returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
-static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
+struct ggml_backend_sched_copy_result {
+    bool         host_read_pending;  // synchronize the split backend before reusing the host memory
+    const char * mode;               // scheduler decision, not evidence of a transfer
+};
+
+static ggml_backend_sched_copy_result ggml_backend_sched_copy_input(ggml_backend_sched_t       sched,
+                                                                    ggml_backend_sched_split * split,
+                                                                    int                        input_id) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     struct ggml_tensor * input = split->inputs[input_id].tensor;
@@ -3105,7 +3123,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         for (int i = 0; i < sched->n_prefetched; i++) {
             if (sched->prefetched[i] == input) {
                 ggml_backend_event_synchronize(sched->prefetch_events[sched->prefetch_backend_id]);
-                return false;
+                return { false, "prefetch" };
             }
         }
     }
@@ -3120,7 +3138,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             // Multiple host reads can share the one lifetime fence below.
             ggml_backend_trace_edge(split_backend, "host_input", sched, split, input, input_cpy, 0, ggml_backend_trace_ns());
         }
-        return true;
+        return { true, "host_input" };
     }
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
@@ -3131,7 +3149,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             ggml_backend_sync_at(split_backend, "user_input", sched, split, input, input_cpy);
         }
         ggml_backend_tensor_copy(input, input_cpy);
-        return false;
+        return { false, "user" };
     }
 
     // wait for the split backend to finish using the input before overwriting it
@@ -3143,7 +3161,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
-        return false;
+        return { false, "callback" };
     }
 
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
@@ -3156,8 +3174,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             ggml_backend_sync_at(split_backend, "copy_dst", sched, split, input, input_cpy);
         }
         ggml_backend_tensor_copy(input, input_cpy);
+        return { false, "sync" };
     }
-    return false;
+    return { false, "async" };
 }
 
 // the inputs of the next split that are computed on the backend of this split before it, and copied to host memory,
@@ -3221,16 +3240,67 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+struct ggml_backend_input_trace {
+    const char * mode;
+    long long    begin;
+    long long    end;
+};
+
+static void ggml_backend_trace_split(ggml_backend_sched_t             sched,
+                                     int                              split_id,
+                                     unsigned long long               generation,
+                                     const ggml_backend_input_trace * inputs,
+                                     long long                        begin,
+                                     long long                        compute,
+                                     long long                        end) {
+    const auto & split  = sched->splits[split_id];
+    const size_t thread = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    for (int i = 0; i < split.n_inputs; ++i) {
+        ggml_tensor *       input    = split.inputs[i].tensor;
+        ggml_backend_t      owner    = ggml_backend_sched_get_tensor_backend(sched, input);
+        const ggml_tensor * copy     = ggml_backend_sched_split_input_copy(sched, &split, i);
+        const ggml_tensor * consumer = ggml_backend_trace_consumer(&split, copy);
+        char                src[GGML_MAX_NAME];
+        char                dst[GGML_MAX_NAME];
+        GGML_LOG_WARN(
+            "[Q4R-INPUT] thread=%zu generation=%llu split=%d index=%d producer=%d "
+            "tensor=%s owner=%s consumer=%s bytes=%zu view=%d mode=%s begin_ns=%lld end_ns=%lld\n",
+            thread, generation, split_id, i, ggml_backend_trace_producer(sched, split_id, input),
+            ggml_backend_trace_name(input, src), owner ? ggml_backend_name(owner) : "-",
+            ggml_backend_trace_name(consumer, dst), ggml_nbytes(input), input->view_src != nullptr, inputs[i].mode,
+            inputs[i].begin, inputs[i].end);
+    }
+    GGML_LOG_WARN(
+        "[Q4R-SPLIT] thread=%zu generation=%llu split=%d total=%d backend=%s inputs=%d "
+        "begin_ns=%lld compute_ns=%lld end_ns=%lld\n",
+        thread, generation, split_id, sched->n_splits, ggml_backend_name(sched->backends[split.backend_id]),
+        split.n_inputs, begin, compute, end);
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
+    // Callback evaluation can submit multiple partial graphs, not a single split interval.
+    static std::atomic<unsigned long long> next_generation{ 1 };
+
+    const bool trace      = ggml_backend_trace_level() >= 5 && !sched->callback_eval;
+    const auto generation = trace ? next_generation.fetch_add(1, std::memory_order_relaxed) : 0;
+
+    std::vector<ggml_backend_input_trace> inputs;
     int prev_backend_id = -1;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+
+        if (trace) {
+            inputs.resize(split->n_inputs);
+        }
+        const long long split_begin = trace ? ggml_backend_trace_ns() : 0;
+        long long       compute_ns  = 0;
+        long long       split_end   = 0;
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -3244,11 +3314,22 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+        auto copy_input = [&](int input_id) {
+            const long long                begin  = trace ? ggml_backend_trace_ns() : 0;
+            ggml_backend_sched_copy_result result = { false, "alias" };
+            if (ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
+                result = ggml_backend_sched_copy_input(sched, split, input_id);
+            }
+            if (trace) {
+                inputs[input_id] = { result.mode, begin, ggml_backend_trace_ns() };
+            }
+            return result.host_read_pending;
+        };
         bool host_read_pending = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
-            if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
+            if (!ggml_backend_sched_is_host_weight(input)) {
+                host_read_pending |= copy_input(input_id);
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
@@ -3260,16 +3341,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         ggml_backend_sched_prefetch_inputs(sched, split_id);
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
-            if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
-                ggml_backend_sched_copy_input(sched, split, input_id);
+            if (ggml_backend_sched_is_host_weight(input)) {
+                copy_input(input_id);
             }
         }
 
         if (!sched->callback_eval) {
+            compute_ns          = trace ? ggml_backend_trace_ns() : 0;
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
+            split_end = trace ? ggml_backend_trace_ns() : 0;
         } else {
             // similar to ggml_backend_compare_graph_backend
             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
@@ -3318,6 +3401,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
 
+        // Format rows outside the measured interval, after the existing event record.
+        if (trace) {
+            ggml_backend_trace_split(sched, split_id, generation, inputs.data(), split_begin, compute_ns, split_end);
+        }
         prev_backend_id = split_backend_id;
     }
 

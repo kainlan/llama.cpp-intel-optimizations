@@ -62,9 +62,11 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
@@ -6300,8 +6302,10 @@ static std::shared_ptr<const zero_alloc_snapshot> zero_alloc_capture(int device,
             }
         }
         return result;
-    } catch (...) {
-        return {};  // A failed diagnostic must not bypass the check, including mode 2's abort.
+    } catch (const std::bad_alloc &) {
+        return {};  // Losing the snapshot must not bypass the check, including mode 2's abort.
+    } catch (const std::system_error &) {
+        return {};  // A cache, registry or scratch lock failed.
     }
 }
 
@@ -22268,11 +22272,12 @@ static bool unified_free_record(runtime_alloc_record & rec) {
                 // rec.queue may dangle by now; only the keepalive copy is safe.
                 for (const auto & seg : rec.owned_segments) {
                     if (rec.queue_keepalive.has_value() && seg.ptr != nullptr) {
-                        sycl::free(seg.ptr, *rec.queue_keepalive);
+                        alloc_registry::instance().release_registered(
+                            seg.ptr, [&] { sycl::free(seg.ptr, *rec.queue_keepalive); });
                     } else if (seg.ptr != nullptr && rec.handle.device >= 0 &&
                                rec.handle.device < GGML_SYCL_MAX_DEVICES) {
                         auto & q = ggml_sycl_get_device(rec.handle.device).default_queue();
-                        sycl::free(seg.ptr, q);
+                        alloc_registry::instance().release_registered(seg.ptr, [&] { sycl::free(seg.ptr, q); });
                     }
                 }
             }
@@ -22283,7 +22288,7 @@ static bool unified_free_record(runtime_alloc_record & rec) {
         // The alloc_registry tracks these as HOST_MALLOC.  Using sycl::free on them
         // would crash, so use ::free instead. Only HOST_MALLOC reaches ::free: a
         // HOST_OWNED_ELSEWHERE registration is never freed here.
-        const auto * reg_info = ggml_sycl::alloc_registry::instance().lookup(rec.handle.ptr);
+        const auto reg_info = ggml_sycl::alloc_registry::instance().lookup_copy(rec.handle.ptr);
         if (reg_info && reg_info->type == ggml_sycl::alloc_type::HOST_MALLOC) {
             ggml_sycl::alloc_registry::instance().unregister_alloc(rec.handle.ptr);
 #if defined(GGML_SYCL_PRIVATE_TESTING)
@@ -22305,13 +22310,14 @@ static bool unified_free_record(runtime_alloc_record & rec) {
 #if defined(GGML_SYCL_PRIVATE_TESTING)
             g_test_free_branch_sycl_free.fetch_add(1, std::memory_order_acq_rel);
 #endif
-            sycl::free(rec.handle.ptr, *rec.queue_keepalive);
+            alloc_registry::instance().release_registered(rec.handle.ptr,
+                                                          [&] { sycl::free(rec.handle.ptr, *rec.queue_keepalive); });
         } else if (rec.handle.ptr != nullptr && rec.handle.device >= 0 && rec.handle.device < GGML_SYCL_MAX_DEVICES) {
 #if defined(GGML_SYCL_PRIVATE_TESTING)
             g_test_free_branch_sycl_free.fetch_add(1, std::memory_order_acq_rel);
 #endif
             auto & q = ggml_sycl_get_device(rec.handle.device).default_queue();
-            sycl::free(rec.handle.ptr, q);
+            alloc_registry::instance().release_registered(rec.handle.ptr, [&] { sycl::free(rec.handle.ptr, q); });
         }
     } catch (const sycl::exception & e) {
         GGML_LOG_ERROR("[UNIFIED-ALLOC] free failed ptr=%p size=%zu dev=%d tier=%s: %s\n", rec.handle.ptr,
@@ -22328,6 +22334,25 @@ static bool unified_free_record(runtime_alloc_record & rec) {
     }
     return ok;
 }
+
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+bool unified_cache_test_free_raw_record(void *                      ptr,
+                                        size_t                      size,
+                                        const sycl::queue &         queue,
+                                        const std::vector<void *> & segments) {
+    runtime_alloc_record rec{};
+    rec.handle.ptr      = ptr;
+    rec.handle.size     = size;
+    rec.handle.tier     = alloc_tier::DEVICE_VRAM;
+    rec.queue_keepalive = queue;
+    for (void * segment : segments) {
+        buffer_segment seg{};
+        seg.ptr = segment;
+        rec.owned_segments.push_back(seg);
+    }
+    return unified_free_record(rec);
+}
+#endif
 
 [[maybe_unused]] static void runtime_reset_reclaimed_note_locked(const runtime_alloc_record & rec) {
     if (rec.handle.alloc_id == 0) {
@@ -27631,8 +27656,7 @@ bool unified_cache_raw_free_device(void * ptr, const sycl::queue & queue) {
         return true;
     }
     try {
-        sycl::free(ptr, queue);
-        alloc_registry::instance().unregister_alloc(ptr);
+        alloc_registry::instance().release_registered(ptr, [&] { sycl::free(ptr, queue); });
         return true;
     } catch (...) {
         return false;
@@ -33869,7 +33893,14 @@ bool unified_cache::arena_destroy() {
             GGML_LOG_ERROR("[VRAM-ARENA] deterministic test free failure for chunk %p\n", c.ptr);
         } else {
             try {
-                sycl::free(c.ptr, arena_queue_->get_context());
+                alloc_registry::instance().release_registered(c.ptr, [&] {
+                    if (alloc_registry::instance().lookup(c.ptr) != nullptr) {
+                        GGML_LOG_ERROR(
+                            "[VRAM-ARENA] arena chunk remained registered after unregister: chunk %zu, device %d\n", ci,
+                            dev_id);
+                    }
+                    sycl::free(c.ptr, arena_queue_->get_context());
+                });
                 freed = true;
             } catch (const sycl::exception & e) {
                 GGML_LOG_ERROR("[VRAM-ARENA] free of chunk %p (%.1f MB) failed: %s\n", c.ptr,
@@ -33890,11 +33921,6 @@ bool unified_cache::arena_destroy() {
             continue;
         }
         // The chunk is freed, so a broken invariant below is reported, not aborted on: the teardown goes on.
-        alloc_registry::instance().unregister_alloc(c.ptr);
-        if (alloc_registry::instance().lookup(c.ptr) != nullptr) {
-            GGML_LOG_ERROR("[VRAM-ARENA] arena chunk remained registered after unregister: chunk %zu, device %d\n", ci,
-                           dev_id);
-        }
         const size_t live_before = g_live_arena_chunks.fetch_sub(1, std::memory_order_acq_rel);
         if (live_before == 0) {
             GGML_LOG_ERROR("[VRAM-ARENA] the live arena chunk count underflowed freeing chunk %zu on device %d\n", ci,
@@ -35611,17 +35637,14 @@ static ggml_layout_mode planner_demote_coalesced_if_misaligned(ggml_layout_mode 
 // strstr(name, "token_embd") substring, so it also covers gemma3n/gemma4's
 // "per_layer_token_embd.weight", a much larger GET_ROWS-only table.
 //
-// Defensive, NOT load-bearing for EMBEDDING/OUTPUT_WEIGHT today: dense
-// non-layer weights never reach planner_default_device_layout(). The
-// tensor_info overload is only called under `n_experts > 0 && usage ==
-// MOE_EXPERT_WEIGHT`; of the entry overload's callers, two skip
-// `expert_id < 0` and p4_extract_layer_id() returns -1 for any name without
-// "blk.", which is both token_embd.weight and per_layer_token_embd -- so
-// EMBEDDING/OUTPUT_WEIGHT entries take the hard-coded `entry.layout =
-// GGML_LAYOUT_AOS` dense path instead, which charges AOS bytes == SOA bytes,
-// so nothing drifts against the runtime's SOA choice for the head.
+// Load-bearing for EMBEDDING/OUTPUT_WEIGHT since llama.cpp-ipk5:
+// unified_cache_adapt_zone_inventory asks the tensor_info overload for every
+// dense Q8_0 weight, the head and a tied embedding included, to decide whether
+// an f16 weight copy is planned. The dense placement ENTRY still takes the
+// hard-coded `entry.layout = GGML_LAYOUT_AOS`, which charges the same bytes as
+// SOA.
 //
-// llama.cpp-pktr: this IS load-bearing for ATTENTION_WEIGHT/FFN_WEIGHT, in
+// llama.cpp-pktr: this is also load-bearing for ATTENTION_WEIGHT/FFN_WEIGHT, in
 // MULTI-DEVICE planning specifically -- the entry overload's dense
 // re-placement caller (add_no_p2p_candidate_dense_alternates) reaches that
 // overload for per-layer dense weights (`entry.layer_id >= 0`), but only
@@ -37647,9 +37670,11 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
                 desc.mmq_src1_bytes_per_token = bytes_per_token;
             }
         }
-        // llama.cpp-479i: f16 bytes the f16 dequant arm materializes for a dense weight. Q8_0 is planned
-        // UNCONDITIONALLY: ONEDNN_SOA / ONEDNN_COALESCED are the route for its materialized layouts and are selected
-        // whatever GGML_SYCL_ONEDNN_PP says, so they were the consumer observed minting per-op copies. Q4_0 and MXFP4
+        // llama.cpp-479i: f16 bytes the f16 dequant arm materializes for a dense weight. Q8_0 is planned whatever
+        // GGML_SYCL_ONEDNN_PP says: ONEDNN_SOA / ONEDNN_COALESCED are the route for its materialized layouts and are
+        // selected regardless, so they were the consumer observed minting per-op copies. Its activations are always
+        // planned; its weight copy only when the WoQ int8 arm does not serve it (llama.cpp-ipk5,
+        // ggml_sycl_q8_0_woq_decline), as that arm reads the stored int8 plane. Q4_0 and MXFP4
         // are planned CONDITIONALLY, in the next block (llama.cpp-8ony), as is a quantized type no MMQ, coalesced or
         // unified kernel serves, the IQ family (llama.cpp-gldu): at PP batch the router has no kernel for it but this
         // arm, so for it the arm is the planned route and not a fallback. So are the MMQ types the router moves to the
@@ -37663,7 +37688,17 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
             if (zone_dequant_f16_weight_bytes(item.ne[0], item.ne[1] > 0 ? item.ne[1] : 1, &weight_bytes) &&
                 zone_dequant_f16_src1_bytes_per_token(item.ne[0], item.ne[2] > 0 ? item.ne[2] : 1,
                                                       item.ne[3] > 0 ? item.ne[3] : 1, &src1_bytes)) {
-                desc.dequant_f16_weight_bytes         = weight_bytes;
+                // The oneDNN WoQ int8 arm binds the stored int8 plane, so a weight it serves gets no f16 weight copy.
+                // Under an override that asks for another layout the weight may not be loaded SOA: plan the copy.
+                layout_mode override_layout = GGML_LAYOUT_AOS;
+                const bool  override_other =
+                    ggml_sycl_layout_override_active(override_layout) && override_layout != GGML_LAYOUT_SOA;
+                const bool planned_soa =
+                    ggml_sycl_reorder_enabled() && !override_other &&
+                    planner_default_device_layout(item, infer_tensor_usage(item.name.c_str()), -1) == GGML_LAYOUT_SOA;
+                if (ggml_sycl_q8_0_woq_decline(item.name.c_str(), item.ne, planned_soa) != nullptr) {
+                    desc.dequant_f16_weight_bytes = weight_bytes;
+                }
                 desc.dequant_f16_src1_bytes_per_token = src1_bytes;
             }
         }

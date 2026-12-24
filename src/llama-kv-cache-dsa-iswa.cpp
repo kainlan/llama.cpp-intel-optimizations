@@ -1,6 +1,7 @@
 #include "llama-kv-cache-dsa-iswa.h"
 
 #include "llama-impl.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-batch.h"
 #include "llama-model.h"
 
@@ -48,9 +49,7 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
 
     const uint32_t size_dsa = kv_size;
 
-    // note: the SWA cache is always padded to 256 for performance
-    //       https://github.com/ggml-org/llama.cpp/issues/17037
-    uint32_t size_swa = GGML_PAD(std::min(size_dsa, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256);
+    uint32_t size_swa = llama_kv_cache_iswa_size_swa(size_dsa, hparams.n_swa, n_seq_max, unified, n_ubatch);
 
     // when using full-size SWA cache, we set the SWA cache size to be equal to the base cache size
     if (swa_full) {

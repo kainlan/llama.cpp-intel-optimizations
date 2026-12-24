@@ -86,20 +86,48 @@ class alloc_registry {
     }
 
     // Unregister an allocation by its base pointer. Thread-safe.
-    void unregister_alloc(const void * ptr) {
+    void unregister_alloc(const void * ptr) { (void) take_alloc(ptr); }
+
+    // Removes the entry whose base is `ptr` and returns it; nullopt when no entry has that base. Thread-safe.
+    std::optional<alloc_info> take_alloc(const void * ptr) {
         if (ptr == nullptr) {
-            return;
+            return std::nullopt;
         }
         uintptr_t                           addr = reinterpret_cast<uintptr_t>(ptr);
         std::unique_lock<std::shared_mutex> lock(mu_);
         auto                                it = std::lower_bound(entries_.begin(), entries_.end(), addr,
                                                                   [](const alloc_info & a, uintptr_t val) { return a.base < val; });
-        if (it != entries_.end() && it->base == addr) {
-            if (it->type == alloc_type::DEVICE && it->device_id >= 0 && it->device_id < MAX_DEVICES) {
-                device_bytes_[it->device_id].fetch_sub(it->size, std::memory_order_relaxed);
-            }
-            entries_.erase(it);
+        if (it == entries_.end() || it->base != addr) {
+            return std::nullopt;
         }
+        const alloc_info info = *it;
+        if (info.type == alloc_type::DEVICE && info.device_id >= 0 && info.device_id < MAX_DEVICES) {
+            device_bytes_[info.device_id].fetch_sub(info.size, std::memory_order_relaxed);
+        }
+        entries_.erase(it);
+        return info;
+    }
+
+    // Runs `release`, which gives the allocation at `ptr` back to the driver, with its entry removed. The entry goes
+    // first: once the memory is back, another thread can be handed the same address and register it, and a later
+    // unregister would remove that live entry. An entry left behind instead hides a later, larger allocation from
+    // lookup(), which reads only the closest base at or below an address. A `release` that throws leaves the memory
+    // allocated, so the entry comes back. No catch clause: the exception passes through untouched.
+    template <typename Release> void release_registered(const void * ptr, Release && release) {
+        struct restore_on_unwind {
+            alloc_registry &          registry;
+            const void *              ptr;
+            std::optional<alloc_info> entry;
+
+            ~restore_on_unwind() {
+                if (entry) {
+                    registry.register_alloc(ptr, entry->size, entry->device_id, entry->type);
+                }
+            }
+        } guard{ *this, ptr, take_alloc(ptr) };
+
+        release();
+        guard.entry.reset();
     }
 
     // Look up a pointer (may be interior to an allocation) and copy metadata

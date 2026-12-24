@@ -5577,7 +5577,7 @@ found by the graph-entry walk, which grows the buffer inside the RUNTIME zone or
 
 | claimant | types | when marked | router side |
 |---|---|---|---|
-| Q8_0 (`llama.cpp-479i`) | Q8_0 | always | `ONEDNN_SOA` / `ONEDNN_COALESCED`, selected whatever `GGML_SYCL_ONEDNN_PP` says |
+| Q8_0 (`llama.cpp-479i`) | Q8_0 | activations always; the weight copy unless the WoQ int8 arm serves the weight (`llama.cpp-ipk5`, below) | `ONEDNN_SOA` / `ONEDNN_COALESCED`, selected whatever `GGML_SYCL_ONEDNN_PP` says |
 | unified kernel (`llama.cpp-8ony`) | Q4_0, MXFP4 | oneDNN PP type admission | the unified kernel's oneDNN f16 route |
 | AOS claim (`llama.cpp-gldu`) | quantized types no MMQ, coalesced or unified kernel serves (the IQ family) | always | `ONEDNN_AOS`, the only PP route they have |
 | MMQ claim (`llama.cpp-h9c8`) | Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K | `GGML_SYCL_ONEDNN_PP_MMQ_TYPES` and the oneDNN PP type admission | `ggml_sycl_dense_f16_arm_serves_pp`, asked before `MMQ_AOS` and at `ONEDNN_SOA` |
@@ -5586,6 +5586,33 @@ All four exclude expert stacks (`MUL_MAT_ID` keeps its own workspace). The AOS a
 (`ggml_sycl_weight_is_output_head`): a completion runs it on one row per ubatch, so it never reaches the arm there, and
 its f16 copy would size the whole plan. The MMQ claim alone is restricted to 2-D weights, because the arm converts an
 SOA-resident weight only as a whole tensor and a 3-D dense operand is dispatched per plane on row slices.
+
+**A Q8_0 weight the WoQ int8 arm serves has no f16 copy (`llama.cpp-ipk5`).** The oneDNN WoQ arm binds the stored
+int8 plane, so only the activations of such a weight are converted to f16, and only they are planned and counted. One
+rule says which weights it serves: `ggml_sycl_q8_0_woq_decline`, which is `zone_q8_0_woq_decline` (`zone-sizing.hpp`,
+host-tested in `test-zone-sizing` Case 54) with the build and process facts filled in. It serves a 2-D weight that is
+not an expert stack, with K a multiple of 32, in the SOA layout, in a build with oneDNN and `GGML_SYCL_F16`, with
+`GGML_SYCL_Q8_ONEDNN_SOA` and `GGML_SYCL_ONEDNN_WOQ_Q8` on. Three places ask it:
+
+- the planner, with the layout it plans for the device (`planner_default_device_layout`, SOA only where reordering is
+  on and no `GGML_SYCL_LAYOUT_OVERRIDE` asks for another layout);
+- the graph-entry walk, with the layout that is loaded, and then whether oneDNN builds the primitive for the node's
+  shape (`DnnlGemmWrapper::woq_q8_0_prepare`, the cached primitive the dispatch takes next) and the context supplies
+  its scratchpad. It submits nothing, and the scratchpad is 0 B for every matmul measured on Battlemage. It asks only
+  for nodes with more than one row of activations;
+- the dispatch arm, with the SOA plane in hand.
+
+Every other Q8_0 weight keeps its full copy, planned and counted: a coalesced or AOS layout, either variable off, a
+3-D weight. A node the walk finds unserved for a weight the planner took as served is counted too, and the walk grows
+the buffer inside the RUNTIME zone or refuses the graph by name before anything is submitted. One case is left to run
+time: oneDNN throws while it executes a primitive the walk saw ready. The f16 fallback then draws the src0 buffer,
+which the walk did not size for that op; it grows inside the RUNTIME zone with a `[SCRATCH]` WARN, or aborts naming the
+plan when the zone cannot hold it or a graph is being recorded.
+
+The planner can also plan a copy that is never drawn. It knows a weight's usage from its name, and it answers AOS for a
+name it does not know; the model loader registers usage from the architecture's tensor list. The shared-expert FFN
+(`ffn_*_shexp`) is the known case: the loader registers it as FFN and loads it SOA, the planner does not know the name,
+so its f16 copy is still reserved although the walk counts nothing for it.
 
 The MMQ claim is the one whose router twin can refuse a weight the plan reserved for, so its terms are composed in one
 function, `mmq_dequant_f16_plan_claims`, which both sides call with the same head, expert, 2-D and dequant flags, and

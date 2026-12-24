@@ -443,12 +443,13 @@ def load_test_sources(root):
 
 
 REPO_PREFIX = "repo/"   # sources outside the scope that read the switch, for clause (p)'s read count only
-REPO_SKIP_DIRS = frozenset([".git", "docs", ".llm-wiki", "node_modules", "__pycache__"])
+# .codescout holds untracked scratch, nested worktrees of this repository included: a second copy of the scope is not a second read.
+REPO_SKIP_DIRS = frozenset([".git", ".codescout", "docs", ".llm-wiki", "node_modules", "__pycache__"])
 REPO_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".cu", ".cuh", ".m", ".mm", ".inl", ".cl")
 
 
 def load_repo_reads(root):
-    """Every C or C++ source under the repository, outside docs/, .llm-wiki/, build directories, the scope itself and the two
+    """Every C or C++ source under the repository, outside docs/, .llm-wiki/, .codescout/, build directories, the scope itself and the two
     tests/ directories already read, that spells the switch clause (p) counts, keyed `repo/<path>`."""
     base, scope = Path(root), (Path(root) / SCOPE_SUBDIR).resolve()
     out = {}
@@ -3228,7 +3229,7 @@ O_ROWS = (
      "decls": (("dnnl_stream", "ctx.stream_dnnl(stream)"), ("stream", "ctx.stream()")), "callee_decls": ()},
     {"term": "onednn_pp_a", "token": "acquire_onednn_pp_scratch", "file": "ggml-sycl.cpp", "func": "ggml_sycl_op_mul_mat_sycl",
      "consumers": (("to_fp16_sycl", "dst_f16", 3, "stream"),
-                   ("dequantize_row_q8_0_soa_to_fp16_rowmajor", "dst_f16", 4, "stream"),
+                   ("dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor", "dst_f16", 5, "stream"),
                    ("dequantize_row_q8_0_coalesced_to_fp16_rowmajor", "dst_f16", 4, "stream"),
                    ("row_gemm", None, 10, "stream")), "decls": (), "callee_decls": ()},
     {"term": "onednn_pp_a", "token": "acquire_onednn_pp_scratch", "file": "ggml-sycl.cpp", "func": "ggml_sycl_mul_mat",

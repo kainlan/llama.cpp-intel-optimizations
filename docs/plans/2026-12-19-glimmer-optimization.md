@@ -1,6 +1,8 @@
 # Muse Glimmer 1.5 30B: five SYCL optimization tracks
 
-**Planning only · 2026-12-19 · llama.cpp-t09w.** No experiment below has been approved or run as part of this plan. Goal: improve useful prompt and decode speed on B70 and B50 without losing output coverage, correctness, or fit. Anchors refer to `305d88e2e5`; re-resolve symbols on the execution base. **E** = [profile and prior experiments](2026-12-19-muse-glimmer-sycl.md), especially §6 (`llama.cpp-yqhs`, measurements at `e8bc4b5a6c`). **S** = `ggml/src/ggml-sycl`. PP512 = processing 512 input tokens; TG128 = generating 128 tokens.
+**Execution update · llama.cpp-2xxj.** See [results and four-cell decision](2026-12-19-muse-glimmer-sycl.md#11-integration-decision-b7km). Tests and checked Q8 conversion helpers landed. No runtime optimization cleared promotion; the full head reservation remains required. The gate templates below record the original plan, not a list of passing tests.
+
+**Original plan · 2026-12-19 · llama.cpp-t09w.** Goal: improve useful prompt and decode speed on B70 and B50 without losing output coverage, correctness, or fit. Anchors refer to `305d88e2e5`; re-resolve symbols on the execution base. **E** = [profile and prior experiments](2026-12-19-muse-glimmer-sycl.md), especially §6 (`llama.cpp-yqhs`, measurements at `e8bc4b5a6c`). **S** = `ggml/src/ggml-sycl`. PP512 = processing 512 input tokens; TG128 = generating 128 tokens.
 
 ## Recommendation and alternatives
 

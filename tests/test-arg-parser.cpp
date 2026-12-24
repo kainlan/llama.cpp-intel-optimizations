@@ -292,6 +292,40 @@ static void test(const char * executable) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.cpuparams.n_threads == 1234);
 
+    // Decode and batch placement are independent, regardless of argument order.
+    {
+        auto parse_threads = [&list_str_to_char](std::vector<std::string> args) {
+            common_params thread_params;
+            args.insert(args.begin(), { "binary_name", "-m", "model_file.gguf" });
+            assert(
+                common_params_parse(args.size(), list_str_to_char(args).data(), thread_params, LLAMA_EXAMPLE_COMMON));
+            return thread_params;
+        };
+        auto check_cpu = [](const common_cpu_params & cpu, int threads, int first_cpu, bool strict) {
+            assert(cpu.n_threads == threads);
+            assert(cpu.strict_cpu == strict);
+            assert(cpu.mask_valid);
+            for (int i = 0; i < GGML_MAX_N_THREADS; ++i) {
+                assert(cpu.cpumask[i] == (i >= first_cpu && i < first_cpu + threads));
+            }
+        };
+
+        const auto forward = parse_threads(
+            { "-t", "4", "-C", "0xf", "--cpu-strict", "0", "-tb", "16", "-Cb", "0xffff0", "--cpu-strict-batch", "1" });
+        check_cpu(forward.cpuparams, 4, 0, false);
+        check_cpu(forward.cpuparams_batch, 16, 4, true);
+
+        const auto reverse = parse_threads(
+            { "-tb", "16", "-Cb", "0xffff0", "--cpu-strict-batch", "0", "-t", "4", "-C", "0xf", "--cpu-strict", "1" });
+        check_cpu(reverse.cpuparams, 4, 0, true);
+        check_cpu(reverse.cpuparams_batch, 16, 4, false);
+
+        // With no batch controls the entire decode configuration is inherited.
+        const auto inherited = parse_threads({ "-t", "4", "-C", "0xf", "--cpu-strict", "1" });
+        check_cpu(inherited.cpuparams, 4, 0, true);
+        check_cpu(inherited.cpuparams_batch, 4, 0, true);
+    }
+
     argv = {"binary_name", "--verbose"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.verbosity > 1);

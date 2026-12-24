@@ -582,6 +582,9 @@ SITE_TABLE = [
 ] + [
     (_GS, "ggml_sycl_mul_mat_id", 9, "assign", _HC, _ES, "-", '"moe_pp_cpu_island_act"', "-", "host", "SCRATCH", "-",
      "EXPERT"),
+    # Q8 hybrid staging assigns HOST_COMPUTE once for both hybrid_x (moe_pp_cpu_island_act) and
+    # hybrid_y (moe_pp_cpu_island_out); the request takes the lambda's cohort parameter.
+    (_GS, "ggml_sycl_mul_mat_id", 10, "assign", _HC, _ES, "-", "cohort", "-", "host", "SCRATCH", "-", "EXPERT"),
     (_GS, "ggml_sycl_attn_host_staging_block_alloc", 1, "assign", _HC, "COMPUTE", "DEVICE",
      "host_staging_kind_name(kind)", "DEVICE", "host", "SCRATCH", "ggml_sycl_attn_host_staging_token", "DEVICE"),
     (_GS, "ggml_sycl_attn_host_staging_per_call", 1, "group:<intent>", _HC, "COMPUTE", "-", "tag", "-", "host",
@@ -764,10 +767,10 @@ NEW_ROWS = {
 
 # The doc's per-class counts that the tree no longer matches: (phrase in the doc, class, role, the tree's count).
 DOC_COUNT_DRIFT = [
-    ("23 `EXPERT_STAGING`", "EXPERT", _ES, 29,
-     "ggml_sycl_mul_mat_id's moe_q1_nvfp4_recipe_workspace and moe_cpu_dispatch_activation_q8 and "
-     "ggml_sycl_moe_direct_host_prepare's activation, output, activation_q8 and recipe workspace are new; "
-     "moe_stream_ring::reserve is a 30th, device tier"),
+    ("23 `EXPERT_STAGING`", "EXPERT", _ES, 30,
+     ("ggml_sycl_mul_mat_id adds moe_q1_nvfp4_recipe_workspace, moe_cpu_dispatch_activation_q8 and Q8 hybrid staging; "
+      "ggml_sycl_moe_direct_host_prepare adds activation, output, activation_q8 and recipe workspace; "
+      "moe_stream_ring::reserve is a 31st, device tier")),
 ]
 
 

@@ -715,6 +715,7 @@ enum ggml_sycl_ready_query_site {
     GGML_SYCL_READY_QUERY_SITE_CPU_DISPATCH,
     GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_BATCHED,
     GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_SMALL_GEMV,
+    GGML_SYCL_READY_QUERY_SITE_Q4_BINDING,
     GGML_SYCL_READY_QUERY_SITE_COUNT,
 };
 
@@ -755,6 +756,8 @@ inline const char * ggml_sycl_ready_query_site_name(ggml_sycl_ready_query_site s
             return "mul_mat_f32_batched";
         case GGML_SYCL_READY_QUERY_SITE_MUL_MAT_F32_SMALL_GEMV:
             return "mul_mat_f32_small_gemv";
+        case GGML_SYCL_READY_QUERY_SITE_Q4_BINDING:
+            return "q4_binding";
         case GGML_SYCL_READY_QUERY_SITE_OTHER:
         case GGML_SYCL_READY_QUERY_SITE_COUNT:
             break;
@@ -2114,7 +2117,8 @@ struct layout_policy {
             return GGML_LAYOUT_AOS;
         }
 
-        // Attention/FFN weights: COALESCED for best TG performance (tile-based warp-aligned access).
+        // Attention/FFN weights: COALESCED for best TG performance (tile-based warp-aligned access),
+        // except Q8_0, whose default is SOA (q8-dense-layout-rule.hpp).
         // Types that don't support coalesced fall through to the default path below (SOA when the type has
         // an AOS->SOA reorder, AOS otherwise).
         //
@@ -2154,22 +2158,13 @@ struct layout_policy {
             const char * env    = std::getenv("GGML_SYCL_Q8_DENSE_AOS");
             q8_dense_aos_cached = (env && std::atoi(env) != 0) ? 1 : 0;  // Default OFF (TG regression)
         }
-        // llama.cpp-nz1k (prefill L2b phase 1): GGML_SYCL_Q8_DENSE_LAYOUT=soa
-        // materializes Q8_0 dense projections (ATTENTION/FFN/OUTPUT) SOA instead
-        // of COALESCED so the opt-in oneDNN WoQ-int8 PP arm
-        // (GGML_SYCL_ONEDNN_WOQ_Q8=1, ggml-sycl.cpp ONEDNN_SOA) can consume the
-        // stored int8 qs plane directly. One layout serves every consumer
-        // (ruling 5): TG runs the existing DMMV/MMVQ q8_0_soa kernels. Default
-        // "coalesced" = the current behaviour, and the default is NOT flipped in
-        // this campaign (nz1k ruling c-c4jp) -- that decision is recorded on the
-        // task with the A/B numbers. Any value other than "soa" means coalesced.
-        // Precedence: GGML_SYCL_Q8_DENSE_AOS=1 is checked first in every block
-        // below and wins over this variable.
-        static int q8_dense_soa_cached = -1;
-        if (q8_dense_soa_cached < 0) {
-            const char * env    = std::getenv("GGML_SYCL_Q8_DENSE_LAYOUT");
-            q8_dense_soa_cached = (env && std::strcmp(env, "soa") == 0) ? 1 : 0;  // Default coalesced
-        }
+        // Q8_0 dense projections (ATTENTION/FFN/OUTPUT) are SOA at every row width
+        // unless GGML_SYCL_Q8_DENSE_LAYOUT=coalesced (q8-dense-layout-rule.hpp): the
+        // oneDNN WoQ-int8 PP arm reads the stored int8 plane, and TG runs the
+        // DMMV/MMVQ q8_0_soa kernels, so one layout serves both. This function has
+        // no row width; the opt-out's demotion of a misaligned row happens in the
+        // callers. GGML_SYCL_Q8_DENSE_AOS=1 is checked first and wins.
+        const bool q8_dense_soa = ggml_sycl_q8_dense_soa_default();
         if (usage == tensor_usage::ATTENTION_WEIGHT || usage == tensor_usage::FFN_WEIGHT) {
             if (skip_onednn_q4_0_cached && qtype == GGML_TYPE_Q4_0) {
                 return GGML_LAYOUT_SOA;
@@ -2177,7 +2172,7 @@ struct layout_policy {
             if (qtype == GGML_TYPE_Q8_0 && q8_dense_aos_cached) {
                 return GGML_LAYOUT_AOS;
             }
-            if (qtype == GGML_TYPE_Q8_0 && q8_dense_soa_cached) {
+            if (qtype == GGML_TYPE_Q8_0 && q8_dense_soa) {
                 return GGML_LAYOUT_SOA;
             }
             if (is_coalesced_supported(qtype)) {
@@ -2191,7 +2186,7 @@ struct layout_policy {
             if (qtype == GGML_TYPE_Q8_0 && q8_dense_aos_cached) {
                 return GGML_LAYOUT_AOS;
             }
-            if (qtype == GGML_TYPE_Q8_0 && q8_dense_soa_cached) {
+            if (qtype == GGML_TYPE_Q8_0 && q8_dense_soa) {
                 return GGML_LAYOUT_SOA;
             }
             if (qtype == GGML_TYPE_Q8_0 && is_coalesced_supported(qtype)) {
@@ -2959,6 +2954,13 @@ bool   ggml_sycl_dense_woq_alternate_eligible(ggml_type type, bool is_contiguous
 // and GGML_SYCL_SKIP_ONEDNN_Q4_0). Defined next to ggml_sycl_onednn_pp_candidate, which asks the same two gates; the
 // planner calls it because it cannot see that TU's statics.
 bool   ggml_sycl_onednn_pp_type_admitted(ggml_type type);
+// Null when the oneDNN WoQ int8 arm serves a dense Q8_0 weight of this name, shape (ne[0..3]) and layout, else why not.
+// zone_q8_0_woq_decline (zone-sizing.hpp) with this build's and this process's facts filled in: the load planner, the
+// graph-entry walk and the dispatch arm ask it, so the f16 weight copy is planned, counted and drawn by one rule.
+const char * ggml_sycl_q8_0_woq_decline(const char * name, const int64_t * ne, bool layout_soa);
+// True, with the layout, when GGML_SYCL_LAYOUT_OVERRIDE (or the PRIVATE_TESTING override) names one. The loader applies
+// it where the tensor's kernel can use it, so it is one input of the layout a weight is loaded in. Read once.
+bool         ggml_sycl_layout_override_active(layout_mode & override_layout);
 // llama.cpp-h9c8: the plan-time admission of the MMQ types the f16 dequant arm serves at PP batch
 // (GGML_SYCL_ONEDNN_PP_MMQ_TYPES AND the admission above). Defined beside it; the router's helper reads the same knob.
 bool   ggml_sycl_onednn_pp_mmq_types_admitted(ggml_type type);
@@ -4953,17 +4955,18 @@ struct ggml_tensor_extra_gpu {
 
     // The order of the bytes in the tensor's own range (tensor->data). It is written only by code that writes those
     // bytes (ggml_backend_sycl_buffer_set_tensor, ggml_backend_sycl_set_tensor_async when its write went to the own
-    // range, and the in-place reorders reorder_tensor_to_soa and convert_tensor_to_coalesced); a cache-side copy in
-    // another layout never changes it. optimized_feature and layout record what a kernel last resolved, which may be
-    // such a copy. ggml_backend_sycl_buffer_get_tensor decides from this field of the root tensor's extra alone.
-    // It is not complete. These writers of the own range do not keep it right: the destination of
-    // ggml_backend_sycl_buffer_cpy_tensor (and of ggml_backend_sycl_cpy_tensor_async, which is not wired: the
-    // backend interface's cpy_tensor_async slot is NULL) and a partial ggml_backend_sycl_buffer_memset_tensor do not
-    // write it; a partial ggml_backend_sycl_buffer_set_tensor or ggml_backend_sycl_set_tensor_async records AOS for
-    // the whole range; a write through a view records on the view's own extra (tensor->extra; init_tensor gives a
-    // view in a SYCL buffer its own extra), or nowhere when the view has none, while the reader decides from the
-    // root's; tied-weight aliases share one extra and so one record.
-    // ggml_backend_sycl_get_tensor_async does not consult it and returns the stored bytes.
+    // range, a whole-tensor ggml_backend_sycl_buffer_cpy_tensor, which takes the source's, and the in-place reorders
+    // reorder_tensor_to_soa and convert_tensor_to_coalesced); a cache-side copy in another layout never changes it.
+    // optimized_feature and layout record what a kernel last resolved, which may be such a copy.
+    // ggml_backend_sycl_buffer_get_tensor decides from this field of the root tensor's extra alone. It is not
+    // complete. These writers of the own range do not keep it right: the destination of
+    // ggml_backend_sycl_cpy_tensor_async (not wired: the backend interface's cpy_tensor_async slot is NULL), of a
+    // cpy_tensor into a view, and a partial ggml_backend_sycl_buffer_memset_tensor do not write it; a partial
+    // ggml_backend_sycl_buffer_set_tensor or ggml_backend_sycl_set_tensor_async records AOS for the whole range; a
+    // write through a view records on the view's own extra (tensor->extra; init_tensor gives a view in a SYCL buffer
+    // its own extra), or nowhere when the view has none, while the reader decides from the root's; tied-weight
+    // aliases share one extra and so one record. ggml_backend_sycl_get_tensor_async does not consult it and returns
+    // the stored bytes.
     ggml_layout_mode own_data_layout = GGML_LAYOUT_AOS;
 
     tp_layer_type tp_type        = tp_layer_type::TP_NONE;  // Cached TP type (set once, avoids string compare)
@@ -5933,6 +5936,15 @@ inline bool ggml_sycl_unified_dispatch_env_enabled() {
 // Forward declaration of unified resolve (defined below).
 inline ggml_sycl::resolved_ptr ggml_sycl_resolve(const ggml_tensor * tensor, int device);
 
+// The order of the bytes in the own range (tensor->data) of a tensor: ggml_tensor_extra_gpu::own_data_layout of the
+// root's extra. The answer is for the root: part of an SOA root is no SOA plane of the view's own shape. See that
+// field's comment for the writers it does not follow.
+inline ggml_layout_mode ggml_sycl_own_range_layout(const ggml_tensor * tensor) {
+    const ggml_tensor *           root  = tensor->view_src ? tensor->view_src : tensor;
+    const ggml_tensor_extra_gpu * extra = static_cast<const ggml_tensor_extra_gpu *>(root->extra);
+    return extra ? extra->own_data_layout : GGML_LAYOUT_AOS;
+}
+
 // === Unified tensor resolution (P13) ===
 // Single entry point for ALL tensor types: weights, KV cache, activations, dst.
 // Returns resolved_ptr with pointer, layout mode, and device/host flag.
@@ -6150,10 +6162,11 @@ inline ggml_sycl::resolved_ptr ggml_sycl_resolve(const ggml_tensor * tensor, int
         }
     }
 
-    // Non-weight tensors OR weight fallback: raw data pointer
+    // Non-weight tensors OR weight fallback: raw data pointer. The tensor's own range may have been reordered in place
+    // (set_tensor on a device buffer), so report the order it is in; a pointer elsewhere is a staged AOS copy.
     result.ptr    = ggml_sycl_get_data_ptr(tensor, device);
     result.extent = result.ptr ? ggml_nbytes(tensor) : 0;
-    result.layout = GGML_LAYOUT_AOS;
+    result.layout = result.ptr && result.ptr == tensor->data ? ggml_sycl_own_range_layout(tensor) : GGML_LAYOUT_AOS;
     if (result.ptr) {
         result.on_device = (ggml_sycl_get_alloc_type(result.ptr) == sycl::usm::alloc::device);
     }
@@ -6217,7 +6230,7 @@ inline ggml_sycl::resolved_ptr ggml_sycl_resolve_no_materialize(const ggml_tenso
     const size_t tensor_extent = ggml_nbytes(tensor);
     if (resolve_extra(root, view_offset, tensor_extent)) return result;
     if (root != tensor && resolve_extra(tensor, 0, tensor_extent)) return result;
-    if (set_registered_ptr(root->data, GGML_LAYOUT_AOS, view_offset, tensor_extent)) {
+    if (set_registered_ptr(root->data, ggml_sycl_own_range_layout(root), view_offset, tensor_extent)) {
         return result;
     }
 
@@ -6862,6 +6875,25 @@ struct ggml_backend_sycl_context {
 
         slot                      sinks;
         slot                      mask;
+        // A second mask slot: a graph_compute holds up to two distinct masks (full and sliding-window attention),
+        // and each is staged once for the compute, not once per op. mask_reuse[i] names the tensor and the staged
+        // address slot i was filled with in graph_compute `mask_seq`; a tensor pointer is a key only inside that one
+        // compute, so a new compute clears them.
+        slot mask_alt;
+        struct mask_reuse_entry {
+            const ggml_tensor * tensor = nullptr;
+            const void *        dev    = nullptr;
+        };
+        mask_reuse_entry mask_reuse[2];
+        uint64_t         mask_seq = 0;
+        // The causal-tile verdicts of the same compute: whether a mask tensor read as the start-0 causal mask.
+        struct causal_verdict {
+            const ggml_tensor * tensor = nullptr;
+            bool                causal = false;
+        };
+        causal_verdict            causal_verdicts[2];
+        int                       causal_next = 0;
+        uint64_t                  causal_seq  = 0;
         slot                      rel_table;
         slot                      rel_q_pos;
         slot                      rel_kv_pos;

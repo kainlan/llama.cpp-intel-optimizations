@@ -114,6 +114,7 @@ FILES = [
     "common.hpp",
     "binbcast.cpp",  # ADD, MUL, SUB, DIV, REPEAT
     "element_wise.cpp",  # UNARY (sigmoid, silu, softplus, relu, abs, sgn, sqrt, exp, neg), CLAMP, GLU (swiglu)
+    "unary-op-kernels.hpp",  # the two launches of the UNARY table that element_wise.cpp calls
     "concat.cpp",  # CONCAT
     "cpy.cpp",  # CPY, CONT
     "dsv4-hc.cpp",  # DSV4_HC_PRE (ggml_dsv4_hc_pre_gated), DSV4_HC_POST
@@ -154,6 +155,9 @@ FILES = [
     "convert.cpp",  # also the window executor's expert dequant (to_fp16, the Q8_0 SOA dequant)
     "gemm.hpp",  # DnnlGemmWrapper, the window executor's GEMMs
     "mmvq.cpp",  # a staged ring slot is served by the plain MMVQ_COMPAT kernel
+    "sycl-q4-gate-pack.hpp",
+    "sycl-q4-heads.hpp",
+    "sycl-q4-norm-pack.hpp",
     # the window itself: the ring's plan and copies, the copy helper it calls (mem_copy_async), and the executor's
     # scratch admission
     "moe-pp-q8-dot.hpp",  # ggml-sycl.cpp calls pp_q8_dot for deferred window experts (staged_dot or Q8 hybrid)
@@ -186,6 +190,15 @@ FILES = [
     # its two submits, on transaction and submitter, are SET_ASIDE_BY_RECEIVER rows
     # (SET_ASIDE_BY_RECEIVER); its device work is submitted from mmvq.cpp
     "moe-fused-transaction.cpp",
+    # the Q4_K prompt projections: the graph walk calls ggml_sycl_q4_prompt_try (ggml-sycl.cpp, fusion site bit 9)
+    # on the default route for a Q4_K group of q4_prompt_rows_floor to 512 rows of the 6656-wide shapes it names
+    "q4-prompt.cpp",
+    # the 8-bit FFN product: the graph walk calls it from the same group unless GGML_SYCL_PP_FFN_INT8=0
+    "q4-int8-prompt.cpp",
+    # the fused post norm, residual, pre norm and half cast: the graph walk calls ggml_sycl_norm_prompt_try
+    # (ggml-sycl.cpp, fusion site bit 10) on the default route for the chain of the 6656-wide model it names, at the same
+    # row counts
+    "norm-prompt.cpp",
     # quantized_allreduce, called by ggml_sycl_mul_mat_tp_row_parallel_post (ggml-sycl.cpp), which ggml_sycl_mul_mat
     # calls on every MUL_MAT; it runs for a TP-sharded row-parallel weight, where the quantized all-reduce is on by
     # default (GGML_SYCL_QUANT_ALLREDUCE unset reads as 1). Listed by the rule that already censuses that function's
@@ -349,7 +362,14 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:concat.cpp:concat_T_sycl": (3, shortcut("CONCAT of contiguous sources, three launches")),
     "shortcut:concat.cpp:concat_T_sycl_non_cont": (1, shortcut("CONCAT of non-contiguous sources")),
     "shortcut:convert.cpp:convert_unary_nc_sycl": (1, shortcut("a non-contiguous type conversion (to_fp16_nc)")),
+    "shortcut:convert.cpp:convert_unary_sycl":
+        (1, "the Xe2 contiguous F32 to F16 activation event goes to dense_f16_record_conversion; "
+            "a second profiler wrapper would double count the dense path"),
+    "shortcut:convert.cpp:dequant_q4_k_aos_f16":
+        (1, "the Xe2 Q4_K AOS conversion returns its event to dequantize_row_q4_K_sycl for "
+            "dense_f16_record_conversion; a wrap task leaves it to avoid double counting the dense path"),
     "shortcut:convert.cpp:dequantize_block_sycl": (1, shortcut(DEQUANT)),
+    "shortcut:convert.cpp:dequantize_q8_0_soa_kbn_to_fp16_sg4": (1, shortcut(DEQUANT)),
     "shortcut:convert.cpp:dequantize_row_mxfp4_soa_to_fp16_rowmajor":
         (1, shortcut("an MXFP4 dequantize to f16; " + NO_MXFP4)),
     "shortcut:convert.cpp:dequantize_row_mxfp4_sycl": (1, shortcut("an MXFP4 dequantize to f16; " + NO_MXFP4)),
@@ -366,7 +386,9 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:convert.cpp:dequantize_row_q6_K_sycl": (2, shortcut(DEQUANT_QK_K)),
     "shortcut:convert.cpp:dequantize_row_q6_K_sycl_reorder_event": (1, shortcut(DEQUANT)),
     "shortcut:convert.cpp:dequantize_row_q8_0_coalesced_rowmajor": (1, shortcut(DEQUANT)),
-    "shortcut:convert.cpp:dequantize_row_q8_0_soa_to_fp16_rowmajor": (1, shortcut(DEQUANT)),
+    "shortcut:convert.cpp:dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor": (1, shortcut(DEQUANT)),
+    "shortcut:convert.cpp:ggml_sycl_dequant_q8_0_window_to_fp16":
+        (1, "the Q8_0 SOA window helper records its own dense_f16_record_conversion event; " + TEST_ENTRY),
     "shortcut:convert.cpp:reorder_mxfp4_aos_to_soa_sycl":
         (1, "an AOS to SOA weight reorder (reorder_aos_to_soa_device); " + WEIGHT_LAYOUT),
     "shortcut:convert.cpp:reorder_q4_0_aos_to_soa_sycl":
@@ -377,7 +399,7 @@ ALLOW: dict[str, tuple[int, str]] = {
         (1, "an AOS to SOA weight reorder (reorder_aos_to_soa_device); " + WEIGHT_LAYOUT),
     "shortcut:convert.cpp:reorder_q6_k_aos_to_soa_sycl":
         (1, "an AOS to SOA weight reorder (reorder_aos_to_soa_device); " + WEIGHT_LAYOUT),
-    "shortcut:convert.cpp:reorder_q8_0_aos_to_soa_sycl":
+    "shortcut:convert.cpp:reorder_q8_0_aos_to_soa_kbn_sycl":
         (1, "an AOS to SOA weight reorder (reorder_aos_to_soa_device); " + WEIGHT_LAYOUT),
     "shortcut:convert.cpp:repack_mxfp4_soa_to_woq":
         (2, shortcut("an MXFP4 repack to the oneDNN WOQ layout; " + NO_MXFP4)),
@@ -438,7 +460,6 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:element_wise.cpp:ggml_sycl_op_sqrt": (1, shortcut("SQRT")),
     "shortcut:element_wise.cpp:ggml_sycl_op_swiglu": (1, shortcut("SWIGLU")),
     "shortcut:element_wise.cpp:ggml_sycl_op_trunc": (1, shortcut("TRUNC")),
-    "shortcut:element_wise.cpp:ggml_sycl_op_unary": (1, shortcut("UNARY (the generic table)")),
     "shortcut:element_wise.cpp:swiglu_oai_sycl": (1, shortcut("SWIGLU_OAI")),
     "shortcut:element_wise.cpp:upscale_sycl": (1, shortcut("UPSCALE")),
     "shortcut:fattn-onednn.cpp:ggml_sycl_flash_attn_ext_onednn_materialize_q_f32":
@@ -492,17 +513,37 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:ggml-sycl.cpp:tp_device1_worker_thread_func": (1, shortcut(TP + "device 1's worker GLU")),
     "shortcut:mem-ops.cpp:mem_copy_ptr_async":
         (1, "the window ring's copy helper (mem_copy_async), no dependencies: queue.memcpy; " + WRAP_USM),
+    "shortcut:mmvq.cpp:mmvq_q4_projections": (
+        1, "recording-only sibling or gated matvecs; graph admission declines profiling and direct window execution"),
     "shortcut:moe-sort.hpp:moe_convert_f32_to_f16": (1, MOE_XMX),
     "shortcut:moe-sort.hpp:moe_convert_f32_to_f16_async": (1, MOE_XMX),
     "shortcut:moe-sort.hpp:moe_count_tokens_per_expert": (1, MOE_XMX),
     "shortcut:moe-sort.hpp:moe_scatter_results": (1, MOE_XMX),
     "shortcut:moe-sort.hpp:moe_scatter_results_f16_to_f32": (1, MOE_XMX),
     "shortcut:moe-sort.hpp:moe_sort_tokens_by_expert": (1, MOE_XMX),
-    "shortcut:moe-xmx-fused.hpp:fused_xmx_moe_gemm_q8_0": (1, MOE_XMX),
     "shortcut:moe-xmx.hpp:extract_q8_0_scales": (1, MOE_XMX),
     "shortcut:pad.cpp:pad_f32_sycl": (1, shortcut("PAD")),
+    "shortcut:q4-int8-prompt.cpp:launch":
+        (1, shortcut("the 8-bit joint gate and up with the SwiGLU, and the 8-bit down")),
+    "shortcut:q4-int8-prompt.cpp:quantize": (1, shortcut("the activation rounding to int8")),
+    "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_joint":
+        (2, shortcut("the joint gate and up Q4_K projection with the SwiGLU, at 512 rows or a run-time row count")),
+    "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project":
+        (2, shortcut("one Q4_K projection (FFN down, attention output), at 512 rows or a run-time row count")),
+    "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project_hint":
+        (2, shortcut("the 4096-wide Q or gate Q4_K projection, at 512 rows or a run-time row count")),
+    "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project_kv":
+        (4, shortcut("the K or V Q4_K projection (cut kernel and fold), at 512 rows or a run-time row count")),
+    "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project_uncut":
+        (1, shortcut("the uncut reference kernel, called only by the device test")),
     "shortcut:set.cpp:ggml_sycl_op_set": (1, shortcut("SET")),
+    "shortcut:sycl-q4-gate-pack.hpp:ggml_sycl_q4_gate_pack": (
+        1, "recording-only dense gate packing; disabled with kernel profiling and direct window execution"),
+    "shortcut:sycl-q4-heads.hpp:ggml_sycl_q4_prepare_heads": (
+        1, "recording-only Q/K normalization; disabled with kernel profiling and direct window execution"),
     "shortcut:top-k-mask-kernel.hpp:top_k_mask_submit": (1, shortcut("the top-k sparse attention mask kernel")),
+    "shortcut:unary-op-kernels.hpp:unary_op_launch_generic": (1, shortcut("UNARY (the generic table), strided operands")),
+    "shortcut:unary-op-kernels.hpp:unary_op_launch_linear": (1, shortcut("UNARY (the generic table), contiguous operands")),
     "shortcut:unified-kernel.cpp:UnifiedKernel::execute_deferred_copies":
         (1, "the unified kernel's deferred copies, queue.memcpy; " + WRAP_USM),
     "shortcut:unified-kernel.cpp:UnifiedKernel::reset_dag_counters":
@@ -619,8 +660,9 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:mmvq.cpp:convert_mxfp4_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
     "submit:mmvq.cpp:convert_q4_0_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
     "submit:mmvq.cpp:convert_q6_k_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
-    "submit:mmvq.cpp:convert_q8_0_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
+    "submit:mmvq.cpp:convert_q8_0_to_coalesced_sycl": (2, WEIGHT_LAYOUT),
     "submit:mmvq.cpp:ggml_sycl_build_moe_compact_list": (2, kernel("builds the MoE compact expert list, two launches")),
+    "submit:mmvq.cpp:mmvq_q4_split_down": (1, kernel(VECTOR)),
     "submit:mmvq.cpp:mmvq_submit_aos_impl": (1, kernel(VECTOR)),
     "submit:mmvq.cpp:mmvq_submit_mxfp4_soa": (1, kernel(MXFP4)),
     "submit:mmvq.cpp:mmvq_submit_q4_0_soa": (1, kernel(VECTOR)),
@@ -691,17 +733,17 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:moe-sort.hpp:moe_sort_tokens_by_expert_async": (1, MOE_XMX),
     "submit:moe-xmx-fused.hpp:fused_xmx_moe_gemm_mxfp4_soa": (1, MOE_XMX),
     "submit:moe-xmx-fused.hpp:fused_xmx_moe_gemm_mxfp4_tiled": (1, MOE_XMX),
-    "submit:moe-xmx-fused.hpp:fused_xmx_moe_gemm_q8_0": (1, MOE_XMX),
-    "submit:moe-xmx.hpp:launch_fused_xmx_moe_q8_0_soa": (1, MOE_XMX),
+    "submit:moe-xmx.hpp:launch_fused_xmx_moe_q8_0_soa_kbn": (1, MOE_XMX),
     "submit:moe-xmx.hpp:launch_xmx_moe_gemm_mxfp4": (1, MOE_XMX),
     "submit:moe-xmx.hpp:launch_xmx_moe_gemm_mxfp4_coalesced": (1, MOE_XMX),
     "submit:moe-xmx.hpp:launch_xmx_moe_gemm_mxfp4_soa": (1, MOE_XMX),
     "submit:moe-xmx.hpp:launch_xmx_moe_gemm_q8_0": (1, MOE_XMX),
     "submit:moe-xmx.hpp:launch_xmx_moe_gemm_q8_0_coalesced": (1, MOE_XMX),
-    "submit:moe-xmx.hpp:launch_xmx_moe_gemm_q8_0_soa": (1, MOE_XMX),
     "submit:moe-xmx.hpp:preprocess_tokens_q8_async": (1, MOE_XMX),
     "submit:mul-mat-bf16.hpp:launch_skinny": (1, bf16("launch_skinny, for at most SKINNY_MAX_COLS columns")),
     "submit:mul-mat-bf16.hpp:launch_tiled": (1, bf16("launch_tiled, for more columns")),
+    "submit:norm-prompt.cpp:ggml_sycl_norm_prompt":
+        (1, kernel("the fused post norm, residual, pre norm and half cast of the Q4_K prompt path")),
     "submit:norm.cpp:ggml_sycl_op_rms_norm_back":
         (1, "RMS_NORM_BACK, which shares norm.cpp with RMS_NORM: " + NOT_BUILT + "; a wrap task may leave it"),
     "submit:norm.cpp:l2_norm_f32_sycl": (2, kernel("L2_NORM, one launch per work-group size branch")),
@@ -711,6 +753,8 @@ ALLOW: dict[str, tuple[int, str]] = {
         (2, kernel(TP + "the quantized all-reduce's min/max and INT16 quantize, two launches")),
     "submit:solve_tri.cpp:ggml_sycl_op_solve_tri": (1, kernel("SOLVE_TRI")),
     "submit:ssm_conv.cpp:kernel_ssm_conv": (1, kernel("SSM_CONV")),
+    "submit:sycl-q4-norm-pack.hpp:ggml_sycl_q4_norm_pack": (
+        1, "recording-only dense norm packing; disabled with kernel profiling and direct window execution"),
     "submit:unified-cache.cpp:cpu_job_input_marker_submit":
         (1, kernel("the input marker of a host expert job (a single_task that publishes a serial)")),
     "submit:unified-cache.cpp:unified_cache::onednn_graph_scratch_free":
@@ -774,6 +818,8 @@ SET_ASIDE_BY_RECEIVER = {
         1, "a file-scope std::array<size_t, GGML_SYCL_MAX_DEVICES> (ggml-sycl.cpp:4208): a host fill"),
     "shortcut:mmq.cpp:ggml_sycl_parallel_for_grf:cgh": (
         3, "the `sycl::handler & cgh` parameter (mmq.cpp:321), one launch per GRF mode; the callers submit"),
+    "shortcut:norm.cpp:rms_norm_mul_registers:h": (
+        1, "the sycl::handler & h parameter of rms_norm_mul_registers; both callers submit inside ggml_sycl_profile_submit"),
     "shortcut:unified-cache.cpp:arena_pp_profile_snapshot_zones:cap_out": (
         1, "a std::array & parameter (unified-cache.cpp:5443): a host fill"),
     "shortcut:unified-cache.cpp:arena_pp_profile_snapshot_zones:used_out": (

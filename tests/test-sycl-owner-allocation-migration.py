@@ -169,7 +169,7 @@ COMMON_IMPL_CODE = _blank_comments(COMMON_IMPL)
 # function's body cut out, so the baseline stays at the reviewed 24 runtime sites. Each name must be listed once.
 # Each named function must hold exactly one owner-first allocation, refuse on failure (the `if (!allocation)` branch
 # must contain a return or throw token -- textual, so a return in a nested lambda or a string literal satisfies it --
-# or, braceless, be a return or throw statement itself; an empty one does not count), and hand the owner over only
+# or, braceless, be a return or throw statement itself; a sole GGML_ABORT call also refuses), and hand the owner over only
 # through mem_handle::from_owned_alloc, with no legacy unified_alloc( / from_legacy_owned_alloc in it. A function named
 # ggml_backend_sycl_test_* is a PRIVATE_TESTING seam and must sit inside an `#if defined(GGML_SYCL_PRIVATE_TESTING)`
 # block; several hooks may share one block. A function with any other name is production code, needs no guard, and
@@ -197,6 +197,8 @@ NAMED_OWNER_FIRST_SITES = (
      "the NVFP4 resident decode route's per-node Q8_1 input slice (must_device, SCRATCH zone, spill forbidden), held "
      "in the node's retention until the kernel's event, which drains the stream first on any exit that did not "
      "publish it; a refused allocation declines the node to the admitted route, handed over via from_owned_alloc"),
+    ("ggml_sycl_mul_mat_scale_epilogue",
+     "No-spill SCRATCH copy: aborts on failure; from_owned_alloc keeps the block until the epilogue event."),
     ("ggml_backend_sycl_kv_host_buffer_type_alloc_buffer",
      "llama.cpp-ip6l (Inkling Task 31a): SYCL_KV_Host's buffer, one HOST_CPU mapping (must_host_cpu, role KV, "
      "category KV_CACHE, cohort kv_host_buffer) owned by the buffer's serial and charged to the host ledger, never "
@@ -240,7 +242,7 @@ def inside_private_testing(code: str, position: int) -> bool:
 
 def refusal_branch_refuses(body: str, start: int) -> bool:
     """The statement `if (!allocation)` that begins at `start` in `body` refuses. Either a braced block (matched from
-    its own `{`) that contains a return or throw TOKEN, or a braceless single statement, up to its `;`, that is itself
+    its own `{`) containing a return or throw TOKEN or just a GGML_ABORT call, or a braceless statement that is itself
     a return or throw. Textual: a return inside a nested lambda or a string literal in the block also satisfies it.
     Anything that does not parse as one of those two shapes is False, never an exception."""
     head = re.compile(r"if\s*\(\s*!\s*allocation\s*\)\s*").match(body, start)
@@ -255,12 +257,20 @@ def refusal_branch_refuses(body: str, start: int) -> bool:
             depth += (body[end] == "{") - (body[end] == "}")
             end += 1
             if depth == 0:
-                return re.search(r"\b(return|throw)\b", body[index:end]) is not None
+                block = body[index:end]
+                return (re.search(r"\b(return|throw)\b", block) is not None or
+                        re.fullmatch(r"\{\s*GGML_ABORT\s*\([^;{}]*\)\s*;\s*\}", block) is not None)
         return False
     semicolon = body.find(";", index)
     if semicolon < 0:
         return False
     return re.match(r"(return|throw)\b", body[index:semicolon]) is not None
+
+
+with gate("only an unconditional abort statement counts as an abort refusal"):
+    assert refusal_branch_refuses('if (!allocation) { GGML_ABORT("no block"); }', 0)
+    assert not refusal_branch_refuses('if (!allocation) { if (debug) GGML_ABORT("no block"); }', 0)
+    assert not refusal_branch_refuses('if (!allocation) { log("GGML_ABORT()"); }', 0)
 
 
 RUNTIME_PRODUCTION_CODE = RUNTIME_CODE

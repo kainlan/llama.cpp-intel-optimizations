@@ -137,7 +137,7 @@ _CAP_WRITE_RE = re.compile(r"(?<![\w.>])cap(?:=(?!=)|[-+*/|&^]=|<<=|>>=|\+\+|--)
 
 def cap_ok(b: str) -> bool:
     init = z("const uint32_t cap = llama_auto_ubatch_cap(cparams.n_batch, cparams.n_ctx, model.hparams.n_expert, "
-             "moe_cap, moe_cap_available, &moe_bound);")
+             "moe_cap, moe_cap_available, swa_ceiling, &moe_bound);")
     if init not in b:
         return False
     # exactly one write to `cap`, and it is the initializer: the ladder half only reads the hoisted block's value
@@ -154,7 +154,7 @@ def test_cap_is_written_once_by_the_helper():
     assert cap_ok(trial()), (
         "the trial's cap must be written exactly once, by the hoisted block's initializer "
         "`= llama_auto_ubatch_cap(cparams.n_batch, cparams.n_ctx, model.hparams.n_expert, moe_cap, "
-        "moe_cap_available, &moe_bound)`, with no inline std::min"
+        "moe_cap_available, swa_ceiling, &moe_bound)`, with no inline std::min"
     )
 
 
@@ -166,8 +166,9 @@ def test_cap_mutants():
         "second write by increment": ("if (cap < ladder[0]) {", "++cap; if (cap < ladder[0]) {"),
         "reordered cap arguments": ("llama_auto_ubatch_cap(cparams.n_batch, cparams.n_ctx,", "llama_auto_ubatch_cap(cparams.n_ctx, cparams.n_batch,"),
         "inline cap beside the helper": ("const uint32_t cap = llama_auto_ubatch_cap(", "const uint32_t cap_unused = std::min(cparams.n_batch, cparams.n_ctx); const uint32_t cap = llama_auto_ubatch_cap("),
-        "plain min instead of the helper": ("const uint32_t cap = llama_auto_ubatch_cap(cparams.n_batch, cparams.n_ctx, model.hparams.n_expert, moe_cap, moe_cap_available, &moe_bound);", "const uint32_t cap = std::min(cparams.n_batch, cparams.n_ctx);"),
-        "ceiling availability dropped": ("moe_cap, moe_cap_available, &moe_bound);", "moe_cap, true, &moe_bound);"),
+        "plain min instead of the helper": ("const uint32_t cap = llama_auto_ubatch_cap(cparams.n_batch, cparams.n_ctx, model.hparams.n_expert, moe_cap, moe_cap_available, swa_ceiling, &moe_bound);", "const uint32_t cap = std::min(cparams.n_batch, cparams.n_ctx);"),
+        "ceiling availability dropped": ("moe_cap, moe_cap_available, swa_ceiling, &moe_bound);", "moe_cap, true, swa_ceiling, &moe_bound);"),
+        "SWA ceiling dropped": ("moe_cap_available, swa_ceiling, &moe_bound);", "moe_cap_available, 0, &moe_bound);"),
     }
     for name, (old, new) in mutants.items():
         assert not cap_ok(mutate(b, old, new)), f"mutant {name!r} slipped through the cap gate"
