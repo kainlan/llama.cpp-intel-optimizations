@@ -430,9 +430,21 @@ rule: if the best length is under 1.1x, stop and ask the owner before the check-
 
 ### Experts a check batch reads
 
-No instrument reports it. No log line lists the experts of a batch, and `llama-eval-callback` prints only three
-values at each end of a tensor, so it cuts `ffn_moe_topk`. The smallest instrument would be an option to print
-that tensor whole, then a count of the union over 2, 3 and 4 consecutive positions of one text. It is not built.
+No live instrument reports it: no log line lists the experts of a batch, and `llama-eval-callback` cuts
+`ffn_moe_topk` to three values at each end. An archived capture answers it without a run. It holds the expert ids
+of all 1,766 positions of the code prompt, layers 0 to 38
+([script](data/qwen4-check-batch-experts.py), input `tp42-fayu/probe/prompt-routes.bin`):
+
+| tokens in the batch | distinct experts, all layers | against one token | distinct host experts | against one token |
+|---|---|---|---|---|
+| 1 | 312.0 | 1.00x | 105.4 | 1.00x |
+| 2 | 497.9 | 1.60x | 165.2 | 1.57x |
+| 3 | 657.2 | 2.11x | 216.3 | 2.05x |
+| 4 | 799.1 | 2.56x | 261.9 | 2.48x |
+
+Host experts are those of the default placement: layer 25 from id 204, and the layers after it. The positions are
+prompt text, one text of one kind. Generated text, chat and reasoning were not counted. The table counts weights
+that are read, not time: the CPU still computes eight experts a row.
 
 ### Results: not measured yet
 

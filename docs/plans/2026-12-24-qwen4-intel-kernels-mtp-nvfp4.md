@@ -60,7 +60,9 @@ R13. Reused Intel code keeps its Apache-2.0 notice and names its source commit.
   but +2% decode end to end (PR 752). Qwen4 was trained for an NVFP4 KV cache (vLLM PR 71939).
 - Inferred: reading the resident and host weights once takes about 6 ms at full card bandwidth, so much of the 22.57 ms
   is launches, copies and waits. MTP gives 1.3 to 1.4x at 73% acceptance with two drafts (arithmetic from the two
-  figures above, assuming 3 ms a draft and 2.4 to 2.9 times the experts a round).
+  figures above, assuming 3 ms a draft and 2.4 to 2.9 times the experts a round). The archived routes of the code
+  prompt give 2.05 times the host experts for a batch of 3 and 2.48 for 4
+  ([findings](../backend/qwen4exp-mtp-findings.md)), so the assumption was on the high side for that text.
 - Untested: whether the Unbound v1.2 finetune kept its tolerance for NVFP4 KV. How the gains combine. What the draft
   context costs in card memory.
 
@@ -315,8 +317,9 @@ through the end of the layer. Runs only when the step's KV is in the room.
 **Requirement provenance:** implementation choice that guards 7 and 8
 **Description:** Draft lengths 1, 2 and 3 on code, chat and reasoning prompts, first on a CPU-only build. Then one B70 run
 of today's path, which shows whether the embedded head loads there and what a check batch costs.
-**Decision rule:** if the measured figures put the best draft length under 1.1x by the formula in the findings, stop and
-ask the owner before 7.
+**Decision rule:** acceptance comes from the CPU arms, batch and draft cost from the B70 run. State the speedup with
+today's replay after a partly rejected draft, and without it, which is what 7 can reach. If the second figure is under
+1.1x at the best draft length, stop and ask the owner before 7.
 **Acceptance Criteria:**
 - [ ] `python3 tests/test-qwen4exp-mtp-acceptance-parser.py` passes with a v1.2 log added
 - [ ] MANUAL lead: the CPU arms and one B70 run; the table committed
