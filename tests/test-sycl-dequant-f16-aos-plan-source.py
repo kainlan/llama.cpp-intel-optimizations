@@ -97,7 +97,7 @@ REFUSAL_LAYOUT = ('if (layout != GGML_LAYOUT_SOA) { '
 REFUSAL_ROWS = ('if (row_low != 0 || row_diff != ggml_nrows(src0)) { '
                 'refuse("f16 dequant arm: an SOA weight converts only as a whole tensor"); }')
 REFUSAL_SOA_NULL = 'if (to_fp16 == nullptr) { refuse("f16 dequant arm: no SOA f16 converter for this type"); }'
-REFUSAL_PLANE = 'if (plane == nullptr) { refuse("f16 dequant arm: the SOA plane is not staged on this device"); }'
+REFUSAL_PLANE = 'if (plane == nullptr) { refuse("f16 dequant arm: the SOA plane has no owner the arm can hold"); }'
 REFUSAL_RESIDENT = ('if (ptr_type != sycl::usm::alloc::device && ptr_type != sycl::usm::alloc::shared) { '
                     'refuse("f16 dequant arm: the SOA plane is not device-resident"); }')
 REFUSALS = (
@@ -105,7 +105,7 @@ REFUSALS = (
     ("a weight loaded in a layout other than AOS and SOA", REFUSAL_LAYOUT, SOA_CONVERT),
     ("an SOA weight handed over as a row slice", REFUSAL_ROWS, SOA_CONVERT),
     ("an SOA weight of a type with no SOA converter", REFUSAL_SOA_NULL, SOA_CONVERT),
-    ("an SOA plane that is not staged on this device", REFUSAL_PLANE, SOA_CONVERT),
+    ("an SOA plane with no owner to hold", REFUSAL_PLANE, SOA_CONVERT),
     ("an SOA plane that is not device-resident", REFUSAL_RESIDENT, SOA_CONVERT),
 )
 READ_DONE_EXPR = ("sycl::event read_done = g_ggml_sycl_graph_recording ? sycl::event{} : "
@@ -333,15 +333,14 @@ def check(srcs):
              "ggml_get_to_fp16_sycl_for_layout(src0->type, GGML_LAYOUT_AOS);") in nows(loaded)
         and nows(loaded).count("src0_dd_i") == 1)
     # The SOA converters take the flat full-tensor k (their scale plane follows all the quants), so they need the
-    # whole tensor, and the plane is read through a leased owner (the cache lease, or a copy of the tensor's chunk-lease
-    # handle; test-sycl-f16-arm-owner-source pins which) held until the conversion's reads complete.
+    # whole tensor, and the plane is read through the owner ggml_sycl_own_soa_plane returns (which one:
+    # test-sycl-f16-arm-owner-source), held until the conversion's reads complete.
     results["the loaded-layout helper converts an SOA weight as a whole tensor from a leased plane held until its "
             "reads complete"] = all(nows(term) in nows(loaded) for term in (
                 "if (row_low != 0 || row_diff != ggml_nrows(src0)) {",
                 "ggml_get_to_fp16_sycl_for_layout(src0->type, GGML_LAYOUT_SOA)",
-                "owner = ggml_sycl_acquire_weight_layout(src0, ctx.device, GGML_LAYOUT_SOA);",
-                "ggml_sycl::retain_handles_until_event({ std::move(owner) }, std::move(read_done));")) and nows(
-                    "ggml_sycl::mem_handle owner = ggml_sycl_acquire_weight_layout(") not in nows(loaded)
+                "ggml_sycl::mem_handle owner = ggml_sycl_own_soa_plane(src0, ctx.device, loaded, &plane);",
+                "ggml_sycl::retain_handles_until_event({ std::move(owner) }, std::move(read_done));"))
     for what, guard, conversion in REFUSALS:
         guard_at = nows(loaded).find(nows(guard))
         results[refusal_check(what)] = 0 <= guard_at < nows(loaded).find(nows(conversion))

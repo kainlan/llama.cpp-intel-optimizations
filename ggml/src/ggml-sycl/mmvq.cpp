@@ -2387,7 +2387,7 @@ static void mul_mat_vec_q_reorder(const void * __restrict__ vx,
         const int ibx = (row_low + row) * blocks_per_row + i;  // x block index (global)
 
         const auto          bx_offset      = block_type::get_block_offset(ibx, nblocks);
-        const auto          d_offset       = block_type::get_d_offset(total_nrows, ncols, ibx);
+        const auto d_offset = ggml_sycl_reordered::soa_d_offset<block_type>(total_nrows, ncols, row_low + row, i);
         // Y block index that aligns with ibx
         const int           iby            = i * block_type::block_to_q8_1_ratio();
         const int8_t *      q8_1_quant_ptr = (const int8_t *) vy + iby * QK8_1;
@@ -2512,7 +2512,7 @@ static void mul_mat_vec_q_reorder_column_split(const void * __restrict__ vx,
             const int ibx = (row_low + row) * blocks_per_row + i;
 
             const auto          bx_offset      = block_type::get_block_offset(ibx, nblocks);
-            const auto          d_offset       = block_type::get_d_offset(total_nrows, ncols, ibx);
+            const auto d_offset = ggml_sycl_reordered::soa_d_offset<block_type>(total_nrows, ncols, row_low + row, i);
             const int           iby            = i * block_type::block_to_q8_1_ratio();
             const int8_t *      q8_1_quant_ptr = (const int8_t *) vy + iby * QK8_1;
             const sycl::half2 * q8_1_ds_ptr =
@@ -2600,7 +2600,7 @@ static void mul_mat_vec_q_reorder_slm(const void * __restrict__ vx,
         const int ibx = (row_low + row) * blocks_per_row + i;  // x block index (global)
 
         const auto bx_offset = block_type::get_block_offset(ibx, nblocks);
-        const auto d_offset  = block_type::get_d_offset(total_nrows, ncols, ibx);
+        const auto d_offset  = ggml_sycl_reordered::soa_d_offset<block_type>(total_nrows, ncols, row_low + row, i);
 
         // Y block index that aligns with ibx
         const int           iby            = i * block_type::block_to_q8_1_ratio();
@@ -4002,7 +4002,11 @@ static void convert_q4_0_to_coalesced_sycl(void * data, const int ncols, const i
 }
 
 // Forward declarations for type-specific coalesced conversion functions
-static void convert_q8_0_to_coalesced_sycl(void * data, const int ncols, const int nrows, dpct::queue_ptr stream);
+static void convert_q8_0_to_coalesced_sycl(void *          data,
+                                           const int       ncols,
+                                           const int       nrows,
+                                           const int       matrix_rows,
+                                           dpct::queue_ptr stream);
 static void convert_mxfp4_to_coalesced_sycl(void * data, const int ncols, const int nrows, dpct::queue_ptr stream);
 static void convert_q6_k_to_coalesced_sycl(void * data, const int ncols, const int nrows, dpct::queue_ptr stream);
 
@@ -4062,7 +4066,7 @@ bool convert_tensor_to_coalesced(const ggml_tensor * tensor, dpct::queue_ptr str
                 return false;  // Not tile-aligned
             }
             if (current_mode == reorder_mode::SOA) {
-                convert_q8_0_to_coalesced_sycl(tensor_ptr, ncols, nrows, stream);
+                convert_q8_0_to_coalesced_sycl(tensor_ptr, ncols, nrows, static_cast<int>(tensor->ne[1]), stream);
             } else if (current_mode == reorder_mode::NONE) {
                 reorder_q8_0_aos_to_coalesced_sycl(tensor_ptr, tensor_ptr, ncols, nrows, stream);
             } else {
@@ -4455,9 +4459,15 @@ static void convert_q8_0_to_coalesced_kernel(const uint8_t * __restrict__ src,  
     *((int *) (dst + dst_offset)) = *((const int *) (src + src_offset));
 }
 
-// Convert Q8_0 reordered tensor to coalesced layout in-place
-static void convert_q8_0_to_coalesced_sycl(void * data, const int ncols, const int nrows, dpct::queue_ptr stream) {
+// Convert Q8_0 reordered tensor to coalesced layout in-place. nrows counts the rows of every matrix of the
+// tensor, matrix_rows those of one matrix: the SOA scale plane is stored per matrix (q8-scale-plane.hpp).
+static void convert_q8_0_to_coalesced_sycl(void *          data,
+                                           const int       ncols,
+                                           const int       nrows,
+                                           const int       matrix_rows,
+                                           dpct::queue_ptr stream) {
     GGML_ASSERT(ncols % QK8_0 == 0);
+    GGML_ASSERT(matrix_rows > 0 && nrows % matrix_rows == 0);
 
     const int blocks_per_row = ncols / QK8_0;
     const int total_words    = nrows * blocks_per_row * 8;  // 8 words per block
@@ -4490,8 +4500,19 @@ static void convert_q8_0_to_coalesced_sycl(void * data, const int ncols, const i
             });
     });
 
-    sycl::event scales_event = ggml_sycl::mem_copy_async(data_handle, dst_qs_bytes, temp_handle, src_qs_bytes,
-                                                         scale_bytes, *stream, { convert_event });
+    // The coalesced scale plane is row-major over all rows; the SOA one is [blocks_per_row][matrix_rows] per
+    // matrix, so the scales are gathered, not copied.
+    const ggml_half * src_d        = reinterpret_cast<const ggml_half *>(temp + src_qs_bytes);
+    ggml_half *       dst_d        = reinterpret_cast<ggml_half *>(static_cast<uint8_t *>(data) + dst_qs_bytes);
+    const size_t      n_scales     = scale_bytes / sizeof(ggml_half);
+    sycl::event       scales_event = stream->submit([&](sycl::handler & cgh) {
+        cgh.depends_on(convert_event);
+        cgh.parallel_for(sycl::range<1>(n_scales), [=](sycl::id<1> id) {
+            const int64_t row = static_cast<int64_t>(id[0]) / blocks_per_row;
+            const int64_t kb  = static_cast<int64_t>(id[0]) % blocks_per_row;
+            dst_d[id[0]] = src_d[ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer(row, kb, matrix_rows, blocks_per_row)];
+        });
+    });
 
     std::vector<ggml_sycl::mem_handle> retained;
     retained.push_back(std::move(temp_handle));
@@ -6521,7 +6542,8 @@ static __dpct_inline__ void mxfp4_soa_q8_1_block_dot_pair_slm(const uint8_t * __
 
 // MoE dispatch: Q8_0 experts in the SOA layout the planner materialized them in.
 // Each entry of `expert_ptrs` is one expert's own SOA block, because the planner materializes and leases every expert
-// separately: the quant bytes of its nrows_per_expert * ncols / QK8_0 blocks, then their ggml_half scales. So block and
+// separately: the quant bytes of its nrows_per_expert * ncols / QK8_0 blocks, then its ggml_half scale plane, stored
+// [blocks_per_row][nrows_per_expert] (q8-scale-plane.hpp). So block and
 // scale offsets are relative to that expert's base, with that expert's row count. The activation is SOA Q8_1
 // (quantize_and_reorder_q8_1_soa): per row, ncols_y quant bytes, then one half2 (d, sum) per block.
 // One sub-group computes one row of one (expert, token) slot. Its lanes are spread over the row's blocks as the dense
@@ -6589,11 +6611,14 @@ static void mul_mat_vec_q8_0_q8_1_soa_id_kernel(const uint8_t * const * __restri
     const int lane_id     = item_ct1.get_local_id(2);
     float     partial_sum = 0.0f;
     for (int i = lane_id / block_elements_per_subgroup; i < blocks_per_row; i += blocks_per_subgroup) {
-        const int ibx    = row * blocks_per_row + i;
-        const int iscale = WRONG_SCALE_BLOCK ? (ibx + 1) % nblocks : ibx;
+        const int ibx        = row * blocks_per_row + i;
+        // The block whose scale is read: this one, or under the planted fault the next one in block order.
+        const int next_wraps = i + 1 == blocks_per_row;
+        const int scale_kb   = WRONG_SCALE_BLOCK ? (next_wraps ? 0 : i + 1) : i;
+        const int scale_row  = WRONG_SCALE_BLOCK && next_wraps ? (row + 1) % nrows_per_expert : row;
 
         const auto          bx_offset      = block_type::get_block_offset(ibx, nblocks);
-        const auto          d_offset       = block_type::get_d_offset(nrows_per_expert, ncols, iscale);
+        const auto          d_offset       = block_type::get_d_offset_kbn(nrows_per_expert, ncols, scale_row, scale_kb);
         const int           iby            = i * block_type::block_to_q8_1_ratio();
         const int8_t *      q8_1_quant_ptr = (const int8_t *) y_row + iby * QK8_1;
         const sycl::half2 * q8_1_ds_ptr    = (const sycl::half2 *) (y_row + ncols_y + iby * sizeof(sycl::half2));
@@ -23250,6 +23275,8 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
 struct mmvq_stream_segment {
     size_t src_base      = 0;
     size_t bytes_per_row = 0;
+    // Runs the bytes of one row are stored in (ggml_sycl_soa_stream_run_offset_bytes); 1 = contiguous.
+    size_t run_count     = 1;
 };
 
 struct mmvq_stream_ctx {
@@ -23381,10 +23408,11 @@ static bool mmvq_build_stream_segments(const ggml_tensor * src0,
 
     const size_t blocks_per_row = static_cast<size_t>(ncols) / ggml_blck_size(src0->type);
     size_t       src_base       = 0;
-    auto         add_segment    = [&](size_t bytes_per_row) {
+    auto         add_segment    = [&](size_t bytes_per_row, size_t run_count = 1) {
         GGML_ASSERT(ctx.segment_count < 4);
         ctx.segments[ctx.segment_count].src_base      = src_base;
         ctx.segments[ctx.segment_count].bytes_per_row = bytes_per_row;
+        ctx.segments[ctx.segment_count].run_count     = run_count;
         ctx.segment_count++;
         src_base += static_cast<size_t>(total_rows) * bytes_per_row;
         ctx.row_total_bytes += bytes_per_row;
@@ -23404,7 +23432,8 @@ static bool mmvq_build_stream_segments(const ggml_tensor * src0,
                 const size_t q_bytes = static_cast<size_t>(ncols);
                 const size_t d_bytes = blocks_per_row * sizeof(ggml_half);
                 add_segment(q_bytes);
-                add_segment(d_bytes);
+                // The SOA scale plane is stored [blocks_per_row][rows]; the COALESCED one is row-major.
+                add_segment(d_bytes, layout == GGML_LAYOUT_SOA ? blocks_per_row : 1);
             }
             break;
         case GGML_TYPE_Q4_K:
@@ -23919,14 +23948,20 @@ static sycl::event mmvq_stream_copy(sycl::queue &                    queue,
         }
         size_t dst_offset = 0;
         for (int i = 0; i < ctx->segment_count; ++i) {
-            const auto & seg   = ctx->segments[i];
-            const size_t bytes = row_count * seg.bytes_per_row;
+            const auto & seg       = ctx->segments[i];
+            const size_t run_bytes = seg.bytes_per_row / seg.run_count;
+            const size_t bytes     = row_count * run_bytes;
             if (bytes == 0) {
                 continue;
             }
-            const uint8_t * src = ctx->src_base + seg.src_base + src_row * seg.bytes_per_row;
-            std::memcpy(host_slice + dst_offset, src, bytes);
-            dst_offset += bytes;
+            // The slice is a compact buffer of row_count rows: its runs follow each other.
+            for (size_t run = 0; run < seg.run_count; ++run) {
+                const uint8_t * src = ctx->src_base + seg.src_base +
+                                      ggml_sycl_soa_stream_run_offset_bytes(
+                                          run, src_row, static_cast<size_t>(ctx->total_rows), run_bytes);
+                std::memcpy(host_slice + dst_offset, src, bytes);
+                dst_offset += bytes;
+            }
         }
         GGML_ASSERT(dst_offset == slice_bytes);
         auto dst_handle =
@@ -23955,15 +23990,20 @@ static sycl::event mmvq_stream_copy(sycl::queue &                    queue,
     GGML_ASSERT(src_handle.valid() && dst_handle.valid());
 
     for (int i = 0; i < ctx->segment_count; ++i) {
-        const auto & seg   = ctx->segments[i];
-        const size_t bytes = row_count * seg.bytes_per_row;
+        const auto & seg       = ctx->segments[i];
+        const size_t run_bytes = seg.bytes_per_row / seg.run_count;
+        const size_t bytes     = row_count * run_bytes;
         if (bytes == 0) {
             continue;
         }
-        const size_t src_offset = seg.src_base + src_row * seg.bytes_per_row;
-        last_evt = ggml_sycl::mem_copy_async(dst_handle, dst_offset, src_handle, src_offset, bytes, queue, cur_deps);
-        cur_deps.assign(1, last_evt);
-        dst_offset += bytes;
+        for (size_t run = 0; run < seg.run_count; ++run) {
+            const size_t src_offset = seg.src_base + ggml_sycl_soa_stream_run_offset_bytes(
+                                                         run, src_row, static_cast<size_t>(ctx->total_rows), run_bytes);
+            last_evt =
+                ggml_sycl::mem_copy_async(dst_handle, dst_offset, src_handle, src_offset, bytes, queue, cur_deps);
+            cur_deps.assign(1, last_evt);
+            dst_offset += bytes;
+        }
     }
 
     GGML_ASSERT(dst_offset == slice_bytes);

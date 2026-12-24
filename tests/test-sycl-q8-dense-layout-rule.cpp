@@ -15,6 +15,11 @@
 //   3. Exhaustive sweep over every blocks_per_row from 0 to 256 against an
 //      independent reference implementation, so no single hand-picked shape
 //      can hide an off-by-one.
+//   4. The layout setting: only GGML_SYCL_Q8_DENSE_LAYOUT=coalesced opts out of
+//      SOA, and the three deciders (get_optimal, the runtime adjust, the
+//      planner's demotion), composed from the header as they are at their call
+//      sites, give one answer at aligned and non-aligned widths. The call sites
+//      themselves are pinned by test-sycl-q8-dense-layout-rule-source.py.
 //
 // Pure C++: no SYCL, no ggml link. Exit 1 on any failure.
 
@@ -55,6 +60,65 @@ static void check_shape(int64_t ne00, bool expect_aligned, const char * label) {
           (long long) ne00, (int) got);
 }
 
+enum class layout { SOA, COALESCED };
+
+// layout_policy::get_optimal for a dense projection: no row width.
+static layout decide_optimal(bool soa_default) {
+    return soa_default ? layout::SOA : layout::COALESCED;
+}
+
+// ggml_sycl_adjust_layout_for_tensor: a COALESCED target is kept or demoted.
+static layout decide_adjust(layout target, bool dense_projection, bool soa_default, int64_t ne00) {
+    if (target == layout::COALESCED && !ggml_sycl_q8_0_coalesced_kept(dense_projection, soa_default, ne00)) {
+        return layout::SOA;
+    }
+    return target;
+}
+
+// planner_default_device_layout: get_optimal, then the tile-rule demotion.
+static layout decide_planner(bool soa_default, int64_t ne00) {
+    const layout optimal = decide_optimal(soa_default);
+    if (optimal == layout::COALESCED && !ggml_sycl_q8_0_coalesced_tile_aligned(ne00)) {
+        return layout::SOA;
+    }
+    return optimal;
+}
+
+static void check_setting() {
+    static const struct {
+        const char * env;
+        bool         soa;
+    } settings[] = {
+        { nullptr,     true  },
+        { "soa",       true  },
+        { "coalesced", false },
+        { "",          true  },
+        { "COALESCED", true  },
+        { "aos",       true  },
+    };
+
+    static const int64_t widths[] = { 2560, 4096, 14336, 10240, 2048, 1024, 32, 2559, 3072 };
+
+    for (const auto & s : settings) {
+        const char * name = s.env ? s.env : "(unset)";
+        CHECK(ggml_sycl_q8_dense_soa_from_env(s.env) == s.soa, "setting '%s': expected soa=%d", name, (int) s.soa);
+        for (const int64_t ne00 : widths) {
+            const layout expected = s.soa || !reference_tile_aligned(ne00) ? layout::SOA : layout::COALESCED;
+            const layout planner  = decide_planner(s.soa, ne00);
+            const layout from_opt = decide_adjust(decide_optimal(s.soa), true, s.soa, ne00);
+            // A caller may also ask the runtime adjust for COALESCED outright.
+            const layout asked    = decide_adjust(layout::COALESCED, true, s.soa, ne00);
+            CHECK(planner == expected && from_opt == expected && asked == expected,
+                  "setting '%s' ne00=%lld: planner=%d adjust(optimal)=%d adjust(coalesced)=%d expected=%d", name,
+                  (long long) ne00, (int) planner, (int) from_opt, (int) asked, (int) expected);
+            // EMBEDDING follows the tile rule whatever the setting.
+            const layout embedding = decide_adjust(layout::COALESCED, false, s.soa, ne00);
+            CHECK(embedding == (reference_tile_aligned(ne00) ? layout::COALESCED : layout::SOA),
+                  "setting '%s' ne00=%lld: the setting changed an embedding's layout", name, (long long) ne00);
+        }
+    }
+}
+
 int main() {
     // Ticket shapes: the one non-aligned head, and every aligned shape it
     // must NOT regress.
@@ -87,10 +151,12 @@ int main() {
         }
     }
 
+    check_setting();
+
     if (failures) {
         std::printf("FAILED: %d check(s)\n", failures);
         return 1;
     }
-    std::printf("PASS: q8_0 dense-weight coalesced/SOA tile-alignment predicate\n");
+    std::printf("PASS: q8_0 dense-weight coalesced/SOA layout rule\n");
     return 0;
 }

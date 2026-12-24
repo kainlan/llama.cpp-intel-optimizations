@@ -1111,21 +1111,36 @@ void reorder_q4_0_aos_to_soa_sycl(const void * src, void * dst, int64_t ne00, in
     });
 }
 
-void reorder_q8_0_aos_to_soa_sycl(const void * src, void * dst, int64_t ne00, int64_t ne01, dpct::queue_ptr stream) {
+void reorder_q8_0_aos_to_soa_kbn_sycl(const void *    src,
+                                      void *          dst,
+                                      int64_t         ne00,
+                                      int64_t         total_rows,
+                                      int64_t         matrix_rows,
+                                      dpct::queue_ptr stream) {
     GGML_ASSERT(ne00 % QK8_0 == 0);
+    GGML_ASSERT(matrix_rows > 0 && total_rows % matrix_rows == 0);
     const int64_t blocks_per_row = ne00 / QK8_0;
-    const int64_t nblocks        = blocks_per_row * ne01;
+    const int64_t nblocks        = blocks_per_row * total_rows;
+
+    // Work items read their AOS block and write quants and a scale elsewhere in the same byte range, with no order
+    // between them, so the conversion cannot run in place; the scale plane being a permutation adds to that.
+    const size_t    bytes    = static_cast<size_t>(nblocks) * sizeof(block_q8_0);
+    const uintptr_t src_addr = reinterpret_cast<uintptr_t>(src);
+    const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(dst);
+    GGML_ASSERT(src_addr <= dst_addr ? dst_addr - src_addr >= bytes : src_addr - dst_addr >= bytes);
 
     const block_q8_0 * x      = (const block_q8_0 *) src;
     uint8_t *          qs_ptr = (uint8_t *) dst;
     sycl::half *       d_ptr  = (sycl::half *) (qs_ptr + nblocks * QK8_0);
 
     stream->parallel_for(nblocks, [=](auto i) {
-        const int64_t ib = i;
+        const int64_t ib  = i;
+        const int64_t row = ib / blocks_per_row;
         for (int j = 0; j < QK8_0; ++j) {
             qs_ptr[ib * QK8_0 + j] = x[ib].qs[j];
         }
-        d_ptr[ib] = x[ib].d;
+        d_ptr[ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer(row, ib - row * blocks_per_row, matrix_rows,
+                                                           blocks_per_row)] = x[ib].d;
     });
 }
 
@@ -1256,12 +1271,34 @@ void dequantize_row_q4_0_coalesced_to_fp16_rowmajor(const void *    src,
     dequantize_row_q4_0_sycl_coalesced_rowmajor(src, dst, blocks_per_row, nrows, stream);
 }
 
-static void dequantize_block_q8_0_soa_rowmajor(const void * __restrict__ vx,
-                                               sycl::half * __restrict__ yy,
-                                               const int                blocks_per_row,
-                                               const int                total_blocks,
-                                               const sycl::nd_item<3> & item) {
-    const int64_t block_i      = item.get_group(2) * item.get_local_range(2) + item.get_local_id(2);
+// ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer for a block counted over the whole buffer, in 32-bit arithmetic: the
+// Q8_0 SOA to f16 kernels call it per lane, where a 64-bit division is emulated. Callers keep the buffer's block
+// count within uint32_t.
+static constexpr uint32_t q8_0_soa_kbn_scale_index_of_block(uint32_t block,
+                                                            uint32_t blocks_per_row,
+                                                            uint32_t matrix_rows) {
+    const uint32_t row    = block / blocks_per_row;
+    const uint32_t kb     = block - row * blocks_per_row;
+    const uint32_t matrix = row / matrix_rows;
+    return (matrix * blocks_per_row + kb) * matrix_rows + (row - matrix * matrix_rows);
+}
+
+static_assert(q8_0_soa_kbn_scale_index_of_block(2 * 3 * 4 + 1 * 4 + 3, 4, 3) ==
+                  ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer(2 * 3 + 1, 3, 3, 4),
+              "32-bit Q8_0 SOA scale index must match q8-scale-plane.hpp");
+static_assert(q8_0_soa_kbn_scale_index_of_block(5 * 8 + 6, 8, 7) ==
+                  ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer(5, 6, 7, 8),
+              "32-bit Q8_0 SOA scale index must match q8-scale-plane.hpp");
+
+static void dequantize_block_q8_0_soa_kbn_rowmajor(const void * __restrict__ vx,
+                                                   sycl::half * __restrict__ yy,
+                                                   const int                blocks_per_row,
+                                                   const int                total_blocks,
+                                                   const int                matrix_rows,
+                                                   const int64_t            first_block,
+                                                   const sycl::nd_item<3> & item) {
+    const int64_t out_i        = item.get_group(2) * item.get_local_range(2) + item.get_local_id(2);
+    const int64_t block_i      = first_block + out_i;
     const int64_t row          = block_i / blocks_per_row;
     const int64_t block        = block_i - row * blocks_per_row;
     if (block >= blocks_per_row) {
@@ -1270,8 +1307,9 @@ static void dequantize_block_q8_0_soa_rowmajor(const void * __restrict__ vx,
 
     const int8_t *    qs = static_cast<const int8_t *>(vx);
     const sycl::half * d  = reinterpret_cast<const sycl::half *>(qs + total_blocks * QK8_0);
-    sycl::half *       y  = yy + block_i * QK8_0;
-    const float        df = static_cast<float>(d[block_i]);
+    sycl::half *       y  = yy + out_i * QK8_0;
+    const float        df = static_cast<float>(d[q8_0_soa_kbn_scale_index_of_block(
+        static_cast<uint32_t>(block_i), static_cast<uint32_t>(blocks_per_row), static_cast<uint32_t>(matrix_rows))]);
 
 #pragma unroll
     for (int j = 0; j < QK8_0; ++j) {
@@ -1365,48 +1403,70 @@ static void dequantize_row_q8_0_coalesced_rowmajor(const void *    src,
 }
 
 // Four adjacent int8 quants per lane, four blocks per sub-group, 32 blocks per 256-lane group. Same arithmetic as
-// dequantize_block_q8_0_soa_rowmajor (float(d) * float(q), rounded to half), so the bits are identical; the 4-byte
-// loads and 8-byte stores replace the scalar kernel's lane-strided 32-byte quant loads and 64-byte output stores.
-sycl::event dequantize_q8_0_soa_to_fp16_sg4(const void * src, sycl::half * dst, size_t nb, dpct::queue_ptr stream) {
-    const auto * qs = static_cast<const int8_t *>(src);
-    const auto * d  = reinterpret_cast<const sycl::half *>(qs + nb * QK8_0);
-    return stream->parallel_for(sycl::nd_range<1>(nb * 8, 256),
-                                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
-                                    const size_t lane = item.get_global_linear_id();
-                                    const auto   v    = reinterpret_cast<const sycl::vec<int8_t, 4> *>(qs)[lane];
-                                    const float  df   = static_cast<float>(d[lane / 8]);
-                                    sycl::vec<sycl::half, 4> result;
+// dequantize_block_q8_0_soa_kbn_rowmajor (float(d) * float(q), rounded to half), so the bits are identical; the
+// 4-byte loads and 8-byte stores replace the scalar kernel's lane-strided 32-byte quant loads and 64-byte output
+// stores. The eligible launch (nb * 8 lanes within INT32_MAX) keeps the block index in 32 bits.
+sycl::event dequantize_q8_0_soa_kbn_to_fp16_sg4(const void *    src,
+                                                sycl::half *    dst,
+                                                int             blocks_per_row,
+                                                int             total_rows,
+                                                int             matrix_rows,
+                                                dpct::queue_ptr stream,
+                                                int             matrix) {
+    GGML_ASSERT(blocks_per_row > 0 && matrix_rows > 0 && total_rows % matrix_rows == 0);
+    const size_t   nb  = static_cast<size_t>(blocks_per_row) * static_cast<size_t>(total_rows);
+    const uint32_t bpr = static_cast<uint32_t>(blocks_per_row);
+    const uint32_t mr  = static_cast<uint32_t>(matrix_rows);
+    const auto *   qs  = static_cast<const int8_t *>(src);
+    const auto *   d   = reinterpret_cast<const sycl::half *>(qs + nb * QK8_0);
+    // One matrix of the plane, or all of it: dst holds only what is converted.
+    const size_t   nb_out      = matrix < 0 ? nb : static_cast<size_t>(blocks_per_row) * mr;
+    const size_t   first_block = matrix < 0 ? 0 : nb_out * static_cast<size_t>(matrix);
+    return stream->parallel_for(
+        sycl::nd_range<1>(nb_out * 8, 256), [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+            const size_t lane = item.get_global_linear_id();
+            const size_t in   = first_block * 8 + lane;
+            const auto   v    = reinterpret_cast<const sycl::vec<int8_t, 4> *>(qs)[in];
+            const float  df =
+                static_cast<float>(d[q8_0_soa_kbn_scale_index_of_block(static_cast<uint32_t>(in / 8), bpr, mr)]);
+            sycl::vec<sycl::half, 4> result;
 #pragma unroll
-                                    for (int j = 0; j < 4; ++j) {
-                                        result[j] = sycl::half(df * static_cast<float>(v[j]));
-                                    }
-                                    reinterpret_cast<sycl::vec<sycl::half, 4> *>(dst)[lane] = result;
-                                });
+            for (int j = 0; j < 4; ++j) {
+                result[j] = sycl::half(df * static_cast<float>(v[j]));
+            }
+            reinterpret_cast<sycl::vec<sycl::half, 4> *>(dst)[lane] = result;
+        });
 }
 
-void dequantize_row_q8_0_soa_to_fp16_rowmajor(const void *    src,
-                                              sycl::half *    dst,
-                                              int             blocks_per_row,
-                                              int             nrows,
-                                              dpct::queue_ptr stream,
-                                              sycl::event *   out_event) {
+void dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(const void *    src,
+                                                  sycl::half *    dst,
+                                                  int             blocks_per_row,
+                                                  int             total_rows,
+                                                  int             matrix_rows,
+                                                  dpct::queue_ptr stream,
+                                                  sycl::event *   out_event,
+                                                  int             matrix) {
     dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    GGML_ASSERT(matrix_rows > 0 && total_rows % matrix_rows == 0);
+    GGML_ASSERT(matrix >= -1 && matrix < total_rows / matrix_rows);
 
     sycl::event ev;
-    if (ggml_sycl_q8_0_soa_fp16_sg4_eligible(blocks_per_row, nrows, reinterpret_cast<uintptr_t>(src),
-                                             reinterpret_cast<uintptr_t>(dst))) {
-        ev = dequantize_q8_0_soa_to_fp16_sg4(src, dst, static_cast<size_t>(blocks_per_row) * static_cast<size_t>(nrows),
-                                             stream);
+    if (ggml_sycl_q8_0_soa_fp16_sg4_eligible(blocks_per_row, matrix < 0 ? total_rows : matrix_rows, total_rows,
+                                             reinterpret_cast<uintptr_t>(src), reinterpret_cast<uintptr_t>(dst))) {
+        ev = dequantize_q8_0_soa_kbn_to_fp16_sg4(src, dst, blocks_per_row, total_rows, matrix_rows, stream, matrix);
     } else {
-        const int     total_blocks = nrows * blocks_per_row;
+        const int     total_blocks = total_rows * blocks_per_row;
+        const int     n_blocks     = matrix < 0 ? total_blocks : matrix_rows * blocks_per_row;
+        const int64_t first_block  = matrix < 0 ? 0 : static_cast<int64_t>(n_blocks) * matrix;
         constexpr int WG_SIZE      = 256;
-        const int     n_wgs        = (total_blocks + WG_SIZE - 1) / WG_SIZE;
+        const int     n_wgs        = (n_blocks + WG_SIZE - 1) / WG_SIZE;
         ev                         = stream->parallel_for(
             sycl::nd_range<3>(sycl::range<3>(1, 1, n_wgs * WG_SIZE), sycl::range<3>(1, 1, WG_SIZE)),
             [=](sycl::nd_item<3> item) {
                 const int64_t block_i = item.get_group(2) * item.get_local_range(2) + item.get_local_id(2);
-                if (block_i < total_blocks) {
-                    dequantize_block_q8_0_soa_rowmajor(src, dst, blocks_per_row, total_blocks, item);
+                if (block_i < n_blocks) {
+                    dequantize_block_q8_0_soa_kbn_rowmajor(src, dst, blocks_per_row, total_blocks, matrix_rows,
+                                                           first_block, item);
                 }
             });
     }
@@ -1430,7 +1490,7 @@ std::optional<sycl::event> ggml_sycl_dequant_q8_0_window_to_fp16(sycl::queue & s
     size_t bytes = 0, qs_offset = 0, d_offset = 0;
     if (layout != GGML_LAYOUT_SOA || !src || !dst ||
         !ggml_sycl::zone_q8_head_window_bytes(k, rows, first, count, dst_bytes, &bytes) ||
-        !ggml_sycl_q8_0_soa_window_offsets(rows, k / QK8_0, first, src_bytes, qs_offset, d_offset)) {
+        !ggml_sycl_q8_0_soa_kbn_window_offsets(rows, k / QK8_0, first, src_bytes, qs_offset, d_offset)) {
         return std::nullopt;
     }
 
@@ -1450,75 +1510,23 @@ std::optional<sycl::event> ggml_sycl_dequant_q8_0_window_to_fp16(sycl::queue & s
         return std::nullopt;
     }
 
-    const auto *      qs = static_cast<const int8_t *>(src) + qs_offset;
-    const auto *      d  = reinterpret_cast<const sycl::half *>(static_cast<const int8_t *>(src) + d_offset);
-    const sycl::event ev = stream.parallel_for(
+    // The d plane is [K/32][rows]: the scale of block kb of window row r is element (first + r) + kb * rows.
+    const auto *      qs  = static_cast<const int8_t *>(src) + qs_offset;
+    const auto *      d   = reinterpret_cast<const sycl::half *>(static_cast<const int8_t *>(src) + d_offset);
+    const uint32_t    bpr = static_cast<uint32_t>(k / QK8_0);
+    const sycl::event ev  = stream.parallel_for(
         sycl::nd_range<1>(((elems + wg_size - 1) / wg_size) * wg_size, wg_size), [=](sycl::nd_item<1> item) {
             const size_t i = item.get_global_id(0);
             if (i < elems) {
-                dst[i] = sycl::half(static_cast<float>(d[i / QK8_0]) * static_cast<float>(qs[i]));
+                const uint32_t wb = static_cast<uint32_t>(i / QK8_0);
+                const uint32_t r  = wb / bpr;
+                const uint32_t kb = wb - r * bpr;
+                const float    df = static_cast<float>(d[ggml_sycl_q8_0_soa_scale_kbn_index(first + r, kb, rows)]);
+                dst[i]            = sycl::half(df * static_cast<float>(qs[i]));
             }
         });
     ggml_sycl::dense_f16_record_conversion(&stream, ev, src, GGML_LAYOUT_SOA);
     return ev;
-}
-
-// llama.cpp-nz1k (prefill L2b phase 1): Q8_0 SOA d plane [nrows][K/32] f16 ->
-// [K/32][nrows] f16, the order oneDNN 3.11's grouped weight scales require
-// (probe llama.cpp-ovkn: V4 is correct with this order; V5 -- the SOA order
-// bound through strides {1,K/32} -- is accepted-but-garbage). The mapping is
-// defined once in q8-scale-plane.hpp so the host-only
-// test-sycl-q8-scale-plane-index checks the exact function this kernel calls.
-// Iterates destination elements so writes are contiguous; the strided reads
-// are 2 bytes per 32 weights, 1/32 of the 64 bytes per 32 weights the f16
-// dequant this arm replaces writes. Phase 2 (llama.cpp-2zsc) stores the d
-// plane in this order and retires the kernel.
-//
-// q8-scale-plane.hpp is deliberately ggml-free (host-only test); these
-// static_asserts tie its constants to the authoritative Q8_0 definitions.
-static_assert(GGML_SYCL_Q8_SCALE_PLANE_QK == QK8_0, "q8-scale-plane.hpp block width must equal QK8_0");
-static_assert(ggml_sycl_q8_0_soa_scale_plane_offset_bytes(4, 128) ==
-                  static_cast<size_t>(ggml_sycl_reordered::block_q_t<GGML_TYPE_Q8_0>::get_d_offset(4, 4096, 0).first),
-              "q8-scale-plane.hpp d-plane offset must equal block_q_t<Q8_0>::get_d_offset");
-
-void q8_0_soa_scale_plane_to_kbn_sycl(const void *    soa_base,
-                                      sycl::half *    dst,
-                                      int             blocks_per_row,
-                                      int             nrows,
-                                      dpct::queue_ptr stream) {
-    const int64_t n_elems = static_cast<int64_t>(nrows) * static_cast<int64_t>(blocks_per_row);
-    if (n_elems <= 0 || !soa_base || !dst) {
-        return;
-    }
-    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-    const sycl::half * d_plane = reinterpret_cast<const sycl::half *>(
-        static_cast<const uint8_t *>(soa_base) + ggml_sycl_q8_0_soa_scale_plane_offset_bytes(nrows, blocks_per_row));
-    constexpr int WG_SIZE = 256;
-    const int64_t n_wgs   = (n_elems + WG_SIZE - 1) / WG_SIZE;
-    const int64_t nrows64 = nrows;
-    const int64_t bpr64   = blocks_per_row;
-
-    ggml_sycl_profile_label label{};
-    label.name       = "mulmat.onednn_woq_q8.stage_scales";
-    label.category   = "mulmat";
-    label.queue_kind = "compute";
-    label.device     = ggml_sycl_get_device_id_from_queue(*stream);
-    // Metadata only under the profiler gate (same idiom as gemm.hpp's arms).
-    std::string label_metadata;
-    if (ggml_sycl_kernel_profile_enabled()) {
-        label_metadata = "nrows=" + std::to_string(nrows) + ";blocks_per_row=" + std::to_string(blocks_per_row);
-        label.metadata = label_metadata.c_str();
-    }
-    (void) ggml_sycl_profile_submit(*stream, label, [&](sycl::queue & profiled_queue) {
-        return profiled_queue.parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, n_wgs * WG_SIZE), sycl::range<3>(1, 1, WG_SIZE)),
-            [=](sycl::nd_item<3> item) {
-                const int64_t i = item.get_group(2) * item.get_local_range(2) + item.get_local_id(2);
-                if (i < n_elems) {
-                    dst[i] = d_plane[ggml_sycl_q8_0_soa_scale_src_index_for_kbn(i, nrows64, bpr64)];
-                }
-            });
-    });
 }
 
 void dequantize_row_q8_0_coalesced_to_fp16_rowmajor(const void *    src,
@@ -3758,22 +3766,29 @@ std::optional<sycl::event> ggml_sycl_dequant_batch_to_fp16(sycl::queue &        
     if (layout == GGML_LAYOUT_SOA) {
         if (type != GGML_TYPE_Q8_0 || dst_base == nullptr || ne00 <= 0 || ne01 <= 0 || ne00 % QK8_0 != 0 ||
             ne00 > std::numeric_limits<int64_t>::max() / ne01 || ne00 * ne01 != weight_elems ||
-            weight_elems > std::numeric_limits<int64_t>::max() / static_cast<int64_t>(n_experts * sizeof(sycl::half))) {
+            weight_elems > std::numeric_limits<int64_t>::max() / static_cast<int64_t>(n_experts * sizeof(sycl::half)) ||
+            weight_elems / QK8_0 > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
             return std::nullopt;
         }
 
-        // One lane per element, eight contiguous Q8_0 blocks per group. Like reorder_q8_0_aos_to_soa_sycl,
-        // both planes are row-major; the half scales start after this expert's quants, not the whole batch's.
-        constexpr int wg_size = 8 * QK8_0;
-        const int64_t groups  = (weight_elems + wg_size - 1) / wg_size;
+        // One lane per element, eight contiguous Q8_0 blocks per group. As reorder_q8_0_aos_to_soa_kbn_sycl writes
+        // each expert matrix: the quants row-major, then the half scales in [K/32][ne01] order, starting after
+        // this expert's quants, not the whole batch's. The block index fits in 32 bits (checked above).
+        constexpr int  wg_size = 8 * QK8_0;
+        const int64_t  groups  = (weight_elems + wg_size - 1) / wg_size;
+        const uint32_t bpr     = static_cast<uint32_t>(ne00 / QK8_0);
         return launch_dequant_block_grid<wg_size>(
             stream, table, n_experts, dst_base, weight_elems, groups, deps,
-            [weight_elems](const void * vx, sycl::half * y, int64_t group, const sycl::nd_item<3> & item) {
+            [weight_elems, bpr, ne01](const void * vx, sycl::half * y, int64_t group, const sycl::nd_item<3> & item) {
                 const int64_t i = group * wg_size + static_cast<int64_t>(item.get_local_id(2));
                 if (i < weight_elems) {
-                    const auto * qs = static_cast<const int8_t *>(vx);
-                    const auto * d  = reinterpret_cast<const sycl::half *>(qs + weight_elems);
-                    y[i]            = sycl::half(static_cast<float>(d[i / QK8_0]) * static_cast<float>(qs[i]));
+                    const auto *   qs    = static_cast<const int8_t *>(vx);
+                    const auto *   d     = reinterpret_cast<const sycl::half *>(qs + weight_elems);
+                    const uint32_t block = static_cast<uint32_t>(i / QK8_0);
+                    const uint32_t row   = block / bpr;
+                    const uint32_t kb    = block - row * bpr;
+                    const float    df    = static_cast<float>(d[ggml_sycl_q8_0_soa_scale_kbn_index(row, kb, ne01)]);
+                    y[i]                 = sycl::half(df * static_cast<float>(qs[i]));
                 }
             });
     }
@@ -3803,8 +3818,10 @@ std::optional<sycl::event> ggml_sycl_dequant_single_to_fp16(
                     return std::nullopt;
                 }
                 sycl::event ev;
-                dequantize_row_q8_0_soa_to_fp16_rowmajor(src_device, dst, static_cast<int>(ne00 / QK8_0),
-                                                         static_cast<int>(ne01), &stream, &ev);
+                // One expert matrix: its d plane is [K/32][ne01].
+                dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(src_device, dst, static_cast<int>(ne00 / QK8_0),
+                                                             static_cast<int>(ne01), static_cast<int>(ne01), &stream,
+                                                             &ev);
                 return ev;
             }
             case GGML_TYPE_MXFP4: {

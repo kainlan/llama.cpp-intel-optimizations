@@ -1,14 +1,21 @@
 // Unit tests for Q8_0 SoA (Structure of Arrays) support
 // Tests reordering, DMMV, MMQ, and MMVQ kernels
+//
+// The d plane is stored per matrix as [blocks_per_row][matrix_rows]: the scale of block kb of
+// row `row` of an nrows-row matrix is element kb * nrows + row of the plane, which starts at byte nrows * ncols.
+// The SoA inputs below come from ggml_sycl_q8_0_aos_to_soa_kbn_host, the producer the device layout is checked
+// against; the plane readers index the plane the way the kernels do.
 
+#include "../ggml/src/ggml-sycl/q8-scale-plane.hpp"
+#include "ggml.h"
+
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <cmath>
-#include <vector>
 #include <random>
-
-#include "ggml.h"
+#include <vector>
 
 // Q8_0 block structure (from ggml-common.h)
 #define QK8_0 32
@@ -38,10 +45,24 @@ static ggml_fp16_t fp32_to_fp16(float f) {
     return ggml_fp32_to_fp16(f);
 }
 
+// SoA image of a one-matrix weight (nrows rows of ncols columns) from its AoS blocks.
+static std::vector<uint8_t> soa_from_aos(const std::vector<block_q8_0> & aos, int nrows, int ncols) {
+    std::vector<uint8_t> soa(aos.size() * sizeof(block_q8_0));
+    ggml_sycl_q8_0_aos_to_soa_kbn_host(soa.data(), aos.data(), ncols, nrows, nrows);
+    return soa;
+}
+
+// Scale of block kb of row `row` of an nrows-row one-matrix SoA image: the d plane is [blocks_per_row][nrows].
+static ggml_fp16_t soa_d_at(const uint8_t * d_plane, int row, int kb, int nrows) {
+    ggml_fp16_t d;
+    memcpy(&d, d_plane + ((size_t) kb * nrows + row) * sizeof(ggml_fp16_t), sizeof(d));
+    return d;
+}
+
 // ============================================================================
 // Test 1: Verify Q8_0 AoS to SoA reordering
 // ============================================================================
-// SoA layout: [all qs bytes contiguously][all d values contiguously]
+// SoA layout: [all qs bytes contiguously][the d plane, stored [blocks_per_row][nrows]]
 // For nrows x ncols matrix with blocks_per_row = ncols/QK8_0:
 //   qs section: nrows * ncols bytes (each element is int8)
 //   d section: nrows * blocks_per_row * sizeof(fp16) bytes
@@ -49,8 +70,8 @@ static ggml_fp16_t fp32_to_fp16(float f) {
 bool test_q8_0_reorder_layout() {
     printf("\n=== Test 1: Q8_0 AoS to SoA Reorder Layout ===\n");
 
-    const int nrows = 4;
-    const int ncols = 64;  // Must be multiple of QK8_0=32
+    const int nrows          = 5;
+    const int ncols          = 96;  // Must be multiple of QK8_0=32; several rows and several blocks per row
     const int blocks_per_row = ncols / QK8_0;
     const int total_blocks = nrows * blocks_per_row;
 
@@ -77,19 +98,14 @@ bool test_q8_0_reorder_layout() {
     printf("  qs section: 0 to %zu bytes\n", qs_bytes - 1);
     printf("  d section: %zu to %zu bytes\n", qs_bytes, total_soa_bytes - 1);
 
-    // Create SoA buffer (simulating what reorder_qw_q8_0 would produce)
-    std::vector<uint8_t> soa_data(total_soa_bytes, 0);
-
-    // Manually convert AoS to SoA to verify expected layout
-    uint8_t* qs_ptr = soa_data.data();
-    ggml_fp16_t* d_ptr = (ggml_fp16_t*)(soa_data.data() + qs_bytes);
-
-    for (int b = 0; b < total_blocks; b++) {
-        // Copy qs: each block's 32 int8 values go to consecutive positions
-        memcpy(qs_ptr + b * QK8_0, aos_data[b].qs, QK8_0);
-        // Copy d: each block's scale
-        d_ptr[b] = aos_data[b].d;
+    // Create the SoA buffer with the host producer of the layout
+    std::vector<uint8_t> soa_data = soa_from_aos(aos_data, nrows, ncols);
+    if (soa_data.size() != total_soa_bytes) {
+        printf("  FAIL: SoA buffer is %zu bytes, expected %zu\n", soa_data.size(), total_soa_bytes);
+        return false;
     }
+    const uint8_t *     d_plane = soa_data.data() + qs_bytes;
+    const ggml_fp16_t * d_ptr   = (const ggml_fp16_t *) d_plane;
 
     // Verify the layout
     bool passed = true;
@@ -114,17 +130,34 @@ bool test_q8_0_reorder_layout() {
     }
     if (passed) printf("  qs values: PASS\n");
 
-    // Check d values
+    // Check d values: block (row, kb) is plane element kb * nrows + row
     printf("Verifying d (scale) values...\n");
-    for (int b = 0; b < total_blocks && passed; b++) {
-        float expected = fp16_to_fp32(aos_data[b].d);
-        float actual = fp16_to_fp32(d_ptr[b]);
-        if (fabsf(expected - actual) > 1e-5f) {
-            printf("  FAIL: block=%d: expected %.6f, got %.6f\n", b, expected, actual);
-            passed = false;
+    for (int row = 0; row < nrows && passed; row++) {
+        for (int kb = 0; kb < blocks_per_row && passed; kb++) {
+            float expected = fp16_to_fp32(aos_data[row * blocks_per_row + kb].d);
+            float actual   = fp16_to_fp32(soa_d_at(d_plane, row, kb, nrows));
+            if (fabsf(expected - actual) > 1e-5f) {
+                printf("  FAIL: row=%d kb=%d: expected %.6f, got %.6f\n", row, kb, expected, actual);
+                passed = false;
+            }
         }
     }
     if (passed) printf("  d values: PASS\n");
+
+    // The plane is not in block order: row 1's scales sit nrows elements apart, not one
+    if (passed) {
+        for (int kb = 0; kb < blocks_per_row; kb++) {
+            const int   idx  = kb * nrows + 1;
+            const float row1 = fp16_to_fp32(aos_data[1 * blocks_per_row + kb].d);
+            if (fabsf(fp16_to_fp32(d_ptr[idx]) - row1) > 1e-5f) {
+                printf("  FAIL: plane element %d is not the scale of row 1 block %d\n", idx, kb);
+                passed = false;
+            }
+        }
+        if (passed) {
+            printf("  d plane order [kb][row]: PASS\n");
+        }
+    }
 
     // Print sample values for debugging
     printf("\nSample SoA data (first 2 blocks):\n");
@@ -135,7 +168,7 @@ bool test_q8_0_reorder_layout() {
     printf("  Block 1 qs[0:7]: ");
     for (int i = 0; i < 8; i++) printf("%3d ", (int)((int8_t*)soa_data.data())[QK8_0 + i]);
     printf("\n");
-    printf("  Block 1 d: %.4f\n", fp16_to_fp32(d_ptr[1]));
+    printf("  Block 1 d: %.4f\n", fp16_to_fp32(soa_d_at(d_plane, 0, 1, nrows)));
 
     printf("\nTest 1 %s\n", passed ? "PASSED" : "FAILED");
     return passed;
@@ -162,12 +195,12 @@ void dequantize_q8_0_soa(const uint8_t* soa_data, float* y, int nrows, int ncols
     const size_t d_offset = (size_t)nrows * ncols;
 
     const int8_t* qs_base = (const int8_t*)soa_data;
-    const ggml_fp16_t* d_base = (const ggml_fp16_t*)(soa_data + d_offset);
+    const uint8_t * d_plane = soa_data + d_offset;
 
     for (int row = 0; row < nrows; row++) {
         for (int block = 0; block < blocks_per_row; block++) {
             int global_block = row * blocks_per_row + block;
-            float d = fp16_to_fp32(d_base[global_block]);
+            float         d            = fp16_to_fp32(soa_d_at(d_plane, row, block, nrows));
             const int8_t* qs = qs_base + global_block * QK8_0;
 
             for (int i = 0; i < QK8_0; i++) {
@@ -200,17 +233,7 @@ bool test_q8_0_dequantize() {
     }
 
     // Convert to SoA
-    const size_t qs_bytes = (size_t)nrows * ncols;
-    const size_t d_bytes = (size_t)total_blocks * sizeof(ggml_fp16_t);
-    std::vector<uint8_t> soa_data(qs_bytes + d_bytes);
-
-    uint8_t* qs_ptr = soa_data.data();
-    ggml_fp16_t* d_ptr = (ggml_fp16_t*)(soa_data.data() + qs_bytes);
-
-    for (int b = 0; b < total_blocks; b++) {
-        memcpy(qs_ptr + b * QK8_0, aos_data[b].qs, QK8_0);
-        d_ptr[b] = aos_data[b].d;
-    }
+    std::vector<uint8_t> soa_data = soa_from_aos(aos_data, nrows, ncols);
 
     // Dequantize both
     std::vector<float> aos_result(total_elements);
@@ -262,18 +285,23 @@ float vec_dot_q8_0_q8_1_ref(const block_q8_0* x, const block_q8_1* y, int nb) {
     return sum;
 }
 
-float vec_dot_q8_0_soa_q8_1_ref(const uint8_t* x_soa, const block_q8_1* y,
-                                 int ncols, size_t d_offset) {
+// Dot of row `row` of an nrows-row one-matrix SoA weight with y.
+float vec_dot_q8_0_soa_q8_1_ref(const uint8_t *    x_soa,
+                                const block_q8_1 * y,
+                                int                ncols,
+                                size_t             d_offset,
+                                int                row,
+                                int                nrows) {
     const int nb = ncols / QK8_0;
     const int8_t* qs_base = (const int8_t*)x_soa;
-    const ggml_fp16_t* d_base = (const ggml_fp16_t*)(x_soa + d_offset);
+    const uint8_t * d_plane = x_soa + d_offset;
 
     float sum = 0.0f;
     for (int i = 0; i < nb; i++) {
-        float d0 = fp16_to_fp32(d_base[i]);
+        float d0 = fp16_to_fp32(soa_d_at(d_plane, row, i, nrows));
         float d1 = fp16_to_fp32(y[i].d);
 
-        const int8_t* qs = qs_base + i * QK8_0;
+        const int8_t * qs   = qs_base + ((size_t) row * nb + i) * QK8_0;
         int sumi = 0;
         for (int j = 0; j < QK8_0; j++) {
             sumi += (int)qs[j] * (int)y[i].qs[j];
@@ -288,22 +316,28 @@ bool test_q8_0_vec_dot() {
 
     const int ncols = 4096;  // Typical embedding dimension
     const int nb = ncols / QK8_0;
+    const int nrows = 5;     // A matrix of several rows: the scales of one row are nrows elements apart
+    const int row   = 3;     // The row whose dot is checked
 
     // Create random data
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> scale_dist(0.001f, 0.1f);
     std::uniform_int_distribution<int> quant_dist(-127, 127);
 
-    std::vector<block_q8_0> x_aos(nb);
+    std::vector<block_q8_0> x_aos((size_t) nrows * nb);
     std::vector<block_q8_1> y(nb);
 
-    for (int i = 0; i < nb; i++) {
+    for (size_t i = 0; i < x_aos.size(); i++) {
         x_aos[i].d = fp32_to_fp16(scale_dist(rng));
+        for (int j = 0; j < QK8_0; j++) {
+            x_aos[i].qs[j] = (int8_t) quant_dist(rng);
+        }
+    }
+    for (int i = 0; i < nb; i++) {
         y[i].d = fp32_to_fp16(scale_dist(rng));
 
         int sum = 0;
         for (int j = 0; j < QK8_0; j++) {
-            x_aos[i].qs[j] = (int8_t)quant_dist(rng);
             y[i].qs[j] = (int8_t)quant_dist(rng);
             sum += y[i].qs[j];
         }
@@ -311,21 +345,12 @@ bool test_q8_0_vec_dot() {
     }
 
     // Convert X to SoA
-    const size_t qs_bytes = (size_t)ncols;
-    const size_t d_bytes = (size_t)nb * sizeof(ggml_fp16_t);
-    std::vector<uint8_t> x_soa(qs_bytes + d_bytes);
+    const size_t         qs_bytes = (size_t) nrows * ncols;
+    std::vector<uint8_t> x_soa    = soa_from_aos(x_aos, nrows, ncols);
 
-    uint8_t* qs_ptr = x_soa.data();
-    ggml_fp16_t* d_ptr = (ggml_fp16_t*)(x_soa.data() + qs_bytes);
-
-    for (int b = 0; b < nb; b++) {
-        memcpy(qs_ptr + b * QK8_0, x_aos[b].qs, QK8_0);
-        d_ptr[b] = x_aos[b].d;
-    }
-
-    // Compute dot products
-    float aos_result = vec_dot_q8_0_q8_1_ref(x_aos.data(), y.data(), nb);
-    float soa_result = vec_dot_q8_0_soa_q8_1_ref(x_soa.data(), y.data(), ncols, qs_bytes);
+    // Compute dot products of row `row`
+    float aos_result = vec_dot_q8_0_q8_1_ref(x_aos.data() + (size_t) row * nb, y.data(), nb);
+    float soa_result = vec_dot_q8_0_soa_q8_1_ref(x_soa.data(), y.data(), ncols, qs_bytes, row, nrows);
 
     float diff = fabsf(aos_result - soa_result);
     float rel_diff = diff / fabsf(aos_result);
@@ -358,13 +383,13 @@ void matvec_q8_0_soa_ref(const uint8_t* W_soa, const block_q8_1* x,
     const size_t d_offset = (size_t)nrows * ncols;
 
     const int8_t* qs_base = (const int8_t*)W_soa;
-    const ggml_fp16_t* d_base = (const ggml_fp16_t*)(W_soa + d_offset);
+    const uint8_t * d_plane = W_soa + d_offset;
 
     for (int row = 0; row < nrows; row++) {
         float sum = 0.0f;
         for (int b = 0; b < nb; b++) {
             int global_block = row * nb + b;
-            float d0 = fp16_to_fp32(d_base[global_block]);
+            float d0           = fp16_to_fp32(soa_d_at(d_plane, row, b, nrows));
             float d1 = fp16_to_fp32(x[b].d);
 
             const int8_t* qs = qs_base + global_block * QK8_0;
@@ -415,17 +440,7 @@ bool test_q8_0_matvec() {
     }
 
     // Convert W to SoA
-    const size_t qs_bytes = (size_t)nrows * ncols;
-    const size_t d_bytes = (size_t)total_blocks * sizeof(ggml_fp16_t);
-    std::vector<uint8_t> W_soa(qs_bytes + d_bytes);
-
-    uint8_t* qs_ptr = W_soa.data();
-    ggml_fp16_t* d_ptr = (ggml_fp16_t*)(W_soa.data() + qs_bytes);
-
-    for (int b = 0; b < total_blocks; b++) {
-        memcpy(qs_ptr + b * QK8_0, W_aos[b].qs, QK8_0);
-        d_ptr[b] = W_aos[b].d;
-    }
+    std::vector<uint8_t> W_soa = soa_from_aos(W_aos, nrows, ncols);
 
     // Compute results
     std::vector<float> y_aos(nrows);
@@ -509,6 +524,13 @@ bool test_d_offset_calculation() {
         // Verify against AoS total size
         size_t aos_total_size = (size_t)total_blocks * sizeof(block_q8_0);
 
+        // The layout helper puts the d plane at the same byte offset
+        if (ggml_sycl_q8_0_soa_scale_plane_offset_bytes(nrows, blocks_per_row) != expected_d_offset) {
+            printf("  FAIL: ggml_sycl_q8_0_soa_scale_plane_offset_bytes(%d, %d) != %zu\n", nrows, blocks_per_row,
+                   expected_d_offset);
+            all_passed = false;
+        }
+
         printf("Matrix %d x %d:\n", nrows, ncols);
         printf("  blocks: %d, d_offset: %zu, soa_size: %zu, aos_size: %zu\n",
                total_blocks, expected_d_offset, expected_total_size, aos_total_size);
@@ -556,15 +578,9 @@ bool test_mmq_tile_loading() {
 
     // Convert to SoA
     const size_t d_offset = (size_t)nrows * ncols;
-    std::vector<uint8_t> soa_data(d_offset + total_blocks * sizeof(ggml_fp16_t));
+    std::vector<uint8_t> soa_data = soa_from_aos(aos_data, nrows, ncols);
 
-    uint8_t* qs_ptr = soa_data.data();
-    ggml_fp16_t* d_ptr = (ggml_fp16_t*)(soa_data.data() + d_offset);
-
-    for (int b = 0; b < total_blocks; b++) {
-        memcpy(qs_ptr + b * QK8_0, aos_data[b].qs, QK8_0);
-        d_ptr[b] = aos_data[b].d;
-    }
+    const uint8_t * d_plane = soa_data.data() + d_offset;
 
     // Simulate MMQ tile loading for a specific tile
     // Tile parameters (matching MMQ kernel)
@@ -612,7 +628,7 @@ bool test_mmq_tile_loading() {
         for (int blk = 0; blk < 2 && passed; blk++) {
             int global_block = (row_offset + row) * blocks_per_row + block_offset + blk;
 
-            float soa_d = fp16_to_fp32(d_ptr[global_block]);
+            float soa_d = fp16_to_fp32(soa_d_at(d_plane, row_offset + row, block_offset + blk, nrows));
             float aos_d = fp16_to_fp32(aos_data[global_block].d);
 
             if (fabsf(soa_d - aos_d) > 1e-5f) {

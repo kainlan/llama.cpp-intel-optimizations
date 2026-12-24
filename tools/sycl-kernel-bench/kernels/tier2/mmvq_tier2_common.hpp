@@ -1,13 +1,13 @@
 #pragma once
 
-#include <string>
-#include <vector>
-
-#include <sycl/sycl.hpp>
-
-#include "ggml.h"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/ggml-sycl-bench.hpp"
+#include "ggml-sycl/q8-scale-plane.hpp"
+#include "ggml.h"
+
+#include <string>
+#include <sycl/sycl.hpp>
+#include <vector>
 
 #if __has_include(<sycl/ext/oneapi/matrix/matrix.hpp>)
 #    include <sycl/ext/oneapi/matrix/matrix.hpp>
@@ -1530,6 +1530,7 @@ static inline void q8_0_tile_kernel_soa(const uint8_t * __restrict__ weight_qs,
                                         const int ncols_x,
                                         const int ncols_y,
                                         const int nrows_dst,
+                                        const int plane_rows,
                                         const int src1_stride_blocks,
                                         const int row_low,
                                         const int row_high,
@@ -1562,7 +1563,8 @@ static inline void q8_0_tile_kernel_soa(const uint8_t * __restrict__ weight_qs,
             if (row < row_high) {
                 const int64_t block_idx = static_cast<int64_t>(row) * num_k_blocks + k_block;
                 const int8_t * qs = reinterpret_cast<const int8_t *>(weight_qs + block_idx * Q8_0_QS_BYTES);
-                slm_scales_A[lane_id] = static_cast<float>(weight_d[block_idx]);
+                slm_scales_A[lane_id] =
+                    static_cast<float>(weight_d[ggml_sycl_q8_0_soa_scale_kbn_index(row, k_block, plane_rows)]);
 
                 const int base_idx = lane_id * XMX_K;
 #pragma unroll
@@ -1858,6 +1860,7 @@ static inline void q8_0_tile_db_kernel_soa(const uint8_t * __restrict__ weight_q
                                            const int ncols_x,
                                            const int ncols_y,
                                            const int nrows_dst,
+                                           const int plane_rows,
                                            const int src1_stride_blocks,
                                            const int row_low,
                                            const int row_high,
@@ -1894,7 +1897,7 @@ static inline void q8_0_tile_db_kernel_soa(const uint8_t * __restrict__ weight_q
                 const int64_t block_idx = static_cast<int64_t>(row) * num_k_blocks;
                 const int8_t * qs = reinterpret_cast<const int8_t *>(weight_qs + block_idx * Q8_0_QS_BYTES);
                 slm_scales_A[buf_load * SLM_SCALES_A_SIZE + lane_id] =
-                    static_cast<float>(weight_d[block_idx]);
+                    static_cast<float>(weight_d[ggml_sycl_q8_0_soa_scale_kbn_index(row, 0, plane_rows)]);
 
                 const int base_idx = buf_load * SLM_A_SIZE + lane_id * XMX_K;
 #pragma unroll
@@ -1953,7 +1956,7 @@ static inline void q8_0_tile_db_kernel_soa(const uint8_t * __restrict__ weight_q
                     const int64_t block_idx = static_cast<int64_t>(row) * num_k_blocks + next_k;
                     const int8_t * qs = reinterpret_cast<const int8_t *>(weight_qs + block_idx * Q8_0_QS_BYTES);
                     slm_scales_A[buf_load * SLM_SCALES_A_SIZE + lane_id] =
-                        static_cast<float>(weight_d[block_idx]);
+                        static_cast<float>(weight_d[ggml_sycl_q8_0_soa_scale_kbn_index(row, next_k, plane_rows)]);
 
                     const int base_idx = buf_load * SLM_A_SIZE + lane_id * XMX_K;
 #pragma unroll
@@ -2198,6 +2201,7 @@ static inline void q8_0_cf2_kernel_soa(const uint8_t * __restrict__ weight_qs,
                                        const int ncols_x,
                                        const int ncols_y,
                                        const int nrows_dst,
+                                       const int plane_rows,
                                        const int src1_stride_blocks,
                                        const int row_low,
                                        const int row_high,
@@ -2237,7 +2241,8 @@ static inline void q8_0_cf2_kernel_soa(const uint8_t * __restrict__ weight_qs,
             if (row < row_high) {
                 const int64_t block_idx = static_cast<int64_t>(row) * num_k_blocks + k_block;
                 const int8_t * qs = reinterpret_cast<const int8_t *>(weight_qs + block_idx * Q8_0_QS_BYTES);
-                slm_scales_A[lane_id] = static_cast<float>(weight_d[block_idx]);
+                slm_scales_A[lane_id] =
+                    static_cast<float>(weight_d[ggml_sycl_q8_0_soa_scale_kbn_index(row, k_block, plane_rows)]);
 
                 const int base_idx = lane_id * XMX_K;
 #pragma unroll
@@ -2488,6 +2493,7 @@ static inline void q8_0_cf4_kernel_soa(const uint8_t * __restrict__ weight_qs,
                                        const int ncols_x,
                                        const int ncols_y,
                                        const int nrows_dst,
+                                       const int plane_rows,
                                        const int src1_stride_blocks,
                                        const int row_low,
                                        const int row_high,
@@ -2521,7 +2527,8 @@ static inline void q8_0_cf4_kernel_soa(const uint8_t * __restrict__ weight_qs,
             if (row < row_high) {
                 const int64_t block_idx = static_cast<int64_t>(row) * num_k_blocks + k_block;
                 const int8_t * qs = reinterpret_cast<const int8_t *>(weight_qs + block_idx * Q8_0_QS_BYTES);
-                slm_scales_A[lane_id] = static_cast<float>(weight_d[block_idx]);
+                slm_scales_A[lane_id] =
+                    static_cast<float>(weight_d[ggml_sycl_q8_0_soa_scale_kbn_index(row, k_block, plane_rows)]);
 
                 const int base_idx = lane_id * XMX_K;
 #pragma unroll
@@ -3026,6 +3033,8 @@ inline bool launch_xmx_tile_soa(const ggml_sycl::mmvq_bench_args & args,
     const int ncols_x = static_cast<int>(args.ncols);
     const int ncols_y = static_cast<int>(args.batch);
     const int nrows_dst = static_cast<int>(args.dst_row_stride);
+    // Rows of the one matrix whose Q8_0 scale plane the buffer holds (the plane is stored [K/32][rows]).
+    const int       plane_rows         = static_cast<int>(args.nrows);
     const int src1_stride_blocks = static_cast<int>(args.src1_padded_col_size / XMX_K);
     const uint8_t * activations = static_cast<const uint8_t *>(args.activations);
     float * output = args.output;
@@ -3091,11 +3100,9 @@ inline bool launch_xmx_tile_soa(const ggml_sycl::mmvq_bench_args & args,
                                offset += SLM_SCALES_A_SIZE * 4;
                                float * slm_scales_B = reinterpret_cast<float *>(shared + offset);
 
-                               q8_0_tile_kernel_soa(weight_qs, weight_d, activations, output,
-                                                    ncols_x, ncols_y, nrows_dst,
-                                                    src1_stride_blocks, row_low, row_high,
-                                                    slm_A, slm_B, slm_C, slm_scales_A, slm_scales_B,
-                                                    item);
+                               q8_0_tile_kernel_soa(weight_qs, weight_d, activations, output, ncols_x, ncols_y,
+                                                    nrows_dst, plane_rows, src1_stride_blocks, row_low, row_high, slm_A,
+                                                    slm_B, slm_C, slm_scales_A, slm_scales_B, item);
                            });
         });
     }
@@ -3122,6 +3129,8 @@ inline bool launch_xmx_tile_db_soa(const ggml_sycl::mmvq_bench_args & args,
     const int ncols_x = static_cast<int>(args.ncols);
     const int ncols_y = static_cast<int>(args.batch);
     const int nrows_dst = static_cast<int>(args.dst_row_stride);
+    // Rows of the one matrix whose Q8_0 scale plane the buffer holds (the plane is stored [K/32][rows]).
+    const int       plane_rows         = static_cast<int>(args.nrows);
     const int src1_stride_blocks = static_cast<int>(args.src1_padded_col_size / XMX_K);
     const uint8_t * activations = static_cast<const uint8_t *>(args.activations);
     float * output = args.output;
@@ -3188,11 +3197,9 @@ inline bool launch_xmx_tile_db_soa(const ggml_sycl::mmvq_bench_args & args,
                                offset += SLM_SCALES_A_SIZE_DB * 4;
                                float * slm_scales_B = reinterpret_cast<float *>(shared + offset);
 
-                               q8_0_tile_db_kernel_soa(weight_qs, weight_d, activations, output,
-                                                       ncols_x, ncols_y, nrows_dst,
-                                                       src1_stride_blocks, row_low, row_high,
-                                                       slm_A, slm_B, slm_C, slm_scales_A, slm_scales_B,
-                                                       item);
+                               q8_0_tile_db_kernel_soa(weight_qs, weight_d, activations, output, ncols_x, ncols_y,
+                                                       nrows_dst, plane_rows, src1_stride_blocks, row_low, row_high,
+                                                       slm_A, slm_B, slm_C, slm_scales_A, slm_scales_B, item);
                            });
         });
     }
@@ -3220,6 +3227,8 @@ inline bool launch_xmx_cf2_soa(const ggml_sycl::mmvq_bench_args & args,
     const int ncols_x = static_cast<int>(args.ncols);
     const int ncols_y = static_cast<int>(args.batch);
     const int nrows_dst = static_cast<int>(args.dst_row_stride);
+    // Rows of the one matrix whose Q8_0 scale plane the buffer holds (the plane is stored [K/32][rows]).
+    const int       plane_rows         = static_cast<int>(args.nrows);
     const int src1_stride_blocks = static_cast<int>(args.src1_padded_col_size / XMX_K);
     const uint8_t * activations = static_cast<const uint8_t *>(args.activations);
     float * output = args.output;
@@ -3295,11 +3304,9 @@ inline bool launch_xmx_cf2_soa(const ggml_sycl::mmvq_bench_args & args,
                                offset += SLM_SCALES_A_SIZE * 4;
                                float * slm_scales_B = reinterpret_cast<float *>(shared + offset);
 
-                               q8_0_cf2_kernel_soa(weight_qs, weight_d, activations, output,
-                                                   ncols_x, ncols_y, nrows_dst,
-                                                   src1_stride_blocks, row_low, row_high,
-                                                   slm_A, slm_B, slm_C, slm_scales_A, slm_scales_B,
-                                                   item);
+                               q8_0_cf2_kernel_soa(weight_qs, weight_d, activations, output, ncols_x, ncols_y,
+                                                   nrows_dst, plane_rows, src1_stride_blocks, row_low, row_high, slm_A,
+                                                   slm_B, slm_C, slm_scales_A, slm_scales_B, item);
                            });
         });
     }
@@ -3327,6 +3334,8 @@ inline bool launch_xmx_cf4_soa(const ggml_sycl::mmvq_bench_args & args,
     const int ncols_x = static_cast<int>(args.ncols);
     const int ncols_y = static_cast<int>(args.batch);
     const int nrows_dst = static_cast<int>(args.dst_row_stride);
+    // Rows of the one matrix whose Q8_0 scale plane the buffer holds (the plane is stored [K/32][rows]).
+    const int       plane_rows         = static_cast<int>(args.nrows);
     const int src1_stride_blocks = static_cast<int>(args.src1_padded_col_size / XMX_K);
     const uint8_t * activations = static_cast<const uint8_t *>(args.activations);
     float * output = args.output;
@@ -3394,11 +3403,9 @@ inline bool launch_xmx_cf4_soa(const ggml_sycl::mmvq_bench_args & args,
                                offset += SLM_SCALES_A_SIZE * 4;
                                float * slm_scales_B = reinterpret_cast<float *>(shared + offset);
 
-                               q8_0_cf4_kernel_soa(weight_qs, weight_d, activations, output,
-                                                   ncols_x, ncols_y, nrows_dst,
-                                                   src1_stride_blocks, row_low, row_high,
-                                                   slm_A, slm_B, slm_C, slm_scales_A, slm_scales_B,
-                                                   item);
+                               q8_0_cf4_kernel_soa(weight_qs, weight_d, activations, output, ncols_x, ncols_y,
+                                                   nrows_dst, plane_rows, src1_stride_blocks, row_low, row_high, slm_A,
+                                                   slm_B, slm_C, slm_scales_A, slm_scales_B, item);
                            });
         });
     }

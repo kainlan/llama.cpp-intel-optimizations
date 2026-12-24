@@ -558,7 +558,7 @@ TABLE_TAKERS = {
     # The secondary card's ring table (`ring.dev_ptrs`, on the opt-in multi-GPU route): outside the census.
     "mmvq_submit_mxfp4_soa_batched": 1,
     # R3's fused XMX kernels, fed the extra's table that R3 reads, cast to their typed pointee.
-    "launch_fused_xmx_moe_q8_0_soa": 1,
+    "launch_fused_xmx_moe_q8_0_soa_kbn": 1,
     "try_fused_xmx_moe_mxfp4_tiled": 1,
     "try_fused_xmx_moe_mxfp4_soa": 1,
     # A table of graph-node descriptors for the retained-activation flush, read on the host: no expert storage,
@@ -2349,7 +2349,7 @@ MUTANTS = [
        "                    reinterpret_cast<const uint8_t * const *>(repack_srcs.data()), true);\n")], "table-takers"),
     ("new-call-of-a-templated-xmx-launcher",
      [("gs", R13_WOQ_FALLBACK,
-       R13_WOQ_FALLBACK + "                sycl::event ev2 = moe_xmx::launch_fused_xmx_moe_q8_0_soa<8, 4>(\n"
+       R13_WOQ_FALLBACK + "                sycl::event ev2 = moe_xmx::launch_fused_xmx_moe_q8_0_soa_kbn<8, 4>(\n"
        "                    *stream, sycl::event{}, nullptr, nullptr,\n"
        "                    reinterpret_cast<const int8_t * const *>(repack_srcs.data()), true);\n")], "table-takers"),
     # The removed per-expert fallback's forms put back in the XMX sorted path, one at a time, before its refusal.
@@ -2403,8 +2403,8 @@ MUTANTS = [
     # A per-expert GEMM launched straight from a moe_xmx launcher, not through the removed helper.
     ("xmx-sorted-launches-a-per-expert-gemm-again",
      [("gs", XMX_SORTED_REFUSAL_LINES,
-       "    moe_xmx::launch_xmx_moe_gemm_q8_0_soa<4, 4>(nullptr, nullptr, q_tokens, token_scales, sorted_output, 1,\n"
-       "                                                out_dim, in_dim, xmx_cfg, *stream);\n"
+       "    moe_xmx::launch_xmx_moe_gemm_q8_0_coalesced<4, 4>(nullptr, nullptr, q_tokens, token_scales, sorted_output,\n"
+       "                                                      1, out_dim, in_dim, xmx_cfg, *stream);\n"
        + XMX_SORTED_REFUSAL_LINES)],
      "xmx-sorted-no-per-expert"),
     ("xmx-scatter-failure-skips-the-hold",
@@ -2509,7 +2509,8 @@ BENIGN = [
      [("gs", R13_SUBMITTED, "            // No ggml_sycl_moe_resident_decode_retention here: the drain covers the "
        "declines.\n" + R13_SUBMITTED)]),
     ("respace-r3-templated-launcher",
-     [("gs", "moe_xmx::launch_fused_xmx_moe_q8_0_soa<4, 4>(\n", "moe_xmx::launch_fused_xmx_moe_q8_0_soa< 4, 4 >(\n")]),
+     [("gs", "moe_xmx::launch_fused_xmx_moe_q8_0_soa_kbn<4, 4>(\n",
+       "moe_xmx::launch_fused_xmx_moe_q8_0_soa_kbn< 4, 4 >(\n")]),
     # R13's lease hold declared with its arguments re-wrapped, and a comment inside its publication.
     ("r13-hold-declaration-rewrapped",
      [("gs", R13_HOLD_ARMED,

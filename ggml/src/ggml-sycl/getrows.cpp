@@ -21,6 +21,7 @@
 #include "ggml-cpu/ops.h"
 #include "ggml-impl.h"
 #include "mem-ops.hpp"
+#include "q8-scale-plane.hpp"
 #include "sycl-kernel-profiler.hpp"
 
 #include <algorithm>
@@ -710,9 +711,13 @@ static void ggml_sycl_trace_q8_0_aos_get_rows_access(ggml_backend_sycl_context &
         (void *) dst_d, (float) first_block.d, (int) first_block.qs[0]);
 }
 
+// One part of a row's bytes. A segment of run_count > 1 is the Q8_0 SOA scale plane: bytes_per_row is the row's
+// scales in all, and run kb (bytes_per_row / run_count bytes) of every row lies at element kb * plane_rows + row,
+// so the scales of one row are run_count runs apart (q8-scale-plane.hpp).
 struct get_rows_stream_segment {
     size_t src_base      = 0;
     size_t bytes_per_row = 0;
+    size_t run_count     = 1;
 };
 
 struct get_rows_stream_ctx {
@@ -722,6 +727,7 @@ struct get_rows_stream_ctx {
     const int32_t *             row_indices     = nullptr;
     size_t                      row_count       = 0;
     int64_t                     row_base        = 0;
+    int64_t                     plane_rows      = 0;  // rows of one matrix of the source buffer (scale-plane runs)
     layout_mode                 layout          = GGML_LAYOUT_AOS;
     const uint8_t *             src_base        = nullptr;
     size_t                      row_total_bytes = 0;
@@ -843,14 +849,17 @@ static bool get_rows_build_stream_segments(const ggml_tensor *   src0,
                                            layout_mode           layout,
                                            int64_t               ncols,
                                            int64_t               total_rows,
+                                           int64_t               matrix_rows,
                                            get_rows_stream_ctx & ctx) {
     ctx.segment_count   = 0;
     ctx.row_total_bytes = 0;
+    ctx.plane_rows      = matrix_rows;
 
-    const auto add_segment = [&](size_t bytes_per_row) {
+    const auto add_segment = [&](size_t bytes_per_row, size_t run_count = 1) {
         GGML_ASSERT(ctx.segment_count < 4);
         ctx.segments[ctx.segment_count].src_base      = 0;
         ctx.segments[ctx.segment_count].bytes_per_row = bytes_per_row;
+        ctx.segments[ctx.segment_count].run_count     = run_count;
         ctx.segment_count++;
         ctx.row_total_bytes += bytes_per_row;
     };
@@ -876,7 +885,8 @@ static bool get_rows_build_stream_segments(const ggml_tensor *   src0,
                 const size_t q_bytes = static_cast<size_t>(ncols);
                 const size_t d_bytes = blocks_per_row * sizeof(ggml_half);
                 add_segment(q_bytes);
-                add_segment(d_bytes);
+                // SOA: the scale plane is blocks_per_row runs; COALESCED keeps a row-major plane.
+                add_segment(d_bytes, layout == GGML_LAYOUT_SOA ? blocks_per_row : 1);
             }
             break;
         case GGML_TYPE_Q6_K:
@@ -967,7 +977,9 @@ static void k_get_rows(const void *                            src0,
 // SoA (Structure of Arrays) version of k_get_rows for reordered quantized tensors
 // In SoA layout: all qs bytes come first, then all d (scale) bytes
 // This requires computing separate pointers for qs and d data
-template <int qk, int qr, dequantize_kernel_t_reorder dequantize_kernel_reorder, typename dst_t>
+// Q4_0 keeps its scales in block order. kbn_plane marks the Q8_0 scale plane, stored [blocks_per_row][plane_rows]
+// per matrix (q8-scale-plane.hpp); plane_rows is the row count of one matrix of the buffer and is unused otherwise.
+template <int qk, int qr, bool kbn_plane, dequantize_kernel_t_reorder dequantize_kernel_reorder, typename dst_t>
 static void k_get_rows_reorder(const void *             src0,
                                const int32_t *          src1,
                                dst_t *                  dst,
@@ -985,6 +997,7 @@ static void k_get_rows_reorder(const void *             src0,
                                size_t                   s12,
                                int64_t                  row_offset,
                                int64_t                  d_offset,
+                               int64_t                  plane_rows,
                                int64_t                  i10_0,
                                const sycl::nd_item<3> & item_ct1) {
     const int     i00 = (item_ct1.get_group(2) * item_ct1.get_local_range(2) + item_ct1.get_local_id(2)) * 2;
@@ -1011,7 +1024,8 @@ static void k_get_rows_reorder(const void *             src0,
 
     // In SoA layout:
     // - qs data is contiguous from start: offset = row * bytes_per_row + block_offset + elem_offset
-    // - d data starts at d_offset: offset = d_offset + global_block_index * sizeof(half)
+    // - d data starts at d_offset: block order (Q4_0), offset = d_offset + global_block_index * sizeof(half); the
+    //   Q8_0 plane of a matrix is [blocks_per_row][plane_rows], and i01 counts the rows of every matrix in order
     // Byte sizes depend on quantization type:
     //   Q4_0 (qr=2): 4 bits/elem → ne00/2 bytes/row, qk/2 bytes/block
     //   Q8_0 (qr=1): 8 bits/elem → ne00 bytes/row, qk bytes/block
@@ -1021,8 +1035,12 @@ static void k_get_rows_reorder(const void *             src0,
     const void * qs_ptr          = (const char *) src0 + i01 * bytes_per_row + ib_local * bytes_per_block + iqs;
 
     // dequantize using SoA kernel
+    int64_t d_index = ib_global;
+    if constexpr (kbn_plane) {
+        d_index = ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer(i01, ib_local, plane_rows, blocks_per_row);
+    }
     dfloat2 v;
-    dequantize_kernel_reorder(d_ptr, ib_global, qs_ptr, 0, v);
+    dequantize_kernel_reorder(d_ptr, d_index, qs_ptr, 0, v);
 
     dst_row[iybs + iqs + 0]        = v.x();
     dst_row[iybs + iqs + y_offset] = v.y();
@@ -2125,8 +2143,9 @@ static void get_rows_q8_0_coalesced_sycl(ggml_backend_sycl_context & ctx,
     GGML_UNUSED(ctx);
 }
 
-// SoA dispatch function for reordered Q4_0/Q8_0 tensors
-template <int qk, int qr, dequantize_kernel_t_reorder dq_reorder>
+// SoA dispatch function for reordered Q4_0/Q8_0 tensors. plane_rows: rows of one matrix of the buffer (see
+// k_get_rows_reorder); read only when kbn_plane is set.
+template <int qk, int qr, bool kbn_plane, dequantize_kernel_t_reorder dq_reorder>
 static void get_rows_sycl_reorder(ggml_backend_sycl_context & ctx,
                                   const ggml_tensor *         src0,
                                   const ggml_tensor *         src1,
@@ -2136,8 +2155,13 @@ static void get_rows_sycl_reorder(ggml_backend_sycl_context & ctx,
                                   float *                     dst_dd,
                                   int64_t                     row_offset,
                                   int64_t                     d_offset,
+                                  int64_t                     plane_rows,
                                   queue_ptr                   stream) {
     GGML_TENSOR_BINARY_OP_LOCALS
+
+    if constexpr (kbn_plane) {
+        GGML_ASSERT(plane_rows > 0);
+    }
 
     const sycl::range<3> block_dims(1, 1, SYCL_GET_ROWS_BLOCK_SIZE);
     const int            block_num_x = (ne00 + 2 * SYCL_GET_ROWS_BLOCK_SIZE - 1) / (2 * SYCL_GET_ROWS_BLOCK_SIZE);
@@ -2157,9 +2181,9 @@ static void get_rows_sycl_reorder(ggml_backend_sycl_context & ctx,
     for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
         const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
         stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-            k_get_rows_reorder<qk, qr, dq_reorder, float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01,
-                                                          nb02, nb03, s10, s11, s12, row_offset, d_offset, i10_0,
-                                                          item_ct1);
+            k_get_rows_reorder<qk, qr, kbn_plane, dq_reorder, float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2,
+                                                                     s3, nb01, nb02, nb03, s10, s11, s12, row_offset,
+                                                                     d_offset, plane_rows, i10_0, item_ct1);
         });
     }
 
@@ -2323,8 +2347,8 @@ static void ggml_sycl_get_rows_dispatch_slice(ggml_backend_sycl_context & ctx,
                 const int64_t ne00     = src0->ne[0];
                 const int64_t d_offset = storage_rows * ne00 / 2;
                 if (layout == GGML_LAYOUT_SOA) {
-                    get_rows_sycl_reorder<QK4_0, QR4_0, dequantize_q4_0_reorder>(ctx, src0, src1, dst, src0_dd, src1_dd,
-                                                                                 dst_dd, row_offset, d_offset, stream);
+                    get_rows_sycl_reorder<QK4_0, QR4_0, false, dequantize_q4_0_reorder>(
+                        ctx, src0, src1, dst, src0_dd, src1_dd, dst_dd, row_offset, d_offset, 0, stream);
                 } else if (layout == GGML_LAYOUT_COALESCED) {
                     get_rows_q4_0_coalesced_sycl(ctx, src0, src1, dst, src0_dd, src1_dd, dst_dd, row_offset, d_offset,
                                                  stream);
@@ -2352,8 +2376,10 @@ static void ggml_sycl_get_rows_dispatch_slice(ggml_backend_sycl_context & ctx,
                                            ggml_sycl_q8_0_coalesced_row_quants_bytes(static_cast<int>(ne00 / QK8_0))) :
                         storage_rows * ne00;
                 if (layout == GGML_LAYOUT_SOA) {
-                    get_rows_sycl_reorder<QK8_0, QR8_0, dequantize_q8_0_reorder>(ctx, src0, src1, dst, src0_dd, src1_dd,
-                                                                                 dst_dd, row_offset, d_offset, stream);
+                    // The slice is a compact buffer of storage_rows rows (the gathered rows): one matrix, so its
+                    // scale plane has storage_rows rows.
+                    get_rows_sycl_reorder<QK8_0, QR8_0, true, dequantize_q8_0_reorder_kbn>(
+                        ctx, src0, src1, dst, src0_dd, src1_dd, dst_dd, row_offset, d_offset, storage_rows, stream);
                 } else if (layout == GGML_LAYOUT_COALESCED) {
                     get_rows_q8_0_coalesced_sycl(ctx, src0, src1, dst, src0_dd, src1_dd, dst_dd, row_offset, d_offset,
                                                  stream);
@@ -2378,6 +2404,23 @@ static void ggml_sycl_get_rows_dispatch_slice(ggml_backend_sycl_context & ctx,
         default:
             get_rows_host_weight_unsupported(src0);
     }
+}
+
+// Byte offset, from the start of the source buffer, of run `run` of source row `row` (a row of the whole storage
+// tensor) of a segment. A one-run segment is the row's contiguous bytes. The runs of a scale plane are
+// blocks_per_row single scales; the plane of each matrix follows the previous one, so `row` counts the rows of
+// every matrix and is split at plane_rows.
+static size_t get_rows_stream_src_offset(const get_rows_stream_ctx &     ctx,
+                                         const get_rows_stream_segment & seg,
+                                         int64_t                         row,
+                                         size_t                          run) {
+    const size_t run_bytes = seg.bytes_per_row / seg.run_count;
+    if (seg.run_count == 1) {
+        return seg.src_base + static_cast<size_t>(row) * seg.bytes_per_row;
+    }
+    return seg.src_base + static_cast<size_t>(ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer(
+                              row, static_cast<int64_t>(run), ctx.plane_rows, static_cast<int64_t>(seg.run_count))) *
+                              run_bytes;
 }
 
 static sycl::event get_rows_stream_copy(sycl::queue &                    queue,
@@ -2419,12 +2462,17 @@ static sycl::event get_rows_stream_copy(sycl::queue &                    queue,
         uint8_t * host_slice         = static_cast<uint8_t *>(host_stage.ptr);
         size_t    dst_segment_offset = 0;
         for (int seg_idx = 0; seg_idx < ctx->segment_count; ++seg_idx) {
-            const auto & seg = ctx->segments[seg_idx];
+            const auto & seg       = ctx->segments[seg_idx];
+            const size_t run_bytes = seg.bytes_per_row / seg.run_count;
             for (size_t i = 0; i < row_count; ++i) {
-                const int32_t   row_idx = ctx->row_indices[row_start + i] + static_cast<int32_t>(ctx->row_base);
-                const uint8_t * src = ctx->src_base + seg.src_base + static_cast<size_t>(row_idx) * seg.bytes_per_row;
-                void *          dst = host_slice + dst_segment_offset + i * seg.bytes_per_row;
-                std::memcpy(dst, src, seg.bytes_per_row);
+                const int32_t row_idx = ctx->row_indices[row_start + i] + static_cast<int32_t>(ctx->row_base);
+                for (size_t run = 0; run < seg.run_count; ++run) {
+                    const uint8_t * src     = ctx->src_base + get_rows_stream_src_offset(*ctx, seg, row_idx, run);
+                    // The slice is a compact buffer of row_count rows: its runs follow each other.
+                    const size_t    dst_run = ggml_sycl_soa_stream_run_offset_bytes(run, i, row_count, run_bytes);
+                    void *          dst     = host_slice + dst_segment_offset + dst_run;
+                    std::memcpy(dst, src, run_bytes);
+                }
             }
             dst_segment_offset += row_count * seg.bytes_per_row;
         }
@@ -2452,19 +2500,23 @@ static sycl::event get_rows_stream_copy(sycl::queue &                    queue,
     GGML_ASSERT(src_handle.valid() && dst_handle.valid());
 
     for (int seg_idx = 0; seg_idx < ctx->segment_count; ++seg_idx) {
-        const auto & seg = ctx->segments[seg_idx];
+        const auto & seg       = ctx->segments[seg_idx];
+        const size_t run_bytes = seg.bytes_per_row / seg.run_count;
         for (size_t i = 0; i < row_count; ++i) {
-            const int32_t row_idx    = ctx->row_indices[row_start + i] + static_cast<int32_t>(ctx->row_base);
-            const size_t  src_offset = seg.src_base + static_cast<size_t>(row_idx) * seg.bytes_per_row;
-            const size_t  dst_offset = dst_segment_offset + i * seg.bytes_per_row;
-            try {
-                last_evt = ggml_sycl::mem_copy_async(dst_handle, dst_offset, src_handle, src_offset, seg.bytes_per_row,
-                                                     queue, cur_deps);
-            } catch (const sycl::exception & e) {
-                GGML_LOG_ERROR("[GET_ROWS] stream copy enqueue failed: %s\n", e.what());
-                throw;
+            const int32_t row_idx = ctx->row_indices[row_start + i] + static_cast<int32_t>(ctx->row_base);
+            for (size_t run = 0; run < seg.run_count; ++run) {
+                const size_t src_offset = get_rows_stream_src_offset(*ctx, seg, row_idx, run);
+                const size_t dst_offset =
+                    dst_segment_offset + ggml_sycl_soa_stream_run_offset_bytes(run, i, row_count, run_bytes);
+                try {
+                    last_evt = ggml_sycl::mem_copy_async(dst_handle, dst_offset, src_handle, src_offset, run_bytes,
+                                                         queue, cur_deps);
+                } catch (const sycl::exception & e) {
+                    GGML_LOG_ERROR("[GET_ROWS] stream copy enqueue failed: %s\n", e.what());
+                    throw;
+                }
+                cur_deps.assign(1, last_evt);
             }
-            cur_deps.assign(1, last_evt);
         }
         dst_segment_offset += row_count * seg.bytes_per_row;
     }
@@ -2766,7 +2818,7 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tens
             const bool          weights_evictable = ggml_backend_sycl_weights_evictable();
             get_rows_stream_ctx stream_ctx{};
             const bool          segments_ok =
-                get_rows_build_stream_segments(src0, layout, src0->ne[0], storage_rows, stream_ctx);
+                get_rows_build_stream_segments(src0, layout, src0->ne[0], storage_rows, storage->ne[1], stream_ctx);
             bool streamed = false;
             if (ggml_sycl_get_rows_trace_enabled()) {
                 GGML_LOG_INFO("[GET_ROWS] stream setup: segments_ok=%d row_bytes=%zu layout=%d tensor=%s\n",
@@ -3169,8 +3221,9 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tens
                     // d_offset = total qs bytes = storage_rows * ne00 / 2 (for Q4_0: 16 bytes qs per 32 values)
                     const int64_t ne00     = src0->ne[0];
                     const int64_t d_offset = storage_rows * ne00 / 2;
-                    get_rows_sycl_reorder<QK4_0, QR4_0, dequantize_q4_0_reorder>(
-                        ctx, src0, dst->src[1], dst, layout_base, src1_i32, dst_d, row_offset, d_offset, ctx.stream());
+                    get_rows_sycl_reorder<QK4_0, QR4_0, false, dequantize_q4_0_reorder>(
+                        ctx, src0, dst->src[1], dst, layout_base, src1_i32, dst_d, row_offset, d_offset, 0,
+                        ctx.stream());
                 } else if (layout == GGML_LAYOUT_COALESCED && layout_base) {
                     // Coalesced layout: word-major within tiles
                     // d_offset = total qs bytes = storage_rows * ne00 / 2 (for Q4_0: 16 bytes qs per 32 values)
@@ -3200,12 +3253,13 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tens
         case GGML_TYPE_Q8_0:
             {
                 if (layout == GGML_LAYOUT_SOA && layout_base) {
-                    // SoA layout: all qs first, then all d
+                    // SoA layout: all qs first, then one scale plane per matrix
                     // d_offset = total qs bytes = storage_rows * ne00 (for Q8_0: 32 bytes qs per 32 values)
                     const int64_t ne00     = src0->ne[0];
                     const int64_t d_offset = storage_rows * ne00;
-                    get_rows_sycl_reorder<QK8_0, QR8_0, dequantize_q8_0_reorder>(
-                        ctx, src0, dst->src[1], dst, layout_base, src1_i32, dst_d, row_offset, d_offset, ctx.stream());
+                    get_rows_sycl_reorder<QK8_0, QR8_0, true, dequantize_q8_0_reorder_kbn>(
+                        ctx, src0, dst->src[1], dst, layout_base, src1_i32, dst_d, row_offset, d_offset, storage->ne[1],
+                        ctx.stream());
                 } else if (layout == GGML_LAYOUT_COALESCED && layout_base) {
                     // Coalesced layout: word-major within padded fixed-size tiles.
                     const int64_t ne00           = src0->ne[0];
