@@ -95,7 +95,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
             ggml_tensor * gate = nullptr;
             // Schedule the independent projections before any of their consumers, at every batch size: decode
-            // fuses them into one launch, and the 512-row prompt group (Q, K, V and the gate as consecutive
+            // fuses them into one launch, and the prompt group (Q, K, V and the gate as consecutive
             // MUL_MATs) is found only in this order. The ops are the same and every consumer still follows its
             // producers, so no result changes. The cost is the gate's output staying live through attention
             // (one n_tokens x 4096 F32 tensor), which the compute buffer reserve sees because it plans from a

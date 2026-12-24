@@ -511,6 +511,26 @@ no `-ngl`, and llama-bench's own context (`-p 512 -n 128`). The cells are the me
 
 ---
 
+## Dense Q8_0 on the stored int8 weights, FA-on — 2026-12-23, `83c148c2e0`, driver 26.44
+
+These come from the interleaved A/B of llama.cpp-2zsc against its merge base `2139d46991` (order old, new, new, old;
+3 repetitions per run; every run `bench-guard: VALID`). The command was `llama-bench -p 512 -n 128 -fa on` with no
+`-ngl`. Each cell is the mean of the two runs of its arm.
+
+| Device (selector) | Model | PP512 t/s, old | PP512 t/s, new | TG128 t/s, old | TG128 t/s, new |
+|---|---|---:|---:|---:|---:|
+| Arc Pro B70 (`level_zero:0`) | Mistral 7B Q8_0 | 2262 | **6140** | 67.3 | **66.9** |
+| Arc Pro B70 (`level_zero:0`) | Gemma 4 E4B Q8_0 | 6115 | **8660** | 66.8 | **67.2** |
+| Arc Pro B50 (`level_zero:1`) | Mistral 7B Q8_0 | 1111 | **2198** | 27.0 | **26.8** |
+| Arc Pro B50 (`level_zero:1`) | Gemma 4 E4B Q8_0 | 3015 | **4179** | 34.6 | **35.1** |
+
+- The Gemma PP512 samples spread by about 8% (B50) and 9% (B70) inside one run. Do not gate on a smaller move.
+- Prompt batches of 4 and 8 rows were timed in the same runs. Their worst change was -1.1% (Mistral, B50, 8 rows).
+- The new arm was built at `65c9d875d6`, which differs from `83c148c2e0` only in two Python test scripts.
+- The same binary gives the old path with `GGML_SYCL_Q8_DENSE_LAYOUT=coalesced GGML_SYCL_ONEDNN_WOQ_Q8=0`.
+
+---
+
 ## MoE executor: Qwen3.8 B70 prefill and the GPT-OSS B50 control (2026-10, llama.cpp-36j0)
 
 The executor cost model and the prefill expert ring (epic `llama.cpp-36j0`) exist to move prompt

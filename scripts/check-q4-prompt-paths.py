@@ -11,24 +11,25 @@ Four declines per batch are the shape of the graph, against 101 uses, and are ac
 the embeddings (no weight product follows), the first layer's attention norm (no residual add precedes it), and the
 last layer's attention norm, whose product the gather of the output rows also reads, with the second look at it that
 starts from its own RMS_NORM node.
-A batch whose 512 rows are all outputs (llama-perplexity scores the second half of a context that way) keeps its last
-layer at 512 rows behind the gather of the output rows; with any other number of outputs that layer has fewer rows and
-no path looks at it. Per such batch the graph adds four more declines: the last layer's attn_gate_proj ("projection
-shape, type or name does not match", one, and only at that layer, because the gather parts it from Q, K and V), the
-fused norm whose chain ends at that gate ("the node after the chain does not start a Q4_K prompt projection group",
-one) and two more "chain node 2 ... is not the ADD of the residual". The number of such batches is read from the log,
-as the runs of both the out and the ffn path at the last layer (the highest layer a q path ran at), and the extra
-declines are accepted only up to that count.
+The paths take a batch of 64 to 512 rows. A batch with 64 or more output rows (llama-perplexity scores the second
+half of a context that way) keeps its last layer, behind the gather of the output rows, in that range; with fewer
+outputs no path looks at that layer. Per such batch the graph adds four more declines: the last layer's
+attn_gate_proj ("projection shape, type or name does not match", one, and only at that layer, because the gather
+parts it from Q, K and V), the fused norm whose chain ends at that gate ("the node after the chain does not start a
+Q4_K prompt projection group", one) and two more "chain node 2 ... is not the ADD of the residual". The number of
+such batches is read from the log, as the runs of both the out and the ffn path at the last layer (the highest layer
+a q path ran at), and the extra declines are accepted only up to that count.
 Exit 1 otherwise, naming the paths that never ran and the declined reasons with their counts. Exit 2 when the
 log holds no such line at all (wrong flag, wrong build). Exit 2 as well, with one line, when a log cannot be read.
 Pass --no-norm for a run with bit 10 cleared (a bit 9 only run): it fails when the log holds a "fused norm" line.
 
-Pass --int8-ffn for a run with GGML_SYCL_PP_FFN_INT8=1: the 8-bit feed-forward product prints
+The 8-bit feed-forward product is the default (GGML_SYCL_PP_FFN_INT8 unset or 1): it prints
 "[SYCL-GRAPH] Q4_K prompt ffn_int8: <node> n=<count>" in place of the exact "ffn" line, and one
-"[SYCL-GRAPH] Q4_K int8 FFN declined at <node>: <reason>: <detail>" per refusal (the group then runs exact). The mode
-requires ffn_int8 to have run, no exact ffn group to have run (a layer that fell back is a failure here, not a pass)
-and no int8 refusal. Without the flag an ffn_int8 line is a failure: the switch was on in a run that expected the exact
-product.
+"[SYCL-GRAPH] Q4_K int8 FFN declined at <node>: <reason>: <detail>" per refusal (the group then runs exact). By default
+the check requires ffn_int8 to have run, no exact ffn group to have run (a layer that fell back is a failure here, not
+a pass) and no int8 refusal.
+Pass --exact-ffn for a run with GGML_SYCL_PP_FFN_INT8=0: the exact "ffn" line is required and an ffn_int8 line is a
+failure. --int8-ffn is still accepted and changes nothing, so old command lines work.
 
     scripts/check-q4-prompt-paths.py <log> [<log> ...]
     scripts/check-q4-prompt-paths.py --self-test
@@ -52,13 +53,14 @@ NORM_EXPECTED = {
         (1, "the last layer's attention input, also read by the gather of the output rows"),
 }
 NORM_USES_PER_BATCH = 100  # 101 in a 52-layer batch
-# What a batch with 512 output rows adds on top, per such batch (see the docstring). Keyed like NORM_EXPECTED, and by
-# the bare reason for the one projection decline, which is also pinned to the last layer's attn_gate_proj.
+# What a batch with 64 or more output rows adds on top, per such batch (see the docstring). Keyed like
+# NORM_EXPECTED, and by the bare reason for the one projection decline, which is also pinned to the last layer's
+# attn_gate_proj.
 ALL_OUTPUT_EXPECTED = {
     "(group): the node after the chain does not start a Q4_K prompt projection group":
-        (1, "the last layer's norm of a batch with 512 output rows"),
+        (1, "the last layer's norm of a batch with 64 or more output rows"),
     "(chain): chain node 2 (after the weight product) is not the ADD of the residual":
-        (2, "the chains around the last layer of a batch with 512 output rows"),
+        (2, "the chains around the last layer of a batch with 64 or more output rows"),
 }
 SHAPE_DECLINE = "projection shape, type or name does not match"
 SHAPE_DECLINE_NODE = "attn_gate_proj"
@@ -110,7 +112,7 @@ def scan(lines):
 
 
 def batches_all_output(layer_runs):
-    """Batches whose rows are all outputs: the last layer runs both out and ffn at 512 rows, which fewer outputs trim."""
+    """Batches with 64 or more output rows: the last layer runs both out and ffn, which fewer outputs trim away."""
     layers = [layer for (path, layer) in layer_runs if path == "q"]
     if not layers:
         return None, 0
@@ -119,7 +121,8 @@ def batches_all_output(layer_runs):
     return last, min(layer_runs[("out", last)], ffn)
 
 
-def verdict(lines, norm=True, int8=False):
+def verdict(lines, norm=True, exact_ffn=False):
+    int8 = not exact_ffn
     ran, declined, first_decline, layer_runs, decline_nodes = scan(lines)
     last_layer, all_output = batches_all_output(layer_runs)
     paths = (INT8_PATHS if int8 else PATHS) + (("norm",) if norm else ())
@@ -138,13 +141,13 @@ def verdict(lines, norm=True, int8=False):
                    f"{sum(n for r, n in declined.items() if r.startswith('fused norm declined'))} refusal(s)")
         code = 1
     if int8 and ran["ffn"]:
-        out.append(f"FAIL: {ran['ffn']} exact ffn groups ran with GGML_SYCL_PP_FFN_INT8=1 (int8 refused or not planned)")
+        out.append(f"FAIL: {ran['ffn']} exact ffn groups ran by default (int8 refused or not planned)")
         code = 1
     if not int8 and ran["ffn_int8"]:
-        out.append(f"FAIL: {ran['ffn_int8']} ffn_int8 groups ran in a run that expected the exact product")
+        out.append(f"FAIL: {ran['ffn_int8']} ffn_int8 groups ran with GGML_SYCL_PP_FFN_INT8=0 (--exact-ffn)")
         code = 1
     if all_output:
-        out.append(f"batches with 512 output rows (last layer {last_layer} ran out and ffn): {all_output}")
+        out.append(f"batches with 64 or more output rows (last layer {last_layer} ran out and ffn): {all_output}")
     for reason, n in declined.most_common():
         key = reason.removeprefix("fused norm declined ")
         per_batch, whose = NORM_EXPECTED.get(key, (0, ""))
@@ -154,12 +157,12 @@ def verdict(lines, norm=True, int8=False):
             at_last = decline_nodes[reason][f"{SHAPE_DECLINE_NODE}-{last_layer}"]
             if 0 < at_last <= all_output:
                 out.append(f"expected: {at_last} declined: {reason} (the last layer's {SHAPE_DECLINE_NODE} of a "
-                           f"batch with 512 output rows)")
+                           f"batch with 64 or more output rows)")
                 n -= at_last
                 if not n:
                     continue
         # The rate of the graph's own declines is per batch, counted by the norm's uses; the extra ones are counted
-        # in the batches with 512 output rows, so the sum is compared in hundredths of a batch.
+        # in the batches with 64 or more output rows, so the sum is compared in hundredths of a batch.
         allowed = per_batch * ran["norm"] + extra * all_output * NORM_USES_PER_BATCH
         if allowed and n * NORM_USES_PER_BATCH <= allowed:
             out.append(f"expected: {n} declined: {reason} ({whose or extra_whose})")
@@ -215,13 +218,13 @@ def self_test():
     ]
     int8_cases = [
         ("int8: every path ran, ffn as ffn_int8", int8_good, 0),
-        ("int8: only the exact ffn ran (switch off or not planned)", good, 1),
+        ("int8: only the exact ffn ran (switch at 0 or not planned)", good, 1),
         ("int8: ffn_int8 never ran", [l for l in int8_good if "ffn_int8" not in l], 1),
         ("int8: one layer fell back to the exact group", int8_good + [good[1]], 1),
         ("int8: a refusal", int8_good + [int8_declined], 1),
         ("int8: no Q4_K line", ["nothing"], 2),
     ]
-    # Whole batches of three layers (last layer 2). Few output rows trim the last layer to q and kv; a batch with 512
+    # Whole batches of three layers (last layer 2). Few output rows trim the last layer to q and kv; a batch with many
     # output rows runs out and ffn there too, declines the gate projection and the norm after the ffn, and
     # has two more chain declines. Every batch has the embedding norm, the two attention norms and the gather read.
     def batch(all_output):
@@ -253,8 +256,8 @@ def self_test():
     shape_more = "[SYCL-GRAPH] Q4_K prompt declined at attn_gate_proj-2: " + SHAPE_DECLINE
     cases += [
         ("batches with few output rows only", batch(False) * 3, 0),
-        ("batches with few and with 512 output rows", batch(False) * 2 + batch(True), 0),
-        ("every batch with 512 output rows", batch(True) * 3, 0),
+        ("batches with few and with many output rows", batch(False) * 2 + batch(True), 0),
+        ("every batch with many output rows", batch(True) * 3, 0),
         ("one more gate decline than such batches", batch(False) * 2 + batch(True) + [shape_more], 1),
         ("the gate decline at another layer", batch(False) * 2 + batch(True) + [shape_far], 1),
         ("one more group decline than such batches", batch(False) * 2 + batch(True) + [group_more], 1),
@@ -272,20 +275,24 @@ def self_test():
             lines = [l for l in good if "fused norm" not in l] + [norm_other]
         elif no_norm:
             lines = [l for l in good if "fused norm" not in l]
-        got, _ = verdict(lines, norm=not no_norm)
+        got, _ = verdict(lines, norm=not no_norm, exact_ffn=True)
         if got != want:
             print(f"self-test FAIL {name}: exit {got}, want {want}")
             failed += 1
     for name, lines, want in int8_cases:
-        got, _ = verdict(lines, int8=True)
+        got, _ = verdict(lines)
         if got != want:
             print(f"self-test FAIL {name}: exit {got}, want {want}")
             failed += 1
-    got, _ = verdict(int8_good)
+    got, _ = verdict(int8_good, exact_ffn=True)
     if got != 1:
-        print(f"self-test FAIL ffn_int8 in a run that expected the exact product: exit {got}, want 1")
+        print(f"self-test FAIL ffn_int8 in a run with --exact-ffn: exit {got}, want 1")
         failed += 1
-    _, text = verdict(int8_good + [int8_declined, int8_declined], int8=True)
+    got, _ = verdict(good, exact_ffn=True)
+    if got != 0:
+        print(f"self-test FAIL exact ffn with --exact-ffn: exit {got}, want 0")
+        failed += 1
+    _, text = verdict(int8_good + [int8_declined, int8_declined])
     if not any("2 declined: int8 FFN declined: dead buffers overlap" in t for t in text):
         print("self-test FAIL: int8 refusals are not grouped by reason with a count")
         failed += 1
@@ -310,8 +317,8 @@ def main(argv):
     if argv[1:] == ["--self-test"]:
         return self_test()
     norm = "--no-norm" not in argv
-    int8 = "--int8-ffn" in argv
-    argv = [a for a in argv if a not in ("--no-norm", "--int8-ffn")]
+    exact_ffn = "--exact-ffn" in argv
+    argv = [a for a in argv if a not in ("--no-norm", "--exact-ffn", "--int8-ffn")]  # --int8-ffn: the default now
     if len(argv) < 2:
         print(__doc__)
         return 2
@@ -323,7 +330,7 @@ def main(argv):
         except OSError as exc:
             print(f"cannot read the log {path}: {exc.strerror or exc}")
             return 2
-    code, text = verdict(lines, norm, int8)
+    code, text = verdict(lines, norm, exact_ffn)
     print("\n".join(text))
     return code
 

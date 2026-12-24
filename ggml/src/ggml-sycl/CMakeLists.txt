@@ -87,7 +87,7 @@ file(GLOB   GGML_SOURCES_SYCL "*.cpp")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_joint_matrix.*\\.cpp$")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_tensor_parallel\\.cpp$")
 # q4-prompt.cpp is the Q4_K prompt projection kernels, norm-prompt.cpp the fused norm kernel that feeds them and
-# q4-int8-prompt.cpp the 8-bit FFN product (opt-in, GGML_SYCL_PP_FFN_INT8): their
+# q4-int8-prompt.cpp the 8-bit FFN product (the default, GGML_SYCL_PP_FFN_INT8=0 turns it off): their
 # own shared library when the AOT large-GRF link is available (ggml-sycl-prompt, below), else compiled into ggml-sycl
 # there.
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "/(q4|norm)-prompt\\.cpp$|/q4-int8-prompt\\.cpp$")
@@ -6900,8 +6900,10 @@ set_tests_properties(test-moe-pp-batched-dequant-nvfp4-f16 PROPERTIES
     TIMEOUT 600
 )
 
-# The Q4_K prompt projection kernels on the B70 (llama.cpp-3m0d): the five 512-row shapes against deterministic oneDNN in
-# bits, against a host reference in tolerance, and an uncut control that must differ in bits. It allocates device
+# The Q4_K prompt projection kernels on the B70 (llama.cpp-3m0d): the five shapes at row counts of 64 to 512 against
+# deterministic oneDNN (in bits at 512 rows and for the elements that none of the kernel's longer runs reduces in the
+# same order, else a count of differences), against the kernel's own longer runs in bits, against a host reference in
+# tolerance, and two controls that must differ in bits. It allocates device
 # buffers through the unified cache and loads a weight the size of a model layer, so it carries the model label, which
 # keeps it out of the unattended ctest sweep. Pinned to the B70; a run with no G31 exits 77.
 add_executable(test-sycl-q4-prompt-device
@@ -9623,6 +9625,22 @@ if (BUILD_TESTING AND NOT GGML_BACKEND_DL)
             TIMEOUT 30)
     endif()
 
+    # Raw USM handed back to the driver leaves the allocation registry with it (llama.cpp-otcb). The real free
+    # functions run on opencl:cpu, so no GPU, model or unified cache is touched; pinned there so an unpinned ctest
+    # never enumerates the iGPU. SKIP_RETURN_CODE 77 is a host without that device.
+    add_executable(test-sycl-raw-free-unregisters
+        tests/test-raw-free-unregisters.cpp)
+    target_link_libraries(test-sycl-raw-free-unregisters PRIVATE
+        ggml-sycl-private-fixtures)
+    set_target_properties(test-sycl-raw-free-unregisters PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME test-sycl-raw-free-unregisters COMMAND test-sycl-raw-free-unregisters)
+    set_tests_properties(test-sycl-raw-free-unregisters PROPERTIES
+        LABELS "sycl;allocator;owner;host;hostonly"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 60)
+
     # The host WEIGHT zone is exact bytes plus named terms. Arm 1 sizes a synthetic Q2_K-shaped inventory through the
     # real planner under a mocked device table; arm 2, the census, constructs the unified cache and allocates through
     # it, so the binary is registered like the tier tests above: cache and gpu-serial, serial, selector pinned, and a
@@ -10481,7 +10499,8 @@ if not [l for l in compiled.splitlines() if "failpoint" in l.lower()]:
         test-q8-0-layout-cache-path-mmvq
         test-mmq-q6k-gpu
         test-dmmv-q6k-coalesced
-        test-dmmv-q4-0-coalesced)
+        test-dmmv-q4-0-coalesced
+        test-sycl-raw-free-unregisters)
     if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
         list(APPEND _ggml_sycl_private_fixture_consumers test-sycl-file-mapped-tier test-sycl-host-cpu-tier)
     endif()
