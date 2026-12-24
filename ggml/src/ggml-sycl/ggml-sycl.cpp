@@ -42,6 +42,7 @@
 #include <numeric>
 #include <optional>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -124,6 +125,7 @@
 #include "ggml-sycl/graph-recorder-scope.hpp"
 #include "ggml-sycl/host-weight-alias.hpp"
 #include "ggml-sycl/kernel-selection.hpp"
+#include "ggml-sycl/kv-decode-room-slots.hpp"
 #include "ggml-sycl/kv-region-registry.hpp"
 #include "ggml-sycl/l144i-probe.hpp"
 #include "ggml-sycl/lazy-gather.hpp"
@@ -12426,6 +12428,141 @@ struct ggml_sycl_host_tenants_install_guard {
     void keep() { id = 0; }
 };
 
+// The held device room of the decode KV, one holder a device (kv-decode-room-slots.hpp).  Allocated once and never
+// destroyed, like the KV region registries, so a backend freed during static destruction still finds it.
+static ggml_sycl::kv_decode_room_hold & ggml_sycl_kv_decode_room_hold(int device) {
+    static ggml_sycl::kv_decode_room_hold * const holds = new ggml_sycl::kv_decode_room_hold[GGML_SYCL_MAX_DEVICES];
+    return holds[device];
+}
+
+// One layer's slot of the room: an owner-first allocation in the device's KV zone, never spilled past it.  The handle
+// holds the allocation and its last drop frees it.  A null handle refuses.
+static ggml_sycl::kv_region_handle ggml_sycl_kv_decode_room_slot_alloc(int                                    device,
+                                                                       const ggml_sycl::kv_decode_room_slot & slot) {
+    auto *        cache = ggml_sycl::get_unified_cache_for_device(device);
+    sycl::queue * queue = cache ? &cache->get_queue() : &ggml_sycl_get_device(device).default_queue();
+
+    ggml_sycl::alloc_request req{};
+    req.queue                               = queue;
+    req.device                              = device;
+    req.size                                = slot.bytes();
+    req.alignment                           = ggml_sycl::KV_DECODE_ROOM_ALIGNMENT;
+    req.intent.role                         = ggml_sycl::alloc_role::KV;
+    req.intent.category                     = ggml_sycl::runtime_category::KV_CACHE;
+    req.intent.cohort_id                    = ggml_sycl::KV_DECODE_ROOM_COHORT;
+    req.intent.lifetime                     = ggml_sycl::alloc_lifetime::DEVICE;
+    req.intent.owner                        = { ggml_sycl::alloc_owner_kind::DEVICE, static_cast<uint64_t>(device) };
+    req.intent.constraints.must_device      = true;
+    req.intent.constraints.prefer_vram_zone = ggml_sycl::vram_zone_id::KV;
+    req.intent.constraints.forbid_vram_zone_spill = true;
+    ggml_sycl::allocation_result allocation       = ggml_sycl::unified_allocate_owner(req);
+    if (!allocation) {
+        return nullptr;
+    }
+    auto handle = std::make_shared<ggml_sycl::mem_handle>(
+        ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS));
+    const auto resolved = handle->resolve(device);
+    if (!resolved.ptr || !resolved.on_device) {
+        return nullptr;
+    }
+    return handle;
+}
+
+// Give a context the device room the published plan of its model holds: join the room already held on its device, else
+// allocate every slot.  A plan that asked for none does nothing.  It never fails the publish: a room that cannot be
+// held is said once at WARN and the context opens as it does with none.
+static void ggml_sycl_kv_decode_room_open(const ggml_backend_sycl_context * ctx, const ggml_sycl_model_token & model) {
+    if (!ctx || ctx->device < 0 || ctx->device >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    ggml_sycl::kv_decode_room room;
+    int                       plan_device = -1;
+    size_t                    displaced   = 0;
+    {
+        std::lock_guard lock(g_tensor_inventory_mutex);
+        const auto snapshot = ggml_sycl::lifecycle_select_placement_plan(model.model_id, model.load_txn_id, model.slot,
+                                                                         model.slot_generation);
+        if (!snapshot || !snapshot->plan) {
+            return;
+        }
+        room        = snapshot->plan->decode_room;
+        plan_device = snapshot->plan->device_id;
+        displaced   = snapshot->plan->decode_room_displaced_triplets;
+    }
+    if (room.refusal == ggml_sycl::kv_decode_room_refusal::OFF) {
+        return;
+    }
+
+    // One line a load: a republish of the same model says nothing again.
+    static std::mutex         said_mutex;
+    static std::set<uint64_t> said_held;
+    static std::set<uint64_t> said_refused;
+    const auto                say_refused = [&](const char * why) {
+        std::lock_guard<std::mutex> lock(said_mutex);
+        if (said_refused.insert(model.load_txn_id).second) {
+            GGML_LOG_WARN("[KV-ROOM] device %d: asked for the decode KV room and held none: %s\n", ctx->device, why);
+        }
+    };
+
+    if (!room.held()) {
+        say_refused(ggml_sycl::kv_decode_room_refusal_name(room.refusal));
+        return;
+    }
+    if (plan_device != ctx->device) {
+        say_refused("the plan's device is not this backend's");
+        return;
+    }
+    const uint64_t exec_id = ggml_sycl_context_execution_id(ctx);
+    if (exec_id == 0) {
+        say_refused("the context has no execution identity");
+        return;
+    }
+    ggml_sycl::kv_decode_room_hold & hold  = ggml_sycl_kv_decode_room_hold(ctx->device);
+    auto                             table = hold.join(exec_id);
+    if (!table) {
+        uint32_t refused_slot = 0;
+        auto     made         = ggml_sycl::kv_decode_room_table::reserve(
+            room,
+            [&](const ggml_sycl::kv_decode_room_slot & s) {
+                return ggml_sycl_kv_decode_room_slot_alloc(ctx->device, s);
+            },
+            &refused_slot);
+        if (!made) {
+            const std::string why = "the device allocation of layer slot " + std::to_string(refused_slot) +
+                                    " failed (room " + std::to_string(room.bytes) + " bytes)";
+            say_refused(why.c_str());
+            return;
+        }
+        table = hold.install(exec_id, std::move(made));
+    }
+    std::lock_guard<std::mutex> lock(said_mutex);
+    if (said_held.insert(model.load_txn_id).second) {
+        GGML_LOG_WARN(
+            "[KV-ROOM] device %d: held the decode KV room: %zu layer slots of %u cells, %zu bytes (%.1f MiB), "
+            "%zu expert triplets displaced; no compute uses it yet\n",
+            ctx->device, table->n_slots(), table->n_cells(), table->bytes(), table->bytes() / (1024.0 * 1024.0),
+            displaced);
+        if (table->n_cells() != room.n_cells || table->bytes() != room.bytes) {
+            GGML_LOG_WARN(
+                "[KV-ROOM] device %d: that room was held for another context; this model's plan asked for %u cells "
+                "and %zu bytes\n",
+                ctx->device, room.n_cells, room.bytes);
+        }
+    }
+}
+
+// The context ended.  The last one that joined the room releases it.  Never throws.
+static void ggml_sycl_kv_decode_room_drop(int device, uint64_t context_id) noexcept {
+    try {
+        if (context_id == 0 || device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
+            return;
+        }
+        ggml_sycl_kv_decode_room_hold(device).drop(context_id);
+    } catch (...) {
+        GGML_LOG_ERROR("[KV-ROOM] the decode KV room of an ended context could not be dropped; it stays held\n");
+    }
+}
+
 // The end of an execution context is the end of its id, and the registry entries it keyed (the host
 // reservation and the published section) go with it: the backend destructor drops them too, but only
 // while the backend still carries the id, and finish_drain / close_if_idle reset that first.  The drop is
@@ -12438,6 +12575,7 @@ static void ggml_sycl_execution_drop_context_registry_entries(uint64_t context_i
         if (devices[device]) {
             ggml_sycl_published_section_erase(device, context_id);
             ggml_sycl_host_tenants_erase(device, context_id);
+            ggml_sycl_kv_decode_room_drop(device, context_id);
         }
     }
 }
@@ -32137,6 +32275,16 @@ static ggml_sycl_lifecycle_result ggml_sycl_set_runtime_context_for_model_impl(
             // stored the table stays; a throw before that leaves the guard to take the table back.
             ggml_sycl_published_section_set(backend_ctx, section);
             host_tenants_installed.keep();
+        } catch (const ggml_sycl_fallback_error &) {
+            throw;
+        } catch (...) {
+            return GGML_SYCL_LIFECYCLE_EFFECT_FAILED;
+        }
+    }
+    // The decode KV's device room is taken when the context opens, from the plan the transaction left live.
+    if (inner_ok && backend_ctx) {
+        try {
+            ggml_sycl_kv_decode_room_open(backend_ctx, model);
         } catch (const ggml_sycl_fallback_error &) {
             throw;
         } catch (...) {
@@ -54005,6 +54153,8 @@ struct ggml_backend_sycl_buffer_type_context {
 // end.  Every SYCL buffer type that hands out a non-null base must therefore
 // request at least this alignment from the allocator.
 static constexpr size_t GGML_SYCL_BUFFER_BASE_ALIGNMENT = 128;
+static_assert(ggml_sycl::KV_DECODE_ROOM_ALIGNMENT == GGML_SYCL_BUFFER_BASE_ALIGNMENT,
+              "a room row tensor starts at the buffer base alignment");
 
 // Publish a device buffer only if its base honours the alignment contract above.
 // Failing the allocation is recoverable — ggml-alloc reports it and the scheduler
@@ -62531,6 +62681,7 @@ ggml_backend_sycl_context::~ggml_backend_sycl_context() {
     const uint64_t context_id = ggml_sycl_context_execution_id(this);
     ggml_sycl_published_section_erase(device, context_id);
     ggml_sycl_host_tenants_erase(device, context_id);
+    ggml_sycl_kv_decode_room_drop(device, context_id);
     ggml_sycl_execution_unbind_backend(this);
     {
         std::lock_guard<std::mutex> lock(g_backend_context_by_device_mutex);
