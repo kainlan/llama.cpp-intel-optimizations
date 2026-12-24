@@ -207,6 +207,30 @@ ggml_tensor * llama_kv_cache::kv_layer::get(ggml_tensor * host, ggml_tensor * co
 }
 
 //
+// llama_kv_room_stay
+//
+
+bool llama_kv_room_stay::count_batch(bool one_token) {
+    n_run = one_token ? std::min(n_run + 1, MIN_STAY) : 0;
+
+    return one_token && (n_steps > 0 || n_run >= n_need);
+}
+
+void llama_kv_room_stay::count_step() {
+    n_steps = std::min(n_steps + 1, MIN_STAY);
+}
+
+void llama_kv_room_stay::end() {
+    if (n_steps == 0) {
+        return;
+    }
+
+    n_need  = n_steps < MIN_STAY ? MIN_STAY : 1;
+    n_run   = 0;
+    n_steps = 0;
+}
+
+//
 // llama_kv_room
 //
 
@@ -481,6 +505,7 @@ bool llama_kv_room::take_back() {
         return false;
     }
     room_marks.clear();
+    stay.end();
     return true;
 }
 
@@ -498,6 +523,7 @@ void llama_kv_room::mark(llama_kv_form side, uint32_t cell) {
 
 void llama_kv_room::reset_host() {
     room_marks.clear();
+    stay.end();
     for (uint32_t i = 0; i < n_cells; ++i) {
         host_marks.insert(i);
     }

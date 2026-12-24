@@ -131,6 +131,28 @@ struct llama_kv_room_steps {
     uint64_t max_replays = 0;
 };
 
+// The stay rule (docs/design/sycl-kv-commits-with-fill.md 8.6). A stay is the time the room has the authority, from its
+// first step to the next move back. A move there and back in the middle of decode costs many steps of gain, so after a
+// stay shorter than MIN_STAY steps the next move in waits for MIN_STAY one-token batches in a row. Otherwise the first
+// one-token batch moves in.
+struct llama_kv_room_stay {
+    static constexpr uint32_t MIN_STAY = 32;
+
+    // counts the batch of an apply, one token or not; true if it may run in the room
+    bool count_batch(bool one_token);
+
+    // a step runs in the room
+    void count_step();
+
+    // the authority is back with the host
+    void end();
+
+  private:
+    uint32_t n_steps = 0;  // steps of the stay in progress, 0 outside one, counted up to MIN_STAY
+    uint32_t n_run   = 0;  // one-token batches in a row, counted up to MIN_STAY
+    uint32_t n_need  = 1;  // the run the next move in asks for
+};
+
 // A second set of K and V tensors, with fewer cells, for the layers of one memory whose KV is in host memory. A
 // one-token decode step can run on it (LLAMA_KV_FORM_ROOM). Each side records the cells it wrote that the other one
 // does not have, and is brought up to date before it is used. llama_kv_cache reaches its K and V only through an
@@ -165,6 +187,8 @@ public:
 
     // The room has cells the host does not.
     bool is_ahead() const { return !room_marks.empty(); }
+
+    llama_kv_room_stay & get_stay() { return stay; }
 
     // Bring the room up to date. False: a copy failed, the host still holds everything and the call can be repeated.
     bool move_in();
@@ -218,9 +242,10 @@ private:
 
     const uint32_t n_cells;
 
-    llama_kv_form form      = LLAMA_KV_FORM_HOST;
-    bool          retired   = false;
-    bool          host_only = false;
+    llama_kv_form      form      = LLAMA_KV_FORM_HOST;
+    bool               retired   = false;
+    bool               host_only = false;
+    llama_kv_room_stay stay;
 
     std::vector<twin> twins;
     llama_memory_bufs bufs;

@@ -728,19 +728,20 @@ bool llama_memory_hybrid_idx_context::room_apply() {
         cells.insert(cells.end(), st.pad_cells.begin(), st.pad_cells.end());
     }
 
-    // a one-token decode step whose reads and writes are all below the room's size
+    // a one-token decode step whose reads and writes are all below the room's size, and that the stay rule lets in
     const uint32_t n_cells = room->get_n_cells();
 
-    const bool fits = attn->get_n_ubatch() == 1 && get_ubatch().n_tokens == 1 && attn->get_n_kv() <= n_cells &&
-                      (idx == nullptr || idx->get_n_kv() <= n_cells) &&
-                      std::all_of(cells.begin(), cells.end(), [&](uint32_t cell) { return cell < n_cells; });
+    // counted before the take back below, which restarts the run of one-token batches after a stay
+    const bool may_enter = room->get_stay().count_batch(attn->get_n_ubatch() == 1 && get_ubatch().n_tokens == 1);
 
-    // TODO: the stay rule goes here, so that a run of batches that change shape does not move the KV every time
+    const bool fits = may_enter && attn->get_n_kv() <= n_cells && (idx == nullptr || idx->get_n_kv() <= n_cells) &&
+                      std::all_of(cells.begin(), cells.end(), [&](uint32_t cell) { return cell < n_cells; });
 
     // a move in that fails leaves the host with everything, so the step runs there
     llama_kv_form form = LLAMA_KV_FORM_HOST;
     if (fits && !room->is_host_only() && room->move_in()) {
         form = LLAMA_KV_FORM_ROOM;
+        room->get_stay().count_step();
     } else if (!room->take_back()) {
         LLAMA_LOG_ERROR("%s: the KV could not be copied back from the decode room\n", __func__);
         return false;

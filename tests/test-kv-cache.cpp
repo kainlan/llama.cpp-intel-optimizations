@@ -382,6 +382,16 @@ struct room_pair {
         return d.form;
     }
 
+    // one-token steps that each run in the room
+    void room_steps(int n, llama_seq_id seq = 0) {
+        for (int i = 0; i < n; ++i) {
+            room_expect(step(1, seq) == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", name);
+        }
+    }
+
+    // room steps enough that the stay is long: the first one-token batch after the next move back moves in again
+    void long_stay(llama_seq_id seq = 0) { room_steps(llama_kv_room_stay::MIN_STAY, seq); }
+
     // what a state save sees, which first copies back what only the room holds
     void check_state() const {
         room_expect(room_state(*dev) == room_state(*host), "the saved state differs from the host twin's", name);
@@ -449,14 +459,10 @@ static void test_decode_room() {
     {
         room_pair m(*model, "write in the room, save the state");
         room_expect(m.step(5) == LLAMA_KV_FORM_HOST, "a prompt ubatch is not host form", m.name);
-        for (int i = 0; i < 6; ++i) {
-            room_expect(m.step() == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", m.name);
-        }
+        m.long_stay();
         m.check_state();
         // the records are cleared by the copies, the next steps are still complete
-        for (int i = 0; i < 3; ++i) {
-            m.step();
-        }
+        m.room_steps(3);
         m.check_state();
     }
 
@@ -484,9 +490,7 @@ static void test_decode_room() {
         m.step(5);
         const std::vector<uint8_t> saved = room_state(*m.host);
         const llama_pos            end   = m.next[0];
-        for (int i = 0; i < 4; ++i) {
-            m.step();
-        }
+        m.long_stay();
         for (llama_memory_hybrid_idx * mem : { m.dev.get(), m.host.get() }) {
             room_io_read io(saved);
             mem->state_read(io);
@@ -509,9 +513,9 @@ static void test_decode_room() {
         // other bytes go into the cells the sequence held, in the room
         m.seq_rm(0, 0, -1);
         m.next[0] = 0;
-        for (int i = 0; i < 4; ++i) {
-            room_expect(m.step(1, 0) == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", m.name);
-        }
+        m.room_steps(4);
+        // steps of the other sequence, which keep the cells above, so that the step after the read moves in at once
+        m.long_stay(1);
         for (llama_memory_hybrid_idx * mem : { m.dev.get(), m.host.get() }) {
             room_io_read io(saved.data);
             mem->state_read(io, 0, 0);
@@ -525,13 +529,12 @@ static void test_decode_room() {
     {
         room_pair m(*model, "clear");
         m.step(9);
-        m.step();
-        m.step();
+        m.long_stay();
         m.dev->clear(true);
         m.host->clear(true);
         m.next[0] = 0;
         m.step(3);
-        m.step();
+        m.room_steps(1);
         m.check_state();
     }
 
@@ -555,6 +558,7 @@ static void test_decode_room() {
         room_pair m(*model, "pooled row below the frontier");
         m.step(10);
         m.step();
+        m.long_stay(1);  // of the other sequence, so that the pools of the first one stay as they are
         m.check_state();
         m.seq_rm(0, 2, 4);
         room_expect(m.step() == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", m.name);
@@ -633,6 +637,7 @@ static void test_decode_room() {
         for (int i = 0; i < 4; ++i) {
             m.step();
         }
+        m.long_stay(1);  // of the other sequence, so that the step after the failed read moves in at once
 
         budget     = used;
         bool threw = false;
@@ -645,7 +650,7 @@ static void test_decode_room() {
         room_expect(threw, "a sequence state read passed although the room's cells could not be copied back", m.name);
         budget = INT_MAX;
         m.check_state();
-        m.step();
+        m.room_steps(1);
 
         budget = used;
         threw  = false;
@@ -669,14 +674,14 @@ static void test_decode_room() {
         m.dev->get_room()->set_copy(room_copy_limited(&budget, &used));
 
         m.step(5);
-        m.step();
+        m.long_stay();
         budget = used;
         m.dev->clear(true);
         m.host->clear(true);
         m.next[0] = 0;
         m.step(3);
         budget = INT_MAX;
-        m.step();
+        m.room_steps(1);
         m.check_state();
     }
 
@@ -713,15 +718,11 @@ static void test_decode_room() {
         m.use_queue(&q, &budget, &used);
 
         m.step(5);
-        for (int i = 0; i < 4; ++i) {
-            room_expect(m.step() == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", m.name);
-        }
+        m.long_stay();
         room_expect(q.n_waits == 0, "a move into the room or a room step waited", m.name);
         m.step(2);
         room_expect(q.n_waits == 1, "a move back did not wait once", m.name);
-        for (int i = 0; i < 3; ++i) {
-            m.step();
-        }
+        m.room_steps(3);
         m.check_state();
         room_expect(q.n_waits == 2, "a state save did not wait once for the room", m.name);
     }
@@ -776,7 +777,7 @@ static void test_decode_room() {
         m.use_queue(&q, &budget, &used);
 
         m.step(5);
-        m.step();
+        m.long_stay();
         m.check_state();  // the room now has every cell
         const int           copies = used;
         const room_step_res last   = room_step(*m.dev, 0, m.next[0], 1, ++m.salt, true, &q);
@@ -855,6 +856,8 @@ static void test_decode_room() {
         for (int op = 0; op < 120; ++op) {
             const llama_seq_id seq = rand(2);
             budget                 = INT_MAX;
+            // every one-token step may move in: the run compares bytes, the stay rule has its own test
+            m.dev->get_room()->get_stay() = llama_kv_room_stay{};
             switch (rand(24)) {
                 case 0:
                     m.step(2 + rand(6), seq);

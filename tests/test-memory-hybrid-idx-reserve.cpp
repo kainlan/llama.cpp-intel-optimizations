@@ -148,74 +148,83 @@ static bool count_kv_refs(ggml_tensor * t, bool ask, void * user_data) {
     return false;  // no tensor data wanted
 }
 
-// One-token steps in the room give the logits of the host tensors, and each step's graph names the K and V of its own
-// form. One step falls back to the host tensors between two room steps of the same shape, so a graph reused across the
-// forms would name the wrong ones.
-static void run_room_decode() {
-    gguf_context_ptr gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, moe_mandatory(LLM_ARCH_QWEN4EXP));
+// The same tiny model decoding twice: `host` without a room, `dev` with one of 256 cells on a CPU buffer.
+struct room_fixture {
+    kv_refs     refs;
+    uint64_t    n_submits    = 0;
+    bool        fail_move_in = false;
+    llama_token token        = 1;
 
-    llama_model_params mp                   = llama_model_default_params();
-    mp.progress_callback                    = silent_model_load_progress;
-    static ggml_backend_dev_t no_devices[1] = { nullptr };
-    mp.devices                              = no_devices;
-    mp.n_gpu_layers                         = 0;
-    mp.load_mode                            = LLAMA_LOAD_MODE_NONE;
-    mp.use_extra_bufts                      = false;
+    llama_model_ptr   model;
+    llama_context_ptr host;
+    llama_context_ptr dev;
+    llama_kv_room *   room = nullptr;  // of `dev`
 
-    tensor_data_params tp = { 1234, 0.1f };
-    llama_model_ptr    model(llama_model_init_from_user(gguf.get(), set_tensor_data, &tp, mp));
-    CHECK(model != nullptr, "the model did not build");
-    if (!model) {
-        return;
-    }
+    bool init() {
+        gguf_context_ptr gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, moe_mandatory(LLM_ARCH_QWEN4EXP));
 
-    llama_context_params cp = llama_context_default_params();
-    cp.n_ctx                = 512;
-    cp.flash_attn_type      = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    cp.n_batch              = 64;
-    cp.n_ubatch             = 64;
-    cp.n_threads            = 1;
-    cp.n_threads_batch      = 1;
+        llama_model_params mp                   = llama_model_default_params();
+        mp.progress_callback                    = silent_model_load_progress;
+        static ggml_backend_dev_t no_devices[1] = { nullptr };
+        mp.devices                              = no_devices;
+        mp.n_gpu_layers                         = 0;
+        mp.load_mode                            = LLAMA_LOAD_MODE_NONE;
+        mp.use_extra_bufts                      = false;
 
-    llama_context_ptr host(llama_init_from_model(model.get(), cp));
-
-    uint64_t n_submits = 0;  // read by the room of `dev` below, during its steps
-
-    kv_refs refs;
-    cp.cb_eval           = count_kv_refs;
-    cp.cb_eval_user_data = &refs;
-    llama_context_ptr dev(llama_init_from_model(model.get(), cp));
-
-    CHECK(host != nullptr && dev != nullptr, "a context did not build");
-    if (!host || !dev) {
-        return;
-    }
-
-    auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(dev.get()));
-    CHECK(mem != nullptr && mem->room_create(ggml_backend_cpu_buffer_type(), 256), "no room");
-    if (!mem || !mem->get_room()) {
-        return;
-    }
-    llama_kv_room * room = mem->get_room();
-
-    // one graph per reading: each step counted is one replay
-    room->set_replay_count([&n_submits]() { return ++n_submits; });
-
-    bool fail_move_in = false;
-    room->set_copy([&](const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
-        if (fail_move_in && strstr(dst->name, "_room_")) {
+        tensor_data_params tp = { 1234, 0.1f };
+        model.reset(llama_model_init_from_user(gguf.get(), set_tensor_data, &tp, mp));
+        CHECK(model != nullptr, "the model did not build");
+        if (!model) {
             return false;
         }
-        std::vector<uint8_t> tmp(size);
-        ggml_backend_tensor_get(src, tmp.data(), offset, size);
-        ggml_backend_tensor_set(dst, tmp.data(), offset, size);
+
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx                = 512;
+        cp.flash_attn_type      = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.n_batch              = 64;
+        cp.n_ubatch             = 64;
+        cp.n_threads            = 1;
+        cp.n_threads_batch      = 1;
+
+        host.reset(llama_init_from_model(model.get(), cp));
+
+        cp.cb_eval           = count_kv_refs;
+        cp.cb_eval_user_data = &refs;
+        dev.reset(llama_init_from_model(model.get(), cp));
+
+        CHECK(host != nullptr && dev != nullptr, "a context did not build");
+        if (!host || !dev) {
+            return false;
+        }
+
+        auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(dev.get()));
+        CHECK(mem != nullptr && mem->room_create(ggml_backend_cpu_buffer_type(), 256), "no room");
+        if (!mem || !mem->get_room()) {
+            return false;
+        }
+        room = mem->get_room();
+
+        // one graph per reading: each step counted is one replay
+        room->set_replay_count([this]() { return ++n_submits; });
+
+        room->set_copy([this](const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
+            if (fail_move_in && strstr(dst->name, "_room_")) {
+                return false;
+            }
+            std::vector<uint8_t> tmp(size);
+            ggml_backend_tensor_get(src, tmp.data(), offset, size);
+            ggml_backend_tensor_set(dst, tmp.data(), offset, size);
+            return true;
+        });
+
         return true;
-    });
+    }
 
-    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    // Decodes the same n_tokens in both contexts and compares the logits. The form of dev's graph: the names of its
+    // K and V, which are all of one form.
+    llama_kv_form step(int32_t n_tokens, int i) {
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
 
-    llama_token token = 1;
-    auto        step  = [&](int32_t n_tokens, int i) {
         std::vector<llama_token> tokens;
         for (int32_t t = 0; t < n_tokens; ++t) {
             tokens.push_back(1 + (token++ % (n_vocab - 1)));
@@ -223,12 +232,15 @@ static void run_room_decode() {
         refs = {};
         CHECK(llama_decode(host.get(), llama_batch_get_one(tokens.data(), n_tokens)) == 0, "step %d, host", i);
         CHECK(llama_decode(dev.get(), llama_batch_get_one(tokens.data(), n_tokens)) == 0, "step %d, room", i);
+        CHECK((refs.host > 0) != (refs.room > 0), "step %d names %u host and %u room tensors", i, refs.host, refs.room);
+
+        const llama_kv_form form = refs.room > 0 ? LLAMA_KV_FORM_ROOM : LLAMA_KV_FORM_HOST;
 
         const float * a = llama_get_logits_ith(host.get(), -1);
         const float * b = llama_get_logits_ith(dev.get(), -1);
         CHECK(a != nullptr && b != nullptr, "step %d has no logits", i);
         if (a == nullptr || b == nullptr) {
-            return;
+            return form;
         }
         // the masked attention of the room adds in another order than the row lists of the host
         for (int32_t t = 0; t < n_vocab; ++t) {
@@ -237,36 +249,44 @@ static void run_room_decode() {
                 break;
             }
         }
-    };
 
-    step(20, 0);
-    CHECK(refs.host > 0 && refs.room == 0, "the prompt names %u host and %u room tensors", refs.host, refs.room);
+        return form;
+    }
+};
 
-    for (int i = 1; i <= 12; ++i) {
-        const bool to_host = i == 4 || i == 8;
+// One-token steps in the room give the logits of the host tensors, and each step's graph names the K and V of its own
+// form. A step falls back to the host tensors between two room steps of the same shape, so a graph reused across the
+// forms would name the wrong ones. Each stay before a fallback is long enough for the next step to move in at once.
+static void run_room_decode() {
+    room_fixture f;
+    if (!f.init()) {
+        return;
+    }
+
+    CHECK(f.step(20, 0) == LLAMA_KV_FORM_HOST, "the prompt names room tensors");
+
+    constexpr int LONG_STAY = llama_kv_room_stay::MIN_STAY + 1;
+
+    for (int i = 1; i <= 2 * (LONG_STAY + 1) + 2; ++i) {
+        const bool to_host = i == LONG_STAY + 1 || i == 2 * (LONG_STAY + 1);
         if (to_host) {
             // a host write of one cell, and a copy of it into the room that fails
-            CHECK(room->take_back(), "step %d: no take back", i);
-            room->mark(LLAMA_KV_FORM_HOST, 0);
+            CHECK(f.room->take_back(), "step %d: no take back", i);
+            f.room->mark(LLAMA_KV_FORM_HOST, 0);
         }
-        fail_move_in = to_host;
-        step(1, i);
-        fail_move_in = false;
+        f.fail_move_in           = to_host;
+        const llama_kv_form form = f.step(1, i);
+        f.fail_move_in           = false;
 
-        if (to_host) {
-            CHECK(refs.host > 0 && refs.room == 0, "step %d names %u host and %u room tensors", i, refs.host,
-                  refs.room);
-        } else {
-            CHECK(refs.room > 0 && refs.host == 0, "step %d names %u host and %u room tensors", i, refs.host,
-                  refs.room);
-        }
+        CHECK(form == (to_host ? LLAMA_KV_FORM_HOST : LLAMA_KV_FORM_ROOM), "step %d ran in %s form", i,
+              form == LLAMA_KV_FORM_ROOM ? "room" : "host");
     }
 
     // the context counts the one-token steps of each form, not the prompt; one backend makes one split and no copy
-    const llama_kv_room_steps & in_room = room->get_steps(LLAMA_KV_FORM_ROOM);
-    const llama_kv_room_steps & in_host = room->get_steps(LLAMA_KV_FORM_HOST);
-    CHECK(in_room.n_steps == 10 && in_host.n_steps == 2, "counted %u room and %u host steps", in_room.n_steps,
-          in_host.n_steps);
+    const llama_kv_room_steps & in_room = f.room->get_steps(LLAMA_KV_FORM_ROOM);
+    const llama_kv_room_steps & in_host = f.room->get_steps(LLAMA_KV_FORM_HOST);
+    CHECK(in_room.n_steps == (uint32_t) (2 * LONG_STAY + 2) && in_host.n_steps == 2,
+          "counted %u room and %u host steps", in_room.n_steps, in_host.n_steps);
     for (const llama_kv_room_steps & s : { in_room, in_host }) {
         CHECK(s.max_splits == 1, "max splits %d", s.max_splits);
         CHECK(s.max_input == 0 && s.max_kv == 0 && s.max_other == 0, "copies input %zu kv %zu other %zu", s.max_input,
@@ -278,8 +298,50 @@ static void run_room_decode() {
     fprintf(stderr, "test-memory-hybrid-idx-reserve: decode in the room checked\n");
 }
 
+// The stay rule of docs/design/sycl-kv-commits-with-fill.md 8.6: after a stay shorter than 32 steps the next move in
+// waits for 32 one-token batches in a row, otherwise the first one-token batch moves in. A longer batch and a read of
+// the KV both end a stay.
+static void run_room_stay() {
+    room_fixture f;
+    if (!f.init()) {
+        return;
+    }
+
+    int i = 0;
+
+    auto run_steps = [&](int n, int32_t n_tokens, llama_kv_form want, const char * what) {
+        for (int k = 0; k < n; ++k, ++i) {
+            const llama_kv_form form = f.step(n_tokens, i);
+            CHECK(form == want, "step %d, %s %d of %d: ran in %s form", i, what, k + 1, n,
+                  form == LLAMA_KV_FORM_ROOM ? "room" : "host");
+        }
+    };
+    auto read_kv = [&]() {
+        std::vector<uint8_t> state(llama_state_seq_get_size(f.dev.get(), 0));
+        CHECK(llama_state_seq_get_data(f.dev.get(), state.data(), state.size(), 0) == state.size(), "no state");
+    };
+
+    run_steps(1, 20, LLAMA_KV_FORM_HOST, "prompt");
+    run_steps(31, 1, LLAMA_KV_FORM_ROOM, "first stay, step");
+    // a stay of 31 steps is short: the next move in waits for 32 one-token batches in a row
+    run_steps(1, 2, LLAMA_KV_FORM_HOST, "two-token batch");
+    run_steps(20, 1, LLAMA_KV_FORM_HOST, "waiting, batch");
+    run_steps(1, 2, LLAMA_KV_FORM_HOST, "two-token batch");
+    run_steps(31, 1, LLAMA_KV_FORM_HOST, "waiting again, batch");
+    run_steps(32, 1, LLAMA_KV_FORM_ROOM, "second stay, step");
+    // a stay of 32 steps: the next one-token batch moves in at once
+    read_kv();
+    run_steps(1, 1, LLAMA_KV_FORM_ROOM, "after a long stay, step");
+    // and a read after one step makes a short stay
+    read_kv();
+    run_steps(1, 1, LLAMA_KV_FORM_HOST, "after a short stay, batch");
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: the stay rule checked\n");
+}
+
 int main() {
     run_room_decode();
+    run_room_stay();
     run(true, 1);
     run(false, 3);
     run(true, 3);
