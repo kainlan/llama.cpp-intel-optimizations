@@ -188,7 +188,15 @@ inline bool llama_auto_ubatch_ctor_lowered_skips_trial(bool             ctor_low
     return ctor_lowered && !llama_auto_ubatch_ladder_has_candidate(ladder, n_ladder, lowered_ubatch, cap);
 }
 
-// The trial's cap: min(n_batch, n_ctx), narrowed to the picker's MoE ceiling (llama_auto_ubatch_moe_ceiling) for a
+// The widest micro-batch a sliding-window (SWA) cache of `size_swa` cells holds next to the `n_live` cells its windows
+// keep, or 0 when it sets no limit because it is as large as the base cache. The cache is built for the n_ubatch of
+// before the trial and is not rebuilt after it: a wider rung finds no memory slot, and decode returns 1.
+inline uint32_t llama_auto_ubatch_swa_ceiling(uint32_t size_base, uint32_t size_swa, uint32_t n_live) {
+    return size_swa >= size_base ? 0 : size_swa - n_live;
+}
+
+// The trial's cap: min(n_batch, n_ctx), narrowed to swa_ceiling (llama_auto_ubatch_swa_ceiling, 0 = no limit) and then
+// to the picker's MoE ceiling (llama_auto_ubatch_moe_ceiling) for a
 // MoE model whenever that ceiling does not exceed it. A ceiling equal to the cap still binds, so the stop reason
 // names the ceiling. `moe_cap_available` false means no narrowing happens, whatever moe_cap is.
 // *moe_bound is set to whether the ceiling is the binding cap.
@@ -197,9 +205,13 @@ inline uint32_t llama_auto_ubatch_cap(uint32_t n_batch,
                                       uint32_t n_expert,
                                       uint32_t moe_cap,
                                       bool     moe_cap_available,
+                                      uint32_t swa_ceiling,
                                       bool *   moe_bound) {
     uint32_t cap = n_batch < n_ctx ? n_batch : n_ctx;
     *moe_bound   = false;
+    if (swa_ceiling > 0 && swa_ceiling < cap) {
+        cap = swa_ceiling;
+    }
     if (n_expert > 0 && moe_cap_available && moe_cap <= cap) {
         cap        = moe_cap;
         *moe_bound = true;

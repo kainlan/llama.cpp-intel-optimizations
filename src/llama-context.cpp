@@ -15,6 +15,7 @@
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-io.h"
+#include "llama-kv-cache-iswa.h"
 #include "llama-kv-cache.h"
 #include "llama-load-measure.h"
 #include "llama-measure-plan.h"
@@ -2628,8 +2629,18 @@ void llama_context::sycl_auto_ubatch_prepare(ggml_type type_k, ggml_type type_v)
     // much as one where moe_cap is smaller, so "ladder exhausted" would
     // misreport why the ladder stopped.
     bool           moe_bound = false;
-    const uint32_t cap       = llama_auto_ubatch_cap(cparams.n_batch, cparams.n_ctx, model.hparams.n_expert, moe_cap,
-                                                     moe_cap_available, &moe_bound);
+    // The SWA cache is built after this block, for the n_ubatch of now, and keeps its size whatever rung wins
+    // (llama.cpp-k6ch).
+    uint32_t       swa_ceiling       = 0;
+    if (model.hparams.swa_type != LLAMA_SWA_TYPE_NONE && !cparams.swa_full) {
+        const uint32_t n_swa    = model.hparams.n_swa;
+        const uint32_t size_swa = llama_kv_cache_iswa_size_swa(cparams.n_ctx_seq, n_swa, cparams.n_seq_max,
+                                                               cparams.kv_unified, cparams.n_ubatch);
+        swa_ceiling             = llama_auto_ubatch_swa_ceiling(cparams.n_ctx_seq, size_swa,
+                                                                n_swa * (cparams.kv_unified ? cparams.n_seq_max : 1));
+    }
+    const uint32_t cap = llama_auto_ubatch_cap(cparams.n_batch, cparams.n_ctx, model.hparams.n_expert, moe_cap,
+                                               moe_cap_available, swa_ceiling, &moe_bound);
 
     // llama.cpp-xojq (quality round 1 Q2a): the smallest ladder rung does
     // not fit at all -- any -c below 512, or llama-bench's own pp128/tg128
