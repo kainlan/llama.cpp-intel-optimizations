@@ -337,3 +337,155 @@ def test_script_pairs_baseline_and_mtp_share_the_same_run_flags() -> None:
     for flag in ("-n", "--seed", "--temp", "-c", "-ub", "-ngl", "-lm", "-lzm", "-t", "-tb"):
         assert flag in base and flag in mtp, flag
         assert base[base.index(flag) + 1] == mtp[mtp.index(flag) + 1], flag
+
+
+# ---- the head inside the target file, per-round figures and the best-draft-length figure (llama.cpp-1cvc) ----
+# SYNTHETIC: no v1.2 log exists yet.  Each line is built from the format string that prints it
+# (examples/speculative-simple/speculative-simple.cpp: "speculative decoding will use checkpoints", "partial
+# acceptance: %zu < %zu, restoring checkpoint", "accepted %d/%d draft tokens, the last target token is: (%d)",
+# "encoded/decoded", "n_draft"..."accept"; common/speculative.cpp: the "statistics" line;
+# common/sampling.cpp: "common_perf_print").  Replace with the real v1.2 log when the lead has one.
+#
+# n-max 3, four rounds: full (3/3), rejected at position 1 (1/3, then a replay of 2/2), full (3/3),
+# rejected at position 0 (0/3, then a replay of 1/1).  The summary counts the replays: drafted and
+# accepted 3 + 2 + 3 + 1 = 9, and tokens out 4 + 3 + 4 + 2 = 13.
+def v12_log(n_predict: int = 13, seconds: float = 2.0, rounds: bool = True) -> str:
+    p = "0.01.000.000 %s "
+    d = (p % "D") if rounds else None
+    lines = [p % "I" + "speculative decoding will use checkpoints (context does not support partial sequence removal)"]
+    if rounds:
+        # generated text is not newline-terminated, so a debug line can follow it on the same line
+        lines += [
+            "def f(" + d + "accepted 3/3 draft tokens, the last target token is: (11)",
+            d + "partial acceptance: 1 < 3, restoring checkpoint",
+            d + "accepted 2/2 draft tokens, the last target token is: (12)",
+            d + "accepted 3/3 draft tokens, the last target token is: (13)",
+            d + "partial acceptance: 0 < 3, restoring checkpoint",
+            d + "accepted 1/1 draft tokens, the last target token is: (14)",
+        ]
+    lines += [
+        p % "I" + "encoded   58 tokens in    1.000 seconds, speed:   58.000 t/s",
+        p % "I" + "decoded %4d tokens in %8.3f seconds, speed: %8.3f t/s" % (n_predict, seconds, n_predict / seconds),
+        p % "I" + "n_draft   = 3",
+        p % "I" + "n_predict = %d" % n_predict,
+        p % "I" + "n_drafted = 9",
+        p % "I" + "n_accept  = 9",
+        p % "I" + "accept    = 100.000%",
+        p % "I" + "spec common_specu: statistics        draft-mtp: #calls(b,g,a) =    1      4      4, "
+        "#gen drafts =      4, #acc drafts =     4, #gen tokens =     12, #acc tokens =     9, "
+        "#mean acc len = 3.25, #acc rate/pos = (1.000, 0.750, 0.500), dur(b,g,a) = 0.010, 200.000, 0.500 ms",
+        p % "I" + "common_perf_print: prompt eval time =    1500.00 ms /    75 tokens (   20.00 ms per token,    50.00 tokens per second)",
+        p % "I" + "common_perf_print:        eval time =       0.00 ms /     1 runs   (    0.00 ms per token,      inf tokens per second)",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def base_log(ms: float = 3900.0, runs: int = 13) -> str:
+    return ("0.02.000.000 I common_perf_print:        eval time = %10.2f ms / %5d runs   (  1.00 ms per token,  "
+            "1.00 tokens per second)\n" % (ms, runs))
+
+
+def parse_json(files: dict) -> dict:
+    with tempfile.TemporaryDirectory() as tmp_raw:
+        tmp = pathlib.Path(tmp_raw)
+        for name, text in files.items():
+            (tmp / name).write_text(text, encoding="utf-8")
+        result = run(*[tmp / n for n in files], extra=["--json"])
+        assert result.returncode == 0, result.stdout
+        return json.loads(result.stdout)
+
+
+def test_rounds_give_drafts_offered_and_accepted_without_the_replayed_tokens() -> None:
+    rec = parse_json({"emb_n3_code.log": v12_log()})["arms"][0]
+    assert rec["head"] == "emb"
+    assert rec["acceptance_source"] == "rounds"
+    assert (rec["offered"], rec["accepted"]) == (12, 7)
+    assert rec["rounds"] == 4
+    assert rec["check_batches"] == {"2": 1, "3": 1, "4": 4}
+    assert rec["pos_offered"] == [4, 4, 4]
+    assert rec["pos_accepted"] == [3, 2, 2]
+    assert rec["tokens_per_round"] == 13 / 4
+
+
+def test_a_checkpoint_run_without_round_lines_is_marked_as_counting_replays() -> None:
+    rec = parse_json({"emb_n3_code.log": v12_log(rounds=False)})["arms"][0]
+    assert rec["acceptance_source"] == "summary-with-replays"
+    assert rec["offered"] is None and rec["accepted"] is None
+    with tempfile.TemporaryDirectory() as tmp_raw:
+        log = pathlib.Path(tmp_raw) / "emb_n3_code.log"
+        log.write_text(v12_log(rounds=False), encoding="utf-8")
+        assert "counts replayed tokens" in run(log).stdout
+
+
+def test_round_lines_that_disagree_with_the_summary_are_rejected() -> None:
+    cut = v12_log().replace("accepted 1/1 draft tokens", "gone")
+    with tempfile.TemporaryDirectory() as tmp_raw:
+        log = pathlib.Path(tmp_raw) / "emb_n3_code.log"
+        log.write_text(cut, encoding="utf-8")
+        result = run(log)
+        assert result.returncode == 2
+        assert "round lines do not add up" in result.stdout
+        assert "Traceback" not in result.stdout
+
+
+def test_a_replay_that_rejects_again_stays_in_the_same_round() -> None:
+    text = v12_log().replace(
+        "D accepted 2/2 draft tokens", "D partial acceptance: 1 < 2, restoring checkpoint\n"
+        "0.01.000.000 D accepted 2/2 draft tokens", 1)
+    rec = parse_json({"emb_n3_code.log": text})["arms"][0]
+    assert rec["rounds"] == 4
+    assert (rec["offered"], rec["accepted"]) == (12, 7)
+    assert rec["replay_rejections"] == 1
+
+
+def test_round_and_draft_times_come_from_the_decode_time_and_the_stats_line() -> None:
+    rec = parse_json({"emb_n3_code.log": v12_log()})["arms"][0]
+    assert rec["round_ms"] == 2000.0 / 4
+    assert rec["draft_ms"] == 200.0 / 4
+    assert rec["check_ms"] == 2000.0 / 4 - 200.0 / 4
+
+
+def test_draft_length_speedup_is_tokens_a_round_over_check_and_draft_time() -> None:
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("mtp_parser", PARSER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # 3 tokens a round in 400 + 100 ms against 200 ms a plain token: 6 t/s over 5 t/s
+    assert abs(mod.draft_length_speedup(3.0, 400.0, 100.0, 200.0) - 1.2) < 1e-12
+
+
+def test_the_figure_is_printed_per_draft_length_against_the_baseline_arm_of_each_prompt() -> None:
+    out = parse_json({"emb_n3_code.log": v12_log(), "base_code.log": base_log()})
+    # plain token 300 ms; 13 tokens in 2.0 s: 13 * 0.3 / 2.0
+    assert abs(out["arms"][0]["speedup"] - 1.95) < 1e-9
+    lengths = out["draft_lengths"]
+    assert [(g["head"], g["n_draft"], g["prompts"]) for g in lengths] == [("emb", 3, 1)]
+    assert abs(lengths[0]["speedup"] - 1.95) < 1e-9
+
+
+def test_without_a_baseline_no_figure_is_printed() -> None:
+    out = parse_json({"emb_n3_code.log": v12_log()})
+    assert out["arms"][0]["speedup"] is None
+    assert out["draft_lengths"] == []
+
+
+def test_script_dry_run_of_the_head_inside_the_target_has_no_draft_model() -> None:
+    result = run_script("--dry-run", env={"HEADS": "emb", "N_MAX": "1 2 3", "SETS": "base", "TARGET": "/t/v12.gguf",
+                                          "BIN": "/x/spec", "BASE_BIN": "/x/completion", "OUT": "/o"})
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    headers = [ln[2:] for ln in lines if ln.startswith("# ")]
+    prompts = ("code", "chat", "reasoning")
+    assert headers == ["emb_n%d_%s" % (k, p) for k in (1, 2, 3) for p in prompts] + ["base_" + p for p in prompts]
+    for header, cmd in zip(headers, [ln for ln in lines if not ln.startswith("# ")]):
+        assert " -md " not in cmd and "/t/v12.gguf" in cmd, cmd
+        if header.startswith("base_"):
+            assert cmd.startswith("/x/completion ") and "--spec-type" not in cmd, cmd
+        else:
+            assert "--spec-type draft-mtp" in cmd and "-lv 5" in cmd, cmd
+            assert "--spec-draft-n-max %s" % header.split("_")[1][1:] in cmd, cmd
+
+
+if __name__ == "__main__":
+    import pytest
+    sys.exit(pytest.main([__file__, "-q"]))

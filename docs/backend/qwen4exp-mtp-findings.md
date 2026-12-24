@@ -375,3 +375,71 @@ for chat unexplained; the speedups still compare two different texts. If (2) com
 working recommendation for a first SYCL attempt is the Q4_0 head and n-max 2. `--spec-draft-p-min 0.5` is worth
 trying for chat-like workloads, but that rests on acceptance alone: its effect on decode t/s was not measured (the
 p05 timings are unreliable). Keep the `S > ~1.2x` bar for deciding whether to wire it.
+
+## Qwen4-35B-A3B-Unbound v1.2 Q8_0: the head inside the file (llama.cpp-1cvc)
+
+Status: **not measured yet.** This section holds the method. No figure here comes from a run.
+
+### How the head is loaded
+
+The file carries the MTP layer as `blk.40.nextn.*` (`nextn_predict_layers` = 1). Pass `--spec-type draft-mtp`
+and no `-md`. `common_speculative_init_result` then builds the draft context with
+`llama_init_from_model(model_tgt, ...)` (`common/speculative.cpp`), so the weights are loaded once. What is
+added is a second context on the same model: the KV for the nextn layer at the target's `n_ctx`, and compute
+buffers. `common_model_params_to_llama` sets `load_mtp` for `draft-mtp`, which keeps the nextn tensors.
+
+### Arms
+
+    HEADS=emb N_MAX="1 2 3" SETS=base TARGET=<first split> BIN=<...> BASE_BIN=<...> OUT=<dir> \
+        scripts/qwen4exp-mtp-acceptance.sh [--dry-run]
+
+12 model loads, one at a time: draft lengths 1, 2, 3 on the code, chat and reasoning prompts, and one
+`base_<prompt>` arm a prompt without speculation. CPU-only build, `-c 4096`, 256 tokens, greedy, seed 42. The MTP
+arms log at `-lv 5` and the baseline arms at `-lv 4`.
+
+### What the parser reads
+
+When the context cannot drop part of a sequence, `llama-speculative-simple` uses checkpoints (and says so in
+its log; expected for this hybrid model, from the code, not from a run). It rolls a
+partly rejected draft back and replays the accepted tokens with the target's correction. Its `n_drafted`,
+`n_accept`, `accept` and `#acc rate/pos` count the replay, so they overstate acceptance. The parser rebuilds
+each round from the `-lv 5` lines and rejects a log whose lines do not add up to the summary.
+
+The Qwen3.8 tables above were read from the summary. If those runs used checkpoints, their `accept%` and
+`acc/pos` are too high; `mean_len` is not affected. Their logs were not checked.
+
+| figure | source |
+|---|---|
+| drafts offered and accepted, by position | round lines |
+| rounds (one draft each), tokens a round | round lines, `n_predict` |
+| check batch sizes, replays included | round lines |
+| draft time | `dur(b,g,a)`, second value: `draft()` only |
+| check time | decode time less draft time |
+
+The logs do not time the check batch alone. "Check time" also holds the draft context's catch-up decode, the
+checkpoint save and restore, the replay and sampling. The target's `prompt eval time` mixes the prompt with the
+check batches.
+
+### The figure that picks the draft length
+
+    speedup = T / (C + D) * P
+
+`T` tokens a round, `C` check time a round, `D` draft time a round, `P` time of one token in the baseline arm of
+the same prompt (`draft_length_speedup()` in the parser). The parser prints it for each draft length. The plan's
+rule: if the best length is under 1.1x, stop and ask the owner before the check-batch work.
+
+### Experts a check batch reads
+
+No instrument reports it. No log line lists the experts of a batch, and `llama-eval-callback` prints only three
+values at each end of a tensor, so it cuts `ffn_moe_topk`. The smallest instrument would be an option to print
+that tensor whole, then a count of the union over 2, 3 and 4 consecutive positions of one text. It is not built.
+
+### Results: not measured yet
+
+| n_max | prompt | offered | accepted | tok/round | check ms | draft ms | plain ms | speedup |
+|---|---|---|---|---|---|---|---|---|
+| 1 | code, chat, reasoning | | | | | | | |
+| 2 | code, chat, reasoning | | | | | | | |
+| 3 | code, chat, reasoning | | | | | | | |
+
+B70 run of today's path (not measured yet): head loads; draft context card memory; check batch cost.
