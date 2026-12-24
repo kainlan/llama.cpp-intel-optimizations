@@ -344,10 +344,10 @@ mirror. Nothing else decides: the device kernel has no bounds logic of its own, 
 nothing about the mirror except that it moves the host epoch. A refill takes the same claim, copies host cells
 `[0, cap)` to the mirror at a decode boundary after the last reader, and remembers both counters.
 
-The model of this preflight is `kv_loan_test::mirror` in `ggml/src/ggml-sycl/tests/kv-loan-preflight.hpp`. It uses the
-production claim table (`kv_tenant_slots`) and host memory only. The `mirror_*` cases of
-`ggml/src/ggml-sycl/tests/test-kv-runtime-demotion.cpp` cover each class, the refusal order, the way back, the refill
-and growth up to the cap. The model proves the decision rule. It does not prove a device queue, a graph or a lifetime.
+The model of this preflight was `kv_loan_test::mirror`, over the production claim table (`kv_tenant_slots`) and host
+memory only. Its `mirror_*` cases covered each class, the refusal order, the way back, the refill and growth up to the
+cap. Section 8 replaces the mirror, so package K5 removed the model and its cases. The model proved the decision rule.
+It did not prove a device queue, a graph or a lifetime.
 
 ### 1. Readers and writers of a host-KV layer
 
@@ -730,7 +730,10 @@ triplets, 0.5 percent of those resident. A larger room waits for the prompt pric
 (measured). The whole short arm, prompts of 512 tokens included, needed 528.2 MiB at 2,048 cells (measured). A
 one-token graph over 8,192 cells should fit in the existing buffer (inferred), and the allocator replaces a buffer
 only when it has to grow (`ggml/src/ggml-alloc.c:1016-1024`). So the plan charges nothing extra, and K6 stops if the
-buffer grows. Attention scratch outside that buffer is not known. K5 has to name it.
+buffer grows. K5 read the attention scratch outside that buffer: a one-token decode allocates nothing. Only operands
+that are not in USM memory (mask, sinks, relative positions) go through a staging slot in the RUNTIME zone, 16 KiB of
+mask at 8,192 cells (32 KiB in f32). That slot exists today, and the zone holds at least 512 MiB. Three opt-in paths
+are not charged: `PAGED_V2`, the packed K sidecar and the XMX split.
 
 ### 8.6 Several turns
 
@@ -807,8 +810,8 @@ row-list host arm the gain is not known.
 | Package | Implements | Files | Test that fails first | Stops when |
 |---|---|---|---|---|
 | **K5** `0f3w` | The room: one slot a layer for K, V and indexer rows, taken by the planner before the experts, reserved through `unified_allocate_owner` and held as `mem_handle`. Named attention scratch | `unified-cache.cpp:40408`, `ggml-sycl.cpp:12284`, `kv-region-registry.hpp` | `test-kv-region-registry`: the n-th slot is refused, and no slot, claim or byte stays taken. `test-kv-runtime-demotion`: 8,192 cells cost 36 triplets | host admission or the default plan changes by one byte with the room off |
-| **K5b** `rs5a` | The accessor, the marks, the form in `apply()`, room tensors in the graph, `n_group` 0, the form in `can_reuse`. Off by default. No move yet | `llama-kv-cache.{h,cpp}`, `llama-memory-hybrid-idx.{h,cpp}`, `models/qwen4exp.cpp` | `test-kv-cache` with a CPU buffer as the room: write in device form, then save the state. `test-qwen4-kpool` edge census: device form has no copy per layer and one split | an access to the bytes cannot go through the accessor, or a layer keeps a copy |
-| **K6** `ov7m` | Both moves for ten layers, the stay rule, the device graph reserved at the room size, the recordings dropped before release. Then the shadow and the measurement | `llama-memory-hybrid-idx.cpp`, `llama-context.cpp`, `ggml-sycl.cpp` | `test-sycl-replan-hooks`: a delayed step and a fault at the n-th copy, on a device | a condition of 8.10 fails |
+| **K5b** `rs5a` | The accessor, the marks, the form in `apply()`, room tensors in the graph, `n_group` 0, the form in `can_reuse`, and both moves as plain tensor copies with the marks that choose the cells. Off by default. No slot claim and no queue order yet, so the switch stays off until K6 | `llama-kv-cache.{h,cpp}`, `llama-memory-hybrid-idx.{h,cpp}`, `models/qwen4exp.cpp` | `test-kv-cache` with a CPU buffer as the room: write in device form, then save the state. `test-qwen4-kpool` edge census: device form has no copy per layer and one split | an access to the bytes cannot go through the accessor, or a layer keeps a copy |
+| **K6** `ov7m` | Slot claims and queue order for both moves over ten layers, the stay rule, the device graph reserved at the room size, the recordings dropped before release. Then the shadow and the measurement | `llama-memory-hybrid-idx.cpp`, `llama-context.cpp`, `ggml-sycl.cpp` | `test-sycl-replan-hooks`: a delayed step and a fault at the n-th copy, on a device | a condition of 8.10 fails |
 | **K7** `mcgv` | Every row of the table in 8.2 driven on real caches: save, restore, clear, K-shift, removal, two contexts, both teardown orders, crossing the room size | `test-kv-cache`, `test-sycl-kv-view-resolution`, `test-kv-runtime-demotion` | each writer and reader during a stay, with the bytes compared | one of them sees or leaves bytes that differ from the host-only run |
 
 The title of K6 ("a single layer") and rule 3 of the plan have to change with this verdict.
