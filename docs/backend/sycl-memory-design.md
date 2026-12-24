@@ -5599,8 +5599,9 @@ not an expert stack, with K a multiple of 32, in the SOA layout, in a build with
 - the graph-entry walk, with the layout that is loaded, and then whether oneDNN builds the primitive for the node's
   shape (`DnnlGemmWrapper::woq_q8_0_prepare`, the cached primitive the dispatch takes next) and the context supplies
   its scratchpad. It submits nothing, and the scratchpad is 0 B for every matmul measured on Battlemage. It asks only
-  for nodes with more than one row of activations. A creation that fails for a passing reason (out of memory, a runtime
-  error) is not remembered: this graph counts the f16 copy and the next one asks again;
+  for nodes with more than one row of activations. A creation that fails for a passing reason is not remembered: this
+  graph counts the f16 copy and the next one asks again. Out of memory is always such a reason; a runtime error is one
+  until it has come three times in a row;
 - the dispatch arm, with the SOA plane in hand.
 
 Every other Q8_0 weight keeps its full copy, planned and counted: a coalesced or AOS layout, either variable off, a
@@ -5655,9 +5656,11 @@ tiled kernel, loud as an op's growth of a planned buffer is. It warns once per d
 wider than the plan counts an under-estimate against `mul-mat-dequant-f16-src1`; a copy within the plan is a zone
 short of its plan, which the WARN names instead. The route also declines while a command graph is recorded and when
 `gemm()` declines (a scratchpad, or a primitive oneDNN fails to create), which it asks with
-`query_only` before its conversion, so such a decline writes nothing. A failure that says the shape cannot be built
-(`ggml_sycl_dnnl_status_is_unbuildable`, `gemm.hpp`) is remembered per descriptor and engine; any other declines that
-call only and is asked again. The GEMM's scratchpad, if any, comes from the
+`query_only` before its conversion, so such a decline writes nothing. The primitive cache (`gemm.hpp`) remembers per
+descriptor and engine a shape that cannot be built: on an `unimplemented` or `invalid_arguments` status
+(`ggml_sycl_dnnl_status_is_unbuildable`), or after three `runtime_error` failures in a row, since oneDNN also reports
+a kernel generator running out of registers as one. `out_of_memory` is never remembered. Any failure not remembered
+declines that call only and is asked again. The GEMM's scratchpad, if any, comes from the
 ONEDNN zone through `gemm()`; on the Battlemage cards the primitive is `jit:gemm:any` with a 0 B scratchpad.
 
 ### A load-time consumer: the measured compute term (`llama.cpp-p6i0`)

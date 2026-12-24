@@ -84635,7 +84635,7 @@ static constexpr size_t ggml_sycl_dequant_f16_walk_limit() {
 //     buffer's cohort); a copy within the plan that the buffer cannot hold is a zone short of its plan (the walk
 //     capped the buffer), which the WARN names and which is not the plan's under-estimate;
 //   * when gemm() declines: its scratchpad, or a primitive oneDNN fails to create (a shape it cannot build is
-//     remembered, with one WARN, so that creation is not retried per op; any other failure declines that call only).
+//     remembered, so that creation is not retried per op; any other failure declines that call only).
 //     gemm() is asked first with query_only, before the conversion, so such a decline writes nothing at all. A decline
 //     of the second call, after the query passed, leaves the conversion's write in the buffer only.
 [[nodiscard]] static bool ggml_sycl_mul_mat_bf16_onednn(ggml_backend_sycl_context & ctx,

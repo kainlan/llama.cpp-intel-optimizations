@@ -97,9 +97,9 @@ enum ggml_sycl_dnnl_fpmath {
 // What gemm() does when oneDNN cannot create the primitive for a descriptor. THROW is what every caller had before
 // the choice existed: the cache's failed creation falls through to a direct one, which throws the dnnl::error.
 // DECLINE is for a caller whose decline has a declared next path: gemm() returns std::nullopt before anything is
-// submitted, so the caller needs no catch. A descriptor oneDNN cannot build (ggml_sycl_dnnl_status_is_unbuildable) is
-// remembered by the cache for that engine (DnnlPrimitiveCache::creation_failed) and declined at once on every later
-// call, so its creation is not retried per op. Any other creation failure declines that call only.
+// submitted, so the caller needs no catch. A descriptor oneDNN cannot build is remembered by the cache for that engine
+// (DnnlPrimitiveCache::creation_failed) and declined at once on every later call, so its creation is not retried per op.
+// Any other creation failure declines that call only.
 enum ggml_sycl_dnnl_create_failure {
     GGML_SYCL_DNNL_CREATE_FAILURE_THROW,
     GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE,
@@ -178,9 +178,9 @@ struct DnnlCachedPrimitive {
     size_t             scratchpad_size;
 };
 
-// Whether a failed primitive creation says that this descriptor cannot be built on this engine, now and later. Only
-// such a failure may be remembered. Every status is listed and there is no default, so a status that a newer oneDNN
-// adds is a compiler warning here and, until someone decides, is not remembered.
+// Whether the status of one failed primitive creation says by itself that this descriptor cannot be built on this
+// engine, now and later. Every status is listed and there is no default, so a status that a newer oneDNN adds is a
+// compiler warning here and, until someone decides, says nothing. The cache also remembers a runtime_error that repeats.
 inline bool ggml_sycl_dnnl_status_is_unbuildable(dnnl_status_t status) {
     switch (status) {
         case dnnl_unimplemented:      // no implementation serves this descriptor and these attributes on the engine
@@ -188,7 +188,9 @@ inline bool ggml_sycl_dnnl_status_is_unbuildable(dnnl_status_t status) {
             return true;
         case dnnl_success:            // not a failure
         case dnnl_out_of_memory:      // memory may be free at the next request
-        case dnnl_runtime_error:      // the engine or the driver failed while building
+        // one does not say: the engine or the driver may have failed this once, or it is this shape's every time
+        // (oneDNN turns its kernel generator running out of registers into it). See max_runtime_errors_in_row.
+        case dnnl_runtime_error:
         case dnnl_last_impl_reached:  // an answer of the implementation iterator, not of a creation
         case dnnl_not_required:       // an answer of a query, not of a creation
         case dnnl_invalid_graph:      // this one and the three below are the Graph API's, not a matmul primitive's
@@ -208,14 +210,15 @@ class DnnlPrimitiveCache {
     using entry_ptr = std::shared_ptr<const DnnlCachedPrimitive>;
 
     // The entry for `key` on `eng`, created on a miss. Null when the creation fails; creation_failed() then says
-    // whether the failure is final.
-    entry_ptr get_or_create(const DnnlPrimitiveKey &     key,
+    // whether the failure is final. `caller` names the site in the log.
+    entry_ptr get_or_create(const char *                 caller,
+                            const DnnlPrimitiveKey &     key,
                             const dnnl::engine &         eng,
                             const dnnl::memory::desc &   a_md,
                             const dnnl::memory::desc &   b_md,
                             const dnnl::memory::desc &   c_md,
                             const dnnl::primitive_attr & attr) {
-        return get_or_create_with(key, eng, [&]() {
+        return get_or_create_with(caller, key, eng, [&]() {
             auto                matmul_pd = dnnl::matmul::primitive_desc(eng, a_md, b_md, c_md, attr);
             DnnlCachedPrimitive cached;
             cached.a_md            = matmul_pd.src_desc();
@@ -230,48 +233,60 @@ class DnnlPrimitiveCache {
 
     // get_or_create with the creation given by the caller: `create` returns the record (its engine is set here) or
     // throws dnnl::error. It runs under the cache's lock. This is the one place that decides whether a failure is
-    // remembered.
+    // remembered. Only a successful creation replaces another engine's entry.
     template <typename Create>
-    entry_ptr get_or_create_with(const DnnlPrimitiveKey & key, const dnnl::engine & eng, Create && create) {
+    entry_ptr get_or_create_with(const char *             caller,
+                                 const DnnlPrimitiveKey & key,
+                                 const dnnl::engine &     eng,
+                                 Create &&                create) {
         std::lock_guard<std::mutex> lock(mutex_);
 
         auto it = cache_.find(key);
-        if (it != cache_.end()) {
-            if (it->second->engine == eng) {
-                return it->second;
-            }
-            cache_.erase(it);
+        if (it != cache_.end() && it->second->engine == eng) {
+            return it->second;
         }
 
         try {
             auto entry    = std::make_shared<DnnlCachedPrimitive>(create());
             entry->engine = eng;
-            cache_.emplace(key, entry);
+            cache_.insert_or_assign(key, entry);
+            auto failing = failing_.find(key);
+            if (failing != failing_.end()) {
+                for (failing_engine & state : failing->second) {
+                    if (state.engine == eng) {
+                        state.runtime_errors = 0;
+                    }
+                }
+            }
             return entry;
         } catch (const dnnl::error & e) {
-            const bool unbuildable = ggml_sycl_dnnl_status_is_unbuildable(e.status);
-            bool       warn        = false;
-            if (unbuildable) {
+            failing_engine & state = failing_state(key, eng);
+            state.runtime_errors   = e.status == dnnl_runtime_error ? state.runtime_errors + 1 : 0;
+            const bool remember =
+                ggml_sycl_dnnl_status_is_unbuildable(e.status) || state.runtime_errors >= max_runtime_errors_in_row;
+            bool warn = false;
+            if (remember) {
                 std::vector<dnnl::engine> & engines = failed_[key];
                 if (std::find(engines.begin(), engines.end(), eng) == engines.end()) {
                     engines.push_back(eng);
                     warn = true;
                 }
-            } else if (transient_warnings_ < max_transient_warnings) {
-                // bounded: a failure that keeps coming back is asked for by every graph
-                ++transient_warnings_;
-                warn = true;
+            } else if (!state.warned) {
+                // once: a failure that keeps coming back is asked for by every graph
+                state.warned = true;
+                warn         = true;
             }
             if (warn) {
                 GGML_LOG_WARN(
-                    "[ONEDNN] matmul primitive m=%lld n=%lld k=%lld variant=%d could not be created, status %d (%s); "
-                    "%s\n",
-                    static_cast<long long>(key.m), static_cast<long long>(key.n), static_cast<long long>(key.k),
-                    key.variant, static_cast<int>(e.status), e.what(),
-                    unbuildable ? "it cannot be built on this engine, which is remembered" :
-                                  "not remembered, the next request tries again");
+                    "[ONEDNN] %s: matmul primitive m=%lld n=%lld k=%lld variant=%d could not be created, status %d "
+                    "(%s); %s\n",
+                    caller ? caller : "?", static_cast<long long>(key.m), static_cast<long long>(key.n),
+                    static_cast<long long>(key.k), key.variant, static_cast<int>(e.status), e.what(),
+                    remember ? "it cannot be built on this engine, which is remembered" :
+                               "not remembered, the next request tries again");
             } else if (g_ggml_sycl_debug) {
-                std::fprintf(stderr, "[ONEDNN] matmul primitive creation failed: %s\n", e.what());
+                std::fprintf(stderr, "[ONEDNN] %s: matmul primitive creation failed: %s\n", caller ? caller : "?",
+                             e.what());
             }
             return nullptr;
         }
@@ -287,8 +302,8 @@ class DnnlPrimitiveCache {
         return it->second;
     }
 
-    // Whether oneDNN has said that it cannot build `key` on `eng`. get_or_create does not read it: a caller that throws
-    // keeps retrying the creation and throwing.
+    // Whether `key` cannot be built on `eng`, as remembered from a failed creation. get_or_create does not read it: a
+    // caller that throws keeps retrying the creation and throwing.
     bool creation_failed(const DnnlPrimitiveKey & key, const dnnl::engine & eng) const {
         std::lock_guard<std::mutex> lock(mutex_);
         auto                        it = failed_.find(key);
@@ -300,6 +315,7 @@ class DnnlPrimitiveCache {
         std::lock_guard<std::mutex> lock(mutex_);
         cache_.clear();
         failed_.clear();
+        failing_.clear();
     }
 
     // Get cache size
@@ -320,13 +336,33 @@ class DnnlPrimitiveCache {
     }
 
   private:
-    static constexpr int max_transient_warnings = 8;
+    // a runtime_error this many times in a row is taken as this shape's on this engine
+    static constexpr int max_runtime_errors_in_row = 3;
 
-    mutable std::mutex                                                                    mutex_;
-    std::unordered_map<DnnlPrimitiveKey, entry_ptr, DnnlPrimitiveKeyHash>                 cache_;
-    // Descriptors oneDNN cannot build, per engine that said so (see creation_failed).
-    std::unordered_map<DnnlPrimitiveKey, std::vector<dnnl::engine>, DnnlPrimitiveKeyHash> failed_;
-    int                                                                                   transient_warnings_ = 0;
+    // What the failed creations of one key on one engine have amounted to
+    struct failing_engine {
+        dnnl::engine engine;
+        int          runtime_errors = 0;  // in a row
+        bool         warned         = false;
+    };
+
+    // mutex_ held
+    failing_engine & failing_state(const DnnlPrimitiveKey & key, const dnnl::engine & eng) {
+        std::vector<failing_engine> & states = failing_[key];
+        for (failing_engine & state : states) {
+            if (state.engine == eng) {
+                return state;
+            }
+        }
+        states.push_back({ eng });
+        return states.back();
+    }
+
+    mutable std::mutex                                                                      mutex_;
+    std::unordered_map<DnnlPrimitiveKey, entry_ptr, DnnlPrimitiveKeyHash>                   cache_;
+    // Descriptors that cannot be built, per engine that said so (see creation_failed).
+    std::unordered_map<DnnlPrimitiveKey, std::vector<dnnl::engine>, DnnlPrimitiveKeyHash>   failed_;
+    std::unordered_map<DnnlPrimitiveKey, std::vector<failing_engine>, DnnlPrimitiveKeyHash> failing_;
 };
 
 // Global primitive cache (shared across contexts)
@@ -532,7 +568,8 @@ class DnnlGemmWrapper {
         }
         // Held for this call: another engine's call may replace the cache's entry meanwhile.
         const auto cached =
-            cached_only ? cache.recordable(key, eng) : cache.get_or_create(key, eng, a_in_md, b_in_md, c_md, attr);
+            cached_only ? cache.recordable(key, eng) :
+                          cache.get_or_create(op_context ? op_context : "gemm", key, eng, a_in_md, b_in_md, c_md, attr);
         if (cached_only && !cached) {
             return std::nullopt;
         }
@@ -765,7 +802,7 @@ class DnnlGemmWrapper {
         if (cache.creation_failed(key, eng)) {
             return plan;
         }
-        auto cached = cache.get_or_create(key, eng, a_md, b_md, c_md, attr);
+        auto cached = cache.get_or_create("woq_q8_0", key, eng, a_md, b_md, c_md, attr);
         if (!cached) {
             // Not ready for this call. Any failure the cache did not remember is asked again next time. Meanwhile the
             // graph-entry walk counts this weight's f16 copy, which is sized before anything is submitted (or the graph
@@ -987,7 +1024,7 @@ class DnnlGemmWrapper {
         key.woq_zp_mask     = mask;
 
         auto &     cache  = get_dnnl_primitive_cache();
-        const auto cached = cache.get_or_create(key, eng, a_md, b_any_md, c_md, attr);
+        const auto cached = cache.get_or_create("woq_q4_0", key, eng, a_md, b_any_md, c_md, attr);
         if (!cached) {
             if (g_ggml_sycl_debug) {
                 std::fprintf(stderr, "[ONEDNN][WOQ] primitive cache miss+create failed\n");
@@ -1188,8 +1225,9 @@ class DnnlGemmWrapper {
 #    endif
 
         // Get or create cached primitive
-        auto &     cache  = get_dnnl_primitive_cache();
-        const auto cached = cache.get_or_create(key, eng, a_md, b_md, c_md, attr);
+        auto &       cache  = get_dnnl_primitive_cache();
+        const char * caller = label_name ? label_name : "gemm_batch_strided";
+        const auto   cached = cache.get_or_create(caller, key, eng, a_md, b_md, c_md, attr);
 
         if (!cached) {
             // Fallback: create primitive directly if caching fails
@@ -1413,9 +1451,10 @@ class DnnlGemmWrapper {
     // unvalidated on hardware. If primitive creation with the 3-D mask
     // refuses, this falls back to looping C1's proven 2-D primitive once per
     // batch element and merging the per-element completion events into one
-    // returned barrier event. The per-device outcome is cached after the
-    // first call so steady-state dispatch never re-probes. See the C3
-    // tracker report (llama.cpp-sr83) for which arm exercised on hardware.
+    // returned barrier event. A success, and a 3-D shape the cache
+    // remembers as unbuildable, are kept per device; after any other failure
+    // the next call tries the 3-D arm again. See the C3 tracker report
+    // (llama.cpp-sr83) for which arm exercised on hardware.
     //
     // `deps` are SYCL events this GEMM must wait on (repack + activation
     // staging); the returned event fires on GEMM completion, matching
@@ -1536,7 +1575,7 @@ class DnnlGemmWrapper {
             key3d.woq_scales_mask = mask3d;
             key3d.woq_zp_mask     = 0;
 
-            const auto cached3d = cache.get_or_create(key3d, eng, a_md, b_md_3d, c_md, attr3d);
+            const auto cached3d = cache.get_or_create("woq_mxfp4_batch_3d", key3d, eng, a_md, b_md_3d, c_md, attr3d);
             if (cached3d) {
                 tri_state[dev_id].store(1, std::memory_order_release);
                 if (g_ggml_sycl_debug && arm_print_latch[dev_id].exchange(1, std::memory_order_relaxed) == 0) {
@@ -1632,7 +1671,7 @@ class DnnlGemmWrapper {
         key2d.woq_scales_mask = woq_mxfp4_2d_scale_mask;
         key2d.woq_zp_mask     = 0;
 
-        const auto cached2d = cache.get_or_create(key2d, eng, a_md_2d, b_md_2d, c_md_2d, attr2d);
+        const auto cached2d = cache.get_or_create("woq_mxfp4_batch", key2d, eng, a_md_2d, b_md_2d, c_md_2d, attr2d);
         if (!cached2d) {
             throw std::runtime_error("woq_gemm_batch_mxfp4: 2-D fallback primitive creation failed");
         }
@@ -1835,7 +1874,7 @@ class DnnlGemmWrapper {
         key.woq_scales_mask = scale_mask;
         key.woq_zp_mask     = 0;
 
-        const auto cached = cache.get_or_create(key, eng, a_md, b_md, c_md, attr);
+        const auto cached = cache.get_or_create("woq_nvfp4_batch", key, eng, a_md, b_md, c_md, attr);
         if (!cached) {
             throw std::runtime_error("woq_gemm_batch_nvfp4: primitive creation failed");
         }

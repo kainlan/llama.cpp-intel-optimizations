@@ -54,8 +54,8 @@ Since S3-4 the gate also reads gemm.hpp, common.hpp, ggml-sycl.cpp and outprod.c
     its batch loop. The old runtime_error and the deleted forwarders (woq_gemm_q4_0_packed, gemm_batch_array,
     row_gemm_batch) and woq_gemm_q4_0_impl's dead packed-weights arm (b_is_packed, b_bytes) stay gone. gemm()'s memo
     of a failed primitive creation (GEMM_MEMO_PINS) is opt-in: the default throws as before, a declining caller's
-    descriptor is looked up before the cache is asked, a failed creation is noted and returns std::nullopt, and the
-    cache's clear forgets the failures;
+    descriptor is looked up before the cache is asked, a failed creation returns std::nullopt, the cache alone
+    remembers a shape that cannot be built, and its clear forgets the failures;
   - common.hpp: get_scratchpad_mem is [[nodiscard]] and opens with the size read and the 0 B early return of the empty
     memory before it takes dnnl_mutex, exactly once;
   - ggml-sycl.cpp and outprod.cpp (comment-stripped, whitespace-insensitive): the statements that carry a decline to its
@@ -221,11 +221,12 @@ GEMM_MEMO_PINS = (
     ("const bool decline_on_create_failure = on_create_failure == GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE; "
      "if (decline_on_create_failure && cache.creation_failed(key, eng)) { return std::nullopt; } "
      "const auto cached = cached_only ? cache.recordable(key, eng) : "
-     "cache.get_or_create(key, eng, a_in_md, b_in_md, c_md, attr); "
+     "cache.get_or_create(op_context ? op_context : \"gemm\", key, eng, a_in_md, b_in_md, c_md, attr); "
      "if (cached_only && !cached) { return std::nullopt; } "
      "if (!cached && decline_on_create_failure) { return std::nullopt; } if (!cached) {", 1),
-    ("const bool unbuildable = ggml_sycl_dnnl_status_is_unbuildable(e.status);", 1),
-    ("if (unbuildable) { std::vector<dnnl::engine> & engines = failed_[key];", 1),
+    ("const bool remember = ggml_sycl_dnnl_status_is_unbuildable(e.status) || "
+     "state.runtime_errors >= max_runtime_errors_in_row;", 1),
+    ("if (remember) { std::vector<dnnl::engine> & engines = failed_[key];", 1),
     ("cache_.clear(); failed_.clear();", 1),
     ("if (it == cache_.end() || !(it->second->engine == eng) || it->second->scratchpad_size != 0) { "
      "return nullptr; } return it->second;", 1),
@@ -815,7 +816,7 @@ def gemm_mutants(files, edit):
             ("capture accepts a foreign engine", "!(it->second->engine == eng)", "false"),
             ("capture grows the scratchpad", "it->second->scratchpad_size != 0", "false"),
             ("cold capture compiles a primitive", "if (cached_only && !cached) {", "if (false && !cached) {"),
-            ("the cache remembers every failed creation", "if (unbuildable) {\n", "if (true) {\n"),
+            ("the cache remembers every failed creation", "if (remember) {\n", "if (true) {\n"),
             ("gemm() declines for the callers that throw", "on_create_failure == GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE;",
              "on_create_failure != GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE;"),
             ("gemm() retries a remembered failed creation", memo_lookup, ""),

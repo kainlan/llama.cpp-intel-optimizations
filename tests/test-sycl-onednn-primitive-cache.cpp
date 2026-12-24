@@ -1,12 +1,15 @@
 // Host test of the two contracts of DnnlPrimitiveCache (ggml-sycl/gemm.hpp, llama.cpp-3rgf), on oneDNN CPU engines:
-// an entry a caller holds stays usable after another engine's call replaces it, and only a creation failure that says
-// "this descriptor cannot be built" is remembered. It submits no GPU work: ctest pins ONEAPI_DEVICE_SELECTOR=opencl:cpu.
+// an entry a caller holds stays usable after another engine's call replaces it, a failed creation replaces nothing, and
+// a creation failure is remembered only when it says that the descriptor cannot be built: by its status, or by being a
+// runtime_error three times in a row. It submits no GPU work: ctest pins ONEAPI_DEVICE_SELECTOR=opencl:cpu.
 
 #include "gemm.hpp"
+#include "ggml.h"
 #include "test-skip.h"  // LLAMA_TEST_EXIT_SKIP: the one definition of "77 means skip"
 
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -74,9 +77,9 @@ static void test_held_entry_outlives_replacement(const dnnl::engine & eng_a, con
     DnnlPrimitiveCache cache;
     test_matmul        mm;
 
-    const auto held = cache.get_or_create(mm.key, eng_a, mm.a_md, mm.b_md, mm.c_md, mm.attr);
+    const auto held = cache.get_or_create("test", mm.key, eng_a, mm.a_md, mm.b_md, mm.c_md, mm.attr);
     CHECK(held);
-    const auto other = cache.get_or_create(mm.key, eng_b, mm.a_md, mm.b_md, mm.c_md, mm.attr);
+    const auto other = cache.get_or_create("test", mm.key, eng_b, mm.a_md, mm.b_md, mm.c_md, mm.attr);
     CHECK(other);
     CHECK(cache.size() == 1);
     CHECK(&*held != &*other);
@@ -105,6 +108,116 @@ static void test_status_decision() {
     CHECK(!ggml_sycl_dnnl_status_is_unbuildable(dnnl_invalid_data_type));
 }
 
+// Engine B's creation fails: engine A's entry is still the one the cache holds.
+static void test_failed_replacement_keeps_the_entry(const dnnl::engine & eng_a, const dnnl::engine & eng_b) {
+    DnnlPrimitiveCache cache;
+    test_matmul        mm;
+    const auto         held = cache.get_or_create("test", mm.key, eng_a, mm.a_md, mm.b_md, mm.c_md, mm.attr);
+    CHECK(held);
+
+    for (const dnnl_status_t status : { dnnl_out_of_memory, dnnl_runtime_error, dnnl_unimplemented }) {
+        CHECK(!cache.get_or_create_with("test", mm.key, eng_b,
+                                        [&]() -> DnnlCachedPrimitive { throw dnnl::error(status, "injected"); }));
+        int        attempts = 0;
+        const auto again    = cache.get_or_create_with("test", mm.key, eng_a, [&]() -> DnnlCachedPrimitive {
+            ++attempts;
+            throw dnnl::error(dnnl_out_of_memory, "injected");
+        });
+        CHECK(attempts == 0);
+        CHECK(again && &*again == &*held);
+        CHECK(cache.size() == 1);
+    }
+}
+
+// One creation of the test's matmul that fails with `status`.
+static void fail_once(DnnlPrimitiveCache & cache,
+                      const test_matmul &  mm,
+                      const dnnl::engine & eng,
+                      dnnl_status_t        status) {
+    CHECK(!cache.get_or_create_with("test", mm.key, eng,
+                                    [&]() -> DnnlCachedPrimitive { throw dnnl::error(status, "injected"); }));
+}
+
+// A runtime_error may pass, or may be this shape's every time: three in a row are remembered.
+static void test_repeated_runtime_error_is_remembered(const dnnl::engine & eng_a, const dnnl::engine & eng_b) {
+    test_matmul mm;
+    {
+        DnnlPrimitiveCache cache;
+        fail_once(cache, mm, eng_a, dnnl_runtime_error);
+        fail_once(cache, mm, eng_a, dnnl_runtime_error);
+        // the count is per engine
+        fail_once(cache, mm, eng_b, dnnl_runtime_error);
+        fail_once(cache, mm, eng_b, dnnl_runtime_error);
+        CHECK(!cache.creation_failed(mm.key, eng_a));
+        CHECK(!cache.creation_failed(mm.key, eng_b));
+        fail_once(cache, mm, eng_a, dnnl_runtime_error);
+        CHECK(cache.creation_failed(mm.key, eng_a));
+        CHECK(!cache.creation_failed(mm.key, eng_b));
+        cache.clear();
+        fail_once(cache, mm, eng_b, dnnl_runtime_error);
+        CHECK(!cache.creation_failed(mm.key, eng_b));
+    }
+    {
+        // a success resets the count; engine B then takes the entry, so that engine A creates again
+        DnnlPrimitiveCache cache;
+        fail_once(cache, mm, eng_a, dnnl_runtime_error);
+        fail_once(cache, mm, eng_a, dnnl_runtime_error);
+        CHECK(cache.get_or_create("test", mm.key, eng_a, mm.a_md, mm.b_md, mm.c_md, mm.attr));
+        CHECK(cache.get_or_create("test", mm.key, eng_b, mm.a_md, mm.b_md, mm.c_md, mm.attr));
+        fail_once(cache, mm, eng_a, dnnl_runtime_error);
+        fail_once(cache, mm, eng_a, dnnl_runtime_error);
+        CHECK(!cache.creation_failed(mm.key, eng_a));
+        fail_once(cache, mm, eng_a, dnnl_runtime_error);
+        CHECK(cache.creation_failed(mm.key, eng_a));
+    }
+    {
+        // another failure breaks the row, and out_of_memory is never remembered however often it comes
+        DnnlPrimitiveCache cache;
+        fail_once(cache, mm, eng_a, dnnl_runtime_error);
+        fail_once(cache, mm, eng_a, dnnl_runtime_error);
+        fail_once(cache, mm, eng_a, dnnl_out_of_memory);
+        fail_once(cache, mm, eng_a, dnnl_runtime_error);
+        fail_once(cache, mm, eng_a, dnnl_runtime_error);
+        CHECK(!cache.creation_failed(mm.key, eng_a));
+        for (int i = 0; i < 10; ++i) {
+            fail_once(cache, mm, eng_a, dnnl_out_of_memory);
+        }
+        CHECK(!cache.creation_failed(mm.key, eng_a));
+    }
+}
+
+static std::vector<std::string> g_warnings;
+
+static void collect_warnings(ggml_log_level level, const char * text, void * /*user_data*/) {
+    if (level == GGML_LOG_LEVEL_WARN) {
+        g_warnings.emplace_back(text);
+    }
+}
+
+// One WARN per key and engine for a passing failure, however many keys fail, and it names the caller.
+static void test_passing_failure_warns_once_per_key_and_engine(const dnnl::engine & eng_a, const dnnl::engine & eng_b) {
+    DnnlPrimitiveCache cache;
+    test_matmul        mm;
+    auto               fail = []() -> DnnlCachedPrimitive {
+        throw dnnl::error(dnnl_out_of_memory, "injected");
+    };
+
+    ggml_log_set(collect_warnings, nullptr);
+    g_warnings.clear();
+    for (int i = 0; i < 20; ++i) {
+        mm.key.m = 100 + i;
+        for (int again = 0; again < 3; ++again) {
+            CHECK(!cache.get_or_create_with("bf16_expert", mm.key, eng_a, fail));
+        }
+    }
+    CHECK(g_warnings.size() == 20);
+    CHECK(g_warnings.front().find("bf16_expert") != std::string::npos);
+    CHECK(!cache.get_or_create_with("f16_dot4", mm.key, eng_b, fail));
+    CHECK(g_warnings.size() == 21);
+    CHECK(g_warnings.back().find("f16_dot4") != std::string::npos);
+    ggml_log_set(nullptr, nullptr);
+}
+
 // What the cache does with a failed creation, the creation itself injected.
 static void test_transient_failure_is_not_remembered(const dnnl::engine & eng) {
     for (const dnnl_status_t status : { dnnl_out_of_memory, dnnl_runtime_error }) {
@@ -116,12 +229,12 @@ static void test_transient_failure_is_not_remembered(const dnnl::engine & eng) {
             throw dnnl::error(status, "injected");
         };
 
-        CHECK(!cache.get_or_create_with(mm.key, eng, fail));
+        CHECK(!cache.get_or_create_with("test", mm.key, eng, fail));
         CHECK(!cache.creation_failed(mm.key, eng));
-        CHECK(!cache.get_or_create_with(mm.key, eng, fail));
+        CHECK(!cache.get_or_create_with("test", mm.key, eng, fail));
         CHECK(attempts == 2);
         // the next request after the condition has passed gets the primitive
-        CHECK(cache.get_or_create(mm.key, eng, mm.a_md, mm.b_md, mm.c_md, mm.attr));
+        CHECK(cache.get_or_create("test", mm.key, eng, mm.a_md, mm.b_md, mm.c_md, mm.attr));
         CHECK(!cache.creation_failed(mm.key, eng));
     }
 }
@@ -130,7 +243,7 @@ static void test_unbuildable_failure_is_remembered(const dnnl::engine & eng_a, c
     for (const dnnl_status_t status : { dnnl_unimplemented, dnnl_invalid_arguments }) {
         DnnlPrimitiveCache cache;
         test_matmul        mm;
-        CHECK(!cache.get_or_create_with(mm.key, eng_a,
+        CHECK(!cache.get_or_create_with("test", mm.key, eng_a,
                                         [&]() -> DnnlCachedPrimitive { throw dnnl::error(status, "injected"); }));
         CHECK(cache.creation_failed(mm.key, eng_a));
         CHECK(!cache.creation_failed(mm.key, eng_b));
@@ -142,7 +255,7 @@ static void test_unbuildable_failure_is_remembered(const dnnl::engine & eng_a, c
     DnnlPrimitiveCache       cache;
     test_matmul              mm;
     const dnnl::memory::desc wrong_k({ 4, 2 }, dnnl::memory::data_type::f32, { 2, 1 });
-    CHECK(!cache.get_or_create(mm.key, eng_a, mm.a_md, wrong_k, mm.c_md, mm.attr));
+    CHECK(!cache.get_or_create("test", mm.key, eng_a, mm.a_md, wrong_k, mm.c_md, mm.attr));
     CHECK(cache.creation_failed(mm.key, eng_a));
 }
 
@@ -158,7 +271,10 @@ int main() {
 
     test_status_decision();
     test_held_entry_outlives_replacement(eng_a, eng_b);
+    test_failed_replacement_keeps_the_entry(eng_a, eng_b);
     test_transient_failure_is_not_remembered(eng_a);
+    test_repeated_runtime_error_is_remembered(eng_a, eng_b);
+    test_passing_failure_warns_once_per_key_and_engine(eng_a, eng_b);
     test_unbuildable_failure_is_remembered(eng_a, eng_b);
     std::printf("PASS\n");
     return 0;
