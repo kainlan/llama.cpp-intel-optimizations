@@ -18,6 +18,7 @@
 #include "host-reserve-env.hpp"
 #include "host-zone-kinds.hpp"
 #include "host-zone-plan.hpp"
+#include "kv-decode-room.hpp"
 #include "kv-room-cost.hpp"
 #include "kv-runtime-demotion.hpp"
 #include "lazy-io-pool.hpp"
@@ -835,6 +836,9 @@ struct placement_kv_info {
     // do not all fit; a multi-device plan ignores it and keeps the layer-first order. The backend fills it where it
     // copies the inventory in; a test sets it directly.
     bool                  moe_spread               = false;
+    // The cells a layer the device room of the decode KV asks for (kv-decode-room.hpp); 0 = no room. The backend fills
+    // it from GGML_SYCL_KV_DECODE_ROOM where it copies the inventory in; a test sets it directly.
+    uint32_t                     decode_room_cells        = 0;
     // MoE hyperparameters (0 for dense models)
     int               n_expert_used    = 0;  // Top-k experts selected per token
     // SWA (Sliding Window Attention) — 0 means all layers use full attention
@@ -1342,6 +1346,12 @@ struct placement_plan {
     // when the runtime context transaction re-derives the KV totals, because the ring is reserved again at every
     // prompt. 0 when the plan stages nothing, has no host expert, or is a multi-device plan.
     size_t                                     moe_stream_ring_reserve_bytes = 0;
+    // The device room of the decode KV (kv-decode-room.hpp), held before the routed experts, in vram_bytes and kept
+    // there when the runtime context transaction re-derives the KV totals. No room unless the load asked for one.
+    kv_decode_room                             decode_room;
+    // Routed-expert triplets the decode room moved off the device: what the same first-fit pack with the room added back
+    // puts there, less what the real pack put there.
+    size_t                                     decode_room_displaced_triplets = 0;
     // The order the routed-expert pack walked the triplets in: true for the spread order, rank-major over every block,
     // which GGML_SYCL_MOE_SPREAD_PLACEMENT asks for and the single-device planner takes only when the experts do not
     // all fit; false for the layer-first order, which a multi-device plan always keeps. moe_block_device_slots is each
@@ -1897,8 +1907,10 @@ struct placement_plan {
         vram_bytes               = weight_vram_bytes + kv_vram_bytes;
         // Mapped weights are placed on host but not charged: the page cache is not ours until it is locked.
         host_bytes = weight_host_bytes + host_cpu_owned_bytes + kv_host_bytes + locked_mapped_weight_bytes();
-        // The window ring's room is not KV: it stays held, since the ring is reserved again at every prompt.
+        // The window ring's room is not KV: it stays held, since the ring is reserved again at every prompt. The decode
+        // room's slots stay allocated whatever the context's shape.
         vram_bytes += moe_stream_ring_reserve_bytes;
+        vram_bytes += decode_room.bytes;
         // Host-tier KV is not in the pinned KV zone (Inkling Task 31a): SYCL_KV_Host allocates it on HOST_CPU, which
         // the host ledger charges when the buffer is allocated, so kv_host_bytes and host_bytes carry it, like
         // host_cpu_owned_bytes, and host_zone_kv_bytes (the load's floor, placement_plan_host_zone_kv_size()) and the
@@ -2510,6 +2522,41 @@ struct placement_plan {
     std::map<std::string, expert_residency_group, std::less<>> expert_fallback_groups_;
     std::unordered_set<size_t>                                 expert_fallback_entries_;  // entries counted there
 };
+
+// The input of kv_decode_room_plan() for `plan` on `device_id`, after the KV phase and the KV context room: `remaining`
+// is what the routed experts would get, `pack_bound` at most what they charge (SIZE_MAX = unknown). Rows are f16, the
+// load-time KV estimate's type.
+inline kv_decode_room_input placement_kv_decode_room_input(const placement_plan &    plan,
+                                                           const placement_kv_info & kv_info,
+                                                           int                       device_id,
+                                                           size_t                    remaining,
+                                                           size_t                    pack_bound) {
+    kv_decode_room_input in;
+    in.wanted_cells = kv_info.decode_room_cells;
+    in.n_ctx        = kv_info.n_ctx_context != 0 ? kv_info.n_ctx_context : kv_info.n_ctx;
+    in.device       = device_id;
+    in.kv_capacity  = plan.kv_vram_bytes + plan.kv_context_reserve_bytes;
+    in.remaining    = remaining;
+    in.pack_bound   = pack_bound;
+    in.slots.resize(kv_info.layer_phys.empty() ? kv_info.n_layer : kv_info.layer_phys.size());
+    for (size_t i = 0; i < in.slots.size(); ++i) {
+        const int slot = static_cast<int>(i);
+        if (plan.kv_device.count(slot) == 0) {
+            continue;  // the KV phase placed no KV for this slot
+        }
+        kv_decode_room_slot_input & s     = in.slots[i];
+        const bool                  shape = kv_info.has_per_layer_kv_truth(static_cast<uint32_t>(i));
+        const int                   layer = kv_info.layer_phys.empty() ? slot : kv_info.layer_phys[i];
+        s.executes_on_device              = plan.get_layer_device(layer) == device_id;
+        s.swa                             = kv_info.is_swa_layer(slot);
+        s.kv_bytes                        = kv_info.kv_bytes_for_layer_at(static_cast<uint32_t>(i), in.n_ctx);
+        s.kv_device                       = plan.get_kv_device(slot);
+        s.k_row   = (shape ? kv_info.layer_k_width[i] : kv_info.n_embd_k_gqa) * sizeof(ggml_fp16_t);
+        s.v_row   = (shape ? kv_info.layer_v_width[i] : kv_info.n_embd_v_gqa) * sizeof(ggml_fp16_t);
+        s.idx_row = (shape ? kv_info.idx_k_width(static_cast<uint32_t>(i)) : 0) * sizeof(ggml_fp16_t);
+    }
+    return in;
+}
 
 // The host WEIGHT zone's size, term by term: the bytes the cache materializes for every host weight the zone holds,
 // plus one named term for each real extra, never a ratio over the weights. A ratio is slack nobody can name, a second

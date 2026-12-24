@@ -1035,6 +1035,47 @@ static void test_qwen38_indexer_keys_budgeted_and_sized_per_buffer() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The device room of the decode KV (llama.cpp-0f3w) reads the plan through
+// placement_kv_decode_room_input(): a slot only for a layer the planning
+// device executes whose KV the plan puts in host memory, its row bytes from
+// that layer's own widths.
+// ---------------------------------------------------------------------------
+static void test_decode_room_input_reads_the_plan() {
+    printf("(room) the decode room gets one slot for a device layer with host KV\n");
+    placement_kv_info kv{};
+    kv.n_layer           = 3;
+    kv.n_embd_k_gqa      = 1024;
+    kv.n_embd_v_gqa      = 1024;
+    kv.n_ctx             = 16384;
+    kv.n_seq_max         = 1;
+    kv.layer_kind        = { 0, 0, 0 };
+    kv.layer_k_width     = { 512, 1024, 512 };
+    kv.layer_v_width     = { 512, 256, 512 };
+    kv.decode_room_cells = ggml_sycl::KV_DECODE_ROOM_CELLS;
+
+    placement_plan plan{};
+    plan.layer_device = {
+        { 0, 0  },
+        { 1, 0  },
+        { 2, -1 }
+    };
+    plan.kv_device = {
+        { 0, 0  },
+        { 1, -1 },
+        { 2, -1 }
+    };
+    plan.kv_vram_bytes = kv.kv_bytes_for_layer(0);
+
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(
+        ggml_sycl::placement_kv_decode_room_input(plan, kv, /*device_id=*/0, /*remaining=*/1u << 30, SIZE_MAX));
+
+    check_eq("slots", room.slots.size(), 1u);
+    check_eq("slot id", room.slots.empty() ? 99u : room.slots[0].slot, 1u);
+    check_eq("K bytes", room.slots.empty() ? 0u : room.slots[0].k_bytes, 8192u * 1024 * 2);
+    check_eq("V bytes", room.slots.empty() ? 0u : room.slots[0].v_bytes, 8192u * 256 * 2);
+}
+
 int main() {
     // Hermetic: GGML_SYCL_KV_HOT_LAYERS overrides which layers
     // configure_from_plan() puts on the device, so a stray value in the
@@ -1058,6 +1099,7 @@ int main() {
     test_aggregate_uses_n_seq_max_and_kv_unified();
     test_fallback_without_per_layer_arrays();
     test_plan_kv_size_for_layer_matches_kv_info();
+    test_decode_room_input_reads_the_plan();
 
     printf("=== kv_layer_bytes_for_kind keeps its results through the one byte function (llama.cpp-moua) ===\n");
     test_kv_layer_bytes_for_kind_keeps_its_results();

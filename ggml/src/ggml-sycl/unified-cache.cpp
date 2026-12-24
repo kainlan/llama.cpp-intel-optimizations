@@ -40405,6 +40405,25 @@ static kv_room_pack_bound planner_kv_room_pack_bound(const placement_plan &     
     return bound;
 }
 
+// Takes the device room of the decode KV out of `remaining`, once, in the ledger the experts are packed against. A
+// room that is refused takes nothing, and the context opens as it does with no room asked for.
+static void hold_kv_decode_room(placement_plan &                     plan,
+                                const placement_kv_info &            kv_info,
+                                int                                  device_id,
+                                const std::vector<size_t> &          moe_indices,
+                                const ggml_sycl_placement_envelope * envelope,
+                                size_t &                             remaining) {
+    size_t pack_bound = 0;  // no routed expert takes nothing
+    if (!moe_indices.empty()) {
+        const kv_room_pack_bound bound = planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope);
+        pack_bound                     = bound.known ? bound.bytes : SIZE_MAX;
+    }
+    plan.decode_room =
+        kv_decode_room_plan(placement_kv_decode_room_input(plan, kv_info, device_id, remaining, pack_bound));
+    remaining -= plan.decode_room.bytes;
+    plan.vram_bytes += plan.decode_room.bytes;
+}
+
 static kv_context_room hold_kv_context_room(placement_plan &                            plan,
                                             const placement_kv_info &                   kv_info,
                                             int                                         device_id,
@@ -41308,6 +41327,14 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
             return planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope);
         });
     }
+    // The device room of the decode KV (kv-decode-room.hpp), after the context room and before the routed experts.
+    if (kv_info.decode_room_cells != 0) {
+        if (planner_kv_pin_device_enabled()) {
+            plan.decode_room.refusal = kv_decode_room_refusal::KV_ON_DEVICE;
+        } else {
+            hold_kv_decode_room(plan, kv_info, device_id, moe_indices, envelope, remaining);
+        }
+    }
 
     // MoE expert entries: budget-aware placement at (layer, expert) triplet
     // granularity.  A layer executor consumes gate/up/down for the same routed
@@ -41368,6 +41395,9 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         stats.hotness = hotness_source != nullptr ? hotness_source : stats.hotness;
         // The same first-fit pack with the KV context room added back, so the room's line can say what it cost.
         size_t without_room = remaining + room.held;
+        // And with the decode room added back, for the triplets it moved.
+        size_t without_decode_room   = remaining + plan.decode_room.bytes;
+        size_t decode_groups_without = 0;
 
         // And with the explicit micro-batch's hold added back. The room moved the difference between that pack's device
         // triplets and the real one's, as for the KV context room, and the layers it moved them out of are the ones
@@ -41399,6 +41429,10 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
                 without_room -= group.charge_bytes;
                 room.expert_bytes_without += group.bytes;
                 room.expert_groups_without++;
+            }
+            if (group.charge_bytes <= without_decode_room) {
+                without_decode_room -= group.charge_bytes;
+                decode_groups_without++;
             }
             if (ubatch_hold_bytes > 0) {
                 if (group.charge_bytes <= without_ubatch_room) {
@@ -41451,6 +41485,9 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         planner_recharge_expert_slots(plan, planner_recharge_device(device_id, remaining), "triplet pack");
         room.expert_bytes  = stats.device_bytes;
         room.expert_groups = stats.device_groups;
+        if (plan.decode_room.bytes > 0 && decode_groups_without > stats.device_groups) {
+            plan.decode_room_displaced_triplets = decode_groups_without - stats.device_groups;
+        }
 
         for (const auto & [layer_id, drop] : ubatch_layer_drop) {
             GGML_UNUSED(layer_id);
@@ -42480,6 +42517,8 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
     placement_plan_copy_host_backing_fact(plan, kv_info, /*plan_device=*/-1);
     plan.device_id                = -1;  // Multi-device
     plan.multi_device             = true;
+    plan.decode_room.refusal =
+        kv_info.decode_room_cells != 0 ? kv_decode_room_refusal::MULTI_DEVICE : kv_decode_room_refusal::OFF;
     plan.vram_bytes               = 0;
     plan.host_bytes               = 0;
     plan.weight_vram_bytes        = 0;

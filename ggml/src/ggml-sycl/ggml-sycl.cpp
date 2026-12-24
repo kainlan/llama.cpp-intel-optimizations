@@ -14864,7 +14864,7 @@ static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_measu
         const size_t budget = load_plan.multi_device && i < load_plan.per_device_vram_budgets.size() ?
                                   load_plan.per_device_vram_budgets[i] :
                                   load_plan.vram_budget;
-        size_t       non_kv = load_plan.weight_vram_bytes;
+        size_t       non_kv = load_plan.weight_vram_bytes + load_plan.decode_room.bytes;
         if (load_plan.multi_device) {
             const size_t used = i < load_plan.per_device_vram.size() ? load_plan.per_device_vram[i] : 0;
             const size_t kv   = load_plan.device_kv_vram_bytes(device);
@@ -16785,6 +16785,11 @@ static void ggml_sycl_inventory_fill_kv_info(ggml_sycl::placement_kv_info &     
     // Which order the single-device planner packs routed experts in when they do not all fit: read here, the one
     // intake, so a test can set the field directly and the planner never reads the environment itself.
     kv.moe_spread              = ggml_sycl::placement_moe_spread_enabled();
+    // llama.cpp-0f3w: the device room of the decode KV is asked for only by GGML_SYCL_KV_DECODE_ROOM=1, read here,
+    // the one intake; without it the plan is the plan it was.
+    const char * decode_room_env = std::getenv("GGML_SYCL_KV_DECODE_ROOM");
+    kv.decode_room_cells =
+        decode_room_env != nullptr && std::strcmp(decode_room_env, "1") == 0 ? ggml_sycl::KV_DECODE_ROOM_CELLS : 0;
     // The lazy tables (th32 §4.1), an inventory class of their own: copied here, the one intake, and never into the
     // tensor rows, so no table enters g_tensor_inventory_detail and no zone maximum the rows size ever counts it. Every
     // entry point refuses a count with no array (ggml_sycl_inventory_malformed), so the copy reads what the count

@@ -2555,6 +2555,7 @@ set_tests_properties(sycl-dsv4-hc-kernels PROPERTIES
 add_executable(test-sycl-kv-layer-sizing
     tests/test-sycl-kv-layer-sizing.cpp
     kv-tier-manager.cpp
+    kv-runtime-demotion.cpp
 )
 target_include_directories(test-sycl-kv-layer-sizing PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
