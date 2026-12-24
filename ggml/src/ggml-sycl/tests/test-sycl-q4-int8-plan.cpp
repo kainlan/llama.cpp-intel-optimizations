@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 static void check_condition(bool ok) {
     if (!ok) {
@@ -13,7 +14,7 @@ static void check_condition(bool ok) {
     }
 }
 
-static constexpr uint64_t dead_bytes = ggml_sycl_q4_int8_dead_bytes;
+static constexpr uint64_t dead_bytes = ggml_sycl_q4_int8_dead_bytes(512);
 static constexpr uint64_t down_out   = uint64_t(512) * 6656 * 4;
 static constexpr uint64_t half_in    = uint64_t(512) * 6656 * 2;
 static constexpr uint64_t side       = uint64_t(512) * 19968 * 2;
@@ -30,6 +31,7 @@ static constexpr uint64_t down_bytes   = down_q_bytes + down_d_bytes;
 // The valid case: two adjacent dead buffers, the down output apart, the half activation and side buffer apart.
 static ggml_sycl_q4_int8_facts valid_facts() {
     ggml_sycl_q4_int8_facts f;
+    f.rows    = 512;
     f.dead[0] = { 0x100000000ull, dead_bytes };
     f.dead[1] = { 0x100000000ull + dead_bytes, dead_bytes };
     f.keep[0] = { 0x300000000ull, down_out };
@@ -53,15 +55,19 @@ static bool inside_dead(const ggml_sycl_q4_int8_facts & f, uint64_t lo, uint64_t
 
 // An accepted plan is a placement the kernels may use.
 static void check_placement(const ggml_sycl_q4_int8_facts & f, const ggml_sycl_q4_int8_plan & p) {
+    const uint64_t uq = uint64_t(f.rows) * 6656;
+    const uint64_t dq = uint64_t(f.rows) * 19968;
+    const uint64_t ub = uq + up_d_bytes;
+    const uint64_t db = dq + down_d_bytes;
     check_condition(p.up_act && p.down_act);
     check_condition(!(p.up_act & 63) && !(p.down_act & 63));
-    check_condition(!((p.up_act + up_q_bytes) & 63));
-    check_condition(!((p.down_act + down_q_bytes) & 63));
-    check_condition(inside_dead(f, p.up_act, up_bytes) && inside_dead(f, p.down_act, down_bytes));
-    check_condition(disjoint(p.up_act, up_bytes, p.down_act, down_bytes));
+    check_condition(!((p.up_act + uq) & 63));
+    check_condition(!((p.down_act + dq) & 63));
+    check_condition(inside_dead(f, p.up_act, ub) && inside_dead(f, p.down_act, db));
+    check_condition(disjoint(p.up_act, ub, p.down_act, db));
     for (const auto & k : f.keep) {
-        check_condition(disjoint(p.up_act, up_bytes, k.lo, k.bytes));
-        check_condition(disjoint(p.down_act, down_bytes, k.lo, k.bytes));
+        check_condition(disjoint(p.up_act, ub, k.lo, k.bytes));
+        check_condition(disjoint(p.down_act, db, k.lo, k.bytes));
     }
 }
 
@@ -82,13 +88,17 @@ static void check_reason(const char * what, const ggml_sycl_q4_int8_facts & f, g
 // The planner's sizes are the numbers above: a halved scale count or a trimmed quantised row changes where the
 // second activation starts and what the kernels read.
 static void check_sizes() {
-    check_condition(ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_up) == up_q_bytes);
+    check_condition(ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_up, 512) == up_q_bytes);
     check_condition(ggml_sycl_q4_int8_act_d_bytes(ggml_sycl_q4_int8_k_up) == up_d_bytes);
-    check_condition(ggml_sycl_q4_int8_act_bytes(ggml_sycl_q4_int8_k_up) == up_bytes);
-    check_condition(ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_down) == down_q_bytes);
+    check_condition(ggml_sycl_q4_int8_act_bytes(ggml_sycl_q4_int8_k_up, 512) == up_bytes);
+    check_condition(ggml_sycl_q4_int8_act_q_bytes(ggml_sycl_q4_int8_k_down, 512) == down_q_bytes);
     check_condition(ggml_sycl_q4_int8_act_d_bytes(ggml_sycl_q4_int8_k_down) == down_d_bytes);
-    check_condition(ggml_sycl_q4_int8_act_bytes(ggml_sycl_q4_int8_k_down) == down_bytes);
+    check_condition(ggml_sycl_q4_int8_act_bytes(ggml_sycl_q4_int8_k_down, 512) == down_bytes);
     check_condition(dead_bytes == uint64_t(40894464));  // 512 * 19968 * 4
+    // Fewer rows: the q part and the dead buffer shrink with the rows, the d part does not (its row stride is 512).
+    check_condition(ggml_sycl_q4_int8_act_bytes(ggml_sycl_q4_int8_k_up, 65) == 65 * 6656 + up_d_bytes);
+    check_condition(ggml_sycl_q4_int8_act_bytes(ggml_sycl_q4_int8_k_down, 65) == 65 * 19968 + down_d_bytes);
+    check_condition(ggml_sycl_q4_int8_dead_bytes(65) == uint64_t(65) * 19968 * 4);
 }
 
 // An accepted plan at exactly these two addresses.
@@ -133,6 +143,36 @@ static void check_decisions() {
     f.dead[1] = base.dead[0];
     check_reason("dead buffers identical", f, GGML_SYCL_Q4_INT8_DEAD_OVERLAP);
 
+    // The rows of the batch: the floor and every count up to 512, whole multiples of 32 or not.
+    for (int rows : { 0, -1, 63, 513, 1024 }) {
+        f      = base;
+        f.rows = rows;
+        check_reason("row count outside the range", f, GGML_SYCL_Q4_INT8_ROWS);
+    }
+    for (int rows : { 64, 65, 448, 511, 512 }) {
+        f      = base;
+        f.rows = rows;
+        check_reason("row count inside the range", f, GGML_SYCL_Q4_INT8_OK);
+    }
+    // The dead buffers of a batch of 200 rows are the F32 results of 200 rows: one byte less is short.
+    f      = base;
+    f.rows = 200;
+    for (int i = 0; i < 2; ++i) {
+        f.dead[i].bytes = ggml_sycl_q4_int8_dead_bytes(200);
+    }
+    f.dead[1].lo = base.dead[0].lo + f.dead[0].bytes;
+    check_reason("dead buffers of 200 rows", f, GGML_SYCL_Q4_INT8_OK);
+    f.dead[1].bytes -= 1;
+    check_reason("dead buffer of 200 rows short", f, GGML_SYCL_Q4_INT8_DEAD_SHORT);
+    // The activations of 200 rows fit their pieces exactly, at sizes of 200 rows.
+    f                      = base;
+    f.rows                 = 200;
+    const uint64_t down200 = uint64_t(200) * 19968 + down_d_bytes;
+    const uint64_t up200   = uint64_t(200) * 6656 + up_d_bytes;
+    f.keep[0]              = { base.dead[0].lo + down200, 4096 };
+    f.keep[1]              = { base.dead[0].lo + down200 + 4096 + up200, half_in };
+    check_at("both activations of 200 rows fit exactly", f, base.dead[0].lo, base.dead[0].lo + down200 + 4096);
+
     // The kept spans take the room: half the first buffer and all the second.
     f         = base;
     f.keep[0] = base.dead[1];
@@ -142,8 +182,7 @@ static void check_decisions() {
     // Room for the down activation only: the gate and up activation is the one refused, and nothing is handed out.
     f         = base;
     f.keep[0] = base.dead[1];
-    f.keep[1] = { base.dead[0].lo + ggml_sycl_q4_int8_act_bytes(ggml_sycl_q4_int8_k_down) + 64,
-                  dead_bytes - ggml_sycl_q4_int8_act_bytes(ggml_sycl_q4_int8_k_down) - 64 };
+    f.keep[1] = { base.dead[0].lo + down_bytes + 64, dead_bytes - down_bytes - 64 };
     check_reason("no piece holds the gate and up activation", f, GGML_SYCL_Q4_INT8_NO_ROOM);
 
     // Room is counted in contiguous pieces, not bytes: a kept span in the middle of each buffer leaves 20 MiB halves.
@@ -202,15 +241,20 @@ static void check_decisions() {
 
 // The down output of the allocator may sit anywhere in either dead buffer, or across their seam.
 static void check_sweep() {
-    const ggml_sycl_q4_int8_facts base = valid_facts();
-    const uint64_t                span = 2 * dead_bytes;
+    const ggml_sycl_q4_int8_facts base      = valid_facts();
+    const int                     rows_of[] = { 64, 65, 128, 257, 448, 511, 512 };
     int                           ok = 0, refused = 0;
     uint64_t                      seed = 1;
     for (int i = 0; i < 4000; ++i) {
         seed                           = seed * 6364136223846793005ull + 1442695040888963407ull;
         ggml_sycl_q4_int8_facts f      = base;
-        const uint64_t          off    = ((seed >> 20) % (span - down_out)) & ~uint64_t(63);
-        f.keep[0]                      = { base.dead[0].lo + off, down_out };
+        f.rows                         = rows_of[i % 7];
+        const uint64_t dead            = ggml_sycl_q4_int8_dead_bytes(f.rows);
+        const uint64_t kept            = uint64_t(f.rows) * 6656 * 4;  // the down output of these rows
+        f.dead[0]                      = { base.dead[0].lo, dead };
+        f.dead[1]                      = { base.dead[0].lo + dead, dead };
+        const uint64_t off             = ((seed >> 20) % (2 * dead - kept)) & ~uint64_t(63);
+        f.keep[0]                      = { base.dead[0].lo + off, kept };
         const ggml_sycl_q4_int8_plan p = ggml_sycl_q4_int8_decide(f);
         if (p.reason == GGML_SYCL_Q4_INT8_OK) {
             check_placement(f, p);
@@ -220,7 +264,8 @@ static void check_sweep() {
             ++refused;
         }
     }
-    // The down output cannot split both buffers: there is always a whole one-piece room of 27 MB or more.
+    // The down output is a third of a dead buffer and cannot split both: one of them always has a whole piece for
+    // the down activation.
     printf("sweep: %d placed, %d refused\n", ok, refused);
     check_condition(ok == 4000 && refused == 0);
 }

@@ -1,7 +1,8 @@
-// 8-bit FFN product for 512 rows on the B70 (Battlemage G31). See q4-int8-prompt.hpp for the contract.
+// 8-bit FFN product for up to 512 rows on the B70 (Battlemage G31). See q4-int8-prompt.hpp for the contract.
 //
-// One ESIMD kernel computes a 16-column (joint) or 32-column (down) slab of the result for all 512 rows with a
-// work-group of 16 threads that each own 32 rows. The Q4_K weights of a K256 block are expanded in shared local
+// One ESIMD kernel computes a 16-column (joint) or 32-column (down) slab of the result for all rows with a
+// work-group of 16 threads that each own 32 rows. All 16 expand the weights; in the variant for fewer than 512
+// rows (Cut) a thread whose 32 rows are all past the last row multiplies and stores nothing. The Q4_K weights of a K256 block are expanded in shared local
 // memory to signed bytes with one scale per column and block (a fixed-point rule, expand below); the activation
 // comes from the quantiser as int8 with one scale per 256 columns. A block is a chain of eight int8 K32 dpas into
 // int32 (exact), scaled once per block in fp32. The pipeline expands block m + 1 while block m is multiplied.
@@ -130,12 +131,31 @@ struct GroupScale {
     simd<float, 16> ds, dm, amax;
 };
 
-template <bool Joint> struct Gemm {
+// Cut is the variant for fewer than ROWS rows; the full one reads no row count.
+template <bool Joint, bool Cut> struct Gemm {
     const U *      wa, *wb;
     const int8_t * aq;
     const float *  da;
     void *         out;
-    int            K, N;
+    int            K, N, rows;
+
+    // The height of the activation and output surfaces, less one.
+    ESIMD_INLINE int height() const {
+        if constexpr (Cut) {
+            return rows - 1;
+        } else {
+            return ROWS - 1;
+        }
+    }
+
+    // Whether the 32 rows of a thread from `row` on hold a row of the batch.
+    ESIMD_INLINE bool has_rows(int row) const {
+        if constexpr (Cut) {
+            return row < rows;
+        } else {
+            return true;
+        }
+    }
 
     ESIMD_INLINE simd<U, 64> load_pay(const U * w, int ib, int u, int col) const {
         const int pitch = 144 * (K / 256) - 1;
@@ -226,6 +246,10 @@ template <bool Joint> struct Gemm {
     // scaled add per block: acc += float(chain) * d_a[row] * d_w[column]. between() runs after the last dpas is
     // issued and before the first read of a chain result: the work behind the systolic pipe's drain.
     template <class Between> ESIMD_INLINE void block(Tile & t, int ib, int bbase, int row, Between && between) const {
+        if (!has_rows(row)) {
+            between();
+            return;
+        }
         simd<float, 16> dw[TJ];
 #pragma unroll
         for (int j = 0; j < TJ; ++j) {
@@ -235,8 +259,8 @@ template <bool Joint> struct Gemm {
         simd<float, 8 * TM>                   dv = block_load<float, 8 * TM>(dp);
         AccI                                  p[TM][TJ];
         // One payload per 16 rows for the whole block: each load only moves x, and one message brings two K32 groups.
-        xe::config_2d_mem_access<U, 8, 16, 2> ca(reinterpret_cast<const U *>(aq), K - 1, ROWS - 1, K - 1, 0, row);
-        xe::config_2d_mem_access<U, 8, 16, 2> cb(reinterpret_cast<const U *>(aq), K - 1, ROWS - 1, K - 1, 0, row + 16);
+        xe::config_2d_mem_access<U, 8, 16, 2> ca(reinterpret_cast<const U *>(aq), K - 1, height(), K - 1, 0, row);
+        xe::config_2d_mem_access<U, 8, 16, 2> cb(reinterpret_cast<const U *>(aq), K - 1, height(), K - 1, 0, row + 16);
 #pragma unroll
         for (int gp = 0; gp < 4; ++gp) {
             ca.set_x(ib * 64 + 16 * gp);
@@ -378,7 +402,9 @@ template <bool Joint> struct Gemm {
             step(t, ib, 0, pay, hdr, w, cf, f, u, row);
             step(t, ib + 1, 1, pay, hdr, w, cf, f, u, row);
         }
-        finish(t, row, col);
+        if (has_rows(row)) {
+            finish(t, row, col);
+        }
     }
 
     ESIMD_INLINE void finish(Tile & t, int row, int col) const {
@@ -389,7 +415,7 @@ template <bool Joint> struct Gemm {
                 AccF up    = t.accF[i][1];
                 AccF denom = 1.f + exp2(gate * (-0x1.715476p+0f));
                 AccF value = (gate * up) * inv(denom);
-                store_2d<H, 16, 8>(static_cast<H *>(out), 2 * N - 1, ROWS - 1, 2 * N - 1, col, row + 8 * i,
+                store_2d<H, 16, 8>(static_cast<H *>(out), 2 * N - 1, height(), 2 * N - 1, col, row + 8 * i,
                                    simd<H, 128>(value));
             }
         } else {
@@ -397,7 +423,7 @@ template <bool Joint> struct Gemm {
             for (int i = 0; i < TM; ++i) {
 #pragma unroll
                 for (int j = 0; j < TJ; ++j) {
-                    store_2d<float, 16, 8>(static_cast<float *>(out), 4 * N - 1, ROWS - 1, 4 * N - 1, col + 16 * j,
+                    store_2d<float, 16, 8>(static_cast<float *>(out), 4 * N - 1, height(), 4 * N - 1, col + 16 * j,
                                            row + 8 * i, t.accF[i][j]);
                 }
             }
@@ -407,15 +433,33 @@ template <bool Joint> struct Gemm {
     auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
 
-// One work-item per (256-column block, row).
-struct Quantize {
+// Rows of a batch rounded up to the 32 a thread of Gemm reads d for.
+constexpr int d_rows(int rows) {
+    return (rows + 31) & ~31;
+}
+
+// One work-item per (256-column block, row). The variant for fewer than ROWS rows (Cut) runs to d_rows(rows), and
+// past the last row it writes the d of 0 and reads and writes nothing else.
+template <bool Cut> struct Quantize {
     const H * a;
     int8_t *  q;
     float *   d;
-    int       K;
+    int       K, rows;
 
     void operator()(sycl::id<1> id) const SYCL_ESIMD_KERNEL {
-        const int         blk = id[0] / ROWS, row = id[0] % ROWS;
+        int blk, row;
+        if constexpr (Cut) {
+            const int span = d_rows(rows);
+            blk            = id[0] / span;
+            row            = id[0] % span;
+            if (row >= rows) {
+                d[size_t(blk) * ROWS + row] = 0.f;
+                return;
+            }
+        } else {
+            blk = id[0] / ROWS;
+            row = id[0] % ROWS;
+        }
         simd<float, 256>  x     = block_load<H, 256>(a + size_t(row) * K + blk * 256);
         float             amax  = hmax<float>(abs(x));
         simd<int8_t, 256> qs    = 0;
@@ -434,19 +478,52 @@ struct Quantize {
     }
 };
 
-template <bool Joint>
-static sycl::event
-run(sycl::queue & q, const void * wa, const void * wb, const int8_t * aq, const float * da, void * out, int K, int N) {
+template <bool Joint, bool Cut>
+static sycl::event launch(sycl::queue &  q,
+                          const void *   wa,
+                          const void *   wb,
+                          const int8_t * aq,
+                          const float *  da,
+                          void *         out,
+                          int            K,
+                          int            N,
+                          int            rows) {
     const int groups = Joint ? N / 16 : N / 32;
-    return q.parallel_for(sycl::nd_range<1>(size_t(groups) * NT, NT),
-                          Gemm<Joint>{ static_cast<const U *>(wa), static_cast<const U *>(wb), aq, da, out, K, N });
+    return q.parallel_for(
+        sycl::nd_range<1>(size_t(groups) * NT, NT),
+        Gemm<Joint, Cut>{ static_cast<const U *>(wa), static_cast<const U *>(wb), aq, da, out, K, N, rows });
+}
+
+template <bool Joint>
+static sycl::event run(sycl::queue &  q,
+                       const void *   wa,
+                       const void *   wb,
+                       const int8_t * aq,
+                       const float *  da,
+                       void *         out,
+                       int            K,
+                       int            N,
+                       int            rows) {
+    return rows == ROWS ? launch<Joint, false>(q, wa, wb, aq, da, out, K, N, rows) :
+                          launch<Joint, true>(q, wa, wb, aq, da, out, K, N, rows);
+}
+
+template <bool Cut>
+static sycl::event quantize(sycl::queue & q, const sycl::half * from, int k, int8_t * q_out, float * d_out, int rows) {
+    return q.parallel_for(sycl::range<1>(size_t(k / 256) * (Cut ? d_rows(rows) : ROWS)),
+                          Quantize<Cut>{ from, q_out, d_out, k, rows });
 }
 
 }  // namespace q4_int8_prompt
 
-sycl::event ggml_sycl_q4_int8_quantize(sycl::queue & q, const sycl::half * from, int k, int8_t * q_out, float * d_out) {
-    return q.parallel_for(sycl::range<1>(size_t(k / 256) * q4_int8_prompt::ROWS),
-                          q4_int8_prompt::Quantize{ from, q_out, d_out, k });
+sycl::event ggml_sycl_q4_int8_quantize(sycl::queue &      q,
+                                       const sycl::half * from,
+                                       int                k,
+                                       int8_t *           q_out,
+                                       float *            d_out,
+                                       int                rows) {
+    return rows == q4_int8_prompt::ROWS ? q4_int8_prompt::quantize<false>(q, from, k, q_out, d_out, rows) :
+                                          q4_int8_prompt::quantize<true>(q, from, k, q_out, d_out, rows);
 }
 
 sycl::event ggml_sycl_q4_int8_joint(sycl::queue &  q,
@@ -454,14 +531,16 @@ sycl::event ggml_sycl_q4_int8_joint(sycl::queue &  q,
                                     const void *   wu,
                                     const int8_t * a_q,
                                     const float *  a_d,
-                                    sycl::half *   mid) {
-    return q4_int8_prompt::run<true>(q, wg, wu, a_q, a_d, mid, q4_int8_prompt::K_UP, q4_int8_prompt::K_DN);
+                                    sycl::half *   mid,
+                                    int            rows) {
+    return q4_int8_prompt::run<true>(q, wg, wu, a_q, a_d, mid, q4_int8_prompt::K_UP, q4_int8_prompt::K_DN, rows);
 }
 
 sycl::event ggml_sycl_q4_int8_down(sycl::queue &  q,
                                    const void *   wd,
                                    const int8_t * a_q,
                                    const float *  a_d,
-                                   float *        out) {
-    return q4_int8_prompt::run<false>(q, wd, wd, a_q, a_d, out, q4_int8_prompt::K_DN, q4_int8_prompt::K_UP);
+                                   float *        out,
+                                   int            rows) {
+    return q4_int8_prompt::run<false>(q, wd, wd, a_q, a_d, out, q4_int8_prompt::K_DN, q4_int8_prompt::K_UP, rows);
 }
