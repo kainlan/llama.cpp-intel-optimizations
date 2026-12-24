@@ -25,8 +25,9 @@
 // The planned ladder (zhcn design 1188-1197) adds three more pure helpers:
 //   llama_auto_ubatch_trial_runs()   the four-way conjunction deciding whether
 //                                    the trial runs at all;
-//   llama_auto_ubatch_cap()          min(n_batch, n_ctx), narrowed to the MoE
-//                                    routing ceiling when that ceiling binds;
+//   llama_auto_ubatch_cap()          min(n_batch, n_ctx), narrowed to what the
+//                                    SWA cache holds and to the MoE routing
+//                                    ceiling when that ceiling binds;
 //   llama_auto_ubatch_rung_set()     fallback, the ladder rungs in
 //                                    [fallback, cap] and a valid cached value,
 //                                    ascending and deduplicated.
@@ -113,10 +114,12 @@ static void check_cap(const char * name,
                       uint32_t     n_expert,
                       uint32_t     moe_cap,
                       bool         moe_cap_available,
+                      uint32_t     swa_ceiling,
                       uint32_t     expect_cap,
                       bool         expect_moe_bound) {
     bool           moe_bound = !expect_moe_bound;  // a helper that never writes it fails the case
-    const uint32_t got       = llama_auto_ubatch_cap(n_batch, n_ctx, n_expert, moe_cap, moe_cap_available, &moe_bound);
+    const uint32_t got =
+        llama_auto_ubatch_cap(n_batch, n_ctx, n_expert, moe_cap, moe_cap_available, swa_ceiling, &moe_bound);
     if (got != expect_cap || moe_bound != expect_moe_bound) {
         std::fprintf(stderr, "FAIL %s: cap=%u moe_bound=%d, expected cap=%u moe_bound=%d\n", name, got, moe_bound,
                      expect_cap, expect_moe_bound);
@@ -124,6 +127,20 @@ static void check_cap(const char * name,
         return;
     }
     std::printf("ok   %s: cap=%u moe_bound=%d\n", name, got, moe_bound);
+}
+
+static void check_swa_ceiling(const char * name,
+                              uint32_t     size_base,
+                              uint32_t     size_swa,
+                              uint32_t     n_live,
+                              uint32_t     expect) {
+    const uint32_t got = llama_auto_ubatch_swa_ceiling(size_base, size_swa, n_live);
+    if (got != expect) {
+        std::fprintf(stderr, "FAIL %s: swa_ceiling=%u, expected %u\n", name, got, expect);
+        g_failures++;
+        return;
+    }
+    std::printf("ok   %s: swa_ceiling=%u\n", name, got);
 }
 
 static std::vector<uint32_t> rung_set_of(uint32_t fallback, uint32_t cap, uint32_t cached) {
@@ -223,14 +240,22 @@ static void run_planned_ladder_cases() {
     check_trial_runs("no SYCL backend", true, true, false, true, false);
     check_trial_runs("trial disabled", true, true, true, false, false);
 
-    check_cap("dense, batch under ctx", 2048, 4096, 0, 512, true, 2048, false);
-    check_cap("dense, ctx under batch", 2048, 1000, 0, 512, true, 1000, false);
+    check_cap("dense, batch under ctx", 2048, 4096, 0, 512, true, 0, 2048, false);
+    check_cap("dense, ctx under batch", 2048, 1000, 0, 512, true, 0, 1000, false);
     // A dense model never consults the ceiling, whatever it says.
-    check_cap("dense ignores the ceiling", 2048, 4096, 0, 256, true, 2048, false);
-    check_cap("MoE, ceiling narrows", 2048, 4096, 32, 512, true, 512, true);
-    check_cap("MoE, ceiling equals cap still binds", 512, 4096, 32, 512, true, 512, true);
-    check_cap("MoE, ceiling above cap does not bind", 512, 4096, 32, 1024, true, 512, false);
-    check_cap("MoE, accessor absent", 2048, 4096, 32, 2048, false, 2048, false);
+    check_cap("dense ignores the ceiling", 2048, 4096, 0, 256, true, 0, 2048, false);
+    check_cap("MoE, ceiling narrows", 2048, 4096, 32, 512, true, 0, 512, true);
+    check_cap("MoE, ceiling equals cap still binds", 512, 4096, 32, 512, true, 0, 512, true);
+    check_cap("MoE, ceiling above cap does not bind", 512, 4096, 32, 1024, true, 0, 512, false);
+    check_cap("MoE, accessor absent", 2048, 4096, 32, 2048, false, 0, 2048, false);
+    // llama.cpp-k6ch: a SWA cache is n_swa + the pre-trial n_ubatch (512), padded to 256, and is not rebuilt.
+    check_swa_ceiling("SWA 2048 + 512 cells in a 4096 context", 4096, 2560, 2048, 512);
+    check_swa_ceiling("SWA 1024 + 512 cells in an 8448 context", 8448, 1536, 1024, 512);
+    check_swa_ceiling("SWA cache as large as the base cache", 2048, 2048, 2048, 0);
+    check_swa_ceiling("SWA cache padded above the base cache", 1000, 1024, 2048, 0);
+    check_cap("dense, SWA cache narrows", 2048, 4096, 0, 512, true, 512, 512, false);
+    check_cap("dense, SWA ceiling above the batch", 512, 4096, 0, 512, true, 1024, 512, false);
+    check_cap("MoE, ceiling equals the SWA ceiling still binds", 2048, 4096, 32, 512, true, 512, 512, true);
 
     check_set("dense three rungs", 512, 2048, 0, { 512, 1024, 2048 });
     check_set("MoE single rung", 512, 512, 0, { 512 });
