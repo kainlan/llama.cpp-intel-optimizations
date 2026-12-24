@@ -12469,8 +12469,8 @@ static ggml_sycl::kv_region_handle ggml_sycl_kv_decode_room_slot_alloc(int      
 }
 
 // Give a context the device room the published plan of its model holds: join the room already held on its device, else
-// allocate every slot.  A plan that asked for none does nothing.  It never fails the publish: a room that cannot be
-// held is said once at WARN and the context opens as it does with none.
+// allocate every slot.  A plan that asked for none does nothing.  A refusal does not fail the publish: it is said once
+// at WARN and the context opens as it does with no room.
 static void ggml_sycl_kv_decode_room_open(const ggml_backend_sycl_context * ctx, const ggml_sycl_model_token & model) {
     if (!ctx || ctx->device < 0 || ctx->device >= GGML_SYCL_MAX_DEVICES) {
         return;

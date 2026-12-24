@@ -1349,8 +1349,8 @@ struct placement_plan {
     // The device room of the decode KV (kv-decode-room.hpp), held before the routed experts, in vram_bytes and kept
     // there when the runtime context transaction re-derives the KV totals. No room unless the load asked for one.
     kv_decode_room                             decode_room;
-    // Routed-expert triplets the decode room moved off the device: what the same first-fit pack with the room added back
-    // puts there, less what the real pack put there.
+    // Routed-expert triplets the decode room moved off the device: what the same first-fit pack with the room added
+    // back puts there, less what the real pack put there.
     size_t                                     decode_room_displaced_triplets = 0;
     // The order the routed-expert pack walked the triplets in: true for the spread order, rank-major over every block,
     // which GGML_SYCL_MOE_SPREAD_PLACEMENT asks for and the single-device planner takes only when the experts do not
