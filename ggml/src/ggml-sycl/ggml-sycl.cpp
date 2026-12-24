@@ -121349,11 +121349,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 }
             }
 #ifdef GGML_SYCL_GRAPH
-            // Bit 9: the Q4_K prompt projections (ggml_sycl_q4_prompt_try), q4_prompt_rows_floor to 512 rows. Bit 10: the fused post norm,
-            // residual, pre norm and half cast that feeds them (ggml_sycl_norm_prompt_try), tried first because
-            // it consumes the projections' own cast. Eager, single-device and unobserved only: a recorded
-            // graph, an offload or split, a NaN check, a trace or any profiler leaves the nodes to the
-            // ordinary path.
+            // Bit 9: the Q4_K prompt projections (ggml_sycl_q4_prompt_try), q4_prompt_rows_floor to 512 rows.
+            // Bit 10: the fused post norm, residual, pre norm and half cast that feeds them
+            // (ggml_sycl_norm_prompt_try), tried first because it consumes the projections' own cast. Eager,
+            // single-device and unobserved only: a recorded graph, an offload or split, a NaN check, a trace
+            // or any profiler leaves the nodes to the ordinary path.
             const auto prompt_walk_ok = [&](ggml_op op, unsigned bit) {
                 return node->op == op && q4_prompt_rows_ok(node->ne[1]) && fusion_site_on(bit) && !cpu_offload_active &&
                        !host_compute_enabled && !dense_run.ranges_active() && !sycl_ctx->graph_recording_dispatch &&

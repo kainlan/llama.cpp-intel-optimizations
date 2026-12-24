@@ -191,12 +191,13 @@ FILES = [
     # (SET_ASIDE_BY_RECEIVER); its device work is submitted from mmvq.cpp
     "moe-fused-transaction.cpp",
     # the Q4_K prompt projections: the graph walk calls ggml_sycl_q4_prompt_try (ggml-sycl.cpp, fusion site bit 9)
-    # on the default route for a 512-row Q4_K group of the 6656-wide shapes it names (FFN, Q/K/V/gate, output)
+    # on the default route for a Q4_K group of q4_prompt_rows_floor to 512 rows of the 6656-wide shapes it names
     "q4-prompt.cpp",
     # the 8-bit FFN product: the graph walk calls it from the same group unless GGML_SYCL_PP_FFN_INT8=0
     "q4-int8-prompt.cpp",
     # the fused post norm, residual, pre norm and half cast: the graph walk calls ggml_sycl_norm_prompt_try
-    # (ggml-sycl.cpp, fusion site bit 10) on the default route for the 512-row chain of the 6656-wide model it names
+    # (ggml-sycl.cpp, fusion site bit 10) on the default route for the chain of the 6656-wide model it names, at the same
+    # row counts
     "norm-prompt.cpp",
     # quantized_allreduce, called by ggml_sycl_mul_mat_tp_row_parallel_post (ggml-sycl.cpp), which ggml_sycl_mul_mat
     # calls on every MUL_MAT; it runs for a TP-sharded row-parallel weight, where the quantized all-reduce is on by
@@ -522,16 +523,17 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:moe-sort.hpp:moe_sort_tokens_by_expert": (1, MOE_XMX),
     "shortcut:moe-xmx.hpp:extract_q8_0_scales": (1, MOE_XMX),
     "shortcut:pad.cpp:pad_f32_sycl": (1, shortcut("PAD")),
-    "shortcut:q4-int8-prompt.cpp:ggml_sycl_q4_int8_quantize": (1, shortcut("the activation rounding to int8")),
-    "shortcut:q4-int8-prompt.cpp:run":
+    "shortcut:q4-int8-prompt.cpp:launch":
         (1, shortcut("the 8-bit joint gate and up with the SwiGLU, and the 8-bit down")),
+    "shortcut:q4-int8-prompt.cpp:quantize": (1, shortcut("the activation rounding to int8")),
     "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_joint":
-        (1, shortcut("the joint gate and up Q4_K projection with the SwiGLU")),
+        (2, shortcut("the joint gate and up Q4_K projection with the SwiGLU, at 512 rows or a run-time row count")),
     "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project":
-        (1, shortcut("one 512-row Q4_K projection (FFN down, attention output)")),
-    "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project_hint": (1, shortcut("the 4096-wide Q or gate Q4_K projection")),
+        (2, shortcut("one Q4_K projection (FFN down, attention output), at 512 rows or a run-time row count")),
+    "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project_hint":
+        (2, shortcut("the 4096-wide Q or gate Q4_K projection, at 512 rows or a run-time row count")),
     "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project_kv":
-        (2, shortcut("the K or V Q4_K projection, the cut kernel and its fold")),
+        (4, shortcut("the K or V Q4_K projection (cut kernel and fold), at 512 rows or a run-time row count")),
     "shortcut:q4-prompt.cpp:ggml_sycl_q4_prompt_project_uncut":
         (1, shortcut("the uncut reference kernel, called only by the device test")),
     "shortcut:set.cpp:ggml_sycl_op_set": (1, shortcut("SET")),
@@ -741,7 +743,7 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:mul-mat-bf16.hpp:launch_skinny": (1, bf16("launch_skinny, for at most SKINNY_MAX_COLS columns")),
     "submit:mul-mat-bf16.hpp:launch_tiled": (1, bf16("launch_tiled, for more columns")),
     "submit:norm-prompt.cpp:ggml_sycl_norm_prompt":
-        (1, kernel("the fused post norm, residual, pre norm and half cast of the 512-row prompt")),
+        (1, kernel("the fused post norm, residual, pre norm and half cast of the Q4_K prompt path")),
     "submit:norm.cpp:ggml_sycl_op_rms_norm_back":
         (1, "RMS_NORM_BACK, which shares norm.cpp with RMS_NORM: " + NOT_BUILT + "; a wrap task may leave it"),
     "submit:norm.cpp:l2_norm_f32_sycl": (2, kernel("L2_NORM, one launch per work-group size branch")),

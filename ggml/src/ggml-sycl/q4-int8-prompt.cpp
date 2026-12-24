@@ -2,10 +2,11 @@
 //
 // One ESIMD kernel computes a 16-column (joint) or 32-column (down) slab of the result for all rows with a
 // work-group of 16 threads that each own 32 rows. All 16 expand the weights; in the variant for fewer than 512
-// rows (Cut) a thread whose 32 rows are all past the last row multiplies and stores nothing. The Q4_K weights of a K256 block are expanded in shared local
-// memory to signed bytes with one scale per column and block (a fixed-point rule, expand below); the activation
-// comes from the quantiser as int8 with one scale per 256 columns. A block is a chain of eight int8 K32 dpas into
-// int32 (exact), scaled once per block in fp32. The pipeline expands block m + 1 while block m is multiplied.
+// rows (Cut) a thread whose 32 rows are all past the last row multiplies and stores nothing. The Q4_K
+// weights of a K256 block are expanded in shared local memory to signed bytes with one scale per column and block
+// (a fixed-point rule, expand below); the activation comes from the quantiser as int8 with one scale per 256
+// columns. A block is a chain of eight int8 K32 dpas into int32 (exact), scaled once per block in fp32. The
+// pipeline expands block m + 1 while block m is multiplied.
 // This TU is compiled with -fp-model=precise (CMakeLists.txt), like the other prompt kernels.
 #include "q4-int8-prompt.hpp"
 

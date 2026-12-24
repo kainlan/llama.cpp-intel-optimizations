@@ -11,14 +11,14 @@ Four declines per batch are the shape of the graph, against 101 uses, and are ac
 the embeddings (no weight product follows), the first layer's attention norm (no residual add precedes it), and the
 last layer's attention norm, whose product the gather of the output rows also reads, with the second look at it that
 starts from its own RMS_NORM node.
-A batch whose 512 rows are all outputs (llama-perplexity scores the second half of a context that way) keeps its last
-layer at 512 rows behind the gather of the output rows; with any other number of outputs that layer has fewer rows and
-no path looks at it. Per such batch the graph adds four more declines: the last layer's attn_gate_proj ("projection
-shape, type or name does not match", one, and only at that layer, because the gather parts it from Q, K and V), the
-fused norm whose chain ends at that gate ("the node after the chain does not start a Q4_K prompt projection group",
-one) and two more "chain node 2 ... is not the ADD of the residual". The number of such batches is read from the log,
-as the runs of both the out and the ffn path at the last layer (the highest layer a q path ran at), and the extra
-declines are accepted only up to that count.
+The paths take a batch of 64 to 512 rows. A batch with 64 or more output rows (llama-perplexity scores the second
+half of a context that way) keeps its last layer, behind the gather of the output rows, in that range; with fewer
+outputs no path looks at that layer. Per such batch the graph adds four more declines: the last layer's
+attn_gate_proj ("projection shape, type or name does not match", one, and only at that layer, because the gather
+parts it from Q, K and V), the fused norm whose chain ends at that gate ("the node after the chain does not start a
+Q4_K prompt projection group", one) and two more "chain node 2 ... is not the ADD of the residual". The number of
+such batches is read from the log, as the runs of both the out and the ffn path at the last layer (the highest layer
+a q path ran at), and the extra declines are accepted only up to that count.
 Exit 1 otherwise, naming the paths that never ran and the declined reasons with their counts. Exit 2 when the
 log holds no such line at all (wrong flag, wrong build). Exit 2 as well, with one line, when a log cannot be read.
 Pass --no-norm for a run with bit 10 cleared (a bit 9 only run): it fails when the log holds a "fused norm" line.
@@ -53,13 +53,14 @@ NORM_EXPECTED = {
         (1, "the last layer's attention input, also read by the gather of the output rows"),
 }
 NORM_USES_PER_BATCH = 100  # 101 in a 52-layer batch
-# What a batch with 512 output rows adds on top, per such batch (see the docstring). Keyed like NORM_EXPECTED, and by
-# the bare reason for the one projection decline, which is also pinned to the last layer's attn_gate_proj.
+# What a batch with 64 or more output rows adds on top, per such batch (see the docstring). Keyed like
+# NORM_EXPECTED, and by the bare reason for the one projection decline, which is also pinned to the last layer's
+# attn_gate_proj.
 ALL_OUTPUT_EXPECTED = {
     "(group): the node after the chain does not start a Q4_K prompt projection group":
-        (1, "the last layer's norm of a batch with 512 output rows"),
+        (1, "the last layer's norm of a batch with 64 or more output rows"),
     "(chain): chain node 2 (after the weight product) is not the ADD of the residual":
-        (2, "the chains around the last layer of a batch with 512 output rows"),
+        (2, "the chains around the last layer of a batch with 64 or more output rows"),
 }
 SHAPE_DECLINE = "projection shape, type or name does not match"
 SHAPE_DECLINE_NODE = "attn_gate_proj"
@@ -111,7 +112,7 @@ def scan(lines):
 
 
 def batches_all_output(layer_runs):
-    """Batches whose rows are all outputs: the last layer runs both out and ffn at 512 rows, which fewer outputs trim."""
+    """Batches with 64 or more output rows: the last layer runs both out and ffn, which fewer outputs trim away."""
     layers = [layer for (path, layer) in layer_runs if path == "q"]
     if not layers:
         return None, 0
@@ -146,7 +147,7 @@ def verdict(lines, norm=True, exact_ffn=False):
         out.append(f"FAIL: {ran['ffn_int8']} ffn_int8 groups ran with GGML_SYCL_PP_FFN_INT8=0 (--exact-ffn)")
         code = 1
     if all_output:
-        out.append(f"batches with 512 output rows (last layer {last_layer} ran out and ffn): {all_output}")
+        out.append(f"batches with 64 or more output rows (last layer {last_layer} ran out and ffn): {all_output}")
     for reason, n in declined.most_common():
         key = reason.removeprefix("fused norm declined ")
         per_batch, whose = NORM_EXPECTED.get(key, (0, ""))
@@ -156,12 +157,12 @@ def verdict(lines, norm=True, exact_ffn=False):
             at_last = decline_nodes[reason][f"{SHAPE_DECLINE_NODE}-{last_layer}"]
             if 0 < at_last <= all_output:
                 out.append(f"expected: {at_last} declined: {reason} (the last layer's {SHAPE_DECLINE_NODE} of a "
-                           f"batch with 512 output rows)")
+                           f"batch with 64 or more output rows)")
                 n -= at_last
                 if not n:
                     continue
         # The rate of the graph's own declines is per batch, counted by the norm's uses; the extra ones are counted
-        # in the batches with 512 output rows, so the sum is compared in hundredths of a batch.
+        # in the batches with 64 or more output rows, so the sum is compared in hundredths of a batch.
         allowed = per_batch * ran["norm"] + extra * all_output * NORM_USES_PER_BATCH
         if allowed and n * NORM_USES_PER_BATCH <= allowed:
             out.append(f"expected: {n} declined: {reason} ({whose or extra_whose})")
@@ -223,7 +224,7 @@ def self_test():
         ("int8: a refusal", int8_good + [int8_declined], 1),
         ("int8: no Q4_K line", ["nothing"], 2),
     ]
-    # Whole batches of three layers (last layer 2). Few output rows trim the last layer to q and kv; a batch with 512
+    # Whole batches of three layers (last layer 2). Few output rows trim the last layer to q and kv; a batch with many
     # output rows runs out and ffn there too, declines the gate projection and the norm after the ffn, and
     # has two more chain declines. Every batch has the embedding norm, the two attention norms and the gather read.
     def batch(all_output):
@@ -255,8 +256,8 @@ def self_test():
     shape_more = "[SYCL-GRAPH] Q4_K prompt declined at attn_gate_proj-2: " + SHAPE_DECLINE
     cases += [
         ("batches with few output rows only", batch(False) * 3, 0),
-        ("batches with few and with 512 output rows", batch(False) * 2 + batch(True), 0),
-        ("every batch with 512 output rows", batch(True) * 3, 0),
+        ("batches with few and with many output rows", batch(False) * 2 + batch(True), 0),
+        ("every batch with many output rows", batch(True) * 3, 0),
         ("one more gate decline than such batches", batch(False) * 2 + batch(True) + [shape_more], 1),
         ("the gate decline at another layer", batch(False) * 2 + batch(True) + [shape_far], 1),
         ("one more group decline than such batches", batch(False) * 2 + batch(True) + [group_more], 1),
