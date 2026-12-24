@@ -5,6 +5,11 @@
 // matmul for the shape, and stores F32 (or, for the gate and up pair, the F16 SwiGLU product). The cuts of
 // that order are in q4-prompt-split.hpp. This TU is compiled with -fp-model=precise (CMakeLists.txt): the
 // SwiGLU epilogue reproduces the instruction order of the ordinary-math build.
+//
+// Rows below 512: the launches, the weight work and the barriers are those of 512 rows; the activation loads and
+// the output stores take the surface height rows - 1, so the hardware reads zeros and writes nothing past the last
+// row, and a thread whose 32 rows lie wholly past it skips the activation work. These are the `bounded` forms, the
+// types named *Rows. The 512-row forms have no run-time row count.
 #include "q4-prompt.hpp"
 
 #include "q4-prompt-split.hpp"
@@ -104,6 +109,16 @@ ESIMD_INLINE void produce(const U * w, int pitch, int N, int ib, int tid, int co
 }
 namespace xe = sycl::ext::intel::experimental::esimd;
 
+// The number of activation and output rows: the constant 512 in the full kernels, the tile's `rows` in the
+// bounded ones.
+template <bool bounded, class Tile> ESIMD_INLINE int row_count(const Tile & tile) {
+    if constexpr (bounded) {
+        return tile.rows;
+    } else {
+        return q4_prompt_rows_max;
+    }
+}
+
 // The kernels all use 16 workers of one work-group, a tile of 4 x 4 dpas blocks per worker, and two K16
 // steps per load of the activations.
 struct Reuse {
@@ -161,13 +176,16 @@ struct Reuse {
     // changes register allocation and duplicates math instructions on G31.
     //
     // `leaf` runs one K832 leaf of the K and V reduction (`index`), `swiglu` with `joint` runs the gate and up
-    // pair and stores their SwiGLU product, `ahead` adds the weight hint.
-    template <bool leaf, bool swiglu = false, bool joint = false, int ahead = 0, class Tile>
+    // pair and stores their SwiGLU product, `ahead` adds the weight hint, `bounded` takes the rows from the tile.
+    template <bool leaf, bool swiglu = false, bool joint = false, int ahead = 0, bool bounded = false, class Tile>
     static ESIMD_INLINE void project(const Tile & tile, int tid, int row, int col, int cut, int index) {
         static_assert(!leaf || !swiglu);
         static_assert(joint == swiglu);
         const q4_prompt_kv_leaf span(index);
         const int               first = leaf ? span.first : 0;
+        const int               rows  = row_count<bounded>(tile);
+        // Nothing of this thread's 32 rows is real: it still does its share of the weights and the barriers.
+        const bool              idle  = bounded && row >= rows;
         // Keep K / 256 at the loop and producer tests. Hoisting the common
         // limit changes register allocation in the measured non-leaf kernel.
         const int               limit = span.limit;
@@ -218,7 +236,7 @@ struct Reuse {
             // the output tile, accumulate the suffix from zero, then add once.
             int split = cut / 16 - ib * 16;
 #pragma nounroll
-            for (int start = leaf ? span.start(ib) : 0; start < 16;) {
+            for (int start = idle ? 16 : (leaf ? span.start(ib) : 0); start < 16;) {
                 bool partial = !leaf && cut < tile.K && split > start && split <= 16;
                 int  end     = leaf ? span.end(ib) : (partial ? split : 16);
 #pragma nounroll
@@ -226,7 +244,7 @@ struct Reuse {
                     simd<U, 256 * Step> raw[M / 4];
 #pragma unroll
                     for (int h = 0; h < M / 4; ++h) {
-                        raw[h] = mx::load_2d<HW, U, 8, 32, Step>(tile.a, 2 * tile.K - 1, 511, 2 * tile.K - 1,
+                        raw[h] = mx::load_2d<HW, U, 8, 32, Step>(tile.a, 2 * tile.K - 1, rows - 1, 2 * tile.K - 1,
                                                                  ib * 128 + 8 * t, row + 32 * h);
                     }
                     constexpr int chunk = J;
@@ -266,7 +284,7 @@ struct Reuse {
                                 prefix = j < 2 ? tile.out : tile.up_prefix;
                             }
                             Acc head = c[i][j];
-                            store_2d<float, 16, 8>(prefix, 4 * tile.N - 1, 511, 4 * tile.N - 1,
+                            store_2d<float, 16, 8>(prefix, 4 * tile.N - 1, rows - 1, 4 * tile.N - 1,
                                                    col + 16 * (joint ? j % 2 : j), row + 8 * i, head);
                         }
                         c[i][j].template bit_cast_view<U>() &= partial ? 0u : ~0u;
@@ -281,29 +299,33 @@ struct Reuse {
                 fill<joint>(tile, ib + 1, tid, col);
             }
         }
+        if (idle) {
+            return;
+        }
 #pragma unroll
         for (int i = 0; i < M; ++i) {
 #pragma unroll
             for (int j = 0; j < (joint ? 2 : J); ++j) {
                 if (!leaf && !joint && cut < tile.K) {
-                    c[i][j] +=
-                        load_2d<float, 16, 8>(tile.out, 4 * tile.N - 1, 511, 4 * tile.N - 1, col + 16 * j, row + 8 * i);
+                    c[i][j] += load_2d<float, 16, 8>(tile.out, 4 * tile.N - 1, rows - 1, 4 * tile.N - 1, col + 16 * j,
+                                                     row + 8 * i);
                 }
                 if constexpr (swiglu) {
                     const int x = col + 16 * j, y = row + 8 * i;
                     Acc       gate = c[i][j];
                     Acc       u    = c[i][j + 2];
                     if (cut < tile.K) {
-                        gate += load_2d<float, 16, 8>(tile.out, 4 * tile.N - 1, 511, 4 * tile.N - 1, x, y);
-                        u += load_2d<float, 16, 8>(tile.up_prefix, 4 * tile.N - 1, 511, 4 * tile.N - 1, x, y);
+                        gate += load_2d<float, 16, 8>(tile.out, 4 * tile.N - 1, rows - 1, 4 * tile.N - 1, x, y);
+                        u += load_2d<float, 16, 8>(tile.up_prefix, 4 * tile.N - 1, rows - 1, 4 * tile.N - 1, x, y);
                     }
                     // Reproduce the ordinary-math G31 instruction order in a precise TU.
                     Acc denom = 1.f + exp2(gate * (-0x1.715476p+0f));
                     Acc value = (gate * u) * inv(denom);
-                    store_2d<H, 16, 8>(tile.down_input, 2 * tile.N - 1, 511, 2 * tile.N - 1, x, y, simd<H, 128>(value));
+                    store_2d<H, 16, 8>(tile.down_input, 2 * tile.N - 1, rows - 1, 2 * tile.N - 1, x, y,
+                                       simd<H, 128>(value));
                 } else {
-                    store_2d<float, 16, 8>(tile.out, 4 * tile.N - 1, 511, 4 * tile.N - 1, col + 16 * j, row + 8 * i,
-                                           c[i][j]);
+                    store_2d<float, 16, 8>(tile.out, 4 * tile.N - 1, rows - 1, 4 * tile.N - 1, col + 16 * j,
+                                           row + 8 * i, c[i][j]);
                 }
             }
         }
@@ -329,6 +351,34 @@ template <int Ahead> struct Hint {
     }
 
     auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+// Reuse for `rows` below 512.
+struct ReuseRows : Reuse {
+    int rows;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        slm_init<J * bank>();
+        int tid = it.get_local_linear_id(), g = it.get_group_linear_id();
+        int pitch = N / (J * 16);
+        int col = (g % pitch) * J * 16, row = (g / pitch * Workers + tid) * 8 * M;
+        int cut = q4_prompt_split(K, N, row, col, rows);
+        project<false, false, false, 0, true>(*this, tid, row, col, cut, 0);
+    }
+};
+
+// Hint for `rows` below 512.
+template <int Ahead> struct HintRows : Hint<Ahead> {
+    int rows;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        slm_init<4 * bank>();
+        int tid = it.get_local_linear_id(), g = it.get_group_linear_id();
+        int pitch = this->N / 64;
+        int col = (g % pitch) * 64, row = (g / pitch * 16 + tid) * 32;
+        int cut = q4_prompt_split(this->K, this->N, row, col, rows);
+        Reuse::project<false, false, false, Ahead, true>(*this, tid, row, col, cut, 0);
+    }
 };
 
 // The down projection as one linear reduction, no cut. Only the device test calls it, as the negative control:
@@ -366,6 +416,20 @@ struct Joint {
     auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
 
+// Joint for `rows` below 512.
+struct JointRows : Joint {
+    int rows;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        slm_init<Reuse::J * bank>();
+        int tid = it.get_local_linear_id(), g = it.get_group_linear_id();
+        int pitch = N / 32;
+        int col = (g % pitch) * 32, row = (g / pitch * Reuse::Workers + tid) * 8 * Reuse::M;
+        int cut = q4_prompt_split(K, N, row, col, rows);
+        Reuse::project<false, true, true, 0, true>(*this, tid, row, col, cut, 0);
+    }
+};
+
 // One matrix per invocation. The unused second pointer keeps the measured argument offsets.
 struct KV {
     const U *w, *reserved, *a;
@@ -380,6 +444,22 @@ struct KV {
     }
 
     auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+// KV for `rows` below 512. The leaves keep their 512-row stride: the scratch does not shrink.
+struct KVRows : KV {
+    int rows;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        slm_init<4 * bank>();
+        int       tid = it.get_local_linear_id(), g = it.get_group_linear_id();
+        int       leaf = g / 4, col = (g % 4) * 64;
+        ReuseRows tile{
+            { w, a, leaves + leaf * 512 * 256, nullptr, 6656, 256 },
+            rows
+        };
+        Reuse::project<true, false, false, 0, true>(tile, tid, tid * 32, col, 6656, leaf);
+    }
 };
 
 // The eight K832 leaves of one 512 x 256 matrix, summed in leaf order.
@@ -401,6 +481,29 @@ struct Fold {
         block_store<float, 128>((matrix ? reserved : out) + idx, v);
     }
 };
+
+// Fold for `rows` below 512: an item sums half a row (128 values), and an item past the last row does nothing.
+struct FoldRows {
+    const float * leaves;
+    float *       out;
+    int           rows;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        constexpr int stride = 512 * 256;
+        const int     item   = it.get_global_linear_id();
+        if (item >= rows * 2) {
+            return;
+        }
+        const int    idx = item * 128;
+        const auto * src = leaves + idx;
+        auto         v   = block_load<float, 128>(src);
+#pragma unroll
+        for (int i = 1; i < 8; ++i) {
+            v += block_load<float, 128>(src + i * stride);
+        }
+        block_store<float, 128>(out + idx, v);
+    }
+};
 }  // namespace q4_prompt
 
 sycl::event ggml_sycl_q4_prompt_joint(sycl::queue & q,
@@ -409,35 +512,64 @@ sycl::event ggml_sycl_q4_prompt_joint(sycl::queue & q,
                                       const void *  a,
                                       float *       prefix,
                                       float *       up_prefix,
-                                      void *        down_input) {
-    return q.parallel_for(sycl::nd_range<1>(624 * 16, 16),
-                          q4_prompt::Joint{ static_cast<const uint32_t *>(wu), up_prefix,
-                                            static_cast<sycl::half *>(down_input), static_cast<const uint32_t *>(w),
-                                            static_cast<const uint32_t *>(a), prefix, nullptr, 6656, 19968 });
+                                      void *        down_input,
+                                      int           rows) {
+    const q4_prompt::Joint  full{ static_cast<const uint32_t *>(wu),
+                                 up_prefix,
+                                 static_cast<sycl::half *>(down_input),
+                                 static_cast<const uint32_t *>(w),
+                                 static_cast<const uint32_t *>(a),
+                                 prefix,
+                                 nullptr,
+                                 6656,
+                                 19968 };
+    const sycl::nd_range<1> range(624 * 16, 16);
+    if (rows == q4_prompt_rows_max) {
+        return q.parallel_for(range, full);
+    }
+    return q.parallel_for(range, q4_prompt::JointRows{ full, rows });
 }
 
-sycl::event ggml_sycl_q4_prompt_project(sycl::queue & q, const void * w, const void * a, float * out, int k, int n) {
+sycl::event
+ggml_sycl_q4_prompt_project(sycl::queue & q, const void * w, const void * a, float * out, int k, int n, int rows) {
     using R = q4_prompt::Reuse;
-    return q.parallel_for(sycl::nd_range<1>((n / 16 / R::J) * (512 / R::M / 8), R::Workers),
-                          R{ static_cast<const uint32_t *>(w), static_cast<const uint32_t *>(a), out, nullptr, k, n });
+    const R full{ static_cast<const uint32_t *>(w), static_cast<const uint32_t *>(a), out, nullptr, k, n };
+    const sycl::nd_range<1> range((n / 16 / R::J) * (512 / R::M / 8), R::Workers);
+    if (rows == q4_prompt_rows_max) {
+        return q.parallel_for(range, full);
+    }
+    return q.parallel_for(range, q4_prompt::ReuseRows{ full, rows });
 }
 
-sycl::event ggml_sycl_q4_prompt_project_hint(sycl::queue & q, const void * w, const void * a, float * out) {
-    constexpr int k = 6656, n = 4096;
-    return q.parallel_for(
-        sycl::nd_range<1>((n / 64) * 16, 16),
-        q4_prompt::Hint<6>{ static_cast<const uint32_t *>(w), static_cast<const uint32_t *>(a), out, nullptr, k, n });
+sycl::event ggml_sycl_q4_prompt_project_hint(sycl::queue & q, const void * w, const void * a, float * out, int rows) {
+    constexpr int            k = 6656, n = 4096;
+    const q4_prompt::Hint<6> full{
+        static_cast<const uint32_t *>(w), static_cast<const uint32_t *>(a), out, nullptr, k, n
+    };
+    const sycl::nd_range<1> range((n / 64) * 16, 16);
+    if (rows == q4_prompt_rows_max) {
+        return q.parallel_for(range, full);
+    }
+    return q.parallel_for(range, q4_prompt::HintRows<6>{ full, rows });
 }
 
 sycl::event ggml_sycl_q4_prompt_project_kv(sycl::queue & q,
                                            const void *  w,
                                            const void *  a,
                                            void *        leaves,
-                                           float *       out) {
-    auto * scratch = static_cast<float *>(leaves);
-    q.parallel_for(sycl::nd_range<1>(32 * 16, 16), q4_prompt::KV{ static_cast<const uint32_t *>(w), nullptr,
-                                                                  static_cast<const uint32_t *>(a), scratch });
-    return q.parallel_for(sycl::nd_range<1>(1024, 8), q4_prompt::Fold{ scratch, out, nullptr });
+                                           float *       out,
+                                           int           rows) {
+    auto *              scratch = static_cast<float *>(leaves);
+    const q4_prompt::KV full{ static_cast<const uint32_t *>(w), nullptr, static_cast<const uint32_t *>(a), scratch };
+    const sycl::nd_range<1> range(32 * 16, 16);
+    if (rows == q4_prompt_rows_max) {
+        q.parallel_for(range, full);
+        return q.parallel_for(sycl::nd_range<1>(1024, 8), q4_prompt::Fold{ scratch, out, nullptr });
+    }
+    q.parallel_for(range, q4_prompt::KVRows{ full, rows });
+    // Two items per row, the launch rounded up to whole work-groups.
+    const size_t items = (size_t(rows) * 2 + 7) / 8 * 8;
+    return q.parallel_for(sycl::nd_range<1>(items, 8), q4_prompt::FoldRows{ scratch, out, rows });
 }
 
 sycl::event ggml_sycl_q4_prompt_project_uncut(sycl::queue & q, const void * w, const void * a, float * out) {
