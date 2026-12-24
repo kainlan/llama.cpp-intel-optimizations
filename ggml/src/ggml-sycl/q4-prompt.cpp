@@ -1,10 +1,11 @@
-// Q4_K prompt projections for 512 rows on the B70 (Battlemage G31). See q4-prompt.hpp for the contract.
+// Q4_K prompt projections for 64 to 512 rows on the B70 (Battlemage G31). See q4-prompt.hpp for the contract.
 //
 // Each kernel dequantizes Q4_K weights into shared local memory (one bank in use while the other fills),
 // multiplies them with the F16 activations on the XMX (dpas) in the reduction order of oneDNN's deterministic
-// matmul for the shape, and stores F32 (or, for the gate and up pair, the F16 SwiGLU product). The cuts of
-// that order are in q4-prompt-split.hpp. This TU is compiled with -fp-model=precise (CMakeLists.txt): the
-// SwiGLU epilogue reproduces the instruction order of the ordinary-math build.
+// matmul for the shape at 512 rows, and stores F32 (or, for the gate and up pair, the F16 SwiGLU product). The cuts
+// of that order, and how they change with the row count, are in q4-prompt-split.hpp. This TU is compiled with
+// -fp-model=precise (CMakeLists.txt): the SwiGLU epilogue reproduces the instruction order of the ordinary-math
+// build.
 //
 // Rows below 512: the launches, the weight work and the barriers are those of 512 rows; the activation loads and
 // the output stores take the surface height rows - 1, so the hardware reads zeros and writes nothing past the last

@@ -119560,8 +119560,9 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Q4_K prompt projections at 512 rows on the G31 (q4-prompt.hpp). The kernels match the deterministic oneDNN
-// matmul in bits, so this site replaces the oneDNN call, not a fusion of other ops. Three groups:
+// Q4_K prompt projections at 64 to 512 rows (q4_prompt_rows_ok) on the G31 (q4-prompt.hpp). The site replaces the
+// oneDNN call, not a fusion of other ops. At 512 rows the exact kernels match the deterministic oneDNN matmul in
+// bits; at fewer rows some shapes differ from it by rounding (q4-prompt-split.hpp). Three groups:
 //   ffn   gate, up, SwiGLU, down (four nodes)           K 6656 -> N 19968, then K 19968 -> N 6656
 //   attn  Q, K, V and optionally the attention gate     K 6656 -> N 4096 / 256 / 256 / 4096
 //   out   O alone                                       K 4096 -> N 6656
@@ -120113,8 +120114,7 @@ static ggml_sycl_norm_tensor ggml_sycl_norm_describe(const ggml_tensor * t, cons
 
 // Returns the nodes consumed (the five of the chain and the group's), or 0 with nothing submitted. A node that
 // is not an F32 RMS_NORM of 6656 columns and a row count the path takes is not this site's business and is left
-// silently. The caller has already
-// decided that the walk is eager, single-device and unobserved.
+// silently. The caller has already decided that the walk is eager, single-device and unobserved.
 static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                     ctx,
                                      ggml_cgraph *                                   graph,
                                      int                                             index,
@@ -120885,7 +120885,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     //   bit6 MUL + ADD                         (2-way, ggml_sycl_op_mul_add_fused)
     //   bit7 FFN/GLU (gate+up+SwiGLU)          (only live when GGML_SYCL_FFN_FUSION=1 anyway)
     //   bit8 adjacent decode projections in a recorded graph
-    //   bit9 512-row Q4_K prompt projections (q4-prompt.hpp) in an eager graph
+    //   bit9 Q4_K prompt projections of 64 to 512 rows (q4-prompt.hpp) in an eager graph
     //   bit10 fused post norm, residual, pre norm and half cast ahead of those projections (norm-prompt.hpp);
     //         needs bits 9, 1 and 4 on too, the sites whose kernels the chain reproduces
     static const unsigned fusion_site_mask = [] {
