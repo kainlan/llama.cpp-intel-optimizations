@@ -639,6 +639,9 @@ OWNING_READER_SITES = {
         # published plan, since every copy to the device refuses without it: one coherent read that decides only the
         # case's verdict.
         "return cache_placement_coherence(fx.cache).coherence == placement_cache_coherence::MATCH;": 1,
+        # test_iq4_move (ef17da49e4, GGML_SYCL_PRIVATE_TESTING) makes the same check after its one move: a coherent read
+        # that decides only the fixture's verdict.
+        "cache_placement_coherence(get_unified_cache_for_device(0)).coherence != placement_cache_coherence::MATCH) {": 1,
     }),
     "ggml/src/ggml-sycl/mmvq.cpp": Counter({
         "const auto plan_owner = ggml_sycl::coherent_cache_placement_plan_owner(route_cache);": 1,
@@ -794,6 +797,10 @@ INTERNAL_WRAPPER_SITES = {
         "static std::shared_ptr<const ggml_sycl::placement_plan> ggml_sycl_global_plan_owner() {": 1,
     }),
     "ggml_sycl_global_plan_snapshot": Counter({
+        # test_iq4_move (ef17da49e4, GGML_SYCL_PRIVATE_TESTING): the plan before and after one move, each held as the
+        # shared_ptr it is compared by, so the first cannot be freed and its address reused by the second.
+        "const auto before = ggml_sycl_global_plan_snapshot();": 1,
+        "const auto now = ggml_sycl_global_plan_snapshot();": 1,
         "const auto active = ggml_sycl_global_plan_snapshot();": 1,
         # llama.cpp-mwmr took this from 3 to 4: the expert loan transaction's one acquire load, held for the whole
         # transaction as the runtime context transaction holds its own.

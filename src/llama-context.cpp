@@ -1381,7 +1381,9 @@ llama_context::llama_context(
     if (model.arch == LLM_ARCH_DFLASH && params.ctx_other != nullptr &&
             params.ctx_other->get_model().hparams.n_pos_per_embd() > 1 &&
             hparams.rope_type == LLAMA_ROPE_TYPE_NEOX && model.layers[0].rope_freqs == nullptr) {
-        LLAMA_LOG_WARN("%s: DFlash draft has no rope sections but the target uses M-RoPE, using [%u, 0, 0, 0]\n", __func__, hparams.n_rot_full / 2);
+        if (!measure_only) {
+            LLAMA_LOG_WARN("%s: DFlash draft has no rope sections but the target uses M-RoPE, using [%u, 0, 0, 0]\n", __func__, hparams.n_rot_full / 2);
+        }
         auto & hparams_mut = const_cast<llama_model &>(model).hparams;
         hparams_mut.rope_sections = { (int) hparams.n_rot_full / 2, 0, 0, 0 };
         hparams_mut.rope_type     = llama_model_rope_type(&model);
@@ -3667,7 +3669,9 @@ void llama_context::sched_new(sched_reserve_state & state, const sched_params & 
     if (parent != nullptr) {
         sched_child = true;
 
-        LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context\n", __func__);
+        if (!measure_only) {
+            LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context\n", __func__);
+        }
 
         // the first reservation can grow the shared compute buffers
         sched_sync_family();
@@ -3747,7 +3751,9 @@ llama_context * llama_context::sched_shared_parent() const {
 
     // a draft graph can overwrite the experts that the parent keeps between decode steps
     if (parent->moe_cache && parent->moe_cache->borrow_active()) {
-        LLAMA_LOG_INFO("%s: the MoE cache uses the parent compute buffers, not sharing them\n", __func__);
+        if (!measure_only) {
+            LLAMA_LOG_INFO("%s: the MoE cache uses the parent compute buffers, not sharing them\n", __func__);
+        }
         return nullptr;
     }
 
@@ -3758,7 +3764,9 @@ llama_context * llama_context::sched_shared_parent() const {
     // the meta backend (split mode tensor) keeps the per-device tensors of a graph in the compute buffer and recycles them
     // when it builds another graph, so every allocation in a shared buffer would force both contexts to rebuild their graphs
     if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || parent->get_model().split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-        LLAMA_LOG_INFO("%s: split mode tensor, not sharing the parent compute buffers\n", __func__);
+        if (!measure_only) {
+            LLAMA_LOG_INFO("%s: split mode tensor, not sharing the parent compute buffers\n", __func__);
+        }
         return nullptr;
     }
 
@@ -3770,7 +3778,9 @@ llama_context * llama_context::sched_shared_parent() const {
     }
 
     if (!ok) {
-        LLAMA_LOG_INFO("%s: the parent context uses other backends, not sharing its compute buffers\n", __func__);
+        if (!measure_only) {
+            LLAMA_LOG_INFO("%s: the parent context uses other backends, not sharing its compute buffers\n", __func__);
+        }
         return nullptr;
     }
 
