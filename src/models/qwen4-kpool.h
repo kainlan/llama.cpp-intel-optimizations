@@ -3,6 +3,8 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 
+#include <cstring>
+
 // Reduce consecutive groups of gathered raw keys, preserving the original left-to-right additions.
 static inline ggml_tensor * qwen4_kpool_mean(ggml_context * ctx, ggml_tensor * rows, int64_t kpool) {
     GGML_ASSERT(kpool > 0 && ggml_is_matrix(rows) && rows->ne[1] % kpool == 0);
@@ -17,9 +19,14 @@ static inline ggml_tensor * qwen4_kpool_mean(ggml_context * ctx, ggml_tensor * r
     return ggml_scale(ctx, sum, 1.0f / (float) kpool);
 }
 
+// LLAMA_QWEN4_KPOOL_CPU: `env` is the variable's value, null when unset. On unless it is "0".
+static inline bool qwen4_kpool_cpu_enabled(const char * env) {
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
 // Whether the rows a gather reads sit in host memory: the buffer of the cache tensor the get_rows reads decides, as
 // the placement of the attention does, not the environment, a layer number or a context size. A cache tensor without
-// a buffer (a graph that is only measured) is not host data.
+// a buffer is not host data; a measured context's cache has one, of the buffer type the run will use.
 static inline bool qwen4_kpool_rows_on_host(const ggml_tensor * rows) {
     if (rows == nullptr || rows->op != GGML_OP_GET_ROWS || rows->src[0] == nullptr) {
         return false;
@@ -29,7 +36,7 @@ static inline bool qwen4_kpool_rows_on_host(const ggml_tensor * rows) {
 }
 
 // The k-pool reduction of one layer: qwen4_kpool_mean, and with `cpu` set on a layer whose gathered rows are host data
-// (LLAMA_QWEN4_KPOOL_CPU=1) the five ops of the reduction handed to `pin`, which places them on the CPU backend. The
+// (the default; LLAMA_QWEN4_KPOOL_CPU=0 turns it off) the five ops of the reduction handed to `pin`, which places them on the CPU backend. The
 // nodes are the same whether or not they are pinned and whatever the pool count, so the graph never re-plans. A layer
 // whose rows are not host data gets the plain graph.
 template <class Pin>

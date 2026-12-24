@@ -1063,8 +1063,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // pool only the blocks this ubatch completes or regroups
     ggml_tensor * rows = kpool_cache.gather_key_gate(inp_kpool->new_pool_flat);
     GGML_ASSERT(rows->ne[0] == idx_dim && rows->ne[1] == kpool*n_new);
-    // LLAMA_QWEN4_KPOOL_CPU=1: a layer whose gathered rows are host data reduces them on the CPU (cont, 3 adds, scale);
-    // the norm, rope and matmuls stay where they are. Any other layer builds the plain graph.
+    // A layer whose gathered rows are host data reduces them on the CPU (cont, 3 adds, scale) unless
+    // LLAMA_QWEN4_KPOOL_CPU=0; the norm, rope and matmuls stay where they are. Any other layer builds the plain graph.
     ggml_tensor * pooled_new =
         qwen4_kpool_reduce(ctx0, rows, kpool, cparams.qwen4_kpool_cpu && sched != nullptr && backend_cpu != nullptr,
                            [&](ggml_tensor * t) { ggml_backend_sched_set_tensor_backend(sched, t, backend_cpu); });

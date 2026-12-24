@@ -979,6 +979,83 @@ static void test_measure_kv_shape() {
           "the default shape is %u/%d/%d", d.n_ctx, (int) d.kv_unified, (int) d.swa_full);
 }
 
+static llama_load_measure_device draft_case_device(int32_t device, size_t compute, size_t state) {
+    llama_load_measure_device d;
+    d.device      = device;
+    d.host        = device < 0;
+    d.chunk_bytes = { compute };
+    d.total       = compute;
+    d.cap         = 2 * compute;
+    d.state_bytes = state;
+    return d;
+}
+
+static void test_draft_context_counted_with_the_head_only() {
+    llama_load_measure_result target;
+    target.ok       = true;
+    target.devices  = { draft_case_device(0, 1000, 10), draft_case_device(-1, 300, 0) };
+    target.n_splits = 3;
+    target.trace    = { "target" };
+
+    std::vector<llama_load_measure_shape> asked;
+    const auto                            draft_of = [&](const llama_load_measure_shape & s) {
+        asked.push_back(s);
+        llama_load_measure_result draft;
+        draft.ok = true;
+        draft.devices = { draft_case_device(0, 400, 5), draft_case_device(1, 70, 0), draft_case_device(-1, 20, 0) };
+        draft.n_splits = 5;
+        draft.trace    = { "draft" };
+        return draft;
+    };
+    llama_load_measure_shape shape;
+    shape.n_ctx    = 4096;
+    shape.n_ubatch = 1024;
+
+    // no head asked for, or a model with none: nothing is measured and nothing changes
+    for (const auto & c : { std::make_pair(false, 1u), std::make_pair(true, 0u) }) {
+        llama_load_measure_result r = target;
+        llama_load_measure_count_draft(r, c.first, c.second, shape, draft_of);
+        CHECK(asked.empty() && r.devices.size() == 2 && r.devices[0].total == 1000 &&
+                  r.devices[0].chunk_bytes.size() == 1 && r.devices[1].total == 300 && r.n_splits == 3 &&
+                  r.trace.size() == 1 && r.draft_uncounted.empty(),
+              "load_mtp %d, nextn %u", (int) c.first, c.second);
+    }
+
+    llama_load_measure_result r = target;
+    llama_load_measure_count_draft(r, true, 1, shape, draft_of);
+    CHECK(asked.size() == 1 && asked[0].n_ctx == 4096 && asked[0].n_ubatch == 1024 &&
+              llama_load_measure_context_params(asked[0]).ctx_type == LLAMA_CONTEXT_TYPE_MTP,
+          "the draft is measured once, at the target's shape, as an MTP context");
+    CHECK(r.devices.size() == 3, "%zu devices", r.devices.size());
+    if (r.devices.size() == 3) {
+        const auto & d0 = r.devices[0];
+        CHECK(d0.total == 1400 && d0.chunk_bytes == (std::vector<size_t>{ 1000, 400 }) && d0.state_bytes == 15 &&
+                  d0.cap == 2000,
+              "device 0: %zu bytes, %zu chunks, %zu state, cap %zu", d0.total, d0.chunk_bytes.size(), d0.state_bytes,
+              d0.cap);
+        CHECK(r.devices[1].host && r.devices[1].total == 320, "host: %zu", r.devices[1].total);
+        CHECK(r.devices[2].device == 1 && r.devices[2].total == 70, "a device only the draft computes on");
+    }
+    CHECK(r.n_splits == 5 && r.trace == (std::vector<std::string>{ "target", "draft" }), "splits %d, %zu trace lines",
+          r.n_splits, r.trace.size());
+
+    // a draft the measure cannot take keeps the target's term and says why
+    r = target;
+    llama_load_measure_count_draft(r, true, 1, shape, [](const llama_load_measure_shape &) {
+        llama_load_measure_result draft;
+        draft.refusal = "no draft";
+        return draft;
+    });
+    CHECK(r.ok && r.devices.size() == 2 && r.devices[0].total == 1000 && r.draft_uncounted == "no draft",
+          "uncounted draft: '%s'", r.draft_uncounted.c_str());
+
+    // a target that measured nothing is not followed by a draft measure
+    asked.clear();
+    llama_load_measure_result failed;
+    llama_load_measure_count_draft(failed, true, 1, shape, draft_of);
+    CHECK(asked.empty(), "a failed target measure");
+}
+
 static void test_refusal_text() {
     CHECK(llama_load_measure_refusal_text(GGML_SYCL_MEASURE_STAGE_PROBE, 2, "r") ==
               "[LOAD-PLAN] compute-slot measure failed at probe on device 2: r (refused)",
@@ -1266,6 +1343,7 @@ int main() {
     test_refusal_text();
     test_measure_params_tie_to_the_ladder();
     test_measure_kv_shape();
+    test_draft_context_counted_with_the_head_only();
     test_measure_n_ctx();
     test_measure_requested_context();
     test_measure_shape_resolve();

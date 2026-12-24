@@ -261,6 +261,8 @@ def stage_measure_ok(code: str) -> bool:
         "if (dummies.failed())",
         'out.refusal = llama_load_measure_refusal_text(stage, -1, "a weight stand-in buffer was refused"); return out;',
         "llama_load_measure_result measured = llama_load_measure(model, shape, load_txn, stage);",
+        "llama_load_measure_count_draft(measured, model.get_load_mtp(), model.hparams.n_layer_nextn, shape,",
+        "return llama_load_measure(model, draft_shape, load_txn, stage);",
         "llama_load_measure_log_trace(measured);",
         "return measured;",
     ]
@@ -742,6 +744,8 @@ def test_stage_measure_mutants():
         ("a refused stand-in ignored", "if (dummies.failed()) {", "if (false) {"),
         ("the measure at a fixed stage", "llama_load_measure(model, shape, load_txn, stage);", "llama_load_measure(model, shape, load_txn, GGML_SYCL_MEASURE_STAGE_PROBE);"),
         ("the trace not logged", "llama_load_measure_log_trace(measured);", ""),
+        ("the draft measured at the target's shape", "return llama_load_measure(model, draft_shape, load_txn, stage);",
+         "return llama_load_measure(model, shape, load_txn, stage);"),
     ]:
         assert not stage_measure_ok(code.replace(b, mutate(b, old, new), 1)), f"mutant {name!r} slipped through"
     f = function_body(code, _STAGE_FAIL)

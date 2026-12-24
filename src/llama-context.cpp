@@ -25,6 +25,7 @@
 #include "llama-residency-fixpoint.h"
 #include "llama-sampler.h"
 #include "llama.h"
+#include "models/qwen4-kpool.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1454,8 +1455,7 @@ llama_context::llama_context(
 
     // The CPU reduction pins five ops of a layer whose key cache is host data; the layer decides, not the sequence count.
     if (model.arch == LLM_ARCH_QWEN4EXP) {
-        const char * kpool_cpu  = getenv("LLAMA_QWEN4_KPOOL_CPU");
-        cparams.qwen4_kpool_cpu = kpool_cpu && strcmp(kpool_cpu, "1") == 0;
+        cparams.qwen4_kpool_cpu = qwen4_kpool_cpu_enabled(getenv("LLAMA_QWEN4_KPOOL_CPU"));
     }
 
     // only the PLE conv uses it, skip the probe for the other models
@@ -5070,8 +5070,8 @@ static llama_sycl_l4_procs llama_load_stage_procs(const llama_model & model) {
 // One load stage's measure, shared by the probe, admitted and late stages: the weights' stand-ins, the measure at
 // `stage` and its trace. A result that is not `ok` measured nothing the stage can fold, and carries why (a refused
 // stand-in buffer refuses by name like any measure failure). The stand-ins are size-0 buffers that only let the
-// measure context see a buffer on every weight, so they end with the measure. Each stage keeps its gate before this
-// and its fold after it.
+// measure context see a buffer on every weight, so they end with the measure. A loaded MTP head adds the draft
+// context's measure to the target's. Each stage keeps its gate before this and its fold after it.
 static llama_load_measure_result llama_load_stage_measure(const llama_model &                            model,
                                                           const llama_load_measure_shape &               shape,
                                                           uint64_t                                       load_txn,
@@ -5084,7 +5084,15 @@ static llama_load_measure_result llama_load_stage_measure(const llama_model &   
         return out;
     }
     llama_load_measure_result measured = llama_load_measure(model, shape, load_txn, stage);
+    llama_load_measure_count_draft(measured, model.get_load_mtp(), model.hparams.n_layer_nextn, shape,
+                                   [&](const llama_load_measure_shape & draft_shape) {
+                                       return llama_load_measure(model, draft_shape, load_txn, stage);
+                                   });
     llama_load_measure_log_trace(measured);
+    if (!measured.draft_uncounted.empty()) {
+        LLAMA_LOG_WARN("[LOAD-PLAN] the draft context is not counted in the compute term: %s\n",
+                       measured.draft_uncounted.c_str());
+    }
     return measured;
 }
 
