@@ -86,12 +86,12 @@ struct kv_decode_room_slot_input {
 };
 
 struct kv_decode_room_input {
-    uint32_t wanted_cells = 0;         // 0 = the switch is off
-    uint32_t n_ctx        = 0;         // the context the model opens with
-    int      device       = -1;        // the planning device
-    size_t   kv_capacity  = 0;         // the KV the plan already charges on the device, its context room included
-    size_t   remaining    = 0;         // the budget left before the routed experts
-    size_t   pack_bound   = SIZE_MAX;  // at most what the routed experts charge; SIZE_MAX = unknown
+    uint32_t wanted_cells  = 0;         // 0 = the switch is off
+    uint32_t n_ctx_context = 0;         // the context the model opens with
+    int      device        = -1;        // the planning device
+    size_t   kv_capacity   = 0;         // the KV the plan already charges on the device, its context room included
+    size_t   remaining     = 0;         // the budget left before the routed experts
+    size_t   pack_bound    = SIZE_MAX;  // at most what the routed experts charge; SIZE_MAX = unknown
     std::vector<kv_decode_room_slot_input> slots;
 };
 
@@ -132,7 +132,7 @@ inline kv_decode_room kv_decode_room_plan(const kv_decode_room_input & in) {
         r.refusal = why;
         return r;
     };
-    const uint32_t cells = kv_decode_room_cells(in.n_ctx, in.wanted_cells);
+    const uint32_t cells = kv_decode_room_cells(in.n_ctx_context, in.wanted_cells);
     if (cells == 0) {
         return refuse(kv_decode_room_refusal::NO_CONTEXT);
     }

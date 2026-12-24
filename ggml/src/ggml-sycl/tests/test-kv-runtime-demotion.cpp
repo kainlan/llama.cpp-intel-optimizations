@@ -3558,11 +3558,11 @@ static ggml_sycl::kv_decode_room_slot_input layer_slot(uint32_t n_ctx) {
 
 static ggml_sycl::kv_decode_room_input ten_layers(uint32_t n_ctx = N_CTX) {
     ggml_sycl::kv_decode_room_input in;
-    in.wanted_cells = ggml_sycl::KV_DECODE_ROOM_CELLS;
-    in.n_ctx        = n_ctx;
-    in.device       = 0;
-    in.remaining    = 8ull << 30;
-    in.pack_bound   = in.remaining - FREE;
+    in.wanted_cells  = ggml_sycl::KV_DECODE_ROOM_CELLS;
+    in.n_ctx_context = n_ctx;
+    in.device        = 0;
+    in.remaining     = 8ull << 30;
+    in.pack_bound    = in.remaining - FREE;
     in.slots.assign(10, layer_slot(n_ctx));
     return in;
 }

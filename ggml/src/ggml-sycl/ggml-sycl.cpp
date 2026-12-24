@@ -12553,14 +12553,10 @@ static void ggml_sycl_kv_decode_room_open(const ggml_backend_sycl_context * ctx,
 
 // The context ended.  The last one that joined the room releases it.  Never throws.
 static void ggml_sycl_kv_decode_room_drop(int device, uint64_t context_id) noexcept {
-    try {
-        if (context_id == 0 || device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
-            return;
-        }
-        ggml_sycl_kv_decode_room_hold(device).drop(context_id);
-    } catch (...) {
-        GGML_LOG_ERROR("[KV-ROOM] the decode KV room of an ended context could not be dropped; it stays held\n");
+    if (context_id == 0 || device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
+        return;
     }
+    ggml_sycl_kv_decode_room_hold(device).drop(context_id);
 }
 
 // The end of an execution context is the end of its id, and the registry entries it keyed (the host
@@ -55607,7 +55603,6 @@ static ggml_backend_buffer_t ggml_backend_sycl_kv_room_buffer_type_alloc_buffer(
     ctx->managed_meta.size   = memory.size();
     ctx->managed_meta.device = device;
     ctx->managed_meta.tier   = ggml_sycl::alloc_tier::DEVICE_VRAM;
-    ctx->managed_meta.zone   = "kv";
     ctx->room_table          = std::move(table);
     ctx->room_slot           = slot;
     return ggml_backend_buffer_init(buft, ggml_backend_sycl_buffer_interface, ctx, size);

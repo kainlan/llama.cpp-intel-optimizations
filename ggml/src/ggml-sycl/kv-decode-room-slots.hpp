@@ -128,7 +128,7 @@ class kv_decode_room_hold {
     }
 
     // The context ended.  The last one releases the room.
-    void drop(kv_context_id context) {
+    void drop(kv_context_id context) noexcept {
         std::shared_ptr<kv_decode_room_table> released;  // declared first: destroyed after the unlock
         std::lock_guard<std::mutex>           lock(mutex_);
         if (contexts_.erase(context) != 0 && contexts_.empty()) {

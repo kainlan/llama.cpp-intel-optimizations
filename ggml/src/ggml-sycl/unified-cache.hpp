@@ -2532,12 +2532,12 @@ inline kv_decode_room_input placement_kv_decode_room_input(const placement_plan 
                                                            size_t                    remaining,
                                                            size_t                    pack_bound) {
     kv_decode_room_input in;
-    in.wanted_cells = kv_info.decode_room_cells;
-    in.n_ctx        = kv_info.n_ctx_context != 0 ? kv_info.n_ctx_context : kv_info.n_ctx;
-    in.device       = device_id;
-    in.kv_capacity  = plan.kv_vram_bytes + plan.kv_context_reserve_bytes;
-    in.remaining    = remaining;
-    in.pack_bound   = pack_bound;
+    in.wanted_cells  = kv_info.decode_room_cells;
+    in.n_ctx_context = kv_info.n_ctx_context != 0 ? kv_info.n_ctx_context : kv_info.n_ctx;
+    in.device        = device_id;
+    in.kv_capacity   = plan.kv_vram_bytes + plan.kv_context_reserve_bytes;
+    in.remaining     = remaining;
+    in.pack_bound    = pack_bound;
     in.slots.resize(kv_info.layer_phys.empty() ? kv_info.n_layer : kv_info.layer_phys.size());
     for (size_t i = 0; i < in.slots.size(); ++i) {
         const int slot = static_cast<int>(i);
@@ -2549,7 +2549,7 @@ inline kv_decode_room_input placement_kv_decode_room_input(const placement_plan 
         const int                   layer = kv_info.layer_phys.empty() ? slot : kv_info.layer_phys[i];
         s.executes_on_device              = plan.get_layer_device(layer) == device_id;
         s.swa                             = kv_info.is_swa_layer(slot);
-        s.kv_bytes                        = kv_info.kv_bytes_for_layer_at(static_cast<uint32_t>(i), in.n_ctx);
+        s.kv_bytes                        = kv_info.kv_bytes_for_layer_at(static_cast<uint32_t>(i), in.n_ctx_context);
         s.kv_device                       = plan.get_kv_device(slot);
         s.k_row   = (shape ? kv_info.layer_k_width[i] : kv_info.n_embd_k_gqa) * sizeof(ggml_fp16_t);
         s.v_row   = (shape ? kv_info.layer_v_width[i] : kv_info.n_embd_v_gqa) * sizeof(ggml_fp16_t);
