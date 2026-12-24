@@ -443,12 +443,13 @@ def load_test_sources(root):
 
 
 REPO_PREFIX = "repo/"   # sources outside the scope that read the switch, for clause (p)'s read count only
-REPO_SKIP_DIRS = frozenset([".git", "docs", ".llm-wiki", "node_modules", "__pycache__"])
+# .codescout holds untracked scratch, nested worktrees of this repository included: a second copy of the scope is not a second read.
+REPO_SKIP_DIRS = frozenset([".git", ".codescout", "docs", ".llm-wiki", "node_modules", "__pycache__"])
 REPO_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".cu", ".cuh", ".m", ".mm", ".inl", ".cl")
 
 
 def load_repo_reads(root):
-    """Every C or C++ source under the repository, outside docs/, .llm-wiki/, build directories, the scope itself and the two
+    """Every C or C++ source under the repository, outside docs/, .llm-wiki/, .codescout/, build directories, the scope itself and the two
     tests/ directories already read, that spells the switch clause (p) counts, keyed `repo/<path>`."""
     base, scope = Path(root), (Path(root) / SCOPE_SUBDIR).resolve()
     out = {}
