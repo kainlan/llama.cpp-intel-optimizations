@@ -302,6 +302,11 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     // two find_slot calls agree only while both caches see the same occupancy, which a restore cannot promise
     llama_kv_cache::slot_info_vec_t sinfos_attn;
 
+    // before the cells change and outside the try: a failed take back of the room leaves the sequence as it was
+    if (seq_id >= 0 && room != nullptr && !room->take_back()) {
+        throw std::runtime_error("the KV could not be copied back from the decode room");
+    }
+
     try {
         // the indexer cache has the SWA type of the attention cache, so both read the same partial state
         get_mem_attn()->state_read_sinfo(io, seq_id, flags, mem_idx ? &sinfos_attn : nullptr, nullptr);
@@ -730,6 +735,8 @@ bool llama_memory_hybrid_idx_context::room_apply() {
                       (idx == nullptr || idx->get_n_kv() <= n_cells) &&
                       std::all_of(cells.begin(), cells.end(), [&](uint32_t cell) { return cell < n_cells; });
 
+    // TODO: the stay rule goes here, so that a run of batches that change shape does not move the KV every time
+
     // a move in that fails leaves the host with everything, so the step runs there
     llama_kv_form form = LLAMA_KV_FORM_HOST;
     if (fits && room->move_in()) {
@@ -1016,7 +1023,6 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     const uint32_t kv_size = mem->get_mem_idx()->get_size();
-    const uint32_t n_stream_kv = mem->get_mem_idx()->get_n_stream();
 
     auto gcell = [&](const llama_memory_hybrid_idx::kpool_layout::seq & sq, uint32_t cell) {
         return (int64_t) sq.strm*kv_size + cell;

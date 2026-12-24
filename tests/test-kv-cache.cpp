@@ -8,6 +8,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -125,7 +126,7 @@ static std::unique_ptr<llama_memory_hybrid_idx> room_memory(const llama_model & 
 
     auto mem = std::make_unique<llama_memory_hybrid_idx>(model, false, GGML_TYPE_F16, GGML_TYPE_F16, false,
                                                          ROOM_KV_SIZE, 0, LLAMA_SWA_TYPE_NONE, GGML_TYPE_F16,
-                                                         GGML_TYPE_F16, 1, 2, 0, false, false, true, all, none, all);
+                                                         GGML_TYPE_F16, 2, 2, 0, false, false, true, all, none, all);
     if (with_room) {
         GGML_ASSERT(mem->room_create(ggml_backend_cpu_buffer_type(), ROOM_CELLS));
     }
@@ -268,8 +269,10 @@ struct room_pair {
     std::unique_ptr<llama_memory_hybrid_idx> dev;   // with a room
     std::unique_ptr<llama_memory_hybrid_idx> host;  // without
 
-    uint32_t  salt    = 0;
-    llama_pos next[2] = { 0, 0 };
+    uint32_t  salt     = 0;
+    llama_pos next[2]  = { 0, 0 };
+    bool      may_fail = false;  // apply() may fail for the memory with the room
+    uint32_t  n_failed = 0;      // the times it did
 
     room_pair(const llama_model & model, const char * name) :
         name(name),
@@ -280,9 +283,16 @@ struct room_pair {
     llama_kv_form step(uint32_t n = 1, llama_seq_id seq = 0, bool write = true) {
         ++salt;
         const room_step_res d = room_step(*dev, seq, next[seq], n, salt, write);
-        const room_step_res h = room_step(*host, seq, next[seq], n, salt, write);
-        room_expect(d.ok && h.ok, "apply() failed", name);
+        // a graph that the memory with the room could not build did not run in the twin either
+        const room_step_res h = room_step(*host, seq, next[seq], n, salt, write && d.ok);
+        room_expect((d.ok || may_fail) && h.ok, "apply() failed", name);
         room_expect(h.form == LLAMA_KV_FORM_HOST, "a memory without a room left the host form", name);
+        // as llama_context does after a failed step
+        if (!d.ok) {
+            ++n_failed;
+            seq_rm(seq, next[seq], -1);
+            return LLAMA_KV_FORM_HOST;
+        }
         next[seq] += n;
 
         const int64_t used = host->get_mem_attn()->get_cells(seq).used_max_p1();
@@ -487,6 +497,50 @@ static void test_decode_room() {
         m.check_state();
     }
 
+    // a sequence state read and a state clear that cannot take the room's cells back change nothing
+    {
+        room_pair m(*model, "failed take back before a host write");
+        int       budget = INT_MAX;
+        int       used   = 0;
+        m.dev->get_room()->set_copy(room_copy_limited(&budget, &used));
+
+        m.step(3, 0);
+        m.step(2, 1);
+        room_io_write saved;
+        m.host->state_write(saved, 0, 0);
+        m.seq_rm(0, 0, -1);
+        m.next[0] = 0;
+        for (int i = 0; i < 3; ++i) {
+            m.step();
+        }
+
+        budget     = used;
+        bool threw = false;
+        try {
+            room_io_read io(saved.data);
+            m.dev->state_read(io, 0, 0);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        room_expect(threw, "a sequence state read passed although the room's cells could not be copied back", m.name);
+        budget = INT_MAX;
+        m.check_state();
+        m.step();
+
+        budget = used;
+        threw  = false;
+        try {
+            m.dev->get_mem_attn()->state_clear(0);
+        } catch (const std::runtime_error &) {
+            threw = true;
+        }
+        room_expect(threw, "a state clear passed although the room's cells could not be copied back", m.name);
+        budget = INT_MAX;
+        m.check_state();
+        m.step();
+        m.check_state();
+    }
+
     // past the room's cells the steps run on the host tensors, with the room's cells copied back
     {
         room_pair m(*model, "step past the room");
@@ -498,7 +552,10 @@ static void test_decode_room() {
         m.check_state();
     }
 
-    // random decode steps, prompts and edits of two sequences
+    // random prompts, decode steps, edits, state saves and restores and failures of two sequences, with copies that
+    // fail in either direction
+    uint32_t n_refused_steps = 0;
+    uint32_t n_refused_reads = 0;
     for (uint32_t seed = 1; seed <= 20; ++seed) {
         room_pair m(*model, "random");
         uint32_t  rng  = seed;
@@ -506,15 +563,27 @@ static void test_decode_room() {
             rng = rng * 1664525u + 1013904223u;
             return (rng >> 16) % n;
         };
+        int budget = INT_MAX;
+        int used   = 0;
+        m.dev->get_room()->set_copy(room_copy_limited(&budget, &used));
+        m.may_fail = true;
+        // the next copy, or one a few copies later, fails
+        auto limit = [&]() {
+            budget = used + rand(8);
+        };
+
         std::vector<uint8_t> saved;
         llama_pos            saved_next[2] = { 0, 0 };
-        uint32_t             n_room        = 0;
+        std::vector<uint8_t> saved_seq;
+        llama_pos            saved_seq_next = 0;
+        uint32_t             n_room         = 0;
 
         m.step(2, 0);
         m.step(2, 1);
-        for (int op = 0; op < 80; ++op) {
+        for (int op = 0; op < 120; ++op) {
             const llama_seq_id seq = rand(2);
-            switch (rand(12)) {
+            budget                 = INT_MAX;
+            switch (rand(24)) {
                 case 0:
                     m.step(2 + rand(6), seq);
                     break;
@@ -536,20 +605,76 @@ static void test_decode_room() {
                     m.check_state();
                     break;
                 case 4:
-                    {
-                        saved = room_state(*m.host);
-                        std::copy(m.next, m.next + 2, saved_next);
-                    }
+                    saved = room_state(*m.host);
+                    std::copy(m.next, m.next + 2, saved_next);
                     break;
                 case 5:
-                    {
-                        if (!saved.empty()) {
-                            for (llama_memory_hybrid_idx * mem : { m.dev.get(), m.host.get() }) {
-                                room_io_read io(saved);
-                                mem->state_read(io);
-                            }
-                            std::copy(saved_next, saved_next + 2, m.next);
+                    if (!saved.empty()) {
+                        limit();
+                        {
+                            room_io_read io(saved);
+                            m.dev->state_read(io);
                         }
+                        room_io_read io(saved);
+                        m.host->state_read(io);
+                        std::copy(saved_next, saved_next + 2, m.next);
+                    }
+                    break;
+                case 6:
+                    limit();
+                    m.dev->clear(true);
+                    m.host->clear(true);
+                    m.next[0] = 0;
+                    m.next[1] = 0;
+                    break;
+                case 7:
+                    {
+                        room_io_write io;
+                        m.host->state_write(io, seq, 0);
+                        saved_seq      = io.data;
+                        saved_seq_next = m.next[seq];
+                    }
+                    break;
+                case 8:
+                case 9:
+                    // one sequence's state, into either sequence
+                    if (saved_seq_next > 0) {
+                        if (rand(2) == 0) {
+                            limit();
+                        }
+                        try {
+                            room_io_read io(saved_seq);
+                            m.dev->state_read(io, seq, 0);
+                        } catch (const std::runtime_error & err) {
+                            room_expect(strstr(err.what(), "decode room") != nullptr,
+                                        "a sequence state read failed for another reason", m.name);
+                            ++n_refused_reads;
+                            break;
+                        }
+                        room_io_read io(saved_seq);
+                        m.host->state_read(io, seq, 0);
+                        m.next[seq] = saved_seq_next;
+                    }
+                    break;
+                case 10:
+                    // a step that applied but never ran
+                    {
+                        const llama_pos p0 = m.next[seq];
+                        m.step(1 + rand(2), seq, false);
+                        m.seq_rm(seq, p0, -1);
+                        m.next[seq] = p0;
+                    }
+                    break;
+                case 11:
+                case 12:
+                    limit();
+                    m.step(rand(3) == 0 ? 2 : 1, seq);
+                    break;
+                case 13:
+                    limit();
+                    try {
+                        room_state(*m.dev);
+                    } catch (const std::runtime_error &) {
                     }
                     break;
                 default:
@@ -557,9 +682,13 @@ static void test_decode_room() {
                     break;
             }
         }
+        budget = INT_MAX;
         m.check_state();
         room_expect(n_room > 0, "no step of the run was in the room", m.name);
+        n_refused_steps += m.n_failed;
     }
+    room_expect(n_refused_steps > 0 && n_refused_reads > 0, "no copy of the run failed a step and a state read",
+                "random");
 }
 
 int main() {

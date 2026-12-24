@@ -226,6 +226,7 @@ llama_kv_room::llama_kv_room(uint32_t n_cells) : n_cells(n_cells), bufs(/* no_al
     };
 }
 
+// TODO: graph recordings that name the room's tensors have to be dropped before its buffers go
 llama_kv_room::~llama_kv_room() = default;
 
 std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t            buft,
@@ -330,6 +331,9 @@ void llama_kv_room::retire() {
 }
 
 bool llama_kv_room::move(const std::set<uint32_t> & marks, bool to_room) const {
+    // TODO: the slot claims go around these copies, and a move back first waits for the queued steps. Plain copies
+    // on the CPU buffer of the tests need neither.
+
     // one copy for each run of cells and tensor
     for (auto it = marks.begin(); it != marks.end();) {
         const uint32_t first = *it;
@@ -371,6 +375,8 @@ bool llama_kv_room::take_back() {
 void llama_kv_room::mark(llama_kv_form side, uint32_t cell) {
     // the room never holds a cell past its size
     if (cell < n_cells) {
+        // a side writes only after the other side's newer cells have moved, so no cell is newer on both
+        GGML_ASSERT((side == LLAMA_KV_FORM_ROOM ? host_marks : room_marks).count(cell) == 0);
         (side == LLAMA_KV_FORM_ROOM ? room_marks : host_marks).insert(cell);
     }
 }
@@ -901,6 +907,7 @@ void llama_kv_cache::clear(bool data) {
 
     if (data) {
         // the other caches of the room keep their data, so their newer cells have to reach the host first
+        // if that fails, dropping the newer cells is right: the contents are being cleared
         if (room && !room->take_back()) {
             LLAMA_LOG_ERROR("%s: the decode room's KV could not be copied back and is dropped\n", __func__);
         }
@@ -1830,6 +1837,11 @@ ggml_backend_dev_t llama_kv_cache::get_room_device() const {
 void llama_kv_cache::mark_host_cells(const slot_info & sinfo) const {
     if (!room || n_stream > 1) {
         return;
+    }
+
+    // take back first: a copy that fails has to leave the marks as they are
+    if (!room->take_back()) {
+        throw std::runtime_error("the KV could not be copied back from the decode room");
     }
 
     for (const uint32_t cell : sinfo.idxs[0]) {
@@ -3633,14 +3645,19 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
         return;
     }
 
+    const bool has_data = !sinfo.empty() && sinfo.size() != 0;
+
+    // before seq_rm: if the take back of the room fails, nothing has changed yet
+    if (has_data) {
+        mark_host_cells(sinfo);
+    }
+
     seq_rm(seq_id, -1, -1);
 
     // zero the K/V data of the failed restore attempt - the attention can still read the data of free cells
-    if (sinfo.empty() || sinfo.size() == 0) {
+    if (!has_data) {
         return;
     }
-
-    mark_host_cells(sinfo);
 
     const auto & cells = v_cells[strm];
 
