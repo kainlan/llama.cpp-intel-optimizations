@@ -5593,7 +5593,7 @@ int main() {
               "a buffer that already holds max(plan, demand) is not grown");
     }
 
-    // ---- Case 16: which dense Q8_0 weights the oneDNN WoQ int8 arm serves (llama.cpp-ipk5) -------------------------
+    // ---- Case 54: which dense Q8_0 weights the oneDNN WoQ int8 arm serves (llama.cpp-ipk5) -------------------------
     // The planner, the graph-entry walk and the dispatch arm ask this one question. A served weight's int8 plane is
     // bound as stored, so it gets no f16 weight copy; its activations are still converted to f16. Each row below takes
     // one fact away from the served weight and must be refused by that fact's name.

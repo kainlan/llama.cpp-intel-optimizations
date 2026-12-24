@@ -5590,7 +5590,7 @@ SOA-resident weight only as a whole tensor and a 3-D dense operand is dispatched
 **A Q8_0 weight the WoQ int8 arm serves has no f16 copy (`llama.cpp-ipk5`).** The oneDNN WoQ arm binds the stored
 int8 plane, so only the activations of such a weight are converted to f16, and only they are planned and counted. One
 rule says which weights it serves: `ggml_sycl_q8_0_woq_decline`, which is `zone_q8_0_woq_decline` (`zone-sizing.hpp`,
-host-tested in `test-zone-sizing` Case 16) with the build and process facts filled in. It serves a 2-D weight that is
+host-tested in `test-zone-sizing` Case 54) with the build and process facts filled in. It serves a 2-D weight that is
 not an expert stack, with K a multiple of 32, in the SOA layout, in a build with oneDNN and `GGML_SYCL_F16`, with
 `GGML_SYCL_Q8_ONEDNN_SOA` and `GGML_SYCL_ONEDNN_WOQ_Q8` on. Three places ask it:
 
