@@ -399,25 +399,24 @@ arms log at `-lv 5` and the baseline arms at `-lv 4`.
 
 ### What the parser reads
 
-When the context cannot drop part of a sequence, `llama-speculative-simple` uses checkpoints (and says so in
-its log; expected for this hybrid model, from the code, not from a run). It rolls a
-partly rejected draft back and replays the accepted tokens with the target's correction. Its `n_drafted`,
-`n_accept`, `accept` and `#acc rate/pos` count the replay, so they overstate acceptance. The parser rebuilds
-each round from the `-lv 5` lines and rejects a log whose lines do not add up to the summary.
+Qwen4 with `draft-mtp` takes the bounded rollback, as the Qwen3.8 runs above did: `need_n_rs_seq()` sets `n_rs_seq` to
+the draft length, and a rejected tail is dropped with `seq_rm`, without a second target batch. The log then says
+`the context supports bounded partial sequence removal`. Check for that line first.
 
-The Qwen3.8 tables above were read from the summary. If those runs used checkpoints, their `accept%` and
-`acc/pos` are too high; `mean_len` is not affected. Their logs were not checked.
+A context without that support uses checkpoints instead. It replays the accepted tokens, and the closing summary
+counts the replay, so it overstates acceptance. The parser rebuilds each round from the `-lv 5` lines, which is right
+in both cases, and rejects a log whose lines do not add up to the summary.
 
 | figure | source |
 |---|---|
 | drafts offered and accepted, by position | round lines |
 | rounds (one draft each), tokens a round | round lines, `n_predict` |
-| check batch sizes, replays included | round lines |
+| check batch sizes | round lines |
 | draft time | `dur(b,g,a)`, second value: `draft()` only |
 | check time | decode time less draft time |
 
-The logs do not time the check batch alone. "Check time" also holds the draft context's catch-up decode, the
-checkpoint save and restore, the replay and sampling. The target's `prompt eval time` mixes the prompt with the
+The logs do not time the check batch alone. "Check time" also holds the draft context's catch-up decode, the rollback
+and sampling. The target's `prompt eval time` mixes the prompt with the
 check batches.
 
 ### The figure that picks the draft length

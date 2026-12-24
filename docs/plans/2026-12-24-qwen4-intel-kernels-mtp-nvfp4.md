@@ -317,9 +317,8 @@ through the end of the layer. Runs only when the step's KV is in the room.
 **Requirement provenance:** implementation choice that guards 7 and 8
 **Description:** Draft lengths 1, 2 and 3 on code, chat and reasoning prompts, first on a CPU-only build. Then one B70 run
 of today's path, which shows whether the embedded head loads there and what a check batch costs.
-**Decision rule:** acceptance comes from the CPU arms, batch and draft cost from the B70 run. State the speedup with
-today's replay after a partly rejected draft, and without it, which is what 7 can reach. If the second figure is under
-1.1x at the best draft length, stop and ask the owner before 7.
+**Decision rule:** acceptance comes from the CPU arms, batch and draft cost from the B70 run, because CPU batch cost
+is not B70 cost. If the speedup is under 1.1x at the best draft length, stop and ask the owner before 7.
 **Acceptance Criteria:**
 - [ ] `python3 tests/test-qwen4exp-mtp-acceptance-parser.py` passes with a v1.2 log added
 - [ ] MANUAL lead: the CPU arms and one B70 run; the table committed
@@ -340,7 +339,9 @@ today's replay after a partly rejected draft, and without it, which is what 7 ca
 
 **Requirements:** R7
 **Requirement provenance:** hard requirement (rulings 1 and 2)
-**Description:** Admit a decode batch of up to 4 tokens to the room and to GPU attention. A prompt remainder of 2 to 4
+**Description:** Rollback itself exists: with `draft-mtp`, `n_rs_seq` is the draft length and the GDN op replays the kept
+tokens (`rs_replay`), so a rejected tail costs no second target batch. What is missing is the same with the KV in the
+room. Admit a decode batch of up to 4 tokens to the room and to GPU attention. A prompt remainder of 2 to 4
 tokens is not a decode batch and stays on the CPU, so the caller has to mark check batches. The stay rule counts a
 check batch as a decode step. Experts on the host are read once per batch, not once per row.
 **Acceptance Criteria:**
