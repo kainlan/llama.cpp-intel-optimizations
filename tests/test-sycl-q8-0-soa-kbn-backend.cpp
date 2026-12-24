@@ -7,7 +7,9 @@
 //   mul_mat     MUL_MAT with one to a few activation columns (the decode kernels) and with a batch (the prompt route),
 //               on a tile-aligned and on non-aligned shapes
 //   get_rows    GET_ROWS with rows in mixed order, repeats included
-//   mul_mat_id  MUL_MAT_ID over a 3-D expert weight, decode kernels
+//
+// MUL_MAT_ID over a Q8_0 expert weight needs the expert records a model load publishes, which this binary does not
+// build; ggml/src/ggml-sycl/tests/test-moe-decode-q8-0-soa.cpp covers it, with the same old-order control.
 //
 // Two producers of the SOA bytes are covered. The device-buffer route (route=device-buffer) reorders on the CPU inside
 // set_tensor. The cache route (route=cache) registers a host weight inside a model-load transaction and lets the
@@ -20,7 +22,9 @@
 // references are closer than the tolerance fails as insensitive.
 //
 // The batch route of MUL_MAT depends on GGML_SYCL_ONEDNN_WOQ_Q8, which the backend reads once per process: the
-// registration runs this binary twice, once with the variable 1 and once with 0. The first line printed names it.
+// registration runs this binary twice, once with the variable 1 and once with 0. The first line printed names it. The
+// MUL_MAT cases read the backend's route trace: with 1, a batch case fails unless the oneDNN arm that reads the stored
+// int8 plane ran; with 0, any case fails if it did.
 //
 // GPU work runs only from the lead session, one binary at a time:
 //
@@ -39,6 +43,8 @@
 #include "ggml.h"
 #include "sycl-selector-fallback.hpp"
 #include "test-skip.h"
+
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -225,23 +231,6 @@ std::vector<float> reference_mul_mat(const std::vector<float> & w,
         for (int64_t r = 0; r < rows; ++r) {
             out[static_cast<size_t>(b * rows + r)] =
                 dot_row(w.data() + r * ncols, act.data() + b * ncols, ncols, quantize_q8);
-        }
-    }
-    return out;
-}
-
-// MUL_MAT_ID with one token, one activation row per used expert: output [rows, used].
-std::vector<float> reference_mul_mat_id(const std::vector<float> &   w,
-                                        const std::vector<float> &   act,
-                                        const std::vector<int32_t> & ids,
-                                        int64_t                      ncols,
-                                        int64_t                      rows) {
-    std::vector<float> out(static_cast<size_t>(rows) * ids.size());
-    for (size_t i = 0; i < ids.size(); ++i) {
-        for (int64_t r = 0; r < rows; ++r) {
-            out[i * static_cast<size_t>(rows) + static_cast<size_t>(r)] =
-                dot_row(w.data() + (static_cast<int64_t>(ids[i]) * rows + r) * ncols,
-                        act.data() + static_cast<int64_t>(i) * ncols, ncols, true);
         }
     }
     return out;
@@ -541,6 +530,88 @@ void run_readback_case(ggml_backend_t backend, const char * label, int64_t ncols
     }
 }
 
+// Holds what stderr receives between construction and finish(), which puts stderr back, echoes the text to it and
+// returns it. The backend prints its route trace with fprintf(stderr), not through the ggml log callback.
+struct stderr_capture {
+    std::FILE * file  = nullptr;
+    int         saved = -1;
+
+    stderr_capture() {
+        std::fflush(stderr);
+        file  = std::tmpfile();
+        saved = dup(STDERR_FILENO);
+        if (file && saved >= 0) {
+            dup2(fileno(file), STDERR_FILENO);
+        }
+    }
+
+    std::string finish() {
+        std::string text;
+        std::fflush(stderr);
+        if (saved >= 0) {
+            dup2(saved, STDERR_FILENO);
+            close(saved);
+            saved = -1;
+        }
+        if (file) {
+            std::rewind(file);
+            char   buf[4096];
+            size_t n = 0;
+            while ((n = std::fread(buf, 1, sizeof(buf), file)) > 0) {
+                text.append(buf, n);
+            }
+            std::fclose(file);
+            file = nullptr;
+        }
+        std::fputs(text.c_str(), stderr);
+        return text;
+    }
+
+    ~stderr_capture() {
+        if (file || saved >= 0) {
+            finish();
+        }
+    }
+
+    stderr_capture(const stderr_capture &)             = delete;
+    stderr_capture & operator=(const stderr_capture &) = delete;
+};
+
+// Which arm served the MUL_MAT. With GGML_SYCL_ONEDNN_WOQ_Q8 on, a prompt case must have run the oneDNN arm that
+// reads the stored int8 plane; with it off, no case may have. Numerics alone do not tell: the dequantising fallback
+// gives the same result.
+void check_woq_arm(const char *        name,
+                   const std::string & trace,
+                   bool                prompt_route,
+                   int64_t             ncols,
+                   int64_t             rows,
+                   int64_t             batch) {
+    const char *      env    = std::getenv("GGML_SYCL_ONEDNN_WOQ_Q8");
+    const bool        woq_on = !env || std::atoi(env) != 0;
+    const std::string shape =
+        " M=" + std::to_string(batch) + " K=" + std::to_string(ncols) + " N=" + std::to_string(rows) + " arm=woq_q8";
+    bool        ran = false;
+    std::string seen;
+    for (size_t at = 0; at < trace.size();) {
+        size_t end             = trace.find('\n', at);
+        end                    = end == std::string::npos ? trace.size() : end;
+        const std::string line = trace.substr(at, end - at);
+        at                     = end + 1;
+        if (line.find("[MUL-MAT-ROUTE] onednn_woq_q8 ") == std::string::npos) {
+            continue;
+        }
+        seen += "     " + line + "\n";
+        ran = ran || line.find(shape) != std::string::npos;
+    }
+    if (woq_on ? (!prompt_route || ran) : seen.find("arm=woq_q8") == std::string::npos) {
+        return;
+    }
+    fail_case(name, "%s",
+              woq_on ? "GGML_SYCL_ONEDNN_WOQ_Q8 is on and the oneDNN WoQ arm did not run" :
+                       "GGML_SYCL_ONEDNN_WOQ_Q8 is off and the oneDNN WoQ arm ran");
+    std::printf("%s", seen.empty() ? "     (no onednn_woq_q8 trace line)\n" : seen.c_str());
+}
+
 void run_mul_mat_case(ggml_backend_t backend, weight_route route, int64_t ncols, int64_t rows, int64_t batch) {
     const std::string name = case_label("mul_mat", route, ncols, rows, batch);
     weight_fixture    fx(backend, route, name.c_str());
@@ -558,7 +629,10 @@ void run_mul_mat_case(ggml_backend_t backend, weight_route route, int64_t ncols,
         return;
     }
     ggml_backend_tensor_set(input, act.data(), 0, act.size() * sizeof(float));
-    if (!fx.compute(out) || !fx.assert_soa("after compute")) {
+    stderr_capture    capture;
+    const bool        computed = fx.compute(out);
+    const std::string trace    = capture.finish();
+    if (!computed || !fx.assert_soa("after compute")) {
         return;
     }
 
@@ -572,6 +646,7 @@ void run_mul_mat_case(ggml_backend_t backend, weight_route route, int64_t ncols,
         reference_mul_mat(dequantize_aos(old_aos, ncols, rows), act, ncols, rows, batch, !prompt_route);
     check_against_references(name.c_str(), read_f32(out), ref_true, ref_old, tol,
                              prompt_route ? "prompt-route" : "decode-route");
+    check_woq_arm(name.c_str(), trace, prompt_route, ncols, rows, batch);
 }
 
 void run_get_rows_case(ggml_backend_t backend, weight_route route, int64_t ncols, int64_t rows) {
@@ -602,49 +677,16 @@ void run_get_rows_case(ggml_backend_t backend, weight_route route, int64_t ncols
                              "rows-mixed-order");
 }
 
-// MUL_MAT_ID on a 3-D weight whose experts each have rows > 1: the plane of one expert sits after the plane of the
-// one before it, so a reader that takes the matrix index from the wrong place or the row stride from the wrong
-// dimension fails.
-void run_mul_mat_id_case(ggml_backend_t               backend,
-                         int64_t                      ncols,
-                         int64_t                      rows,
-                         int64_t                      experts,
-                         const std::vector<int32_t> & ids) {
-    const std::string name = case_label("mul_mat_id", ROUTE_DEVICE_BUFFER, ncols, rows, experts);
-    weight_fixture    fx(backend, ROUTE_DEVICE_BUFFER, name.c_str());
-    if (!fx.make_weight("blk.0.ffn_down_exps.weight", ncols, rows, experts)) {
-        return;
-    }
-    const int64_t used  = static_cast<int64_t>(ids.size());
-    ggml_tensor * input = ggml_new_tensor_3d(fx.ctx, GGML_TYPE_F32, ncols, used, 1);
-    ggml_set_name(input, "q8_kbn_moe_input");
-    ggml_tensor * ids_t = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_I32, used, 1);
-    ggml_set_name(ids_t, "q8_kbn_moe_ids");
-    ggml_tensor * out = ggml_mul_mat_id(fx.ctx, fx.weight, input, ids_t);
-
-    const std::vector<block_q8_0_test> aos     = make_q8_0_aos(ncols, rows, experts, 41);
-    const std::vector<block_q8_0_test> old_aos = old_order_control_aos(aos, ncols, rows, experts);
-    const std::vector<float>           act     = make_activations(ncols, used, 42);
-    if (!fx.upload(aos, true) || !fx.assert_soa("after upload")) {
-        return;
-    }
-    ggml_backend_tensor_set(input, act.data(), 0, act.size() * sizeof(float));
-    ggml_backend_tensor_set(ids_t, ids.data(), 0, ids.size() * sizeof(int32_t));
-    if (!fx.compute(out) || !fx.assert_soa("after compute")) {
-        return;
-    }
-    const std::vector<float> ref_true =
-        reference_mul_mat_id(dequantize_aos(aos, ncols, rows * experts), act, ids, ncols, rows);
-    const std::vector<float> ref_old =
-        reference_mul_mat_id(dequantize_aos(old_aos, ncols, rows * experts), act, ids, ncols, rows);
-    check_against_references(name.c_str(), read_f32(out), ref_true, ref_old, tolerance{ 1e-3f, 1e-2f }, "decode-route");
-}
-
 }  // namespace
 
 int main(int, char ** argv) {
     // A plain setenv() in main() is too late for the selector; see tests/sycl-selector-fallback.hpp.
     sycl_test_selector_fallback(argv, "level_zero:1");
+
+    // Both are read once per process. Without the first, a 1024-column dense weight is stored coalesced in a device
+    // buffer and those cases would not run on SOA; the second prints which arm served each MUL_MAT.
+    setenv("GGML_SYCL_Q8_DENSE_LAYOUT", "soa", 1);
+    setenv("GGML_SYCL_MUL_MAT_ROUTE_TRACE", "1", 1);
 
     ggml_backend_t backend = ggml_backend_sycl_init(0);
     if (!backend) {
@@ -675,9 +717,6 @@ int main(int, char ** argv) {
         run_get_rows_case(backend, route, 224, 37);
         run_get_rows_case(backend, route, 1024, 45);
     }
-
-    run_mul_mat_id_case(backend, 224, 37, 5, { 4, 0, 2 });
-    run_mul_mat_id_case(backend, 256, 94, 8, { 7 });
 
     ggml_backend_free(backend);
 

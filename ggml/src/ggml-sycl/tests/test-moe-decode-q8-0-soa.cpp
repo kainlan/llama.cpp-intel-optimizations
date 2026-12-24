@@ -40,6 +40,10 @@
 //     this binary (`--prompt-vec-q`), which sets it before its backend starts. 4 tokens is under vec_q's prompt batch
 //     threshold for 8 experts at 4 used. Every CASE line prints the switch its process ran under (pp_onednn_f16=).
 //
+// Each case also builds an order-sensitivity control: a second CPU reference in which every block takes the scale that
+// a reader of the old scale-plane order (row-major [row][K/32]) would pick out of the [K/32][row] plane. The device
+// result must match the true reference and must not match that one.
+//
 // The fixture models the default load only, GGML_SYCL_WEIGHTS_EVICTABLE on: with it off, libllama puts these experts
 // in the device buffer, which reorders the whole tensor and publishes no per-expert records, so the process exits 77
 // before any case. It also exits 77 when there is no SYCL GPU, and 1 if any case failed. Every case runs and prints
@@ -50,6 +54,7 @@
 // the kernel announced it and then prompt-vec-q (launched from vec_q), decode-base and decode-ids-table (on the
 // per-expert table) all failed on NMSE, in that order (the child prints first).
 #include "../../../../tests/test-skip.h"  // LLAMA_TEST_EXIT_SKIP: the one definition of "77 means skip"
+#include "../q8-scale-plane.hpp"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -368,6 +373,24 @@ ggml_backend_buffer_t alloc_tensor(ggml_backend_buffer_type_t buft,
     return buffer;
 }
 
+// The expert weight an old-order scale reader would see: the f16 scale of each block of the [K/32][out] plane the
+// production host producer writes (one plane per expert), read back as if the plane were stored [out][K/32].
+std::vector<uint8_t> old_order_control_weights(const std::vector<uint8_t> & aos, const decode_case & c) {
+    constexpr size_t     scale_bytes = sizeof(ggml_fp16_t);
+    const int64_t        bpr         = c.in / ggml_blck_size(GGML_TYPE_Q8_0);
+    const int64_t        total_rows  = int64_t(c.out) * k_experts;
+    const size_t         block_bytes = ggml_type_size(GGML_TYPE_Q8_0);
+    std::vector<uint8_t> soa(aos.size());
+    ggml_sycl_q8_0_aos_to_soa_kbn_host(soa.data(), aos.data(), c.in, total_rows, c.out);
+    const uint8_t * plane = soa.data() + ggml_sycl_q8_0_soa_scale_plane_offset_bytes(total_rows, bpr);
+
+    std::vector<uint8_t> out = aos;
+    for (size_t ib = 0; ib < size_t(total_rows * bpr); ++ib) {
+        std::memcpy(out.data() + ib * block_bytes, plane + ib * scale_bytes, scale_bytes);
+    }
+    return out;
+}
+
 // Builds MUL_MAT_ID over the case's input and ids on `backend` and computes it. Fills `out` on success. The SYCL run
 // passes the fixture's loaded down tensor as `loaded_weights`; the CPU reference passes null, and `weight_bytes` go
 // into a fresh tensor on the CPU backend. The ids go in `ids_buft` when given, else in the backend's buffer type;
@@ -494,6 +517,10 @@ bool run_case(ggml_backend_t cpu, const decode_case & c, std::mt19937 & rng) {
     std::vector<float> ref;
     require(run_backend(cpu, nullptr, life.down_bytes, c, input, ref) == GGML_STATUS_SUCCESS,
             std::string("CPU reference compute failed for ") + c.name);
+    std::vector<float> ref_old;
+    require(run_backend(cpu, nullptr, old_order_control_weights(life.down_bytes, c), c, input, ref_old) ==
+                GGML_STATUS_SUCCESS,
+            std::string("CPU old-order control compute failed for ") + c.name);
 
     const size_t               run_from = g_log.mark();
     std::vector<float>         got;
@@ -505,6 +532,7 @@ bool run_case(ggml_backend_t cpu, const decode_case & c, std::mt19937 & rng) {
     const bool   computed  = status == GGML_STATUS_SUCCESS && got.size() == ref.size();
     const double err       = computed ? nmse(ref, got) : NAN;
     const double diff      = computed ? max_abs_diff(ref, got) : NAN;
+    const double err_old   = computed ? nmse(ref_old, got) : NAN;
     const size_t decode_rf = g_log.count_since(run_from, { "[MOE-DECODE-REFUSAL]" });
     const size_t prompt_rf = g_log.count_since(run_from, { "[MOE-PROMPT-REFUSAL]" });
     const size_t fallback  = g_log.count_since(run_from, { "recoverable runtime fallback failed" });
@@ -531,6 +559,10 @@ bool run_case(ggml_backend_t cpu, const decode_case & c, std::mt19937 & rng) {
         if (!(std::isfinite(diff) && diff <= k_max_diff)) {
             why += " max-diff";
         }
+        // Appended after the two above: the mutant's registration matches a line whose failures start with nmse.
+        if (!(err_old > k_nmse_tol)) {
+            why += " old-order-control";
+        }
     }
     if (layout_soa == 0 || layout_soa != layout_all) {
         why += " soa-layout-line";
@@ -555,13 +587,14 @@ bool run_case(ggml_backend_t cpu, const decode_case & c, std::mt19937 & rng) {
     std::fprintf(stderr,
                  "CASE name=%s in=%d out=%d experts=%d used=%d ne11=%d tokens=%d ids_buffer=%s want_ids_buffer=%s "
                  "pp_onednn_f16=%s status=%d "
-                 "nmse=%.3e max_diff=%.4f soa_layout_lines=%zu layout_lines=%zu decode_refusal=%zu prompt_refusal=%zu "
+                 "nmse=%.3e max_diff=%.4f nmse_old_order=%.3e soa_layout_lines=%zu layout_lines=%zu "
+                 "decode_refusal=%zu prompt_refusal=%zu "
                  "fallback_failed=%zu site=%s want_site=%s site_batched=%zu site_vec_q=%zu table=%s want_table=%s "
                  "table_compact=%zu table_ids=%zu -> %s%s\n",
                  c.name, c.in, c.out, k_experts, c.used, c.ne11, c.tokens, ids_buffer, c.ids_buffer,
-                 pp_onednn_f16 ? pp_onednn_f16 : "unset", static_cast<int>(status), err, diff, layout_soa, layout_all,
-                 decode_rf, prompt_rf, fallback, site, c.site, site_batched, site_vec_q, table, c.table, table_compact,
-                 table_ids, why.empty() ? "PASS" : "FAIL:", why.c_str());
+                 pp_onednn_f16 ? pp_onednn_f16 : "unset", static_cast<int>(status), err, diff, err_old, layout_soa,
+                 layout_all, decode_rf, prompt_rf, fallback, site, c.site, site_batched, site_vec_q, table, c.table,
+                 table_compact, table_ids, why.empty() ? "PASS" : "FAIL:", why.c_str());
     return why.empty();
 }
 

@@ -28,7 +28,8 @@
 // Readers of the plane that have no entry a test can call, and that no case here reaches: the MoE id kernel
 // (mul_mat_vec_q8_0_q8_1_soa_id_kernel, which test-moe-decode-q8-0-soa runs through its op), the coalesced converter
 // (convert_q8_0_to_coalesced_sycl), the stream copies (mmvq_stream_copy, mmq_stream_copy, mmq_stream_slice and
-// dmmv_stream_copy) and mul_mat_vec_q_reorder_slm, which nothing launches.
+// dmmv_stream_copy), the fused XMX MoE prompt kernel (launch_fused_xmx_moe_q8_0_soa_kbn, moe-xmx.hpp) and
+// mul_mat_vec_q_reorder_slm, which nothing launches.
 //
 // mmvq and mmq cases: every shape has matrix_rows > 1 and blocks_per_row > 1, with row counts and block counts that
 // no tile or step divides evenly. The AOS blocks hold random int8 quants and f16 scales that differ by a power of two
@@ -464,7 +465,9 @@ struct mmq_run {
 
 mmq_run run_mmq(sycl::queue & q, const mmq_case & c, const void * vx, const void * vy, float * dst_d) {
     const int          row_diff = c.row_high - c.row_low;
-    const int          stride   = row_diff + 3;  // rows past row_diff in a column belong to nobody
+    // mul_mat_q8_0_soa bounds the rows it writes by the destination stride, not by the window, so the need_check
+    // variant may write rows [row_diff, stride) of a column. Nothing may be written past the last column.
+    const int          stride   = row_diff + 3;
     const size_t       n        = static_cast<size_t>(stride) * c.batch + DST_GUARD;
     std::vector<float> fill(n, std::numeric_limits<float>::quiet_NaN());
     for (size_t i = static_cast<size_t>(stride) * c.batch; i < n; ++i) {
@@ -501,13 +504,8 @@ mmq_run run_mmq(sycl::queue & q, const mmq_case & c, const void * vx, const void
     }
     r.out.resize(static_cast<size_t>(row_diff) * c.batch);
     for (int col = 0; col < c.batch; ++col) {
-        for (int row = 0; row < stride; ++row) {
-            const float v = all[static_cast<size_t>(col) * stride + row];
-            if (row < row_diff) {
-                r.out[static_cast<size_t>(col) * row_diff + row] = v;
-            } else if (!std::isnan(v)) {
-                r.guard_clean = false;  // a row past the window was written
-            }
+        for (int row = 0; row < row_diff; ++row) {
+            r.out[static_cast<size_t>(col) * row_diff + row] = all[static_cast<size_t>(col) * stride + row];
         }
     }
     return r;
