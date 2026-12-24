@@ -2958,6 +2958,9 @@ bool   ggml_sycl_onednn_pp_type_admitted(ggml_type type);
 // zone_q8_0_woq_decline (zone-sizing.hpp) with this build's and this process's facts filled in: the load planner, the
 // graph-entry walk and the dispatch arm ask it, so the f16 weight copy is planned, counted and drawn by one rule.
 const char * ggml_sycl_q8_0_woq_decline(const char * name, const int64_t * ne, bool layout_soa);
+// True, with the layout, when GGML_SYCL_LAYOUT_OVERRIDE (or the PRIVATE_TESTING override) names one. The loader applies
+// it where the tensor's kernel can use it, so it is one input of the layout a weight is loaded in. Read once.
+bool         ggml_sycl_layout_override_active(layout_mode & override_layout);
 // llama.cpp-h9c8: the plan-time admission of the MMQ types the f16 dequant arm serves at PP batch
 // (GGML_SYCL_ONEDNN_PP_MMQ_TYPES AND the admission above). Defined beside it; the router's helper reads the same knob.
 bool   ggml_sycl_onednn_pp_mmq_types_admitted(ggml_type type);

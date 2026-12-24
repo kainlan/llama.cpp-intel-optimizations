@@ -14705,7 +14705,6 @@ ggml_sycl_cache_id ggml_backend_sycl_get_tensor_cache_key(const ggml_tensor * te
     return id;
 }
 
-static bool ggml_sycl_layout_override_active(layout_mode & override_layout);
 static bool ggml_sycl_can_use_layout_for_kernel(const ggml_tensor * tensor, layout_mode layout, int device);
 
 // Tensor inventory storage for tiered memory placement
@@ -21209,8 +21208,8 @@ static void ggml_sycl_optional_layouts_retired() {
 //
 // All three buffers are held from the first plan, by one rule: a buffer short of its plan holds the whole plan.
 // Q8: a decode graph of any quantized dense model draws from it. f16: the plan exists only where something can draw
-// it. The load-time plan is zero for a build without the oneDNN f16 arm and for a model with no dense Q8_0 weight
-// (ggml_sycl_dequant_f16_scratch_drawable and the zone adapter), and where it is not zero the f16 arm is reachable:
+// it. The load-time plan is zero for a build without the oneDNN f16 arm and for a model with no weight the zone adapter
+// claims (ggml_sycl_dequant_f16_scratch_drawable and the adapter), and where it is not zero the f16 arm is reachable:
 // the oneDNN PP route supplies its own copies from the ONEDNN zone only for a batch at or above its floor, a smaller
 // batch (a short prompt, the last chunk of a long one) and GGML_SYCL_ONEDNN_PP=0 go through the dequant arm, and so
 // does a node the unified kernel declines at run time. The hold, the fit check and the ring's pending RUNTIME demand
@@ -82803,7 +82802,7 @@ static bool ggml_sycl_select_mul_mat_layout(ggml_backend_sycl_context & ctx,
     return true;
 }
 
-static bool ggml_sycl_layout_override_active(layout_mode & override_layout) {
+bool ggml_sycl_layout_override_active(layout_mode & override_layout) {
 #if defined(GGML_SYCL_PRIVATE_TESTING)
     ggml_layout_mode override = GGML_LAYOUT_AOS;
     if (ggml_sycl::test_get_layout_override(&override)) {
@@ -128135,24 +128134,31 @@ static bool ggml_sycl_mmq_src1_ensure_for_graph(ggml_backend_sycl_context & ctx,
 // demand (zone_walk_ensure_dense_buffer).
 #    if GGML_SYCL_DEQUANT_F16_ARM
 // Whether the oneDNN WoQ int8 arm of ggml_sycl_op_mul_mat_sycl serves this Q8_0 node on device `d`, asked the way the
-// arm asks: the loaded layout, the shared rule, and a oneDNN primitive for exactly this shape. The primitive is the
-// cached one the dispatch then takes, so the ask builds it once per shape, allocates no device memory and submits no
-// work.
+// arm asks: the loaded layout, the shared rule, a oneDNN primitive for exactly this shape and its scratchpad. The
+// primitive is the cached one the dispatch then takes, so the ask builds it once per shape and submits no work. The
+// scratchpad is the context's own, which the dispatch asks for next; one of 0 bytes, as every matmul measured on
+// Battlemage has, allocates nothing.
 static bool ggml_sycl_q8_0_woq_serves_node(ggml_backend_sycl_context & ctx, const ggml_tensor * node, int d) {
     const ggml_tensor * src0 = node->src[0];
     const ggml_tensor * src1 = node->src[1];
     if (src0->view_src && ggml_nbytes(src0) != ggml_nbytes(src0->view_src)) {
         return false;  // the arm owns no SOA plane for part of a weight (ggml_sycl_own_soa_plane)
     }
-    if (ggml_sycl_q8_0_dense_planned_layout(ggml_sycl_resolve(src0, d)) != GGML_LAYOUT_SOA ||
+    if (ggml_sycl_q8_0_dense_planned_layout(ggml_sycl_resolve(src0, ctx.device)) != GGML_LAYOUT_SOA ||
         ggml_sycl_q8_0_woq_decline(src0->name, src0->ne, true) != nullptr) {
         return false;
     }
     const int64_t ldc = d == ctx.device ? node->ne[0] : src0->ne[1];
     try {
-        return DnnlGemmWrapper::woq_q8_0_prepare(ctx, static_cast<int>(src1->ne[1]), static_cast<int>(src0->ne[1]),
-                                                 static_cast<int>(src1->ne[0]), ctx.stream(d, 0), ldc)
-            .ready;
+        const queue_ptr                      q    = ctx.stream(d, 0);
+        const DnnlGemmWrapper::woq_q8_0_plan plan = DnnlGemmWrapper::woq_q8_0_prepare(
+            ctx, static_cast<int>(src1->ne[1]), static_cast<int>(src0->ne[1]), static_cast<int>(src1->ne[0]), q, ldc);
+        // Not asked through ggml_sycl_scratchpad_declined: its test seam counts the dispatch's calls.
+        return plan.ready &&
+               (plan.prim.scratchpad_size == 0 ||
+                ctx.get_scratchpad_mem(plan.prim.scratchpad_md, ctx.engine_dnnl(q), q).get(true) != nullptr);
+    } catch (const ggml_sycl_fallback_error &) {
+        throw;  // ends the graph at graph_compute's handler, as it would at the dispatch
     } catch (const std::exception & e) {
         GGML_LOG_WARN("[DEQUANT-F16] device %d: oneDNN WoQ-Q8 prepare for %s threw, counting its f16 copy: %s\n", d,
                       src0->name, e.what());

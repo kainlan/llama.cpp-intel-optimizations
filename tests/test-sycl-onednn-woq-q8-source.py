@@ -38,7 +38,8 @@ shipping.
 Runs under pytest (llama_test_pytest registration) and as a plain script.
 Point it at alternate copies (to exercise the RED path with a deliberately
 broken tree) via GGML_SYCL_WOQ_Q8_BACKEND_SOURCE / GGML_SYCL_WOQ_Q8_COMMON_SOURCE /
-GGML_SYCL_WOQ_Q8_PLANNER_SOURCE; defaults are the in-tree files. No SYCL device or build is touched.
+GGML_SYCL_WOQ_Q8_PLANNER_SOURCE / GGML_SYCL_WOQ_Q8_GEMM_SOURCE; defaults are
+the in-tree files. No SYCL device or build is touched.
 """
 
 import os
@@ -54,6 +55,8 @@ PLANNER = Path(os.environ.get("GGML_SYCL_WOQ_Q8_PLANNER_SOURCE", str(ROOT / "ggm
 backend = BACKEND.read_text()
 common = COMMON.read_text()
 planner = PLANNER.read_text()
+GEMM = Path(os.environ.get("GGML_SYCL_WOQ_Q8_GEMM_SOURCE", str(ROOT / "ggml/src/ggml-sycl/gemm.hpp")))
+gemm = GEMM.read_text()
 
 ARM_SIG = "static bool ggml_sycl_onednn_woq_q8_enabled() {"
 SOA_ELIGIBILITY_SIG = "static bool ggml_sycl_q8_0_onednn_soa_enabled() {"
@@ -64,6 +67,7 @@ RULE_SIG = "const char * ggml_sycl_q8_0_woq_decline(const char * name, const int
 SERVES_NODE_SIG = "static bool ggml_sycl_q8_0_woq_serves_node(ggml_backend_sycl_context & ctx,"
 WALK_SIG = "static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & ctx,"
 ADAPTER_SIG = "std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory("
+PREPARE_SIG = "static woq_q8_0_plan woq_q8_0_prepare(ggml_backend_sycl_context & ctx,"
 PICK_SIG = "auto pick_kernel_for_layout = [&](layout_mode layout) -> std::optional<ggml_sycl_mul_mat_kernel> {"
 GET_OPTIMAL_SIG = "static layout_mode get_optimal(ggml_type qtype, tensor_usage usage, int device_id = -1) {"
 
@@ -626,41 +630,95 @@ def test_q8_0_soa_bytes_never_reach_an_aos_converter():
     assert ws_count(op_body, "hold_q8_0_soa_plane();") == 2, "the oneDNN and the dequant reads must both hold the plane"
 
 
+def squash(text):
+    """The code alone: line comments dropped, then every whitespace character. A whole statement compared this way
+    survives a re-wrap, and neither a comment nor a fragment of a changed statement satisfies it."""
+    return re.sub(r"\s+", "", re.sub(r"//[^\n]*", "", text))
+
+
+def assert_statements(body, statements, what):
+    for statement in statements:
+        assert squash(statement) in squash(body), f"{what} must contain the whole statement {statement!r}"
+
+
 def test_planner_walk_and_dispatch_share_one_served_rule():
-    rule = function_body(backend, RULE_SIG)
-    for fact in (
-        "GGML_SYCL_DEQUANT_F16_ARM != 0",
-        "ggml_sycl_q8_0_onednn_soa_enabled()",
-        "ggml_sycl_onednn_woq_q8_enabled()",
-        "ggml_sycl::zone_q8_0_woq_decline(facts)",
-    ):
-        assert ws_in(rule, fact), f"the shared rule must fill or ask {fact!r}"
-
-    # The planner adds the weight copy only when the rule declines; the activations are planned either way.
-    adapter = function_body(planner, ADAPTER_SIG)
-    assert ws_in(
-        adapter,
-        "if (ggml_sycl_q8_0_woq_decline(item.name.c_str(), item.ne, planned_soa) != nullptr) { "
-        "desc.dequant_f16_weight_bytes = weight_bytes; } "
-        "desc.dequant_f16_src1_bytes_per_token = src1_bytes;",
-    ), "the planner must plan a Q8_0 weight copy only for a weight the rule declines, and its activations always"
-
-    # The walk asks with the loaded layout and for a primitive oneDNN will build, and drops only the weight copy.
-    serves = function_body(backend, SERVES_NODE_SIG)
-    for fact in (
-        "ggml_sycl_q8_0_dense_planned_layout(ggml_sycl_resolve(src0, d)) != GGML_LAYOUT_SOA",
-        "ggml_sycl_q8_0_woq_decline(src0->name, src0->ne, true) != nullptr",
-        "DnnlGemmWrapper::woq_q8_0_prepare(",
-        ".ready",
-        "ggml_nbytes(src0) != ggml_nbytes(src0->view_src)",
-    ):
-        assert ws_in(serves, fact), f"the walk's question must include {fact!r}"
-    walk = function_body(backend, WALK_SIG)
-    assert ws_in(walk, "legacy_draws && !unified_draws && src0->type == GGML_TYPE_Q8_0 &&"), (
-        "only the legacy f16 route's Q8_0 nodes may be served by the WoQ arm"
+    assert_statements(
+        function_body(backend, RULE_SIG),
+        (
+            "facts.build_has_arm = GGML_SYCL_DEQUANT_F16_ARM != 0;",
+            "facts.soa_route_enabled = ggml_sycl_q8_0_onednn_soa_enabled();",
+            "facts.woq_enabled = ggml_sycl_onednn_woq_q8_enabled();",
+            "facts.layout_soa = layout_soa;",
+            "facts.is_expert = role != ggml_sycl::expert_tensor_role::UNKNOWN;",
+            "facts.k = ne[0]; facts.ne2 = ne[2]; facts.ne3 = ne[3];",
+            "return ggml_sycl::zone_q8_0_woq_decline(facts);",
+        ),
+        "the shared rule",
     )
-    assert ws_in(walk, "if (!woq_serves && src0_bytes > demand[d].src0_bytes)"), "a served node adds no weight copy"
-    assert ws_in(walk, "if (src1_bytes > demand[d].src1_bytes)"), "its activations are still counted"
+
+
+def test_planner_asks_the_rule_with_the_layout_it_plans():
+    assert_statements(
+        function_body(planner, ADAPTER_SIG),
+        (
+            "const bool override_other = "
+            "ggml_sycl_layout_override_active(override_layout) && override_layout != GGML_LAYOUT_SOA;",
+            "const bool planned_soa = ggml_sycl_reorder_enabled() && !override_other && "
+            "planner_default_device_layout(item, infer_tensor_usage(item.name.c_str()), -1) == GGML_LAYOUT_SOA;",
+            # The weight copy only when the rule declines; the activations either way.
+            "if (ggml_sycl_q8_0_woq_decline(item.name.c_str(), item.ne, planned_soa) != nullptr) { "
+            "desc.dequant_f16_weight_bytes = weight_bytes; } "
+            "desc.dequant_f16_src1_bytes_per_token = src1_bytes;",
+        ),
+        "the planner",
+    )
+
+
+def test_walk_asks_for_what_the_dispatch_will_do():
+    serves = function_body(backend, SERVES_NODE_SIG)
+    assert_statements(
+        serves,
+        (
+            "if (src0->view_src && ggml_nbytes(src0) != ggml_nbytes(src0->view_src)) { return false; }",
+            "if (ggml_sycl_q8_0_dense_planned_layout(ggml_sycl_resolve(src0, ctx.device)) != GGML_LAYOUT_SOA || "
+            "ggml_sycl_q8_0_woq_decline(src0->name, src0->ne, true) != nullptr) { return false; }",
+            "const int64_t ldc = d == ctx.device ? node->ne[0] : src0->ne[1];",
+            "const queue_ptr q = ctx.stream(d, 0); "
+            "const DnnlGemmWrapper::woq_q8_0_plan plan = DnnlGemmWrapper::woq_q8_0_prepare( "
+            "ctx, static_cast<int>(src1->ne[1]), static_cast<int>(src0->ne[1]), static_cast<int>(src1->ne[0]), q, ldc);",
+            "return plan.ready && (plan.prim.scratchpad_size == 0 || "
+            "ctx.get_scratchpad_mem(plan.prim.scratchpad_md, ctx.engine_dnnl(q), q).get(true) != nullptr);",
+            "src0->name, e.what()); return false; }",
+        ),
+        "the walk's question",
+    )
+    # An added early return would pass every statement above.
+    assert len(re.findall(r"\breturn\b", re.sub(r"//[^\n]*", "", serves))) == 4, "the walk's question has four returns"
+    assert "ggml_sycl_scratchpad_declined" not in re.sub(r"//[^\n]*", "", serves), (
+        "the walk must not consume the scratchpad seam's count of the dispatch's calls"
+    )
+    walk = function_body(backend, WALK_SIG)
+    assert_statements(
+        walk,
+        (
+            "const bool woq_serves = legacy_draws && !unified_draws && src0->type == GGML_TYPE_Q8_0 && "
+            "ggml_sycl_q8_0_woq_serves_node(ctx, node, d);",
+            "if (!woq_serves && src0_bytes > demand[d].src0_bytes) {",
+            "if (src1_bytes > demand[d].src1_bytes) {",
+        ),
+        "the graph-entry walk",
+    )
+
+
+def test_a_declined_woq_shape_is_remembered():
+    assert_statements(
+        function_body(gemm, PREPARE_SIG),
+        (
+            "if (cache.creation_failed(key, eng)) { return plan; }",
+            "if (!cached) { cache.note_creation_failed(key, eng);",
+        ),
+        "woq_q8_0_prepare",
+    )
 
 
 def test_no_per_call_scale_staging_exists():

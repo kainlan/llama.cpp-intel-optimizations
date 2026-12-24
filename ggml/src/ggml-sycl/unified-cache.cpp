@@ -35637,17 +35637,14 @@ static ggml_layout_mode planner_demote_coalesced_if_misaligned(ggml_layout_mode 
 // strstr(name, "token_embd") substring, so it also covers gemma3n/gemma4's
 // "per_layer_token_embd.weight", a much larger GET_ROWS-only table.
 //
-// Defensive, NOT load-bearing for EMBEDDING/OUTPUT_WEIGHT today: dense
-// non-layer weights never reach planner_default_device_layout(). The
-// tensor_info overload is only called under `n_experts > 0 && usage ==
-// MOE_EXPERT_WEIGHT`; of the entry overload's callers, two skip
-// `expert_id < 0` and p4_extract_layer_id() returns -1 for any name without
-// "blk.", which is both token_embd.weight and per_layer_token_embd -- so
-// EMBEDDING/OUTPUT_WEIGHT entries take the hard-coded `entry.layout =
-// GGML_LAYOUT_AOS` dense path instead, which charges AOS bytes == SOA bytes,
-// so nothing drifts against the runtime's SOA choice for the head.
+// Load-bearing for EMBEDDING/OUTPUT_WEIGHT since llama.cpp-ipk5:
+// unified_cache_adapt_zone_inventory asks the tensor_info overload for every
+// dense Q8_0 weight, the head and a tied embedding included, to decide whether
+// an f16 weight copy is planned. The dense placement ENTRY still takes the
+// hard-coded `entry.layout = GGML_LAYOUT_AOS`, which charges the same bytes as
+// SOA.
 //
-// llama.cpp-pktr: this IS load-bearing for ATTENTION_WEIGHT/FFN_WEIGHT, in
+// llama.cpp-pktr: this is also load-bearing for ATTENTION_WEIGHT/FFN_WEIGHT, in
 // MULTI-DEVICE planning specifically -- the entry overload's dense
 // re-placement caller (add_no_p2p_candidate_dense_alternates) reaches that
 // overload for per-layer dense weights (`entry.layer_id >= 0`), but only
@@ -37692,8 +37689,12 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
                 zone_dequant_f16_src1_bytes_per_token(item.ne[0], item.ne[2] > 0 ? item.ne[2] : 1,
                                                       item.ne[3] > 0 ? item.ne[3] : 1, &src1_bytes)) {
                 // The oneDNN WoQ int8 arm binds the stored int8 plane, so a weight it serves gets no f16 weight copy.
+                // Under an override that asks for another layout the weight may not be loaded SOA: plan the copy.
+                layout_mode override_layout = GGML_LAYOUT_AOS;
+                const bool  override_other =
+                    ggml_sycl_layout_override_active(override_layout) && override_layout != GGML_LAYOUT_SOA;
                 const bool planned_soa =
-                    ggml_sycl_reorder_enabled() &&
+                    ggml_sycl_reorder_enabled() && !override_other &&
                     planner_default_device_layout(item, infer_tensor_usage(item.name.c_str()), -1) == GGML_LAYOUT_SOA;
                 if (ggml_sycl_q8_0_woq_decline(item.name.c_str(), item.ne, planned_soa) != nullptr) {
                     desc.dequant_f16_weight_bytes = weight_bytes;

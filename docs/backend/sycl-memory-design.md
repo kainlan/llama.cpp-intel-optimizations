@@ -5594,19 +5594,25 @@ host-tested in `test-zone-sizing` Case 54) with the build and process facts fill
 not an expert stack, with K a multiple of 32, in the SOA layout, in a build with oneDNN and `GGML_SYCL_F16`, with
 `GGML_SYCL_Q8_ONEDNN_SOA` and `GGML_SYCL_ONEDNN_WOQ_Q8` on. Three places ask it:
 
-- the planner, with the layout it plans for the device (`planner_default_device_layout`);
+- the planner, with the layout it plans for the device (`planner_default_device_layout`, SOA only where reordering is
+  on and no `GGML_SYCL_LAYOUT_OVERRIDE` asks for another layout);
 - the graph-entry walk, with the layout that is loaded, and then whether oneDNN builds the primitive for the node's
-  shape (`DnnlGemmWrapper::woq_q8_0_prepare`, the cached primitive the dispatch takes next; it allocates no device
-  memory and submits nothing). It asks only for nodes with more than one row of activations;
+  shape (`DnnlGemmWrapper::woq_q8_0_prepare`, the cached primitive the dispatch takes next) and the context supplies
+  its scratchpad. It submits nothing, and the scratchpad is 0 B for every matmul measured on Battlemage. It asks only
+  for nodes with more than one row of activations;
 - the dispatch arm, with the SOA plane in hand.
 
 Every other Q8_0 weight keeps its full copy, planned and counted: a coalesced or AOS layout, either variable off, a
 3-D weight. A node the walk finds unserved for a weight the planner took as served is counted too, and the walk grows
-the buffer inside the RUNTIME zone or refuses the graph by name before anything is submitted. Two cases are left to run
-time, both on a primitive the walk saw ready: oneDNN throws while it executes it, or the context refuses its
-scratchpad. The f16 fallback then draws the src0 buffer, which the walk did not size for that op; it grows inside the
-RUNTIME zone with a `[SCRATCH]` WARN, or aborts naming the plan when the zone cannot hold it or a graph is being
-recorded.
+the buffer inside the RUNTIME zone or refuses the graph by name before anything is submitted. One case is left to run
+time: oneDNN throws while it executes a primitive the walk saw ready. The f16 fallback then draws the src0 buffer,
+which the walk did not size for that op; it grows inside the RUNTIME zone with a `[SCRATCH]` WARN, or aborts naming the
+plan when the zone cannot hold it or a graph is being recorded.
+
+The planner can also plan a copy that is never drawn. It knows a weight's usage from its name, and it answers AOS for a
+name it does not know; the model loader registers usage from the architecture's tensor list. The shared-expert FFN
+(`ffn_*_shexp`) is the known case: the loader registers it as FFN and loads it SOA, the planner does not know the name,
+so its f16 copy is still reserved although the walk counts nothing for it.
 
 The MMQ claim is the one whose router twin can refuse a weight the plan reserved for, so its terms are composed in one
 function, `mmq_dequant_f16_plan_claims`, which both sides call with the same head, expert, 2-D and dequant flags, and

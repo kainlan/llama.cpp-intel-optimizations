@@ -735,9 +735,15 @@ class DnnlGemmWrapper {
         key.woq_scales_mask = mask;
         key.woq_zp_mask     = 0;
 
-        auto &                      cache  = get_dnnl_primitive_cache();
+        auto & cache = get_dnnl_primitive_cache();
+        // A shape oneDNN could not build is not built again on this engine: the graph-entry walk and the dispatch both
+        // ask, on every graph.
+        if (cache.creation_failed(key, eng)) {
+            return plan;
+        }
         const DnnlCachedPrimitive * cached = cache.get_or_create(key, eng, a_md, b_md, c_md, attr);
         if (!cached) {
+            cache.note_creation_failed(key, eng);
             if (g_ggml_sycl_debug) {
                 std::fprintf(stderr, "[ONEDNN][WOQ-Q8] primitive creation failed m=%d n=%d k=%d\n", m, n, k);
             }
