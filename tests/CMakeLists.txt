@@ -5223,11 +5223,10 @@ target_include_directories(test-sycl-mxfp4-stored-layout-gemm-oracle PRIVATE ${C
 set_tests_properties(test-sycl-mxfp4-stored-layout-gemm-oracle PROPERTIES LABELS "main;sycl;mxfp4;host")
 
 # llama.cpp-nz1k: source gate -- the WoQ-Q8 arm (ONEDNN_SOA) is reachable only
-# for a Q8_0 weight the planner materialized SOA, applies the codebase's
-# standard eligibility predicate before its single lookup, and runs unless
-# GGML_SYCL_ONEDNN_WOQ_Q8=0; GGML_SYCL_Q8_DENSE_LAYOUT defaults to
-# SOA. Host-only, reads the sources as text. Same registration shape as
-# test-sycl-resolve-tensor-owner-source.
+# for a Q8_0 weight the resolver reports in SOA, takes the plane and its owner
+# from ggml_sycl_own_soa_plane, and runs unless GGML_SYCL_ONEDNN_WOQ_Q8=0;
+# GGML_SYCL_Q8_DENSE_LAYOUT defaults to SOA. Host-only, reads the sources as
+# text. Same registration shape as test-sycl-resolve-tensor-owner-source.
 if (Python3_Interpreter_FOUND)
     llama_test_pytest(${Python3_EXECUTABLE}
         NAME test-sycl-onednn-woq-q8-source

@@ -280,6 +280,31 @@ def test_planner_default_device_layout_calls_the_predicate_in_both_overloads():
         )
 
 
+def test_no_decider_decides_the_dense_q8_0_case_on_its_own():
+    # The three deciders must answer alike: get_optimal answers SOA from the setting before it offers COALESCED, the
+    # adjust step only ever takes COALESCED away, and both planner overloads pass get_optimal's answer to the demotion.
+    optimal = function_body(common, GET_OPTIMAL_SIG)
+    soa_branch = "if (qtype == GGML_TYPE_Q8_0 && q8_dense_soa) { return GGML_LAYOUT_SOA; }"
+    soa_at = [m.start() for m in ws_pattern(soa_branch).finditer(optimal)]
+    assert len(soa_at) == 2, "get_optimal: the ATTENTION/FFN and the OUTPUT branch must each answer SOA by the setting"
+    for at in soa_at:
+        offer = ws_find(optimal, "is_coalesced_supported(qtype)", at)
+        assert offer > at, "get_optimal: the setting must be asked before COALESCED is offered"
+    assert not ws_in(
+        function_body(backend, ADJUST_SIG), "resolved = GGML_LAYOUT_COALESCED"
+    ), "ggml_sycl_adjust_layout_for_tensor must not choose COALESCED itself"
+    for signature, name in ((PLANNER_TENSOR_INFO_SIG, "tensor"), (PLANNER_ENTRY_SIG, "entry")):
+        call = (
+            "planner_demote_coalesced_if_misaligned("
+            f"layout_policy::get_optimal({name}.type, usage, device_id), {name}.type, {name}.ne[0])"
+        )
+        assert ws_in(function_body(cache, signature), call), f"the {name} overload must demote get_optimal's answer"
+    assert ws_in(
+        function_body(cache, PLANNER_DEMOTE_SIG), "return GGML_LAYOUT_SOA; } return layout;"
+    ), "the planner's demotion may only turn a layout into SOA"
+    assert SOA_DEFAULT not in cache, "the planner takes the setting through get_optimal, not by itself"
+
+
 if __name__ == "__main__":
     import sys
 

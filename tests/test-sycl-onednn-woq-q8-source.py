@@ -23,10 +23,8 @@ checks both:
      must run whenever the arm is reached, unconditional of the WoQ env; only
      the prepare/execute of the WoQ primitive is gated by it.
 
-The lookup must apply the codebase's standard eligibility predicate
-(ggml_sycl_can_use_layout_for_kernel) before its single lookup, that lookup
-must be the only writer of q8_0_soa_ptr, and both env vars must default as
-stated above.
+The arm must take the plane and its owner from one ggml_sycl_own_soa_plane call on the resolver's answer, that call
+must be the only source of q8_0_soa_ptr, and both env vars must default as stated above.
 
 This file exists so a quiet default flip, or a new eligibility site for
 ONEDNN_SOA that forgets the correct env gate, fails a test instead of

@@ -371,7 +371,7 @@ HELPER_CALLS = (
     ("mmvq.cpp", SITE + "MMVQ_MOE_WEIGHT"),
     ("mmvq.cpp", SITE + "MMVQ_WEIGHT"),
     ("ggml-sycl.cpp", SITE + "MUL_MAT_WEIGHT"),
-    # ggml_sycl_dequant_f16_from_loaded_layout, the plane a CHUNK_LEASE handle owns: a MUL_MAT weight read.
+    # ggml_sycl_dequant_f16_from_loaded_layout, the plane ggml_sycl_own_soa_plane returned: a MUL_MAT weight read.
     ("ggml-sycl.cpp", SITE + "MUL_MAT_WEIGHT"),
     # ggml_sycl_op_mul_mat_sycl, the Q8_0 SOA plane the oneDNN arm reads: a MUL_MAT weight read.
     ("ggml-sycl.cpp", SITE + "MUL_MAT_WEIGHT"),
