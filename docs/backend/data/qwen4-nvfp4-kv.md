@@ -1,0 +1,83 @@
+# Does an NVFP4 KV cache keep Qwen4's quality? (llama.cpp-cuo6)
+
+Question: with Qwen4-35B-A3B Q8_0, does `-ctk nvfp4 -ctv nvfp4` lose quality against an F16 KV cache? It is
+answered on the CPU backend, before any NVFP4 KV kernel is written.
+
+## Bar
+
+At 2K and at 32K context, each over at least 20,000 scored tokens:
+
+- the upper 95% bound of the paired increase in negative log-likelihood (NLL) against F16 is at most
+  0.01 nats per token;
+- long-context recall is no lower than F16's (32K only, at least 40 recall items).
+
+`scripts/kv-type-quality.py compare` prints one of `PASS`, `FAIL`, `NOT-SHOWN` (the mean is within the bar
+and the bound is not) or `INCONCLUSIVE` (too few tokens or recall items, or F16 itself recalls under half).
+
+## Method
+
+- Vehicle: `llama-perplexity --save-all-logits`, with no C++ change. It scores the second half of each window.
+  Each run of an arm is one model load.
+- Corpus: `docs/backend` and `docs/design` markdown at commit `7f6cba97b3`, first 600,000 characters, with a
+  planted five-digit access code every 1,600 characters and a line repeating it 28,000 characters (about 8K
+  tokens) later. `kv-type-quality.py corpus` rebuilds it: 642,205 bytes, sha256
+  `3c65faee685b0886aedb3092ef40f0c5412ea3877f175de47bec746f3558d6f2`.
+- Recall: a repeated code counts as recalled when the top token is right for all five digits. Every planted
+  digit is left out of the NLL statistic.
+- Pairing: every arm is compared token by token with a full F16 run reduced the same way. The second F16 run
+  (`f16-repeat`) is the zero control: its row must show about zero, and whatever it does not show as zero is
+  the floor of the comparison. No perplexity figure from a `--kl-divergence-base` file is used.
+- Bound: bootstrap over blocks of 256 and of 1,024 consecutive scored tokens (and whole windows when there
+  are at least 8), 10,000 resamples, the widest of the bounds. Neighbouring tokens share their text and
+  history, so resampling single tokens would give a bound that is too narrow.
+- The logits file floors log-probabilities 16 nats below the top one. The exact perplexity each run prints
+  corrects for it: the bound grows by any amount by which the exact increase exceeds the file's.
+
+## What the CPU result can and cannot say
+
+- **Attention rounding.** When K is quantized, ggml-cpu's one-chunk flash attention rounds the query to
+  Q8_0, and a GPU kernel would not. The default pair includes that rounding. The `mask` pair
+  (`LLAMA_KV_ROWS_DISABLE=1`) selects the same cells through a mask, which takes the tiled attention that
+  keeps the query in F32, so it measures the storage error alone. The `mask` NVFP4 row is the verdict on
+  storage; the default rows are what a CPU user gets.
+- **Indexer keys are quantized too.** `-ctk` also types the sparse-attention indexer's raw and pooled keys,
+  which the plan keeps in F16. No flag separates them. A pass is therefore conservative, and a failure may
+  come from the indexer and not from the attention cache.
+- **Not covered.** GPU kernel arithmetic, and any layout or kernel that does not exist yet.
+
+## Run
+
+CPU-only build (no SYCL), then the arms, detached, from the lead session:
+
+```bash
+cmake -S . -B <build> -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_SYCL=OFF
+cmake --build <build> --target llama-perplexity llama-tokenize
+scripts/kv-type-quality-run.sh --build-dir <build> --out <dir> --dry-run
+nohup setsid scripts/kv-type-quality-run.sh --build-dir <build> --out <dir> > <dir>.log 2>&1 &
+```
+
+| arms per context | rows path | reference |
+|---|---|---|
+| `f16`, `f16-repeat`, `q8_0`, `nvfp4` | on (default) | `f16` |
+| `f16-mask`, `nvfp4-mask` | off | `f16-mask` |
+
+That is 12 model loads. 2K is 24 windows (24,552 scored tokens), 32K is 2 windows (32,766).
+
+Cost: a raw logits file is about 0.5 MB per scored token (vocabulary 248,320): about 12 GB per arm at 2K and
+16 GB at 32K. The script keeps at most two at a time (about 33 GB) and requires 40 GiB free. A 32K arm holds
+about 16 GB of logits in memory beside the 60 GB model. Run time per arm has not been measured.
+
+## Results
+
+Not measured yet.
+
+| context | arm | NLL increase (nats/token) | upper 95% | mean KL | recall (arm / F16 / items) | verdict |
+|---|---|---|---|---|---|---|
+| 2K | f16-repeat | not measured | | | | |
+| 2K | q8_0 | not measured | | | | |
+| 2K | nvfp4 | not measured | | | | |
+| 2K | nvfp4-mask | not measured | | | | |
+| 32K | f16-repeat | not measured | | | | |
+| 32K | q8_0 | not measured | | | | |
+| 32K | nvfp4 | not measured | | | | |
+| 32K | nvfp4-mask | not measured | | | | |
