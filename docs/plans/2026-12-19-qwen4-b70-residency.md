@@ -30,7 +30,7 @@ Reduce time to first logits and through 128 predictions at **unchanged 1,048,576
 
 1. K1 compares identical attention inputs off the live path, then seeks a distinct, approved shadow diagnostic at full logical capacity. A shadow may discard results; it cannot publish KV. Identify the first differing bits before optimizing. Price the whole CPU island removed minus remaining copies, transition amortization and measured displaced-expert cost. The prior B0 threshold is a **greater than 10%** net improvement outside noise, not a license to score unlike arms. No matched evidence means static KV.
 2. K4 is a design review, not a production switch. Require a signed decision on addressability for **every** reader, including replay, and a funded byte-restoration path. No suffix lending on linear tensors, reliance on fault-time allocation, treating an estimated fill as liveness or new allocator. Reject when a limit, contiguous layout or incompatible API cannot be proved safe. Record the reviewed transaction and concrete interfaces before K5. K5–K7 are conditional on this review and K1/K2 evidence.
-3. First use independent, bounded whole-layer mirrors. Preflight the full next write/read set, not a token counter. Preserve host capacity even when device contents are newer. Near the limit, prefer a single demotion before the next batch; grow only from pre-reserved room. Avoid ping-pong: no automatic re-promotion in the initial version. State reads, edits, clear, restore and destroy require coherent contents, including indexer and recurrent state. Preserve the old authoritative bytes until last readers and the replacement copy have completed. Publish handles, execution tier, tables, graph invalidation and generation together. No memory credit for a mirror.
+3. (Changed 2026-12-23 by `llama.cpp-5n7k`, [design](../design/sycl-kv-commits-with-fill.md) section 8.) Use one bounded device room for the whole decode KV of all host-KV layers, with one authority at a time. A mirror of K and V per layer keeps the graph cut around every layer. Preflight the full next write/read set, not a token counter. Preserve host capacity even when device contents are newer. Near the limit, prefer a single demotion before the next batch; grow only from pre-reserved room. Avoid ping-pong with the stay rule of section 8.6: after a stay shorter than 32 steps, the next move in waits for 32 one-token batches in a row. State reads, edits, clear, restore and destroy require coherent contents, including indexer and recurrent state. Preserve the old authoritative bytes until last readers and the replacement copy have completed. Publish handles, execution tier, tables, graph invalidation and generation together. No memory credit for a mirror.
 
 **R/C — routing and copies.** The opt-in `GGML_SYCL_MOE_ROUTING_DEVICE` changes eligible producer placement (`S/ggml-sycl.cpp:107280`), not prompt admission (`:95968`). Prove actual execution, not just a flag. Fully resident, validated triplets may use a generation-keyed device row map if the host oneDNN contract can be satisfied without changing groups. Otherwise compare a compact dependency or keep the existing path. Mixed/staged layers still need checked demand and CPU inputs. Preserve token/rank scatter, cache touches, ownership and rejection order. CPU and GPU must never independently reroute the same token. Apply event-scoped copies only where the backend supports them; no broad removal of scheduler fences.
 
@@ -54,9 +54,10 @@ The tracker is authoritative. Short issue IDs in prose have the prefix `llama.cp
 | K2 | `llama.cpp-llci` | Bound Qwen4 whole-triplet losses for shallow fills using 073y evidence | A2 | mechanical |
 | K3 | `llama.cpp-idar` (existing) | Charge only marginal expert displacement after genuine slack | None | mechanical |
 | K4 | `llama.cpp-tlsj` | Prove addressability and a funded active-KV return path | K1 K2 K3 | hardest |
-| K5 | `llama.cpp-0f3w` | Reserve a bounded device mirror without touching host admission | K4 | mechanical |
+| K4b | `llama.cpp-5n7k` | Design the device room for the whole decode KV, one authority at a time | K4 | hardest |
+| K5 | `llama.cpp-0f3w` | Reserve the bounded device room without touching host admission | K4b | mechanical |
 | K5b | `llama.cpp-rs5a` | Bind K, V and QSA views to the same approved generation | K5 | mechanical |
-| K6 | `llama.cpp-ov7m` | Publish a single layer only after byte-safe handback | K5 K5b | hardest |
+| K6 | `llama.cpp-ov7m` | Move all ten layers to the room and back, byte-safe | K5 K5b | hardest |
 | K7 | `llama.cpp-mcgv` | Exercise context growth, state roundtrips and static fallback | K6 | mechanical |
 | R1 | `llama.cpp-lfvo` | Check router placement and exact Qwen4 top-eight decisions | A1 | mechanical |
 | R2 | `llama.cpp-0kjv` | Prove a resident device route can preserve oneDNN groups | R1 A2 | bounded |
@@ -178,13 +179,20 @@ The tracker is authoritative. Short issue IDs in prose have the prefix `llama.cp
 - **Acceptance:** Document reader-by-reader addressability including replay. Whole-layer bounded device mirror first; retain full eager host backing. Only immutable independently bounded regions may change ownership. Preflight all next writes before binding. Reject if copies, aliases, new allocations, quiescence or guarantee cannot be proven. Record explicit review decision before any live prototype.
 - **Gate:** `./build/bin/test-kv-runtime-demotion`
 
-#### K5 — Reserve a bounded device mirror without touching host admission
+#### K4b — Design the device room for the whole decode KV
 
-`llama.cpp-0f3w` · Tier: mechanical · Depends on: K4
+`llama.cpp-5n7k` · Tier: hardest · Depends on: K4
+
+Done 2026-12-23: GO with conditions. Section 8 of the design replaces the K4 mirror. Its table 8.9 gives the files, the
+first failing test and the stop rule of K5, K5b, K6 and K7, and wins over the text below where they differ.
+
+#### K5 — Reserve the bounded device room without touching host admission
+
+`llama.cpp-0f3w` · Tier: mechanical · Depends on: K4b
 
 - **Files:** `S/kv-runtime-demotion.cpp:148`; `S/kv-region-registry.hpp:773`; `S/tests/test-kv-region-registry.cpp:1561`; `S/tests/test-kv-runtime-demotion.cpp:3421`.
 - **RED:** Simulate tight budget, same-layer sibling contexts, differing K/V/index pitches, margin exhaustion and refusal mid-reserve.
-- **Acceptance:** Only after K4 approval. Reserve independent cache handles and full staging/rollback headroom under one plan; account dense, scratch, ring and whole expert displacement exactly once. Never sublet a live suffix. Failure leaves original plan, backing and free-byte ledger intact.
+- **Acceptance:** Only after condition 1 of design 8.10 is measured. Reserve independent cache handles and full staging/rollback headroom under one plan; account dense, scratch, ring and whole expert displacement exactly once. Never sublet a live suffix. Failure leaves original plan, backing and free-byte ledger intact.
 - **Gate:** `./build/bin/test-kv-region-registry && ./build/bin/test-kv-runtime-demotion`
 
 #### K5b — Bind K, V and QSA views to the same approved generation
@@ -192,17 +200,17 @@ The tracker is authoritative. Short issue IDs in prose have the prefix `llama.cp
 `llama.cpp-rs5a` · Tier: mechanical · Depends on: K5
 
 - **Files:** `src/llama-kv-cache.cpp:1699,1771`; `src/llama-memory-hybrid-idx.cpp:155`; `src/models/qwen4exp.cpp:1029`; `tests/test-sycl-kv-view-resolution.cpp:116`.
-- **RED:** Cross a mirror limit with nontrivial strides, re-pool after seq_rm and use a stale root. Fail on a mixed-generation write, padded read outside the bound or indexer selected from a different fill.
+- **RED:** Cross the room limit with nontrivial strides, re-pool after seq_rm and use a stale root. Fail on a mixed-generation write, padded read outside the bound or indexer selected from a different fill.
 - **Acceptance:** Implement only the approved K4 binding contract, behind disabled-by-default eligibility. Associate reads, writes, pool and mask with one generation and device. No live publication in this task. Decline incompatible shapes before writes. Verify host-only, device and view aliases plus edited tail.
 - **Gate:** `GGML_SYCL_TEST_KV_VIEW_RUNTIME=1 ./build/bin/test-sycl-kv-view-resolution`
 
-#### K6 — Publish a single layer only after byte-safe handback
+#### K6 — Move all ten layers to the room and back, byte-safe
 
 `llama.cpp-ov7m` · Tier: hardest · Depends on: K5 K5b
 
 - **Files:** `S/ggml-sycl.cpp:128154`; `S/kv-region-registry.hpp:773`; `src/llama-context.cpp:5226`; `tests/test-sycl-replan-hooks.cpp:47`.
 - **RED:** Delay a writer and graph reader; inject failure after a partial copy and before publish. A token or metadata rollback alone cannot prove recovery.
-- **Acceptance:** Opt-in prototype, quiescent boundary only. Chain dirty K/V and index writes to completed readers; prove contents before atomically publishing generation, plan, executor, tables and graph invalidation. Restore bytes and old epoch or abort safely without exposing partial data. No hot-path wait or concurrent alias. Scope: first approved bounded layer, then all independently admitted layers under the same per-context governor; charge migration and invalidate replay before reuse.
+- **Acceptance:** Opt-in prototype, quiescent boundary only. Chain dirty K/V and index writes to completed readers; prove contents before atomically publishing generation, plan, executor, tables and graph invalidation. Restore bytes and old epoch or abort safely without exposing partial data. No hot-path wait or concurrent alias. Scope: all ten layers together (design 8.7); charge migration and invalidate replay before reuse.
 - **Gate:** `GGML_SYCL_TEST_REPLAN_DEVICE=1 ./build/bin/test-sycl-replan-hooks`
 
 #### K7 — Exercise context growth, state roundtrips and static fallback
@@ -210,7 +218,7 @@ The tracker is authoritative. Short issue IDs in prose have the prefix `llama.cp
 `llama.cpp-mcgv` · Tier: mechanical · Depends on: K6
 
 - **Files:** `src/llama-kv-cache.cpp:2681`; `src/llama-context.cpp:6583`; `tests/test-sycl-kv-view-resolution.cpp:795`; `S/tests/test-kv-runtime-demotion.cpp:3421`.
-- **RED:** Force tiny mirror limits, sparse sequence moves/removal, snapshots, refill, jump to full capacity, stale graph, two contexts and teardown in both orders.
+- **RED:** Force tiny room limits, sparse sequence moves/removal, snapshots, refill, jump to full capacity, stale graph, two contexts and teardown in both orders.
 - **Acceptance:** Verify bytes before and after every boundary, sibling isolation and exact release. Decline unsupported operations before mutation. Demonstrate synthetic complete growth through host handback and no per-token full-cache copy. Score only with full-context eligibility unchanged. Include state write/read (2681/2760), sequence edits (683) and indexer/recurrent rollback. Exercise each role in a boundary with a fault after the first copy.
 - **Gate:** `GGML_SYCL_TEST_KV_VIEW_RUNTIME=1 ./build/bin/test-sycl-kv-view-resolution`
 
