@@ -112,17 +112,22 @@ class alloc_registry {
     // first: once the memory is back, another thread can be handed the same address and register it, and a later
     // unregister would remove that live entry. An entry left behind instead hides a later, larger allocation from
     // lookup(), which reads only the closest base at or below an address. A `release` that throws leaves the memory
-    // allocated, so the entry comes back and the exception goes on.
+    // allocated, so the entry comes back. No catch clause: the exception passes through untouched.
     template <typename Release> void release_registered(const void * ptr, Release && release) {
-        const std::optional<alloc_info> entry = take_alloc(ptr);
-        try {
-            release();
-        } catch (...) {
-            if (entry) {
-                register_alloc(ptr, entry->size, entry->device_id, entry->type);
+        struct restore_on_unwind {
+            alloc_registry &          registry;
+            const void *              ptr;
+            std::optional<alloc_info> entry;
+
+            ~restore_on_unwind() {
+                if (entry) {
+                    registry.register_alloc(ptr, entry->size, entry->device_id, entry->type);
+                }
             }
-            throw;
-        }
+        } guard{ *this, ptr, take_alloc(ptr) };
+
+        release();
+        guard.entry.reset();
     }
 
     // Look up a pointer (may be interior to an allocation) and copy metadata
