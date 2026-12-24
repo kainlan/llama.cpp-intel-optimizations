@@ -44917,16 +44917,19 @@ layout_mode ggml_sycl_adjust_layout_for_tensor(const ggml_tensor * tensor, layou
         // q/k/v/o; tile-aligned dense shapes (Mistral K=4096/14336, gemma4
         // down-proj K=10240, gemma4 q/k/v K=2048) keep COALESCED ahead by
         // 2-9 points, so this net only ever DEMOTES a COALESCED resolution --
-        // it never touches an AOS/SOA result already forced upstream by
-        // GGML_SYCL_Q8_DENSE_AOS=1 or GGML_SYCL_Q8_DENSE_LAYOUT=soa in
-        // layout_policy::get_optimal() (common.hpp), because those already
-        // leave `resolved` != GGML_LAYOUT_COALESCED before this block runs.
+        // it never touches an AOS/SOA result already forced upstream in
+        // layout_policy::get_optimal() (common.hpp).
+        //
+        // llama.cpp-2zsc: ATTENTION/FFN/OUTPUT weights are SOA at every width by
+        // default, so a caller's COALESCED target is demoted for them too unless
+        // GGML_SYCL_Q8_DENSE_LAYOUT=coalesced (q8-dense-layout-rule.hpp).
         if (usage == tensor_usage::EMBEDDING && !ggml_sycl_is_canonical_tied_embedding_name(tensor->name)) {
             resolved = GGML_LAYOUT_AOS;
-        } else if (!ggml_sycl_q8_0_coalesced_tile_aligned(tensor->ne[0])) {
-            // Q8_0 coalesced kernels support padded tail tiles, but a
-            // non-tile-aligned row pays for that padding every token.
-            // Keep the weight on SOA unless its row is naturally tile-aligned.
+        } else if (!ggml_sycl_q8_0_coalesced_kept(usage != tensor_usage::EMBEDDING, ggml_sycl_q8_dense_soa_default(),
+                                                  tensor->ne[0])) {
+            // SOA by default for a dense projection. Where the setting does not
+            // apply, a non-tile-aligned row would pay for the coalesced kernels'
+            // padded tail tile every token.
             resolved = GGML_LAYOUT_SOA;
         }
     }
@@ -64566,9 +64569,8 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
         // choice (pick_kernel_for_layout / k_mul_mat_priority), eligible by
         // default under ggml_sycl_q8_0_onednn_soa_enabled()
         // (GGML_SYCL_Q8_ONEDNN_SOA) for a Q8_0 weight -- the pktr per-weight
-        // layout rule now materializes tile-misaligned dense ATTENTION/FFN
-        // Q8_0 rows SOA at default env, alongside the pre-existing
-        // GGML_SYCL_Q8_DENSE_LAYOUT=soa opt-in.
+        // layout rule materializes dense ATTENTION/FFN/OUTPUT Q8_0 weights SOA
+        // at default env.
         //
         // llama.cpp-pktr: the SOA-plane LOOKUP below (writing q8_0_soa_ptr) does
         // not depend on GGML_SYCL_ONEDNN_WOQ_Q8 -- it must run whenever the
@@ -82047,11 +82049,9 @@ static bool ggml_sycl_onednn_woq_q8_enabled() {
 // (k_mul_mat_priority, the override-check switch, ggml_sycl_select_preferred_kernel,
 // and pick_kernel_for_layout's GGML_LAYOUT_SOA case). Default ON, mirroring
 // ggml_sycl_q8_0_onednn_coalesced_enabled() above -- the pktr per-weight
-// layout rule (ggml_sycl_q8_0_coalesced_tile_aligned, common.hpp) now
-// materializes tile-misaligned dense Q8_0 projections (e.g. gemma4-E4B's
-// K=2560 gate/up/q/k/v/o, 80 blocks/row) SOA at DEFAULT env, and those PP
-// batches need a route to oneDNN GEMM parity with ONEDNN_COALESCED just as
-// much as the nz1k opt-in SOA weights did; MMQ_SOA alone (~3 TFLOPS) would
+// layout rule (q8-dense-layout-rule.hpp) materializes dense Q8_0 projections
+// SOA at DEFAULT env, and those PP batches need a route to oneDNN GEMM parity
+// with ONEDNN_COALESCED; MMQ_SOA alone (~3 TFLOPS) would
 // trade prefill down. Set GGML_SYCL_Q8_ONEDNN_SOA=0 to opt out and keep
 // MMQ_SOA. Distinct from, and does not imply, ggml_sycl_onednn_woq_q8_enabled()
 // -- see that function's comment for how the two combine.

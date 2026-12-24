@@ -766,8 +766,8 @@ int main(int, char ** argv) {
     // A plain setenv() in main() is too late for the selector; see tests/sycl-selector-fallback.hpp.
     sycl_test_selector_fallback(argv, "level_zero:1");
 
-    // Both are read once per process. Without the first, a 1024-column dense weight is stored coalesced in a device
-    // buffer and those cases would not run on SOA; the second prints which arm served each MUL_MAT.
+    // Both are read once per process. The first overrides an inherited =coalesced, which would store a 1024-column
+    // dense weight coalesced in a device buffer; the second prints which arm served each MUL_MAT.
     setenv("GGML_SYCL_Q8_DENSE_LAYOUT", "soa", 1);
     setenv("GGML_SYCL_MUL_MAT_ROUTE_TRACE", "1", 1);
 

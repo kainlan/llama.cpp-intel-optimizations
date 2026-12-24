@@ -244,8 +244,7 @@ static bool test_layout_selection(int device_id, bool xmx_supported) {
     tensor_usage usage = infer_tensor_usage("attn_q.weight");
     ok &= expect_usage("infer_tensor_usage(attn_q.weight)", usage, tensor_usage::ATTENTION_WEIGHT);
     ok &= expect_layout("layout_policy(attn_q, Q8_0)",
-                        layout_policy::get_with_override(GGML_TYPE_Q8_0, usage, device_id),
-                        GGML_LAYOUT_COALESCED);
+                        layout_policy::get_with_override(GGML_TYPE_Q8_0, usage, device_id), GGML_LAYOUT_SOA);
 
     usage = infer_tensor_usage("ffn_gate_exps.weight");
     ok &= expect_usage("infer_tensor_usage(ffn_gate_exps.weight)", usage, tensor_usage::MOE_EXPERT_WEIGHT);

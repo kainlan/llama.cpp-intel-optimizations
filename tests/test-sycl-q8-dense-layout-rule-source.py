@@ -44,6 +44,9 @@ rule_header = RULE_HEADER.read_text()
 common = COMMON.read_text()
 
 PREDICATE = "ggml_sycl_q8_0_coalesced_tile_aligned"
+KEPT = "ggml_sycl_q8_0_coalesced_kept"
+SOA_DEFAULT = "ggml_sycl_q8_dense_soa_default"
+GET_OPTIMAL_SIG = "static layout_mode get_optimal("
 ADJUST_SIG = "layout_mode ggml_sycl_adjust_layout_for_tensor(const ggml_tensor * tensor, layout_mode target, int device) {"
 PLANNER_TENSOR_INFO_SIG = "static ggml_layout_mode planner_default_device_layout(const placement_tensor_info & tensor,"
 PLANNER_ENTRY_SIG = "static ggml_layout_mode planner_default_device_layout(const placement_entry & entry, int device_id) {"
@@ -211,7 +214,8 @@ def test_common_hpp_guards_the_local_copies_with_static_asserts():
 
 def test_adjust_layout_for_tensor_calls_the_predicate_for_the_dense_usage_set():
     body = function_body(backend, ADJUST_SIG)
-    assert f"{PREDICATE}(tensor->ne[0])" in body, "ggml_sycl_adjust_layout_for_tensor must call the shared predicate"
+    call = f"{KEPT}(usage != tensor_usage::EMBEDDING, {SOA_DEFAULT}(), tensor->ne[0])"
+    assert ws_in(body, call), "ggml_sycl_adjust_layout_for_tensor must ask the shared rule, with the setting"
     # The dense-usage branch (llama.cpp-os8k, extended by llama.cpp-pktr) must
     # cover all four usages the predicate now applies to.
     usage_idx = ws_find(
@@ -220,8 +224,7 @@ def test_adjust_layout_for_tensor_calls_the_predicate_for_the_dense_usage_set():
         "usage == tensor_usage::ATTENTION_WEIGHT || usage == tensor_usage::FFN_WEIGHT)",
     )
     assert usage_idx > 0, "the dense-usage branch must cover EMBEDDING, OUTPUT_WEIGHT, ATTENTION_WEIGHT, FFN_WEIGHT"
-    predicate_idx = body.find(f"{PREDICATE}(tensor->ne[0])")
-    assert usage_idx < predicate_idx, "the predicate call must be inside the widened dense-usage branch"
+    assert usage_idx < ws_find(body, call), "the rule call must be inside the dense-usage branch"
     # No hand-rolled re-derivation of the arithmetic alongside the call, in
     # the `% <const> <cmp> 0` family of spellings -- spec review finding 6
     # (round 1): the original form of this check matched only the
@@ -237,6 +240,15 @@ def test_adjust_layout_for_tensor_calls_the_predicate_for_the_dense_usage_set():
     assert not RE_DERIVATION_RE.search(
         body[usage_idx:]
     ), "ggml_sycl_adjust_layout_for_tensor must not re-derive the tile-alignment arithmetic inline next to calling the shared predicate"
+
+
+def test_get_optimal_takes_the_dense_setting_from_the_rule_header():
+    # The planner starts from get_optimal, so this is its source of the setting too.
+    body = function_body(common, GET_OPTIMAL_SIG)
+    assert ws_in(body, f"q8_dense_soa = {SOA_DEFAULT}();"), "get_optimal must take the setting from the rule header"
+    assert "GGML_SYCL_Q8_DENSE_LAYOUT\")" not in common, "common.hpp must not read the variable itself"
+    assert ws_count(rule_header, 'std::getenv("GGML_SYCL_Q8_DENSE_LAYOUT")') == 1, "one reader of the variable"
+    assert ws_in(rule_header, 'std::strcmp(env, "coalesced") != 0'), 'only "coalesced" opts out of SOA'
 
 
 def test_planner_default_device_layout_calls_the_predicate_in_both_overloads():

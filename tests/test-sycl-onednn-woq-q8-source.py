@@ -320,23 +320,20 @@ def test_soa_selection_refuses_an_op_the_f16_branch_does_not_take():
     assert ws_in(body, "return false; #endif"), "without GGML_SYCL_F16 no branch reads the plane"
 
 
-def test_layout_env_defaults_coalesced_and_only_touches_dense_projections():
-    assert 'std::getenv("GGML_SYCL_Q8_DENSE_LAYOUT")' in common, "common.hpp must read GGML_SYCL_Q8_DENSE_LAYOUT"
-    assert (
-        'q8_dense_soa_cached = (env && std::strcmp(env, "soa") == 0) ? 1 : 0;' in common
-    ), 'GGML_SYCL_Q8_DENSE_LAYOUT must default to coalesced (only "soa" selects SOA)'
+def test_layout_env_defaults_soa_and_only_touches_dense_projections():
+    assert ws_in(common, "q8_dense_soa = ggml_sycl_q8_dense_soa_default();"), "common.hpp must ask the rule header"
     # Whitespace-flexible: the original exact-string form (with a literal
     # newline and hardcoded indentation) false-failed on a pure reindent of
     # this block in common.hpp (spec review nit 3, round 4).
     soa_returns = len(
-        list(ws_pattern("if (qtype == GGML_TYPE_Q8_0 && q8_dense_soa_cached) { return GGML_LAYOUT_SOA;").finditer(common))
+        list(ws_pattern("if (qtype == GGML_TYPE_Q8_0 && q8_dense_soa) { return GGML_LAYOUT_SOA;").finditer(common))
     )
     assert soa_returns == 2, f"expected the SOA return in the ATTENTION/FFN and OUTPUT blocks (2), found {soa_returns}"
     get_optimal = function_body(common, GET_OPTIMAL_SIG)
     emb_idx = get_optimal.find("if (usage == tensor_usage::EMBEDDING) {")
     assert emb_idx > 0, "get_optimal EMBEDDING block not found"
     emb_block = get_optimal[emb_idx : matching_brace(get_optimal, get_optimal.find("{", emb_idx)) + 1]
-    assert "q8_dense_soa_cached" not in emb_block, "GGML_SYCL_Q8_DENSE_LAYOUT must not touch EMBEDDING (nz1k scope)"
+    assert "q8_dense_soa" not in emb_block, "GGML_SYCL_Q8_DENSE_LAYOUT must not touch EMBEDDING (nz1k scope)"
 
 
 def test_every_onednn_soa_selection_site_consults_the_env_gate():

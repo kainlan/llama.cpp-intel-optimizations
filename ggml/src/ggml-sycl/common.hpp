@@ -2117,7 +2117,8 @@ struct layout_policy {
             return GGML_LAYOUT_AOS;
         }
 
-        // Attention/FFN weights: COALESCED for best TG performance (tile-based warp-aligned access).
+        // Attention/FFN weights: COALESCED for best TG performance (tile-based warp-aligned access),
+        // except Q8_0, whose default is SOA (q8-dense-layout-rule.hpp).
         // Types that don't support coalesced fall through to the default path below (SOA when the type has
         // an AOS->SOA reorder, AOS otherwise).
         //
@@ -2157,22 +2158,13 @@ struct layout_policy {
             const char * env    = std::getenv("GGML_SYCL_Q8_DENSE_AOS");
             q8_dense_aos_cached = (env && std::atoi(env) != 0) ? 1 : 0;  // Default OFF (TG regression)
         }
-        // llama.cpp-nz1k (prefill L2b phase 1): GGML_SYCL_Q8_DENSE_LAYOUT=soa
-        // materializes Q8_0 dense projections (ATTENTION/FFN/OUTPUT) SOA instead
-        // of COALESCED so the oneDNN WoQ-int8 PP arm (ggml-sycl.cpp ONEDNN_SOA,
-        // on unless GGML_SYCL_ONEDNN_WOQ_Q8=0) can consume the
-        // stored int8 qs plane directly. One layout serves every consumer
-        // (ruling 5): TG runs the existing DMMV/MMVQ q8_0_soa kernels. Default
-        // "coalesced" = the current behaviour, and the default is NOT flipped in
-        // this campaign (nz1k ruling c-c4jp) -- that decision is recorded on the
-        // task with the A/B numbers. Any value other than "soa" means coalesced.
-        // Precedence: GGML_SYCL_Q8_DENSE_AOS=1 is checked first in every block
-        // below and wins over this variable.
-        static int q8_dense_soa_cached = -1;
-        if (q8_dense_soa_cached < 0) {
-            const char * env    = std::getenv("GGML_SYCL_Q8_DENSE_LAYOUT");
-            q8_dense_soa_cached = (env && std::strcmp(env, "soa") == 0) ? 1 : 0;  // Default coalesced
-        }
+        // Q8_0 dense projections (ATTENTION/FFN/OUTPUT) are SOA at every row width
+        // unless GGML_SYCL_Q8_DENSE_LAYOUT=coalesced (q8-dense-layout-rule.hpp): the
+        // oneDNN WoQ-int8 PP arm reads the stored int8 plane, and TG runs the
+        // DMMV/MMVQ q8_0_soa kernels, so one layout serves both. This function has
+        // no row width; the opt-out's demotion of a misaligned row happens in the
+        // callers. GGML_SYCL_Q8_DENSE_AOS=1 is checked first and wins.
+        const bool q8_dense_soa = ggml_sycl_q8_dense_soa_default();
         if (usage == tensor_usage::ATTENTION_WEIGHT || usage == tensor_usage::FFN_WEIGHT) {
             if (skip_onednn_q4_0_cached && qtype == GGML_TYPE_Q4_0) {
                 return GGML_LAYOUT_SOA;
@@ -2180,7 +2172,7 @@ struct layout_policy {
             if (qtype == GGML_TYPE_Q8_0 && q8_dense_aos_cached) {
                 return GGML_LAYOUT_AOS;
             }
-            if (qtype == GGML_TYPE_Q8_0 && q8_dense_soa_cached) {
+            if (qtype == GGML_TYPE_Q8_0 && q8_dense_soa) {
                 return GGML_LAYOUT_SOA;
             }
             if (is_coalesced_supported(qtype)) {
@@ -2194,7 +2186,7 @@ struct layout_policy {
             if (qtype == GGML_TYPE_Q8_0 && q8_dense_aos_cached) {
                 return GGML_LAYOUT_AOS;
             }
-            if (qtype == GGML_TYPE_Q8_0 && q8_dense_soa_cached) {
+            if (qtype == GGML_TYPE_Q8_0 && q8_dense_soa) {
                 return GGML_LAYOUT_SOA;
             }
             if (qtype == GGML_TYPE_Q8_0 && is_coalesced_supported(qtype)) {

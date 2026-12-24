@@ -6386,11 +6386,10 @@ static bool run_tied_embedding_output_layout_test() {
         return false;
     }
 
-    // Regression guard: OUTPUT_WEIGHT's own (pre-existing, untouched) branch
-    // must still resolve identically -- a non-tied model's separate
-    // "output.weight" tensor must not regress.
-    if (layout_policy::get_optimal(GGML_TYPE_Q8_0, tensor_usage::OUTPUT_WEIGHT) != GGML_LAYOUT_COALESCED) {
-        printf("FAIL: Q8_0 OUTPUT_WEIGHT must remain COALESCED (unrelated branch, must not regress)\n");
+    // A non-tied model's separate "output.weight" is a dense projection: SOA by
+    // default (llama.cpp-2zsc; GGML_SYCL_Q8_DENSE_LAYOUT=coalesced opts out).
+    if (layout_policy::get_optimal(GGML_TYPE_Q8_0, tensor_usage::OUTPUT_WEIGHT) != GGML_LAYOUT_SOA) {
+        printf("FAIL: Q8_0 OUTPUT_WEIGHT must resolve SOA at the default setting\n");
         return false;
     }
 
@@ -6470,15 +6469,14 @@ static bool run_tied_embedding_output_layout_test() {
         }
     }
 
-    printf("PASS: tied-embedding Q8_0 output head now reaches COALESCED, scope and non-quantized paths unchanged\n");
+    printf("PASS: tied-embedding Q8_0 output head is not forced to AOS, scope and non-quantized paths unchanged\n");
     return true;
 }
 
-// llama.cpp-pktr: the os8k tile-alignment net (EMBEDDING/OUTPUT_WEIGHT only)
-// extended to dense ATTENTION_WEIGHT/FFN_WEIGHT Q8_0 projections. A
-// tile-misaligned row (gemma4-E4B's K=2560 gate/up/q/k/v/o -- 80 blocks/row,
-// not a multiple of the 32-block coalesced tile) must resolve SOA; a
-// tile-aligned row (Mistral's K=4096/14336) must stay COALESCED.
+// llama.cpp-pktr, llama.cpp-2zsc: dense ATTENTION_WEIGHT/FFN_WEIGHT/OUTPUT_WEIGHT
+// Q8_0 projections resolve SOA at the default setting whether the row is
+// tile-misaligned (gemma4-E4B's K=2560, 80 blocks/row) or tile-aligned
+// (Mistral's K=4096/14336). An EMBEDDING keeps the tile rule.
 // device=-1 is safe here: the Q8_0 dense-usage branch this test exercises
 // never reads ggml_sycl_info().devices[device] (only the MXFP4/XMX branches
 // above it do, and this test never resolves to those), the same property
@@ -6530,14 +6528,14 @@ static bool run_dense_attention_ffn_layout_test() {
     }
 
     // Mistral 7B attn/ffn (K=4096, 128 blocks/row) and ffn (K=14336, 448
-    // blocks/row): both exact multiples of 32 -- must stay COALESCED.
+    // blocks/row): both exact multiples of 32 -- SOA by default too.
     {
         ggml_tensor       attn_q = make_dense_weight("blk.0.attn_q.weight", 4096, 4096);
         const layout_mode attn_q_layout =
             ggml_sycl_adjust_layout_for_tensor(&attn_q, GGML_LAYOUT_COALESCED, /*device=*/-1);
-        if (attn_q_layout != GGML_LAYOUT_COALESCED) {
+        if (attn_q_layout != GGML_LAYOUT_SOA) {
             printf(
-                "FAIL: Q8_0 ATTENTION_WEIGHT with ne00=4096 (128 blocks/row, tile-aligned) must stay COALESCED, "
+                "FAIL: Q8_0 ATTENTION_WEIGHT with ne00=4096 (128 blocks/row, tile-aligned) must resolve SOA, "
                 "got %d\n",
                 (int) attn_q_layout);
             return false;
@@ -6546,9 +6544,9 @@ static bool run_dense_attention_ffn_layout_test() {
         ggml_tensor       ffn_down = make_dense_weight("blk.0.ffn_down.weight", 14336, 4096);
         const layout_mode ffn_down_layout =
             ggml_sycl_adjust_layout_for_tensor(&ffn_down, GGML_LAYOUT_COALESCED, /*device=*/-1);
-        if (ffn_down_layout != GGML_LAYOUT_COALESCED) {
+        if (ffn_down_layout != GGML_LAYOUT_SOA) {
             printf(
-                "FAIL: Q8_0 FFN_WEIGHT with ne00=14336 (448 blocks/row, tile-aligned) must stay COALESCED, "
+                "FAIL: Q8_0 FFN_WEIGHT with ne00=14336 (448 blocks/row, tile-aligned) must resolve SOA, "
                 "got %d\n",
                 (int) ffn_down_layout);
             return false;
@@ -6604,9 +6602,7 @@ static bool run_dense_attention_ffn_layout_test() {
     // simply wrong -- caught only now because the ctest binary was rebuilt
     // and actually run (round 10 build), not because anything changed.
 
-    // Regression guard: EMBEDDING/OUTPUT_WEIGHT behaviour from
-    // run_tied_embedding_output_layout_test() above must be unaffected by
-    // widening the usage set this branch checks.
+    // The setting covers OUTPUT_WEIGHT and leaves EMBEDDING on the tile rule.
     {
         ggml_tensor       vocab_embd = make_dense_weight("token_embd.weight", 2560, 262144);
         const layout_mode vocab_layout =
@@ -6620,16 +6616,24 @@ static bool run_dense_attention_ffn_layout_test() {
         ggml_tensor       output_w = make_dense_weight("output.weight", 4096, 32000);
         const layout_mode output_layout =
             ggml_sycl_adjust_layout_for_tensor(&output_w, GGML_LAYOUT_COALESCED, /*device=*/-1);
-        if (output_layout != GGML_LAYOUT_COALESCED) {
-            printf("FAIL: OUTPUT_WEIGHT with ne00=4096 (tile-aligned) must stay COALESCED, got %d\n",
-                   (int) output_layout);
+        if (output_layout != GGML_LAYOUT_SOA) {
+            printf("FAIL: OUTPUT_WEIGHT with ne00=4096 (tile-aligned) must resolve SOA, got %d\n", (int) output_layout);
+            return false;
+        }
+
+        ggml_tensor       aligned_embd = make_dense_weight("token_embd.weight", 4096, 32000);
+        const layout_mode aligned_embd_layout =
+            ggml_sycl_adjust_layout_for_tensor(&aligned_embd, GGML_LAYOUT_COALESCED, /*device=*/-1);
+        if (aligned_embd_layout != GGML_LAYOUT_COALESCED) {
+            printf("FAIL: tied token_embd.weight with ne00=4096 (tile-aligned) must stay COALESCED, got %d\n",
+                   (int) aligned_embd_layout);
             return false;
         }
     }
 
     printf(
-        "PASS: dense Q8_0 ATTENTION_WEIGHT/FFN_WEIGHT tile-alignment rule (SOA when misaligned, COALESCED when "
-        "aligned), EMBEDDING/OUTPUT_WEIGHT unchanged\n");
+        "PASS: dense Q8_0 ATTENTION/FFN/OUTPUT weights resolve SOA at every width, EMBEDDING keeps the tile "
+        "rule\n");
     return true;
 }
 
