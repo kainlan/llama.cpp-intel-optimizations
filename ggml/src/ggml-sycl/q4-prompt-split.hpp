@@ -1,9 +1,21 @@
 #pragma once
 
-// Reduction cuts of the Q4_K prompt projections (q4-prompt.cpp). Host-includable: no SYCL, no ggml.
-// The cuts reproduce, in bits, the reduction tree oneDNN's deterministic matmul uses for the Glimmer shapes
-// on the B70 (G31). They are a model of those descriptors, not a general rule; see docs/plans/
-// 2026-12-19-muse-glimmer-sycl.md, sections 36 and 54.
+// Reduction cuts of the Q4_K prompt projections (q4-prompt.cpp), and the row counts the path takes.
+// Host-includable: no SYCL, no ggml. The cuts reproduce, in bits, the reduction tree oneDNN's deterministic
+// matmul uses for the Glimmer shapes on the B70 (G31). They are a model of those descriptors, not a general
+// rule; see docs/plans/2026-12-19-muse-glimmer-sycl.md, sections 36 and 54.
+#include <cstdint>
+
+// Rows of one prompt micro-batch the path takes: the fused norm, the projections and the FFN. The kernels' launch
+// shapes and the scratch plan are sized for the maximum. Below the floor the ordinary path runs: a smaller batch
+// buys little here, and the oneDNN route that path takes starts at its own floor
+// (GGML_SYCL_ONEDNN_PP_MIN_BATCH, 16).
+constexpr int q4_prompt_rows_max   = 512;
+constexpr int q4_prompt_rows_floor = 64;
+
+constexpr bool q4_prompt_rows_ok(int64_t rows) {
+    return rows >= q4_prompt_rows_floor && rows <= q4_prompt_rows_max;
+}
 
 // K and V have a different reduction tree. Intersect one K832 leaf with the four K256 weight panels it
 // touches. Inner offsets count K16s.
@@ -21,16 +33,19 @@ struct q4_prompt_kv_leaf {
     constexpr int end(int ib) const { return ib + 1 == limit ? (finish - 256 * ib) / 16 : 16; }
 };
 
-// Stream-K reverse walk in K32 units for the B70 descriptors of the 512-row shapes. The extra unit models the
-// boundary between tiles. Returns the K at which the tile at (row, col) meets its second segment, or K for a
-// single linear reduction. 32 tiles of 128 columns (the 4096-wide projections) never cut.
-constexpr int q4_prompt_split(int K, int N, int row, int col) {
-    const int tiles = N / 128, length = K / 32 + 1;
-    if (tiles == 32) {
+// Stream-K reverse walk in K32 units for the B70 descriptors of the 256 x 256 tiles: two row tiles above 256 rows,
+// one at or below. The extra unit models the boundary between tiles. Returns the K at which the tile at (row, col)
+// meets its second segment, or K for a single linear reduction. 32 tiles or fewer never cut (at 512 rows, the
+// 4096-wide projections). The row dependence is fitted on 512 rows; other row counts are checked against oneDNN by
+// the device test only (test-sycl-q4-prompt-device).
+constexpr int q4_prompt_split(int K, int N, int row, int col, int rows = q4_prompt_rows_max) {
+    const int row_tiles = rows > 256 ? 2 : 1;
+    const int tiles = row_tiles == 2 ? N / 128 : N / 256, length = K / 32 + 1;
+    if (tiles <= 32) {
         return K;
     }
     const int tail = 32 + (tiles % 32), span = (tail * length + 31) / 32;
-    const int reverse = tiles - 1 - (col / 256 * 2 + row / 256);
+    const int reverse = tiles - 1 - (col / 256 * row_tiles + row / 256);
     const int wave    = (reverse * length + span - 1) / span;
     const int offset  = wave * span - reverse * length;
     return wave > 0 && wave < 32 && offset > 0 && offset < length - 1 ? K - 32 * offset : K;

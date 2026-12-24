@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 static void check_condition(bool ok, const char * what) {
     if (!ok) {
@@ -83,7 +84,48 @@ static void check_kv() {
     puts("K/V: 8 contiguous K832 leaves, reverse fold differs");
 }
 
+// The rows the path takes, and what the cut model says away from 512 rows. The bits for those row counts are the
+// device test's to prove: nothing here was observed from oneDNN.
+static void check_rows() {
+    static_assert(q4_prompt_rows_floor == 64 && q4_prompt_rows_max == 512);
+    check_condition(!q4_prompt_rows_ok(q4_prompt_rows_floor - 1), "below the floor is refused");
+    check_condition(q4_prompt_rows_ok(q4_prompt_rows_floor), "the floor is taken");
+    check_condition(q4_prompt_rows_ok(100) && q4_prompt_rows_ok(511), "a non-multiple of 32 is taken");
+    check_condition(q4_prompt_rows_ok(q4_prompt_rows_max), "the maximum is taken");
+    check_condition(!q4_prompt_rows_ok(q4_prompt_rows_max + 1), "above the maximum is refused");
+    check_condition(!q4_prompt_rows_ok(0) && !q4_prompt_rows_ok(-1), "no rows");
+
+    // Above 256 rows there are two row tiles, as at 512, so the map is the 512-row one.
+    for (int rows : { 257, 448, 511 }) {
+        for (int row = 0; row < rows; row += 32) {
+            for (int col = 0; col < 19968; col += 256) {
+                check_condition(q4_prompt_split(6656, 19968, row, col, rows) == q4_prompt_split(6656, 19968, row, col),
+                                "above 256 rows cuts as at 512");
+            }
+        }
+    }
+    // At or below 256 rows there is one row tile: 26 and 16 tiles never cut, and the 78 of gate and up do.
+    for (int rows : { q4_prompt_rows_floor, 100, 256 }) {
+        int cuts = 0;
+        for (int row = 0; row < rows; row += 32) {
+            for (int col = 0; col < 19968; col += 256) {
+                const int c = q4_prompt_split(6656, 19968, row, col, rows);
+                check_condition(c > 0 && c <= 6656 && c % 32 == 0, "cut is a K32 multiple inside K");
+                check_condition(c == q4_prompt_split(6656, 19968, 0, col, rows), "one row tile, one cut per column");
+                cuts += c < 6656;
+            }
+        }
+        check_condition(cuts > 0, "gate and up still cut");
+        for (int col = 0; col < 6656; col += 64) {
+            check_condition(q4_prompt_split(19968, 6656, 0, col, rows) == 19968, "down is linear at one row tile");
+            check_condition(q4_prompt_split(4096, 6656, 0, col, rows) == 4096, "O is linear at one row tile");
+        }
+    }
+    puts("rows: floor 64, maximum 512");
+}
+
 int main() {
+    check_rows();
     check_kv();
     check<6656, 19968>(cuts6656);
     check<19968, 6656>(cuts19968);
