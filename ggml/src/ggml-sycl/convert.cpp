@@ -1448,11 +1448,11 @@ void dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(const void *    src,
                                                   int             matrix) {
     dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
     GGML_ASSERT(matrix_rows > 0 && total_rows % matrix_rows == 0);
-    GGML_ASSERT(matrix < total_rows / matrix_rows);
+    GGML_ASSERT(matrix >= -1 && matrix < total_rows / matrix_rows);
 
     sycl::event ev;
-    if (ggml_sycl_q8_0_soa_fp16_sg4_eligible(blocks_per_row, total_rows, reinterpret_cast<uintptr_t>(src),
-                                             reinterpret_cast<uintptr_t>(dst))) {
+    if (ggml_sycl_q8_0_soa_fp16_sg4_eligible(blocks_per_row, matrix < 0 ? total_rows : matrix_rows, total_rows,
+                                             reinterpret_cast<uintptr_t>(src), reinterpret_cast<uintptr_t>(dst))) {
         ev = dequantize_q8_0_soa_kbn_to_fp16_sg4(src, dst, blocks_per_row, total_rows, matrix_rows, stream, matrix);
     } else {
         const int     total_blocks = total_rows * blocks_per_row;

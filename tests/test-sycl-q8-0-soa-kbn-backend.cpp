@@ -779,8 +779,8 @@ int main(int, char ** argv) {
     const char * woq = std::getenv("GGML_SYCL_ONEDNN_WOQ_Q8");
     std::printf("GGML_SYCL_ONEDNN_WOQ_Q8=%s (read once per process)\n", woq ? woq : "(unset)");
 
-    // Row and block counts are odd or prime on purpose: no row count is a multiple of 4 or 8, and the
-    // tile-aligned shape (32 blocks) is the only one with an even block count.
+    // Row and block counts are odd or prime on purpose, so that a swapped index cannot cancel out. The exceptions
+    // are the tile-aligned shape (32 blocks) and the 256-column shapes, which are there for the sg4 converter.
     run_readback_case(backend, "2d k=160 rows=13", 160, 13, 1);
     run_readback_case(backend, "2d k=1024 rows=45", 1024, 45, 1);
     run_readback_case(backend, "3d k=96 rows=11 matrices=5", 96, 11, 5);
@@ -801,6 +801,10 @@ int main(int, char ** argv) {
         run_mul_mat_case(backend, route, 224, 37, 24, GGML_PREC_F32);
 
         run_mul_mat_3d_case(backend, route, 224, 37, 3, 24);
+        // 8 blocks per row reach the sg4 converter per matrix when one matrix has a multiple of 4 rows. With 37 rows
+        // and 4 matrices only the whole plane does, and one matrix takes the scalar kernel.
+        run_mul_mat_3d_case(backend, route, 256, 36, 3, 24);
+        run_mul_mat_3d_case(backend, route, 256, 37, 4, 24);
 
         run_get_rows_case(backend, route, 224, 37);
         run_get_rows_case(backend, route, 1024, 45);

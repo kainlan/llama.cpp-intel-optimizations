@@ -236,7 +236,7 @@ void dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(const void *    src,
                                                   int             matrix    = -1);
 
 // llama.cpp-hz8c: the sg4 kernel of the converter above, submitted alone. The caller guarantees the geometry
-// ggml_sycl_q8_0_soa_fp16_sg4_eligible(blocks_per_row, total_rows, src, dst) checks (q8-soa-fp16-sg4.hpp); the
+// ggml_sycl_q8_0_soa_fp16_sg4_eligible() checks for the rows it launches (q8-soa-fp16-sg4.hpp); the
 // production converter dispatches to it, and the device test calls it directly. Records nothing.
 sycl::event dequantize_q8_0_soa_kbn_to_fp16_sg4(const void *    src,
                                                 sycl::half *    dst,

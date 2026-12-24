@@ -18,7 +18,7 @@ static int g_failed = 0;
     } while (0)
 
 static bool eligible(int64_t bpr, int64_t nrows, uintptr_t src, uintptr_t dst) {
-    return ggml_sycl_q8_0_soa_fp16_sg4_eligible(bpr, nrows, src, dst);
+    return ggml_sycl_q8_0_soa_fp16_sg4_eligible(bpr, nrows, nrows, src, dst);
 }
 
 int main() {
@@ -69,6 +69,15 @@ int main() {
     CHECK(!eligible(4, 131072, 256, 512));
     CHECK(eligible(8, 131072, 256, 512));
     CHECK(!eligible(12, 131072, 256, 512));  // 12 * 131072 is a group multiple but 12 is not a multiple of 8
+
+    // One matrix of a plane: the rows of that matrix, not of the plane, must make complete groups.
+    CHECK(eligible(8, 4 * 37, 256, 512));  // 1184 blocks, a multiple of 32, when the whole plane is launched
+    CHECK(!ggml_sycl_q8_0_soa_fp16_sg4_eligible(8, 37, 4 * 37, 256, 512));   // 296 blocks per matrix
+    CHECK(ggml_sycl_q8_0_soa_fp16_sg4_eligible(8, 36, 3 * 36, 256, 512));
+    CHECK(ggml_sycl_q8_0_soa_fp16_sg4_eligible(8, 4, 3 * 4 + 1, 256, 512));  // the plane need not be a group multiple
+    CHECK(!ggml_sycl_q8_0_soa_fp16_sg4_eligible(8, 36, 35, 256, 512));       // more rows than the plane has
+    CHECK(!ggml_sycl_q8_0_soa_fp16_sg4_eligible(8, 4, static_cast<int64_t>(k_q8_soa_fp16_sg4_max_blocks / 8) + 4, 256,
+                                                512));  // one small matrix of a plane past the block limit
 
     // Upper bound: the launch is nb * 8 lanes and must fit in 31 bits; a product that overflows int still rejects.
     constexpr size_t max_nb = k_q8_soa_fp16_sg4_max_blocks;

@@ -256,7 +256,8 @@ void run_case(sycl::queue & q, const shape & c, uint32_t seed) {
     auto *         src = b.src + guard + c.in_shift;
     auto *         dst = b.dst + (guard + c.out_shift) / 2;
 
-    const bool fast = ggml_sycl_q8_0_soa_fp16_sg4_eligible(g.bpr, g.total_rows(), uintptr_t(src), uintptr_t(dst));
+    const bool fast =
+        ggml_sycl_q8_0_soa_fp16_sg4_eligible(g.bpr, g.total_rows(), g.total_rows(), uintptr_t(src), uintptr_t(dst));
     ++g_checks;
     if (fast != c.fast) {
         std::fprintf(stderr, "FAIL %s: eligibility %d, expected %d\n", c.name, fast, c.fast);
