@@ -377,7 +377,7 @@ static void dsv4_state_write_k_cache(
 
     for (uint32_t il : layer_ids) {
         io.write(&il, sizeof(il));
-        dsv4_state_write_tensor_streams(io, kv->get_k_storage(il), kv_size, n_rows, s0, ns);
+        dsv4_state_write_tensor_streams(io, kv->get_k_storage(il, LLAMA_KV_INTENT_HOST_BYTES), kv_size, n_rows, s0, ns);
     }
 }
 
@@ -428,7 +428,8 @@ static void dsv4_state_read_k_cache(
             throw std::runtime_error("DSV4 K-cache layer id mismatch");
         }
 
-        dsv4_state_read_tensor_streams(io, kv->get_k_storage(il), kv_size, n_rows_ref, s0, ns);
+        ggml_tensor * k = kv->get_k_storage(il, LLAMA_KV_INTENT_HOST_BYTES);
+        dsv4_state_read_tensor_streams(io, k, kv_size, n_rows_ref, s0, ns);
     }
 }
 
@@ -1895,8 +1896,8 @@ void llama_kv_cache_dsv4::refill_comp_mirrors() {
                 continue;
             }
 
-            ggml_tensor * t_src = kv->get_k_storage(src);
-            ggml_tensor * t_dst = kv->get_k_storage(il);
+            ggml_tensor * t_src = kv->get_k_storage(src, LLAMA_KV_INTENT_HOST_BYTES);
+            ggml_tensor * t_dst = kv->get_k_storage(il, LLAMA_KV_INTENT_HOST_BYTES);
             GGML_ASSERT(t_src->type == t_dst->type && ggml_are_same_shape(t_src, t_dst));
 
             ggml_backend_tensor_copy(t_src, t_dst);
@@ -1918,7 +1919,7 @@ void llama_kv_cache_dsv4::clear_compressed(llama_seq_id seq_id, bool data) {
             if (data) {
                 //TODO: do not clear the kv-cache during `seq_rm`, ref: https://github.com/ggml-org/llama.cpp/pull/26490#discussion_r3798143663
                 for (uint32_t il : kv->get_layer_ids()) {
-                    dsv4_clear_tensor_stream(kv->get_k_storage(il), (uint32_t) seq_id);
+                    dsv4_clear_tensor_stream(kv->get_k_storage(il, LLAMA_KV_INTENT_HOST_BYTES), (uint32_t) seq_id);
                 }
             }
         };

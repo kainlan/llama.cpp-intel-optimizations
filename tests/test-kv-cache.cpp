@@ -129,7 +129,7 @@ int main() {
                 GGML_ASSERT(source.get_v_scale(2) == (type_v == GGML_TYPE_F8_E4M3 ? target->layers[2].v_cache_s : nullptr));
                 GGML_ASSERT(source.get_k_scale(0) == source.get_k_scale(2));
                 GGML_ASSERT(source.get_v_scale(0) == source.get_v_scale(2));
-                GGML_ASSERT(shared.get_k_storage(0) == source.get_k_storage(2));
+                GGML_ASSERT(shared.get_k_storage(0, LLAMA_KV_INTENT_HOST_BYTES) == source.get_k_storage(2, LLAMA_KV_INTENT_HOST_BYTES));
                 GGML_ASSERT(shared.get_k_scale(0) == source.get_k_scale(2));
                 GGML_ASSERT(shared.get_v_scale(0) == source.get_v_scale(2));
                 GGML_ASSERT(shared.get_k_scale(1) == nullptr);

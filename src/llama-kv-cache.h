@@ -5,6 +5,9 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <functional>
+#include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -101,6 +104,87 @@ bool llama_kv_cache_type_writable(ggml_backend_dev_t dev, ggml_backend_buffer_ty
 //
 // llama_kv_cache
 //
+
+class llama_kv_cache;
+
+// Which tensors the KV of a graph are.
+enum llama_kv_form {
+    LLAMA_KV_FORM_HOST,  // the cache's own
+    LLAMA_KV_FORM_ROOM,  // their copies in the room
+};
+
+// What a caller wants a layer's K or V for.
+enum llama_kv_intent {
+    LLAMA_KV_INTENT_HOST_BYTES,  // to read or write the bytes: the cells the room has newer are copied back first
+    LLAMA_KV_INTENT_GRAPH,       // the tensor of the current form, for a graph; copies nothing
+};
+
+// A second set of K and V tensors, with fewer cells, for the layers of one memory whose KV is in host memory. A
+// one-token decode step can run on it (LLAMA_KV_FORM_ROOM). Each side records the cells it wrote that the other one
+// does not have, and is brought up to date before it is used. llama_kv_cache reaches its K and V only through an
+// accessor that takes the room's cells back first.
+class llama_kv_room {
+public:
+    // copies size bytes at offset of src to the same offset of dst; false if it could not
+    using copy_t = std::function<bool(const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size)>;
+
+    // Copies of the host K and V of `caches`, one buffer of buft per model layer, n_cells cells each. All layers or
+    // none: null if no layer has host KV, a cache cannot have a room, or a buffer is refused.
+    static std::unique_ptr<llama_kv_room> create(
+            ggml_backend_buffer_type_t buft, uint32_t n_cells, const std::vector<llama_kv_cache *> & caches);
+
+    ~llama_kv_room();
+
+    uint32_t      get_n_cells() const { return n_cells; }
+    llama_kv_form get_form()    const { return form; }
+    void          set_form(llama_kv_form value) { form = value; }
+
+    // false once a second cache shares the host tensors: its writes cannot be recorded
+    bool is_usable() const { return !retired; }
+    void retire();
+
+    // The room has cells the host does not.
+    bool is_ahead() const { return !room_marks.empty(); }
+
+    // Bring the room up to date. False: a copy failed, the host still holds everything and the call can be repeated.
+    bool move_in();
+    // Bring the host up to date. False: a copy failed, the room still holds everything and the call can be repeated.
+    bool take_back();
+
+    // Records a cell the side `side` is about to write. Call it before the write runs.
+    void mark(llama_kv_form side, uint32_t cell);
+
+    // The host holds everything: the room's records are dropped and every cell is new for it.
+    void reset_host();
+
+    void set_copy(copy_t value) { copy = std::move(value); }
+
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+private:
+    llama_kv_room(uint32_t n_cells);
+
+    struct twin {
+        ggml_tensor * host;
+        ggml_tensor * room;
+    };
+
+    // copy the cells of `marks` of every twin to the room or back to the host
+    bool move(const std::set<uint32_t> & marks, bool to_room) const;
+
+    const uint32_t n_cells;
+
+    llama_kv_form form    = LLAMA_KV_FORM_HOST;
+    bool          retired = false;
+
+    std::vector<twin> twins;
+    llama_memory_bufs bufs;
+
+    std::set<uint32_t> host_marks;  // the host wrote them, the room lacks them
+    std::set<uint32_t> room_marks;  // the room wrote them, the host lacks them
+
+    copy_t copy;
+};
 
 class llama_kv_cache : public llama_memory_i {
 public:
@@ -205,6 +289,9 @@ public:
 
     ~llama_kv_cache() = default;
 
+    // null without a room; the memory that owns the caches sets it
+    llama_kv_room * get_room() const { return room; }
+
     //
     // llama_memory_i
     //
@@ -255,7 +342,13 @@ public:
     ggml_type type_v() const;
 
     std::vector<uint32_t> get_layer_ids() const;
-    ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_k_storage(int32_t il, llama_kv_intent intent) const;
+
+    // the device the layers that can have a room belong to; null if there is none, or more than one
+    ggml_backend_dev_t get_room_device() const;
+
+    // records, on the host side of the room, cells that are about to be written through host bytes
+    void mark_host_cells(const slot_info & sinfo) const;
 
     // The K and V tensors this cache itself created for model layer il. False when the layer has
     // none here: it has no KV, another layer's tensors stand in for it (reuse), or another cache's
@@ -378,26 +471,67 @@ private:
     const llama_model & model;
     const llama_hparams & hparams;
 
-    struct kv_layer {
+    friend class llama_kv_room;
+
+    // One layer's tensors. K and V are private: the accessors are the only way to them, so no reader or writer of
+    // host bytes can miss that the room has newer ones.
+    class kv_layer {
+    public:
+        kv_layer(uint32_t il, ggml_tensor * k, ggml_tensor * v, ggml_tensor * k_scale, ggml_tensor * v_scale,
+                std::vector<ggml_tensor *> k_stream, std::vector<ggml_tensor *> v_stream) :
+            il(il), k_scale(k_scale), v_scale(v_scale), k_host(k), v_host(v),
+            k_host_stream(std::move(k_stream)), v_host_stream(std::move(v_stream)) {}
+
         // layer index in the model
         // note: can be different from the layer index in the KV cache
         uint32_t il;
 
-        ggml_tensor * k;
-        ggml_tensor * v;
-
         ggml_tensor * k_scale;
         ggml_tensor * v_scale;
-
-        std::vector<ggml_tensor *> k_stream;
-        std::vector<ggml_tensor *> v_stream;
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
 
         // the tensors belong to another cache (layer_share_cb)
         bool shared = false;
+
+        ggml_tensor * k(llama_kv_intent intent) const { return get(k_host, k_room, intent); }
+        ggml_tensor * v(llama_kv_intent intent) const { return get(v_host, v_room, intent); }
+
+        // one stream of the host tensors, for reading or writing its bytes
+        ggml_tensor * k_stream(uint32_t s) const { take_back(); return k_host_stream[s]; }
+        ggml_tensor * v_stream(uint32_t s) const { take_back(); return v_host_stream[s]; }
+
+        // the host tensors' type and size, never their bytes
+        ggml_type type_k()   const { return k_host->type; }
+        ggml_type type_v()   const { return v_host->type; }
+        int64_t   n_embd_k() const { return k_host->ne[0]; }
+        bool      has_v()    const { return v_host != nullptr; }
+        size_t    nbytes_k() const { return ggml_nbytes(k_host); }
+        size_t    nbytes_v() const { return v_host ? ggml_nbytes(v_host) : 0; }
+
+        llama_kv_room * get_room() const { return room; }
+        void detach_room() { room = nullptr; k_room = nullptr; v_room = nullptr; }
+
+    private:
+        friend class llama_kv_room;
+
+        // throws if the room's cells cannot be copied back: the host bytes are stale then
+        void take_back() const;
+        ggml_tensor * get(ggml_tensor * host, ggml_tensor * copy, llama_kv_intent intent) const;
+
+        ggml_tensor * k_host;
+        ggml_tensor * v_host;
+
+        std::vector<ggml_tensor *> k_host_stream;
+        std::vector<ggml_tensor *> v_host_stream;
+
+        llama_kv_room * room   = nullptr;
+        ggml_tensor *   k_room = nullptr;
+        ggml_tensor *   v_room = nullptr;
     };
+
+    llama_kv_room * room = nullptr;
 
     bool v_trans = true;  // the value tensor is transposed
 
@@ -408,6 +542,7 @@ private:
     const uint32_t n_swa = 0;
 
     const bool is_indexer = false;
+    const bool offload    = true;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
@@ -485,6 +620,10 @@ private:
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 };
+
+// The backend's buffer type for a decode room on dev, and the cells a layer of it holds. Null and 0 where the
+// backend has none or the room is switched off.
+ggml_backend_buffer_type_t llama_kv_room_buffer_type_from_dev(ggml_backend_dev_t dev, uint32_t * n_cells);
 
 class llama_kv_cache_context : public llama_memory_context_i {
 public:

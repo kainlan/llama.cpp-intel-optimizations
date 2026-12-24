@@ -186,6 +186,189 @@ static void ggml_gen_hadamard(ggml_tensor * tensor) {
 // llama_kv_cache
 //
 
+//
+// kv_layer
+//
+
+void llama_kv_cache::kv_layer::take_back() const {
+    if (room && !room->take_back()) {
+        throw std::runtime_error(format("the KV of layer %u could not be copied back from the decode room", il));
+    }
+}
+
+ggml_tensor * llama_kv_cache::kv_layer::get(ggml_tensor * host, ggml_tensor * copy, llama_kv_intent intent) const {
+    if (intent == LLAMA_KV_INTENT_HOST_BYTES) {
+        take_back();
+        return host;
+    }
+
+    return copy && room->get_form() == LLAMA_KV_FORM_ROOM ? copy : host;
+}
+
+//
+// llama_kv_room
+//
+
+llama_kv_room::llama_kv_room(uint32_t n_cells) : n_cells(n_cells), bufs(/* no_alloc */ false) {
+    copy = [](const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
+        std::vector<uint8_t> bounce(std::min(size, (size_t) 4 * 1024 * 1024));
+        try {
+            for (size_t done = 0; done < size; done += bounce.size()) {
+                const size_t n = std::min(bounce.size(), size - done);
+                ggml_backend_tensor_get(src, bounce.data(), offset + done, n);
+                ggml_backend_tensor_set(dst, bounce.data(), offset + done, n);
+            }
+        } catch (const std::exception & err) {
+            LLAMA_LOG_ERROR("llama_kv_room: copy failed: %s\n", err.what());
+            return false;
+        }
+        return true;
+    };
+}
+
+llama_kv_room::~llama_kv_room() = default;
+
+std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t            buft,
+                                                     uint32_t                              n_cells,
+                                                     const std::vector<llama_kv_cache *> & caches) {
+    if (!buft || n_cells == 0) {
+        return nullptr;
+    }
+
+    // the host layers of every cache, grouped by model layer: one buffer each
+    std::map<uint32_t, std::vector<std::pair<llama_kv_cache *, llama_kv_cache::kv_layer *>>> by_layer;
+
+    for (llama_kv_cache * cache : caches) {
+        // the copies are made cell by cell over one stream of untransposed F16 rows
+        if (cache->n_stream != 1 || cache->v_trans) {
+            return nullptr;
+        }
+
+        n_cells = std::min(n_cells, cache->get_size());
+
+        for (auto & layer : cache->layers) {
+            if (layer.shared || layer.type_k() != GGML_TYPE_F16 || !layer.has_v() || layer.type_v() != GGML_TYPE_F16) {
+                return nullptr;
+            }
+
+            if (!layer.k_host->buffer || !ggml_backend_buffer_is_host(layer.k_host->buffer)) {
+                continue;
+            }
+
+            by_layer[layer.il].push_back({ cache, &layer });
+        }
+    }
+
+    if (by_layer.empty()) {
+        return nullptr;
+    }
+
+    std::unique_ptr<llama_kv_room> res(new llama_kv_room(n_cells));
+
+    struct attached {
+        llama_kv_cache::kv_layer * layer;
+        ggml_tensor *              k;
+        ggml_tensor *              v;
+    };
+
+    std::vector<attached> layers;
+
+    for (auto & [il, group] : by_layer) {
+        ggml_init_params params = { 2 * group.size() * ggml_tensor_overhead(), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            return nullptr;
+        }
+
+        for (auto & [cache, layer] : group) {
+            const char * tag = cache->is_indexer ? "idx_" : "";
+
+            ggml_tensor * k = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, layer->k_host->ne[0], res->n_cells, 1);
+            ggml_tensor * v = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, layer->v_host->ne[0], res->n_cells, 1);
+            ggml_format_name(k, "cache_k_room_%sl%u", tag, il);
+            ggml_format_name(v, "cache_v_room_%sl%u", tag, il);
+
+            res->twins.push_back({ layer->k_host, k });
+            res->twins.push_back({ layer->v_host, v });
+            layers.push_back({ layer, k, v });
+        }
+
+        try {
+            res->bufs.emplace(std::move(ctx), buft, "decode room");
+        } catch (const std::runtime_error & err) {
+            LLAMA_LOG_WARN("%s: layer %u: %s\n", __func__, il, err.what());
+            return nullptr;
+        }
+    }
+
+    // attach only once every layer has its buffer
+    for (const attached & a : layers) {
+        a.layer->room   = res.get();
+        a.layer->k_room = a.k;
+        a.layer->v_room = a.v;
+    }
+    for (llama_kv_cache * cache : caches) {
+        cache->room = res.get();
+    }
+
+    res->reset_host();
+
+    return res;
+}
+
+void llama_kv_room::retire() {
+    if (!take_back()) {
+        throw std::runtime_error("the KV could not be copied back from the decode room");
+    }
+    retired = true;
+}
+
+bool llama_kv_room::move(const std::set<uint32_t> & marks, bool to_room) const {
+    GGML_UNUSED(marks);
+    GGML_UNUSED(to_room);
+    return true;
+}
+
+bool llama_kv_room::move_in() {
+    return true;
+}
+
+bool llama_kv_room::take_back() {
+    return true;
+}
+
+void llama_kv_room::mark(llama_kv_form side, uint32_t cell) {
+    GGML_UNUSED(side);
+    GGML_UNUSED(cell);
+}
+
+void llama_kv_room::reset_host() {
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_kv_room::memory_breakdown() const {
+    return bufs.memory_breakdown();
+}
+
+ggml_backend_buffer_type_t llama_kv_room_buffer_type_from_dev(ggml_backend_dev_t dev, uint32_t * n_cells) {
+    *n_cells = 0;
+#if defined(GGML_USE_SYCL) || defined(GGML_BACKEND_DL)
+    if (ggml_backend_device_backends_disabled() || !dev) {
+        return nullptr;
+    }
+    auto * reg = ggml_backend_dev_backend_reg(dev);
+    if (!reg || std::strcmp(ggml_backend_reg_name(reg), "SYCL") != 0) {
+        return nullptr;
+    }
+    using get_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t, uint32_t *);
+    auto get    = reinterpret_cast<get_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_kv_room_buffer_type_from_dev"));
+    return get ? get(dev, n_cells) : nullptr;
+#else
+    GGML_UNUSED(dev);
+    return nullptr;
+#endif
+}
+
 llama_kv_cache::llama_kv_cache(
         const llama_model & model,
                      bool   no_alloc,
@@ -206,7 +389,7 @@ llama_kv_cache::llama_kv_cache(
                const char * name_tag,
                      bool   is_indexer) :
     model(model), hparams(hparams), v_trans(v_trans),
-    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+    n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer), offload(offload),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
@@ -314,13 +497,19 @@ llama_kv_cache::llama_kv_cache(
             const auto & layer_share = other->layers[other->map_layer_ids[il_share]];
 
             LLAMA_LOG_WARN("%s: layer %3d: sharing with layer %d. k = %p, v = %p\n", __func__, il, il_share,
-                           layer_share.k->data, layer_share.v->data);
+                           layer_share.k(LLAMA_KV_INTENT_GRAPH)->data, layer_share.v(LLAMA_KV_INTENT_GRAPH)->data);
 
             map_layer_ids[il] = layers.size();
 
             layers.push_back(layer_share);
             layers.back().il     = il;
             layers.back().shared = true;
+
+            // this cache writes the same host tensors and cannot record it in the room of the other one
+            if (llama_kv_room * other_room = layers.back().get_room()) {
+                other_room->retire();
+                layers.back().detach_room();
+            }
 
             continue;
         }
@@ -469,7 +658,7 @@ llama_kv_cache::llama_kv_cache(
 
         map_layer_ids[il] = layers.size();
 
-        layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        layers.emplace_back(il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream);
     }
 
     // llama.cpp-p6i0: where this cache's KV layers went, for the compute trace and for the admitted fold, which judges
@@ -628,7 +817,7 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
     for (auto & layer : layers) {
         for (bool is_k : { true, false }) {
             const uint32_t n_rot = is_k ? n_rot_k : n_rot_v;
-            auto * cache = is_k ? layer.k : layer.v;
+            auto * cache = is_k ? layer.k(LLAMA_KV_INTENT_GRAPH) : layer.v(LLAMA_KV_INTENT_GRAPH);
             if (!n_rot || !cache) {
                 continue;
             }
@@ -674,8 +863,17 @@ void llama_kv_cache::clear(bool data) {
     }
 
     if (data) {
+        // the other caches of the room keep their data, so their newer cells have to reach the host first
+        if (room && !room->take_back()) {
+            LLAMA_LOG_ERROR("%s: the decode room's KV could not be copied back and is dropped\n", __func__);
+        }
+
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
+        }
+
+        if (room) {
+            room->reset_host();
         }
     }
 }
@@ -1130,10 +1328,10 @@ llama_memory_update_result llama_kv_cache::update(
             for (uint32_t il = 0; il < layers.size(); ++il) {
                 const auto & layer = layers[il];
 
-                ggml_backend_tensor_copy(layer.k_stream[ssrc], layer.k_stream[sdst]);
+                ggml_backend_tensor_copy(layer.k_stream(ssrc), layer.k_stream(sdst));
 
-                if (layer.v_stream[ssrc]) {
-                    ggml_backend_tensor_copy(layer.v_stream[ssrc], layer.v_stream[sdst]);
+                if (layer.v_stream(ssrc)) {
+                    ggml_backend_tensor_copy(layer.v_stream(ssrc), layer.v_stream(sdst));
                 }
             }
         }
@@ -1145,6 +1343,15 @@ llama_memory_update_result llama_kv_cache::update(
         }
 
         LLAMA_LOG_DEBUG("%s: applying K-shift\n", __func__);
+
+        // the shift rewrites the host keys of every cell
+        if (room) {
+            if (!room->take_back()) {
+                LLAMA_LOG_ERROR("%s: failed to copy the decode room's KV back for the K-shift\n", __func__);
+                return LLAMA_MEMORY_UPDATE_FAILED;
+            }
+            room->reset_host();
+        }
 
         // apply K-shift if needed
         if (hparams.rope_type != LLAMA_ROPE_TYPE_NONE &&
@@ -1535,11 +1742,11 @@ bool llama_kv_cache::get_has_shift() const {
 }
 
 ggml_type llama_kv_cache::type_k() const {
-    return layers[0].k->type;
+    return layers[0].type_k();
 }
 
 ggml_type llama_kv_cache::type_v() const {
-    return layers[0].v->type;
+    return layers[0].type_v();
 }
 
 std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
@@ -1553,10 +1760,44 @@ std::vector<uint32_t> llama_kv_cache::get_layer_ids() const {
     return res;
 }
 
-ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
+ggml_tensor * llama_kv_cache::get_k_storage(int32_t il, llama_kv_intent intent) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    return layers[ikv].k;
+    return layers[ikv].k(intent);
+}
+
+ggml_backend_dev_t llama_kv_cache::get_room_device() const {
+    ggml_backend_dev_t dev = nullptr;
+
+    // a layer that was asked to stay off the device keeps its KV off it
+    if (!offload) {
+        return nullptr;
+    }
+
+    for (const auto & layer : layers) {
+        const ggml_tensor * k = layer.k(LLAMA_KV_INTENT_GRAPH);
+        if (!k->buffer || !ggml_backend_buffer_is_host(k->buffer)) {
+            continue;
+        }
+
+        ggml_backend_dev_t layer_dev = model.dev_layer(layer.il);
+        if (dev && dev != layer_dev) {
+            return nullptr;
+        }
+        dev = layer_dev;
+    }
+
+    return dev;
+}
+
+void llama_kv_cache::mark_host_cells(const slot_info & sinfo) const {
+    if (!room || n_stream > 1) {
+        return;
+    }
+
+    for (const uint32_t cell : sinfo.idxs[0]) {
+        room->mark(LLAMA_KV_FORM_HOST, cell);
+    }
 }
 
 bool llama_kv_cache::get_layer_tensors(int32_t il, const ggml_tensor ** k, const ggml_tensor ** v) const {
@@ -1570,8 +1811,8 @@ bool llama_kv_cache::get_layer_tensors(int32_t il, const ggml_tensor ** k, const
         return false;
     }
 
-    *k = layer.k;
-    *v = layer.v;
+    *k = layer.k(LLAMA_KV_INTENT_HOST_BYTES);
+    *v = layer.v(LLAMA_KV_INTENT_HOST_BYTES);
     return true;
 }
 
@@ -1699,9 +1940,9 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * k = layers[ikv].k;
+    auto * k = layers[ikv].k(LLAMA_KV_INTENT_GRAPH);
 
-    const uint64_t kv_size      = get_size();
+    const uint64_t kv_size      = k->ne[1];
     const uint64_t n_embd_k_gqa = k->ne[0];
 
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
@@ -1719,9 +1960,10 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * v = layers[ikv].v;
+    auto * v = layers[ikv].v(LLAMA_KV_INTENT_GRAPH);
 
-    const uint64_t kv_size      = get_size();
+    // the transposed V has its rows the other way around, and never has a room
+    const uint64_t kv_size      = v_trans ? get_size() : v->ne[1];
     const uint64_t n_embd_v_gqa = v->ne[0];
 
     // [TAG_V_CACHE_VARIABLE]
@@ -1773,7 +2015,7 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 
     const int32_t ikv = map_layer_ids.at(il);
 
-    ggml_tensor * k = layers[ikv].k;
+    ggml_tensor * k = layers[ikv].k(LLAMA_KV_INTENT_GRAPH);
 
     const int64_t n_embd_head = k_cur->ne[0];
     const int64_t n_head      = k_cur->ne[1];
@@ -1808,7 +2050,7 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
 
     const int32_t ikv = map_layer_ids.at(il);
 
-    auto * v = layers[ikv].v;
+    auto * v = layers[ikv].v(LLAMA_KV_INTENT_GRAPH);
 
     const int64_t n_embd_head = v_cur->ne[0];
     const int64_t n_head      = v_cur->ne[1];
@@ -2543,7 +2785,7 @@ size_t llama_kv_cache::size_k_bytes() const {
     size_t size_k_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_k_bytes += ggml_nbytes(layer.k);
+        size_k_bytes += layer.nbytes_k();
     }
 
     return size_k_bytes;
@@ -2553,7 +2795,7 @@ size_t llama_kv_cache::size_v_bytes() const {
     size_t size_v_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_v_bytes += layer.v ? ggml_nbytes(layer.v) : 0;
+        size_v_bytes += layer.nbytes_v();
     }
 
     return size_v_bytes;
@@ -2668,7 +2910,7 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
             continue;
         }
 
-        ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k, inp->k_shift, layer.k_rot, il);
+        ggml_tensor * cur = build_rope_shift(cparams, ctx, layer.k(LLAMA_KV_INTENT_HOST_BYTES), inp->k_shift, layer.k_rot, il);
 
         ggml_build_forward_expand(gf, cur);
     }
@@ -2886,7 +3128,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
-        auto * k = layer.k_stream[cr.strm];
+        auto * k = layer.k_stream(cr.strm);
 
         // Write key type
         const int32_t k_type_i = (int32_t) k->type;
@@ -2910,7 +3152,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-            auto * v = layer.v_stream[cr.strm];
+            auto * v = layer.v_stream(cr.strm);
             if (!v) {
                 continue;
             }
@@ -2939,7 +3181,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-            auto * v = layer.v_stream[cr.strm];
+            auto * v = layer.v_stream(cr.strm);
             if (!v) {
                 continue;
             }
@@ -3150,6 +3392,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
     auto & cells = v_cells[strm];
 
+    mark_host_cells(sinfo);
+
     // batch the scatter reads per contiguous run of destination indices
     // from inclusive, to exclusive - same convention as cell_ranges_t
     // contiguous cells yield a single run covering the whole block
@@ -3209,7 +3453,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
-        auto * k = layer.k_stream[strm];
+        auto * k = layer.k_stream(strm);
 
         // Read type of key
         int32_t k_type_i_ref;
@@ -3240,7 +3484,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-            auto * v = layer.v_stream[strm];
+            auto * v = layer.v_stream(strm);
             if (!v) {
                 continue;
             }
@@ -3274,7 +3518,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 
             const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-            auto * v = layer.v_stream[strm];
+            auto * v = layer.v_stream(strm);
             if (!v) {
                 continue;
             }
@@ -3359,6 +3603,8 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
         return;
     }
 
+    mark_host_cells(sinfo);
+
     const auto & cells = v_cells[strm];
 
     const uint32_t cell_count = sinfo.size();
@@ -3370,7 +3616,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
         const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
 
-        auto * k = layer.k_stream[strm];
+        auto * k = layer.k_stream(strm);
 
         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
 
@@ -3388,7 +3634,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
 
         const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
 
-        auto * v = layer.v_stream[strm];
+        auto * v = layer.v_stream(strm);
         if (!v) {
             continue;
         }
