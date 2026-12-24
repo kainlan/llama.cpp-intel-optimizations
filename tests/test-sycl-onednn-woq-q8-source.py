@@ -472,20 +472,10 @@ def test_planned_layout_decided_once_and_gates_both_lookups():
     )
 
 
-def test_exactly_three_q8_0_layout_lookups_all_gated_on_planned_layout():
-    # llama.cpp-pktr spec-review finding 2 (round 2): a THIRD Q8_0
-    # layout lookup exists in this function -- the llama.cpp-dkw0 fp32
-    # sibling's coalesced dequant lookup (reachable when the f16 GEMM branch
-    # above declines: GGML_SYCL_F16=OFF, a row-split dispatch, or
-    # GGML_PREC_F32) -- and it requested GGML_LAYOUT_COALESCED for ANY Q8_0
-    # weight with no planned-layout gate at all, so a tile-misaligned Q8_0
-    # weight the pktr rule resolves to SOA could have its SOA plane handed
-    # back and read as coalesced. Census every
-    # ggml_sycl_get_weight_layout_ptr(src0, ctx.device, GGML_LAYOUT_*) call
-    # site in the function and require each one sit behind an enclosing
-    # `if` (possibly several levels up, not just its immediate parent --
-    # the SOA lookup's own immediate guard is an unrelated full_rows/
-    # k_blocked predicate) that references q8_0_dense_planned_layout.
+def test_q8_0_layout_lookups_all_gated_on_planned_layout():
+    # Every COALESCED getter call (the f16 branch and the fp32 branch) sits behind the planned-layout equality, as
+    # does the one SOA owner call. The SOA plane never comes from the getter: it answers for the padded buffer size,
+    # which a set_tensor weight with few columns does not reach, and the arm then read SOA bytes as block records.
     # llama.cpp-pktr spec review round 3 finding 3: checking only that some enclosing `if`
     # CONTAINS the variable name is directionally blind -- a mutant gating
     # the fp32 lookup on `q8_0_dense_planned_layout != GGML_LAYOUT_SOA`
@@ -494,14 +484,16 @@ def test_exactly_three_q8_0_layout_lookups_all_gated_on_planned_layout():
     # layout it requests must equal the requested constant in an enclosing
     # condition, via `==` (not `!=`, `<`, or anything else).
     op_body = function_body(backend, OP_SIG)
-    lookup_pattern = re.compile(r"ggml_sycl_get_weight_layout_ptr\(src0, ctx\.device, GGML_LAYOUT_(SOA|COALESCED)\)")
+    lookup_pattern = re.compile(r"ggml_sycl_get_weight_layout_ptr\(src0, ctx\.device, GGML_LAYOUT_(SOA|COALESCED)\)|"
+        r"ggml_sycl_own_q8_0_(soa)_plane\(")
     matches = list(lookup_pattern.finditer(op_body))
     assert len(matches) == 3, (
-        f"expected exactly 3 Q8_0 layout lookups in ggml_sycl_op_mul_mat_sycl (SOA, the f16-branch COALESCED, "
-        f"the dkw0 fp32-branch COALESCED), found {len(matches)}"
+        f"expected exactly 3 Q8_0 layout lookups in ggml_sycl_op_mul_mat_sycl (the SOA owner, the f16-branch "
+        f"COALESCED, the dkw0 fp32-branch COALESCED), found {len(matches)}"
     )
+    assert [m.group(1) for m in matches] == [None, "COALESCED", "COALESCED"], "the getter must not serve SOA"
     for m in matches:
-        requested_layout = m.group(1)  # "SOA" or "COALESCED"
+        requested_layout = m.group(1) or "SOA"
         conds = enclosing_if_conditions(op_body, 0, m.start())
         assert conds, f"lookup {m.group(0)!r} at offset {m.start()} has no enclosing `if` guard at all"
         required = f"q8_0_dense_planned_layout == GGML_LAYOUT_{requested_layout}"
@@ -535,9 +527,8 @@ def test_single_gemm_call_site_consumes_the_soa_plane_and_declines_safely():
         "ggml_sycl_onednn_woq_q8_enabled()" not in outer_guard_text
     ), "the WoQ-execute env must not gate the outer guard (only the decline reasoning may reference it)"
     arm = before[guard_idx:]
-    assert ws_in(
-        arm, "ggml_sycl_get_weight_layout_ptr(src0, ctx.device, GGML_LAYOUT_SOA)"
-    ), "the arm must consume the SOA-materialized plane (GGML_LAYOUT_SOA lookup)"
+    owner_call = "ggml_sycl_own_q8_0_soa_plane(src0, ctx.device, q8_0_loaded, &candidate)"
+    assert ws_in(arm, owner_call), "the arm must take the SOA plane from the resolver's answer, with its owner"
     assert 'decline = "soa_plane_not_resident"' in arm, "a missing SOA plane must decline, not proceed"
     # The arm binds both stored planes and reads the activations through src1_ptr, so it has no use for the
     # oneDNN PP scratch: an op the planner keeps out of that scratch (the LM head) must not decline for it.
@@ -553,27 +544,15 @@ def test_single_gemm_call_site_consumes_the_soa_plane_and_declines_safely():
     assert (
         "ggml_sycl_onednn_woq_q8_enabled()" in arm
     ), "the WoQ-execute gate must still be consulted somewhere in the arm (the woq_disabled decline)"
-    # Structural invariant: the SOA plane is looked up only behind the
-    # non-materializing predicate AND the full-rows / K-blocked tests, so a
-    # non-null q8_0_soa_ptr implies the fallback dequant's addressing is valid
-    # and the arm can never mint a second stored layout.
-    assert ws_in(
-        arm,
-        "if (full_rows && k_blocked && ggml_sycl_can_use_layout_for_kernel(src0, GGML_LAYOUT_SOA, ctx.device)) {",
-    ), "the SOA lookup must sit behind full_rows && k_blocked && ggml_sycl_can_use_layout_for_kernel"
-    lookup = ws_find(arm, "ggml_sycl_get_weight_layout_ptr(src0, ctx.device, GGML_LAYOUT_SOA)")
-    guard = ws_find(arm, "if (full_rows && k_blocked && ggml_sycl_can_use_layout_for_kernel(")
-    assert 0 < guard < lookup, "the predicate guard must precede the SOA lookup"
-    # The guarded lookup must be the ONLY writer of q8_0_soa_ptr and the ONLY
-    # SOA getter call: a second, ungated assignment would reinstate both the
-    # partial-row mis-addressing and a dispatch-time layout request.
+    # Structural invariant: the SOA plane is taken only behind the full-rows and K-blocked tests, so a non-null
+    # q8_0_soa_ptr implies the fallback dequant's addressing is valid.
+    guard = ws_find(arm, "if (full_rows && k_blocked) {")
+    lookup = ws_find(arm, owner_call)
+    assert 0 < guard < lookup, "full_rows && k_blocked must precede the SOA plane"
     writers = re.findall(r"\bq8_0_soa_ptr\s*=[^=]", op_body)
     assert len(writers) == 2, f"expected exactly the declaration + one guarded writer of q8_0_soa_ptr, found {len(writers)}"
-    assert op_body.count("q8_0_soa_ptr = candidate;") == 1, "the guarded lookup must be the single writer"
-    assert (
-        len(list(ws_pattern("ggml_sycl_get_weight_layout_ptr(src0, ctx.device, GGML_LAYOUT_SOA)").finditer(op_body)))
-        == 1
-    ), "exactly one SOA getter call is allowed, inside the guarded block"
+    assert op_body.count("q8_0_soa_ptr = candidate;") == 1, "the guarded owner call must be the single writer"
+    assert op_body.count("ggml_sycl_own_q8_0_soa_plane(") == 1, "exactly one SOA owner call is allowed"
     # The d plane is stored in the [K/32][matrix_rows] order the primitive reads, so the arm stages nothing:
     # it binds the stored plane (the byte offset past the qs) of the one-matrix weight, and that binding is what
     # the execute consumes. The primitive is prepared (known good) ONCE and that same plan is what executes.
@@ -607,6 +586,18 @@ def test_single_gemm_call_site_consumes_the_soa_plane_and_declines_safely():
         "the COALESCED lookup must not be gated by whether the SOA lookup declined -- not by whether the SOA "
         "lookup succeeded either"
     )
+
+
+def test_q8_0_soa_bytes_never_reach_an_aos_converter():
+    op_body = function_body(backend, OP_SIG)
+    assert ws_count(op_body, "ggml_sycl_resolve(src0, ctx.device)") == 1, "one resolve answers for the loaded layout"
+    # The three arms that convert from src0_dd_i: the f16 dequant, the oneMath dequant and the fp32 dequant.
+    aborts = [m.start() for m in ws_pattern("if (q8_0_bytes_are_soa) { abort_on_q8_0_soa(); }").finditer(op_body)]
+    assert len(aborts) == 3, f"each AOS arm must refuse SOA bytes, found {len(aborts)} guards"
+    converters = [m.start() for m in re.finditer(r"ggml_get_to_fp(?:16|32)_sycl(?:_for_layout)?\(src0->type", op_body)]
+    assert len(converters) == 3, f"expected the three AOS converter lookups, found {len(converters)}"
+    assert aborts[1] > converters[1] and aborts[2] < converters[2], "a guard is not beside its converter"
+    assert ws_count(op_body, "hold_q8_0_soa_plane();") == 2, "the oneDNN and the dequant reads must both hold the plane"
 
 
 def test_no_per_call_scale_staging_exists():

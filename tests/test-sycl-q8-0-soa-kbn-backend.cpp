@@ -6,7 +6,8 @@
 //               3-D, byte-exact (the backend reorders on the CPU at set_tensor and must invert it)
 //   mul_mat     MUL_MAT with one to a few activation columns (the decode kernels) and with a batch (the prompt route),
 //               on a tile-aligned and on non-aligned shapes
-//   get_rows    GET_ROWS with rows in mixed order, repeats included
+//   get_rows    GET_ROWS with rows in mixed order, repeats included (on the device-buffer route the 1024-column
+//               weight carries a dense weight's name, because an embedding of that width is not stored SOA there)
 //
 // MUL_MAT_ID over a Q8_0 expert weight needs the expert records a model load publishes, which this binary does not
 // build; ggml/src/ggml-sycl/tests/test-moe-decode-q8-0-soa.cpp covers it, with the same old-order control.
@@ -652,7 +653,11 @@ void run_mul_mat_case(ggml_backend_t backend, weight_route route, int64_t ncols,
 void run_get_rows_case(ggml_backend_t backend, weight_route route, int64_t ncols, int64_t rows) {
     const std::string name = case_label("get_rows", route, ncols, rows, 0);
     weight_fixture    fx(backend, route, name.c_str());
-    if (!fx.make_weight("token_embd.weight", ncols, rows, 1)) {
+    // A 1024-column token_embd is stored coalesced in a device buffer and the layout switch does not cover it, so
+    // that shape goes in under a dense weight's name there; the cache route keeps the embedding name.
+    const bool        dense_name  = route == ROUTE_DEVICE_BUFFER && ncols == 1024;
+    const char *      weight_name = dense_name ? "blk.0.attn_q.weight" : "token_embd.weight";
+    if (!fx.make_weight(weight_name, ncols, rows, 1)) {
         return;
     }
     // Mixed order, the first and the last row, and a repeat.

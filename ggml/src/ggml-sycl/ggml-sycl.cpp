@@ -63996,6 +63996,32 @@ static layout_mode ggml_sycl_q8_0_dense_planned_layout(const ggml_tensor * src0,
     return (resolved && resolved.on_device) ? resolved.layout : GGML_LAYOUT_AOS;
 }
 
+// The owner that keeps a Q8_0 SOA plane's bytes in place while queued work reads them, for the plane the resolver
+// answered with in `loaded`; `plane` receives its address. A plane in the tensor's own range (a weight in a backend
+// buffer) takes an arena chunk lease where one exists; elsewhere the buffer owns those bytes, as for every reader of
+// tensor->data. A plane the cache placed takes a cache lease, since resolving a WEIGHT handle retains nothing. Empty,
+// with a null plane, when `loaded` is no SOA plane on the device or the cache has none to lease.
+static ggml_sycl::mem_handle ggml_sycl_own_q8_0_soa_plane(const ggml_tensor *             src0,
+                                                          int                             device,
+                                                          const ggml_sycl::resolved_ptr & loaded,
+                                                          void **                         plane) {
+    *plane = nullptr;
+    if (!loaded || !loaded.on_device || loaded.layout != GGML_LAYOUT_SOA) {
+        return {};
+    }
+    if (loaded.retention) {
+        *plane = loaded.ptr;
+        return *loaded.retention;
+    }
+    if (loaded.ptr == src0->data) {
+        *plane = loaded.ptr;
+        return make_data_ptr_handle(src0, device, loaded.ptr);
+    }
+    ggml_sycl::mem_handle lease = ggml_sycl_acquire_weight_layout(src0, device, GGML_LAYOUT_SOA);
+    *plane                      = lease.resolve(device).ptr;
+    return lease;
+}
+
 // llama.cpp-pktr: mirrors the onednn_woq_q8 trace inside
 // ggml_sycl_op_mul_mat_sycl so a mixed-layout dispatch (some Q8_0 weights
 // planned SOA, some COALESCED) is confirmable end-to-end from
@@ -64361,6 +64387,21 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
     // value -- see ggml_sycl_q8_0_dense_planned_layout's own comment above
     // for why and what it does not (yet) cover.
     const layout_mode q8_0_dense_planned_layout = ggml_sycl_q8_0_dense_planned_layout(src0, ctx.device);
+    const ggml_sycl::resolved_ptr q8_0_loaded =
+        src0->type == GGML_TYPE_Q8_0 ? ggml_sycl_resolve(src0, ctx.device) : ggml_sycl::resolved_ptr{};
+    // Whether the bytes at src0_dd_i are an SOA plane. A matrix of a 3-D weight is addressed by AOS offset arithmetic,
+    // which stays inside the plane; an AOS copy lies outside it.
+    const char * q8_0_plane_begin   = static_cast<const char *>(q8_0_loaded.ptr);
+    const bool   q8_0_bytes_are_soa = q8_0_loaded && q8_0_loaded.on_device && q8_0_loaded.layout == GGML_LAYOUT_SOA &&
+                                    src0_dd_i >= q8_0_plane_begin && src0_dd_i < q8_0_plane_begin + ggml_nbytes(src0);
+    // No converter below reads these rows of an SOA plane: the AOS ones would decode garbage.
+    auto abort_on_q8_0_soa = [&]() {
+        GGML_ABORT(
+            "[SYCL] mul_mat: no kernel reads rows [%lld, +%lld) of Q8_0 weight %s [%lld, %lld, %lld, %lld] "
+            "loaded in layout %s",
+            (long long) row_low, (long long) row_diff, src0->name, (long long) src0->ne[0], (long long) src0->ne[1],
+            (long long) src0->ne[2], (long long) src0->ne[3], ggml_sycl_layout_mode_name(q8_0_loaded.layout));
+    };
     if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && use_fp16 && ggml_is_contiguous(src0) &&
         row_diff == src0->ne[1] && dst->op_params[0] == GGML_PREC_UNDEFINED) {
         sycl::half * src0_pp_scratch = nullptr;
@@ -64587,7 +64628,15 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
         // llama.cpp-pktr: gated on q8_0_dense_planned_layout == SOA (see
         // that helper's comment above the function for why).
         // -----------------------------------------------------------------
-        void * q8_0_soa_ptr = nullptr;
+        void *                q8_0_soa_ptr = nullptr;
+        ggml_sycl::mem_handle q8_0_soa_owner;
+
+        // Called once, after the work that reads the plane is submitted. Recording lands the owner in the graph's sink
+        // for the graph's life; the event is unused there.
+        auto hold_q8_0_soa_plane = [&]() {
+            sycl::event read_done = g_ggml_sycl_graph_recording ? sycl::event{} : stream->ext_oneapi_submit_barrier();
+            ggml_sycl::retain_handles_until_event({ q8_0_soa_owner }, std::move(read_done));
+        };
         if (!used_woq && src0->type == GGML_TYPE_Q8_0 && q8_0_dense_planned_layout == GGML_LAYOUT_SOA && row_diff > 0 &&
             ggml_is_contiguous(src0)) {
             // Full-rows test FIRST, and the SOA plane is looked up only when it
@@ -64600,13 +64649,17 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
             const int64_t total_rows = ggml_nrows(src0);
             const bool    full_rows  = (row_low == 0 && row_diff == total_rows);
             const bool    k_blocked  = (ne00 % QK8_0) == 0;
-            // Standard eligibility predicate first (what every selection site
-            // applies), then the lookup. This is the ONLY writer of q8_0_soa_ptr.
-            if (full_rows && k_blocked && ggml_sycl_can_use_layout_for_kernel(src0, GGML_LAYOUT_SOA, ctx.device)) {
-                void * candidate = ggml_sycl_get_weight_layout_ptr(src0, ctx.device, GGML_LAYOUT_SOA);
+            // This is the ONLY writer of q8_0_soa_ptr.
+            if (full_rows && k_blocked) {
+                void * candidate = nullptr;
+                q8_0_soa_owner   = ggml_sycl_own_q8_0_soa_plane(src0, ctx.device, q8_0_loaded, &candidate);
                 if (candidate) {
                     const sycl::usm::alloc ptr_type = ggml_sycl_get_alloc_type(candidate);
                     if (ptr_type == sycl::usm::alloc::device || ptr_type == sycl::usm::alloc::shared) {
+                        size_t stream_identity = 0;
+                        ggml_sycl_chain_ready_event_if_needed(
+                            *stream, q8_0_loaded, ggml_sycl_chain_same_queue_identity(*stream, &stream_identity),
+                            GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT);
                         q8_0_soa_ptr = candidate;
                     }
                 }
@@ -64639,6 +64692,8 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                                                                   dst_dd_i, stream);
                         if (!used_woq) {
                             decline = "primitive_declined";
+                        } else {
+                            hold_q8_0_soa_plane();
                         }
                     }
                 } catch (const std::exception & e) {
@@ -64714,6 +64769,7 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                     dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(q8_0_soa_ptr, dst_f16, blocks_per_row,
                                                                  static_cast<int>(row_diff), static_cast<int>(row_diff),
                                                                  stream);
+                    hold_q8_0_soa_plane();
                 } else if (q8_0_coalesced_ptr) {
                     const int blocks_per_row = static_cast<int>(ne00 / QK8_0);
                     dequantize_row_q8_0_coalesced_to_fp16_rowmajor(q8_0_coalesced_ptr, dst_f16, blocks_per_row,
@@ -64770,6 +64826,9 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                 } else if (ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(src0->type)) {
                     ggml_sycl_dequant_f16_from_loaded_layout(ctx, src0, src0_dd_i, row_low, row_diff, dst_f16, stream);
                 } else {
+                    if (q8_0_bytes_are_soa) {
+                        abort_on_q8_0_soa();
+                    }
                     // CRITICAL: Pass full_tensor=false to force standard AOS dequant.
                     // src0_dd_i is an AOS data pointer. With full_tensor=true (default),
                     // if the tensor has SOA layout metadata, the function returns an
@@ -64802,6 +64861,9 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                 // routes only ONEDNN_AOS here, so src0_dd_i is AOS. Do not let extra's
                 // layout record choose the kernel (see the DNNL branch's full_tensor=false).
                 const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl_for_layout(src0->type, GGML_LAYOUT_AOS);
+                if (q8_0_bytes_are_soa) {
+                    abort_on_q8_0_soa();
+                }
 
                 GGML_ASSERT(to_fp16_sycl != nullptr);
                 size_t ne = row_diff * ne00;
@@ -64888,6 +64950,9 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                                                                blocks_per_row, static_cast<int>(row_diff), stream);
                 ggml_sycl_trace_q8_0_coalesced_dequant(src0, "dequant_fp32");
             } else {
+                if (q8_0_bytes_are_soa) {
+                    abort_on_q8_0_soa();
+                }
                 const to_fp32_sycl_t to_fp32_sycl = ggml_get_to_fp32_sycl(src0->type, dst, src0_full_tensor);
                 GGML_ASSERT(to_fp32_sycl != nullptr);
                 to_fp32_sycl(src0_dd_i, src0_ddq_as_f32.get(), row_diff * ne00, stream);
