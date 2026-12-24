@@ -23,6 +23,11 @@ checks both:
      must run whenever the arm is reached, unconditional of the WoQ env; only
      the prepare/execute of the WoQ primitive is gated by it.
 
+Which weights the WoQ arm serves is one rule (llama.cpp-ipk5):
+ggml_sycl_q8_0_woq_decline, asked by the load planner (no f16 weight copy is
+planned for a served weight), the graph-entry walk (none is counted) and the
+dispatch arm (none is drawn).
+
 The arm must take the plane and its owner from one ggml_sycl_own_soa_plane call on the resolver's answer, that call
 must be the only source of q8_0_soa_ptr, and both env vars must default as stated above.
 
@@ -32,8 +37,8 @@ shipping.
 
 Runs under pytest (llama_test_pytest registration) and as a plain script.
 Point it at alternate copies (to exercise the RED path with a deliberately
-broken tree) via GGML_SYCL_WOQ_Q8_BACKEND_SOURCE / GGML_SYCL_WOQ_Q8_COMMON_SOURCE;
-defaults are the in-tree files. No SYCL device or build is touched.
+broken tree) via GGML_SYCL_WOQ_Q8_BACKEND_SOURCE / GGML_SYCL_WOQ_Q8_COMMON_SOURCE /
+GGML_SYCL_WOQ_Q8_PLANNER_SOURCE; defaults are the in-tree files. No SYCL device or build is touched.
 """
 
 import os
@@ -44,14 +49,21 @@ ROOT = Path(__file__).resolve().parents[1]
 BACKEND = Path(os.environ.get("GGML_SYCL_WOQ_Q8_BACKEND_SOURCE", str(ROOT / "ggml/src/ggml-sycl/ggml-sycl.cpp")))
 COMMON = Path(os.environ.get("GGML_SYCL_WOQ_Q8_COMMON_SOURCE", str(ROOT / "ggml/src/ggml-sycl/common.hpp")))
 
+PLANNER = Path(os.environ.get("GGML_SYCL_WOQ_Q8_PLANNER_SOURCE", str(ROOT / "ggml/src/ggml-sycl/unified-cache.cpp")))
+
 backend = BACKEND.read_text()
 common = COMMON.read_text()
+planner = PLANNER.read_text()
 
 ARM_SIG = "static bool ggml_sycl_onednn_woq_q8_enabled() {"
 SOA_ELIGIBILITY_SIG = "static bool ggml_sycl_q8_0_onednn_soa_enabled() {"
 SOA_SERVES_SIG = "static bool ggml_sycl_q8_0_onednn_soa_serves(const ggml_tensor * dst) {"
 HELPER_SIG = "static layout_mode ggml_sycl_q8_0_dense_planned_layout(const ggml_sycl::resolved_ptr & loaded) {"
 OP_SIG = "inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,"
+RULE_SIG = "const char * ggml_sycl_q8_0_woq_decline(const char * name, const int64_t * ne, bool layout_soa) {"
+SERVES_NODE_SIG = "static bool ggml_sycl_q8_0_woq_serves_node(ggml_backend_sycl_context & ctx,"
+WALK_SIG = "static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & ctx,"
+ADAPTER_SIG = "std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory("
 PICK_SIG = "auto pick_kernel_for_layout = [&](layout_mode layout) -> std::optional<ggml_sycl_mul_mat_kernel> {"
 GET_OPTIMAL_SIG = "static layout_mode get_optimal(ggml_type qtype, tensor_usage usage, int device_id = -1) {"
 
@@ -544,13 +556,12 @@ def test_single_gemm_call_site_consumes_the_soa_plane_and_declines_safely():
     # llama.cpp-pktr: with the WoQ-execute env off but a resident SOA plane,
     # the arm must decline with a reason that says so -- NOT
     # "soa_plane_not_resident" (the plane WAS found) and not silent success.
-    assert 'decline = "woq_disabled"' in arm, "WoQ execute disabled with a resident SOA plane must decline distinctly"
+    # The env gates, and so the "woq_disabled" reason, come from the shared rule, asked only once the plane is in hand.
+    rule_call = "decline = ggml_sycl_q8_0_woq_decline(src0->name, src0->ne, true);"
+    assert ws_in(arm, rule_call), "the arm must ask the shared rule whether WoQ serves the weight"
     assert (
-        0 < arm.find('decline = "soa_plane_not_resident"') < arm.find('decline = "woq_disabled"')
-    ), "decline reasons must be checked in order: plane residency, then the WoQ gate"
-    assert (
-        "ggml_sycl_onednn_woq_q8_enabled()" in arm
-    ), "the WoQ-execute gate must still be consulted somewhere in the arm (the woq_disabled decline)"
+        0 < ws_find(arm, 'decline = "soa_plane_not_resident";') < ws_find(arm, rule_call)
+    ), "decline reasons must be checked in order: plane residency, then the shared rule"
     # Structural invariant: the SOA plane is taken only for whole matrices (all of them, or one that src0_dd_i
     # names) and K-blocked, so a non-null q8_0_soa_ptr implies the fallback dequant's addressing is valid.
     assert ws_in(
@@ -613,6 +624,43 @@ def test_q8_0_soa_bytes_never_reach_an_aos_converter():
     assert 0 < converters[0] - aborts[0] < 600, "the first guard is not beside its converter"
     assert aborts[1] > converters[1] and aborts[2] < converters[2], "a guard is not beside its converter"
     assert ws_count(op_body, "hold_q8_0_soa_plane();") == 2, "the oneDNN and the dequant reads must both hold the plane"
+
+
+def test_planner_walk_and_dispatch_share_one_served_rule():
+    rule = function_body(backend, RULE_SIG)
+    for fact in (
+        "GGML_SYCL_DEQUANT_F16_ARM != 0",
+        "ggml_sycl_q8_0_onednn_soa_enabled()",
+        "ggml_sycl_onednn_woq_q8_enabled()",
+        "ggml_sycl::zone_q8_0_woq_decline(facts)",
+    ):
+        assert ws_in(rule, fact), f"the shared rule must fill or ask {fact!r}"
+
+    # The planner adds the weight copy only when the rule declines; the activations are planned either way.
+    adapter = function_body(planner, ADAPTER_SIG)
+    assert ws_in(
+        adapter,
+        "if (ggml_sycl_q8_0_woq_decline(item.name.c_str(), item.ne, planned_soa) != nullptr) { "
+        "desc.dequant_f16_weight_bytes = weight_bytes; } "
+        "desc.dequant_f16_src1_bytes_per_token = src1_bytes;",
+    ), "the planner must plan a Q8_0 weight copy only for a weight the rule declines, and its activations always"
+
+    # The walk asks with the loaded layout and for a primitive oneDNN will build, and drops only the weight copy.
+    serves = function_body(backend, SERVES_NODE_SIG)
+    for fact in (
+        "ggml_sycl_q8_0_dense_planned_layout(ggml_sycl_resolve(src0, d)) != GGML_LAYOUT_SOA",
+        "ggml_sycl_q8_0_woq_decline(src0->name, src0->ne, true) != nullptr",
+        "DnnlGemmWrapper::woq_q8_0_prepare(",
+        ".ready",
+        "ggml_nbytes(src0) != ggml_nbytes(src0->view_src)",
+    ):
+        assert ws_in(serves, fact), f"the walk's question must include {fact!r}"
+    walk = function_body(backend, WALK_SIG)
+    assert ws_in(walk, "legacy_draws && !unified_draws && src0->type == GGML_TYPE_Q8_0 &&"), (
+        "only the legacy f16 route's Q8_0 nodes may be served by the WoQ arm"
+    )
+    assert ws_in(walk, "if (!woq_serves && src0_bytes > demand[d].src0_bytes)"), "a served node adds no weight copy"
+    assert ws_in(walk, "if (src1_bytes > demand[d].src1_bytes)"), "its activations are still counted"
 
 
 def test_no_per_call_scale_staging_exists():

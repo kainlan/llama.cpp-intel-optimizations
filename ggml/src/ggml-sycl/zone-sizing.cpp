@@ -242,6 +242,33 @@ bool zone_onednn_plan_same(const zone_onednn_plan & a, const zone_onednn_plan & 
            a.weights_bytes == b.weights_bytes && a.activations_bytes == b.activations_bytes;
 }
 
+const char * zone_q8_0_woq_decline(const zone_q8_0_woq_facts & facts) {
+    // The int8 plane is read in [K/32][N] order, one f16 scale per 32 elements (QK8_0).
+    constexpr int64_t group_size = 32;
+    if (!facts.build_has_arm) {
+        return "build_without_arm";
+    }
+    if (facts.is_expert) {
+        return "expert_weight";
+    }
+    if (!facts.soa_route_enabled) {
+        return "q8_soa_route_disabled";
+    }
+    if (!facts.woq_enabled) {
+        return "woq_disabled";
+    }
+    if (!facts.layout_soa) {
+        return "layout_not_soa";
+    }
+    if (facts.ne2 > 1 || facts.ne3 > 1) {
+        return "not_2d";
+    }
+    if (facts.k <= 0 || facts.k % group_size != 0) {
+        return "k_not_block_multiple";
+    }
+    return nullptr;
+}
+
 bool zone_dequant_f16_planned_when_unsupplied(bool pp_scratch_type_enabled, bool pair_eligible) {
     return !(pp_scratch_type_enabled && pair_eligible);
 }

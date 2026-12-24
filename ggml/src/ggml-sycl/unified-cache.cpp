@@ -37673,9 +37673,11 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
                 desc.mmq_src1_bytes_per_token = bytes_per_token;
             }
         }
-        // llama.cpp-479i: f16 bytes the f16 dequant arm materializes for a dense weight. Q8_0 is planned
-        // UNCONDITIONALLY: ONEDNN_SOA / ONEDNN_COALESCED are the route for its materialized layouts and are selected
-        // whatever GGML_SYCL_ONEDNN_PP says, so they were the consumer observed minting per-op copies. Q4_0 and MXFP4
+        // llama.cpp-479i: f16 bytes the f16 dequant arm materializes for a dense weight. Q8_0 is planned whatever
+        // GGML_SYCL_ONEDNN_PP says: ONEDNN_SOA / ONEDNN_COALESCED are the route for its materialized layouts and are
+        // selected regardless, so they were the consumer observed minting per-op copies. Its activations are always
+        // planned; its weight copy only when the WoQ int8 arm does not serve it (llama.cpp-ipk5,
+        // ggml_sycl_q8_0_woq_decline), as that arm reads the stored int8 plane. Q4_0 and MXFP4
         // are planned CONDITIONALLY, in the next block (llama.cpp-8ony), as is a quantized type no MMQ, coalesced or
         // unified kernel serves, the IQ family (llama.cpp-gldu): at PP batch the router has no kernel for it but this
         // arm, so for it the arm is the planned route and not a fallback. So are the MMQ types the router moves to the
@@ -37689,7 +37691,13 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
             if (zone_dequant_f16_weight_bytes(item.ne[0], item.ne[1] > 0 ? item.ne[1] : 1, &weight_bytes) &&
                 zone_dequant_f16_src1_bytes_per_token(item.ne[0], item.ne[2] > 0 ? item.ne[2] : 1,
                                                       item.ne[3] > 0 ? item.ne[3] : 1, &src1_bytes)) {
-                desc.dequant_f16_weight_bytes         = weight_bytes;
+                // The oneDNN WoQ int8 arm binds the stored int8 plane, so a weight it serves gets no f16 weight copy.
+                const bool planned_soa =
+                    ggml_sycl_reorder_enabled() &&
+                    planner_default_device_layout(item, infer_tensor_usage(item.name.c_str()), -1) == GGML_LAYOUT_SOA;
+                if (ggml_sycl_q8_0_woq_decline(item.name.c_str(), item.ne, planned_soa) != nullptr) {
+                    desc.dequant_f16_weight_bytes = weight_bytes;
+                }
                 desc.dequant_f16_src1_bytes_per_token = src1_bytes;
             }
         }

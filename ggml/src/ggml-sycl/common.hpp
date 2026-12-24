@@ -2954,6 +2954,10 @@ bool   ggml_sycl_dense_woq_alternate_eligible(ggml_type type, bool is_contiguous
 // and GGML_SYCL_SKIP_ONEDNN_Q4_0). Defined next to ggml_sycl_onednn_pp_candidate, which asks the same two gates; the
 // planner calls it because it cannot see that TU's statics.
 bool   ggml_sycl_onednn_pp_type_admitted(ggml_type type);
+// Null when the oneDNN WoQ int8 arm serves a dense Q8_0 weight of this name, shape (ne[0..3]) and layout, else why not.
+// zone_q8_0_woq_decline (zone-sizing.hpp) with this build's and this process's facts filled in: the load planner, the
+// graph-entry walk and the dispatch arm ask it, so the f16 weight copy is planned, counted and drawn by one rule.
+const char * ggml_sycl_q8_0_woq_decline(const char * name, const int64_t * ne, bool layout_soa);
 // llama.cpp-h9c8: the plan-time admission of the MMQ types the f16 dequant arm serves at PP batch
 // (GGML_SYCL_ONEDNN_PP_MMQ_TYPES AND the admission above). Defined beside it; the router's helper reads the same knob.
 bool   ggml_sycl_onednn_pp_mmq_types_admitted(ggml_type type);

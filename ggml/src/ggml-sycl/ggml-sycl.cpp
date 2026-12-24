@@ -16244,9 +16244,10 @@ static size_t get_system_memory_bytes() {
 // its dispatch arm are compiled only with oneDNN and GGML_SYCL_F16; without them nothing ever draws the planned f16
 // buffers, so planning them would reserve RUNTIME bytes for nothing. Where it is true, whether a given model draws
 // them is the zone adapter's candidate set and the route at run time. The adapter claims four kinds of dense weight,
-// listed under "Who the dense f16 dequant plan covers" in docs/backend/sycl-memory-design.md: Q8_0; Q4_0 and MXFP4
-// when the oneDNN PP scratch will not supply them; the quantized types no MMQ, coalesced or unified kernel serves;
-// and the MMQ types dense_pp_route_prefers_f16_dequant_arm lists.
+// listed under "Who the dense f16 dequant plan covers" in docs/backend/sycl-memory-design.md: Q8_0 (activations; the
+// weight copy unless the WoQ int8 arm serves the weight, ggml_sycl_q8_0_woq_decline); Q4_0 and MXFP4 when the oneDNN
+// PP scratch will not supply them; the quantized types no MMQ, coalesced or unified kernel serves; and the MMQ types
+// dense_pp_route_prefers_f16_dequant_arm lists.
 // ONE source for that condition: the planning site reads the constexpr below, and the f16 walk and both acquisitions
 // of the planned f16 buffers in the dispatch arm (ggml_sycl_op_mul_mat_sycl) are compiled under the same macro, so
 // they cannot drift apart. (The arm itself is also gated at run time by use_fp16, which is GGML_SYCL_F16.)
@@ -16848,8 +16849,8 @@ static void populate_inventory_globals(ggml_backend_sycl_context * ctx, const gg
     const char *                          unplanned =
         owned ? " -- sizing overflowed, nothing planned" : " -- no staged load owns it, nothing planned";
     // The dense f16 dequant buffers (src0 and src1 copies) are planned the same way, from the inventory maxima the
-    // adapter marked (dense Q8_0 weights, and Q4_0 / MXFP4 weights the oneDNN PP scratch will not supply), in the same
-    // RUNTIME zone (ggml_sycl_plan_load_dense_scratch). The weights the scratch is planned to supply are kept as pair
+    // adapter marked (dense Q8_0 activations, and the weight copy where the WoQ int8 arm does not serve; Q4_0 / MXFP4
+    // weights the oneDNN PP scratch will not supply), in the RUNTIME zone. The weights it is planned to supply are pair
     // figures: the runtime-context transaction counts them at a context's n_ubatch where the zone refuses their pair.
     {
         const uint32_t                        dense_n_ubatch = ggml_sycl::placement_load_n_ubatch(inventory->n_ubatch);
@@ -64653,8 +64654,9 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                 decline = "k_not_block_multiple";
             } else if (!q8_0_soa_ptr) {
                 decline = "soa_plane_not_resident";
-            } else if (!ggml_sycl_onednn_woq_q8_enabled()) {
-                decline = "woq_disabled";
+            } else {
+                // The question the planner and the graph-entry walk ask; the plane in hand is the SOA one.
+                decline = ggml_sycl_q8_0_woq_decline(src0->name, src0->ne, true);
             }
             if (!decline) {
                 const int64_t      blocks_per_row = ne00 / QK8_0;
@@ -82083,6 +82085,21 @@ static bool ggml_sycl_q8_0_onednn_soa_serves(const ggml_tensor * dst) {
     GGML_UNUSED(dst);
     return false;
 #endif
+}
+
+// Non-static and declared in common.hpp because the planner cannot see this TU's env gates.
+const char * ggml_sycl_q8_0_woq_decline(const char * name, const int64_t * ne, bool layout_soa) {
+    const auto                     role = ggml_sycl::expert_tensor_role_from_tensor_name(name);
+    ggml_sycl::zone_q8_0_woq_facts facts;
+    facts.build_has_arm     = GGML_SYCL_DEQUANT_F16_ARM != 0;
+    facts.soa_route_enabled = ggml_sycl_q8_0_onednn_soa_enabled();
+    facts.woq_enabled       = ggml_sycl_onednn_woq_q8_enabled();
+    facts.layout_soa        = layout_soa;
+    facts.is_expert         = role != ggml_sycl::expert_tensor_role::UNKNOWN;
+    facts.k                 = ne[0];
+    facts.ne2               = ne[2];
+    facts.ne3               = ne[3];
+    return ggml_sycl::zone_q8_0_woq_decline(facts);
 }
 
 static layout_mode ggml_sycl_mul_mat_kernel_layout(ggml_sycl_mul_mat_kernel kernel) {
@@ -128102,7 +128119,8 @@ static bool ggml_sycl_mmq_src1_ensure_for_graph(ggml_backend_sycl_context & ctx,
 // the shape of the plan figure; each target is max(plan, demand) so a buffer is never smaller than the planner
 // said once a node that uses it appears (the one exception is a zone that cannot hold even the plan when only the
 // BF16 route below draws the buffer: the route declines). The f16 arm only runs on a device that holds every row of
-// the weight (row_diff == ne01), so a row-split device that holds a slice is not counted. Decode (one src1 row) is
+// the weight (row_diff == ne01), so a row-split device that holds a slice is not counted. A Q8_0 node the WoQ int8 arm
+// serves adds its activations and no weight copy (ggml_sycl_q8_0_woq_serves_node). Decode (one src1 row) is
 // skipped before the router is asked, which keeps the walk off the token-generation hot path. The router is asked
 // inside a quiet scope: it would otherwise repeat, once per node per graph, the "kernel not eligible" WARNs that the
 // dispatch itself logs for the same node.
@@ -128115,6 +128133,34 @@ static bool ggml_sycl_mmq_src1_ensure_for_graph(ggml_backend_sycl_context & ctx,
 // the native tiled kernel computes the op), the f16 arm has none. So a route demand the RUNTIME zone cannot hold
 // caps the buffer at max(plan, f16 demand) and the route declines, loudly; the graph is refused only for an f16
 // demand (zone_walk_ensure_dense_buffer).
+#    if GGML_SYCL_DEQUANT_F16_ARM
+// Whether the oneDNN WoQ int8 arm of ggml_sycl_op_mul_mat_sycl serves this Q8_0 node on device `d`, asked the way the
+// arm asks: the loaded layout, the shared rule, and a oneDNN primitive for exactly this shape. The primitive is the
+// cached one the dispatch then takes, so the ask builds it once per shape, allocates no device memory and submits no
+// work.
+static bool ggml_sycl_q8_0_woq_serves_node(ggml_backend_sycl_context & ctx, const ggml_tensor * node, int d) {
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+    if (src0->view_src && ggml_nbytes(src0) != ggml_nbytes(src0->view_src)) {
+        return false;  // the arm owns no SOA plane for part of a weight (ggml_sycl_own_soa_plane)
+    }
+    if (ggml_sycl_q8_0_dense_planned_layout(ggml_sycl_resolve(src0, d)) != GGML_LAYOUT_SOA ||
+        ggml_sycl_q8_0_woq_decline(src0->name, src0->ne, true) != nullptr) {
+        return false;
+    }
+    const int64_t ldc = d == ctx.device ? node->ne[0] : src0->ne[1];
+    try {
+        return DnnlGemmWrapper::woq_q8_0_prepare(ctx, static_cast<int>(src1->ne[1]), static_cast<int>(src0->ne[1]),
+                                                 static_cast<int>(src1->ne[0]), ctx.stream(d, 0), ldc)
+            .ready;
+    } catch (const std::exception & e) {
+        GGML_LOG_WARN("[DEQUANT-F16] device %d: oneDNN WoQ-Q8 prepare for %s threw, counting its f16 copy: %s\n", d,
+                      src0->name, e.what());
+        return false;
+    }
+}
+#    endif
+
 static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph) {
 #    if GGML_SYCL_DNNL
     struct device_demand_t {
@@ -128235,7 +128281,10 @@ static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & c
             if (row_high - row_low != src0->ne[1]) {
                 continue;
             }
-            if (src0_bytes > demand[d].src0_bytes) {
+            // A weight the WoQ int8 arm serves gets no f16 copy, only its activations do.
+            const bool woq_serves = legacy_draws && !unified_draws && src0->type == GGML_TYPE_Q8_0 &&
+                                    ggml_sycl_q8_0_woq_serves_node(ctx, node, d);
+            if (!woq_serves && src0_bytes > demand[d].src0_bytes) {
                 demand[d].src0_bytes = src0_bytes;
                 demand[d].node       = node;
             }
