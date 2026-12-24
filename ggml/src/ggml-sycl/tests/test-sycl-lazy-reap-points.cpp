@@ -86,6 +86,9 @@ const char * k_leaked       = "[HOST-PLAN-BUG] leaked ring lease: model=";
 // What ggml_backend_sycl_shutdown throws when the cache census finds a live owner's allocation.
 const char * k_census_refusal = "SYCL unified cache arena release failed";
 
+// The bytes of the live allocation the leaked-record child holds across its shutdown, for the census to refuse.
+constexpr size_t k_held_bytes = 64 * 1024;
+
 // The strict child's environment entry; every other child, and this process, run without it.
 const char * k_strict_setting = "GGML_SYCL_STRICT_LEASES=1";
 
@@ -693,6 +696,24 @@ int leaked_child() {
     child_setup("LEAKED-CHILD", m);
     std::fprintf(stderr, "LEAKED-CHILD loaded model=%llu load=%llu\n", (unsigned long long) m.a.token.model_id,
                  (unsigned long long) m.a.token.load_txn_id);
+    // A live owner's allocation held across the shutdown, so the cache census has something to refuse: device 0,
+    // COMPUTE in the RUNTIME zone and nowhere else, so none of it is among the LAZY_STAGING bytes read below.
+    // child_exit leaves by _Exit, so the handle is never released.
+    alloc_request req{};
+    req.queue                                     = &get_unified_cache_for_device(0)->get_queue();
+    req.device                                    = 0;
+    req.size                                      = k_held_bytes;
+    req.intent.role                               = alloc_role::COMPUTE;
+    req.intent.category                           = runtime_category::COMPUTE;
+    req.intent.constraints.must_device            = true;
+    req.intent.constraints.prefer_vram_zone       = vram_zone_id::RUNTIME;
+    req.intent.constraints.forbid_vram_zone_spill = true;
+    const mem_handle   held                       = unified_allocate(req);
+    const resolved_ptr at                         = held.valid() ? held.resolve() : resolved_ptr{};
+    if (at.ptr == nullptr) {
+        child_exit("LEAKED-CHILD", "void: the allocation to hold across the shutdown was not made", SYCL_TEST_SKIP);
+    }
+    std::fprintf(stderr, "LEAKED-CHILD held ptr=%p\n", at.ptr);
     // Device 0's LAZY_STAGING bytes around the shutdown, read directly so an unreadable reading prints as one: a
     // refused shutdown stops before the cache teardown, so the reading after it still has a cache to read.
     uint64_t          before      = 0;
@@ -835,10 +856,10 @@ arm_result arm_shutdown_freed() {
 // pool's lease through the shutdown. The drain moves that lease out, logs one "[HOST-PLAN-BUG] leaked ring lease:
 // model=<m> load=<t>" line naming A, and drops it with no lock held: after the shutdown no record holds a lease, and
 // once the records are cleared, as static destruction would, no held lease's destructor runs after shut-down.
-// The shutdown itself must throw the cache census's refusal, and only that: A is never unloaded, so the MoE workspace
-// blobs its load materialized and its unload would retire are still live at the census, which runs after the drain and
-// refuses a live owner's allocations. None of them is the ring: device 0's LAZY_STAGING bytes, above the pre-load
-// figure before the shutdown, are back to it after, so the drain's reap freed the ring before the census.
+// The shutdown itself must throw the cache census's refusal, and only that: the child holds a mem_handle of its own
+// across the shutdown, and the census, which runs after the drain, refuses a live owner's allocations and names that
+// handle's pointer in one line. The handle is not the ring: device 0's LAZY_STAGING bytes, above the pre-load figure
+// before the shutdown, are back to it after, so the drain's reap freed the ring before the census.
 // Engagement: the child's backends initialise and A loads and ensures.
 // Mutant: skip-lease-drain, under which the drain moves no lease, so clearing the records destroys a held lease after
 // shut-down.
@@ -858,6 +879,12 @@ arm_result arm_leaked() {
     const std::string returned      = first_line_with(err, "LEAKED-CHILD returned");
     const std::string want_returned = std::string("LEAKED-CHILD returned threw=") + k_census_refusal + " records=0";
     expect(r, returned == want_returned, "after the shutdown: '" + returned + "', want '" + want_returned + "'");
+    const std::string held    = first_line_with(err, "LEAKED-CHILD held ");
+    const size_t      held_at = held.find("ptr=");
+    const std::string named   = held_at == std::string::npos ? std::string() : held.substr(held_at) + " size=";
+    expect(r, !named.empty() && text_count_with(err, named.c_str()) == 1,
+           "the census named the child's held allocation '" + held + "' in " +
+               num(named.empty() ? 0 : text_count_with(err, named.c_str())) + " line(s), want 1");
     const std::string ring       = first_line_with(err, "LEAKED-CHILD ring ");
     const size_t      ring_from  = printed(ring, "before");
     const size_t      ring_after = printed(ring, "after");
