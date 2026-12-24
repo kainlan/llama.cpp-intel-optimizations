@@ -74,6 +74,7 @@ int main() {
     size_t               sizes[2]    = { 0, 0 };
 
     // After ggml_backend_sched_reserve_size the split is live: all four nodes attribute to the stand-in.
+    ggml_backend_sched_reset(sched);
     ggml_backend_sched_reserve_size(sched, graph, sizes);
     capture_begin();
     const host_plan_attribution live =
@@ -92,6 +93,7 @@ int main() {
               "after reserve: no zero-attribution WARN");
 
     // A second reserve_size on the same scheduler: four again.
+    ggml_backend_sched_reset(sched);
     ggml_backend_sched_reserve_size(sched, graph, sizes);
     const host_plan_attribution again =
         host_plan_attribute(sched, graph, is_stand_in, is_set_rows, nullptr, nullptr, /*warn_zero=*/true);
