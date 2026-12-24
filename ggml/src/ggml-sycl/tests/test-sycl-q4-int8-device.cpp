@@ -11,11 +11,19 @@
 //   * the emulation of the device algorithm, within the fp32 accumulation order alone.
 // The budgets are those of the trial's replay.cpp.
 //
+// Those checks run at 512 rows. At the smaller row counts of prompt_rows_test::compare_rows the quantiser and both
+// matrix kernels must give, row for row, the bits they give at 512 rows, and leave the guard rows behind the last
+// row of every output unchanged.
+//
 // Wrong-scale control: the same kernels run with every activation scale d multiplied by 1.0625. The checks must
 // leave their budget wherever the host says the wrong scale moves the result by more than four budgets, and the
 // wrong-scale outputs must equal the host's prediction for the wrong scales. A check that cannot see a wrong scale
 // would pass this fixture whatever the kernels did. The quantiser check has its own control: a corrupted scale and
 // a corrupted value must be reported.
+//
+// With --time the test compares nothing: it prints the median wall time of the FFN group at each row count of
+// prompt_rows_test::timing_rows, for the 8-bit kernels (both quantisations included) and for the same matmuls on
+// the ordinary oneDNN route (which includes its own F32 -> F16 cast of the activation).
 //
 // The process exits 1 on any failure, 77 when there is no SYCL GPU or the device is not a G31. It opens the card:
 // run it by hand (CLAUDE.md, "Running Tests"), pinned to the B70.
@@ -27,6 +35,7 @@
 #include "mem-ops.hpp"
 #include "q4-int8-plan.hpp"
 #include "q4-int8-prompt.hpp"
+#include "test-sycl-prompt-rows.hpp"
 #include "unified-cache.hpp"
 
 #include <algorithm>
@@ -40,6 +49,16 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+using prompt_rows_test::compare_rows;
+using prompt_rows_test::gpu_io;
+using prompt_rows_test::guard_byte;
+using prompt_rows_test::guarded;
+using prompt_rows_test::median_ms;
+using prompt_rows_test::q4_weight;
+using prompt_rows_test::reference_group_ms;
+using prompt_rows_test::require;
+using prompt_rows_test::timing_rows;
 
 namespace int8_ref {
 
@@ -265,12 +284,6 @@ constexpr int    k_up       = ggml_sycl_q4_int8_k_up;
 constexpr int    k_down     = ggml_sycl_q4_int8_k_down;
 constexpr size_t min_detect = 20;       // detectable wrong-scale samples the control needs
 constexpr float  wrong_d    = 1.0625f;  // the wrong scale of the control: every d times this
-
-void require(bool ok, const char * what) {
-    if (!ok) {
-        throw std::runtime_error(what);
-    }
-}
 
 template <class F> void parallel_for(size_t n, F && f) {
     const size_t             nt = std::max<size_t>(1, std::min<size_t>(8, std::thread::hardware_concurrency()));
@@ -647,9 +660,150 @@ bool report_control(const char * what, const verdict & v) {
     return ok;
 }
 
+// ---- fewer rows than 512
+
+// The Q4_K weights of the group on the card.
+struct dev_weights {
+    const void * gate;
+    const void * up;
+    const void * down;
+};
+
+// Bit comparison of the first values of `full` against `got`; prints the first difference.
+template <class T>
+bool same_prefix(const char * what, int n_rows, const std::vector<T> & got, const std::vector<T> & full, size_t cols) {
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (std::memcmp(&got[i], &full[i], sizeof(T)) != 0) {
+            std::fprintf(stderr, "  MISMATCH %s rows %d: first difference from the 512-row run at row %zu column %zu\n",
+                         what, n_rows, i / cols, i % cols);
+            return false;
+        }
+    }
+    return true;
+}
+
+// The first `n_rows` rows of `x` quantised on the card. q must equal the 512-row run's q; a scale of a row of the
+// batch must equal the 512-row run's, the scales up to the next multiple of 32 must be 0 and the rest untouched.
+struct rows_act {
+    guarded q, d;
+    bool    ok;
+};
+
+rows_act quantise_rows(const gpu_io & gpu, const std::vector<uint16_t> & x, const host_act & full, int n_rows) {
+    const int                   k       = full.k;
+    const size_t                d_bytes = ggml_sycl_q4_int8_act_d_bytes(k);
+    const ggml_sycl::mem_handle halves  = gpu.alloc_activation(x, k, n_rows);
+    rows_act                    a{ guarded(gpu, static_cast<size_t>(k), n_rows), guarded(gpu, d_bytes, 1), true };
+    ggml_sycl_q4_int8_quantize(gpu.q, static_cast<const sycl::half *>(gpu.ptr(halves)), k,
+                               static_cast<int8_t *>(gpu.ptr(a.q.h)), static_cast<float *>(gpu.ptr(a.d.h)), n_rows)
+        .wait_and_throw();
+
+    std::vector<int8_t> q(static_cast<size_t>(n_rows) * k);
+    a.ok = a.q.read(gpu, q.data(), "quantiser q", n_rows);
+    a.ok &= same_prefix("quantiser q", n_rows, q, full.q, static_cast<size_t>(k));
+
+    std::vector<float> d(d_bytes / sizeof(float));
+    a.ok &= a.d.read(gpu, d.data(), "quantiser d", 1);
+    float untouched;
+    std::memset(&untouched, guard_byte, sizeof(untouched));
+    const int written = (n_rows + 31) / 32 * 32;
+    size_t    wrong   = 0;
+    for (size_t i = 0; i < d.size(); ++i) {
+        const int   r    = static_cast<int>(i % rows);
+        const float want = r < n_rows ? full.d[i] : (r < written ? 0.0f : untouched);
+        wrong += std::memcmp(&d[i], &want, sizeof(float)) != 0;
+    }
+    if (wrong) {
+        std::fprintf(stderr, "  MISMATCH quantiser d rows %d: %zu scales differ\n", n_rows, wrong);
+        a.ok = false;
+    }
+    return a;
+}
+
+// Quantiser, joint and down at `n_rows` rows against their 512-row results.
+bool check_rows(const gpu_io &                gpu,
+                const dev_weights &           w,
+                const std::vector<uint16_t> & x_up,
+                const host_act &              full_up,
+                const std::vector<uint16_t> & full_mid,
+                const std::vector<uint16_t> & x_down,
+                const host_act &              full_down,
+                const std::vector<float> &    full_res,
+                int                           n_rows) {
+    const rows_act up   = quantise_rows(gpu, x_up, full_up, n_rows);
+    const rows_act down = quantise_rows(gpu, x_down, full_down, n_rows);
+    bool           ok   = up.ok && down.ok;
+
+    const guarded mid(gpu, k_down * sizeof(uint16_t), n_rows);
+    ggml_sycl_q4_int8_joint(gpu.q, w.gate, w.up, static_cast<const int8_t *>(gpu.ptr(up.q.h)),
+                            static_cast<const float *>(gpu.ptr(up.d.h)), static_cast<sycl::half *>(gpu.ptr(mid.h)),
+                            n_rows)
+        .wait_and_throw();
+    std::vector<uint16_t> got_mid(static_cast<size_t>(n_rows) * k_down);
+    ok &= mid.read(gpu, got_mid.data(), "joint", n_rows);
+    ok &= same_prefix("joint", n_rows, got_mid, full_mid, k_down);
+
+    const guarded res(gpu, k_up * sizeof(float), n_rows);
+    ggml_sycl_q4_int8_down(gpu.q, w.down, static_cast<const int8_t *>(gpu.ptr(down.q.h)),
+                           static_cast<const float *>(gpu.ptr(down.d.h)), static_cast<float *>(gpu.ptr(res.h)), n_rows)
+        .wait_and_throw();
+    std::vector<float> got_res(static_cast<size_t>(n_rows) * k_up);
+    ok &= res.read(gpu, got_res.data(), "down", n_rows);
+    ok &= same_prefix("down", n_rows, got_res, full_res, k_up);
+    return ok;
+}
+
+// ---- --time: the FFN group at each row count, 8-bit kernels beside the ordinary route
+
+void run_timing(const gpu_io &      gpu,
+                ggml_backend_t      backend,
+                const dev_weights & w,
+                const q4_weight &   gate,
+                const q4_weight &   up,
+                const q4_weight &   down,
+                xorshift &          rng) {
+    const std::vector<uint16_t> x = make_activation(rng, ACT_RANDOM, k_up, 8.0f);
+    std::vector<float>          x32(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        x32[i] = ggml_fp16_to_fp32(x[i]);
+    }
+
+    std::printf("ms per FFN group, median of 7\n%6s  %10s %10s\n", "rows", "8-bit", "onednn");
+    for (const int n_rows : timing_rows) {
+        const size_t                values   = static_cast<size_t>(n_rows);
+        const ggml_sycl::mem_handle halves   = gpu.alloc_activation(x, k_up, n_rows);
+        const ggml_sycl::mem_handle up_act   = gpu.alloc(ggml_sycl_q4_int8_act_bytes(k_up, n_rows));
+        const ggml_sycl::mem_handle down_act = gpu.alloc(ggml_sycl_q4_int8_act_bytes(k_down, n_rows));
+        const ggml_sycl::mem_handle mid      = gpu.alloc(values * k_down * sizeof(uint16_t));
+        const ggml_sycl::mem_handle res      = gpu.alloc(values * k_up * sizeof(float));
+        int8_t *                    up_q     = static_cast<int8_t *>(gpu.ptr(up_act));
+        int8_t *                    down_q   = static_cast<int8_t *>(gpu.ptr(down_act));
+        float *      up_d   = reinterpret_cast<float *>(up_q + ggml_sycl_q4_int8_act_q_bytes(k_up, n_rows));
+        float *      down_d = reinterpret_cast<float *>(down_q + ggml_sycl_q4_int8_act_q_bytes(k_down, n_rows));
+        sycl::half * mid_h  = static_cast<sycl::half *>(gpu.ptr(mid));
+
+        const double ms  = median_ms([&]() {
+            ggml_sycl_q4_int8_quantize(gpu.q, static_cast<const sycl::half *>(gpu.ptr(halves)), k_up, up_q, up_d,
+                                        n_rows);
+            ggml_sycl_q4_int8_joint(gpu.q, w.gate, w.up, up_q, up_d, mid_h, n_rows);
+            ggml_sycl_q4_int8_quantize(gpu.q, mid_h, k_down, down_q, down_d, n_rows);
+            ggml_sycl_q4_int8_down(gpu.q, w.down, down_q, down_d, static_cast<float *>(gpu.ptr(res)), n_rows)
+                .wait_and_throw();
+        });
+        const double ref = reference_group_ms(backend, { &gate, &up, &down }, true, x32, k_up, n_rows);
+        std::printf("%6d  %10.2f %10.2f\n", n_rows, ms, ref);
+        std::fflush(stdout);
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    const bool timing = argc == 2 && std::strcmp(argv[1], "--time") == 0;
+    if (argc > 1 && !timing) {
+        std::fprintf(stderr, "usage: %s [--time]\n", argv[0]);
+        return 1;
+    }
     try {
         bool have_gpu = false;
         for (const auto & d : sycl::device::get_devices()) {
@@ -677,31 +831,18 @@ int main() {
         std::fprintf(stderr, "device %s, driver %s\n", q.get_device().get_info<sycl::info::device::name>().c_str(),
                      driver.c_str());
 
-        auto alloc_dev = [&](size_t bytes) -> ggml_sycl::mem_handle {
-            ggml_sycl::alloc_request req{};
-            req.queue                          = &q;
-            req.device                         = device;
-            req.size                           = bytes;
-            req.intent.role                    = ggml_sycl::alloc_role::COMPUTE;
-            req.intent.category                = ggml_sycl::runtime_category::COMPUTE;
-            req.intent.constraints.must_device = true;
-            ggml_sycl::mem_handle         h    = ggml_sycl::unified_allocate(req);
-            const ggml_sycl::resolved_ptr r    = h.resolve(device);
-            require(h.valid() && r.on_device && r.ptr != nullptr, "device compute allocation failed");
-            return h;
+        const gpu_io gpu{ q, device };
+        auto         alloc_dev = [&](size_t bytes) {
+            return gpu.alloc(bytes);
         };
         auto ptr_of = [&](const ggml_sycl::mem_handle & h) {
-            return h.resolve(device).ptr;
+            return gpu.ptr(h);
         };
         auto upload = [&](const ggml_sycl::mem_handle & dst, const void * src, size_t bytes) {
-            ggml_sycl::mem_handle src_h =
-                ggml_sycl_memcpy_handle_for_raw_ptr(src, -1, GGML_LAYOUT_AOS, false, false, bytes);
-            ggml_sycl::mem_copy_async(dst, src_h, bytes, q).wait_and_throw();
+            gpu.upload(dst, src, bytes);
         };
         auto download = [&](void * dst, const ggml_sycl::mem_handle & src, size_t bytes) {
-            ggml_sycl::mem_handle dst_h =
-                ggml_sycl_memcpy_handle_for_raw_ptr(dst, -1, GGML_LAYOUT_AOS, false, false, bytes);
-            ggml_sycl::mem_copy_async(dst_h, src, bytes, q).wait_and_throw();
+            gpu.download(dst, src, bytes);
         };
 
         xorshift rng;
@@ -717,6 +858,12 @@ int main() {
         upload(hwg, wg.data(), wg.size());
         upload(hwu, wu.data(), wu.size());
         upload(hwd, wd.data(), wd.size());
+        const dev_weights weights{ ptr_of(hwg), ptr_of(hwu), ptr_of(hwd) };
+        if (timing) {
+            run_timing(gpu, backend.get(), weights, { wg, k_up, k_down }, { wu, k_up, k_down }, { wd, k_down, k_up },
+                       rng);
+            return 0;
+        }
 
         // One activation on the card: the halves, the quantiser's int8 and scales (one buffer, d after q, as the
         // backend lays it out), read back.
@@ -729,13 +876,14 @@ int main() {
         auto quantise = [&](const std::vector<uint16_t> & x, int k, quant_stats & stats) {
             dev_act a;
             a.halves  = alloc_dev(x.size() * sizeof(uint16_t));
-            a.q_bytes = ggml_sycl_q4_int8_act_q_bytes(k);
-            a.bytes   = ggml_sycl_q4_int8_act_bytes(k);
+            a.q_bytes = ggml_sycl_q4_int8_act_q_bytes(k, rows);
+            a.bytes   = ggml_sycl_q4_int8_act_bytes(k, rows);
             a.buf     = alloc_dev(a.bytes);
             upload(a.halves, x.data(), x.size() * sizeof(uint16_t));
             uint8_t * base = static_cast<uint8_t *>(ptr_of(a.buf));
             ggml_sycl_q4_int8_quantize(q, static_cast<const sycl::half *>(ptr_of(a.halves)), k,
-                                       reinterpret_cast<int8_t *>(base), reinterpret_cast<float *>(base + a.q_bytes))
+                                       reinterpret_cast<int8_t *>(base), reinterpret_cast<float *>(base + a.q_bytes),
+                                       rows)
                 .wait_and_throw();
             std::vector<uint8_t> raw(a.bytes);
             download(raw.data(), a.buf, a.bytes);
@@ -764,7 +912,7 @@ int main() {
             const uint8_t *       base = static_cast<const uint8_t *>(ptr_of(a.buf));
             ggml_sycl_q4_int8_joint(q, ptr_of(hwg), ptr_of(hwu), reinterpret_cast<const int8_t *>(base),
                                     reinterpret_cast<const float *>(base + a.q_bytes),
-                                    static_cast<sycl::half *>(ptr_of(mid)))
+                                    static_cast<sycl::half *>(ptr_of(mid)), rows)
                 .wait_and_throw();
             std::vector<uint16_t> out(static_cast<size_t>(rows) * k_down);
             download(out.data(), mid, out.size() * sizeof(uint16_t));
@@ -774,7 +922,8 @@ int main() {
             ggml_sycl::mem_handle res  = alloc_dev(static_cast<size_t>(rows) * k_up * sizeof(float));
             const uint8_t *       base = static_cast<const uint8_t *>(ptr_of(a.buf));
             ggml_sycl_q4_int8_down(q, ptr_of(hwd), reinterpret_cast<const int8_t *>(base),
-                                   reinterpret_cast<const float *>(base + a.q_bytes), static_cast<float *>(ptr_of(res)))
+                                   reinterpret_cast<const float *>(base + a.q_bytes), static_cast<float *>(ptr_of(res)),
+                                   rows)
                 .wait_and_throw();
             std::vector<float> out(static_cast<size_t>(rows) * k_up);
             download(out.data(), res, out.size() * sizeof(float));
@@ -833,6 +982,16 @@ int main() {
             const std::vector<float> res = run_down(a_down);
             failed += !report_honest("down", name, judge(down_preds(a_down.host, nullptr), down_values(res), false));
 
+            for (const int n_rows : compare_rows) {
+                if (n_rows == rows) {
+                    continue;
+                }
+                const bool ok = check_rows(gpu, weights, x_up, a_up.host, mid, x_down, a_down.host, res, n_rows);
+                std::fprintf(stderr, "  %s rows %d equal the first rows of the 512-row run [%s]\n",
+                             ok ? "PASS" : "FAIL", n_rows, name);
+                failed += !ok;
+            }
+
             if (kind == ACT_RANDOM) {
                 const host_act wrong_up = corrupt(a_up);
                 const auto     mid_w    = run_joint(a_up);
@@ -870,7 +1029,8 @@ int main() {
             return 1;
         }
         std::fprintf(stderr,
-                     "PASS: 8-bit quantiser, joint and down kernels within budget, wrong-scale controls caught\n");
+                     "PASS: 8-bit quantiser, joint and down kernels within budget, equal in bits at every row "
+                     "count, wrong-scale controls caught\n");
         return 0;
     } catch (const std::exception & e) {  // a sycl::exception is a std::exception: a device failure is a failure
         std::fprintf(stderr, "FAIL: %s\n", e.what());
