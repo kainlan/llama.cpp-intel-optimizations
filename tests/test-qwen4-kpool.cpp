@@ -774,7 +774,7 @@ static void check_decode_growth(int n_layer) {
     GGML_ASSERT(control.replans[0] == 1 && control.replans[25] == 2 && control.replans[26] == 3 &&
                 control.replans.back() == 3);
 
-    // LLAMA_QWEN4_KPOOL_CPU=1: the caches are host data, so the reduction runs on the CPU backend. The nodes are the
+    // The CPU reduction: the caches are host data, so the reduction runs on the CPU backend. The nodes are the
     // plain graph's, so it never re-plans, at any pool count (the pad steps from 448 to 512 at the 26th step), and the
     // bytes are the plain run's.
     int        bad     = 0;
@@ -823,7 +823,7 @@ static void check_decode_growth(int n_layer) {
     GGML_ASSERT(bad == 0 && "a decode step reads a device result before the device ran it");
 }
 
-// The reduction the opt-in pins, on the real CPU kernels, against a scalar left-to-right sum and against the plain
+// The reduction the CPU default pins, on the real CPU kernels, against a scalar left-to-right sum and against the plain
 // chain: the same IEEE operations in the same order give the same bits for subnormals, large and mixed-sign values.
 // The rows are gathered from a cache tensor in a CPU buffer, which is what makes them host data.
 static void check_kpool_cpu_math(ggml_type type, int count, int members) {
@@ -921,8 +921,8 @@ static std::string kpool_chain_signature(const ggml_tensor * t, const ggml_tenso
     return s + ")";
 }
 
-// With the opt-in unset, or on a layer whose rows are not host data, the graph is the plain reduction node for node,
-// and nothing is pinned; with the opt-in set on host data the nodes are still the same, the pin is all that differs.
+// With the CPU reduction off, or on a layer whose rows are not host data, the graph is the plain reduction node for node,
+// and nothing is pinned; with it on over host data the nodes are still the same, the pin is all that differs.
 static void check_kpool_reduce_graph() {
     ggml_context_ptr        cache_ctx(ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true }));
     auto *                  host_keys = ggml_new_tensor_2d(cache_ctx.get(), GGML_TYPE_F32, 2 * width, 64);
@@ -975,6 +975,74 @@ static void check_kpool_reduce_graph() {
     }
 }
 
+// The CPU reduction is the default; only "0" turns it off.
+static void check_kpool_cpu_default() {
+    GGML_ASSERT(qwen4_kpool_cpu_enabled(nullptr) && "the CPU reduction is off when the variable is unset");
+    GGML_ASSERT(!qwen4_kpool_cpu_enabled("0"));
+    GGML_ASSERT(qwen4_kpool_cpu_enabled("1"));
+}
+
+// The load measure sizes the compute buffers with ggml_backend_sched_reserve_size, the context reserves them with
+// ggml_backend_sched_reserve: with the reduction pinned both must see the same split, and the device needs less.
+static void check_kpool_measure_reserve() {
+    struct sizes_t {
+        size_t measured[2];
+        size_t reserved[2];
+    };
+
+    auto run = [](bool cpu_reduce) {
+        auto gpu                   = dummy_sched_backend::make(1 << 28);
+        auto cpu                   = dummy_sched_backend::make(1 << 28);
+        gpu->device.iface.get_type = [](ggml_backend_dev_t) {
+            return GGML_BACKEND_DEVICE_TYPE_GPU;
+        };
+        ggml_backend_t             backends[] = { &gpu->backend, &cpu->backend };
+        ggml_backend_buffer_type_t types[]    = { &gpu->buffer_type, &cpu->buffer_type };
+
+        ggml_context_ptr        host_ctx(ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true }));
+        auto *                  keys = ggml_new_tensor_2d(host_ctx.get(), GGML_TYPE_F32, width, 4 * 512);
+        ggml_backend_buffer_ptr host_buf(ggml_backend_alloc_ctx_tensors_from_buft(host_ctx.get(), &cpu->buffer_type));
+        GGML_ASSERT(host_buf);
+        ggml_context_ptr        dev_ctx(ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true }));
+        auto *                  weight = ggml_new_tensor_2d(dev_ctx.get(), GGML_TYPE_F32, width, width);
+        ggml_backend_buffer_ptr dev_buf(ggml_backend_alloc_ctx_tensors_from_buft(dev_ctx.get(), &gpu->buffer_type));
+        GGML_ASSERT(dev_buf);
+        // a weight keeps its product on the device, like the norm after the reduction
+        ggml_backend_buffer_set_usage(dev_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        sizes_t res = {};
+        for (bool measure : { true, false }) {
+            ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, types, 2, 512, false, false));
+            ggml_context_ptr       ctx(ggml_init({ 16 << 20, nullptr, true }));
+            auto *                 ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 4 * 512);
+            ggml_set_input(ids);
+            auto * rows  = ggml_get_rows(ctx.get(), keys, ids);
+            auto * mean  = qwen4_kpool_reduce(ctx.get(), rows, 4, cpu_reduce, [&](ggml_tensor * t) {
+                ggml_backend_sched_set_tensor_backend(sched.get(), t, backends[1]);
+            });
+            auto * graph = ggml_new_graph(ctx.get());
+            ggml_build_forward_expand(graph, ggml_mul_mat(ctx.get(), weight, mean));
+            if (measure) {
+                ggml_backend_sched_reserve_size(sched.get(), graph, res.measured);
+            } else {
+                GGML_ASSERT(ggml_backend_sched_reserve(sched.get(), graph));
+                for (int i = 0; i < 2; ++i) {
+                    res.reserved[i] = ggml_backend_sched_get_buffer_size(sched.get(), backends[i]);
+                }
+            }
+        }
+        return res;
+    };
+
+    const sizes_t on  = run(true);
+    const sizes_t off = run(false);
+    std::fprintf(stderr, "kpool measure: cpu measured %zu/%zu reserved %zu/%zu, device measured %zu/%zu\n",
+                 on.measured[0], on.measured[1], on.reserved[0], on.reserved[1], off.measured[0], off.measured[1]);
+    GGML_ASSERT(on.measured[0] == on.reserved[0] && on.measured[1] == on.reserved[1] &&
+                "the measured sizes are not the reserved sizes");
+    GGML_ASSERT(on.measured[0] < off.measured[0]);
+}
+
 // Edge census of one QSA attention layer of one decode step, the scoping probe of llama.cpp-h2gj. The graph has the
 // shape of the layer in the archived decode (ple-replay 8d264ae8b0): twelve scheduler input copies per layer, eight
 // of them on the host tier. Every op is pinned to the backend it has in the archive (the SYCL ops to the device, the
@@ -982,8 +1050,7 @@ static void check_kpool_reduce_graph() {
 // scheduler puts it on the device because the norm after it is a device weight). The probe only counts: it runs no
 // kernel, so it says which copies the scheduler makes, never whether the numbers stay the same.
 struct edge_opts {
-    bool kpool_cpu =
-        false;  // LLAMA_QWEN4_KPOOL_CPU=1: the production reduction, pinned to the CPU where its rows are host data
+    bool kpool_cpu = false;  // the production reduction, pinned to the CPU where its rows are host data
     bool kv_pack  = false;  // the three host cache write sources packed on the device, one transfer, one CPU cont
     bool reorder = false;  // the pooled key gather expanded before the indexer query, so no split is left without input
     bool idx_cpu =
@@ -1269,6 +1336,8 @@ int main() {
     }
     check_kpool_cpu_math(GGML_TYPE_F32, 5, 2);
     check_kpool_reduce_graph();
+    check_kpool_cpu_default();
+    check_kpool_measure_reserve();
     check_edge_census();
     check_edge_census_device_kv();
     check_edge_census_room();

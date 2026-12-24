@@ -25,6 +25,7 @@
 #include "llama-residency-fixpoint.h"
 #include "llama-sampler.h"
 #include "llama.h"
+#include "models/qwen4-kpool.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1454,8 +1455,7 @@ llama_context::llama_context(
 
     // The CPU reduction pins five ops of a layer whose key cache is host data; the layer decides, not the sequence count.
     if (model.arch == LLM_ARCH_QWEN4EXP) {
-        const char * kpool_cpu  = getenv("LLAMA_QWEN4_KPOOL_CPU");
-        cparams.qwen4_kpool_cpu = kpool_cpu && strcmp(kpool_cpu, "1") == 0;
+        cparams.qwen4_kpool_cpu = qwen4_kpool_cpu_enabled(getenv("LLAMA_QWEN4_KPOOL_CPU"));
     }
 
     // only the PLE conv uses it, skip the probe for the other models

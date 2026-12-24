@@ -32,7 +32,8 @@ The default alone moves by 1.7 ms between loads, so the 2.42 ms that one pair ga
 default load beside it. Packing and P5 end at the same step time. The quiet pair gives 0.48/30 = 16 us an edge, and even
 that is one pair. **Every ceiling below was computed with 60 to 96 us and is about five times too high.**
 
-Decisions (`llama.cpp-h2gj`): P5 stays as an opt-in and replaces packing. P1 (20 edges, about 0.3 ms, 31 MB more host
+Decisions (`llama.cpp-h2gj`): P5 stays as an opt-in and replaces packing (since 2026-12-24 it is the default, see the P5
+section). P1 (20 edges, about 0.3 ms, 31 MB more host
 compute buffer at a 512-token micro-batch) and P2 (23 exposed edges, about 0.4 ms, not bit exact) are not admitted, and
 neither are P3, P4 and P7. P1 is written but not built (branch `q4r-gbfv`, `1880c12fcf`). Data:
 `qwen4-b70-kpool-cpu-87f6604b57.tsv`.
@@ -203,11 +204,12 @@ produced in an earlier SYCL split.
 
 ### P5, the k-pool mean on the CPU (instead of packing)
 
-**Implemented, opt-in `LLAMA_QWEN4_KPOOL_CPU=1`** (`llama.cpp-26ub`). `qwen4_kpool_reduce` in `src/models/qwen4-kpool.h`
+**Implemented, on by default since 2026-12-24** (`llama.cpp-26ub`, default in `llama.cpp-9gah`);
+`LLAMA_QWEN4_KPOOL_CPU=0` turns it off. The device reduction of a host key cache kept four strided views of the row block
+in the compute buffer, which made the MTP draft context too large for a B70 that holds the target. `qwen4_kpool_reduce` in `src/models/qwen4-kpool.h`
 is the one entry: `build_qsa_sel` and `check_edge_census` both call it. A layer takes the pin only when the cache tensor
 its `get_rows` reads has a host buffer (`ggml_backend_buffer_is_host`); the environment, the layer number and the context
-size decide nothing, and a device-KV layer, or a graph whose cache has no buffer yet, builds the graph it builds without
-the flag. The helper pins exactly the five ops (cont of the first slice, three adds, scale) and builds the nodes of the
+size decide nothing, and a device-KV layer, or a cache without a buffer, builds the plain graph. The helper pins exactly the five ops (cont of the first slice, three adds, scale) and builds the nodes of the
 unpacked reduction at every pool count, so the reserve and every decode graph have the same nodes. The
 packing switch it once won over was removed on 2026-12-23 (`llama.cpp-afvr`), so a device-KV layer builds the plain graph.
 

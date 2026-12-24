@@ -527,10 +527,10 @@ at that prediction, mean 0.03, growing to about 1.1 and 0.13). Host evidence, `t
   value of a pooled key decides nothing: a NaN key scores 0 (the ReLU of the indexer), only the mask drops a pool. No
   pooled key, however wrong, can change the logits of these steps on the host tier layers. The logits changed through
   something the re-plan moved, not through the packed data.
-- `LLAMA_QWEN4_KPOOL_CPU=1` (`llama.cpp-26ub`, opt-in, off by default): on a layer whose key cache is
-  host data, the cont, the three adds and the scale of the k-pool mean run on the CPU backend, so the scheduler copies
+- `LLAMA_QWEN4_KPOOL_CPU` (`llama.cpp-26ub`; on by default since 2026-12-24, `llama.cpp-9gah`, `=0` turns it off): on a
+  layer whose key cache is host data, the cont, the three adds and the scale of the k-pool mean run on the CPU backend, so the scheduler copies
   one mean (128 x pools floats) instead of four strided views. Same nodes at every pool count: no decode re-plan.
-  A device-KV layer ignores it. The host test pins the nine
+  A device-KV layer ignores it. The default flip is for the compute buffer, not the step time. The host test pins the nine
   copies a layer against twelve and the bytes of the chain against the plain one. On the B70 its logits are byte-identical
   to the default with replay on and with replay off, and a step is 0.48 ms shorter (one quiet pair). Packing ends at the
   same step time: the 2.42 ms above came from a slow default load. See `qwen4-decode-edges.md`.
