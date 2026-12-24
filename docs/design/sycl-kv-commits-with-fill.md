@@ -499,6 +499,12 @@ each writer and see the refusal, and condition 2 below must catch a writer nobod
 
 **GO with conditions.** Signed: `llama.cpp-tlsj` design review, 2026-12-23.
 
+**On hold since 2026-12-23, before K5 was built.** A measurement in the model
+([KV on the device](../backend/data/qwen4-decode-kv-on-device.md)) shows 12.94 ms a step when all KV of the ten layers,
+the indexer included, is on the B70, at nearly the same expert count. This mirror holds K and V only and removes 3 of
+the 12 scheduler copies a layer, so its estimate stays 3.5 to 3.9 ms. The same data show that giving up experts for KV
+room costs little. K5 waits for a revised design that moves the whole decode KV of a layer.
+
 For: every reader and writer of a host-KV layer is listed, and each hazard found has a refusal with a host test. The way
 back needs no copy and no allocation. K and V of the 1,766-token run fit in room the planner left free. Against: the
 gain clears the bar by 0.45 ms at best and not at all in the low case, the default attention form cannot use the
