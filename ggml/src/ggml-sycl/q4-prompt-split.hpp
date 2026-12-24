@@ -44,9 +44,9 @@ struct q4_prompt_kv_leaf {
 //
 // The model is fitted on 512 rows. At fewer rows oneDNN changes its own order with the row count, so kernel and
 // oneDNN bits can differ there: on the B70 (driver 26.44, the build's oneDNN) down and O differed at 257 rows, Q
-// and the attention gate at 256, and K and V at 448 and at every smaller count tested. The error against exact
-// arithmetic stayed of the size seen at 512 rows. The gate and up kernel has not been compared below 512 rows
-// (test-sycl-q4-prompt-device).
+// and the attention gate at 256, and K and V at 448 and at every smaller count tested. Gate and up equalled it
+// at 500, 448 and 256 rows and differed at 257, 128, 96 and 64, in about 0.1 % of the F16 outputs. The error against
+// exact arithmetic stayed of the size seen at 512 rows (test-sycl-q4-prompt-device).
 constexpr int q4_prompt_split(int K, int N, int row, int col, int rows = q4_prompt_rows_max) {
     const int row_tiles = rows > 256 ? 2 : 1;
     const int tiles = row_tiles == 2 ? N / 128 : N / 256, length = K / 32 + 1;
