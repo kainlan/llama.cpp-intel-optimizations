@@ -13,6 +13,7 @@
 #include "llama-measure-plan.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-sched-copies.h"
 #include "llama.h"
 
 #include <array>
@@ -919,6 +920,7 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+    llama_sched_copies gf_prev_copies;  // the copies the scheduler makes in the graph of gf_res_prev_active
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

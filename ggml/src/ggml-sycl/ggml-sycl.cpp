@@ -140238,6 +140238,12 @@ static sycl::queue * ggml_sycl_kv_room_queue(int device) {
     return queue;
 }
 
+// Command graphs this thread has submitted.  llama.cpp reads it before and after a decode step, to count the step's
+// replays.
+uint64_t ggml_backend_sycl_graph_exec_submits(void) {
+    return ggml_sycl::graph_exec_submits();
+}
+
 // The decode KV room's copy.  The room buffers' own stream is not the graphs' queue, and neither set_tensor nor
 // get_tensor waits for graphs, so the copy is queued on the graphs' queue, after the graphs and copies before it and
 // before those after it.  No host wait: ggml_backend_sycl_kv_room_wait() is the wait, and it comes before either buffer
@@ -143083,6 +143089,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_kv_room_wait") == 0) {
         return (void *) ggml_backend_sycl_kv_room_wait;
+    }
+    if (strcmp(name, "ggml_backend_sycl_graph_exec_submits") == 0) {
+        return (void *) ggml_backend_sycl_graph_exec_submits;
     }
     if (strcmp(name, "ggml_backend_sycl_push_kv_layer_mask_from_dev") == 0) {
         return (void *) ggml_backend_sycl_push_kv_layer_mask_from_dev;

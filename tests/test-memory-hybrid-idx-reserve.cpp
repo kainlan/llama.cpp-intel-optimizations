@@ -179,6 +179,8 @@ static void run_room_decode() {
 
     llama_context_ptr host(llama_init_from_model(model.get(), cp));
 
+    uint64_t n_submits = 0;  // read by the room of `dev` below, during its steps
+
     kv_refs refs;
     cp.cb_eval           = count_kv_refs;
     cp.cb_eval_user_data = &refs;
@@ -195,6 +197,9 @@ static void run_room_decode() {
         return;
     }
     llama_kv_room * room = mem->get_room();
+
+    // one graph per reading: each step counted is one replay
+    room->set_replay_count([&n_submits]() { return ++n_submits; });
 
     bool fail_move_in = false;
     room->set_copy([&](const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
@@ -255,6 +260,19 @@ static void run_room_decode() {
             CHECK(refs.room > 0 && refs.host == 0, "step %d names %u host and %u room tensors", i, refs.host,
                   refs.room);
         }
+    }
+
+    // the context counts the one-token steps of each form, not the prompt; one backend makes one split and no copy
+    const llama_kv_room_steps & in_room = room->get_steps(LLAMA_KV_FORM_ROOM);
+    const llama_kv_room_steps & in_host = room->get_steps(LLAMA_KV_FORM_HOST);
+    CHECK(in_room.n_steps == 10 && in_host.n_steps == 2, "counted %u room and %u host steps", in_room.n_steps,
+          in_host.n_steps);
+    for (const llama_kv_room_steps & s : { in_room, in_host }) {
+        CHECK(s.max_splits == 1, "max splits %d", s.max_splits);
+        CHECK(s.max_input == 0 && s.max_kv == 0 && s.max_other == 0, "copies input %zu kv %zu other %zu", s.max_input,
+              s.max_kv, s.max_other);
+        CHECK(s.n_replays == s.n_steps && s.max_replays == 1, "%llu replays in %u steps, max %llu",
+              (unsigned long long) s.n_replays, s.n_steps, (unsigned long long) s.max_replays);
     }
 
     fprintf(stderr, "test-memory-hybrid-idx-reserve: decode in the room checked\n");

@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
+#include "llama-sched-copies.h"
 
 #include <functional>
 #include <memory>
@@ -119,6 +120,17 @@ enum llama_kv_intent {
     LLAMA_KV_INTENT_GRAPH,       // the tensor of the current form, for a graph; copies nothing
 };
 
+// What the one-token steps of one form did.
+struct llama_kv_room_steps {
+    uint32_t n_steps     = 0;
+    int      max_splits  = 0;
+    size_t   max_input   = 0;  // copies of one step, by kind (llama_sched_copies)
+    size_t   max_kv      = 0;
+    size_t   max_other   = 0;
+    uint64_t n_replays   = 0;
+    uint64_t max_replays = 0;
+};
+
 // A second set of K and V tensors, with fewer cells, for the layers of one memory whose KV is in host memory. A
 // one-token decode step can run on it (LLAMA_KV_FORM_ROOM). Each side records the cells it wrote that the other one
 // does not have, and is brought up to date before it is used. llama_kv_cache reaches its K and V only through an
@@ -179,6 +191,17 @@ public:
     // `value` drops the graph recordings that name the room's tensors
     void set_drop_recordings(std::function<void()> value) { drop = std::move(value); }
 
+    // `value` counts the command graphs submitted so far. Unset, the replays of a step are not counted.
+    void set_replay_count(std::function<uint64_t()> value) { replay_count = std::move(value); }
+
+    uint64_t count_replays() const { return replay_count ? replay_count() : 0; }
+
+    // Counts a one-token step of the current form. Says so at the first step in the room, and at the first one there
+    // that copied KV.
+    void note_step(int n_splits, const llama_sched_copies & copies, uint64_t replays);
+
+    const llama_kv_room_steps & get_steps(llama_kv_form value) const { return steps[value]; }
+
     // Waits for the queued steps and copies, then runs the hook above, once. A release copies nothing back.
     void drop_recordings();
 
@@ -210,6 +233,9 @@ private:
     bool   queued = false;  // copies or room graphs may not have run yet
 
     std::function<void()> drop;
+
+    std::function<uint64_t()> replay_count;
+    llama_kv_room_steps       steps[2];  // indexed by llama_kv_form
 };
 
 class llama_kv_cache : public llama_memory_i {

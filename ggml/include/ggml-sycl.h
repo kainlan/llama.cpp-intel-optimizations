@@ -95,6 +95,10 @@ GGML_BACKEND_API bool ggml_backend_sycl_kv_room_copy(const ggml_tensor * src,
 // Proc name: "ggml_backend_sycl_kv_room_wait".
 GGML_BACKEND_API bool ggml_backend_sycl_kv_room_wait(ggml_backend_buffer_t buffer);
 
+// The command graphs the calling thread has submitted so far, replays included.
+// Proc name: "ggml_backend_sycl_graph_exec_submits".
+GGML_BACKEND_API uint64_t ggml_backend_sycl_graph_exec_submits(void);
+
 // Whether layer `il`'s KV currently lives on-device per the active placement
 // plan. Returns true (today's tiered-device behavior) when no plan is active.
 GGML_BACKEND_API bool ggml_backend_sycl_kv_layer_on_device_from_dev(ggml_backend_dev_t dev, int32_t il);

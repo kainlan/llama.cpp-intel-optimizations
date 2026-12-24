@@ -1,5 +1,6 @@
 // Host only. Exercise the real scheduler copy cut and, separately, run the arithmetic on CPU.
 #include "../ggml/src/ggml-impl.h"
+#include "../src/llama-sched-copies.h"
 #include "../src/models/qwen4-kpool.h"
 #include "dummy-sched-backend.h"
 #include "ggml-cpp.h"
@@ -85,6 +86,51 @@ static void check_split(bool cut, bool reserve) {
         GGML_ASSERT(bytes == (cut ? 4 * row * (4 * count - 3) : 0u));
         ggml_backend_sched_reset(sched.get());
     }
+}
+
+// A graph input, a view of a KV tensor and another tensor, each on the backend other than their reader's: one copy
+// of each kind. With all of them on the reader's backend, no copy.
+static void check_sched_copies(bool split) {
+    auto gpu                   = dummy_sched_backend::make(1 << 27);
+    auto cpu                   = dummy_sched_backend::make(1 << 27);
+    gpu->device.iface.get_type = [](ggml_backend_dev_t) {
+        return GGML_BACKEND_DEVICE_TYPE_GPU;
+    };
+    ggml_backend_t             backends[] = { &gpu->backend, &cpu->backend };
+    ggml_backend_buffer_type_t types[]    = { &gpu->buffer_type, &cpu->buffer_type };
+    ggml_backend_sched_ptr     sched(ggml_backend_sched_new(backends, types, 2, 64, false, false));
+
+    ggml_context_ptr ctx(ggml_init({ 1 << 20, nullptr, true }));
+    auto *           graph = ggml_new_graph_custom(ctx.get(), 64, false);
+    auto *           inp   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, width, 8);
+    auto *           kv    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, width, 64);
+    auto *           other = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, width, 8);
+    ggml_set_input(inp);
+    ggml_set_name(inp, "inp_rows");
+    ggml_set_name(kv, "cache_k_l0");
+    ggml_set_name(other, "leaf_other");
+    auto * view = ggml_view_2d(ctx.get(), kv, width, 8, kv->nb[1], 0);
+    auto * sum  = ggml_add(ctx.get(), ggml_add(ctx.get(), inp, view), other);
+    ggml_build_forward_expand(graph, sum);
+    for (auto * t : { inp, kv, other }) {
+        ggml_backend_sched_set_tensor_backend(sched.get(), t, backends[split ? 1 : 0]);
+    }
+    ggml_backend_sched_set_tensor_backend(sched.get(), sum->src[0], backends[0]);
+    ggml_backend_sched_set_tensor_backend(sched.get(), sum, backends[0]);
+
+    const auto before = llama_sched_copies_sources(graph);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+    const llama_sched_copies res = llama_sched_copies_count(graph, before);
+    std::fprintf(stderr, "sched copies split=%d input=%zu kv=%zu other=%zu names=%s\n", split, res.n_input, res.n_kv,
+                 res.n_other, res.names.c_str());
+
+    GGML_ASSERT(res.n_input == (split ? 1u : 0u));
+    GGML_ASSERT(res.n_kv == (split ? 1u : 0u));
+    GGML_ASSERT(res.n_other == (split ? 1u : 0u));
+    const std::string bytes = std::to_string(ggml_nbytes(inp));
+    GGML_ASSERT(res.names ==
+                (split ? " " + std::string(inp->name) + ":" + bytes + " cache_k_l0:" + bytes + " leaf_other:" + bytes :
+                         std::string()));
 }
 
 // Pin the slice order too: swapping the first two operands can pass a numeric comparison.
@@ -1275,6 +1321,8 @@ int main() {
     check_split(true, false);
     check_split(false, true);
     check_split(true, true);
+    check_sched_copies(true);
+    check_sched_copies(false);
     for (int count : { 1, 58, 129, 130 }) {
         check_math(count, 4);
     }

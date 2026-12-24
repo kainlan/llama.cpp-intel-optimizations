@@ -207,6 +207,17 @@ static void llama_context_wire_kv_room(llama_memory_t memory, const std::vector<
             invalidate(backend, "kv-decode-room-release");
         }
     });
+
+    // the count of one library, for the graphs that the thread of the decode submits
+    using submits_t = uint64_t (*)();
+    for (const auto & backend : backends) {
+        auto submits = reinterpret_cast<submits_t>(llama_context_sycl_proc_addr(
+            ggml_backend_get_device(backend.get()), "ggml_backend_sycl_graph_exec_submits"));
+        if (submits != nullptr) {
+            room->set_replay_count(submits);
+            break;
+        }
+    }
 }
 
 llama_context::kv_room_release::~kv_room_release() {
@@ -6169,6 +6180,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
+    llama_kv_room * room = llama_context_kv_room(memory.get());
+
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
@@ -6202,6 +6215,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        std::vector<const ggml_tensor *> sources;
+        if (room != nullptr) {
+            sources = llama_sched_copies_sources(gf);
+        }
+
         if (!res->allocate_with_inputs(&ubatch, [&] { return sched_alloc_graph(gf); })) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
@@ -6210,6 +6228,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
+        }
+
+        if (room != nullptr) {
+            gf_prev_copies = llama_sched_copies_count(gf, sources);
         }
 
         gf_res_prev_active = res;
@@ -6231,11 +6253,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
+    const bool     count_step   = room != nullptr && ubatch.n_tokens == 1;
+    const uint64_t replays_from = count_step ? room->count_replays() : 0;
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    if (count_step) {
+        room->note_step(ggml_backend_sched_get_n_splits(sched.get()), gf_prev_copies,
+                        room->count_replays() - replays_from);
     }
 
     ret = GGML_STATUS_SUCCESS;
