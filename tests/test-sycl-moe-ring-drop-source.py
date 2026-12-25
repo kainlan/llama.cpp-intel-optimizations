@@ -107,8 +107,9 @@ NO_ROOM_FN = ("static ggml_sycl_ring_no_weight_room ggml_sycl_ring_no_weight_roo
               "const ggml_sycl::placement_plan & plan, size_t weight_room) {")
 NO_ROOM_BODY = ('{ if (weight_room > 0) { return {}; } if (!ggml_sycl_ring_planner_reads_zone(plan)) { return { "its '
                 'multi-device plan in GLOBAL cache mode packs every device to its budget and reads no WEIGHT zone", '
-                'true }; } return { "its plan reads no WEIGHT room on the device, which has no active arena or no '
-                'budget in the plan", false }; }')
+                'true }; } if (plan.other_models_held_bytes != 0) { return { "other live models hold all of the '
+                'shared zone its plan could read", false }; } return { "its plan reads no WEIGHT room on the '
+                'device, which has no active arena or no budget in the plan", false }; }')
 NO_ROOM_CALL = "ggml_sycl_ring_no_weight_room_reason("
 DRY_ANSWER_CALL = "moe_pp_ring_dry_run_answer("
 CAN_RETURN_CALL = "moe_pp_ring_drop_can_return_room("
@@ -518,7 +519,8 @@ def check_decision(s: Sources) -> None:
     if fn(be, NO_ROOM_FN, "D1", "the no-room reason") != squash(NO_ROOM_BODY):
         raise ContractError("FAIL [pin D1]: the no-room reason names none where the WEIGHT room is the planner's own "
                             "figure, the GLOBAL multi-device plan (which a load reads alike) where the planner "
-                            "reads no zone, and otherwise no active arena or no budget")
+                            "reads no zone, the other models where they hold the shared zone, and otherwise no "
+                            "active arena or no budget")
     only_in(be, NO_ROOM_CALL, {"its definition": NO_ROOM_FN, **stage_and_dry}, "D1",
             "the stage and the dry run name why they read no WEIGHT room through the one reason")
     for name, head in stage_and_dry.items():

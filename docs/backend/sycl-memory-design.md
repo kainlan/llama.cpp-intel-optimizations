@@ -282,6 +282,24 @@ lazy-reclaim plan's last change lands, move these items under "Today's code".
 Until each item under "Today's code" is fixed, the sections below describe the mechanism as it runs today; those that
 touch an item name it.
 
+### A load plans the room the live models left (llama.cpp-3f0i)
+
+Several models can be loaded at once, a target and its draft model for one. Every planner reads the room for a load's
+weights and KV from one function, `unified_cache_kv_weight_capacity()`: the budget and the shared KV+weight zone, less
+what the other live models hold in that zone. The load boundary (`unified_cache::begin_model_load`) takes that figure
+after its reclaim and before the load allocates anything, so the load's own weights never count against it, and its
+late pass and mid-load re-plan read the same room. With no other model live the figure is 0 and every plan is the one a
+lone model gets. It is all the zone holds, not a sum over the other models' entries: KV carries no model identity. Their
+optional layout copies are in it too, since those yield to KV admission and never to a load's weights.
+
+Weights that do not fit go to the host in the planner's usual order. A plan whose host part the host budget cannot take
+either is refused at the stage (`placement_plan_other_models_refusal`); with no other model's bytes in the zone an
+over-budget host plan stays a warning of the host ledger. A planned weight the zone then will not take ends the load
+with an ERROR naming the figures (S1 preload), and the load's abort gives back what it staged. The other model stays
+loaded.
+
+The boundary reclaim is eager today. When lazy reclaim replaces it, this figure must leave out the reclaimable room.
+
 ## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
 
 The division of labour between the planner and the dispatcher is fixed, and it

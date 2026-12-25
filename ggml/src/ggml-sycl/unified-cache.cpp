@@ -18874,6 +18874,27 @@ uint32_t unified_cache::live_model_mask() const {
     return live_model_mask_;
 }
 
+void unified_cache::begin_model_load(uint32_t live_mask) {
+    // Publish liveness before the reset consults it: this is a LOAD boundary, so any other model's weights -- including
+    // the ones sitting idle at zero leases between graphs -- must survive it (llama.cpp-0qlw).
+    set_live_model_mask(live_mask);
+    reset_model_weight_entries(weight_reclaim_mode::LOAD_BOUNDARY);
+    // llama.cpp-3f0i: the reset has taken what the reclaim rule permits and this load has allocated nothing yet, so
+    // what is in the shared zone now is what the live models hold: their weights, their KV and whatever else of
+    // theirs lives there, none of which carries a model identity this could be summed from. A live model's optional
+    // layout copies are in it too: they yield to KV admission only, never to a load's weights.
+    const size_t                        zone = arena_active() ? zone_capacity(vram_zone_id::WEIGHT) : 0;
+    const size_t                        free = arena_active() ? zone_available(vram_zone_id::WEIGHT) : 0;
+    std::unique_lock<std::shared_mutex> lock(rw_mutex_);
+    other_models_held_bytes_ = live_mask != 0 && zone > free ? zone - free : 0;
+}
+
+size_t unified_cache::other_models_held_bytes() const {
+    std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+    // With no model left live the figure is from a load whose neighbours are all freed since.
+    return live_model_mask_ != 0 ? other_models_held_bytes_ : 0;
+}
+
 // Is this cache id's owner a buffer? The tag lives in the id itself, so no
 // per-entry field is needed and an entry cannot disagree with its own key.
 static bool cache_id_is_buffer_owned(const ggml_sycl_cache_id & id) noexcept {
@@ -30633,7 +30654,13 @@ size_t unified_cache_kv_arena_capacity(int device_id) {
     return cache->zone_available(vram_zone_id::KV);
 }
 
-size_t unified_cache_kv_weight_capacity(int device_id, size_t vram_budget, bool multi_device) {
+size_t unified_cache_kv_weight_capacity(int      device_id,
+                                        size_t   vram_budget,
+                                        bool     multi_device,
+                                        size_t * other_models_held) {
+    if (other_models_held != nullptr) {
+        *other_models_held = 0;
+    }
     if (!vram_arena_enabled()) {
         return vram_budget;
     }
@@ -30641,7 +30668,13 @@ size_t unified_cache_kv_weight_capacity(int device_id, size_t vram_budget, bool 
                                    get_existing_cache_for_device(device_id) :
                                    nullptr;
     const size_t shared_zone = cache && cache->arena_active() ? cache->zone_capacity(vram_zone_id::WEIGHT) : 0;
-    return kv_weight_capacity(vram_budget, shared_zone);
+    const size_t capacity    = kv_weight_capacity(vram_budget, shared_zone);
+    // Without a zone nothing says what the others hold, and the budget stays the limit.
+    const size_t held        = shared_zone > 0 ? cache->other_models_held_bytes() : 0;
+    if (other_models_held != nullptr) {
+        *other_models_held = held;
+    }
+    return capacity > held ? capacity - held : 0;
 }
 
 size_t unified_cache_kv_vram_available(int device_id, bool multi_device) {
@@ -38946,6 +38979,18 @@ static void record_host_ledger_plan(placement_plan &          plan,
     }
 }
 
+// What a plan made beside other live models adds to its zone and budget lines (llama.cpp-3f0i); empty, so the lines
+// are unchanged, when no other model holds anything in the shared zone.
+static std::string placement_plan_held_text(const placement_plan & plan) {
+    if (plan.other_models_held_bytes == 0) {
+        return {};
+    }
+    char text[96];
+    std::snprintf(text, sizeof(text), ", held by other models=%.1f MB",
+                  plan.other_models_held_bytes / (1024.0 * 1024.0));
+    return text;
+}
+
 // The resident working set (design 5efe §4.5, §7 C5), once per plan beside its Totals line: the plan line, and the
 // WARN when the host-executed mapped bytes exceed resident_room = MemAvailable_pre - expected_host - headroom.
 // expected_host is the plan's charged host figure, the one P3 reads. MemAvailable_pre and the headroom are the planner
@@ -41129,7 +41174,9 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
             // device headroom. Planned weights must fit the actual allocator
             // zone, not an idealized budget, or S1 can mark experts device-
             // planned that zone_alloc(WEIGHT) can never materialize.
-            remaining       = unified_cache_kv_weight_capacity(device_id, vram_budget, /*multi_device=*/false);
+            remaining       = unified_cache_kv_weight_capacity(device_id, vram_budget, /*multi_device=*/false,
+                                                               &plan.other_models_held_bytes);
+            plan.other_models_room_bytes = plan.other_models_held_bytes != 0 ? remaining : 0;
 
             // The RUNTIME charge holds the dense buffers themselves. A compute request they displace
             // needs different room: first the shared zone, then outside the arena. Leave the part the
@@ -41158,9 +41205,10 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
             }
             GGML_LOG_INFO(
                 "[PLACEMENT] Zone reservation: scratch=%.1f MB + oneDNN=%.1f MB + "
-                "runtime=%.1f MB (arena=%.1f MB, weight zone=%.1f MB)\n",
+                "runtime=%.1f MB (arena=%.1f MB, weight zone=%.1f MB%s)\n",
                 scratch_reserve / (1024.0 * 1024.0), onednn_reserve / (1024.0 * 1024.0),
-                runtime_reserve / (1024.0 * 1024.0), arena_total / (1024.0 * 1024.0), remaining / (1024.0 * 1024.0));
+                runtime_reserve / (1024.0 * 1024.0), arena_total / (1024.0 * 1024.0), remaining / (1024.0 * 1024.0),
+                placement_plan_held_text(plan).c_str());
         }
     }
     log_moe_device_policy("MOE-POLICY", device_id, vram_budget, remaining, arena_total, scratch_reserve,
@@ -41674,9 +41722,9 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         plan.host_cpu_owned_bytes / (1024.0 * 1024.0), plan.host_mapped_bytes / (1024.0 * 1024.0),
         plan.host_mapped_source_bytes / (1024.0 * 1024.0));
     placement_plan_log_working_set("[PLACEMENT]", plan, kv_info);
-    GGML_LOG_INFO("[PLACEMENT] Total: %.1f MB device + %.1f MB host (budget=%.1f MB)\n",
+    GGML_LOG_INFO("[PLACEMENT] Total: %.1f MB device + %.1f MB host (budget=%.1f MB%s)\n",
                   plan.vram_bytes / (1024.0 * 1024.0), plan.host_bytes / (1024.0 * 1024.0),
-                  vram_budget / (1024.0 * 1024.0));
+                  vram_budget / (1024.0 * 1024.0), placement_plan_held_text(plan).c_str());
 
     return plan;
 }
@@ -42608,8 +42656,11 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
             // materialization. The WEIGHT zone is the shared KV+weight
             // allocator; packing against the larger VRAM budget can create
             // planned entries that cannot be staged.
+            size_t held     = 0;
             remaining[d] = unified_cache_kv_weight_capacity(device_budgets[d].device_id, device_budgets[d].vram_budget,
-                                                            /*multi_device=*/true);
+                                                            /*multi_device=*/true, &held);
+            plan.other_models_held_bytes += held;
+            plan.other_models_room_bytes += held != 0 ? remaining[d] : 0;
         }
 
         log_moe_device_policy("MOE-POLICY-MULTI", device_budgets[d].device_id, device_budgets[d].vram_budget,
@@ -43763,9 +43814,9 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
         plan.host_cpu_owned_bytes / (1024.0 * 1024.0), plan.host_mapped_bytes / (1024.0 * 1024.0),
         plan.host_mapped_source_bytes / (1024.0 * 1024.0));
     placement_plan_log_working_set("[PLACEMENT-MULTI]", plan, kv_info);
-    GGML_LOG_INFO("[PLACEMENT-MULTI] Total: %.1f MB device + %.1f MB host (budget=%.1f MB)\n",
+    GGML_LOG_INFO("[PLACEMENT-MULTI] Total: %.1f MB device + %.1f MB host (budget=%.1f MB%s)\n",
                   plan.vram_bytes / (1024.0 * 1024.0), plan.host_bytes / (1024.0 * 1024.0),
-                  plan.vram_budget / (1024.0 * 1024.0));
+                  plan.vram_budget / (1024.0 * 1024.0), placement_plan_held_text(plan).c_str());
 
     return plan;
 }
