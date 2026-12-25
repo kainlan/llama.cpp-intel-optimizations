@@ -2953,6 +2953,11 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
         GGML_ASSERT(idx == i - off);
 
+        if (t.parent >= 0 && !llama_batch_ext_set_parent(res, idx, t.parent - off)) {
+            GGML_ABORT("%s: the parent %d of the entry at index %d is outside the sub-batch at %d\n", __func__,
+                       t.parent, i, off);
+        }
+
         for (const llama_seq_id seq_id : t.seq_ids_extra) {
             if (!llama_batch_ext_add_seq(res, idx, seq_id)) {
                 GGML_ABORT("%s: failed to add seq %d to the entry at index %d\n", __func__, seq_id, i);

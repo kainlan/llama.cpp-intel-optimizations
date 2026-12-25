@@ -224,6 +224,13 @@ struct common_speculative_impl {
 
     std::vector<size_t> n_acc_tokens_per_pos; // number of tokens accepted per draft position.
 
+    // the rounds that drafted a tree, not counted above
+    size_t n_tree_rounds = 0;
+    size_t n_tree_nodes  = 0;  // nodes offered
+    size_t n_tree_tokens = 0;  // tokens accepted
+
+    std::vector<size_t> n_tree_tokens_per_depth;  // rounds that accepted this depth
+
     // TODO: track performance of most recent calls
     const bool gen_perf = true; // whether to generate performance stats.
 
@@ -238,6 +245,18 @@ struct common_speculative_impl {
     virtual void begin(llama_seq_id seq_id, const llama_tokens & prompt) = 0;
 
     virtual bool process(const common_batch & batch) = 0;
+
+    // an implementation that drafts trees also overrides the next three
+    virtual bool has_tree() const { return false; }
+
+    virtual bool process_except(const common_batch & batch, const std::vector<llama_seq_id> & /*deferred*/) {
+        return process(batch);
+    }
+
+    virtual bool process_rows(const common_batch & /*batch*/, llama_seq_id /*seq_id*/,
+                              const std::vector<int32_t> & /*rows*/) {
+        return true;
+    }
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
@@ -1241,17 +1260,11 @@ public:
     }
 
     bool process(const common_batch & batch_in) override {
-        if (batch_in.size() <= 0) {
-            return true;
-        }
+        return process_except(batch_in, {});
+    }
 
-        // Target prefill may contain token IDs or multimodal embeddings. Both
-        // produce the target-layer features used to seed the draft KV cache, so
-        // embeddings are injected too, except the pinned ones skipped below.
-        // TODO: revisit after https://github.com/ggml-org/llama.cpp/pull/24669 is merged
-        const bool has_tokens     = batch_in.has_token();
-        const bool has_embeddings = batch_in.has_embd();
-        if (has_tokens == has_embeddings) {
+    bool process_except(const common_batch & batch_in, const std::vector<llama_seq_id> & deferred) override {
+        if (batch_in.size() <= 0) {
             return true;
         }
 
@@ -1271,84 +1284,81 @@ public:
             }
         }
 
+        std::vector<int32_t> rows;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (i_batch_beg[seq_id] < 0 || std::find(deferred.begin(), deferred.end(), seq_id) != deferred.end()) {
+                continue;
+            }
+            rows.clear();
+            for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
+                rows.push_back(k);
+            }
+            if (!process_rows(batch_in, seq_id, rows)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    bool process_rows(const common_batch & batch_in, llama_seq_id seq_id, const std::vector<int32_t> & rows) override {
+        if (rows.empty() || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return true;
+        }
+
+        // Target prefill may contain token IDs or multimodal embeddings. Both
+        // produce the target-layer features used to seed the draft KV cache, so
+        // embeddings are injected too, except the pinned ones skipped below.
+        // TODO: revisit after https://github.com/ggml-org/llama.cpp/pull/24669 is merged
+        const bool has_tokens     = batch_in.has_token();
+        const bool has_embeddings = batch_in.has_embd();
+        if (has_tokens == has_embeddings) {
+            return true;
+        }
+
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
-        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_batch_beg[seq_id] < 0) {
-                continue;
-            }
-            const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+        const int32_t n_rows = (int32_t) rows.size();
 
-            // an M-RoPE image pins all its rows to one position, so a windowed draft
-            // cache cannot free cells for it - skip it, the draft can jump over the gap
-            const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
-            if (has_embeddings && n_rows > 1 && pos_pinned) {
-                continue;
-            }
+        // an M-RoPE image pins all its rows to one position, so a windowed draft
+        // cache cannot free cells for it - skip it, the draft can jump over the gap
+        const bool pos_pinned = batch_in.tokens[rows.front()].pos[0] == batch_in.tokens[rows.back()].pos[0];
+        if (has_embeddings && n_rows > 1 && pos_pinned) {
+            return true;
+        }
 
-            int32_t start_offset = 0;
-            if (swa_bound > 0) {
-                const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
-                start_offset = n_rows;
-                while (start_offset > 0 &&
-                        (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
-                    --start_offset;
-                }
-                if (start_offset > 0) {
-                    const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
-                    const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
-                    if (p_last >= 0 && p_first != p_last + 1) {
-                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
-                    }
+        int32_t start_offset = 0;
+        if (swa_bound > 0) {
+            const llama_pos pos_max = batch_in.tokens[rows.back()].pos[0];
+            start_offset = n_rows;
+            while (start_offset > 0 &&
+                    (int64_t) pos_max - (int64_t) batch_in.tokens[rows[start_offset - 1]].pos[0] < swa_bound) {
+                --start_offset;
+            }
+            if (start_offset > 0) {
+                const llama_pos p_first = batch_in.tokens[rows[start_offset]].pos[0];
+                const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                if (p_last >= 0 && p_first != p_last + 1) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                 }
             }
-            for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
-                const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
+        }
+        for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
+            const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
-                if (use_dev_features) {
-                    // the features are the target batch rows in the target's device buffer
-                    batch_inject.clear();
-                    for (int32_t i = 0; i < n_chunk; ++i) {
-                        const int32_t   row        = i_batch_beg[seq_id] + offset + i;
-                        const llama_pos p          = batch_in.tokens[row].pos[0];
-                        const llama_pos pos_arr[4] = { p, p, p, 0 };
-                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
-                    }
-
-                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
-                    if (rc != 0) {
-                        LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
-                                __func__, rc, (int) n_chunk, (int) offset);
-                        return false;
-                    }
-                    store_context_features(seq_id, n_chunk);
-                    continue;
-                }
-
-                // gather target features per extract layer; the fused decode encodes and
-                // injects them into the K/V cache at the target positions
-                features_buf.resize((size_t) n_chunk * n_embd_enc);
-                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-                    const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
-                    if (!layer) {
-                        GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
-                    }
-                    for (int32_t i = 0; i < n_chunk; ++i) {
-                        float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
-                        std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
-                    }
-                }
-
+            if (use_dev_features) {
+                // the features are the target batch rows in the target's device buffer
                 batch_inject.clear();
                 for (int32_t i = 0; i < n_chunk; ++i) {
-                    const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+                    const int32_t   row        = rows[offset + i];
+                    const llama_pos p          = batch_in.tokens[row].pos[0];
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
-                    batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+                    batch_inject.add_embd_row(row, pos_arr, seq_id, false);
                 }
+
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                 if (rc != 0) {
                     LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
@@ -1356,7 +1366,38 @@ public:
                     return false;
                 }
                 store_context_features(seq_id, n_chunk);
+                continue;
             }
+
+            // gather target features per extract layer; the fused decode encodes and
+            // injects them into the K/V cache at the target positions
+            features_buf.resize((size_t) n_chunk * n_embd_enc);
+            for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+                if (!layer) {
+                    GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
+                }
+                for (int32_t i = 0; i < n_chunk; ++i) {
+                    float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
+                    const float * src = layer + (size_t) rows[offset + i] * n_embd_tgt;
+                    std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+                }
+            }
+
+            batch_inject.clear();
+            for (int32_t i = 0; i < n_chunk; ++i) {
+                const llama_pos p = batch_in.tokens[rows[offset + i]].pos[0];
+                const llama_pos pos_arr[4] = { p, p, p, 0 };
+                batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc },
+                        pos_arr, seq_id, false);
+            }
+            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+            if (rc != 0) {
+                LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                        __func__, rc, (int) n_chunk, (int) offset);
+                return false;
+            }
+            store_context_features(seq_id, n_chunk);
         }
 
         return true;
@@ -1874,6 +1915,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
     }
 
+    bool has_tree() const override { return true; }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
@@ -1937,6 +1980,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
+
+            if (dp.result_tree && dp.tree_nodes > 0) {
+                // the tree takes the selector rows the chain below walks, from the first drafted position on
+                const int32_t n_pos = n_block_tokens - 1;
+                const int32_t depth = dp.n_max > 0 ? std::min(dp.n_max, n_pos) : n_pos;
+                *dp.result_tree = common_draft_tree_build(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, n_pos,
+                        selector_top_k, dp.tree_nodes, depth, params.tree_temp);
+                continue;
+            }
 
             // greedy keeps temperature 1, sampling uses the target's
             const float temp = sample ? dp.temp : 1.0f;
@@ -3845,7 +3897,14 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
     }
 }
 
-bool common_speculative_process(common_speculative * spec, const common_batch & batch) {
+bool common_speculative_has_tree(const common_speculative * spec) {
+    return spec != nullptr && std::any_of(spec->impls.begin(), spec->impls.end(), [](const auto & impl) {
+        return impl->has_tree();
+    });
+}
+
+bool common_speculative_process(common_speculative * spec, const common_batch & batch,
+                                const std::vector<llama_seq_id> & deferred) {
     bool result = true;
 
     if (spec == nullptr) {
@@ -3853,7 +3912,22 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     for (auto & impl : spec->impls) {
-        result = result && impl->process(batch);
+        result = result && impl->process_except(batch, deferred);
+    }
+
+    return result;
+}
+
+bool common_speculative_process_rows(common_speculative * spec, const common_batch & batch, llama_seq_id seq_id,
+                                     const std::vector<int32_t> & rows) {
+    bool result = true;
+
+    if (spec == nullptr) {
+        return result;
+    }
+
+    for (auto & impl : spec->impls) {
+        result = result && impl->process_rows(batch, seq_id, rows);
     }
 
     return result;
@@ -3871,6 +3945,7 @@ void common_speculative_draft(common_speculative * spec) {
 
         for (auto & dp : dparams) {
             GGML_ASSERT(!dp.drafting || dp.result->empty());
+            GGML_ASSERT(!dp.drafting || !dp.result_tree || dp.result_tree->empty());
 
             if (dp.drafting) {
                 n_drafting++;
@@ -3899,6 +3974,15 @@ void common_speculative_draft(common_speculative * spec) {
             }
 
             auto & result = *dp.result;
+
+            if (dp.result_tree && !dp.result_tree->empty()) {
+                dp.drafting = false;
+
+                spec->impl_last[seq_id] = impl.get();
+
+                impl->n_tree_rounds++;
+                impl->n_tree_nodes += dp.result_tree->size();
+            }
 
             // a new draft has been sampled
             if (dp.drafting && !result.empty()) {
@@ -3978,6 +4062,31 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     }
 
     // accept with the rest of the implementations, using is_other == true
+    for (auto & impl_other : spec->impls) {
+        if (impl_other.get() != impl) {
+            impl_other->accept(seq_id, n_accepted, true);
+        }
+    }
+}
+
+void common_speculative_accept_tree(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+    common_speculative_impl * impl = spec->impl_last[seq_id];
+    GGML_ASSERT(impl != nullptr);
+
+    {
+        common_time_meas tm(impl->t_accept_us, !impl->gen_perf);
+
+        if (impl->n_tree_tokens_per_depth.size() < n_accepted) {
+            impl->n_tree_tokens_per_depth.resize(n_accepted, 0);
+        }
+        for (size_t i = 0; i < n_accepted; ++i) {
+            impl->n_tree_tokens_per_depth[i]++;
+        }
+        impl->n_tree_tokens += n_accepted;
+
+        impl->accept(seq_id, n_accepted, false);
+    }
+
     for (auto & impl_other : spec->impls) {
         if (impl_other.get() != impl) {
             impl_other->accept(seq_id, n_accepted, true);
@@ -4073,6 +4182,18 @@ void common_speculative_print_stats(const common_speculative * spec) {
                 impl->n_acc_tokens,
                 str_stats.c_str(),
                 str_perf.c_str());
+
+        if (impl->n_tree_rounds > 0) {
+            std::ostringstream oss;
+            oss << std::fixed << std::setprecision(3);
+            for (size_t i = 0; i < impl->n_tree_tokens_per_depth.size(); ++i) {
+                oss << (i > 0 ? ", " : "") << (double) impl->n_tree_tokens_per_depth[i] / (double) impl->n_tree_rounds;
+            }
+            SPC_INF("%16s: trees since start, all slots: rounds = %6zu, nodes offered = %6zu, "
+                    "tokens accepted = %6zu, reached/depth = (%s)\n",
+                    common_speculative_type_to_str(impl->type).c_str(), impl->n_tree_rounds, impl->n_tree_nodes,
+                    impl->n_tree_tokens, oss.str().c_str());
+        }
 
         impl->print_verified_stats();
     }

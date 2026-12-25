@@ -359,6 +359,9 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    int32_t tree_n    = 0;      // draft-dflash2: nodes of the candidate tree verified per round (0 - draft a chain)
+    float   tree_temp = 2.0f;   // softmax temperature over the drafter's scores when the tree is built
+
     std::string dump_path;      // draft-dflash2: file that gets each round's candidates and the target's verdict
 
     common_params_model mparams;
@@ -1202,6 +1205,7 @@ struct common_batch {
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+        int32_t      parent = -1;  // index of the parent entry in this batch, see llama_batch_ext_set_parent()
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i

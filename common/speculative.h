@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "common.h"
+#include "draft-tree.h"
 
 struct common_speculative;
 
@@ -79,6 +80,11 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // with tree_nodes > 0 draft-dflash2 builds a tree of that many nodes into result_tree (which must be empty)
+    // instead of a chain into result, at most n_max deep; the other implementations draft a chain as always
+    int32_t             tree_nodes  = 0;
+    common_draft_tree * result_tree = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
@@ -86,14 +92,26 @@ common_speculative_draft_params & common_speculative_get_draft_params(common_spe
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 
+// true if one of the implementations can draft a tree
+bool common_speculative_has_tree(const common_speculative * spec);
+
 // process the batch and update the internal state of the speculative context
-bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+// deferred: sequences whose tree is not verified yet, their rows are given to common_speculative_process_rows()
+bool common_speculative_process(common_speculative * spec, const common_batch & batch,
+                                const std::vector<llama_seq_id> & deferred = {});
+
+// the same for one sequence and the given batch indices, in position order: the anchor and the path its tree kept
+bool common_speculative_process_rows(common_speculative * spec, const common_batch & batch, llama_seq_id seq_id,
+                                     const std::vector<int32_t> & rows);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+
+// the same for a round that drafted a tree, n_accepted is the length of the path the target followed
+void common_speculative_accept_tree(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted);
 
 // where a token stands among the k candidates of one score row of a selector lattice (ids are token ids kept as floats)
 struct common_speculative_candidate_rank {
