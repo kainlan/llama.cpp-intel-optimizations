@@ -282,6 +282,7 @@ llama_kv_cache::llama_kv_cache(
     }
 
     v_trees.resize(seq_to_stream.size());
+    v_rollback.resize(seq_to_stream.size());
 
     // [TAG_V_CACHE_VARIABLE]
     if (v_trans && hparams.is_n_embd_v_gqa_variable()) {
@@ -679,6 +680,8 @@ void llama_kv_cache::clear(bool data) {
         tree.clear();
     }
 
+    std::fill(v_rollback.begin(), v_rollback.end(), seq_rollback{});
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -694,6 +697,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+
+    const bool to_end = p1 < 0;
 
     if (p0 < 0) {
         p0 = 0;
@@ -736,6 +741,14 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             // If we freed up a slot, set head to it so searching can start there.
             if (new_head != cells.size() && new_head < head) {
                 head = new_head;
+            }
+        }
+    }
+
+    if (to_end) {
+        for (llama_seq_id s = 0; s < (llama_seq_id) v_rollback.size(); ++s) {
+            if (seq_id == -1 || seq_id == s) {
+                warn_window_lost(s, p0);
             }
         }
     }
@@ -798,7 +811,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
         }
 
         // a copy of a pending tree is pending as well, and an old record of the destination ends here
-        v_trees[seq_id_dst] = v_trees[seq_id_src];
+        v_trees[seq_id_dst]    = v_trees[seq_id_src];
+        v_rollback[seq_id_dst] = v_rollback[seq_id_src];
 
         return;
     }
@@ -847,7 +861,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 
     v_heads[s1] = v_heads[s0];
 
-    v_trees[seq_id_dst] = v_trees[seq_id_src];
+    v_trees[seq_id_dst]    = v_trees[seq_id_src];
+    v_rollback[seq_id_dst] = v_rollback[seq_id_src];
 
     //for (uint32_t s = 0; s < n_stream; ++s) {
     //    LLAMA_LOG_WARN("%s: seq %d: min = %d, max = %d\n", __func__, s, v_cells[s].seq_pos_min(s), v_cells[s].seq_pos_max(s));
@@ -929,6 +944,17 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     head = new_head != cells.size() ? new_head : 0;
+
+    auto & rollback = v_rollback[seq_id];
+
+    if (rollback.first >= p0 && rollback.first < p1) {
+        rollback.first += shift;
+
+        // shifted below zero: the entry was removed, and a negative position would keep every cell
+        if (rollback.first < 0) {
+            rollback = {};
+        }
+    }
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
@@ -968,6 +994,12 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
             cells.pos_div(i, d);
         }
     }
+
+    auto & rollback = v_rollback[seq_id];
+
+    if (rollback.first >= p0 && rollback.first < p1) {
+        rollback.first /= d;
+    }
 }
 
 llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
@@ -996,24 +1028,66 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
     return cells.seq_pos_max(seq_id);
 }
 
-llama_pos llama_kv_cache::get_pos_next_min(
-        const llama_kv_cells & cells,
-        llama_seq_id           seq_id,
-        const llama_ubatch   & ubatch) const {
+llama_pos llama_kv_cache::get_pos_next_min(const llama_kv_cells & cells, llama_seq_id seq_id) const {
     const llama_pos res = cells.seq_pos_max(seq_id) + 1;
 
-    if (v_trees[seq_id].empty()) {
-        return res;
+    const auto & rollback = v_rollback[seq_id];
+
+    return rollback.held ? std::min(res, rollback.first + 1) : res;
+}
+
+void llama_kv_cache::set_rollback(const std::vector<llama_ubatch> & ubatches) {
+    // the rows of a sequence in the whole llama_decode(): a draft can be split over micro-batches
+    uint32_t n_rows[LLAMA_MAX_SEQ] = {};
+
+    std::bitset<LLAMA_MAX_SEQ> has_tree;
+
+    for (const auto & ubatch : ubatches) {
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const llama_pos pos = ubatch.pos[i];
+
+            for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+                const llama_seq_id seq_id = ubatch.seq_id[i][s];
+
+                auto & rollback = v_rollback[seq_id];
+
+                rollback.first = n_rows[seq_id] == 0 ? pos : std::min(rollback.first, pos);
+                n_rows[seq_id]++;
+
+                if (ubatch.parent && ubatch.parent[i] >= 0) {
+                    has_tree.set(seq_id);
+                }
+            }
+        }
     }
 
-    // not ubatch.seq_idx: ubatch_reserve() fills it for sequences 0, 1, ... and state restore then renames them
-    llama_seq_id * const end = ubatch.seq_id_unq + ubatch.n_seqs_unq;
+    for (size_t s = 0; s < v_rollback.size(); ++s) {
+        if (n_rows[s] > 0) {
+            v_rollback[s].held = has_tree[s] || (n_rows[s] > 1 && n_rows[s] <= 1 + LLAMA_KV_N_DRAFT_MAX);
+        }
+    }
+}
 
-    if (std::find(ubatch.seq_id_unq, end, seq_id) != end) {
-        return res;
+// rows were removed from the end of a sequence, from p0 on. if they belonged to a decode that was not held, cells of the
+// window before p0 can have been reused already
+void llama_kv_cache::warn_window_lost(llama_seq_id seq_id, llama_pos p0) const {
+    const auto & rollback = v_rollback[seq_id];
+
+    if (rollback.held || rollback.first < 0 || p0 <= rollback.first) {
+        return;
     }
 
-    return std::min(res, v_trees[seq_id].front().pos + 1);
+    const llama_pos pos_min = v_cells[seq_to_stream[seq_id]].seq_pos_min(seq_id);
+
+    // the position below the lowest one that is left is outside the window: nothing is missing
+    if (pos_min == 0 || (pos_min > 0 && llama_hparams::is_masked_swa(n_swa, swa_type, pos_min - 1, p0))) {
+        return;
+    }
+
+    LLAMA_LOG_WARN(
+        "%s: sequence %d: the sliding window before position %d was not kept, the logits from there on "
+        "will be wrong. only a decode of up to %u rows of a sequence can be taken back, use a shorter draft\n",
+        __func__, seq_id, p0, 1 + LLAMA_KV_N_DRAFT_MAX);
 }
 
 bool llama_kv_cache::get_can_tree() const {
@@ -1191,6 +1265,14 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
     bool success = true;
 
+    // in force while the rows are placed. kept if they all find room
+    const std::vector<seq_rollback> v_rollback_old = v_rollback;
+
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (!other && swa_type != LLAMA_SWA_TYPE_NONE) {
+        set_rollback(ubatches);
+    }
+
     for (const auto & ubatch : ubatches) {
         // only find a suitable slot for the ubatch. don't modify the cells yet
         const auto sinfo_new = find_slot(ubatch, false);
@@ -1237,6 +1319,8 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
     }
 
     if (!success) {
+        v_rollback = v_rollback_old;
+
         return {};
     }
 
@@ -1490,7 +1574,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
                         // SWA mask
-                        const llama_pos pos_min = get_pos_next_min(cells, seq_id_cell, ubatch);
+                        const llama_pos pos_min = get_pos_next_min(cells, seq_id_cell);
                         if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, pos_min)) {
                             can_use = true;
                         }
@@ -1503,8 +1587,9 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                     can_use = true;
 
                     for (uint32_t seq_id_cell = 0; seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
-                        if (seq_set.test(seq_id_cell) && !llama_hparams::is_masked_swa(
-                                    n_swa, swa_type, pos_cell, get_pos_next_min(cells, seq_id_cell, ubatch))) {
+                        if (seq_set.test(seq_id_cell) &&
+                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell,
+                                                          get_pos_next_min(cells, seq_id_cell))) {
                             can_use = false;
                             break;
                         }
@@ -3224,6 +3309,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         }
 
         seq_rm(dest_seq_id, -1, -1);
+
+        // the loaded rows come from no decode of this memory
+        v_rollback[dest_seq_id] = {};
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 

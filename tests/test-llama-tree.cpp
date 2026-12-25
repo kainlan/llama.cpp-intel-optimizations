@@ -1,5 +1,7 @@
 // llama.cpp-d9ds: decode a tree of candidate tokens that follow one sequence in one pass, then keep one path of it
 //
+// llama.cpp-t2kv: a draft of a sequence can be rolled back on a sliding-window model, whatever the others decoded
+//
 // The model is a tiny Muse Glimmer (one full-attention layer and one sliding-window layer, window of 8 tokens). The
 // oracle is an ordinary chain: the logits of a tree entry must equal those of a plain decode of the prefix followed by
 // the path from the root of the tree to that entry.
@@ -7,6 +9,7 @@
 // Without arguments it runs on the CPU. "--device NAME" runs it on that device instead, which is GPU work.
 
 #include "../src/llama-arch.h"
+#include "../src/llama-kv-cache-iswa.h"
 #include "llama-cpp.h"
 #include "test-tiny-model.h"
 
@@ -14,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <random>
 #include <string>
 #include <vector>
@@ -28,7 +32,8 @@ static int    n_fail    = 0;
 static float  tolerance = 1e-4f;
 static float  diff_max  = 0.0f;
 
-// the compact sliding-window cache (false, the server's default) is the one whose cells are reused
+// the compact sliding-window cache (false, the server's default) is the one that runs out of empty cells first. the
+// full-size one reuses the cells outside the window too, when its head reaches them
 static bool   swa_full  = false;
 
 static ggml_backend_dev_t devices[2] = { nullptr, nullptr };
@@ -45,6 +50,7 @@ static ggml_backend_dev_t devices[2] = { nullptr, nullptr };
 
 // the errors logged since the last refusal check, to tell which rule refused
 static std::string errors;
+static std::string warnings;
 
 static void check_refused_by(const char * what, const char * reason) {
     CHECK(errors.find(reason) != std::string::npos,
@@ -692,6 +698,305 @@ static void test_chain(llama_model * model, bool fa) {
     CHECK(decode(ctx.get(), { { 0, 1, 20, -1 } }) == 0, "decode after a linear chain failed");
 }
 
+// A draft is rolled back with llama_memory_seq_rm(). The window before the kept token must still be there, although
+// other sequences have filled the sliding-window cache since (llama.cpp-t2kv).
+
+static bool warned_window() {
+    return warnings.find("the sliding window before position") != std::string::npos;
+}
+
+// the logits of one more token of a sequence
+static std::vector<float> one_more(llama_context * ctx, llama_seq_id seq, llama_token token, llama_pos pos) {
+    const std::vector<entry> row = {
+        { seq, token, pos, -1 }
+    };
+    logits_t res;
+
+    const int32_t rc = decode(ctx, row, &res);
+    CHECK(rc == 0, "decode of one token failed, rc = %d", rc);
+
+    return res.empty() ? std::vector<float>(N_VOCAB, 0.0f) : res[0];
+}
+
+// decode in one llama_decode(), whatever its size
+static void decode_at_once(llama_context * ctx, const std::vector<entry> & entries) {
+    const int32_t rc = decode(ctx, entries);
+    CHECK(rc == 0, "decode of %d rows failed, rc = %d", (int) entries.size(), rc);
+}
+
+static std::vector<llama_token> first_n(const std::vector<llama_token> & tokens, size_t n) {
+    return std::vector<llama_token>(tokens.begin(), tokens.begin() + n);
+}
+
+// the script runs on a context of its own twice: with the other sequences and without. both must give the same logits
+// for sequence 0, or for the copy of it that the script returns
+static void check_rollback(llama_model *                                                    model,
+                           const llama_context_params &                                     cp,
+                           const char *                                                     what,
+                           const std::function<std::vector<float>(llama_context *, bool)> & script,
+                           const std::vector<llama_token> *                                 accepted = nullptr) {
+    llama_context_ptr ctx = make_context(model, cp);
+    llama_context_ptr ref = make_context(model, cp);
+
+    warnings.clear();
+    const std::vector<float> got = script(ctx.get(), true);
+    CHECK(!warned_window(), "%s: a warning about the window: %s", what, warnings.c_str());
+
+    const std::vector<float> want = script(ref.get(), false);
+    check_logits(got, want, what, 0);
+
+    // and without the other sequences it must be what a plain decode of the accepted tokens gives
+    if (accepted) {
+        llama_context_ptr plain = make_context(model, cp);
+        const logits_t    chain = decode_chain(plain.get(), 0, *accepted, 0, 1);
+        CHECK(chain.size() == 1, "%s: the plain decode failed", what);
+        if (chain.size() == 1) {
+            check_logits(want, chain[0], what, 1);
+        }
+    }
+}
+
+static void test_rollback(llama_model * model, bool fa) {
+    llama_context_params cp = context_params(fa, 3);
+    cp.n_batch              = 512;
+
+    std::mt19937 rng(13);
+
+    const std::vector<llama_token> history = random_tokens(rng, 100);
+    const std::vector<llama_token> draft   = random_tokens(rng, 100);  // the accepted token, then drafted ones
+    const std::vector<llama_token> filler  = random_tokens(rng, 300);  // more than the sliding-window cache holds
+    const llama_token              next    = random_token(rng);
+
+    std::vector<llama_token> accepted = history;
+    accepted.push_back(draft[0]);
+    accepted.push_back(next);
+
+    // a draft of n_rows, another sequence, rollback to the accepted token
+    const auto plain = [&](size_t n_rows, bool in_one_decode) {
+        return [&, n_rows, in_one_decode](llama_context * ctx, bool other) {
+            decode_chain(ctx, 0, history, 0, 0);
+
+            std::vector<entry> rows = chain_entries(0, first_n(draft, n_rows), 100);
+            if (in_one_decode && other) {
+                for (const entry & e : chain_entries(1, filler, 0)) {
+                    rows.push_back(e);
+                }
+            }
+            decode_at_once(ctx, rows);
+
+            if (!in_one_decode && other) {
+                decode_chain(ctx, 1, filler, 0, 0);
+            }
+
+            llama_memory_seq_rm(llama_get_memory(ctx), 0, 101, -1);
+
+            return one_more(ctx, 0, next, 101);
+        };
+    };
+
+    check_rollback(model, cp, "rollback", plain(7, false), &accepted);
+    check_rollback(model, cp, "rollback, one llama_decode", plain(7, true), &accepted);
+    check_rollback(model, cp, "rollback over several micro-batches", plain(65, false), &accepted);
+
+    // control: no draft
+    check_rollback(model, cp, "one token, no draft", plain(1, false), &accepted);
+
+    // a copy of the sequence can be rolled back as well
+    check_rollback(model, cp, "rollback of a copy", [&](llama_context * ctx, bool other) {
+        llama_memory_t mem = llama_get_memory(ctx);
+
+        decode_chain(ctx, 0, history, 0, 0);
+        decode_at_once(ctx, chain_entries(0, first_n(draft, 7), 100));
+        llama_memory_seq_cp(mem, 0, 2, -1, -1);
+        llama_memory_seq_rm(mem, 0, -1, -1);
+
+        if (other) {
+            decode_chain(ctx, 1, filler, 0, 0);
+        }
+
+        llama_memory_seq_rm(mem, 2, 101, -1);
+
+        return one_more(ctx, 2, next, 101);
+    });
+
+    check_rollback(model, cp, "rollback after seq_keep", [&](llama_context * ctx, bool other) {
+        llama_memory_t mem = llama_get_memory(ctx);
+
+        decode_chain(ctx, 0, history, 0, 0);
+        decode_at_once(ctx, chain_entries(0, first_n(draft, 7), 100));
+        llama_memory_seq_keep(mem, 0);
+
+        if (other) {
+            decode_chain(ctx, 1, filler, 0, 0);
+        }
+
+        llama_memory_seq_rm(mem, 0, 101, -1);
+
+        return one_more(ctx, 0, next, 101);
+    });
+
+    // the record of what can be rolled back moves with the positions
+    check_rollback(model, cp, "rollback after seq_add", [&](llama_context * ctx, bool other) {
+        llama_memory_t mem = llama_get_memory(ctx);
+
+        decode_chain(ctx, 0, history, 0, 0);
+        decode_at_once(ctx, chain_entries(0, first_n(draft, 7), 100));
+        llama_memory_seq_rm(mem, 0, 0, 20);
+        llama_memory_seq_add(mem, 0, 20, -1, -20);
+
+        if (other) {
+            decode_chain(ctx, 1, filler, 0, 0);
+        }
+
+        llama_memory_seq_rm(mem, 0, 81, -1);
+
+        return one_more(ctx, 0, next, 81);
+    });
+
+    check_rollback(model, cp, "rollback after seq_div", [&](llama_context * ctx, bool other) {
+        llama_memory_t mem = llama_get_memory(ctx);
+
+        decode_chain(ctx, 0, history, 0, 0);
+        decode_at_once(ctx, chain_entries(0, first_n(draft, 7), 100));
+        llama_memory_seq_div(mem, 0, 0, -1, 2);
+
+        if (other) {
+            decode_chain(ctx, 1, filler, 0, 0);
+        }
+
+        llama_memory_seq_rm(mem, 0, 51, -1);
+
+        return one_more(ctx, 0, next, 51);
+    });
+
+    // a decode that finds no room changes nothing. under a unified cache a state can be loaded into a sequence that the
+    // cache was not sized for, and 33 of them leave less than a micro-batch of 256 cells
+    check_rollback(model, cp, "rollback after a decode that failed", [&](llama_context * ctx, bool other) {
+        llama_memory_t mem = llama_get_memory(ctx);
+
+        decode_chain(ctx, 0, history, 0, 0);
+        decode_at_once(ctx, chain_entries(0, first_n(draft, 7), 100));
+
+        if (other) {
+            llama_context_ptr src = make_context(model, cp);
+            decode_chain(src.get(), 0, first_n(filler, N_WINDOW - 1), 0, 0);
+
+            std::vector<uint8_t> state(llama_state_seq_get_size(src.get(), 0));
+            CHECK(llama_state_seq_get_data(src.get(), state.data(), state.size(), 0) == state.size(), "cannot save");
+            for (llama_seq_id s = 3; s < 36; ++s) {
+                CHECK(llama_state_seq_set_data(ctx, state.data(), state.size(), s) == state.size(), "cannot load");
+            }
+
+            const int32_t rc = decode(ctx, chain_entries(0, first_n(filler, N_UBATCH), 107));
+            // with swa_full the cache is as large as the base cache, and there is room
+            CHECK(rc == (swa_full ? 0 : 1), "a decode beside 33 loaded sequences returned %d", rc);
+            if (rc == 0) {
+                llama_memory_seq_rm(mem, 0, 107, -1);
+            }
+            for (llama_seq_id s = 3; s < 36; ++s) {
+                llama_memory_seq_rm(mem, s, -1, -1);
+            }
+
+            decode_chain(ctx, 1, filler, 0, 0);
+        }
+
+        llama_memory_seq_rm(mem, 0, 101, -1);
+
+        return one_more(ctx, 0, next, 101);
+    });
+
+    // a loaded state comes from no decode. here a long one, which is not held, was in its place
+    {
+        llama_context_ptr src = make_context(model, cp);
+        llama_context_ptr ctx = make_context(model, cp);
+
+        decode_chain(src.get(), 0, random_tokens(rng, 240), 0, 0);
+
+        std::vector<uint8_t> state(llama_state_seq_get_size(src.get(), 0));
+        CHECK(llama_state_seq_get_data(src.get(), state.data(), state.size(), 0) == state.size(), "cannot save");
+
+        decode_at_once(ctx.get(), chain_entries(0, draft, 0));
+        CHECK(llama_state_seq_set_data(ctx.get(), state.data(), state.size(), 0) == state.size(), "cannot load");
+
+        warnings.clear();
+        llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 236, -1);
+        CHECK(!warned_window(), "rows of a loaded state, a warning about the decode before it: %s", warnings.c_str());
+    }
+
+    // more drafted tokens than are kept: the rollback can lose part of the window, and then it says so
+    for (const bool other : { false, true }) {
+        llama_context_ptr ctx = make_context(model, cp);
+
+        decode_chain(ctx.get(), 0, history, 0, 0);
+        decode_at_once(ctx.get(), chain_entries(0, draft, 100));
+        if (other) {
+            decode_chain(ctx.get(), 1, filler, 0, 0);
+        }
+
+        warnings.clear();
+        llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 101, -1);
+        CHECK(warned_window() == (other && !swa_full), "a draft of %d rows, other = %d: warned = %d",
+              (int) draft.size(), other, warned_window());
+    }
+}
+
+// every sequence holds the longest draft that is kept, then a full micro-batch is decoded
+static void test_rollback_room(llama_model * model, bool fa) {
+    const llama_seq_id n_seq = 8;
+
+    llama_context_params cp = context_params(fa, n_seq);
+    cp.n_batch              = 512;
+
+    std::mt19937 rng(17);
+
+    const std::vector<llama_token> history = random_tokens(rng, 20);
+    const std::vector<llama_token> draft   = random_tokens(rng, 65);
+    const std::vector<llama_token> more    = random_tokens(rng, N_UBATCH);
+    const llama_token              next    = random_token(rng);
+
+    llama_context_ptr ctx = make_context(model, cp);
+    llama_memory_t    mem = llama_get_memory(ctx.get());
+
+    for (llama_seq_id s = 0; s < n_seq; ++s) {
+        decode_at_once(ctx.get(), chain_entries(s, history, 0));
+    }
+    for (llama_seq_id s = 0; s < n_seq; ++s) {
+        decode_at_once(ctx.get(), chain_entries(s, draft, 20));
+    }
+    decode_at_once(ctx.get(), chain_entries(0, more, 85));
+
+    std::vector<llama_token> accepted = history;
+    accepted.push_back(draft[0]);
+    accepted.push_back(next);
+
+    llama_context_ptr plain = make_context(model, cp);
+    const logits_t    want  = decode_chain(plain.get(), 0, accepted, 0, 1);
+
+    for (llama_seq_id s = 1; s < n_seq; ++s) {
+        llama_memory_seq_rm(mem, s, 21, -1);
+        const std::vector<float> got = one_more(ctx.get(), s, next, 21);
+        if (want.size() == 1) {
+            check_logits(got, want[0], "rollback with every sequence drafting", s);
+        }
+    }
+}
+
+// the cells of the sliding-window cache: the windows, the rows that are held for a rollback, and a micro-batch
+static void test_rollback_sizes() {
+    const uint32_t base = 1u << 20;
+
+    const auto check = [&](uint32_t n_swa, uint32_t n_seq_max, bool unified, uint32_t n_ubatch, uint32_t want) {
+        const uint32_t got = llama_kv_cache_iswa_size_swa(base, n_swa, n_seq_max, unified, n_ubatch);
+        CHECK(got == want, "size for n_swa %u, n_seq_max %u, unified %d, n_ubatch %u is %u, not %u", n_swa, n_seq_max,
+              unified, n_ubatch, got, want);
+    };
+
+    check(2048, 1, true, 512, 2560);   // one sequence: a micro-batch is room enough
+    check(2048, 4, true, 512, 8960);   // 4*(2048 + 64) + 512
+    check(2048, 4, false, 512, 2560);  // a stream per sequence
+    check(1000, 1, true, 1, 1280);     // 1000 + 64 for a draft decoded one row per micro-batch
+}
+
 static void test_refusals(llama_model * model) {
     llama_context_ptr ctx = make_context(model, false, 3, true);
     llama_memory_t mem = llama_get_memory(ctx.get());
@@ -921,14 +1226,19 @@ int main(int argc, char ** argv) {
         }
     }
 
-    llama_log_set([](ggml_log_level level, const char * text, void *) {
-        if (level == GGML_LOG_LEVEL_ERROR) {
-            errors += text;
-            if (getenv("LLAMA_TEST_VERBOSE")) {
-                fputs(text, stderr);
+    llama_log_set(
+        [](ggml_log_level level, const char * text, void *) {
+            if (level == GGML_LOG_LEVEL_WARN) {
+                warnings += text;
             }
-        }
-    }, nullptr);
+            if (level == GGML_LOG_LEVEL_ERROR) {
+                errors += text;
+                if (getenv("LLAMA_TEST_VERBOSE")) {
+                    fputs(text, stderr);
+                }
+            }
+        },
+        nullptr);
 
     {
         llama_model_ptr model = make_model(LLM_ARCH_MUSE_GLIMMER);
@@ -959,10 +1269,18 @@ int main(int argc, char ** argv) {
         run("copy_old_tree", test_copy_old_tree);
         run("copy_pending",  test_copy_pending);
         run("shifted_tree",  test_shifted_tree);
+        run("rollback", test_rollback);
+        run("rollback_room", test_rollback_room);
 
         const int before = n_fail;
         test_refusals(model.get());
         printf("%-18s      %s\n", "refusals", n_fail == before ? "ok" : "FAIL");
+    }
+
+    {
+        const int before = n_fail;
+        test_rollback_sizes();
+        printf("%-18s      %s\n", "rollback sizes", n_fail == before ? "ok" : "FAIL");
     }
 
     {

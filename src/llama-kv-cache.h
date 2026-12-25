@@ -102,6 +102,11 @@ bool llama_kv_cache_type_writable(ggml_backend_dev_t dev, ggml_backend_buffer_ty
 // llama_kv_cache
 //
 
+// The most drafted tokens that a caller can take back with seq_rm() on a sliding-window model. A draft is the token
+// that was accepted and the drafted ones after it, and 64 is the largest draft length a speculative method uses by
+// default. See llama_kv_cache::seq_rollback.
+static constexpr uint32_t LLAMA_KV_N_DRAFT_MAX = 64;
+
 class llama_kv_cache : public llama_memory_i {
 public:
     struct stream_copy_info {
@@ -465,10 +470,25 @@ private:
     // v_trees[s]: the tree that the last decode of sequence s stored, the root first, empty if it stored none
     std::vector<std::vector<tree_entry>> v_trees;
 
-    // the lowest position the next token of a sequence can have, for the SWA mask of find_slot(): after a tree it can
-    // follow any entry, the root included. not so for a sequence of the ubatch being placed, which passed the check of
-    // seq_tree_pending()
-    llama_pos get_pos_next_min(const llama_kv_cells & cells, llama_seq_id seq_id, const llama_ubatch & ubatch) const;
+    // What the last decode of a sequence lets the caller take back. If that llama_decode() had a tree, or more than one
+    // row and at most 1 + LLAMA_KV_N_DRAFT_MAX of them, the rows after the first one can be removed again, so the
+    // window of the row that follows the first one is kept until the sequence is decoded again. A longer decode is not
+    // held, and seq_rm() warns if rows are removed from it and the window before them is gone.
+    struct seq_rollback {
+        llama_pos first = -1;  // the lowest position of that decode, -1 if there is none
+        bool      held  = false;
+    };
+
+    // one per sequence. only a sliding-window cache that writes its own cells sets them. moves with the entries
+    std::vector<seq_rollback> v_rollback;
+
+    // set v_rollback for the sequences of a decode, before the first of its rows is placed
+    void set_rollback(const std::vector<llama_ubatch> & ubatches);
+
+    void warn_window_lost(llama_seq_id seq_id, llama_pos p0) const;
+
+    // the lowest position the next token of a sequence can have, for the SWA mask of find_slot()
+    llama_pos get_pos_next_min(const llama_kv_cells & cells, llama_seq_id seq_id) const;
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 

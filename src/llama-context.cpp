@@ -2714,8 +2714,8 @@ void llama_context::sycl_auto_ubatch_prepare(ggml_type type_k, ggml_type type_v)
         const uint32_t n_swa    = model.hparams.n_swa;
         const uint32_t size_swa = llama_kv_cache_iswa_size_swa(cparams.n_ctx_seq, n_swa, cparams.n_seq_max,
                                                                cparams.kv_unified, cparams.n_ubatch);
-        swa_ceiling             = llama_auto_ubatch_swa_ceiling(cparams.n_ctx_seq, size_swa,
-                                                                n_swa * (cparams.kv_unified ? cparams.n_seq_max : 1));
+        swa_ceiling             = llama_auto_ubatch_swa_ceiling(
+            cparams.n_ctx_seq, size_swa, llama_kv_cache_iswa_n_live(n_swa, cparams.n_seq_max, cparams.kv_unified));
     }
     const uint32_t cap = llama_auto_ubatch_cap(cparams.n_batch, cparams.n_ctx, model.hparams.n_expert, moe_cap,
                                                moe_cap_available, swa_ceiling, &moe_bound);
