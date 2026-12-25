@@ -96,7 +96,9 @@ size_t group_cardinality_of(const std::map<zone_group_key, size_t> & freq, const
         return 0;
     }
     const std::map<zone_group_key, size_t>::const_iterator it = freq.find(group_key(tensor));
-    return it == freq.end() ? 0 : it->second;
+    const size_t                                           counted = it == freq.end() ? 0 : it->second;
+    // A family is a property of the model, not of the inventory handed in: see zone_tensor_desc.
+    return std::max(counted, tensor.model_group_cardinality);
 }
 
 }  // namespace
@@ -1231,6 +1233,26 @@ bool zone_arena_shortfall_is_reservation_only(const zone_arena_sizes & have,
     // has no DIRECT path of its own.
     return have.scratch >= need.scratch && have.runtime >= need.runtime && have.onednn < need.onednn &&
            have.onednn >= onednn_pair_bytes;
+}
+
+bool zone_runtime_unspillable_bytes(size_t   requirement,
+                                    size_t   compute_term,
+                                    size_t   dense_max,
+                                    size_t   dense_models,
+                                    size_t * out) {
+    if (out == nullptr || compute_term > requirement || dense_max > requirement - compute_term) {
+        return false;
+    }
+    const size_t rest = requirement - compute_term - dense_max;
+    if (dense_models > SIZE_MAX - rest) {
+        return false;
+    }
+    *out = rest + dense_models;
+    return true;
+}
+
+size_t zone_arena_kept_runtime_need(size_t built_bytes, size_t runtime_zone, size_t unspillable) {
+    return built_bytes < runtime_zone && unspillable <= built_bytes ? built_bytes : runtime_zone;
 }
 
 bool zone_arena_runtime_surplus(const zone_arena_sizes & have, const zone_arena_sizes & need) {

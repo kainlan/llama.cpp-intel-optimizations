@@ -6094,6 +6094,119 @@ int main() {
               "the floor rose above the default");
     }
 
+    // ---- A drafter with blocks on the CPU keeps its per-layer families (llama.cpp-5ozz) ----
+    // The DFlash-2 drafter of Muse-Glimmer-1.5-30B: five blocks, Q4_0. At -c 8192 two blocks did not fit beside the
+    // target and ran on the CPU, so the late inventory held the GPU's tensors alone: three ffn_down, under the per-layer
+    // threshold. Its f16 copy became a standing RUNTIME buffer and the drafter was refused (273.0 MiB, not 9.75).
+    {
+        const auto q4 = [](const std::string & name, int64_t ne0, int64_t ne1, bool chunkable) {
+            zone_tensor_desc d =
+                desc(name, static_cast<size_t>(ne0) * static_cast<size_t>(ne1) / 32 * 18, TYPE_Q4_0, ne0, ne1, 1, 1);
+            d.dequant_f16_if_unsupplied_weight_bytes         = d.reorder_size;
+            d.dequant_f16_if_unsupplied_src1_bytes_per_token = static_cast<size_t>(ne0) * F16_BYTES;
+            d.onednn_pp_src1_bytes_per_token                 = static_cast<size_t>(ne0) * F16_BYTES;
+            d.pp_scratch_type_enabled                        = true;
+            d.dequant_f16_chunkable                          = chunkable;
+            return d;
+        };
+        std::vector<zone_tensor_desc> whole;
+        for (int i = 0; i < 5; ++i) {
+            const std::string blk = "blk." + std::to_string(i) + ".";
+            whole.push_back(q4(blk + "ffn_gate.weight", 6656, 19968, true));
+            whole.push_back(q4(blk + "ffn_up.weight", 6656, 19968, true));
+            whole.push_back(q4(blk + "ffn_down.weight", 19968, 6656, true));
+            whole.push_back(q4(blk + "attn_q.weight", 6656, 4096, true));
+            whole.push_back(q4(blk + "attn_output.weight", 4096, 6656, true));
+        }
+        whole.push_back(q4("fc.weight", 33280, 6656, true));
+        whole.push_back(q4("selector_hidden.weight", 6656, 256, false));
+
+        // What the card's late inventory holds: blocks 3 and 4 are on the CPU, and each tensor is told how many of its
+        // shape the model has.
+        std::vector<zone_tensor_desc> on_gpu;
+        for (const zone_tensor_desc & d : whole) {
+            if (d.name.rfind("blk.3.", 0) == 0 || d.name.rfind("blk.4.", 0) == 0) {
+                continue;
+            }
+            size_t of_shape = 0;
+            for (const zone_tensor_desc & o : whole) {
+                of_shape += o.type == d.type && o.ne[0] == d.ne[0] && o.ne[1] == d.ne[1];
+            }
+            on_gpu.push_back(d);
+            on_gpu.back().model_group_cardinality = of_shape;
+        }
+
+        // The target's zone at -c 8192: an ONEDNN zone of 1041 MiB with 768 MiB of Graph floor, its pair 273.0 MiB.
+        const ggml_sycl::zone_onednn_pp_admission target{ true, size_t{ 273 } * 1024 * 1024,
+                                                          size_t{ 6656 } * 19968 * F16_BYTES, size_t{ 39936 } * 512 };
+        const auto                                runtime_bytes = [&](const path_scoped_maxima & m) {
+            ggml_sycl::zone_dequant_f16_inputs in;
+            in.weight_bytes         = m.dequant_f16_weight_bytes;
+            in.src1_bytes_per_token = m.dequant_f16_src1_bytes_per_token;
+            in.pairs                = m.dequant_f16_pairs;
+            in.chunked              = m.dequant_f16_chunked;
+            size_t w                = 0;
+            size_t r                = 0;
+            ggml_sycl::zone_dequant_f16_planned_at(in, target, 512, &w, &r);
+            return w + r * 512;
+        };
+        const path_scoped_maxima all  = zone_scoped_maxima(whole);
+        const path_scoped_maxima part = zone_scoped_maxima(on_gpu);
+        CHECK(runtime_bytes(all) == size_t{ 6656 } * 256 * F16_BYTES + size_t{ 13312 } * 512,
+              "the whole drafter plans only its selector's copy");
+        CHECK(runtime_bytes(part) <= runtime_bytes(all),
+              "a drafter with blocks on the CPU plans no more than a whole one");
+        CHECK(part.onednn_reorder == all.onednn_reorder &&
+                  part.onednn_pp_src1_bytes_per_token == all.onednn_pp_src1_bytes_per_token,
+              "and keeps the pair the whole drafter has: ffn_down's row is its activations half");
+
+        // The count never lowers one: a tensor told of fewer than the inventory holds keeps the inventory's figure.
+        std::vector<zone_tensor_desc> understated = whole;
+        for (zone_tensor_desc & d : understated) {
+            d.model_group_cardinality = 1;
+        }
+        CHECK(runtime_bytes(zone_scoped_maxima(understated)) == runtime_bytes(all), "a low count changes nothing");
+    }
+
+    // ---- A kept arena is not refused for the compute term alone (llama.cpp-5ozz) ----
+    // The Q4 Glimmer target on the B70 at -c 2048: its zones were built at n_ubatch 512 (RUNTIME 691.6 MiB), its context
+    // opened at 2048, and the draft's load asked 812.3 MiB while the target's compute buffer was already in the KV zone.
+    {
+        using ggml_sycl::zone_arena_kept_runtime_need;
+        constexpr size_t MB      = size_t{ 1024 } * 1024;
+        const size_t     compute = 4076 * MB / 10;
+        const size_t     built   = size_t{ 22464 } * 512 + 265814016 + size_t{ 39936 } * 512 + compute;
+        const size_t     need    = size_t{ 37440 } * 2048 + 265814016 + size_t{ 39936 } * 2048 + compute;
+        CHECK(need > built, "the draft's plan asks more than the zone holds");
+        // SIZE_MAX for terms that are not parts of the requirement, which no built zone holds
+        const auto unspillable = [](size_t requirement, size_t compute_term, size_t dense_max, size_t dense_models) {
+            size_t out = SIZE_MAX;
+            (void) ggml_sycl::zone_runtime_unspillable_bytes(requirement, compute_term, dense_max, dense_models, &out);
+            return out;
+        };
+        CHECK(zone_arena_kept_runtime_need(built, need, unspillable(need, compute, 0, 0)) == built,
+              "the zone holds everything but the compute term, so it serves as it is");
+        CHECK(zone_arena_kept_runtime_need(built, need, unspillable(need, 0, 0, 0)) == need,
+              "with no compute term nothing gives way");
+        CHECK(zone_arena_kept_runtime_need(need - compute - 1, need, unspillable(need, compute, 0, 0)) == need,
+              "a zone short of the other terms is still short");
+        CHECK(zone_arena_kept_runtime_need(need - compute, need, unspillable(need, compute, 0, 0)) == need - compute,
+              "a zone that holds the other terms exactly serves");
+        CHECK(zone_arena_kept_runtime_need(need, need, unspillable(need, compute, 0, 0)) == need,
+              "a sufficient zone changes nothing");
+        CHECK(zone_arena_kept_runtime_need(built, need, unspillable(0, compute, 0, 0)) == need,
+              "an unanswered requirement changes nothing");
+        // The requirement counts one dense scratch set; each model's context holds its own, so their sum stands there
+        const size_t dense = 4046 * MB / 10;
+        CHECK(unspillable(need, compute, dense, dense) == need - compute, "one model: the set it already counts");
+        CHECK(unspillable(need, compute, dense, dense + MB) == need - compute + MB,
+              "two models: what their sets add beyond the one counted");
+        CHECK(zone_arena_kept_runtime_need(need - compute, need, unspillable(need, compute, dense, dense + MB)) == need,
+              "a zone that holds one set and not both is short");
+        CHECK(unspillable(need, compute, need, need) == SIZE_MAX, "a set that is not part of the requirement");
+        CHECK(unspillable(need, compute, 0, SIZE_MAX) == SIZE_MAX, "a sum that overflows");
+    }
+
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");
     return 0;
 }

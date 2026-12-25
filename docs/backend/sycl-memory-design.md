@@ -383,11 +383,13 @@ it on the card, so a rule that read host-visible as host announced the KV alone 
 binds a CPU buffer and not the GPU's host type. One INFO line prints the measured weights and context memory per device
 and host. A weight the planner will keep on the host although its layer is on the card counts on the card, which is the
 safe side. A draft's own token table counts as host: it is an input-layer tensor, which the load keeps on the CPU, so
-under `no_host` it binds a CPU buffer. The figure leaves out the draft's compute buffers, which are not in the zone the
-plan packs, and a memory that is the target's (gemma4-assistant) counts nothing. The announcement is taken back after
-the target's first context, so the draft's own load does not subtract it. A measure that fails is one WARN naming the
-first error, and the target loads as it would alone. Nothing is announced for an MTP draft inside the target's own file
-(there is no separate draft model) or for a target with no device layers and no device named (`-ngl 0`).
+under `no_host` it binds a CPU buffer. In a real load the draft's plan may still place that table on the card after the
+layers, and the announced room does not include it. The figure leaves out the draft's compute buffers, which are not in
+the zone the plan packs, and a memory that is the target's (gemma4-assistant) counts nothing. The announcement is taken
+back after the target's first context, so the draft's own load does not subtract it. A measure that fails is one WARN
+naming the first error, and the target loads as it would alone. Nothing is announced for an MTP draft inside the
+target's own file (there is no separate draft model) or for a target with no device layers and no device named
+(`-ngl 0`).
 
 Where the announced figure can be off:
 
@@ -438,13 +440,42 @@ The rule is `placement_plan_keep_draft_room()`, in one place for the single- and
   reserved its buffers, the trial asks `ggml_backend_sycl_planned_draft_room_fits`, and the rung loses with
   `the draft model's room` when the KV zone no longer holds it. The default rung is not asked, so the room never takes
   `-ub` below the default and never costs a context. A MoE model can lose the room at the default, on purpose: its
-  publish at 512 may take the room for the ring, as above.
+  publish at 512 may take the room for the ring, as above. A pinned `-ub`, and the default rung of a dense model, are
+  not asked in the trial, so their compute buffers can take the draft's room. After the context's final reserve the
+  question is asked once more, only to print one WARN when the room is gone: nothing is refused, lowered or retried.
 - What the KV or the ring took is no longer kept (`ggml_sycl_draft_room_record`, one INFO line each), so nothing later
   subtracts it.
 - One WARN names what was kept and which weights are on the host for it; a second one says when the host could not take
   them.
 
 With no announcement every figure is the one a lone model gets.
+
+### The zones are built for the draft too (llama.cpp-5ozz)
+
+A zone is rebuilt only while nothing points into the arena, so the draft's load gets the zones the target left. The
+announcement therefore also carries what that load will ask of them. While the draft is measured
+(`ggml_backend_sycl_open_draft_measure`), the no-alloc load reports its tensor inventory to the backend
+(`ggml_backend_sycl_record_draft_measure`), which derives the draft's dense scratch inputs, its oneDNN scratchpad pair
+and its Graph-scratch shape. The dense inputs are stored in the planned-term table under an owner of their own
+(`unified_cache_draft_terms_owner`, one slot beyond the model slots) and the pair and shape beside the announced bytes.
+All of it goes with the announcement, so the draft's own load reads only its own figures.
+
+- ONEDNN holds the larger of the two whole pairs and the larger Graph floor (`zone_onednn_plan_keep`).
+- RUNTIME's requirement counts one dense set, each input's maximum over the models, so the widest Q8_1 row of either is
+  paired with the largest micro-batch of either. No context holds that set. A context claims, draws and holds its own
+  model's plan (`unified_cache_get_planned_context_dense_scratch`), and since none of those can spill, the zone holds
+  their sum: the sizing raises it to the sum where that is more than the one set and the compute term
+  (`zone_runtime_unspillable_bytes`), a kept zone is checked against it, a new context must fit its own plan beside the
+  other models' (`unified_cache_dense_scratch_runtime_fit`), and the hold is the sum of what each context has not drawn.
+- Of the draft's load, RUNTIME is told the dense scratch alone. The draft's MoE, state and non-FA scratch terms (the
+  last in SCRATCH) are not announced, so a draft that needs more of one than the target does meets zones sized
+  without it.
+- The micro-batch can still rise after the zones are built: the automatic `-ub` of the target's context is picked
+  against them. The compute term then decides nothing. It is the one RUNTIME term with a second place (the arena's KV
+  zone, `alloc_constraints::spill_to_kv_zone_before_raw`, then raw device memory when that is full), and the
+  context-time fit already leaves it out, so a zone that cannot be rebuilt is kept when it holds everything else
+  (`zone_arena_kept_runtime_need`), with a WARN once a load. Dense scratch that does not fit still refuses the load.
+- The draft's compute buffers are not announced. They follow the same rule: RUNTIME, else the KV zone.
 
 ## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
 
@@ -3585,6 +3616,12 @@ in `zone-sizing.hpp`; read it there rather than restating it here.
 | `cpu_quant_eligible` | largest tensor the CPU quantization slots can hold |
 | `dma_streamed` | largest tensor the host→device weight stream carries |
 
+A shape's count is taken over the whole model (`ggml_sycl_tensor_info::model_shape_count`,
+`zone_tensor_desc::model_group_cardinality`), not over the tensors in hand. A late inventory holds only what stayed on
+the device, and a draft with two of its five blocks on the CPU had three `ffn_down` weights left: under the per-layer
+threshold, so their f16 copy was planned as a standing RUNTIME buffer of 273.0 MiB and the draft was refused
+(llama.cpp-5ozz).
+
 `onednn_pp_src1_bytes_per_token` counts only the rows the inventory adapter marks:
 a quantized weight that is not an expert stack, of a type the oneDNN PP scratch is
 enabled for and the PP admission serves. That is the set `acquire_onednn_pp_scratch`
@@ -5395,7 +5432,8 @@ serve, so it refused ordinary spills the overcommit guard used to resolve by evi
 The hold is per device, published by the context that owns the buffers
 (`ggml_sycl_planned_scratch_hold_refresh()`) with that context recorded as its owner, falls as the graph-entry walks
 bring each buffer to its plan, and is released by the same context's teardown (`unified_cache_release_planned_scratch_hold`
-clears only a hold its caller published, so one context going away cannot drop what another still needs). The owner is a
+gives back only the caller's part, so one context going away cannot drop what another still needs). The device holds the
+sum of what each context last set, since each has buffers of its own (`llama.cpp-5ozz`). The owner is a
 monotonic context id minted at construction (`unified_cache_mint_planned_scratch_owner`), not the context's address,
 which a later context can reuse. The hold bytes, owner, hold-spill counters and the largest-request mark are one
 per-device record behind a mutex, so a set, a release and a take cannot interleave into a torn pair, and one context's

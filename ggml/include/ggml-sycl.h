@@ -78,11 +78,21 @@ GGML_BACKEND_API void ggml_backend_sycl_shutdown(void);
 // replaces any earlier announcement, and n_devs == 0 takes it back. Also reachable through
 // ggml_backend_reg_get_proc_address. The room is kept on the devices named, so with two cards a caller that measures
 // the draft by a no-alloc load can name a card the draft does not load on (llama.cpp-1gu7).
+//
+// llama.cpp-5ozz: the target's zones cannot be rebuilt once it is live, so they are also sized for what the draft's
+// own load will ask of them (the oneDNN pair and Graph floor, the dense scratch in RUNTIME). Those come from the
+// draft's inventory: a caller opens a draft measure, measures the draft by a no-alloc load (libllama reports its
+// inventory with ggml_backend_sycl_record_draft_measure, which records it only while one is open), and announces. The
+// announcement applies what was recorded to each device it gives bytes and forgets it, as a new open does. A measure
+// that records nothing leaves the zones sized for the target alone.
 GGML_BACKEND_API void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
                                                              const size_t *             bytes,
                                                              size_t                     n_devs,
                                                              size_t                     n_kv_layers,
                                                              size_t                     n_weights);
+GGML_BACKEND_API void ggml_backend_sycl_open_draft_measure(void);
+GGML_BACKEND_API void ggml_backend_sycl_record_draft_measure(const struct ggml_sycl_tensor_inventory *   inventory,
+                                                             const struct ggml_sycl_placement_envelope * envelope);
 
 // KV buffer type for a backend device (falls back to default buffer type if not SYCL)
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_buffer_type_from_dev(ggml_backend_dev_t device);
@@ -301,6 +311,12 @@ struct ggml_sycl_tensor_info {
     // the byte has always implied. Kept in the 4 bytes of padding after `type` so the array stride libllama and
     // libggml-sycl both index by does not move; rebuild both together all the same.
     bool           get_rows_only;
+    // llama.cpp-5ozz: how many weights of this type and shape the whole model holds. The planner sizes its zones
+    // from per-layer families, counted by shape, and the late inventory carries the GPU's tensors alone: blocks on
+    // the CPU would otherwise shrink a family under the threshold and turn its weights into standing RUNTIME
+    // copies. 0 (a producer that never writes it) leaves the planner counting the inventory. It takes the other two
+    // bytes of the same padding, so the stride stays.
+    uint16_t       model_shape_count;
     int64_t        ne[GGML_MAX_DIMS];
 };
 
@@ -876,7 +892,7 @@ GGML_BACKEND_API bool ggml_backend_sycl_ubatch_cache_lookup_layout1(const struct
 // Persist the chosen n_ubatch for this exact key (atomic write; see
 // tuning-cache-io.hpp). `reason` is recorded verbatim -- llama.cpp-7n6n
 // made the only caller (llama_context::sycl_select_auto_ubatch()) pass
-// its OWN actual stop reason here (one of the eight-string vocabulary that
+// its OWN actual stop reason here (one of the stop reasons that
 // function documents), not a fixed "ladder" literal: doing so is what lets
 // a future lookup on this entry (above) tell a terminal outcome from a
 // transient one. That caller never passes "cached" (a hit that produces an
@@ -1629,8 +1645,8 @@ GGML_BACKEND_API enum ggml_sycl_lifecycle_result ggml_backend_sycl_activate_mode
 // layer's KV cache actually holds: with kv_unified==false (llama-completion/
 // llama-bench's default, and llama-server unless overridden) the cache is
 // split into n_seq_max independent streams of n_ctx/n_seq_max cells each,
-// and EACH stream's SWA window is capped independently (n_swa + n_ubatch,
-// not n_swa * n_seq_max + n_ubatch); with kv_unified==true there is one
+// and EACH stream's SWA window is capped independently (one window and one
+// micro-batch, not n_seq_max windows); with kv_unified==true there is one
 // stream shared by all n_seq_max sequences, and ITS window scales with
 // n_seq_max. See kv_layer_bytes_for_kind() (unified-cache.hpp) for the full
 // derivation against src/llama-context.cpp/llama-kv-cache-iswa.cpp.

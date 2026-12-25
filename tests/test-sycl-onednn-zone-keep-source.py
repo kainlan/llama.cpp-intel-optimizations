@@ -16,7 +16,8 @@ the blocked rebuild keeps the zones when the floor is all they lack. These check
 - entry: the load stage's entry ensure asks with ring_release_first first, and every call after its last resort asks
   without it; a ring the release kept is asked about again only when the refusal says the zones would be kept;
 - cap: the DIRECT Graph-scratch cap's budget snapshot does not rise while the arena is kept. The sufficient path,
-  both keep paths (a short ONEDNN zone, and a SCRATCH zone short of the MoE batched MMVQ bound alone) and both ends of
+  the keep of a RUNTIME zone short of the compute buffer's room alone, both keep paths of a blocked rebuild (a short
+  ONEDNN zone, and a SCRATCH zone short of the MoE batched MMVQ bound alone) and both ends of
   a RUNTIME give-back (an arena something holds, kept as built, and an arena rebuilt with its SCRATCH and ONEDNN zones
   as they were: zone_arena_ensure_options::give_back) call one local lambda, keep_arena_as_built, which binds the
   compute arena when it is unbound and stores min(held, current) through one compare-exchange helper over
@@ -149,7 +150,7 @@ DEFER = "const bool defer_keep = options.ring_release_first && zone_arena_only_r
 HELD_PAIR = "const size_t held_pair = arena_held_onednn_pair_bytes();"
 KEEP_CALL = f"const bool reservation_only = {KEEP_FN}(live_plan, arena_zones, need, held_pair, !defer_keep, "
 KEPT_RETURN = "if (reservation_only && !defer_keep) {"
-DEFERRED_MARK = "refusal->keep_deferred = reservation_only && defer_keep;"
+DEFERRED_MARK = "refusal->keep_deferred = (reservation_only && defer_keep) || runtime_keep_deferred;"
 PLAN_LOCK = "std::lock_guard<std::mutex> lock(onednn_zone_plan_mutex_);"
 SHORT_RULE = "zone_onednn_plan_keep_short(onednn_zone_plan_, live, have.onednn, held_pair_bytes)"
 ONLY_RULE = (
@@ -183,6 +184,8 @@ GIVE_BACK_HELD = "if (surplus_asked && !zone_arena_rebuild_allowed(holders)) {"
 GIVE_BACK_TAIL = "if (giving_back) {"
 # A blocked rebuild keeps a SCRATCH zone short of the MoE batched MMVQ bound alone before the ONEDNN keep is decided.
 SCRATCH_BLOCKED = "if (scratch_kept < scratch_zone && !zone_arena_rebuild_allowed(holders)) {"
+# A blocked rebuild keeps a RUNTIME zone short of the compute term alone, where the other zones hold, before both.
+COMPUTE_KEPT = "if (kept != runtime_zone) {"
 REBUILD_STORE = f"{SNAPSHOT}.store(available_budget(), std::memory_order_release);"
 REBUILD_TAIL = "onednn_zone_plan_store(live_plan);"
 KEPT_DECL = "zone_onednn_plan kept;"
@@ -324,21 +327,22 @@ def claim_entry_spends_its_last_resort_first(gs: str) -> bool:
 
 
 def claim_cap_snapshot_rises_only_at_a_rebuild(uc: str) -> bool:
-    """The DIRECT cap's budget snapshot has six stores, all in the ensure: the sufficient path, the keep of a SCRATCH
-    zone short of the MoE batched MMVQ bound alone, the keep of a short ONEDNN zone and both ends of a RUNTIME give-back
-    each call keep_arena_as_built, which stores min(held, current) through one compare-exchange helper (0 is unset), and
+    """The DIRECT cap's budget snapshot has seven stores, all in the ensure: the sufficient path, the keep of a RUNTIME
+    zone short of the compute term alone, the keep of a SCRATCH zone short of the MoE batched MMVQ bound alone, the keep
+    of a short ONEDNN zone and both ends of a RUNTIME give-back each call keep_arena_as_built, which stores min(held, current) through one compare-exchange helper (0 is unset), and
     the rebuild for larger zones stores current. No other site stores it."""
     c = code(uc)
     ensure = _ensure(uc)
     helper = fn_body(c, CAP_SIG)
     if not ordered(helper, CAP_CURRENT, CAP_HELD, CAP_LOOP) or c.count("zone_graph_direct_cap_snapshot_kept(") != 1:
         return False
-    anchors = (SUFFICIENT, BLOCKED, SCRATCH_BLOCKED, KEEP_ARENA_DEF, GIVE_BACK_HELD, GIVE_BACK_TAIL)
+    anchors = (SUFFICIENT, BLOCKED, SCRATCH_BLOCKED, COMPUTE_KEPT, KEEP_ARENA_DEF, GIVE_BACK_HELD, GIVE_BACK_TAIL)
     if any(a not in ensure for a in anchors):
         return False
     keep_arena = block_at(ensure, ensure.index(KEEP_ARENA_DEF) + len(KEEP_ARENA_DEF) - 1)
     sufficient = block_at(ensure, ensure.index(SUFFICIENT))
     scratch_kept = block_at(ensure, ensure.index(SCRATCH_BLOCKED))
+    compute_kept = block_at(ensure, ensure.index(COMPUTE_KEPT))
     give_back_held = block_at(ensure, ensure.index(GIVE_BACK_HELD))
     give_back_tail = block_at(ensure, ensure.index(GIVE_BACK_TAIL))
     blocked = block_at(ensure, ensure.index(BLOCKED))
@@ -348,6 +352,8 @@ def claim_cap_snapshot_rises_only_at_a_rebuild(uc: str) -> bool:
         and SNAPSHOT not in keep_arena
         and KEEP_ARENA in sufficient
         and SNAPSHOT not in sufficient
+        and ordered(compute_kept, KEEP_ARENA, "return true;")
+        and SNAPSHOT not in compute_kept
         and ordered(scratch_kept, KEEP_ARENA, "return true;")
         and SNAPSHOT not in scratch_kept
         and ordered(kept, KEEP_ARENA, "return true;")
@@ -357,7 +363,7 @@ def claim_cap_snapshot_rises_only_at_a_rebuild(uc: str) -> bool:
         and ordered(give_back_tail, KEEP_ARENA, "return true;")
         and SNAPSHOT not in give_back_tail
         and ensure.count(CAP_KEEP) == 1
-        and ensure.count(KEEP_ARENA) == 5
+        and ensure.count(KEEP_ARENA) == 6
         and ensure.count(SNAPSHOT) == 1
         and ordered(ensure, BLOCKED, GIVE_BACK_TAIL, REBUILD_STORE, REBUILD_TAIL)
         and c.count(SNAPSHOT + ".store(") == 1
@@ -674,6 +680,8 @@ def test_witnesses():
     only_fails(in_ensure_block(SUFFICIENT, KEEP_ARENA, REBUILD_STORE), GS, "cap")
     # The keep path leaving the snapshot as it was: the snapshot of a zone kept short is never bounded.
     only_fails(mutate_in(UC, ENSURE_SIG, KEEP_ARENA + " " + LATCH_READ, LATCH_READ), GS, "cap")
+    # The compute-term keep leaving the snapshot as it was: an arena kept for a short RUNTIME zone is not bounded.
+    only_fails(in_ensure_block(COMPUTE_KEPT, KEEP_ARENA, ""), GS, "cap")
     # The SCRATCH keep leaving the snapshot as it was: an arena kept for a short SCRATCH zone is not bounded either.
     only_fails(in_ensure_block(SCRATCH_BLOCKED, KEEP_ARENA, ""), GS, "cap")
     # A held give-back leaving the snapshot as it was: the arena it keeps is not bounded.

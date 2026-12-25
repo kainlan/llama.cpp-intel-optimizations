@@ -15843,9 +15843,9 @@ static void ggml_sycl_execution_drain_own_terminal(ggml_backend_sycl_context * c
 // "failed to begin tracked SYCL execution graph". Left untouched (OK) when
 // `ctx` is null or the context isn't armed for tracked execution at all --
 // see the only caller, ggml_sycl_execution_begin_dispatch_graph(), which every
-// ggml_sycl_execution_dispatch_scope runs (compute_impl's and each bypass
-// path's) and which only treats a `false` return as a refusal once it has
-// independently confirmed the context *was* armed
+// ggml_sycl_execution_dispatch_scope runs (compute_impl's, the whole-graph
+// records' and each bypass path's) and which only treats a `false` return as
+// a refusal once it has independently confirmed the context *was* armed
 // (execution_context_id/execution_root_model_id set), so those two early-outs
 // never reach the caller's throw.
 static bool ggml_sycl_execution_begin_graph(ggml_backend_sycl_context *   ctx,
@@ -15857,7 +15857,7 @@ static bool ggml_sycl_execution_begin_graph(ggml_backend_sycl_context *   ctx,
     // waits on a queue, and a queue wait held under either of those mutexes is a
     // stall hazard (the teardown drain keeps its waits outside all ranked locks
     // for the same reason). Every begin runs under graph_compute's L3, and under
-    // L2 as well on the bypass paths and the two direct compute_impl() calls
+    // L2 as well on the bypass paths and the two whole-graph records
     // (compute_impl_unlocked drops L2 first), so graph_compute_unchecked drains
     // this backend's terminal before it takes either, and the drain here finds
     // nothing unless a caller computed on one backend from two threads at once.
@@ -16544,7 +16544,8 @@ static std::vector<ggml_sycl::placement_tensor_info> ggml_sycl_inventory_planner
                 info.ne[d] = t.ne[d];
             }
         }
-        info.get_rows_only = t.get_rows_only;
+        info.get_rows_only     = t.get_rows_only;
+        info.model_shape_count = t.model_shape_count;
         detail.push_back(std::move(info));
     }
     return detail;
@@ -21443,6 +21444,12 @@ static void ggml_sycl_optional_layouts_retired() {
     g_ggml_sycl_optional_layout_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 
+// The dense scratch `ctx` draws, claims and holds on `device`: its own model's plan (llama.cpp-5ozz).
+static ggml_sycl::planned_dense_scratch_plan ggml_sycl_context_dense_scratch(const ggml_backend_sycl_context & ctx,
+                                                                             int                               device) {
+    return ggml_sycl::unified_cache_get_planned_context_dense_scratch(device, ctx.planned_scratch_owner);
+}
+
 // llama.cpp-kpjw: publish the RUNTIME-zone bytes a spill-capable allocation must leave free for this context's
 // planned dense scratch (the Q8_1 src1 buffer and the two f16 dequant buffers). Without it the plan is only COUNTED
 // in the zone requirement: the compute buffers of the same context ask the same zone, may spill, and filled it before
@@ -21476,13 +21483,12 @@ static void ggml_sycl_optional_layouts_retired() {
 // context lifetime. That is deliberate (the first draw is the one that is refused when the zone is full), and it is
 // bounded: the f16 plan only.
 static void ggml_sycl_planned_scratch_hold_refresh(ggml_backend_sycl_context & ctx) {
-    const int                            d         = ctx.device;
-    const ggml_sycl::zone_planned_buffer buffers[] = {
-        { ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes(d), ctx.mmvq_q8_activation_cache.capacity(d) },
-        { ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(d, false),
-         ctx.dequant_f16_src0_scratch.capacity(d) },
-        { ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(d, true),
-         ctx.dequant_f16_src1_scratch.capacity(d) },
+    const int                                   d         = ctx.device;
+    const ggml_sycl::planned_dense_scratch_plan plan      = ggml_sycl_context_dense_scratch(ctx, d);
+    const ggml_sycl::zone_planned_buffer        buffers[] = {
+        { plan.q8_bytes,       ctx.mmvq_q8_activation_cache.capacity(d) },
+        { plan.f16_src0_bytes, ctx.dequant_f16_src0_scratch.capacity(d) },
+        { plan.f16_src1_bytes, ctx.dequant_f16_src1_scratch.capacity(d) },
     };
     size_t hold = 0;
     if (!ggml_sycl::zone_planned_scratch_hold_bytes(buffers, 3, &hold)) {
@@ -21506,8 +21512,9 @@ static void ggml_sycl_planned_scratch_hold_refresh(ggml_backend_sycl_context & c
 // does not count (the case this claim exists for) still grows the buffer in the op and meets the 479i plan-breach
 // abort.
 static void ggml_sycl_mmq_src1_claim_plan(ggml_backend_sycl_context & ctx) {
-    const int    d       = ctx.device;
-    const size_t planned = ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes(d);
+    const int                                   d       = ctx.device;
+    const ggml_sycl::planned_dense_scratch_plan plan    = ggml_sycl_context_dense_scratch(ctx, d);
+    const size_t                                planned = plan.q8_bytes;
     if (planned == 0 || ctx.mmvq_q8_activation_cache.capacity(d) >= planned) {
         return;
     }
@@ -21516,7 +21523,7 @@ static void ggml_sycl_mmq_src1_claim_plan(ggml_backend_sycl_context & ctx) {
             "[SYCL-PLAN] dense MMQ src1 Q8_1 scratch claimed on device %d: %.1f MB (plan %.1f MB at "
             "n_ubatch=%u, RUNTIME zone)\n",
             d, ctx.mmvq_q8_activation_cache.capacity(d) / (1024.0 * 1024.0), planned / (1024.0 * 1024.0),
-            (unsigned) ggml_sycl::unified_cache_get_planned_dense_scratch_n_ubatch(d, /*f16=*/false));
+            (unsigned) plan.q8_n_ubatch);
         return;
     }
     ggml_sycl::unified_cache * cache = ggml_sycl::get_unified_cache_for_device(d);
@@ -21525,8 +21532,7 @@ static void ggml_sycl_mmq_src1_claim_plan(ggml_backend_sycl_context & ctx) {
         "plan was published (buffer holds %.1f MB, RUNTIME zone has %.1f MB free); the hold keeps its bytes off "
         "spill-capable allocations, a node the graph-entry walk counts is refused before submission, and a node it "
         "does not count still meets the 479i plan-breach abort (llama.cpp-g6yk)\n",
-        d, planned / (1024.0 * 1024.0),
-        (unsigned) ggml_sycl::unified_cache_get_planned_dense_scratch_n_ubatch(d, /*f16=*/false),
+        d, planned / (1024.0 * 1024.0), (unsigned) plan.q8_n_ubatch,
         ctx.mmvq_q8_activation_cache.capacity(d) / (1024.0 * 1024.0),
         (cache ? cache->zone_available(ggml_sycl::vram_zone_id::RUNTIME) : 0) / (1024.0 * 1024.0));
 }
@@ -21614,7 +21620,7 @@ struct ggml_sycl_dense_scratch_txn_guard {
     uint64_t owner;
     bool     active;
     bool     committed  = false;
-    size_t   prev_hold  = 0;
+    size_t   prev_part  = 0;  // this context's own part of the hold
     uint64_t prev_owner = 0;
 
     ggml_sycl_dense_scratch_txn_guard(ggml_backend_sycl_context & ctx, bool publish) :
@@ -21622,7 +21628,8 @@ struct ggml_sycl_dense_scratch_txn_guard {
         owner(ctx.planned_scratch_owner),
         active(publish) {
         if (active) {
-            ggml_sycl::unified_cache_get_planned_scratch_hold_state(device, &prev_hold, &prev_owner);
+            prev_part = ggml_sycl::unified_cache_get_planned_scratch_hold_part(device, owner);
+            ggml_sycl::unified_cache_get_planned_scratch_hold_state(device, nullptr, &prev_owner);
             // The transaction places the MoE MMID pools in this zone; they are not the compute buffers the hold
             // exists to keep out, and the ring admission already counts the plan against the zone.
             ggml_sycl::unified_cache_set_planned_scratch_hold(device, 0, owner);
@@ -21633,7 +21640,11 @@ struct ggml_sycl_dense_scratch_txn_guard {
 
     ~ggml_sycl_dense_scratch_txn_guard() {
         if (active && !committed) {
-            ggml_sycl::unified_cache_set_planned_scratch_hold(device, prev_hold, prev_owner);
+            ggml_sycl::unified_cache_set_planned_scratch_hold(device, prev_part, owner);
+            if (prev_owner != owner) {
+                ggml_sycl::unified_cache_set_planned_scratch_hold(
+                    device, ggml_sycl::unified_cache_get_planned_scratch_hold_part(device, prev_owner), prev_owner);
+            }
         }
     }
 
@@ -22459,7 +22470,7 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
         uint32_t largest_ub    = 0;
         if (next_kv_info.n_ubatch != 0 &&
             !ggml_sycl::unified_cache_dense_scratch_runtime_fit(ctx->device, next_kv_info.n_ubatch, &needed,
-                                                                &zone_capacity, &largest_ub)) {
+                                                                &zone_capacity, &largest_ub, current_token.owner)) {
             const char * fmt =
                 "[SYCL-PLAN] runtime KV update rejected: the dense MMQ/MMVQ scratch for n_ubatch=%u (%.1f MB: Q8_1 "
                 "src1 and f16 dequant buffers) does not fit the RUNTIME zone (%.1f MB) on device %d; the largest -ub "
@@ -62597,14 +62608,16 @@ void ggml_backend_sycl_context::log_planned_scratch_stats() {
     };
 
     for (int dev = 0; dev < GGML_SYCL_MAX_DEVICES; ++dev) {
+        const ggml_sycl::planned_dense_scratch_plan plan =
+            ggml_sycl::unified_cache_get_planned_context_dense_scratch(dev, planned_scratch_owner);
         const cohort_t cohorts[] = {
-            { "mmq-src1-q8", &mmvq_q8_activation_cache.stats(dev), mmvq_q8_activation_cache.capacity(dev),
-             ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes(dev) },
+            { "mmq-src1-q8",              &mmvq_q8_activation_cache.stats(dev), mmvq_q8_activation_cache.capacity(dev),
+             plan.q8_bytes                                                            },
             { "mul-mat-dequant-f16-src0", &dequant_f16_src0_scratch.stats(dev), dequant_f16_src0_scratch.capacity(dev),
-             ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(dev, false) },
+             plan.f16_src0_bytes                                                      },
             { "mul-mat-dequant-f16-src1", &dequant_f16_src1_scratch.stats(dev), dequant_f16_src1_scratch.capacity(dev),
-             ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(dev, true) },
-            { "moe-host-scatter", &moe_host_scatter_scratch.stats(dev), moe_host_scatter_scratch.capacity(dev),
+             plan.f16_src1_bytes                                                      },
+            { "moe-host-scatter",         &moe_host_scatter_scratch.stats(dev), moe_host_scatter_scratch.capacity(dev),
              ggml_sycl::unified_cache_get_planned_moe_host_scatter_scratch_bytes(dev) },
         };
         for (const cohort_t & c : cohorts) {
@@ -64439,19 +64452,20 @@ static void * ggml_sycl_planned_scratch_acquire(Scratch &     buffer,
 // own demand by ggml_sycl_dequant_f16_ensure_for_graph() before anything is submitted. Reaching a breach means the
 // plan was breached mid-graph. It is a CAPACITY failure, so it aborts naming the plan instead of falling back to a
 // per-op pool copy of the whole weight on a resource that just ran out.
-[[noreturn]] static void ggml_sycl_dequant_f16_plan_breach(int                 device,
-                                                           const ggml_tensor * src0,
-                                                           size_t              required_bytes,
-                                                           const char *        why) {
+[[noreturn]] static void ggml_sycl_dequant_f16_plan_breach(int                               device,
+                                                           const ggml_tensor *               src0,
+                                                           size_t                            required_bytes,
+                                                           const char *                      why,
+                                                           const ggml_backend_sycl_context & ctx) {
     ggml_sycl::unified_cache * cache = ggml_sycl::get_unified_cache_for_device(device);
     const size_t zone_avail = cache ? cache->zone_available(ggml_sycl::vram_zone_id::RUNTIME) : static_cast<size_t>(0);
+    const ggml_sycl::planned_dense_scratch_plan plan = ggml_sycl_context_dense_scratch(ctx, device);
     GGML_ABORT(
         "[DEQUANT-F16] planned dense f16 dequant buffer breached on device %d for %s (requested by %s): needs %zu "
         "bytes (%s) but the RUNTIME zone cannot extend it (planned %.1f MB for n_ubatch, zone has %.1f MB free). "
         "This is a plan-accounting failure, not a missing kernel; see llama.cpp-479i",
         device, src0 && src0->name[0] ? src0->name : "?", ggml_sycl_scratch_caller(), required_bytes, why,
-        ggml_sycl::unified_cache_get_planned_dequant_f16_scratch_bytes(device) / (1024.0 * 1024.0),
-        zone_avail / (1024.0 * 1024.0));
+        (plan.f16_src0_bytes + plan.f16_src1_bytes) / (1024.0 * 1024.0), zone_avail / (1024.0 * 1024.0));
 }
 
 static void * ggml_sycl_dequant_f16_scratch(ggml_backend_sycl_context::dequant_f16_scratch_t & buffer,
@@ -64459,13 +64473,15 @@ static void * ggml_sycl_dequant_f16_scratch(ggml_backend_sycl_context::dequant_f
                                             sycl::queue &                                      queue,
                                             const ggml_tensor *                                src0,
                                             size_t                                             required_bytes,
-                                            bool                                               src1_copy) {
-    const char * why     = nullptr;
-    void *       planned = ggml_sycl_planned_scratch_acquire(
-        buffer, device, queue, required_bytes,
-        ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(device, src1_copy), buffer.cohort_id, &why);
+                                            bool                                               src1_copy,
+                                            const ggml_backend_sycl_context &                  ctx) {
+    const ggml_sycl::planned_dense_scratch_plan plan = ggml_sycl_context_dense_scratch(ctx, device);
+    const char *                                why  = nullptr;
+    void * planned = ggml_sycl_planned_scratch_acquire(buffer, device, queue, required_bytes,
+                                                       src1_copy ? plan.f16_src1_bytes : plan.f16_src0_bytes,
+                                                       buffer.cohort_id, &why);
     if (!planned) {
-        ggml_sycl_dequant_f16_plan_breach(device, src0, required_bytes, why);
+        ggml_sycl_dequant_f16_plan_breach(device, src0, required_bytes, why, ctx);
     }
     return planned;
 }
@@ -64712,10 +64728,10 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
         if (dq_main_stream && src1->type != GGML_TYPE_F16 && !src1_pp_scratch) {
             size_t src1_bytes = 0;
             if (!ggml_sycl::zone_dequant_f16_region_bytes(src1_ncols * ne10, &src1_bytes)) {
-                ggml_sycl_dequant_f16_plan_breach(id, src0, 0, "src1 demand overflowed");
+                ggml_sycl_dequant_f16_plan_breach(id, src0, 0, "src1 demand overflowed", ctx);
             }
             src1_dq_scratch = static_cast<sycl::half *>(
-                ggml_sycl_dequant_f16_scratch(ctx.dequant_f16_src1_scratch, id, *stream, src0, src1_bytes, true));
+                ggml_sycl_dequant_f16_scratch(ctx.dequant_f16_src1_scratch, id, *stream, src0, src1_bytes, true, ctx));
         }
 #endif
         ggml_sycl_pool_alloc<sycl::half> src1_as_f16(ctx.pool());
@@ -64988,10 +65004,10 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                 if (dq_main_stream && !src0_dq_scratch) {
                     size_t src0_bytes = 0;
                     if (!ggml_sycl::zone_dequant_f16_region_bytes(static_cast<int64_t>(ne), &src0_bytes)) {
-                        ggml_sycl_dequant_f16_plan_breach(id, src0, 0, "src0 demand overflowed");
+                        ggml_sycl_dequant_f16_plan_breach(id, src0, 0, "src0 demand overflowed", ctx);
                     }
                     src0_dq_scratch = static_cast<sycl::half *>(ggml_sycl_dequant_f16_scratch(
-                        ctx.dequant_f16_src0_scratch, id, *stream, src0, src0_bytes, false));
+                        ctx.dequant_f16_src0_scratch, id, *stream, src0, src0_bytes, false, ctx));
                 }
 #    endif
                 if (!src0_dq_scratch) {
@@ -65732,12 +65748,13 @@ static sycl::event ggml_sycl_mul_mat_stream_slice(sycl::queue & queue,
 // plan was breached mid-graph. It is a CAPACITY failure, not a missing kernel, so it must not decline into
 // the orchestrator: a decline falls through to the generic BLAS path, which dequantizes src0 to F16 (~178 MB
 // for ffn_down) -- another unplanned buffer on a resource that just ran out -- and aborts far from the cause.
-[[noreturn]] static void ggml_sycl_mmq_src1_plan_breach(int                 device,
-                                                        const ggml_tensor * src0,
-                                                        int64_t             nrows,
-                                                        int64_t             ne10,
-                                                        size_t              required_bytes,
-                                                        const char *        why) {
+[[noreturn]] static void ggml_sycl_mmq_src1_plan_breach(const ggml_backend_sycl_context & ctx,
+                                                        int                               device,
+                                                        const ggml_tensor *               src0,
+                                                        int64_t                           nrows,
+                                                        int64_t                           ne10,
+                                                        size_t                            required_bytes,
+                                                        const char *                      why) {
     ggml_sycl::unified_cache * cache = ggml_sycl::get_unified_cache_for_device(device);
     const size_t zone_avail = cache ? cache->zone_available(ggml_sycl::vram_zone_id::RUNTIME) : static_cast<size_t>(0);
     GGML_ABORT(
@@ -65745,7 +65762,7 @@ static sycl::event ggml_sycl_mul_mat_stream_slice(sycl::queue & queue,
         "(rows=%lld ne10=%lld, %s) but the RUNTIME zone cannot extend the buffer (planned %.1f MB for n_ubatch, "
         "zone has %.1f MB free). This is a plan-accounting failure, not a missing kernel; see llama.cpp-479i",
         device, src0 && src0->name[0] ? src0->name : "?", ggml_sycl_scratch_caller(), required_bytes, (long long) nrows,
-        (long long) ne10, why, ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes(device) / (1024.0 * 1024.0),
+        (long long) ne10, why, ggml_sycl_context_dense_scratch(ctx, device).q8_bytes / (1024.0 * 1024.0),
         zone_avail / (1024.0 * 1024.0));
 }
 
@@ -66286,9 +66303,9 @@ static bool ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx,
                 const char * why     = nullptr;
                 void *       planned = ggml_sycl_planned_scratch_acquire(
                     ctx.mmvq_q8_activation_cache, i, *stream, required_size,
-                    ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes(i), "mmq-src1-q8", &why);
+                    ggml_sycl_context_dense_scratch(ctx, i).q8_bytes, "mmq-src1-q8", &why);
                 if (!planned) {
-                    ggml_sycl_mmq_src1_plan_breach(i, src0, nrows1, ne10, required_size, why);
+                    ggml_sycl_mmq_src1_plan_breach(ctx, i, src0, nrows1, ne10, required_size, why);
                 }
                 if (!will_cache) {
                     // This op overwrites the shared backing without storing a cache entry, so any entry
@@ -70654,7 +70671,7 @@ static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor *
             return false;
         }
         auto * act = static_cast<sycl::half *>(
-            ggml_sycl_dequant_f16_scratch(ctx.dequant_f16_src1_scratch, ctx.device, *stream, src0, bytes, true));
+            ggml_sycl_dequant_f16_scratch(ctx.dequant_f16_src1_scratch, ctx.device, *stream, src0, bytes, true, ctx));
         const auto convert = ggml_get_to_fp16_sycl_for_layout(GGML_TYPE_F32, GGML_LAYOUT_AOS);
         const auto f16     = DnnlGemmWrapper::to_dt<sycl::half>();
         const auto f32     = DnnlGemmWrapper::to_dt<float>();
@@ -85300,7 +85317,7 @@ static constexpr size_t ggml_sycl_dequant_f16_walk_limit() {
     const size_t                                       capacity = buffer.capacity(ctx.device);
     const char *                                       name     = src0->name[0] != '\0' ? src0->name : "?";
     if (capacity < act_bytes) {
-        const size_t planned = ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(ctx.device, /*src1=*/true);
+        const size_t planned     = ggml_sycl_context_dense_scratch(ctx, ctx.device).f16_src1_bytes;
         const bool   beyond_plan = act_bytes > planned;
         if (beyond_plan) {
             ggml_sycl::zone_sizing_record_underestimate(buffer.cohort_id, act_bytes, planned);
@@ -87223,14 +87240,14 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
                                             !ggml_sycl::zone_dequant_f16_region_bytes(static_cast<int64_t>(src1_elems),
                                                                                       &src1_region_bytes)) {
                                             ggml_sycl_dequant_f16_plan_breach(ctx.device, src0, 0,
-                                                                              "unified route demand overflowed");
+                                                                              "unified route demand overflowed", ctx);
                                         }
-                                        weights_scratch = static_cast<sycl::half *>(ggml_sycl_dequant_f16_scratch(
+                                        weights_scratch     = static_cast<sycl::half *>(ggml_sycl_dequant_f16_scratch(
                                             ctx.dequant_f16_src0_scratch, ctx.device, *ctx.stream(), src0,
-                                            src0_region_bytes, false));
+                                            src0_region_bytes, false, ctx));
                                         activations_scratch = static_cast<sycl::half *>(ggml_sycl_dequant_f16_scratch(
                                             ctx.dequant_f16_src1_scratch, ctx.device, *ctx.stream(), src0,
-                                            src1_region_bytes, true));
+                                            src1_region_bytes, true, ctx));
                                         using_scratch = true;
 #    else
                                         // The one remaining unplanned per-op pool copy of a whole weight. It exists
@@ -119670,7 +119687,8 @@ static bool ggml_sycl_execution_begin_dispatch_graph(ggml_backend_sycl_context *
 }
 
 // The tracked invocation of one stretch of graph_compute's node dispatch, open from construction to destruction:
-// sealed when the stretch returns, quarantined when an exception leaves it. compute_impl opens one, and so does every
+// sealed when the stretch returns, quarantined when an exception leaves it. compute_impl opens one. Each whole-graph
+// record opens one ahead of its recording, because opening can wait on the stream (llama.cpp-7fcb). So does every
 // path that dispatches nodes without compute_impl -- the keyed and whole-split segment record and replay and the block
 // graphlets -- so an op that takes the invocation's authority (the Q1_0/NVFP4 direct route) finds it open whichever
 // path ran it. Without it, such an op sees no graph (a synchronize at the previous split boundary released it) and
@@ -120140,7 +120158,7 @@ static bool ggml_sycl_try_fuse_q4_projections(ggml_backend_sycl_context & ctx,
     const int    k        = int(act->ne[0]);
     const size_t bytes    = size_t(k / QK8_1) * sizeof(block_q8_1);
     auto &       scratch  = ctx.mmvq_q8_activation_cache;
-    const size_t planned  = ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes(device);
+    const size_t planned  = ggml_sycl_context_dense_scratch(ctx, device).q8_bytes;
     // Never grow the slot for this optimization. The prefix writes both representations
     // in the same launch and the adjacent projections are their only readers.
     const size_t combined = bytes + size_t(k / QK_K) * sizeof(ggml_sycl_q4_rhs);
@@ -120308,15 +120326,15 @@ static bool ggml_sycl_q4_prompt_scratch(ggml_backend_sycl_context & ctx,
                                         const char *&               why) {
     const int dev = ctx.device;
     auto *    q   = ctx.stream();
-    if (ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(dev, true) < half_bytes ||
-        ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(dev, false) < side_bytes) {
+    const ggml_sycl::planned_dense_scratch_plan plan = ggml_sycl_context_dense_scratch(ctx, dev);
+    if (plan.f16_src1_bytes < half_bytes || plan.f16_src0_bytes < side_bytes) {
         why = "planned dequant slots too small";
         return false;
     }
     g.half = static_cast<sycl::half *>(
-        ggml_sycl_dequant_f16_scratch(ctx.dequant_f16_src1_scratch, dev, *q, weight, half_bytes, true));
+        ggml_sycl_dequant_f16_scratch(ctx.dequant_f16_src1_scratch, dev, *q, weight, half_bytes, true, ctx));
     g.side = side_bytes ?
-                 ggml_sycl_dequant_f16_scratch(ctx.dequant_f16_src0_scratch, dev, *q, weight, side_bytes, false) :
+                 ggml_sycl_dequant_f16_scratch(ctx.dequant_f16_src0_scratch, dev, *q, weight, side_bytes, false, ctx) :
                  nullptr;
     // The planned-scratch acquire aborts on a shortfall instead of returning null, so only alignment and overlap
     // can still refuse here.
@@ -128671,8 +128689,9 @@ static bool ggml_sycl_mmq_src1_ensure_for_graph(ggml_backend_sycl_context & ctx,
         if (!demand[d].counted) {
             continue;
         }
-        const size_t planned_bytes = ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes(d);
-        const size_t target_bytes  = std::max(planned_bytes, demand[d].bytes);
+        const ggml_sycl::planned_dense_scratch_plan plan          = ggml_sycl_context_dense_scratch(ctx, d);
+        const size_t                                planned_bytes = plan.q8_bytes;
+        const size_t                                target_bytes  = std::max(planned_bytes, demand[d].bytes);
         if (target_bytes == 0 || ctx.mmvq_q8_activation_cache.capacity(d) >= target_bytes) {
             continue;
         }
@@ -128687,8 +128706,7 @@ static bool ggml_sycl_mmq_src1_ensure_for_graph(ggml_backend_sycl_context & ctx,
             "is a plan-accounting refusal, not a missing kernel (llama.cpp-479i)\n",
             d, target_bytes / (1024.0 * 1024.0), demand[d].node && demand[d].node->name[0] ? demand[d].node->name : "?",
             (long long) demand[d].rows, (long long) demand[d].ne10, planned_bytes / (1024.0 * 1024.0),
-            (unsigned) ggml_sycl::unified_cache_get_planned_dense_scratch_n_ubatch(d, /*f16=*/false),
-            ctx.mmvq_q8_activation_cache.capacity(d) / (1024.0 * 1024.0),
+            (unsigned) plan.q8_n_ubatch, ctx.mmvq_q8_activation_cache.capacity(d) / (1024.0 * 1024.0),
             (cache ? cache->zone_available(ggml_sycl::vram_zone_id::RUNTIME) : 0) / (1024.0 * 1024.0));
         return false;
     }
@@ -128882,8 +128900,9 @@ static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & c
             if (b.demand == 0) {
                 continue;
             }
-            const size_t  planned = ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(d, b.is_src1);
-            sycl::queue & queue   = *ctx.stream(d, 0);
+            const ggml_sycl::planned_dense_scratch_plan plan    = ggml_sycl_context_dense_scratch(ctx, d);
+            const size_t                                planned = b.is_src1 ? plan.f16_src1_bytes : plan.f16_src0_bytes;
+            sycl::queue &                               queue   = *ctx.stream(d, 0);
             const auto    held    = ggml_sycl::zone_walk_ensure_dense_buffer(
                 b.buffer.capacity(d), planned, b.demand, b.required, [&](size_t bytes) {
                     return bytes <= ggml_sycl_dequant_f16_walk_limit() &&
@@ -128900,8 +128919,7 @@ static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & c
                 "demand; this is a plan-accounting refusal, not a missing kernel (llama.cpp-479i)\n",
                 d, b.role, std::max(planned, b.required) / (1024.0 * 1024.0),
                 b.widest && b.widest->name[0] ? b.widest->name : "?",
-                ggml_sycl::unified_cache_get_planned_dequant_f16_scratch_bytes(d) / (1024.0 * 1024.0),
-                (unsigned) ggml_sycl::unified_cache_get_planned_dense_scratch_n_ubatch(d, /*f16=*/true),
+                (plan.f16_src0_bytes + plan.f16_src1_bytes) / (1024.0 * 1024.0), (unsigned) plan.f16_n_ubatch,
                 b.buffer.capacity(d) / (1024.0 * 1024.0),
                 (cache ? cache->zone_available(ggml_sycl::vram_zone_id::RUNTIME) : 0) / (1024.0 * 1024.0));
             return false;
@@ -136522,7 +136540,7 @@ static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t back
         static_cast<ggml_backend_sycl_context *>(backend->context)->device, nullptr, nullptr);
     // A compute with no synchronize after it (a back-to-back caller) leaves this backend's invocation submitted and
     // unreleased, and the next begin has to drain it: a wait on the device. Every path below that begins a graph runs
-    // under graph_mutex (L3), and the bypass paths and the two direct compute_impl() calls also under
+    // under graph_mutex (L3), and the bypass paths and the two whole-graph records also under
     // g_sycl_graph_compute_mutex (L2); compute_impl_unlocked drops L2 first. No wait may sit under a listed lock
     // (canonical contract section 12.5), so the drain runs here, before either. It needs neither lock: synchronize
     // and the teardown drain run the same wait, release and retire under none, and synchronize reads and clears
@@ -136801,8 +136819,9 @@ static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t back
 
     // llama.cpp-u7vj: every path that dispatches nodes opens a tracked invocation
     // through ggml_sycl_execution_dispatch_scope -- compute_impl's at its entry,
-    // and the segment record/replay and block graphlets that dispatch without
-    // compute_impl their own -- but the matching submit lives only on this
+    // the two whole-graph records' ahead of their recording, and the segment
+    // record/replay and block graphlets that dispatch without compute_impl their
+    // own -- but the matching submit lives only on this
     // function's normal exit. Thirteen bypass paths run
     // the compute and then return early, so the graph ended SEALED -- never
     // COMPLETE -- and release_invocation() correctly refuses a non-terminal graph.
@@ -138781,6 +138800,13 @@ normal_dispatch:
                 // Clear stale eviction guard (same reason as first-time recording path)
                 ggml_sycl::unified_cache_set_graph_compute_active(false);
 
+                // llama.cpp-7fcb: the tracked invocation opens before the stream records. Opening it may drain another
+                // context's finished invocation (a draft model's), which waits on the stream the two share, and a
+                // recording stream cannot be waited on. compute_impl()'s scope joins this one. It opens ahead of the
+                // recorder, so the drain runs with no retention sink attached, and reset() seals it after the nodes.
+                std::optional<ggml_sycl_execution_dispatch_scope> record_scope;
+                record_scope.emplace(sycl_ctx);
+
                 // Re-recording does not re-capture FA pointers: the first
                 // recording's snapshot stays.
                 ggml_sycl_graph_recorder recorder(ggml_sycl_graph_recorder_slots(*sycl_ctx), &model_sycl_graph,
@@ -138790,6 +138816,7 @@ normal_dispatch:
                 end_guard.open = true;
                 g_graph_memcpy_count_during_recording.store(0, std::memory_order_relaxed);
                 compute_impl();
+                record_scope.reset();
                 end_guard.open = false;
                 model_sycl_graph.end_recording();
                 {
@@ -138937,6 +138964,9 @@ normal_dispatch:
                 g_sycl_barrier_count_during_recording.store(0);
                 g_sycl_submit_count_during_recording.store(0);
                 g_sycl_extra_submit_count_during_recording.store(0);
+                // Open before the stream records, as at the re-record (llama.cpp-7fcb).
+                std::optional<ggml_sycl_execution_dispatch_scope> record_scope;
+                record_scope.emplace(sycl_ctx);
                 ggml_sycl_graph_recorder recorder(ggml_sycl_graph_recorder_slots(*sycl_ctx), &model_sycl_graph,
                                                   sycl_ctx->stream(), &sycl_ctx->graph_retained_handles, true);
                 recording_end_guard      end_guard{ model_sycl_graph };
@@ -138945,6 +138975,7 @@ normal_dispatch:
                 end_guard.open = true;
                 GGML_SYCL_DEBUG("[SYCL-GRAPH-DEBUG] calling compute_impl...\n");
                 compute_impl();
+                record_scope.reset();
                 GGML_SYCL_DEBUG("[SYCL-GRAPH-DEBUG] end_recording...\n");
                 end_guard.open = false;
                 model_sycl_graph.end_recording();
@@ -139810,6 +139841,65 @@ static ggml_backend_buffer_type_t ggml_backend_sycl_device_get_host_buffer_type(
     return ggml_backend_sycl_host_buffer_type();
 }
 
+// llama.cpp-5ozz: what the announced draft's load will ask of the zones, from the inventory libllama reports while the
+// draft is measured. Device-independent: the announcement applies it to each device it gives bytes.
+namespace {
+struct ggml_sycl_draft_measure {
+    std::mutex                                    mutex;
+    bool                                          open     = false;
+    bool                                          recorded = false;
+    ggml_sycl::path_scoped_maxima                 maxima;
+    ggml_sycl::zone_onednn_pp_pair                pair;
+    ggml_sycl::onednn_graph_scratch_planned_shape graph;
+    uint32_t                                      n_ubatch = 0;
+};
+
+ggml_sycl_draft_measure & ggml_sycl_the_draft_measure() {
+    static ggml_sycl_draft_measure measure;
+    return measure;
+}
+}  // namespace
+
+void ggml_backend_sycl_open_draft_measure() {
+    ggml_sycl_draft_measure &   measure = ggml_sycl_the_draft_measure();
+    std::lock_guard<std::mutex> lock(measure.mutex);
+    measure.open     = true;
+    measure.recorded = false;
+}
+
+void ggml_backend_sycl_record_draft_measure(const ggml_sycl_tensor_inventory *   inventory,
+                                            const ggml_sycl_placement_envelope * envelope) {
+    sycl_module_mutation_guard module_guard;
+    if (!module_guard || inventory == nullptr || inventory->tensors == nullptr) {
+        return;
+    }
+    ggml_sycl_draft_measure &   measure = ggml_sycl_the_draft_measure();
+    std::lock_guard<std::mutex> lock(measure.mutex);
+    if (!measure.open) {
+        return;
+    }
+    measure.maxima = ggml_sycl::zone_scoped_maxima(
+        ggml_sycl::unified_cache_adapt_zone_inventory(ggml_sycl_inventory_planner_detail(inventory)));
+    ggml_sycl::placement_kv_info kv_info;
+    ggml_sycl_inventory_fill_kv_info(kv_info, inventory);
+    measure.pair     = ggml_sycl::unified_cache_plan_onednn_pp_pair(measure.maxima, kv_info, envelope);
+    measure.graph    = ggml_sycl::unified_cache_plan_onednn_graph_scratch_shape(kv_info, envelope);
+    measure.n_ubatch = ggml_sycl::placement_load_n_ubatch(inventory->n_ubatch);
+    measure.recorded = true;
+}
+
+// Stores `measure`'s zone needs for `device`, beside the announced bytes: the sizing of the next model on the device
+// holds them beside its own. Called with `measure.mutex` held.
+static void ggml_sycl_announce_draft_zone_needs(int device, const ggml_sycl_draft_measure & measure) {
+    const ggml_sycl::lifecycle::SlotToken owner = ggml_sycl::unified_cache_draft_terms_owner();
+    (void) ggml_sycl_plan_load_dense_scratch(device, owner, measure.maxima, measure.n_ubatch);
+    ggml_sycl::unified_cache_announce_draft_onednn(device, measure.pair, measure.graph);
+    GGML_LOG_INFO(
+        "[SYCL-PLAN] draft model on device %d: its load will ask a oneDNN pair of %.1f MB and dense scratch of its "
+        "own, which the target's zones are sized to hold too\n",
+        device, (measure.pair.weights_bytes + measure.pair.activations_bytes) / (1024.0 * 1024.0));
+}
+
 void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
                                             const size_t *             bytes,
                                             size_t                     n_devs,
@@ -139820,6 +139910,9 @@ void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
         return;
     }
     ggml_sycl::unified_cache_clear_draft_announcement();
+    ggml_sycl_draft_measure &   measure = ggml_sycl_the_draft_measure();
+    std::lock_guard<std::mutex> measure_lock(measure.mutex);
+    measure.open = false;
     // what the draft's load takes beyond its bytes: the KV fit's slack for each layer and up to a block a weight
     const size_t rounding =
         n_kv_layers * ggml_sycl::kv_alloc_slack_per_layer + n_weights * ggml_sycl::tlsf_allocator::block_grain;
@@ -139827,8 +139920,12 @@ void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
         if (devs[i] != nullptr && bytes[i] > 0 && ggml_backend_dev_backend_reg(devs[i]) == ggml_backend_sycl_reg()) {
             const ggml_backend_sycl_device_context * ctx = (const ggml_backend_sycl_device_context *) devs[i]->context;
             ggml_sycl::unified_cache_announce_draft_model(ctx->device, bytes[i] + rounding);
+            if (measure.recorded) {
+                ggml_sycl_announce_draft_zone_needs(ctx->device, measure);
+            }
         }
     }
+    measure.recorded = false;  // announced or withdrawn: the next announcement measures again
 }
 
 ggml_backend_buffer_type_t ggml_backend_sycl_kv_buffer_type_from_dev(ggml_backend_dev_t dev) {
@@ -142650,6 +142747,12 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_announce_draft_model") == 0) {
         return (void *) ggml_backend_sycl_announce_draft_model;
+    }
+    if (strcmp(name, "ggml_backend_sycl_open_draft_measure") == 0) {
+        return (void *) ggml_backend_sycl_open_draft_measure;
+    }
+    if (strcmp(name, "ggml_backend_sycl_record_draft_measure") == 0) {
+        return (void *) ggml_backend_sycl_record_draft_measure;
     }
     if (strcmp(name, "ggml_backend_sycl_push_kv_layer_mask_from_dev") == 0) {
         return (void *) ggml_backend_sycl_push_kv_layer_mask_from_dev;

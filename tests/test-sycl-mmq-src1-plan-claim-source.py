@@ -130,16 +130,17 @@ def claim_transaction_claims_after_commit_before_hold(sycl: str) -> bool:
 
 
 def claim_helper_claims_the_whole_plan(sycl: str) -> bool:
-    """The helper sizes the claim from the published plan (not from any op's demand), through the context's own
-    Q8_1 buffer, and reports a claim it cannot meet instead of aborting or refusing after the publish."""
+    """The helper sizes the claim from the context's own model's published plan (not from any op's demand, nor the
+    device maximum over the models, llama.cpp-5ozz), through the context's own Q8_1 buffer, and reports a claim it
+    cannot meet instead of aborting or refusing after the publish."""
     helper = body(norm(sycl), CLAIM_SIG)
     if not helper:
         return False
-    m = re.search(r"const size_t (\w+) = ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes\((\w+)\);",
-                  helper)
+    m = re.search(r"const ggml_sycl::planned_dense_scratch_plan (\w+) = ggml_sycl_context_dense_scratch\(ctx, (\w+)\); "
+                  r"const size_t (\w+) = \1\.q8_bytes;", helper)
     if not m:
         return False
-    planned, dev = m.group(1), m.group(2)
+    dev, planned = m.group(2), m.group(3)
     skip = f"if ({planned} == 0 || ctx.mmvq_q8_activation_cache.capacity({dev}) >= {planned}) {{ return; }}"
     ensure = f"if (ctx.mmvq_q8_activation_cache.ensure_buffer({planned}, {dev}, *ctx.stream({dev}, 0)) != nullptr)"
     read_at = m.start()

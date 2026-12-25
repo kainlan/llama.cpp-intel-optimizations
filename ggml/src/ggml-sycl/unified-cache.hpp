@@ -514,6 +514,8 @@ struct placement_tensor_info {
     // The model loader's role for the tensor: consumed only by a row gather (GET_ROWS), so no MUL_MAT scratch is
     // planned for it (ggml_sycl_tensor_info::get_rows_only).
     bool        get_rows_only     = false;
+    // Weights of this type and shape in the whole model (ggml_sycl_tensor_info::model_shape_count); 0 unknown.
+    uint16_t    model_shape_count = 0;
 
     placement_tensor_info() = default;
 
@@ -601,14 +603,17 @@ enum class multi_gpu_mode : uint8_t {
 //     ALREADY-ADJUSTED n_ctx this function receives, which
 //     llama_context::llama_context() guarantees equals n_ctx_seq * n_seq_max
 //     exactly by construction, in that same constructor). Each stream's
-//     SWA window is capped independently: n_swa * 1 + n_ubatch (the
-//     "unified ? n_seq_max : 1" term in llama_kv_cache_iswa::llama_kv_cache_iswa()'s
-//     size_swa is 1 here). Total SWA cells across all streams = n_seq_max *
+//     SWA window is capped independently: n_swa + max(n_ubatch, 64) (one
+//     sequence a stream). Total SWA cells across all streams = n_seq_max *
 //     that per-stream cap.
 //   - kv_unified == true: one stream of n_ctx_seq == n_ctx cells; ITS window
-//     scales with n_seq_max (n_swa * n_seq_max + n_ubatch) -- the formula
-//     this function already had before this fix, and the one the NAS box's
-//     server (llama.cpp-3aos's original report) actually exercised.
+//     scales with n_seq_max -- the case the NAS box's server
+//     (llama.cpp-3aos's original report) exercised. Each sequence also holds
+//     the drafted rows it can take back (llama.cpp-t2kv), so the cap is
+//     (n_swa + 64) * n_seq_max + n_ubatch; with n_seq_max == 1 it is the
+//     per-stream cap above.
+// llama_kv_cache_iswa_size_swa() (src/llama-kv-cache-iswa.h) is the original
+// of this arithmetic and test-kv-size-mirror compares the two.
 // Verified against the lead's GPU run (-c 4096 -np 4 -ub 512, kv_unified=
 // false, n_ctx_seq=1024 printed by llama itself): Gemma 4 E4B (n_swa=512)
 // size_swa_per_stream = PAD(min(1024, 512+512=1024), 256) = 1024,
@@ -716,10 +721,10 @@ struct placement_kv_info {
     uint32_t              n_ubatch     = 512;  // Physical batch size (for SWA KV sizing)
     // llama.cpp-3aos: max active sequences (llama_context's n_seq_max /
     // --parallel). Scales the SWA cell count in kv_bytes_per_swa_layer()/
-    // kv_bytes_for_layer() -- llama_kv_cache_iswa allocates
-    // n_swa * n_seq_max + n_ubatch cells, not n_swa + n_ubatch; the latter
-    // is only correct at n_seq_max == 1. Default 1 preserves that
-    // single-sequence behavior when a caller never sets this field.
+    // kv_bytes_for_layer() -- in a unified stream llama_kv_cache_iswa holds
+    // a window for each of the n_seq_max sequences (kv_layer_cells() has the
+    // formula). Default 1 preserves the single-sequence behavior when a
+    // caller never sets this field.
     uint32_t              n_seq_max    = 1;
     // llama.cpp-3aos: mirrors llama_cparams::kv_unified (src/llama-context.cpp;
     // default false, matching llama's own default). Selects which of the
@@ -948,12 +953,11 @@ struct placement_kv_info {
         if (!valid() || ctx == 0 || n_swa == 0) {
             return 0;
         }
-        // Must match the actual SWA KV size from llama_kv_cache_iswa:
-        //   size_swa = GGML_PAD(min(kv_size, n_swa * n_seq_max + n_ubatch), 256)
-        //   if (swa_full) size_swa = kv_size            (llama.cpp-uajm)
-        // n_seq_max scales the window -- see the field comment above; it
-        // used to be hardcoded to 1 here, which under-sized every SWA layer
-        // for any --parallel > 1 context (llama.cpp-3aos). Uses the GLOBAL
+        // Must match the actual SWA KV size from llama_kv_cache_iswa, which is
+        // kv_layer_cells() (llama.cpp-3aos, llama.cpp-uajm, llama.cpp-t2kv).
+        // n_seq_max scales the window of a unified stream; it used to be
+        // hardcoded to 1 here, which under-sized every SWA layer for any
+        // --parallel > 1 context (llama.cpp-3aos). Uses the GLOBAL
         // fallback width (n_embd_k_gqa/n_embd_v_gqa, the model's
         // FULL-attention width): a model with a genuinely narrower SWA
         // width (Gemma 4 E4B) is instead sized per-layer by
@@ -3344,7 +3348,26 @@ bool     unified_cache_set_planned_dequant_f16_scratch(int                      
 // Both buffers' bytes together (what the RUNTIME zone requirement folds in), and each alone: the graph walk
 // ensures each buffer at max(its own plan, the graph's demand).
 size_t unified_cache_get_planned_dequant_f16_scratch_bytes(int device_id);
-size_t unified_cache_get_planned_dequant_f16_buffer_bytes(int device_id, bool src1);
+size_t   unified_cache_get_planned_dequant_f16_buffer_bytes(int device_id, bool src1);
+
+// The dense scratch one backend context draws and claims: its own model's plan (llama.cpp-5ozz). The getters above
+// answer the device's figures, the largest of each input over the models there, which can pair one model's activation
+// row with another's weight: a set larger than any context needs.
+struct planned_dense_scratch_plan {
+    size_t   q8_bytes       = 0;
+    size_t   f16_src0_bytes = 0;
+    size_t   f16_src1_bytes = 0;
+    uint32_t q8_n_ubatch    = 0;
+    uint32_t f16_n_ubatch   = 0;
+};
+
+// The plan of the model backend context `context` published its n_ubatch for on `device_id`, at that model's planned
+// n_ubatch. The device's figures for a context the table does not know, and on a device with one model, where the two
+// are the same.
+planned_dense_scratch_plan unified_cache_get_planned_context_dense_scratch(int device_id, uint64_t context);
+// Every model's own plan on `device_id`, both halves, summed: each model's context holds its own set, so this is what
+// the RUNTIME zone holds with all of them live.
+size_t                     unified_cache_get_planned_dense_scratch_models_bytes(int device_id);
 // llama.cpp-kpjw: re-derive both dense scratch plans when backend context `context` (its minted planned-scratch id)
 // publishes `n_ubatch`. The runtime-context transaction calls it with the runtime n_ubatch (auto-ubatch picks it after
 // load). llama.cpp-45qo: from `owner`'s own inputs, at the owner's planned n_ubatch, the largest of the values its live
@@ -3435,21 +3458,30 @@ bool             unified_cache_drop_planned_load_terms(lifecycle::SlotToken owne
 // looks the device's cache up, which takes g_cache_rw_mutex shared, or exclusive to create the cache. So the caller
 // holds neither: not the leaf, and not g_cache_rw_mutex in either mode (taking a std::shared_mutex again on a thread
 // that holds it is undefined, shared included).
-bool     unified_cache_dense_scratch_runtime_fit(int        device_id,
-                                                 uint32_t   n_ubatch,
-                                                 size_t *   needed,
-                                                 size_t *   capacity,
-                                                 uint32_t * largest_ubatch);
+// `owner` is the model of the context asking. What must fit is its own plan at `n_ubatch` and, beside it, the set each
+// other model on the device holds at that model's planned n_ubatch (llama.cpp-5ozz). An owner the table does not hold
+// asks for the device's merged figures.
+bool             unified_cache_dense_scratch_runtime_fit(int                  device_id,
+                                                         uint32_t             n_ubatch,
+                                                         size_t *             needed,
+                                                         size_t *             capacity,
+                                                         uint32_t *           largest_ubatch,
+                                                         lifecycle::SlotToken owner);
 // RUNTIME-zone bytes a spill-capable allocation must leave free for the planned dense scratch
 // (zone_planned_scratch_hold_bytes). Published by the backend context that owns the buffers; zero when every
 // planned buffer holds its plan. Forbid-spill requests are the claimants and are never held back.
 // The hold records WHICH backend context published it, as a monotonic context id (unified_cache_mint_planned_
 // scratch_owner; never an address, which a later context can reuse). A context that goes away releases only its
-// own hold (unified_cache_release_planned_scratch_hold returns false and changes nothing for any other owner), so
-// the teardown of one context cannot drop the hold another live context still depends on. The (bytes, owner) pair
-// moves as one unit behind a mutex.
+// own part (unified_cache_release_planned_scratch_hold returns false and changes nothing for a context that set
+// none and owns nothing), so the teardown of one context cannot drop the hold another live context still depends on.
+// The (bytes, owner) pair moves as one unit behind a mutex.
+// The device's hold is the SUM of what each context last set (llama.cpp-5ozz): every context holds its own set, so a
+// second context's publish adds its bytes and takes over the owner, and a release gives back only that context's
+// bytes. `bytes` is the setting context's own part, `owner` the context whose ledger the hold now is.
 uint64_t unified_cache_mint_planned_scratch_owner();
 void     unified_cache_set_planned_scratch_hold(int device_id, size_t bytes, uint64_t owner);
+// The bytes `owner` itself last set, 0 with none.
+size_t           unified_cache_get_planned_scratch_hold_part(int device_id, uint64_t owner);
 size_t   unified_cache_get_planned_scratch_hold(int device_id);
 void     unified_cache_get_planned_scratch_hold_state(int device_id, size_t * bytes, uint64_t * owner);
 bool     unified_cache_release_planned_scratch_hold(int device_id, uint64_t owner);
@@ -7452,6 +7484,8 @@ class unified_cache {
     // The load transaction whose keep of a short ONEDNN zone last warned on this device (zone_kept_onednn_warn_due). An
     // exchange, so two ensures of one load racing on the device warn once between them.
     std::atomic<uint64_t> onednn_zone_kept_warn_txn_{ 0 };
+    // The same latch for the keep of a RUNTIME zone short of the compute term (llama.cpp-5ozz).
+    std::atomic<uint64_t> runtime_zone_kept_warn_txn_{ 0 };
 
     // The largest SCRATCH figure a keep of a short SCRATCH zone has warned about on this device, 0 for none
     // (zone_scratch_warn_due). Raised by compare-exchange, so two ensures that keep the zone short of one figure
@@ -10632,6 +10666,14 @@ size_t unified_cache_kv_weight_capacity(int      device_id,
 void   unified_cache_announce_draft_model(int device_id, size_t bytes);
 void   unified_cache_clear_draft_announcement();
 size_t unified_cache_draft_model_bytes(int device_id);
+// llama.cpp-5ozz: what the announced draft's own load will ask of the zones. The target's zones cannot be rebuilt
+// once it is live, so they are sized to hold both: the draft's dense scratch inputs are stored in the owner table
+// under unified_cache_draft_terms_owner(), and its oneDNN pair and Graph shape here. All are dropped by
+// unified_cache_clear_draft_announcement().
+lifecycle::SlotToken unified_cache_draft_terms_owner();
+void                 unified_cache_announce_draft_onednn(int                                        device_id,
+                                                         const zone_onednn_pp_pair &                pair,
+                                                         const onednn_graph_scratch_planned_shape & graph);
 size_t unified_cache_kv_vram_available(int device_id, bool multi_device);
 // Whether the effective cache mode (AUTO resolved) is GLOBAL, so the runtime-
 // context transaction can warn that a multi-device plan is unsupported there.

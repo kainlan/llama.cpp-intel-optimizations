@@ -299,10 +299,13 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 # llama_context pads it. Header-only (src/llama-n-ctx-hint.h), so it needs no internal export. No model, no device.
 llama_build_and_test(test-n-ctx-hint-resolve.cpp)
 
+# llama.cpp-d9ds: the tree of drafted candidates and the walk over it (common/draft-tree.h). No model, no device.
+llama_build_and_test(test-draft-tree.cpp LABEL behavior)
+
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
-    llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
+    llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama llama-common)
     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
@@ -313,6 +316,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-host-mem-plan.cpp)
     llama_build_and_test(test-kv-cache.cpp LABEL behavior)
     target_include_directories(test-kv-cache PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    llama_build_and_test(test-ngram-copy.cpp LABEL behavior)
+    llama_build_and_test(test-kv-size-mirror.cpp LABEL behavior)
+    target_include_directories(test-kv-size-mirror PRIVATE ${PROJECT_SOURCE_DIR}/src)
     if (GGML_CPU AND NOT GGML_BACKEND_DL)
         llama_build_and_test(test-inkling2-mix-repeat.cpp LABEL hostonly)
         target_include_directories(test-inkling2-mix-repeat PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/models)
@@ -333,6 +339,18 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-component.cpp  LABEL behavior)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
+    if (NOT WIN32)
+        # the server's tree drafting (--spec-draft-tree), in this process, on a tiny target and DFlash2 draft written by
+        # the test (d9ds). Loads models, so `model`; CPU only
+        llama_build_and_test(test-server-draft-tree.cpp LABEL model)
+        target_include_directories(test-server-draft-tree PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+        target_link_libraries(test-server-draft-tree PRIVATE server-context)
+        if (GGML_SYCL)
+            set_tests_properties(test-server-draft-tree PROPERTIES
+                ENVIRONMENT
+                "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}")
+        endif()
+    endif()
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
@@ -408,6 +426,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # The measure-only llama_context (zhcn C7h): one MEASURE on a scheduler of its own, no allocation, no
     # log lines, the real context's compute peak. CPU only, tiny synthetic models. `model` as above.
     llama_build_and_test(test-measure-context.cpp LABEL model)
+
+    # A tree of candidate tokens decoded in one pass, against ordinary chains, on a tiny CPU model (d9ds).
+    # `model` as above; "--device NAME" runs the same checks on a GPU, by hand.
+    llama_build_and_test(test-llama-tree.cpp LABEL model)
 endif()
 
 llama_build(test-llama-archs.cpp)
@@ -4736,8 +4758,8 @@ if (GGML_SYCL)
     # The same rule on the buffer types a real SYCL device binds. A no_alloc load names them and allocates no weight, but
     # it opens a card, so it carries `model`, which the ctest sweep excludes, and is run by hand, pinned to the B70. It
     # exits 77 with no SYCL device.
-    llama_test(test-llama-draft-memory NAME test-llama-draft-memory-sycl LABEL model ARGS --sycl)
-    set_tests_properties(test-llama-draft-memory-sycl PROPERTIES
+    llama_test(test-llama-draft-memory NAME test-llama-sycl-draft-memory LABEL model ARGS --sycl)
+    set_tests_properties(test-llama-sycl-draft-memory PROPERTIES
         LABELS "model;sycl;tensor-placement;gpu-serial"
         RUN_SERIAL TRUE
         TIMEOUT 120
@@ -5859,7 +5881,7 @@ endif()
 # {512, 1024, 2048, 4096} ladder and its n_batch/n_ctx/MoE-ceiling caps, the
 # per-candidate probe (BUSY backoff, STALE_IDENTITY, would_demote_kv),
 # publish-before-reserve ordering, the host-fallback query consulted after
-# reserve, the settle step, the nine stop-reason strings (including "cached"
+# reserve, the settle step, the stop-reason strings (including "cached"
 # for a tuning-cache hit, see below, and "compute buffers did not fit" for a
 # candidate whose compute-buffer reserve throws), and exactly one [SYCL-PLAN]
 # auto n_ubatch= WARN. Host-only, reads the sources as text. Same

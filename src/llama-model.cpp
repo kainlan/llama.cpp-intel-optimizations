@@ -30,6 +30,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
@@ -82,6 +83,8 @@ struct llama_model_sycl_lifecycle_hooks {
     decltype(&ggml_backend_sycl_mapped_buffer_from_file)       mapped_buffer_from_file       = nullptr;
     // A read-only diagnostic hook at the start of the model's teardown. Optional: a backend without it is not refused.
     decltype(&ggml_backend_sycl_model_teardown_begin)          teardown_begin                = nullptr;
+    // Optional (llama.cpp-5ozz): a draft model measured without its tensors reports its inventory through these.
+    decltype(&ggml_backend_sycl_record_draft_measure)          record_draft_measure          = nullptr;
 };
 
 static llama_model_sycl_lifecycle_hooks llama_model_sycl_hooks() {
@@ -120,6 +123,8 @@ static llama_model_sycl_lifecycle_hooks llama_model_sycl_hooks() {
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_mapped_buffer_from_file"));
         result.teardown_begin = reinterpret_cast<decltype(result.teardown_begin)>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_model_teardown_begin"));
+        result.record_draft_measure = reinterpret_cast<decltype(result.record_draft_measure)>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_record_draft_measure"));
         break;
     }
     return result;
@@ -733,6 +738,26 @@ static void llama_model_sycl_add_tensor_info(std::vector<ggml_sycl_tensor_info> 
     }
 }
 
+// llama.cpp-5ozz: tells each tensor how many weights of its type and shape the model holds, from the loader's whole
+// weight map (ggml_sycl_tensor_info::model_shape_count): the late inventory holds only the tensors on a SYCL buffer
+static void llama_model_sycl_set_shape_counts(std::vector<ggml_sycl_tensor_info> & tensors,
+                                              const llama_model_loader &           ml) {
+    using shape         = std::array<int64_t, GGML_MAX_DIMS + 1>;
+    const auto shape_of = [](ggml_type type, const int64_t * ne) {
+        shape key = { type };
+        std::copy(ne, ne + GGML_MAX_DIMS, key.begin() + 1);
+        return key;
+    };
+    std::map<shape, size_t> count;
+    for (const auto & weight : ml.weights_map) {
+        count[shape_of(weight.second.tensor->type, weight.second.tensor->ne)]++;
+    }
+    for (ggml_sycl_tensor_info & info : tensors) {
+        const auto it          = count.find(shape_of(info.type, info.ne));
+        info.model_shape_count = it == count.end() ? 0 : std::min<size_t>(it->second, UINT16_MAX);
+    }
+}
+
 // llama.cpp-8ony: the tensors the planner must not charge MUL_MAT scratch for. The loader's own op table
 // (llm_tensor_info_for) says which of the tables named here a row gather (GET_ROWS) consumes: the input layer's, and
 // the two candidate tables of a DFlash-2 selector (llama.cpp-76pj). A tied token embedding is the one case where such
@@ -846,6 +871,7 @@ static bool llama_model_sycl_build_early_inventory(llama_model_loader &         
     }
 
     llama_model_sycl_mark_get_rows_only(out.tensors, ml);
+    llama_model_sycl_set_shape_counts(out.tensors, ml);
 
     const uint32_t n_layer = hparams.n_layer();
     out.swa_layer_mask.reset(new bool[n_layer]);
@@ -867,6 +893,22 @@ static bool llama_model_sycl_build_early_inventory(llama_model_loader &         
     return true;
 }
 
+// llama.cpp-5ozz: a draft model measured without its tensors (common_draft_announcement) reports the inventory its load
+// will plan from, so that the target's zones, which cannot be rebuilt once it is live, are sized to hold that load too.
+// Nothing is reported for any other measure.
+static void llama_model_sycl_record_draft_measure(llama_model_loader & ml, const llama_model & model, bool use_mlock) {
+    const auto hooks = llama_model_sycl_hooks();
+    if (!hooks.record_draft_measure) {
+        return;
+    }
+    llama_model_sycl_early_inventory early;
+    if (!llama_model_sycl_build_early_inventory(ml, model, use_mlock, early)) {
+        return;
+    }
+    const ggml_sycl_placement_envelope envelope = llama_model_sycl_make_placement_envelope(model);
+    hooks.record_draft_measure(&early.inventory, &envelope);
+}
+
 static void llama_model_sycl_compute_early_plan(llama_model_loader & ml,
                                                 const llama_model &  model,
                                                 bool                 use_mlock,
@@ -874,7 +916,11 @@ static void llama_model_sycl_compute_early_plan(llama_model_loader & ml,
     if (!llama_model_sycl_hooks_enabled()) {
         return;
     }
-    if (ml.no_alloc || ml.weights_map.empty()) {
+    if (ml.weights_map.empty()) {
+        return;
+    }
+    if (ml.no_alloc) {
+        llama_model_sycl_record_draft_measure(ml, model, use_mlock);
         return;
     }
 
@@ -928,6 +974,7 @@ static void llama_model_sycl_set_late_inventory(llama_model_loader & ml,
     }
 
     llama_model_sycl_mark_get_rows_only(tensors, ml);
+    llama_model_sycl_set_shape_counts(tensors, ml);
 
     const uint32_t n_layer = hparams.n_layer();
     std::unique_ptr<bool[]> swa_layer_mask(new bool[n_layer]);

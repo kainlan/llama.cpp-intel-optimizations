@@ -6,7 +6,7 @@
 // what one binds is given to the figure rule (common_measure_memory_figure) as values here.
 //
 // --sycl measures the same drafts on a real SYCL device, so the figure rule reads the buffer types that device binds. A
-// no_alloc load allocates no weight. Registered apart (test-llama-draft-memory-sycl), pinned to level_zero:0; it exits
+// no_alloc load allocates no weight. Registered apart (test-llama-sycl-draft-memory), pinned to level_zero:0; it exits
 // 77 without a SYCL device.
 
 #include "../src/llama-ext.h"
@@ -43,9 +43,12 @@ static const int64_t n_ff    = 32;
 static const int64_t n_vocab = 32;
 
 // a DFlash draft of one layer; self_contained adds the token embedding and the output, so it needs no target
-static bool write_draft(const char * path, bool self_contained) {
+static bool write_draft(const char * path,
+                        bool         self_contained,
+                        int64_t      n_vocab_draft = n_vocab,
+                        bool         selector      = false) {
     ggml_init_params params_ggml = {
-        /*.mem_size   =*/ 1024 * 1024,
+        /*.mem_size   =*/ 64 * 1024 * 1024,
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ false,
     };
@@ -54,7 +57,7 @@ static bool write_draft(const char * path, bool self_contained) {
 
     gguf_set_val_str(gguf, "general.architecture", "dflash");
     gguf_set_val_str(gguf, "tokenizer.ggml.model", "none");
-    gguf_set_val_u32(gguf, "dflash.vocab_size", n_vocab);
+    gguf_set_val_u32(gguf, "dflash.vocab_size", n_vocab_draft);
     gguf_set_val_u32(gguf, "dflash.context_length", 4096);
     gguf_set_val_u32(gguf, "dflash.embedding_length", n_embd);
     gguf_set_val_u32(gguf, "dflash.feed_forward_length", n_ff);
@@ -86,8 +89,27 @@ static bool write_draft(const char * path, bool self_contained) {
     add("blk.0.ffn_down.weight", n_ff, n_embd);
     add("blk.0.ffn_up.weight", n_embd, n_ff);
     if (self_contained) {
-        add("token_embd.weight", n_embd, n_vocab);
-        add("output.weight", n_embd, n_vocab);
+        add("token_embd.weight", n_embd, n_vocab_draft);
+        add("output.weight", n_embd, n_vocab_draft);
+    }
+    // a selector head makes it DFlash2: blocks of 16, 4 candidates, 2-tap grouped convolutions
+    if (selector) {
+        gguf_set_val_u32(gguf, "dflash.block_size", 16);
+        gguf_set_val_u32(gguf, "dflash.selector_rank", 4);
+        gguf_set_val_u32(gguf, "dflash.selector_top_k", 4);
+        gguf_set_val_u32(gguf, "dflash.conv_kernel_size", 2);
+        gguf_set_val_u32(gguf, "dflash.conv_group_size", 16);
+        add("selector_predecessor.weight", 4, n_vocab_draft);
+        add("selector_successor.weight", 4, n_vocab_draft);
+        add("selector_hidden.weight", n_embd, 4);
+        for (const char * side : { "attn", "ffn" }) {
+            const std::string prefix = std::string("blk.0.") + side + "_conv_";
+            ggml_tensor *     base   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 2, 2);
+            ggml_set_name(base, (prefix + "base").c_str());
+            std::memset(base->data, 0, ggml_nbytes(base));
+            gguf_add_tensor(gguf, base);
+            add((prefix + "proj.weight").c_str(), n_embd, 2 * 2 * (n_embd / 16));
+        }
     }
 
     const bool ok = gguf_write_to_file(gguf, path, false);
@@ -236,6 +258,102 @@ static bool write_drafts(char * path_reading, char * path_own) {
         return false;
     }
     return true;
+}
+
+static size_t compute_bytes(const llama_context * ctx) {
+    size_t total = 0;
+    for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+        total += mb.compute;
+    }
+    return total;
+}
+
+// llama.cpp-wu1o: a DFlash decoder context reserves for the output rows it was asked for, not for every row of a
+// micro-batch, while its encoder pass still returns every row and a DFlash2 drafting block still gets its lattice
+static void check_decoder_reserve(const char * path, bool selector) {
+    const int      n_rows        = 512;
+    const int      n_outputs     = 8;
+    const int64_t  n_vocab_large = 65536;  // wide enough for the logits to be the largest tensor of the graph
+    const uint32_t n_ubatch      = n_rows;
+
+    std::fprintf(stderr, "decoder reserve: %s draft\n", selector ? "DFlash2" : "DFlash");
+    if (!write_draft(path, true, n_vocab_large, selector)) {
+        CHECK(false);
+        return;
+    }
+
+    llama_model_ptr model(llama_model_load_from_file(path, draft_mparams(false)));
+    CHECK(model != nullptr);
+    if (!model) {
+        return;
+    }
+
+    llama_context_params cparams = draft_cparams(1024, 1, false);
+    cparams.n_batch              = n_ubatch;
+    cparams.n_ubatch             = n_ubatch;
+    cparams.n_outputs_max        = n_outputs;
+
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+    CHECK(ctx != nullptr);
+    if (!ctx) {
+        return;
+    }
+    llama_set_embeddings_nextn(ctx.get(), true, false);
+
+    const size_t bytes_logits_all = (size_t) n_ubatch * n_vocab_large * sizeof(float);
+    std::fprintf(stderr, "compute buffers %zu bytes, the logits of %u rows are %zu\n", compute_bytes(ctx.get()),
+                 n_ubatch, bytes_logits_all);
+    CHECK(compute_bytes(ctx.get()) > 0 && compute_bytes(ctx.get()) < bytes_logits_all / 4);
+
+    common_batch batch(ctx.get());
+
+    // the encoder pass returns a row for every row it gets, far more than the decoder asks for
+    std::vector<float> features(n_embd, 0.0f);
+    for (int i = 0; i < n_rows; ++i) {
+        const llama_pos pos[4] = { i, i, i, 0 };
+        batch.add_embd({ features.data(), 1, (size_t) n_embd }, pos, 0, false);
+    }
+    CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_ENCODE, batch.get()) == 0);
+    CHECK(llama_get_embeddings_nextn_ith(ctx.get(), n_rows - 1) != nullptr);
+
+    // what a drafter does: the features are injected by a decode that asks for no output rows
+    llama_memory_clear(llama_get_memory(ctx.get()), true);
+    CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+
+    // a decode that asks for more rows than the context holds is refused, not written past a buffer
+    llama_memory_clear(llama_get_memory(ctx.get()), true);
+    batch.clear();
+    for (int i = 0; i <= n_outputs; ++i) {
+        batch.add(1, i, 0, true);
+    }
+    CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) < 0);
+
+    // and one that asks for as many as it holds, in a micro-batch wider than any drafting block, gets them
+    batch.clear();
+    for (int i = 0; i < 64; ++i) {
+        batch.add(1, i, 0, i >= 64 - n_outputs);
+    }
+    CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    CHECK(llama_get_logits_ith(ctx.get(), 63) != nullptr);
+
+    // a DFlash2 drafting block asks for no output rows and reads its lattice: 4 candidate ids lead each row. A warning
+    // that the CPU compute buffer size does not match the expectation is expected here: the graph reserved at n_ubatch
+    // has no selector, so a model as small as this one needs more for its drafting block.
+    if (selector) {
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        batch.clear();
+        for (int i = 0; i < n_outputs; ++i) {
+            batch.add(1, i, 0, false);
+        }
+        CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        const float * lattice = llama_get_embeddings_nextn(ctx.get());
+        CHECK(lattice != nullptr);
+        if (lattice != nullptr) {
+            // the weights are zero, so every token ties: the candidates are 4 different ids, not an unwritten row
+            const float * row = lattice + n_embd;
+            CHECK(row[0] != row[1] && row[0] != row[2] && row[0] != row[3] && row[1] != row[2]);
+        }
+    }
 }
 
 static ggml_backend_dev_t sycl_gpu() {
@@ -464,6 +582,10 @@ int main(int argc, char ** argv) {
         }
         CHECK(what.rfind("failed to load model: ", 0) == 0);
     }
+
+    // the draft with its own embedding and output is rewritten for each, with a wide vocabulary
+    check_decoder_reserve(path_own, false);
+    check_decoder_reserve(path_own, true);
 
     unlink(path_reading);
     unlink(path_own);

@@ -620,6 +620,32 @@ static void llama_context_sycl_hold_epoch_refresh(const std::vector<ggml_backend
     }
 }
 
+// llama.cpp-wr5u: says once, after the context's final reserve, that the room kept for a draft model is gone. The trial
+// asks only about rungs above the default, so a pinned -ub and the default rung can take it. This only logs.
+static void llama_context_sycl_note_draft_room(const std::vector<ggml_backend_ptr> & backends, uint32_t n_ubatch) {
+    for (auto & backend : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        if (!llama_context_dev_is_sycl(dev)) {
+            continue;
+        }
+#    ifdef GGML_USE_SYCL
+        auto draft_room_fn = &ggml_backend_sycl_planned_draft_room_fits;
+#    else
+        auto draft_room_fn = llama_context_sycl_draft_room_proc(dev);
+        if (!draft_room_fn) {
+            continue;
+        }
+#    endif
+        if (!draft_room_fn(backend.get())) {
+            LLAMA_LOG_WARN(
+                "[SYCL-PLAN] with n_ubatch=%u the KV zone no longer holds the room kept for the draft model: "
+                "part of the draft may load in host memory and run slower\n",
+                n_ubatch);
+            return;
+        }
+    }
+}
+
 // llama.cpp-kpjw: the realized hold-spill check over every SYCL backend of a context, for a reserve that ran at
 // `n_ubatch` (see ggml_backend_sycl_planned_hold_spill_fits in ggml-sycl.h). False when ANY backend's compute buffers
 // the planned dense scratch kept out of the RUNTIME zone spilled outside the arena and left its card under the driver
@@ -1553,7 +1579,12 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
-    cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+    // An encoder pass returns a row for every token, so a model with an encoder keeps n_batch. A DFlash drafter injects its
+    // features with a decode that asks for no output rows, so its context holds only the rows that were asked for; an
+    // explicit encode() grows the output buffer in output_reserve(). With embeddings on every token is an output, so that
+    // context keeps n_batch too.
+    const bool full_outputs = llama_model_has_encoder(&model) && (model.arch != LLM_ARCH_DFLASH || cparams.embeddings);
+    cparams.n_outputs_max   = params.n_outputs_max == 0 || full_outputs ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 
@@ -2239,6 +2270,11 @@ llama_context::llama_context(
             sched_reserve();
         }
         auto_ubatch_prep.reset();
+#if defined(GGML_USE_SYCL) || defined(GGML_BACKEND_DL)
+        if (llama_context_has_sycl_backend(backends)) {
+            llama_context_sycl_note_draft_room(backends, cparams.n_ubatch);
+        }
+#endif
 
         // llama.cpp-kpjw: the realized hold-spill check, for the reserve that is final whichever way it was made. The
         // ladder asks it per rung (try_candidate); a pinned -ub, or a ladder that never ran, reserves once with nobody
@@ -2714,8 +2750,8 @@ void llama_context::sycl_auto_ubatch_prepare(ggml_type type_k, ggml_type type_v)
         const uint32_t n_swa    = model.hparams.n_swa;
         const uint32_t size_swa = llama_kv_cache_iswa_size_swa(cparams.n_ctx_seq, n_swa, cparams.n_seq_max,
                                                                cparams.kv_unified, cparams.n_ubatch);
-        swa_ceiling             = llama_auto_ubatch_swa_ceiling(cparams.n_ctx_seq, size_swa,
-                                                                n_swa * (cparams.kv_unified ? cparams.n_seq_max : 1));
+        swa_ceiling             = llama_auto_ubatch_swa_ceiling(
+            cparams.n_ctx_seq, size_swa, llama_kv_cache_iswa_n_live(n_swa, cparams.n_seq_max, cparams.kv_unified));
     }
     const uint32_t cap = llama_auto_ubatch_cap(cparams.n_batch, cparams.n_ctx, model.hparams.n_expert, moe_cap,
                                                moe_cap_available, swa_ceiling, &moe_bound);
@@ -6320,6 +6356,11 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    if (!balloc->get_parents().empty()) {
+        LLAMA_LOG_ERROR("%s: a token tree can only be decoded with a KV cache\n", __func__);
+        return -1;
+    }
+
     const uint32_t n_tokens = balloc->get_n_tokens();
 
     // [TAG_NO_CACHE_PAD]
@@ -6551,6 +6592,92 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+const char * llama_context::token_tree_refusal() const {
+    const auto & hparams = model.hparams;
+
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+        return "this is a draft context";
+    }
+    if (!cparams.causal_attn) {
+        return "attention is not causal";
+    }
+    if (cparams.embeddings && cparams.pooling_type != LLAMA_POOLING_TYPE_NONE) {
+        return "pooled embeddings would mix the branches of the tree";
+    }
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return "tensor split mode builds its own attention mask";
+    }
+    if (hparams.ple_ngram_size > 0 || hparams.indexer_kpool > 0) {
+        return "this model reads the cache by position, where the branches of a tree overlap";
+    }
+
+    return nullptr;
+}
+
+bool llama_context::supports_token_tree() const {
+    // M-RoPE: the positions of a token are its own, a tree repeats them
+    return memory && memory->get_can_tree() && model.hparams.n_pos_per_embd() == 1 && !token_tree_refusal();
+}
+
+// the refusals of a batch with parent links that depend on the context, see llama_batch_ext_set_parent()
+bool llama_context::check_token_trees(const llama_batch_allocr & balloc) const {
+    const std::vector<int32_t> & parents = balloc.get_parents();
+
+    if (parents.empty()) {
+        return true;
+    }
+
+    const llama_batch & batch = balloc.get_batch();
+
+    if (const char * reason = token_tree_refusal()) {
+        LLAMA_LOG_ERROR("%s: a token tree is refused: %s\n", __func__, reason);
+        return false;
+    }
+
+    // separate streams split a batch into equal chunks of its sequences
+    const bool split_streams = !cparams.kv_unified && cparams.n_seq_max > 1;
+
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        const llama_seq_id seq_id = batch.seq_id[i][0];
+
+        if (split_streams && seq_id != batch.seq_id[0][0]) {
+            LLAMA_LOG_ERROR("%s: a batch with a token tree and several sequences needs a unified KV cache (-kvu)\n", __func__);
+            return false;
+        }
+
+        const int32_t p = parents[i];
+
+        if (p < 0) {
+            continue;
+        }
+
+        if (p/(int32_t) cparams.n_ubatch != i/(int32_t) cparams.n_ubatch) {
+            LLAMA_LOG_ERROR("%s: the token tree of sequence %d does not fit in one micro-batch of %u (entry %d, parent %d)\n",
+                    __func__, seq_id, cparams.n_ubatch, i, p);
+            return false;
+        }
+
+        if (sampling.samplers.count(seq_id) > 0) {
+            LLAMA_LOG_ERROR("%s: a token tree is refused: sequence %d has a backend sampler\n", __func__, seq_id);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool llama_context::seq_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf) {
+    if (!memory || seq_id < 0 || seq_id >= (llama_seq_id) (cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max)) {
+        return false;
+    }
+
+    if (leaf < 0) {
+        return memory->seq_rm(seq_id, pos_next, -1);
+    }
+
+    return memory->seq_commit_path(seq_id, pos_next, leaf);
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -6650,10 +6777,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    if (!check_token_trees(*balloc)) {
+        return -1;
+    }
+
     // a span cannot be split over two ubatches
     if (output_all && balloc->has_spans() && n_tokens_all > cparams.n_ubatch) {
         LLAMA_LOG_ERROR("%s: a batch with spans is read in one pass, n_tokens = %u > n_ubatch = %u, increase n_ubatch (-ub)\n",
                 __func__, n_tokens_all, cparams.n_ubatch);
+        return -1;
+    }
+
+    // n_outputs_max limits the whole batch, not one micro-batch
+    if (n_outputs_all > cparams.n_outputs_max) {
+        LLAMA_LOG_ERROR("%s: the batch asks for %u output rows, the context has room for n_outputs_max = %u\n",
+                __func__, n_outputs_all, cparams.n_outputs_max);
         return -1;
     }
 
@@ -7238,7 +7376,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     this->n_outputs = 0;
 
-    GGML_ASSERT(n_outputs_max <= cparams.n_outputs_max);
+    // decode() refuses more rows than n_outputs_max; a DFlash encoder pass returns up to n_batch of them
+    GGML_ASSERT(n_outputs_max <= std::max(cparams.n_outputs_max, cparams.n_batch));
 
     return n_outputs_max;
 }
@@ -9402,6 +9541,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
     return ctx->supports_embd_row();
 }
 
+bool llama_supports_token_tree(const llama_context * ctx) {
+    return ctx->supports_token_tree();
+}
+
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
 }
@@ -9533,6 +9676,14 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
     }
 
     mem->clear(data);
+}
+
+bool llama_memory_seq_commit_path(
+        llama_context * ctx,
+          llama_seq_id   seq_id,
+             llama_pos   pos_next,
+               int32_t   leaf) {
+    return ctx && ctx->seq_commit_path(seq_id, pos_next, leaf);
 }
 
 bool llama_memory_seq_rm(

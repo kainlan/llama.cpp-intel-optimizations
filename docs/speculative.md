@@ -102,6 +102,47 @@ llama-server -m target.gguf -md DFlash2.gguf \
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
 
+#### Candidate tree (`--spec-draft-tree`)
+
+The selector scores several candidates at each drafted position, so the target can check more than one of them in
+a pass. With `--spec-draft-tree N` the draft is a tree of the `N` most probable nodes instead of one chain (`0`, the
+default, keeps chains). A node's probability is the product along its path of the softmax of the selector scores
+divided by `--spec-draft-tree-temp` (default 2.0, above 0). This temperature scales the drafter's scores only, it is
+not the temperature of the request.
+
+```bash
+llama-server -m target.gguf -md DFlash2.gguf \
+    --spec-type draft-dflash2 --spec-draft-n-max 7 --spec-draft-tree 15 -fa on --jinja
+```
+
+The target decodes the last token and the nodes in one pass of `N + 1` rows, then follows the tree with the sampler
+of the request: each pick that matches a child goes on to it, and the first one that does not is the last token of
+the round. Grammar, penalties and random state advance once for each returned token, so the output is what the
+target alone would produce, greedy or sampled. The drafter is given the accepted path only. `--spec-draft-n-max`
+still sets the size of the drafter's block, and with it the depth of the tree. `--spec-draft-p-min` and
+`--spec-draft-n-min` do not apply to a tree.
+
+A new row count can make a backend compile new kernels, so the pass keeps `N + 1` rows. Near the end of the context
+it takes only the nodes there are cells for, and near the end of `-n` the tree is shallower. When the KV cache has
+no room for a batch with trees, the trees of that round are dropped before anything else is tried.
+
+A slot drafts a chain in place of a tree, and logs the reason once, in these cases:
+
+- the target cannot decode a tree: its memory cannot keep one branch of it (recurrent and hybrid memories, and a KV
+  cache that shares its cells with another), its positions have more than one dimension (M-RoPE), attention is not
+  causal, embeddings are pooled, the split mode is `tensor`, or the model reads its cache by position
+- the target context undoes tokens by replaying a checkpoint
+- probabilistic draft sampling, synthetic acceptance, or a backend sampler (`--backend-sampling`) on the slot
+- the batch holds other requests and the KV cache is not unified (`-kvu`)
+- the rows of all trees of the round, `N + 1` for each, do not fit in one micro-batch (`-ub`)
+- those rows, with a chain of the longest draft for every other running slot, do not fit in one batch (`-b`), or, with
+  `ngram-copy` in `--spec-type`, in one micro-batch (`-ub`)
+
+A round drafted by another type in `--spec-type`, such as `ngram-copy`, is a chain. The rank log and
+`--spec-draft-dump` describe chains and leave tree rounds out. In the timings of a response, `draft_n` counts the
+nodes offered and `draft_n_accepted` the tokens accepted, and tree rounds are also counted alone:
+`draft_tree_rounds`, `draft_tree_nodes`, `draft_tree_accepted` and `draft_tree_depth_max`.
+
 See:
 
 - #27816, #30663
@@ -265,6 +306,27 @@ Example Video:
 - ngram-map-k looks for a previous matching n-gram and inserts the following m-gram but uses an internal hash-map of n-grams in the current context window.
 - ngram-mod uses a hash pool which is shared across all server slots. The hash pool is a map from n-gram hash to the next token (not the next m-gram as in ngram-map).
 
+### Copy lookup (`ngram-copy`)
+
+For editing a file or quoting the prompt, where long runs of the output repeat tokens that are already in the context. It looks at the 4 newest places where the last 4 tokens occurred before, and at where its last copy would go on, takes the one with the longest match behind it and offers what followed there. A round it has nothing for goes to the next type in the list, so it is meant to run beside a draft model:
+
+```bash
+llama-server -m target.gguf -md draft.gguf --spec-type ngram-copy,draft-dflash2 --spec-draft-n-max 7
+```
+
+The policy:
+
+- The match must be at least 8 tokens, or 4 within a streak (the round before was a copy that the target took at least 5 tokens of, or all of).
+- A source with fewer than 6 tokens after it is not used. A copy is shorter than that only when the request has room for fewer.
+- The first copy of a streak offers 15 tokens. Each copy taken in full doubles the length and adds one (31, 63, ...) up to `--spec-ngram-copy-n-max`. A copy taken in part starts over at 15.
+- A copy of which fewer than 5 tokens were taken is followed by two rounds without a copy, in which the next type drafts.
+
+The cap is independent of `--spec-draft-n-max`: it does not widen the draft model's block, and the draft model's limit does not shorten a copy. The target checks a copy in one pass, so the cap is also limited to `n_ubatch / n_parallel - 1`. Without `-ub`, `llama-server` computes this from the default micro-batch of 512, even if the context then picks a larger one. Pass `-ub` for longer copies with many slots. The output is checked token by token by the target, as with every draft.
+
+Selecting `ngram-copy` costs memory: one row of logits, `n_vocab` x 4 bytes, for each token of the longest copy plus one, and for every slot. With the default cap and a vocabulary of 200k tokens that is about 52 MB per slot, against 6.5 MB for a draft model's block of 7. The context reserves its graph for that many rows at startup, in the compute buffer of the device that holds the output layer. The host buffer for the logits starts at one row per slot and grows to the same size at the first long copy. Any backend sampling chains grow too. A smaller `--spec-ngram-copy-n-max` or micro-batch reserves less. Where placement is tight, read the startup log for a change.
+
+With `ngram-copy` selected, the statistics show at the info log level (the default of `llama-server`; `llama-cli` needs `-lv 3`), for each type, the rounds it drafted, the tokens it offered and the tokens accepted. These are totals since the server started, over all slots, not the figures of one request.
+
 ## Command-Line Options
 
 If a draft model is combined with a draftless decoding the draftless decoding has higher precedence.
@@ -287,7 +349,7 @@ Use exactly one of these options:
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
+--spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|ngram-copy]
                                         comma-separated list of types of speculative decoding to use
                                         (default: none)
                                         (env: LLAMA_ARG_SPEC_TYPE)
@@ -388,6 +450,13 @@ Use exactly one of these options:
                                         maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64)
 ```
 
+### Copy lookup Parameters
+
+```
+--spec-ngram-copy-n-max                 N
+                                        longest copy offered by ngram-copy speculative decoding (default: 63)
+```
+
 ### n-gram Simple Parameters
 
 ```
@@ -440,6 +509,7 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |
 | `ngram-map-k4v` | Use n-gram pattern matching with n-gram-keys and up to four m-gram values (experimental) |
 | `ngram-mod` | Use basic ngram hasher for speculative decoding with shared pool |
+| `ngram-copy` | Copy lookup for edits and quotes, leaving other rounds to the next type |
 
 **Example:** Server-instance used to refactor source code.
 ```bash

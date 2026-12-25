@@ -406,7 +406,7 @@ extern "C" {
         uint32_t n_ubatch;              // physical maximum batch size
         uint32_t n_seq_max;             // max number of sequences (i.e. distinct states for recurrent models)
         uint32_t n_rs_seq;              // number of recurrent-state snapshots per seq for rollback (0 = no rollback) [EXPERIMENTAL]
-        uint32_t n_outputs_max;         // max outputs in a ubatch (0 = n_batch)
+        uint32_t n_outputs_max;         // max outputs in a batch (0 = n_batch)
         uint32_t n_outputs_max_per_seq; // max outputs per sequence (0 = n_outputs_max)
         int32_t  n_threads;             // number of threads to use for generation
         int32_t  n_threads_batch;       // number of threads to use for batch processing
@@ -831,15 +831,36 @@ extern "C" {
     // seq_id < 0 : match any sequence [TAG_LLAMA_SEQ_ID_NEG]
     // p0 < 0     : [0,  p1]
     // p1 < 0     : [p0, inf)
+    // On a sliding-window model, the rows of the last decode of a sequence can be taken back from the end (p1 < 0, p0
+    // after its first position) if that decode had at most 65 rows of the sequence, a token and 64 drafted ones. Only
+    // the last decode counts: rows of earlier decodes are not covered, and no warning is logged for them. After a
+    // longer decode, cells of the window before p0 can have been reused. The memory then logs a warning and the logits
+    // from p0 on are wrong, unless the caller processes the sequence again.
     LLAMA_API bool llama_memory_seq_rm(
             llama_memory_t mem,
               llama_seq_id seq_id,
                  llama_pos p0,
                  llama_pos p1);
 
+    // Keep one path of the tree that the last decode of the sequence processed (see llama_batch_ext_set_parent()) and
+    // remove the other entries of that tree. Nothing is copied: the removed cells are free for later entries.
+    //   leaf     - batch index, in that decode, of the last entry to keep. The root and the entries between are kept
+    //   pos_next - the position after the leaf, checked against it
+    // For an ordinary (linear) decode, leaf = -1 removes the entries from pos_next on, like llama_memory_seq_rm().
+    // Returns false and changes nothing if there is no such tree, if rows of the path are no longer in the memory, or
+    // if llama_memory_seq_add() or llama_memory_seq_div() moved an entry of the tree. A pending tree that was moved
+    // stays pending: the sequence is refused for decode and save until its entries are removed (llama_memory_seq_rm()).
+    LLAMA_API bool llama_memory_seq_commit_path(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   pos_next,
+                         int32_t   leaf);
+
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)
+    // With token trees (see llama_batch_ext_set_parent()): a copy of a pending tree is pending as well, and a
+    // destination that holds a pending tree of its own loses it, all but its root
     LLAMA_API void llama_memory_seq_cp(
             llama_memory_t mem,
               llama_seq_id seq_id_src,
@@ -1146,6 +1167,31 @@ extern "C" {
                                 struct llama_batch_ext * batch,
                                                int32_t   idx,
                                        const llama_pos * pos);
+
+    // Parent links, to decode a tree of candidate tokens that follow one sequence in one pass.
+    // parent is the batch index of an earlier entry, or -1 (the default) for none. Without any parent a batch is
+    // decoded as always. A sequence with parent links holds one tree in the batch:
+    //     - only its first entry has no parent, every other one names an earlier entry of the same sequence
+    //     - each entry of the tree belongs to that sequence alone, and its position is the position of its parent + 1
+    //       (entries with the same parent share one position)
+    //     - an entry attends to the memory of its sequence, to its ancestors and to itself, and to no other entry
+    //     - the root and all the entries below it must be processed in one micro-batch
+    // Entries of other sequences in the same batch are ordinary ones (with separate KV streams, -kvu off, the batch
+    // must hold one sequence only).
+    // While a sequence holds two entries at one position, it cannot be decoded or saved: keep one path with
+    // llama_memory_seq_commit_path(), or remove the entries (llama_memory_seq_rm() from the root's child on).
+    // Refused for: memories other than the plain and sliding-window KV cache, M-RoPE, non-causal attention, pooled
+    // embeddings, MTP/draft contexts, backend samplers on that sequence, tensor split mode, and models that read
+    // token history by position (PLE n-grams, k-pooled indexers).
+    LLAMA_API bool llama_batch_ext_set_parent(
+                                struct llama_batch_ext * batch,
+                                               int32_t   idx,
+                                               int32_t   parent);
+
+    // Whether decode can accept a token tree from this context at all (see llama_batch_ext_set_parent()).
+    // A decode can still refuse a tree for what its batch holds: the rules for the sequences and the micro-batches,
+    // and a backend sampler on the sequence of the tree.
+    LLAMA_API bool llama_supports_token_tree(const struct llama_context * ctx);
 
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 

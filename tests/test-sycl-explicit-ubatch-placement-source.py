@@ -314,6 +314,8 @@ ENSURE_CALL = ("if (!unified_cache_get_planned_runtime_zone_requirement(dev_id, 
                "!zone_runtime_reserved_bytes(runtime_floor, planned_runtime_scratch, &runtime_zone)) {")
 # The RUNTIME zone as arena_reserve rounds it (no floor), in the tail the SCRATCH zone's room is computed beside.
 ENSURE_ROOM_CALL = "if (zone_runtime_reserved_bytes(0, runtime_zone, &scratch_other_tail) &&"
+# The sum of the models' own dense scratch sets, rounded as the reserve rounds, floors the zone the ensure plans.
+ENSURE_SUM_CALL = "zone_runtime_reserved_bytes(runtime_floor, unspillable, &reserved) && reserved > runtime_zone) {"
 ROOM_ZONE_SIG = "static bool pp_moe_onednn_runtime_zone_bytes(const pp_moe_onednn_explicit_ubatch_inputs & in,"
 ROOM_ZONE_CALL = ("return zone_runtime_reserved_bytes(in.runtime_floor_bytes, "
                   "in.runtime_fixed_bytes + dense_bytes + ring_bytes, out);")
@@ -576,8 +578,9 @@ def claim_runtime_zone_is_one_reservation(zone_hpp: str, zone_cpp: str, cache_cp
                                           sycl_cpp: str) -> bool:
     """The RUNTIME zone is reserved, planned, planned against and compared through one checked helper: the arena's
     reserve, the zone ensure_planned_arena_zones() plans, the explicit micro-batch's room, the grown-zone rule and its
-    WARN each call zone_runtime_reserved_bytes(), and none of them rounds the zone itself. The ensure asks it a second
-    time, for the RUNTIME zone as the reserve rounds it, which the SCRATCH zone's room counts in the tail. The helper
+    WARN each call zone_runtime_reserved_bytes(), and none of them rounds the zone itself. The ensure asks it twice
+    more: for the sum of the models' own dense scratch sets, which floors the zone it plans, and for the RUNTIME zone
+    as the reserve rounds it, which the SCRATCH zone's room counts in the tail. The helper
     takes the larger of the floor and the requirement and rounds it up to the arena's named grain with the addition
     checked, and the cache asserts the grain is the zone allocator's block grain."""
     hpp = norm(zone_hpp)
@@ -591,7 +594,8 @@ def claim_runtime_zone_is_one_reservation(zone_hpp: str, zone_cpp: str, cache_cp
     return (ARENA_ALIGNMENT in hpp and cache.count(ARENA_GRAIN_ASSERT) == 1
             and RESERVED_RULE in body(hpp, RESERVED_SIG)
             and all(site.count("zone_runtime_reserved_bytes(") == 1 for site in sites)
-            and ensure.count("zone_runtime_reserved_bytes(") == 2 and ENSURE_ROOM_CALL in ensure
+            and ensure.count("zone_runtime_reserved_bytes(") == 3 and ENSURE_ROOM_CALL in ensure
+            and ENSURE_SUM_CALL in ensure
             and ARENA_RESERVE_CALL in reserve and "runtime_bytes = (runtime_bytes +" not in reserve
             and ENSURE_CALL in ensure and "runtime_zone = planned_runtime_scratch;" not in ensure
             and ROOM_ZONE_CALL in room and "align" not in room

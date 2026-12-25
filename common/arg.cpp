@@ -3383,6 +3383,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_BENCH}));
     add_opt(common_arg(
+        {"-npw"}, "n0,n1,...",
+        "time one decode pass per row count, the logits of all rows asked for, after a prompt of -npp tokens (default: 512)",
+        [](common_params & params, const std::string & value) {
+            auto p = string_split<int>(value, ',');
+            params.n_pw.insert(params.n_pw.end(), p.begin(), p.end());
+        }
+    ).set_examples({LLAMA_EXAMPLE_BENCH}));
+    add_opt(common_arg(
         {"--embd-normalize"}, "N",
         string_format("normalisation for embeddings (default: %d) (-1=none, 0=max absolute int16, 1=taxicab, 2=euclidean, >2=p-norm)", params.embd_normalize),
         [](common_params & params, int value) {
@@ -4401,6 +4409,39 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
     add_opt(common_arg(
+        {"--spec-draft-dump"}, "FNAME",
+        "draft-dflash2: write each drafting round's candidates, their scores and the target's verdict to FNAME; "
+        "a reload of the model starts the file again",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.dump_path = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--spec-draft-tree"}, "N",
+        string_format("draft-dflash2: the target verifies a tree of N drafted tokens per round instead of a chain "
+                      "(default: %d, 0 = off); --spec-draft-p-min and --spec-draft-n-min do not apply to a tree, "
+                      "and its rounds are left out of --spec-draft-dump and of the per-depth rank log",
+                      params.speculative.draft.tree_n),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.tree_n = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_TREE"));
+    add_opt(common_arg(
+        {"--spec-draft-tree-temp"}, "T",
+        string_format("draft-dflash2: temperature of the drafter's scores when the tree of --spec-draft-tree is built, "
+                      "must be above 0 (default: %.1f)", (double)params.speculative.draft.tree_temp),
+        [](common_params & params, const std::string & value) {
+            const float temp = std::stof(value);
+            if (!(temp > 0.0f)) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.tree_temp = temp;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_TREE_TEMP"));
+    add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
         string_format("offload draft sampling to the backend (default: %s)",
@@ -4493,6 +4534,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("ngram size N must be between 1 and 1024 inclusive");
             }
             params.speculative.ngram_mod.n_match = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+
+    add_opt(common_arg(
+        {"--spec-ngram-copy-n-max"}, "N",
+        string_format("longest copy offered by ngram-copy speculative decoding (default: %d)", params.speculative.ngram_copy.n_max),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("ngram-copy n-max must be between 1 and 1024 inclusive");
+            }
+            params.speculative.ngram_copy.n_max = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
 

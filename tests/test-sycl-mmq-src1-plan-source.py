@@ -261,10 +261,17 @@ def evaluate(backend, common, cache, zone):
         dq_entry_at >= 0 and "GGML_STATUS_ALLOC_FAILED" in graph_entry[dq_entry_at:dq_entry_at + 900]
 
     # --- a recorded graph bakes the buffer's raw pointer: three independent defences ------------
+    # llama.cpp-5ozz: the planned bytes are the CONTEXT's own model's, never the device maximum over the models.
+    own_plan_fn = function_body(
+        backend, r"static ggml_sycl::planned_dense_scratch_plan ggml_sycl_context_dense_scratch\([^)]*\)\s*\{") or ""
     results["the Q8 graph walk ensures at least the planned bytes"] = \
-        "unified_cache_get_planned_mmq_src1_scratch_bytes(" in q8_walk
+        "unified_cache_get_planned_context_dense_scratch(device, ctx.planned_scratch_owner)" in own_plan_fn and \
+        "ggml_sycl_context_dense_scratch(ctx, d)" in q8_walk and "= plan.q8_bytes;" in q8_walk and \
+        "unified_cache_get_planned_mmq_src1_scratch_bytes(" not in q8_walk
     results["the dequant graph walk ensures at least the planned bytes"] = \
-        "unified_cache_get_planned_dequant_f16_buffer_bytes(" in dq_walk
+        "ggml_sycl_context_dense_scratch(ctx, d)" in dq_walk and \
+        re.search(r"b\.is_src1\s*\?\s*plan\.f16_src1_bytes\s*:\s*plan\.f16_src0_bytes", dq_walk) is not None and \
+        "unified_cache_get_planned_dequant_f16_buffer_bytes(" not in dq_walk
     results["acquiring while recording pins the handle into the graph's retention"] = \
         "ggml_sycl_planned_scratch_pin(" in acquire and "retain_handles_until_event(" in pin and \
         "buffer.handle(" in pin
@@ -470,8 +477,9 @@ def evaluate(backend, common, cache, zone):
                   backend[max(0, teardown_at - 900):teardown_at + 900]) is None
     release_fn = function_body(cache, r"bool unified_cache_release_planned_scratch_hold\([^)]*\)\s*\{") or ""
     results["the release clears the hold only for its owner"] = \
-        re.search(r"if\s*\(\s*state\.owner\s*!=\s*owner\s*\)\s*\{\s*return false;", release_fn) is not None and \
-        release_fn.find("state.owner != owner") < release_fn.find("state.hold")
+        "state.parts.erase(owner)" in release_fn and "state.parts.clear" not in release_fn and \
+        re.search(r"if\s*\(\s*state\.owner\s*!=\s*owner\s*\)\s*\{\s*return had_part;", release_fn) is not None and \
+        0 <= release_fn.find("state.owner != owner") < release_fn.find("state.rung_requests.clear()")
 
     # D2: the plan follows the runtime n_ubatch, decided in the runtime-context transaction (before any graph
     # records, so it is not mid-recording growth), and a rung the RUNTIME zone cannot hold is refused there --
@@ -558,8 +566,8 @@ def evaluate(backend, common, cache, zone):
         all(k in f16_draws for k in ("ONEDNN_AOS", "ONEDNN_COALESCED", "ONEDNN_SOA"))
     results["the hold counts the f16 buffers from the first plan, not once backed"] = \
         re.search(r"capacity\([^)]*\)\s*!=\s*0\s*\?", hold_refresh) is None and \
-        "unified_cache_get_planned_dequant_f16_buffer_bytes(d, false)" in hold_refresh and \
-        "unified_cache_get_planned_dequant_f16_buffer_bytes(d, true)" in hold_refresh
+        "ggml_sycl_context_dense_scratch(ctx, d)" in hold_refresh and \
+        "plan.f16_src0_bytes" in hold_refresh and "plan.f16_src1_bytes" in hold_refresh
     results["the hold is published for this context's device and owner"] = \
         re.search(r"const\s+int\s+d\s*=\s*ctx\.device\s*;", hold_refresh) is not None and \
         re.search(r"unified_cache_set_planned_scratch_hold\(\s*d\s*,\s*hold\s*,\s*ctx\.planned_scratch_owner\s*\)", hold_refresh) is not None
@@ -645,7 +653,7 @@ def evaluate(backend, common, cache, zone):
     results["the plan at an n_ubatch counts the f16 copies the oneDNN PP scratch refuses there"] = \
         re.search(r"zone_dequant_f16_planned_at_merged\(\s*snapshot\.f16,\s*snapshot\.n_f16,\s*snapshot\.admission,",
                   bytes_at_fn) is not None and \
-        "planned_dense_scratch_snapshot_of(device_id)" in fit_fn and \
+        "planned_dense_scratch_snapshot_of(device_id, &owner)" in fit_fn and \
         re.search(r"zone_dense_scratch_largest_ubatch\([^;]*snapshot\.f16,\s*snapshot\.n_f16,\s*snapshot\.admission,",
                   fit_fn) is not None
 
@@ -730,7 +738,7 @@ def evaluate(backend, common, cache, zone):
         re.search(r"struct planned_scratch_hold_state\s*\{[^}]*std::mutex", cache) is not None
     results["taking the hold spills is scoped to the context that owns them"] = \
         re.search(r"void unified_cache_take_planned_hold_spills\([^)]*owner", cache) is not None and \
-        "planned_scratch_owner" in stats_fn
+        "unified_cache_take_planned_hold_spills(dev, planned_scratch_owner," in stats_fn
 
     # M-f: the f16 arm's compile condition is written once.
     results["the f16 arm's compile condition has one source"] = \
@@ -1494,11 +1502,15 @@ if args.self_test:
                          "growth refused while recording", "growth allowed"), common, cache, zone)),
         ("Q8 walk ignores the plan", "the Q8 graph walk ensures at least the planned bytes",
          (mutate_in_func(backend, r"static bool ggml_sycl_mmq_src1_ensure_for_graph\(",
-                         "unified_cache_get_planned_mmq_src1_scratch_bytes(", "unified_cache_get_planned_XXXX("),
+                         "= plan.q8_bytes;", "= 0;"),
           common, cache, zone)),
+        ("Q8 walk draws the device maximum", "the Q8 graph walk ensures at least the planned bytes",
+         (mutate_in_func(backend, r"static ggml_sycl::planned_dense_scratch_plan ggml_sycl_context_dense_scratch\(",
+                         "unified_cache_get_planned_context_dense_scratch(device, ctx.planned_scratch_owner)",
+                         "unified_cache_get_planned_context_dense_scratch(device, {})"), common, cache, zone)),
         ("dequant walk ignores the plan", "the dequant graph walk ensures at least the planned bytes",
          (mutate_in_func(backend, r"static bool ggml_sycl_dequant_f16_ensure_for_graph\(",
-                         "unified_cache_get_planned_dequant_f16_buffer_bytes(", "unified_cache_get_planned_XXXX("),
+                         "b.is_src1 ? plan.f16_src1_bytes : plan.f16_src0_bytes", "b.demand"),
           common, cache, zone)),
         ("no pin", "acquiring while recording pins the handle into the graph's retention",
          (mutate_in_func(backend, r"static void ggml_sycl_planned_scratch_pin\(",
@@ -1564,7 +1576,7 @@ if args.self_test:
         ("fit search blind to the scratch's refusal",
          "the plan at an n_ubatch counts the f16 copies the oneDNN PP scratch refuses there",
          (backend, common, mutate_in_func(cache, r"bool unified_cache_dense_scratch_runtime_fit\(",
-                                          "snapshot.admission, other,", "zone_onednn_pp_admission{}, other,"),
+                                          "snapshot.admission, beside,", "zone_onednn_pp_admission{}, beside,"),
           zone)),
         ("transaction never checks the fit", "the transaction refuses a rung the RUNTIME zone cannot hold",
          (mutate_in_func(backend, r"static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction\(",
@@ -1578,10 +1590,10 @@ if args.self_test:
                          "ggml_sycl_dense_scratch_txn_guard", "ggml_sycl_XXXX_guard"), common, cache, zone)),
         ("guard restores an earlier plan", "a refused or rolled-back transaction restores the hold, not the plan",
          (mutate_after(backend, "struct ggml_sycl_dense_scratch_txn_guard",
-                       "ggml_sycl::unified_cache_set_planned_scratch_hold(device, prev_hold, prev_owner);",
+                       "ggml_sycl::unified_cache_set_planned_scratch_hold(device, prev_part, owner);",
                        "(void) ggml_sycl::unified_cache_replan_planned_dense_scratch(device, "
                        "ggml_sycl::lifecycle::SlotToken{}, 512); "
-                       "ggml_sycl::unified_cache_set_planned_scratch_hold(device, prev_hold, prev_owner);"),
+                       "ggml_sycl::unified_cache_set_planned_scratch_hold(device, prev_part, owner);"),
           common, cache, zone)),
         ("load-time n_ubatch dropped",
          "the plan's n_ubatch is published, and the readers take its owners' inputs in one snapshot",
@@ -1619,9 +1631,8 @@ if args.self_test:
                          "ONEDNN_COALESCED", "XXXX"), common, cache, zone)),
         ("hold waits for the f16 backing", "the hold counts the f16 buffers from the first plan, not once backed",
          (mutate_in_func(backend, r"static void ggml_sycl_planned_scratch_hold_refresh\(",
-                         "{ ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(d, false),",
-                         "{ ctx.dequant_f16_src0_scratch.capacity(d) != 0 ? ggml_sycl::"
-                         "unified_cache_get_planned_dequant_f16_buffer_bytes(d, false) : 0,"),
+                         "{ plan.f16_src0_bytes,",
+                         "{ ctx.dequant_f16_src0_scratch.capacity(d) != 0 ? plan.f16_src0_bytes : 0,"),
           common, cache, zone)),
         ("undrawable f16 still planned", "an f16 plan the build cannot draw is not planned (it would reserve bytes nothing draws)",
          (mutate(backend, "ggml_sycl_dequant_f16_scratch_drawable();", "true;"), common, cache, zone)),
@@ -1761,7 +1772,7 @@ if args.self_test:
          (backend, common, mutate(cache, "    std::mutex mutex;\n    size_t     hold ", "    int        mutex;\n    size_t     hold "), zone)),
         ("any context resets the spill count", "taking the hold spills is scoped to the context that owns them",
          (mutate_in_func(backend, r"void ggml_backend_sycl_context::log_planned_scratch_stats\(\)",
-                         "planned_scratch_owner", "0"), common, cache, zone)),
+                         "dev, planned_scratch_owner, &hold_spills", "dev, 0, &hold_spills"), common, cache, zone)),
         ("f16 arm condition written twice", "the f16 arm's compile condition has one source",
          (mutate_in_func(backend, r"static bool ggml_sycl_dequant_f16_ensure_for_graph\(",
                          "#        if GGML_SYCL_DEQUANT_F16_ARM", "#        if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)"),

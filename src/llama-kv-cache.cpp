@@ -281,6 +281,9 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
+    v_trees.resize(seq_to_stream.size());
+    v_rollback.resize(seq_to_stream.size());
+
     // [TAG_V_CACHE_VARIABLE]
     if (v_trans && hparams.is_n_embd_v_gqa_variable()) {
         LLAMA_LOG_WARN("%s: the V embeddings have different sizes across layers and FA is not enabled - padding V cache to %d\n",
@@ -673,6 +676,12 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    for (auto & tree : v_trees) {
+        tree.clear();
+    }
+
+    std::fill(v_rollback.begin(), v_rollback.end(), seq_rollback{});
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -689,12 +698,25 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
 
+    const bool to_end = p1 < 0;
+
     if (p0 < 0) {
         p0 = 0;
     }
 
     if (p1 < 0) {
         p1 = std::numeric_limits<llama_pos>::max();
+    }
+
+    // the sequences that lose rows at their end, for warn_window_lost()
+    std::bitset<LLAMA_MAX_SEQ> loses_end;
+
+    if (to_end) {
+        for (llama_seq_id s = 0; s < (llama_seq_id) v_rollback.size(); ++s) {
+            if ((seq_id == -1 || seq_id == s) && v_cells[seq_to_stream[s]].seq_pos_max(s) >= p0) {
+                loses_end.set(s);
+            }
+        }
     }
 
     if (seq_id >= 0) {
@@ -734,6 +756,12 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
+    for (llama_seq_id s = 0; s < (llama_seq_id) v_rollback.size(); ++s) {
+        if (loses_end[s]) {
+            warn_window_lost(s, p0);
+        }
+    }
+
     return true;
 }
 
@@ -767,6 +795,20 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
             p1 = std::numeric_limits<llama_pos>::max();
         }
 
+        // the record of the destination is replaced below, so a tree of its own could no longer be committed
+        // by cell: a position shift can have moved the tree away from the positions of the record
+        if (seq_tree_pending(seq_id_dst)) {
+            const auto & tree = v_trees[seq_id_dst];
+            auto       & head = v_heads[s1];
+
+            for (size_t i = 1; i < tree.size(); ++i) {
+                const uint32_t cell = tree[i].cell;
+                if (cells.seq_has(cell, seq_id_dst) && cells.seq_rm(cell, seq_id_dst) && cell < head) {
+                    head = cell;
+                }
+            }
+        }
+
         for (uint32_t i = 0; i < cells.size(); ++i) {
             if (!cells.pos_in(i, p0, p1)) {
                 continue;
@@ -776,6 +818,10 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
                 cells.seq_add(i, seq_id_dst);
             }
         }
+
+        // a copy of a pending tree is pending as well, and an old record of the destination ends here
+        v_trees[seq_id_dst]    = v_trees[seq_id_src];
+        v_rollback[seq_id_dst] = v_rollback[seq_id_src];
 
         return;
     }
@@ -823,6 +869,9 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
     }
 
     v_heads[s1] = v_heads[s0];
+
+    v_trees[seq_id_dst]    = v_trees[seq_id_src];
+    v_rollback[seq_id_dst] = v_rollback[seq_id_src];
 
     //for (uint32_t s = 0; s < n_stream; ++s) {
     //    LLAMA_LOG_WARN("%s: seq %d: min = %d, max = %d\n", __func__, s, v_cells[s].seq_pos_min(s), v_cells[s].seq_pos_max(s));
@@ -904,6 +953,17 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
     // If we freed up a slot, set head to it so searching can start there.
     // Otherwise we just start the next search from the beginning.
     head = new_head != cells.size() ? new_head : 0;
+
+    auto & rollback = v_rollback[seq_id];
+
+    if (rollback.first >= p0 && rollback.first < p1) {
+        rollback.first += shift;
+
+        // shifted below zero: the entry was removed, and a negative position would keep every cell
+        if (rollback.first < 0) {
+            rollback = {};
+        }
+    }
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
@@ -943,6 +1003,12 @@ void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, in
             cells.pos_div(i, d);
         }
     }
+
+    auto & rollback = v_rollback[seq_id];
+
+    if (rollback.first >= p0 && rollback.first < p1) {
+        rollback.first /= d;
+    }
 }
 
 llama_pos llama_kv_cache::seq_pos_min(llama_seq_id seq_id) const {
@@ -969,6 +1035,170 @@ llama_pos llama_kv_cache::seq_pos_max(llama_seq_id seq_id) const {
     const auto & cells = v_cells[seq_to_stream[seq_id]];
 
     return cells.seq_pos_max(seq_id);
+}
+
+llama_pos llama_kv_cache::get_pos_next_min(const llama_kv_cells & cells, llama_seq_id seq_id) const {
+    const llama_pos res = cells.seq_pos_max(seq_id) + 1;
+
+    const auto & rollback = v_rollback[seq_id];
+
+    return rollback.held ? std::min(res, rollback.first + 1) : res;
+}
+
+void llama_kv_cache::set_rollback(const std::vector<llama_ubatch> & ubatches) {
+    // the rows of a sequence in the whole llama_decode(): a draft can be split over micro-batches
+    uint32_t n_rows[LLAMA_MAX_SEQ] = {};
+
+    std::bitset<LLAMA_MAX_SEQ> has_tree;
+
+    for (const auto & ubatch : ubatches) {
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            const llama_pos pos = ubatch.pos[i];
+
+            for (int32_t s = 0; s < ubatch.n_seq_id[i]; ++s) {
+                const llama_seq_id seq_id = ubatch.seq_id[i][s];
+
+                auto & rollback = v_rollback[seq_id];
+
+                rollback.first = n_rows[seq_id] == 0 ? pos : std::min(rollback.first, pos);
+                n_rows[seq_id]++;
+
+                if (ubatch.parent && ubatch.parent[i] >= 0) {
+                    has_tree.set(seq_id);
+                }
+            }
+        }
+    }
+
+    for (size_t s = 0; s < v_rollback.size(); ++s) {
+        if (n_rows[s] > 0) {
+            v_rollback[s].n_rows = n_rows[s];
+            v_rollback[s].held   = has_tree[s] || (n_rows[s] > 1 && n_rows[s] <= 1 + LLAMA_KV_N_DRAFT_MAX);
+        }
+    }
+}
+
+// rows were removed from the end of a sequence, from p0 on. if they belonged to a decode that was not held, cells of the
+// window before p0 can have been reused already
+void llama_kv_cache::warn_window_lost(llama_seq_id seq_id, llama_pos p0) const {
+    const auto & rollback = v_rollback[seq_id];
+
+    if (rollback.held || rollback.first < 0 || p0 <= rollback.first) {
+        return;
+    }
+
+    const llama_pos pos_min = v_cells[seq_to_stream[seq_id]].seq_pos_min(seq_id);
+
+    // the position below the lowest one that is left is outside the window: nothing is missing
+    if (pos_min == 0 || (pos_min > 0 && llama_hparams::is_masked_swa(n_swa, swa_type, pos_min - 1, p0))) {
+        return;
+    }
+
+    LLAMA_LOG_WARN(
+        "%s: sequence %d: the sliding window before position %d was not kept, the logits from there on "
+        "will be wrong. only a decode of up to %u rows of a sequence can be taken back, use a shorter draft\n",
+        __func__, seq_id, p0, 1 + LLAMA_KV_N_DRAFT_MAX);
+}
+
+bool llama_kv_cache::get_can_tree() const {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    return other == nullptr;
+}
+
+bool llama_kv_cache::seq_tree_pending(llama_seq_id seq_id) const {
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (other) {
+        return other->seq_tree_pending(seq_id);
+    }
+
+    if (seq_id < 0 || (size_t) seq_id >= v_trees.size() || v_trees[seq_id].empty()) {
+        return false;
+    }
+
+    // the entries of a tree can also be removed until no position is held twice
+    llama_pos last = -1;
+
+    for (const auto & [pos, cell] : v_cells[seq_to_stream[seq_id]].seq_pos_get(seq_id)) {
+        if (pos == last) {
+            return true;
+        }
+        last = pos;
+    }
+
+    return false;
+}
+
+bool llama_kv_cache::seq_can_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf) const {
+    if (other || seq_id < 0 || (size_t) seq_id >= v_trees.size() || leaf < 0) {
+        return false;
+    }
+
+    const auto & tree  = v_trees[seq_id];
+    const auto & cells = v_cells[seq_to_stream[seq_id]];
+
+    // llama_memory_seq_add() or _div() moved an entry: a commit by this record would leave a moved one behind
+    for (const auto & entry : tree) {
+        if (cells.seq_has(entry.cell, seq_id) && cells.pos_get(entry.cell) != entry.pos) {
+            return false;
+        }
+    }
+
+    // the entries are in batch order and a parent is before its children: walk up in one pass from the back
+    int32_t idx = leaf;
+
+    for (auto it = tree.rbegin(); it != tree.rend(); ++it) {
+        if (it->idx != idx) {
+            continue;
+        }
+
+        if (idx == leaf && it->pos + 1 != pos_next) {
+            return false;
+        }
+
+        if (!cells.seq_has(it->cell, seq_id) || cells.pos_get(it->cell) != it->pos) {
+            return false;
+        }
+
+        idx = it->parent;
+    }
+
+    // every entry of the path was found, up to the root
+    return idx == -1;
+}
+
+bool llama_kv_cache::seq_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf) {
+    if (!seq_can_commit_path(seq_id, pos_next, leaf)) {
+        return false;
+    }
+
+    auto & tree  = v_trees[seq_id];
+    auto & cells = v_cells[seq_to_stream[seq_id]];
+    auto & head  = v_heads[seq_to_stream[seq_id]];
+
+    int32_t idx = leaf;
+
+    for (auto it = tree.rbegin(); it != tree.rend(); ++it) {
+        if (it->idx == idx) {
+            idx = it->parent;
+            continue;
+        }
+
+        // an entry off the path, unless it is gone already
+        if (cells.seq_has(it->cell, seq_id) && cells.pos_get(it->cell) == it->pos) {
+            if (cells.seq_rm(it->cell, seq_id) && it->cell < head) {
+                head = it->cell;
+            }
+        }
+    }
+
+    tree.clear();
+
+    // a tree of more rows than can be taken back was held for its commit only
+    if (v_rollback[seq_id].n_rows > 1 + LLAMA_KV_N_DRAFT_MAX) {
+        v_rollback[seq_id].held = false;
+    }
+
+    return true;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() const {
@@ -1041,12 +1271,22 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
         std::vector<uint32_t> v_heads_old; // old positions of the heads, before placing the ubatch
 
         std::vector<llama_kv_cells> v_cells; // copy of the old cells, before placing the ubatch
+
+        std::vector<std::vector<tree_entry>> v_trees; // the trees before placing the ubatch
     };
 
     // remember the old state of the cells so we can restore it in the end
     std::vector<state_t> states;
 
     bool success = true;
+
+    // in force while the rows are placed. kept if they all find room
+    const std::vector<seq_rollback> v_rollback_old = v_rollback;
+
+    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+    if (!other && swa_type != LLAMA_SWA_TYPE_NONE) {
+        set_rollback(ubatches);
+    }
 
     for (const auto & ubatch : ubatches) {
         // only find a suitable slot for the ubatch. don't modify the cells yet
@@ -1061,7 +1301,7 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
 
         // store the old state of the cells in the recovery stack
         {
-            state_t state = { sinfo_new, v_heads, {} };
+            state_t state = { sinfo_new, v_heads, {}, v_trees };
 
             for (uint32_t s = 0; s < sinfo_new.n_stream(); ++s) {
                 auto & cells = v_cells[sinfo_new.strm[s]];
@@ -1089,9 +1329,13 @@ llama_kv_cache::slot_info_vec_t llama_kv_cache::prepare(const std::vector<llama_
             cells.set(sinfo.idxs[s], it->v_cells[s]);
             head = it->v_heads_old[sinfo.strm[s]];
         }
+
+        v_trees = it->v_trees;
     }
 
     if (!success) {
+        v_rollback = v_rollback_old;
+
         return {};
     }
 
@@ -1345,7 +1589,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                         const llama_seq_id seq_id_cell = cells.seq_get(idx);
 
                         // SWA mask
-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                        const llama_pos pos_min = get_pos_next_min(cells, seq_id_cell);
+                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, pos_min)) {
                             can_use = true;
                         }
                     }
@@ -1358,7 +1603,8 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
                     for (uint32_t seq_id_cell = 0; seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
                         if (seq_set.test(seq_id_cell) &&
-                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell,
+                                                          get_pos_next_min(cells, seq_id_cell))) {
                             can_use = false;
                             break;
                         }
@@ -1462,6 +1708,45 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             for (int32_t s = 0; s < ubatch.n_seq_id[i]; s++) {
                 cells.seq_add(idx, ubatch.seq_id[i][s]);
             }
+        }
+    }
+
+    // a decode of a sequence ends the tree of its previous one. this ubatch can store a new tree
+    for (uint32_t u = 0; u < ubatch.n_seqs_unq; ++u) {
+        v_trees[ubatch.seq_id_unq[u]].clear();
+    }
+
+    if (ubatch.parent) {
+        const auto entry = [&](int32_t i) {
+            const uint32_t s  = i/sinfo.size();
+            const uint32_t ii = i%sinfo.size();
+
+            const int32_t p = ubatch.parent[i];
+
+            return tree_entry {
+                /*.idx    =*/ ubatch.data->batch_idxs[i],
+                /*.parent =*/ p < 0 ? -1 : ubatch.data->batch_idxs[p],
+                /*.cell   =*/ sinfo.idxs[s][ii],
+                /*.pos    =*/ ubatch.pos[i],
+            };
+        };
+
+        for (int32_t i = 0; i < (int32_t) ubatch.n_tokens; ++i) {
+            if (ubatch.parent[i] < 0) {
+                continue;
+            }
+
+            auto & tree = v_trees[ubatch.seq_id[i][0]];
+
+            if (tree.empty()) {
+                int32_t root = i;
+                while (ubatch.parent[root] >= 0) {
+                    root = ubatch.parent[root];
+                }
+                tree.push_back(entry(root));
+            }
+
+            tree.push_back(entry(i));
         }
     }
 
@@ -1985,7 +2270,21 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // token trees: the ubatch entry that a cell of a stream holds, [n_cells*n_stream], -1 for every other cell
+    // and for the entries of sequences without a tree. nullptr if the ubatch has no tree
+    const int32_t * cell_entry;
+    int64_t         n_cells;
 };
+
+// true if a is b or an ancestor of b, a parent is before its child
+static bool is_tree_path(const int32_t * parent, int32_t a, int32_t b) {
+    while (b > a) {
+        b = parent[b];
+    }
+
+    return b == a;
+}
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
 static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * data) {
@@ -2113,6 +2412,14 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     }
                 }
 
+                // of the entries of its own tree, a token sees its ancestors and itself
+                if (args.cell_entry) {
+                    const int32_t k = args.cell_entry[s*args.n_cells + j];
+                    if (k >= 0 && !is_tree_path(ubatch->parent, k, iq)) {
+                        goto skip;
+                    }
+                }
+
                 if (causal) {
                     // mask future tokens
                     if (p0 > p1) {
@@ -2193,7 +2500,11 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     }
 }
 
-void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+void llama_kv_cache::set_input_attn_mask(
+        const llm_attn_mask & attn_mask,
+        const llama_ubatch  * ubatch,
+        bool                  causal_attn,
+        const slot_info     * sinfo) const {
     // fill the cell rows of each slice
     if (attn_mask.rows && attn_mask.rows->buffer) {
         GGML_ASSERT(ggml_backend_buffer_is_host(attn_mask.rows->buffer));
@@ -2240,6 +2551,29 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         //const int64_t t_start = ggml_time_us();
 
+        std::vector<int32_t> cell_entry;
+        const int64_t n_cells = get_size();
+
+        if (ubatch->parent) {
+            // the slices of the mask are not the KV streams: a unified cache has one stream and can have several slices
+            GGML_ASSERT(sinfo && sinfo->n_stream()*sinfo->size() == n_tokens);
+
+            std::bitset<LLAMA_MAX_SEQ> seq_tree;
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                if (ubatch->parent[i] >= 0) {
+                    seq_tree.set(ubatch->seq_id[i][0]);
+                }
+            }
+
+            cell_entry.assign(n_cells*n_stream, -1);
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                if (seq_tree.test(ubatch->seq_id[i][0])) {
+                    const int64_t s = i/n_tps;
+                    cell_entry[s*n_cells + sinfo->idxs[i/sinfo->size()][i%sinfo->size()]] = i;
+                }
+            }
+        }
+
         const args_set_input_attn_mask args = {
             /*.hparams          =*/ hparams,
             /*.ubatch           =*/ ubatch,
@@ -2252,6 +2586,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.cell_entry       =*/ cell_entry.empty() ? nullptr : cell_entry.data(),
+            /*.n_cells          =*/ n_cells,
         };
 
         if (dst->type == GGML_TYPE_F16) {
@@ -2679,6 +3015,13 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    // the saved state has no record of a pending tree, restored it would pass for an ordinary sequence
+    for (llama_seq_id s = 0; s < (llama_seq_id) v_trees.size(); ++s) {
+        if ((seq_id == -1 || seq_id == s) && seq_tree_pending(s)) {
+            throw std::runtime_error(format("sequence %d holds an uncommitted token tree", s));
+        }
+    }
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2981,6 +3324,9 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
         }
 
         seq_rm(dest_seq_id, -1, -1);
+
+        // the loaded rows come from no decode of this memory
+        v_rollback[dest_seq_id] = {};
 
         llama_batch_allocr balloc(hparams.n_pos_per_embd());
 
@@ -3579,7 +3925,7 @@ void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_uba
 }
 
 void llama_kv_cache_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
-    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+    kv->set_input_attn_mask(attn_mask, ubatch, causal_attn, &sinfos[i_cur]);
 }
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
