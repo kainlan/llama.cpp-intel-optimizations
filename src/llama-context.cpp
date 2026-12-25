@@ -794,47 +794,61 @@ static bool llama_context_sycl_plan_has_cpu_work(ggml_backend_dev_t dev) {
 #endif
 }
 
-// llama.cpp-c6g7: whether the CPU backend runs the GET_ROWS that reads the token embedding table: the scheduler's own
-// rule, the first device that supports both the table's buffer and the op. The table is this model's, or `ctx_other`'s
-// when this model has none (a DFlash or Eagle3 draft reads its target's) or never reads its own (the Gemma 4
-// assistant gathers its input rows from its target's). The last published plan does not answer
-// this: a load that maps no file leaves a host table out of the final plan, and a draft's plan never names its
-// target's table.
-static bool llama_context_token_table_read_on_cpu(const llama_model & model, const llama_context * ctx_other) {
-    ggml_tensor * table = model.tok_embd;
-    if ((table == nullptr || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && ctx_other != nullptr) {
-        table = ctx_other->get_model().tok_embd;
-    }
-    if (table == nullptr || table->buffer == nullptr) {
-        return false;
-    }
-
-    ggml_init_params params = {
-        /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
-        /*.mem_buffer =*/ nullptr,
-        /*.no_alloc   =*/ true,
-    };
-    ggml_context_ptr ctx(ggml_init(params));
-    if (!ctx) {
-        throw std::runtime_error("failed to create the ggml context of the token table probe");
-    }
-    ggml_tensor * ids  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
-    ggml_tensor * rows = ggml_get_rows(ctx.get(), table, ids);
-
-    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(table->buffer);
-    for (const auto & dev : model.devices) {
-        if (ggml_backend_dev_supports_buft(dev.dev, buft) && ggml_backend_dev_supports_op(dev.dev, rows)) {
-            return false;
+// llama.cpp-c6g7, llama.cpp-lx7v: whether the CPU backend runs the GET_ROWS of any table this context's graph gathers
+// rows from: the scheduler's own rule, the first device that supports both the table's buffer and the op, over every
+// device the scheduler is given (this model's and `ctx_other`'s). The tables are this model's, and `ctx_other`'s token
+// table where the graph reads that one: this model has none (a DFlash or Eagle3 draft reads its target's) or never
+// reads its own (the Gemma 4 assistant gathers its input rows from its target's). The last published plan does not
+// answer this: a load that maps no file leaves a host table out of the final plan, and a draft's plan never names its
+// target's table. Gather-only tables are meant to go to the host before a layer does, a DFlash-2 selector's candidate
+// tables among them (llama.cpp-76pj), so a short load meets this case first.
+static bool llama_context_gather_table_read_on_cpu(const llama_model & model, const llama_context * ctx_other) {
+    std::vector<ggml_tensor *> tables  = model.gather_tables;
+    std::vector<llama_device>  devices = model.devices;
+    if (ctx_other != nullptr) {
+        const llama_model & model_other = ctx_other->get_model();
+        devices.insert(devices.end(), model_other.devices.begin(), model_other.devices.end());
+        if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            tables.erase(std::remove(tables.begin(), tables.end(), model.tok_embd), tables.end());
+        }
+        if (model.tok_embd == nullptr || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            tables.push_back(model_other.tok_embd);
         }
     }
-    return true;
+
+    for (ggml_tensor * table : tables) {
+        if (table == nullptr || table->buffer == nullptr) {
+            continue;
+        }
+
+        ggml_init_params params = {
+            /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            throw std::runtime_error("failed to create the ggml context of the gather table probe");
+        }
+        ggml_tensor * ids  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, table->ne[2]);
+        ggml_tensor * rows = ggml_get_rows(ctx.get(), table, ids);
+
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(table->buffer);
+        const bool on_device            = std::any_of(devices.begin(), devices.end(), [&](const llama_device & dev) {
+            return ggml_backend_dev_supports_buft(dev.dev, buft) && ggml_backend_dev_supports_op(dev.dev, rows);
+        });
+        if (!on_device) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // llama.cpp-38af: the compute-buffer buft for the CPU backend. `buft` is the
 // backend's default. The first device's host buft is used for faster transfer of
 // the intermediate state; when the CPU will actually produce activations a SYCL
-// op consumes -- the backend's plan has CPU work, the token embedding table is
-// read on the CPU, or this is a partial offload
+// op consumes -- the backend's plan has CPU work, a table the graph gathers from
+// is read on the CPU, or this is a partial offload
 // (n_gpu_layers does not cover every layer and the output) -- it gets the
 // dedicated activation buft instead, so the scheduler copies those activations to
 // the device. With no CPU work the host buft stays: the dedicated identity would
@@ -867,8 +881,8 @@ static ggml_backend_buffer_type_t llama_context_cpu_compute_buft(const llama_mod
     }
     const bool plan_cpu_work   = llama_context_sycl_plan_has_cpu_work(dev.dev);
     const bool partial_offload = model.n_gpu_layers() <= model.hparams.n_layer_all;
-    const bool token_table_cpu = llama_context_token_table_read_on_cpu(model, ctx_other);
-    if (plan_cpu_work || partial_offload || token_table_cpu) {
+    const bool gather_table_cpu = llama_context_gather_table_read_on_cpu(model, ctx_other);
+    if (plan_cpu_work || partial_offload || gather_table_cpu) {
         if (auto * activation_buft = llama_context_sycl_cpu_activation_buft(dev.dev)) {
             buft = activation_buft;
         }
@@ -877,8 +891,8 @@ static ggml_backend_buffer_type_t llama_context_cpu_compute_buft(const llama_mod
     if (!log) {
         return buft;
     }
-    LLAMA_LOG_DEBUG("[SYCL-CPU-ACT] CPU compute buft '%s': plan_cpu_work=%d partial_offload=%d token_table_cpu=%d\n",
-                    ggml_backend_buft_name(buft), plan_cpu_work, partial_offload, token_table_cpu);
+    LLAMA_LOG_DEBUG("[SYCL-CPU-ACT] CPU compute buft '%s': plan_cpu_work=%d partial_offload=%d gather_table_cpu=%d\n",
+                    ggml_backend_buft_name(buft), plan_cpu_work, partial_offload, gather_table_cpu);
     return buft;
 }
 

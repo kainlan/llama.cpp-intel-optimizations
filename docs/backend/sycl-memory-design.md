@@ -338,17 +338,20 @@ proven structural, upstream, where `requires_host_staging` and the HOST tier are
 modelled).
 
 **A gather-only embedding table goes to the host first (llama.cpp-c6g7).** A weight the loader marks gather-only
-(`get_rows_only`: an input-layer table read by GET_ROWS, one row a token; never a tied `token_embd`, which is also the
-output head) costs a few KB copied per token on the CPU, where a decoder layer on the CPU costs its whole compute. The
-single-device planner therefore places it after the dense layers, their KV and the context's KV room: it takes the
-device only if it fits what they left. A model that fits is planned as before, and a dense model short by less than
-the table keeps every layer on the device; the two-card planner does not reorder. ggml-cpu runs the GET_ROWS because
-the plan says host. That is CPU work: its output reaches the SYCL split as a `#` copy, and a dense model's context
-then records no command graph (llama.cpp-f4sy). llama-context asks the scheduler's question about the table itself
-(`llama_context_token_table_read_on_cpu`), because the last published plan can miss it: a load that maps no file drops
-a host table from the final plan, and a draft that reads its target's table has a plan of its own. The room the table
-leaves stays free for a Q8_0 model; a Q4_0 model fills it with dense WOQ copies, which only a context's KV admission
-can take back (a second model's load cannot, llama.cpp-wr5u).
+(`get_rows_only`: an input-layer table read by GET_ROWS, one row a token, or one of a DFlash-2 selector's two candidate
+tables, a few rows a drafted token; never a tied `token_embd`, which is also the output head) costs a few KB copied per
+token on the CPU, where a decoder layer on the CPU costs its whole compute. The single-device planner therefore places
+it after the dense layers, their KV and the context's KV room: it takes the device only if it fits what they left. A
+model that fits is planned as before, and a dense model short by less than the table keeps every layer on the device;
+the two-card planner does not reorder. ggml-cpu runs the GET_ROWS because the plan says host. That is CPU work: its
+output reaches the SYCL split as a `#` copy, and a dense model's context then records no command graph
+(llama.cpp-f4sy). llama-context asks the scheduler's question about every table the graph gathers from
+(`llama_context_gather_table_read_on_cpu`; the loader records each tensor whose kind its op table reads with
+`GGML_OP_GET_ROWS`, so the list holds `per_layer_token_embd` and the selector's tables too), over every device the
+scheduler is given, the target's included. It does not rely on the last published plan, which can miss such a table: a
+load that maps no file drops a host table from the final plan, and a draft that reads its target's table has a plan of
+its own. The room the table leaves stays free for a Q8_0 model; a Q4_0 model fills it with dense WOQ copies, which only
+a context's KV admission can take back (a second model's load cannot, llama.cpp-wr5u).
 
 ### The executor cost model and the prefill ring (owner ruling 2026-10-19)
 
@@ -5636,6 +5639,35 @@ The planner can also plan a copy that is never drawn. It knows a weight's usage 
 name it does not know; the model loader registers usage from the architecture's tensor list. The shared-expert FFN
 (`ffn_*_shexp`) is the known case: the loader registers it as FFN and loads it SOA, the planner does not know the name,
 so its f16 copy is still reserved although the walk counts nothing for it.
+
+**A Q4_0 weight too large for the planned oneDNN PP pair has no f16 copy either (`llama.cpp-wr5u`).** The pair is
+sized for the per-layer weight families, so a single dense weight can be larger than its weights half: a draft model's
+`fc` (33280 x 6656) is 422.5 MiB in f16 against a half of 253.5 MiB. Such a product runs in chunks of output rows
+through the pair: each chunk of weight rows is dequantized once, and multiplied against as many activation rows at a
+time as the activations half holds, into its own columns of the destination, so neither half of the held pair grows.
+One rule says which weights run this way, `zone_onednn_pp_chunk_plan` (`zone-sizing.hpp`, host-tested in
+`test-zone-sizing`): not the ones whose whole copy passes the scratch's verdict, which keep the route they had.
+
+The planner keeps the heaviest such singleton apart (`path_scoped_maxima::dequant_f16_chunked`) and counts it only
+where the rule does not take it; a second, lighter one counts as before. It marks a weight only where the weight is
+certain to be stored SOA (`ggml_sycl_q4_0_certain_soa`, decided by `zone_q4_0_certain_soa`, host-tested): no layout
+override asks for another layout, and either its row does not tile or the name rule alone decides its layout at load. A
+row tiles when its count of 32-value blocks is a multiple of `MMVQ_COALESCED_TILE_BLOCKS` (`WARP_SIZE`, 32 in this
+build): the draft model's `fc` has 1040 blocks a row, so it does not. The loader registers no usage for the LM head or
+for a draft model's `fc`, so there the rule's SOA answer holds at any row width, 20480 included. Any other name may be
+registered FFN or attention, which is stored COALESCED where its row tiles (`ffn_*_shexp` is one the rule does not
+know), so its copy stays counted. A Q4_0 output head is under the same rule: one certain to be stored SOA that does not
+fit the pair runs in chunks and leaves the plan, although the head's copy is otherwise reserved whatever the output rows
+are.
+
+At run time the question about the weight is `ggml_sycl_q4_0_chunked_f16_weight`: the rule with the device's admission,
+for a weight loaded SOA. No dense arm draws an f16 copy of such a weight. The graph-entry walk counts none, and the
+legacy f16 arm refuses the op by name. The unified arm runs the chunked route for a 2-D F32 product of 2 or more rows
+that the few-row `MMVQ_SOA` rule does not take and oneDNN PP admits. For any other product of that weight that reaches
+the arm, and where the route declines (the scratch or oneDNN refuses), the unified ESIMD kernel computes the whole
+output, or `MMQ_SOA` where that kernel is off; neither needs a copy of the weight. A decline that is not by rule warns
+once a process. The route's dispatch floor is 2 rows, below the dense oneDNN floor, because the plan holds no copy of
+the weight for any other f16 route to draw.
 
 The MMQ claim is the one whose router twin can refuse a weight the plan reserved for, so its terms are composed in one
 function, `mmq_dequant_f16_plan_claims`, which both sides call with the same head, expert, 2-D and dequant flags, and

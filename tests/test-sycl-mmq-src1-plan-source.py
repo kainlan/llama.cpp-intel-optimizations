@@ -691,7 +691,7 @@ def evaluate(backend, common, cache, zone):
         is not None and "g_planned_load_terms.owners.get(device_id, owner," in replan_locked_fn and \
         "planned_dequant_f16_figures_locked(device_id, owner," in replan_locked_fn and \
         "planned_dequant_f16_inputs_locked(device_id, owner, &inputs)" in f16_figures_fn and \
-        f16_inputs_fn.count("owners.get(device_id, owner,") == 4
+        f16_inputs_fn.count("owners.get(device_id, owner,") == 6
     results["the transaction re-plans the published model's own plan"] = \
         re.search(r"unified_cache_replan_planned_dense_scratch\(\s*ctx->device,\s*current_token\.owner,", txn) \
         is not None

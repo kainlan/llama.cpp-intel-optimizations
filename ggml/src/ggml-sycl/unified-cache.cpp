@@ -3475,6 +3475,12 @@ static bool planned_dequant_f16_inputs_locked(int                       device_i
                     &inputs->src1_bytes_per_token)) {
         return false;
     }
+    if (!owners.get(device_id, owner, planned_load_term::DEQUANT_F16_CHUNKED_WEIGHT_BYTES,
+                    &inputs->chunked.weight_bytes) ||
+        !owners.get(device_id, owner, planned_load_term::DEQUANT_F16_CHUNKED_SRC1_BYTES_PER_TOKEN,
+                    &inputs->chunked.src1_bytes_per_token)) {
+        return false;
+    }
     for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {
         zone_dequant_f16_pair & pair = inputs->pairs.pair[i];
         if (!owners.get(device_id, owner, planned_load_term_dequant_f16_pair_weight[i], &pair.weight_bytes) ||
@@ -3535,15 +3541,17 @@ bool unified_cache_set_planned_dequant_f16_scratch(int                          
     // load's pair moves to the zone it rebuilds, so a zone too small for the pair does not inflate the plan the RUNTIME
     // zone is sized for; one that can keep the zone moves to the kept plan over it (zone_onednn_pp_admission_next says
     // what a rebuild after that stores instead).
-    constexpr int           n_terms        = 3 + 2 * planned_load_term_dequant_f16_pair_count;
+    constexpr int           n_terms        = 5 + 2 * planned_load_term_dequant_f16_pair_count;
     planned_load_term_value terms[n_terms] = {
-        { planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES,         inputs.weight_bytes         },
-        { planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN, inputs.src1_bytes_per_token },
-        { planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH,             n_ubatch                    },
+        { planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES,          inputs.weight_bytes                 },
+        { planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN,  inputs.src1_bytes_per_token         },
+        { planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH,              n_ubatch                            },
+        { planned_load_term::DEQUANT_F16_CHUNKED_WEIGHT_BYTES,         inputs.chunked.weight_bytes         },
+        { planned_load_term::DEQUANT_F16_CHUNKED_SRC1_BYTES_PER_TOKEN, inputs.chunked.src1_bytes_per_token },
     };
     for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {
-        terms[3 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], inputs.pairs.pair[i].weight_bytes };
-        terms[4 + 2 * i] = { planned_load_term_dequant_f16_pair_src1[i], inputs.pairs.pair[i].src1_bytes_per_token };
+        terms[5 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], inputs.pairs.pair[i].weight_bytes };
+        terms[6 + 2 * i] = { planned_load_term_dequant_f16_pair_src1[i], inputs.pairs.pair[i].src1_bytes_per_token };
     }
     bool       planned = false;
     const bool stored  = planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) {
@@ -26946,6 +26954,19 @@ bool unified_cache_reserve_onednn_scratch(int device_id, size_t weights_size, si
     return cache->reserve_onednn_scratch(weights_size, activations_size);
 }
 
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+// A device test's stand-in for the planned oneDNN PP pair (ggml_sycl::test_set_chunked_f16_pair): a process that loads
+// no model has none planned.
+static std::atomic<size_t> g_test_chunked_f16_pair_weights{ 0 };
+static std::atomic<size_t> g_test_chunked_f16_pair_activations{ 0 };
+
+void test_set_chunked_f16_pair(size_t weights_bytes, size_t activations_bytes) {
+    // the activations half first: a reader reads the weights half first, so one that sees it sees both
+    g_test_chunked_f16_pair_activations.store(activations_bytes, std::memory_order_release);
+    g_test_chunked_f16_pair_weights.store(weights_bytes, std::memory_order_release);
+}
+#endif
+
 // The most an op's f16 pair may be for the ONEDNN zone to count it as planned, and the planned halves, read once from
 // the cache's admission (unified_cache::onednn_pp_admission): the plan its zone sizing stored when it kept or built the
 // zone (see unified_cache::onednn_zone_plan_ for a zone with none stored) over the zone's capacity, bounded by
@@ -26969,6 +26990,21 @@ bool unified_cache_get_onednn_pp_pair_bound(int      device_id,
     if (!cache || !cache->arena_active()) {
         return false;
     }
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    if (const size_t weights = g_test_chunked_f16_pair_weights.load(std::memory_order_acquire)) {
+        const size_t activations = g_test_chunked_f16_pair_activations.load(std::memory_order_acquire);
+        if (bound) {
+            *bound = weights + activations;
+        }
+        if (planned_weights) {
+            *planned_weights = weights;
+        }
+        if (planned_activations) {
+            *planned_activations = activations;
+        }
+        return true;
+    }
+#endif
     // One read: the bound and the planned halves describe the same stored plan, by the formula the dense scratch plan
     // settles on (unified_cache::onednn_pp_admission).
     const zone_onednn_pp_admission admission = cache->onednn_pp_admission();
@@ -37768,6 +37804,8 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
         // The head's copy is reserved UNCONDITIONALLY otherwise (owner decision) until llama.cpp-fkpg delivers
         // n_outputs to the planner: whether the head runs on many rows (perplexity, embeddings) or on the last row
         // only (chat, llama-bench) is not known here, and an unused plan is bounded by that one weight's f16 copy.
+        // One head is the exception (llama.cpp-wr5u): a Q4_0 head certain to be stored SOA whose copy does not fit the
+        // oneDNN PP pair runs in chunks through the pair, so its copy leaves the plan (dequant_f16_chunkable below).
         //
         // llama.cpp-gldu: a quantized type no MMQ, coalesced or unified kernel serves takes the same fields, from the
         // router's own type lists (aos_dequant_f16_plan_claims in unified-types.hpp composes them: !coalesced && !MMQ,
@@ -37816,6 +37854,11 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
                 desc.dequant_f16_if_unsupplied_src1_bytes_per_token = src1_bytes;
                 desc.pp_scratch_type_enabled =
                     onednn_pp_unified_scratch_enabled(item.type) && ggml_sycl_onednn_pp_type_admitted(item.type);
+                // llama.cpp-wr5u: the chunked f16 route reads a Q4_0 matrix stored SOA a range of rows at a time, so
+                // its copy leaves the plan where it does not fit the oneDNN PP pair. Only a weight certain to be
+                // stored SOA is marked: any other keeps its copy counted.
+                desc.dequant_f16_chunkable = item.type == GGML_TYPE_Q4_0 && is_matrix &&
+                                             ggml_sycl_q4_0_certain_soa(item.name.c_str(), item.ne[0]);
             }
         }
         // The f16 activation row the oneDNN PP scratch is asked for when it supplies this weight's op (both callers of
@@ -41319,9 +41362,10 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining);
     }
 
-    // llama.cpp-c6g7: a gather-only table (get_rows_only: token_embd, one GET_ROWS per ubatch, one row per token)
-    // costs a few KB copied per token on the host, where a decoder layer there costs its whole compute. It takes the
-    // device only if it fits what the dense layers, their KV and the context's room left.
+    // llama.cpp-c6g7, llama.cpp-76pj: a gather-only table (get_rows_only: an input layer's table, read by GET_ROWS a
+    // row a token, or one of a DFlash-2 selector's two candidate tables, a few rows a drafted token) costs a few rows
+    // copied on the host, where a decoder layer there costs its whole compute. It takes the device only if it fits
+    // what the dense layers, their KV and the context's room left; the selector tables are meant to be among them.
     for (size_t idx : gather_only_indices) {
         place_standalone(idx);
         const placement_entry & entry = plan.entries[idx];

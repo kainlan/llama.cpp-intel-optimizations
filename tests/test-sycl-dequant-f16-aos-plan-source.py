@@ -41,6 +41,13 @@ exists passes with any of them deleted. The SOA plane's lease is released by a b
 With GGML_SYCL_ONEDNN_PP_TRACE=1 the arm prints one WARN line per conversion
 ("[ONEDNN-PP-TRACE] f16-dequant-arm served"), the witness that a weight took the arm.
 
+llama.cpp-wr5u: a Q4_0 weight whose f16 copy does not fit the planned pair runs in chunks, and the plan holds no
+dense copy of it. A chunked product that ran marks the op dispatched (without that, MMQ_SOA rewrote dst from 8-bit
+activations); one that declined skips the whole-weight f16 route; and the legacy f16 arm refuses the weight before it
+draws a buffer. A tiling row leaves the plan only for the LM head and a draft model's fc, whose layout the name rule
+decides at load too: the gate pins that the model loader registers no usage for them, so a registration added there
+turns it red.
+
 Run with --self-test to prove every check fires against a mutant of the thing it requires.
 """
 import argparse
@@ -59,6 +66,7 @@ parser.add_argument("--backend", default=str(sycl / "ggml-sycl.cpp"))
 parser.add_argument("--convert", default=str(sycl / "convert.cpp"))
 parser.add_argument("--catalog", default=str(root / "docs/backend/sycl-env-vars.md"))
 parser.add_argument("--selection", default=str(sycl / "kernel-selection.hpp"))
+parser.add_argument("--loader", default=str(root / "src/llama-model-loader.cpp"))
 parser.add_argument("--self-test", action="store_true")
 args = parser.parse_args()
 
@@ -85,6 +93,37 @@ SPLIT = "the router helper refuses a weight in a row-split or a tensor-parallel 
 NODE_REQUIRED = "the selector's node parameter has no default, so a call that forgets it does not compile"
 TYPE_FIRST = ("the router helper asks the type list first, so a type the list does not name pays for no name "
               "scan")
+CHUNKED_DONE = "a chunked f16 product that ran is dispatched: the op returns before another kernel writes dst"
+CHUNKED_DONE_EXPR = "bool used_onednn_fp16 = chunked == ggml_sycl_chunked_f16::DONE;"
+CHUNKED_DECLINED = "the whole-weight f16 route runs only for a weight that is not chunked"
+CHUNKED_ROUTE_A = "if (chunked == ggml_sycl_chunked_f16::NOT_CHUNKED && onednn_pp_candidate) {"
+CHUNKED_LEGACY = "the legacy f16 arm refuses a chunked weight before it draws a buffer"
+CHUNKED_THROW = ('throw ggml_sycl_fallback_error("mul_mat\'s f16 arm has no planned dense copy of a chunked Q4_0 '
+                 'weight");')
+UNREGISTERED = "the model loader registers no usage for the LM head or a draft model's fc"
+USAGE_SIG = "auto usage_from_tensor = [](llm_tensor t) -> ggml_backend_sycl_tensor_usage {"
+CERTAIN_SOA_FACTS = "the certain-SOA adapter fills every fact from the name, the row, the override and the policy"
+CERTAIN_SOA_SIG = "bool ggml_sycl_q4_0_certain_soa(const char * name, int64_t ne0) {"
+# the whole body: a fact set to a constant, or set again further down, changes which weights keep their planned copy
+CERTAIN_SOA_BODY = """{
+    const tensor_usage usage = infer_tensor_usage(name);
+    layout_mode override_layout = GGML_LAYOUT_AOS;
+    const bool overridden = ggml_sycl_layout_override_active(override_layout);
+    const layout_mode policy = layout_policy::get_with_override(GGML_TYPE_Q4_0, usage, -1);
+    ggml_sycl::zone_q4_0_certain_soa_facts facts;
+    facts.name = name;
+    facts.row_elements = ne0;
+    facts.tile_elements = int64_t{ QK4_0 } * MMVQ_COALESCED_TILE_BLOCKS;
+    facts.reorder_allowed = ggml_sycl_reorder_allowed_for_type(GGML_TYPE_Q4_0);
+    facts.override_other = overridden && override_layout != GGML_LAYOUT_SOA;
+    facts.output_head = usage == tensor_usage::OUTPUT_WEIGHT;
+    facts.policy_soa = policy == GGML_LAYOUT_SOA;
+    facts.policy_coalesced = policy == GGML_LAYOUT_COALESCED;
+    return ggml_sycl::zone_q4_0_certain_soa(facts);
+}"""
+OUTPUT_UNKNOWN = "case LLM_TENSOR_OUTPUT: return GGML_SYCL_TENSOR_USAGE_UNKNOWN;"
+DEFAULT_UNKNOWN = "default: return GGML_SYCL_TENSOR_USAGE_UNKNOWN;"
+UNKNOWN_STORES_NOTHING = "if (mapped == tensor_usage::UNKNOWN) { return true; }"
 ADMISSION = ("the router helper admits through the planner's one admission function and takes the batch from the one "
              "PP admission, once each, and compares no batch itself")
 # The loaded-layout helper's refusals, each with the conversion it must precede: a refusal deleted or moved past its
@@ -375,6 +414,21 @@ def check(srcs):
         and nows("bool ggml_sycl_onednn_pp_mmq_types_admitted(ggml_type type);") in nows(common_code))
     results["GGML_SYCL_ONEDNN_PP_MMQ_TYPES has a catalog row"] = (
         re.search(r"^\| `GGML_SYCL_ONEDNN_PP_MMQ_TYPES=0` \| ON \|", srcs["catalog"], re.M) is not None)
+    results[CHUNKED_DONE] = (
+        nows(CHUNKED_DONE_EXPR + " if (used_onednn_fp16) { unified_dispatched = true; }") in nows(backend_code)
+        and nows('if (unified_dispatched) { trace_decision("dispatched-unified", decision); return; }')
+        in nows(backend_code))
+    results[CHUNKED_DECLINED] = nows(CHUNKED_ROUTE_A) in nows(backend_code)
+    refuses_at = op_body.find(
+        nows("if (ggml_sycl_q4_0_chunked_f16_weight(src0, ctx.device).rows_per_chunk != 0) { "
+             "throw ggml_sycl_fallback_error("))
+    results[CHUNKED_LEGACY] = 0 <= refuses_at < op_body.find(nows("sycl::half * src0_pp_scratch = nullptr;"))
+    usage_fn = nows(function_body(strip_comments(srcs["loader"]), USAGE_SIG))
+    results[UNREGISTERED] = (
+        nows(OUTPUT_UNKNOWN) in usage_fn and nows(DEFAULT_UNKNOWN) in usage_fn and "LLM_TENSOR_FC:" not in usage_fn
+        and "LLM_TENSOR_CLS_OUT:" not in usage_fn and nows(UNKNOWN_STORES_NOTHING) in nows(backend_code))
+    results[CERTAIN_SOA_FACTS] = (
+        nows(function_body(backend_code, CERTAIN_SOA_SIG)) == nows(CERTAIN_SOA_BODY))
     return results
 
 
@@ -400,6 +454,7 @@ sources = {
     "convert": Path(args.convert).read_text(),
     "catalog": Path(args.catalog).read_text(),
     "selection": Path(args.selection).read_text(),
+    "loader": Path(args.loader).read_text(),
 }
 results = check(sources)
 
@@ -517,12 +572,15 @@ if args.self_test:
              "ggml_get_to_fp16_sycl_for_layout(src0->type, layout) == nullptr) {")], None),
         ("the router helper refuses an op that asks for F32 accumulation, and a call without the op", "backend",
          "if (!dst || dst->op_params[0] != GGML_PREC_UNDEFINED) {", "if (!dst) {"),
+        # The `return false` pins the helper's copy of the term: the chunked f16 plan asks it too (llama.cpp-wr5u).
         (SPLIT, "backend",
-         "(ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_tp(src0->buffer))",
-         "ggml_backend_buffer_is_sycl_tp(src0->buffer)"),
+         "(ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_tp(src0->buffer))) "
+         "{ return false; }",
+         "ggml_backend_buffer_is_sycl_tp(src0->buffer)) { return false; }"),
         (SPLIT, "backend",
-         "(ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_tp(src0->buffer))",
-         "ggml_backend_buffer_is_sycl_split(src0->buffer)"),
+         "(ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_tp(src0->buffer))) "
+         "{ return false; }",
+         "ggml_backend_buffer_is_sycl_split(src0->buffer)) { return false; }"),
         ("the router helper exists only in a build with the f16 dequant arm", "backend",
          "#if GGML_SYCL_DEQUANT_F16_ARM if (!src0 || !src1 ||", "if (!src0 || !src1 ||"),
         (WALK_MMQ, "backend",
@@ -609,6 +667,21 @@ if args.self_test:
          "return ggml_sycl_onednn_pp_mmq_types_enabled();"),
         ("GGML_SYCL_ONEDNN_PP_MMQ_TYPES has a catalog row", "catalog",
          "| `GGML_SYCL_ONEDNN_PP_MMQ_TYPES=0` |", "| `GGML_SYCL_ONEDNN_PP_MMQ_TYPES_RENAMED=0` |"),
+        (CHUNKED_DONE, "backend",
+         CHUNKED_DONE_EXPR + " if (used_onednn_fp16) { unified_dispatched = true; }", CHUNKED_DONE_EXPR),
+        (CHUNKED_DECLINED, "backend", CHUNKED_ROUTE_A, "if (onednn_pp_candidate) {"),
+        (CHUNKED_LEGACY, "backend", CHUNKED_THROW, ""),
+        (UNREGISTERED, "loader", OUTPUT_UNKNOWN, "case LLM_TENSOR_OUTPUT: return GGML_SYCL_TENSOR_USAGE_FFN_WEIGHT;"),
+        (UNREGISTERED, "loader", DEFAULT_UNKNOWN, "default: return GGML_SYCL_TENSOR_USAGE_FFN_WEIGHT;"),
+        (UNREGISTERED, "loader", "case LLM_TENSOR_FFN_GATE:", "case LLM_TENSOR_FC: case LLM_TENSOR_FFN_GATE:"),
+        (UNREGISTERED, "backend", UNKNOWN_STORES_NOTHING, "if (mapped == tensor_usage::UNKNOWN) {}"),
+        (UNREGISTERED, "loader", "case LLM_TENSOR_FFN_GATE:", "case LLM_TENSOR_CLS_OUT: case LLM_TENSOR_FFN_GATE:"),
+        (CERTAIN_SOA_FACTS, "backend", "facts.output_head = usage == tensor_usage::OUTPUT_WEIGHT;",
+         "facts.output_head = true;"),
+        (CERTAIN_SOA_FACTS, "backend", "facts.override_other = overridden && override_layout != GGML_LAYOUT_SOA;",
+         "facts.override_other = false;"),
+        (CERTAIN_SOA_FACTS, "backend", "return ggml_sycl::zone_q4_0_certain_soa(facts);",
+         "facts.output_head = true; return ggml_sycl::zone_q4_0_certain_soa(facts);"),
     ]
     covered = {name for name, *_ in mutants}
     dead = [name for name in results if name not in covered]

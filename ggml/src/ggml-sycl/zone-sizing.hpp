@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -124,6 +125,10 @@ struct zone_tensor_desc {
     // multiplied as it is placed, so there is no weight figure. Supplied by the adapter for a BF16 matrix that is not
     // an expert stack, when the oneDNN PP admission serves BF16 (the route's own gate). Zero means "not such a weight".
     size_t bf16_onednn_src1_bytes_per_token = 0;
+
+    // llama.cpp-wr5u: a dense Q4_0 matrix that is stored SOA, so the chunked f16 route can read it a range of output
+    // rows at a time (zone_onednn_pp_chunk_plan). Supplied by the adapter beside the if_unsupplied figures.
+    bool dequant_f16_chunkable = false;
 };
 
 // One pair the oneDNN PP scratch is planned to supply, as the dense f16 dequant plan keeps it: an activation row's
@@ -192,6 +197,12 @@ struct path_scoped_maxima {
     // bound, where its weights draw the dequant buffers after all. So each counts only at a micro-batch where its pair
     // is not supplied (zone_dequant_f16_planned_at), never at the planning micro-batch itself.
     zone_dequant_f16_pairs dequant_f16_pairs;
+
+    // llama.cpp-wr5u: the heaviest marked weight that can run in chunks (zone_tensor_desc::dequant_f16_chunkable) and
+    // that the oneDNN PP pair was not sized for, with its activation row. It counts at every micro-batch unless the
+    // chunked route takes it on the device (zone_onednn_pp_chunk_plan). Every other such weight counts in the two
+    // maxima above, as a weight with no chunked route does.
+    zone_dequant_f16_pair dequant_f16_chunked;
 
     // Widest f16 activation row (bytes per token) the oneDNN PP scratch is asked for: the maximum of the adapter's
     // marks (zone_tensor_desc::onednn_pp_src1_bytes_per_token) over the oneDNN reorder eligible set onednn_reorder is
@@ -583,6 +594,33 @@ inline bool zone_q4_0_mmvq_takes_rows(const zone_q4_0_mmvq_rows_facts & facts) {
            facts.whole_weight && facts.f32_operands && facts.dense_mul_mat;
 }
 
+// The facts about a dense Q4_0 matrix that decide, before there is a tensor, whether it is certain to be stored SOA
+// (ggml_sycl_q4_0_certain_soa fills them in).
+struct zone_q4_0_certain_soa_facts {
+    const char * name             = nullptr;
+    int64_t      row_elements     = 0;      // ne[0]
+    int64_t      tile_elements    = 0;      // a row of a whole number of these tiles, so a COALESCED answer is kept
+    bool         reorder_allowed  = false;
+    bool         override_other   = false;  // a layout override asks for a layout other than SOA
+    bool         output_head      = false;  // the name rule calls it the output weight
+    bool         policy_soa       = false;  // the layout policy's answer for the name rule's usage
+    bool         policy_coalesced = false;
+};
+
+// A row that does not tile is stored SOA whether the load asks for SOA or COALESCED. A row that tiles is certain only
+// where the load asks by the name rule, as the planner does. The loader registers no usage for the LM head
+// (LLM_TENSOR_OUTPUT) or a draft model's fc (LLM_TENSOR_FC; llama-model-loader.cpp, usage_from_tensor), so the rule
+// decides there. Any other name may be registered FFN or attention, which is stored COALESCED, though the rule does not
+// know it (ffn_*_shexp is one).
+inline bool zone_q4_0_certain_soa(const zone_q4_0_certain_soa_facts & facts) {
+    if (!facts.reorder_allowed || facts.override_other || (!facts.policy_soa && !facts.policy_coalesced)) {
+        return false;
+    }
+    const bool tiles        = facts.tile_elements > 0 && facts.row_elements % facts.tile_elements == 0;
+    const bool unregistered = facts.output_head || (facts.name != nullptr && std::strcmp(facts.name, "fc.weight") == 0);
+    return !tiles || (unregistered && facts.policy_soa);
+}
+
 // The four figures the oneDNN PP scratch's verdict on one device is computed from (zone_onednn_pp_scratch_supplies):
 // whether the device has an arena, the pair bound, and the planned pair's two halves, as
 // unified_cache_get_onednn_pp_pair_bound reads them from the zone the arena was built with. The planner reads them
@@ -603,7 +641,27 @@ struct zone_dequant_f16_inputs {
     size_t                 weight_bytes         = 0;
     size_t                 src1_bytes_per_token = 0;
     zone_dequant_f16_pairs pairs;
+    zone_dequant_f16_pair  chunked;  // path_scoped_maxima::dequant_f16_chunked
 };
+
+// llama.cpp-wr5u: a dense weight whose f16 copy does not fit the oneDNN PP pair planned for the device runs in chunks
+// of its output rows, each chunk through that pair. Dispatch, the legacy f16 arm, the graph-entry walk and the f16
+// plan all ask zone_onednn_pp_chunk_plan, so none of them reserves a copy another does not draw.
+struct zone_onednn_pp_chunks {
+    int64_t rows_per_chunk = 0;  // output rows (ne[1] of the weight) of one chunk; 0: not run in chunks
+    int64_t act_rows       = 0;  // activation rows of one GEMM
+};
+
+// A chunk's height is a multiple of this where the planned weights half holds that many rows, so the chunk's offset
+// into the destination is 64-byte aligned.
+constexpr int64_t k_zone_onednn_pp_chunk_row_align = 16;
+
+// How the f16 product of an `n_rows` x `k` weight runs through the pair planned for the device. Not in chunks
+// (rows_per_chunk 0) with no arena, or when the whole weight and one activation row pass the scratch's verdict
+// (zone_onednn_pp_scratch_planned): that product keeps the route it had. Otherwise the chunks are even, as few as the
+// planned weights half allows, and the activations half caps the rows of one GEMM, so neither half of the held pair
+// ever grows. Also 0 when a planned half cannot hold one row, or the chunk's pair is itself refused. Pure.
+zone_onednn_pp_chunks zone_onednn_pp_chunk_plan(const zone_onednn_pp_admission & admission, int64_t n_rows, int64_t k);
 
 // Whether the oneDNN PP scratch refuses, at `n_ubatch`, one pair the plan keeps (zone_dequant_f16_pairs): its weight
 // and `n_ubatch` rows of its activation row, asked of the runtime's own verdict (zone_onednn_pp_scratch_supplies, as a
@@ -617,8 +675,9 @@ bool zone_dequant_f16_pair_unsupplied(const zone_onednn_pp_admission & admission
 
 // The dense f16 dequant plan's weight copy and activation row at `n_ubatch`: the inputs that count at every
 // micro-batch, each raised to the weight and the row of every pair the scratch refuses at `n_ubatch`
-// (zone_dequant_f16_pair_unsupplied), and to no other pair's. The result feeds zone_dequant_f16_plan_bytes at the same
-// `n_ubatch`. A null out is ignored. Pure.
+// (zone_dequant_f16_pair_unsupplied), and to no other pair's, and to the chunkable weight's unless the chunked route
+// takes it (zone_onednn_pp_chunk_plan). The result feeds zone_dequant_f16_plan_bytes at the same `n_ubatch`. A null out
+// is ignored. Pure.
 void zone_dequant_f16_planned_at(const zone_dequant_f16_inputs &  inputs,
                                  const zone_onednn_pp_admission & admission,
                                  uint32_t                         n_ubatch,

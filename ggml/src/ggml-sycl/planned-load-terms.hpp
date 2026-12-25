@@ -66,6 +66,9 @@ enum class planned_load_term {
     DEQUANT_F16_PAIR_2_SRC1_BYTES_PER_TOKEN,
     DEQUANT_F16_PAIR_3_WEIGHT_BYTES,
     DEQUANT_F16_PAIR_3_SRC1_BYTES_PER_TOKEN,
+    // and the weight that counts unless the chunked route takes it (zone_dequant_f16_inputs::chunked).
+    DEQUANT_F16_CHUNKED_WEIGHT_BYTES,
+    DEQUANT_F16_CHUNKED_SRC1_BYTES_PER_TOKEN,
     DENSE_SCRATCH_N_UBATCH,       // the n_ubatch both dense scratch plans are sized at: the owner's planned n_ubatch
     DENSE_SCRATCH_LOAD_N_UBATCH,  // the n_ubatch the load planned at: the plan's with no live context
     MMQ_SRC1_REJECTED,            // 1: the Q8_1 src1 figure overflowed its sizing

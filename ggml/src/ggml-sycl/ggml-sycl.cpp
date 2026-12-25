@@ -16406,13 +16406,14 @@ static ggml_sycl_dense_scratch_planned ggml_sycl_plan_load_dense_scratch(int    
                                                                          const ggml_sycl::path_scoped_maxima & maxima,
                                                                          uint32_t n_ubatch) {
     ggml_sycl_dense_scratch_planned planned;
-    const bool                      f16_drawable = ggml_sycl_dequant_f16_scratch_drawable();
     planned.mmq_src1 =
         ggml_sycl::unified_cache_set_planned_mmq_src1_scratch(device, owner, maxima.mmq_src1_bytes_per_token, n_ubatch);
+    const bool                         f16_drawable = ggml_sycl_dequant_f16_scratch_drawable();
     ggml_sycl::zone_dequant_f16_inputs f16;
     if (f16_drawable) {
         f16.weight_bytes = maxima.dequant_f16_weight_bytes;
         f16.pairs        = maxima.dequant_f16_pairs;
+        f16.chunked      = maxima.dequant_f16_chunked;
     }
     f16.src1_bytes_per_token = ggml_sycl::zone_dense_src1_planned_bytes_per_token(
         f16_drawable, maxima.dequant_f16_src1_bytes_per_token, ggml_sycl_bf16_onednn_scratch_drawable(),
@@ -16919,14 +16920,17 @@ static void populate_inventory_globals(ggml_backend_sycl_context * ctx, const gg
                       dense_planned.mmq_src1 ? "" : unplanned);
         GGML_LOG_INFO(
             "[SYCL-PLAN] dense f16 dequant scratch: %.1f MB (weights %.1f MB + %zu B/token x n_ubatch=%u, RUNTIME "
-            "zone; the src1 row is the wider of the f16 arm's %zu and the BF16 oneDNN route's %zu B/token)%s\n",
+            "zone; the src1 row is the wider of the f16 arm's %zu and the BF16 oneDNN route's %zu B/token; a "
+            "%.1f MB weight that can run in chunks counts only where it does not)%s\n",
             ggml_sycl::unified_cache_get_planned_dequant_f16_scratch_bytes(ctx->device) / (1024.0 * 1024.0),
             inventory_maxima.dequant_f16_weight_bytes / (1024.0 * 1024.0),
             ggml_sycl::zone_dense_src1_planned_bytes_per_token(
                 ggml_sycl_dequant_f16_scratch_drawable(), inventory_maxima.dequant_f16_src1_bytes_per_token,
                 ggml_sycl_bf16_onednn_scratch_drawable(), inventory_maxima.bf16_onednn_src1_bytes_per_token),
             dense_n_ubatch, inventory_maxima.dequant_f16_src1_bytes_per_token,
-            inventory_maxima.bf16_onednn_src1_bytes_per_token, dense_planned.dequant_f16 ? "" : unplanned);
+            inventory_maxima.bf16_onednn_src1_bytes_per_token,
+            inventory_maxima.dequant_f16_chunked.weight_bytes / (1024.0 * 1024.0),
+            dense_planned.dequant_f16 ? "" : unplanned);
     }
     const ggml_sycl_inventory_planner_inputs published =
         ggml_sycl_inventory_publish_planner_inputs(ctx->device, inventory);
@@ -64433,6 +64437,8 @@ static void ggml_sycl_dequant_f16_from_loaded_layout(ggml_backend_sycl_context &
 }
 #endif  // GGML_SYCL_DNNL
 
+static ggml_sycl::zone_onednn_pp_chunks ggml_sycl_q4_0_chunked_f16_weight(const ggml_tensor * src0, int device);
+
 inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                                       const ggml_tensor *         src0,
                                       const ggml_tensor *         src1,
@@ -64489,6 +64495,11 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
     };
     if ((src0->type == GGML_TYPE_F16 || ggml_is_quantized(src0->type)) && use_fp16 && ggml_is_contiguous(src0) &&
         row_diff == src0->ne[1] && dst->op_params[0] == GGML_PREC_UNDEFINED) {
+        // llama.cpp-wr5u: the plan holds no dense copy of a chunked weight, so this arm draws none. The router sends
+        // such a weight to the unified arm or to MMQ_SOA; only the generic fallback, after those declined, gets here.
+        if (ggml_sycl_q4_0_chunked_f16_weight(src0, ctx.device).rows_per_chunk != 0) {
+            throw ggml_sycl_fallback_error("mul_mat's f16 arm has no planned dense copy of a chunked Q4_0 weight");
+        }
         sycl::half * src0_pp_scratch = nullptr;
         sycl::half * src1_pp_scratch = nullptr;
 #if GGML_SYCL_DNNL
@@ -82175,6 +82186,28 @@ static bool ggml_sycl_q8_0_onednn_soa_serves(const ggml_tensor * dst) {
 #endif
 }
 
+// Non-static and declared in common.hpp because the planner cannot see this TU's env gates. Whether a dense Q4_0 weight
+// is certain to be stored SOA, asked before there is a tensor to ask ggml_sycl_dense_stored_layout about. The facts of
+// the name and row are filled in here and zone_q4_0_certain_soa (zone-sizing.hpp) decides. A false answer is the safe
+// one: the weight's f16 copy stays in the plan.
+bool ggml_sycl_q4_0_certain_soa(const char * name, int64_t ne0) {
+    const tensor_usage usage           = infer_tensor_usage(name);
+    layout_mode        override_layout = GGML_LAYOUT_AOS;
+    const bool         overridden      = ggml_sycl_layout_override_active(override_layout);
+    const layout_mode  policy          = layout_policy::get_with_override(GGML_TYPE_Q4_0, usage, -1);
+
+    ggml_sycl::zone_q4_0_certain_soa_facts facts;
+    facts.name             = name;
+    facts.row_elements     = ne0;
+    facts.tile_elements    = int64_t{ QK4_0 } * MMVQ_COALESCED_TILE_BLOCKS;
+    facts.reorder_allowed  = ggml_sycl_reorder_allowed_for_type(GGML_TYPE_Q4_0);
+    facts.override_other   = overridden && override_layout != GGML_LAYOUT_SOA;
+    facts.output_head      = usage == tensor_usage::OUTPUT_WEIGHT;
+    facts.policy_soa       = policy == GGML_LAYOUT_SOA;
+    facts.policy_coalesced = policy == GGML_LAYOUT_COALESCED;
+    return ggml_sycl::zone_q4_0_certain_soa(facts);
+}
+
 // Non-static and declared in common.hpp because the planner cannot see this TU's env gates.
 const char * ggml_sycl_q8_0_woq_decline(const char * name, const int64_t * ne, bool layout_soa) {
     const auto                     role = ggml_sycl::expert_tensor_role_from_tensor_name(name);
@@ -82280,11 +82313,27 @@ static int64_t ggml_sycl_q4_0_mmvq_max_rows() {
     return rows;
 }
 
+// The layout a dense weight is in. A weight that is not on the device yet (planning, supports_op) is read as the layout
+// it will be stored in. An override names the layout asked for; the weight is stored in what the layout rules make of
+// it.
+static layout_mode ggml_sycl_dense_weight_layout(const ggml_tensor * src0,
+                                                 int                 device,
+                                                 const layout_mode * override_layout) {
+    layout_mode env_override = GGML_LAYOUT_AOS;
+    if (!override_layout && ggml_sycl_layout_override_active(env_override)) {
+        override_layout = &env_override;
+    }
+    const auto loaded = ggml_sycl_resolve(src0, device);
+    return loaded && loaded.on_device ? loaded.layout :
+           override_layout            ? ggml_sycl_adjust_layout_for_tensor(src0, *override_layout, device) :
+                                        ggml_sycl_dense_stored_layout(src0, device);
+}
+
 // llama.cpp-612r: whether this product of few rows runs on MMVQ_SOA ahead of the unified arm. The rule is
-// zone_q4_0_mmvq_takes_rows, and the layout it reads is the one the weight is in. A weight that is not on the device
-// yet (planning, supports_op) is read as the layout it will be stored in. GGML_SYCL_FORCE_KERNEL and
-// GGML_SYCL_FORCE_MMQ win over the rule, and the dispatch tuning file does not. The router, the two walks that count
-// the Q8_1 src1 buffer and the RMSNorm fusion ask this one function, so they agree on which rows it takes.
+// zone_q4_0_mmvq_takes_rows, and the layout it reads is the one the weight is in (ggml_sycl_dense_weight_layout).
+// GGML_SYCL_FORCE_KERNEL and GGML_SYCL_FORCE_MMQ win over the rule, and the dispatch tuning file does not. The router,
+// the two walks that count the Q8_1 src1 buffer and the RMSNorm fusion ask this one function, so they agree on which
+// rows it takes.
 static bool ggml_sycl_q4_0_mmvq_takes_rows(const ggml_tensor * src0,
                                            const ggml_tensor * src1,
                                            const ggml_tensor * dst,
@@ -82306,18 +82355,197 @@ static bool ggml_sycl_q4_0_mmvq_takes_rows(const ggml_tensor * src0,
                                            !ggml_backend_buffer_is_sycl_tp(src0->buffer));
     facts.f32_operands  = src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
     facts.dense_mul_mat = dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;
-
-    layout_mode env_override = GGML_LAYOUT_AOS;
-    if (!override_layout && ggml_sycl_layout_override_active(env_override)) {
-        override_layout = &env_override;
-    }
-    // An override names the layout asked for. The weight is stored in what the layout rules make of it.
-    const auto        loaded = ggml_sycl_resolve(src0, device);
-    const layout_mode stored = loaded && loaded.on_device ? loaded.layout :
-                               override_layout ? ggml_sycl_adjust_layout_for_tensor(src0, *override_layout, device) :
-                                                 ggml_sycl_dense_stored_layout(src0, device);
-    facts.stored_soa         = stored == GGML_LAYOUT_SOA;
+    facts.stored_soa    = ggml_sycl_dense_weight_layout(src0, device, override_layout) == GGML_LAYOUT_SOA;
     return ggml_sycl::zone_q4_0_mmvq_takes_rows(facts);
+}
+
+#if GGML_SYCL_DEQUANT_F16_ARM
+#    if defined(GGML_SYCL_PRIVATE_TESTING)
+// The chunk a device test makes the route decline at (ggml_sycl::test_set_chunked_f16_decline_at_chunk); -1: none.
+static std::atomic<int64_t> g_test_chunked_f16_decline_at_chunk{ -1 };
+
+namespace ggml_sycl {
+void test_set_chunked_f16_decline_at_chunk(int64_t chunk) {
+    g_test_chunked_f16_decline_at_chunk.store(chunk, std::memory_order_release);
+}
+}  // namespace ggml_sycl
+#    endif
+#endif  // GGML_SYCL_DEQUANT_F16_ARM
+
+// llama.cpp-wr5u: whether the load's f16 plan left this weight's dense copy out, so that no arm may draw it: a dense
+// Q4_0 matrix in SOA that the planned oneDNN PP pair holds only in chunks of output rows. rows_per_chunk 0: the
+// weight's copy is as planned. The size rule is zone_onednn_pp_chunk_plan, which the f16 plan asks too. The question is
+// about the weight alone; why one product of it cannot run in chunks is ggml_sycl_q4_0_chunked_f16_refusal's answer.
+static ggml_sycl::zone_onednn_pp_chunks ggml_sycl_q4_0_chunked_f16_weight(const ggml_tensor * src0, int device) {
+    const ggml_sycl::zone_onednn_pp_chunks none;
+#if GGML_SYCL_DEQUANT_F16_ARM
+    if (!src0 || src0->type != GGML_TYPE_Q4_0 || src0->ne[2] != 1 || src0->ne[3] != 1 || !ggml_is_contiguous(src0)) {
+        return none;
+    }
+    ggml_sycl::zone_onednn_pp_admission admission;
+    admission.arena_active = ggml_sycl::unified_cache_get_onednn_pp_pair_bound(
+        device, &admission.pair_bound_bytes, &admission.planned_weights_bytes, &admission.planned_activations_bytes);
+    const ggml_sycl::zone_onednn_pp_chunks plan =
+        ggml_sycl::zone_onednn_pp_chunk_plan(admission, src0->ne[1], src0->ne[0]);
+    // A weight that fits the pair stops here, before any question with a trace of its own.
+    if (plan.rows_per_chunk == 0 || !ggml_sycl::onednn_pp_unified_scratch_enabled(src0->type) ||
+        !ggml_sycl_onednn_pp_type_admitted(src0->type) ||
+        ggml_sycl_dense_weight_layout(src0, device, nullptr) != GGML_LAYOUT_SOA) {
+        return none;
+    }
+    return plan;
+#else
+    (void) src0, (void) device;
+    return none;
+#endif
+}
+
+// What became of a product asked to run in chunks.
+enum class ggml_sycl_chunked_f16 {
+    NOT_CHUNKED,  // the weight's dense copy is as planned: the caller takes its own path
+    DONE,         // the product is in dst
+    DECLINED,  // no dense copy of the weight is planned: the caller computes all of dst with a kernel that needs none
+};
+
+#if GGML_SYCL_DEQUANT_F16_ARM
+// Why this product of a chunked weight cannot run in chunks; null when it can. An empty reason is a product another
+// kernel takes by rule, which is nothing to warn about.
+static const char * ggml_sycl_q4_0_chunked_f16_refusal(const ggml_tensor * src0,
+                                                       const ggml_tensor * src1,
+                                                       const ggml_tensor * dst,
+                                                       int                 device) {
+    if (!src1 || !dst || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || dst->op != GGML_OP_MUL_MAT ||
+        dst->src[0] != src0 || dst->src[1] != src1) {
+        return "not a MUL_MAT of F32 activations into F32";
+    }
+    if (src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return "the activations are not one matrix";
+    }
+    if (src1->ne[1] < 2) {
+        return "";
+    }
+    if (src0->ne[0] != src1->ne[0] || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return "an operand is not contiguous";
+    }
+    if (src0->buffer &&
+        (ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_tp(src0->buffer))) {
+        return "a split or tensor-parallel weight";
+    }
+    if (ggml_sycl_q4_0_mmvq_takes_rows(src0, src1, dst, device)) {
+        return "";
+    }
+    if (!ggml_sycl_onednn_pp_candidate(src0, src1, dst, device, ggml_sycl::onednn_pp_route::CHUNKED_F16)) {
+        return "the oneDNN PP admission refuses the op";
+    }
+    return nullptr;
+}
+#endif  // GGML_SYCL_DEQUANT_F16_ARM
+
+// Runs a chunked weight's product: each chunk of weight rows is dequantized to f16 once, and multiplied against the
+// activations `act_rows` at a time into its own columns of the destination. `src1_rows` and `dst_rows` are the first
+// of `M` rows. A decline may leave some columns written: the caller's kernel writes all of dst. A build without the f16
+// dequant arm has no chunked route.
+static ggml_sycl_chunked_f16 ggml_sycl_mul_mat_q4_0_chunked_f16(ggml_backend_sycl_context & ctx,
+                                                                const ggml_tensor *         src0,
+                                                                const ggml_tensor *         src1,
+                                                                const ggml_tensor *         dst,
+                                                                int64_t                     M,
+                                                                const float *               src1_rows,
+                                                                float *                     dst_rows,
+                                                                const queue_ptr &           stream) {
+#if GGML_SYCL_DEQUANT_F16_ARM
+    const ggml_sycl::zone_onednn_pp_chunks plan = ggml_sycl_q4_0_chunked_f16_weight(src0, ctx.device);
+    if (plan.rows_per_chunk == 0) {
+        return ggml_sycl_chunked_f16::NOT_CHUNKED;
+    }
+    // One warning a process: a product that declines does so at every step.
+    const auto declined = [&](const char * reason) {
+        static std::atomic<bool> warned{ false };
+        if (reason[0] != '\0' && !warned.exchange(true, std::memory_order_relaxed)) {
+            GGML_LOG_WARN(
+                "[SYCL] mul_mat %s: the chunked f16 product of %s declined (%s); a kernel that needs no "
+                "dense copy computes it\n",
+                dst ? dst->name : "?", src0->name, reason);
+        }
+        return ggml_sycl_chunked_f16::DECLINED;
+    };
+    if (const char * refusal = ggml_sycl_q4_0_chunked_f16_refusal(src0, src1, dst, ctx.device)) {
+        return declined(refusal);
+    }
+    const ggml_sycl::resolved_ptr loaded      = ggml_sycl_resolve(src0, ctx.device);
+    const to_fp16_sycl_t          f32_to_fp16 = ggml_get_to_fp16_sycl_for_layout(GGML_TYPE_F32, GGML_LAYOUT_AOS);
+    if (M <= 0 || !src1_rows || !dst_rows || !loaded || !loaded.on_device || loaded.layout != GGML_LAYOUT_SOA ||
+        !f32_to_fp16) {
+        return declined("an operand is not on the device as the route reads it");
+    }
+    const int64_t K        = src0->ne[0];
+    const int64_t N        = src0->ne[1];
+    const int64_t act_rows = std::min(plan.act_rows, M);
+
+    onednn_pp_scratch_guard scratch_guard;
+    sycl::half *            weights     = nullptr;
+    sycl::half *            activations = nullptr;
+    if (!acquire_onednn_pp_scratch(
+            ctx.device, src0->type, static_cast<size_t>(plan.rows_per_chunk) * K * sizeof(sycl::half),
+            static_cast<size_t>(act_rows) * K * sizeof(sycl::half), &weights, &activations, scratch_guard)) {
+        return declined("the oneDNN PP scratch refused the pair");
+    }
+    if (ggml_sycl_mul_mat_route_trace_enabled()) {
+        static std::atomic<int> chunked_trace_count{ 0 };
+        if (chunked_trace_count.fetch_add(1, std::memory_order_relaxed) < ggml_sycl_mul_mat_route_trace_limit()) {
+            fprintf(stderr,
+                    "[MUL-MAT-ROUTE] chunked-f16 src0=%s M=%lld K=%lld N=%lld chunks=%lld rows_per_chunk=%lld "
+                    "act_rows=%lld layout=soa\n",
+                    src0->name, (long long) M, (long long) K, (long long) N,
+                    (long long) ((N + plan.rows_per_chunk - 1) / plan.rows_per_chunk), (long long) plan.rows_per_chunk,
+                    (long long) act_rows);
+        }
+    }
+
+    // The plane holds the nibbles of every row (16 bytes a block of QK4_0), then every block's scale.
+    const int64_t   blocks_per_row = K / QK4_0;
+    const uint8_t * nibbles        = static_cast<const uint8_t *>(loaded.ptr);
+    const uint8_t * scales         = nibbles + N * blocks_per_row * (QK4_0 / 2);
+    // Activations of one group serve every chunk, so they are converted once.
+    const bool      act_once       = M <= act_rows;
+    if (act_once) {
+        f32_to_fp16(src1_rows, activations, M * K, stream);
+    }
+    for (int64_t n0 = 0; n0 < N; n0 += plan.rows_per_chunk) {
+        const int64_t n_rows = std::min(plan.rows_per_chunk, N - n0);
+#    if defined(GGML_SYCL_PRIVATE_TESTING)
+        if (g_test_chunked_f16_decline_at_chunk.load(std::memory_order_acquire) == n0 / plan.rows_per_chunk) {
+            return declined("forced by a test");
+        }
+#    endif
+        dequantize_rows_q4_0_soa_to_fp16(nibbles + n0 * blocks_per_row * (QK4_0 / 2),
+                                         scales + n0 * blocks_per_row * sizeof(sycl::half), weights, n_rows * K,
+                                         stream);
+        for (int64_t m0 = 0; m0 < M; m0 += act_rows) {
+            const int64_t m_rows = std::min(act_rows, M - m0);
+            if (!act_once) {
+                f32_to_fp16(src1_rows + m0 * K, activations, m_rows * K, stream);
+            }
+            try {
+                // C[m][n] is at n + m * N: the chunk's columns of the group's rows.
+                if (!DnnlGemmWrapper::row_gemm(
+                        ctx, static_cast<int>(n_rows), static_cast<int>(m_rows), static_cast<int>(K), weights,
+                        DnnlGemmWrapper::to_dt<sycl::half>(), activations, DnnlGemmWrapper::to_dt<sycl::half>(),
+                        dst_rows + m0 * N + n0, DnnlGemmWrapper::to_dt<float>(), stream, static_cast<int>(N))) {
+                    return declined("oneDNN declined the GEMM");
+                }
+            } catch (const ggml_sycl_fallback_error &) {
+                throw;
+            } catch (const std::exception & e) {
+                return declined(e.what());
+            }
+        }
+    }
+    return ggml_sycl_chunked_f16::DONE;
+#else
+    (void) ctx, (void) src0, (void) src1, (void) dst, (void) M, (void) src1_rows, (void) dst_rows, (void) stream;
+    return ggml_sycl_chunked_f16::NOT_CHUNKED;
+#endif
 }
 
 static layout_mode ggml_sycl_mul_mat_kernel_layout(ggml_sycl_mul_mat_kernel kernel) {
@@ -86702,8 +86930,17 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
                             // src1 and dst are F32 on this path (read/written as float).
                             const bool onednn_pp_candidate = ggml_sycl_onednn_pp_candidate(src0, src1, dst, ctx.device);
 
-                            bool used_onednn_fp16 = false;
-                            if (onednn_pp_candidate) {
+                            // llama.cpp-wr5u: a weight too large for the planned pair runs through it in chunks.
+                            // One that declines has no planned copy for the f16 route below to draw, so the kernels
+                            // after it compute the product.
+                            const ggml_sycl_chunked_f16 chunked = ggml_sycl_mul_mat_q4_0_chunked_f16(
+                                ctx, src0, src1, dst, M, static_cast<const float *>(src1_data),
+                                static_cast<float *>(dst_data), ctx.stream());
+                            bool used_onednn_fp16 = chunked == ggml_sycl_chunked_f16::DONE;
+                            if (used_onednn_fp16) {
+                                unified_dispatched = true;
+                            }
+                            if (chunked == ggml_sycl_chunked_f16::NOT_CHUNKED && onednn_pp_candidate) {
                                 // Get dequantization function matching the actual data layout.
                                 // src0_data is resolved.ptr, so its bytes are in requested_layout
                                 // (resolved.layout); the dequant must follow that and nothing else.
@@ -128351,6 +128588,10 @@ static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & c
         const bool need_src0_f16 = src0->type != GGML_TYPE_F16;
         const bool need_src1_f16 = src1->type != GGML_TYPE_F16;
         if (!need_src0_f16 && !need_src1_f16) {
+            continue;
+        }
+        // llama.cpp-wr5u: the dense arms draw no copy of a chunked weight, so none is reserved for its products.
+        if (ggml_sycl_q4_0_chunked_f16_weight(src0, ctx.device).rows_per_chunk != 0) {
             continue;
         }
         // oneDNN PP scratch (the legacy_pp_scratch_candidate arm) supplies both copies itself, but only for an op

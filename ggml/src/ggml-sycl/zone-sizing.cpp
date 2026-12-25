@@ -163,6 +163,22 @@ bool zone_is_dma_streamed(const zone_tensor_desc & tensor, size_t group_cardinal
     return zone_is_per_layer_weight(tensor, group_cardinality);
 }
 
+// Keeps in maxima.dequant_f16_chunked the heaviest weight that can run in chunks (the wider activation row on a tie),
+// and counts every other in the two maxima that count at every micro-batch.
+static void zone_dequant_f16_chunked_add(path_scoped_maxima & maxima,
+                                         size_t               weight_bytes,
+                                         size_t               src1_bytes_per_token) {
+    zone_dequant_f16_pair   other = { weight_bytes, src1_bytes_per_token };
+    zone_dequant_f16_pair & kept  = maxima.dequant_f16_chunked;
+    if (other.weight_bytes > kept.weight_bytes ||
+        (other.weight_bytes == kept.weight_bytes && other.src1_bytes_per_token > kept.src1_bytes_per_token)) {
+        std::swap(other, kept);
+    }
+    maxima.dequant_f16_weight_bytes = std::max(maxima.dequant_f16_weight_bytes, other.weight_bytes);
+    maxima.dequant_f16_src1_bytes_per_token =
+        std::max(maxima.dequant_f16_src1_bytes_per_token, other.src1_bytes_per_token);
+}
+
 path_scoped_maxima zone_scoped_maxima(const std::vector<zone_tensor_desc> & inventory) {
     const std::map<zone_group_key, size_t> freq = zone_group_frequencies(inventory);
 
@@ -212,7 +228,12 @@ path_scoped_maxima zone_scoped_maxima(const std::vector<zone_tensor_desc> & inve
         // A weight the scratch is planned to supply goes to the pairs, by its row width, and counts only at a
         // micro-batch where the scratch refuses its pair; every other marked weight counts at every micro-batch.
         if (tensor.dequant_f16_if_unsupplied_weight_bytes != 0) {
-            if (zone_dequant_f16_planned_when_unsupplied(tensor.pp_scratch_type_enabled, onednn_eligible)) {
+            const bool planned_always =
+                zone_dequant_f16_planned_when_unsupplied(tensor.pp_scratch_type_enabled, onednn_eligible);
+            if (planned_always && tensor.pp_scratch_type_enabled && tensor.dequant_f16_chunkable) {
+                zone_dequant_f16_chunked_add(maxima, tensor.dequant_f16_if_unsupplied_weight_bytes,
+                                             tensor.dequant_f16_if_unsupplied_src1_bytes_per_token);
+            } else if (planned_always) {
                 maxima.dequant_f16_weight_bytes =
                     std::max(maxima.dequant_f16_weight_bytes, tensor.dequant_f16_if_unsupplied_weight_bytes);
                 maxima.dequant_f16_src1_bytes_per_token = std::max(
@@ -290,6 +311,45 @@ bool zone_dequant_f16_pair_unsupplied(const zone_onednn_pp_admission & admission
                                             pair_weight_bytes, pair_src1_bytes_per_token * n_ubatch);
 }
 
+zone_onednn_pp_chunks zone_onednn_pp_chunk_plan(const zone_onednn_pp_admission & admission, int64_t n_rows, int64_t k) {
+    const zone_onednn_pp_chunks none;
+    if (!admission.arena_active || n_rows <= 0 || k <= 0 ||
+        static_cast<uint64_t>(k) > SIZE_MAX / k_zone_dequant_f16_elem_bytes) {
+        return none;
+    }
+    const size_t row_bytes = static_cast<size_t>(k) * k_zone_dequant_f16_elem_bytes;
+    const size_t rows      = static_cast<size_t>(n_rows);
+    if (rows > SIZE_MAX / row_bytes) {
+        return none;
+    }
+    const auto pair_passes = [&](size_t weights_bytes, size_t activations_bytes) {
+        return zone_onednn_pp_scratch_planned(true, admission.pair_bound_bytes, admission.planned_weights_bytes,
+                                              admission.planned_activations_bytes, weights_bytes, activations_bytes);
+    };
+    if (pair_passes(rows * row_bytes, row_bytes)) {
+        return none;
+    }
+    size_t       max_rows = admission.planned_weights_bytes / row_bytes;
+    const size_t act_rows = admission.planned_activations_bytes / row_bytes;
+    if (max_rows == 0 || act_rows == 0) {
+        return none;
+    }
+    const size_t align = max_rows >= static_cast<size_t>(k_zone_onednn_pp_chunk_row_align) ?
+                             static_cast<size_t>(k_zone_onednn_pp_chunk_row_align) :
+                             1;
+    max_rows -= max_rows % align;
+    const size_t n_chunks = rows / max_rows + (rows % max_rows != 0 ? 1 : 0);
+    size_t       chunk    = rows / n_chunks + (rows % n_chunks != 0 ? 1 : 0);
+    chunk                 = std::min(chunk + (align - chunk % align) % align, max_rows);
+    if (!pair_passes(chunk * row_bytes, act_rows * row_bytes)) {
+        return none;
+    }
+    zone_onednn_pp_chunks plan;
+    plan.rows_per_chunk = static_cast<int64_t>(chunk);
+    plan.act_rows       = static_cast<int64_t>(act_rows);
+    return plan;
+}
+
 void zone_dequant_f16_planned_at(const zone_dequant_f16_inputs &  inputs,
                                  const zone_onednn_pp_admission & admission,
                                  uint32_t                         n_ubatch,
@@ -301,6 +361,17 @@ void zone_dequant_f16_planned_at(const zone_dequant_f16_inputs &  inputs,
         if (zone_dequant_f16_pair_unsupplied(admission, pair.weight_bytes, pair.src1_bytes_per_token, n_ubatch)) {
             w = std::max(w, pair.weight_bytes);
             r = std::max(r, pair.src1_bytes_per_token);
+        }
+    }
+    // llama.cpp-wr5u: a row is k f16 elements, so the pair's two figures give the weight's shape back.
+    const zone_dequant_f16_pair & chunked = inputs.chunked;
+    if (chunked.weight_bytes != 0) {
+        const size_t  row_bytes = chunked.src1_bytes_per_token;
+        const int64_t n_rows    = row_bytes == 0 ? 0 : static_cast<int64_t>(chunked.weight_bytes / row_bytes);
+        const int64_t k         = static_cast<int64_t>(row_bytes / k_zone_dequant_f16_elem_bytes);
+        if (zone_onednn_pp_chunk_plan(admission, n_rows, k).rows_per_chunk == 0) {
+            w = std::max(w, chunked.weight_bytes);
+            r = std::max(r, chunked.src1_bytes_per_token);
         }
     }
     if (weight_bytes) {
