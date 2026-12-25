@@ -561,9 +561,11 @@ def evaluate(backend, cache, cache_hpp, zone_sizing, model, header, common, disp
     if mark is not None:
         mark_norm = re.sub(r"\s+", " ", mark)
         results["the role comes from the loader's op table, not a name list"] = \
-            "llm_tensor_info_for(" in mark and "GGML_OP_GET_ROWS" in mark and "LLM_TENSOR_LAYER_INPUT" in mark
+            "llm_tensor_info_for(" in mark and "info.op != GGML_OP_GET_ROWS" in mark
+        results["a DFlash-2 selector's two candidate tables take the role (llama.cpp-76pj)"] = \
+            "LLM_TENSOR_DFLASH_SELECTOR_PREV," in mark and "LLM_TENSOR_DFLASH_SELECTOR_NEXT," in mark
         results["a tied token embedding stays a MUL_MAT operand when the file carries no head"] = \
-            "tied_head = input == LLM_TENSOR_TOKEN_EMBD && !file_carries_head" in mark_norm and \
+            "tied_head = table == LLM_TENSOR_TOKEN_EMBD && !file_carries_head" in mark_norm and \
             "tensor.get_rows_only = !tied_head" in mark_norm
         results["the file's head is the loader's own output name over its own tensor set"] = \
             re.search(r"ml\.weights_map\.find\(\s*tn\(LLM_TENSOR_OUTPUT", mark) is not None
@@ -1059,6 +1061,11 @@ if args.self_test and not failed:
          (backend, cache, cache_hpp, zone_sizing, mutate(model, "&& !file_carries_head", "&& false"), header)),
         ("role from a name list", "the role comes from the loader's op table, not a name list",
          (backend, cache, cache_hpp, zone_sizing, mutate(model, "info.op != GGML_OP_GET_ROWS", "false"), header)),
+        ("role forgets a selector table", "a DFlash-2 selector's two candidate tables take the role (llama.cpp-76pj)",
+         (backend, cache, cache_hpp, zone_sizing,
+          mutate_in_func(model, r"static void llama_model_sycl_mark_get_rows_only\(",
+                         "LLM_TENSOR_DFLASH_SELECTOR_NEXT,", ""),
+          header)),
         ("role reads another tensor set", "the file's head is the loader's own output name over its own tensor set",
          (backend, cache, cache_hpp, zone_sizing,
           mutate_in_func(model, r"static void llama_model_sycl_mark_get_rows_only\(",
