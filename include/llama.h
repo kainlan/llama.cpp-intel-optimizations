@@ -389,6 +389,13 @@ extern "C" {
         // (llama_context_params::n_rs_seq), 0 = none. A placement hint: a backend that plans device memory at load
         // (SYCL) sizes the context state with it. The context may still be created with any n_rs_seq.
         uint32_t n_rs_seq_hint;
+
+        // the logical batch and the number of sequences the caller is about to create its context with
+        // (llama_context_params::n_batch, n_seq_max), 0 = the context defaults. Placement hints: a backend that plans
+        // device memory at load (SYCL) sizes the MTP head's device rows with them. The context may still be created
+        // with any other values.
+        uint32_t n_batch_hint;
+        uint32_t n_seq_max_hint;
     };
 
     struct llama_sampler_seq_config {

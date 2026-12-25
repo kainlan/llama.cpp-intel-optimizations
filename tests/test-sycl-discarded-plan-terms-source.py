@@ -187,13 +187,14 @@ REQ_FIELDS = (
     "terms.dequant_f16 = dequant_f16;",
     "terms.compute = compute;",
     "terms.state = state;",
+    "terms.nextn_dev = unified_cache_get_planned_nextn_dev_bytes(device_id);",
     "terms.contexts = unified_cache_get_planned_dense_scratch_contexts(device_id);",
 )
 REQ_RETURN = "return zone_runtime_requirement(terms, out);"
 # The terms each context claims for itself, planned once for every context, and the terms that are already totals.
 PURE_CONTEXTS = "const size_t contexts = terms.contexts > 1 ? terms.contexts : 1;"
 PURE_PER_CONTEXT = "const size_t per_context[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16 };"
-PURE_ADDED = "const size_t added[] = { terms.compute, terms.state, terms.moe_mmid_device_pool };"
+PURE_ADDED = "const size_t added[] = { terms.compute, terms.state, terms.moe_mmid_device_pool, terms.nextn_dev };"
 PURE_LOOP = (
     "size_t total = terms.base;",
     "for (const size_t term : per_context) { if (term > (SIZE_MAX - total) / contexts) { return false; } "
@@ -621,7 +622,12 @@ def test_witness_getter_leaves_out_the_mmid_pool_term():
 
 
 def test_witness_pure_sum_leaves_out_the_mmid_pool_term():
-    m = mutate_in(ZS, PURE_SIG, ", terms.moe_mmid_device_pool }", " }")
+    m = mutate_in(ZS, PURE_SIG, " terms.moe_mmid_device_pool,", "")
+    assert not claim_requirement_is_the_pure_sum(UC, m)
+
+
+def test_witness_pure_sum_leaves_out_the_next_n_term():
+    m = mutate_in(ZS, PURE_SIG, ", terms.nextn_dev }", " }")
     assert not claim_requirement_is_the_pure_sum(UC, m)
 
 

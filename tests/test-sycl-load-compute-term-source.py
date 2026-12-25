@@ -154,7 +154,7 @@ OPEN_EFFECT = "const auto effect = ggml_sycl::lifecycle::global_registry().acqui
 SIZE_SIG = "static bool ggml_sycl_load_compute_term_size(const uint64_t * chunk_bytes, uint32_t n_chunks, size_t * out)"
 UNITS_SIG = "bool ggml_backend_sycl_load_compute_term_bytes(const uint64_t * chunk_bytes, uint32_t n_chunks, uint64_t * out)"
 SETTER_SIG = ("bool unified_cache_set_planned_compute_term(int device_id, lifecycle::SlotToken owner, size_t bytes, "
-              "uint32_t contexts)")
+              "uint32_t contexts, size_t nextn_bytes)")
 SET_TERM_SIG = "static bool unified_cache_set_planned_load_term(int device_id, lifecycle::SlotToken owner,"
 PUBLISH_SIG = "static void planned_load_terms_publish_locked()"
 NAME_REPLACED_SIG = "static void planned_load_terms_name_replaced(lifecycle::SlotToken owner, int device_id,"
@@ -185,8 +185,8 @@ PUBLISH_CALL = "planned_load_terms_publish_locked();"
 DEVICE_LOOP_RE = re.compile(r"for \(int (\w+) = 0; \1 < GGML_SYCL_MAX_DEVICES; \+\+\1\) \{")
 # Every way to write the merged atomics: the atomic writers, assignment and compound assignment, and increments.
 MERGE_WRITE_RE = re.compile(
-    r"(?:\+\+|--)\s*g_planned_(?:compute|state)_term_bytes\b"
-    r"|\bg_planned_(?:compute|state)_term_bytes\s*\[[^\]]*\]\s*"
+    r"(?:\+\+|--)\s*g_planned_(?:compute_term|state_term|nextn_dev)_bytes\b"
+    r"|\bg_planned_(?:compute_term|state_term|nextn_dev)_bytes\s*\[[^\]]*\]\s*"
     r"(?:\.\s*(?:store|exchange|fetch_\w+|compare_exchange_\w+)\s*\(|(?:<<|>>|[-+*/%&|^])?=(?!=)|\+\+|--)")
 HEADER = read("ggml/src/ggml-sycl/unified-cache.hpp")
 STAGE_SIG = ("ggml_sycl_lifecycle_result ggml_backend_sycl_stage_load_inventory_plan(const ggml_sycl_tensor_inventory "
@@ -218,7 +218,7 @@ def claim_reserve_sizes_at_the_grain_and_writes_only_the_term(sycl: str) -> bool
         "else if (device < 0 || device >= ggml_sycl_info().total_gpu_count || device >= GGML_SYCL_MAX_DEVICES)",
         "if (cache == nullptr || !cache->arena_active())",
         "else if (!ggml_sycl_load_compute_term_size(chunk_bytes, n_chunks, &bytes))",
-        "else if (!ggml_sycl::unified_cache_set_planned_compute_term(device, effect.owner.owner, bytes, n_contexts))",
+        "else if (!ggml_sycl::unified_cache_set_planned_compute_term(device, effect.owner.owner, bytes, n_contexts, nextn_bytes))",
         "if (why != nullptr)", "return false;", "return true;")
         and b.count("unified_cache_set_planned_compute_term(") == 1 and b.count("acquire_load_effect(") == 1
         and "ggml_sycl_load_txn_is_open" not in b and "live_mask" not in b
@@ -281,20 +281,25 @@ def claim_publish_is_the_merge_with_release(cache: str) -> bool:
         "g_planned_compute_term_bytes[device_id].store("
         "g_planned_load_terms.owners.merged(device_id, planned_load_term::COMPUTE), std::memory_order_release);",
         "g_planned_state_term_bytes[device_id].store(g_planned_load_terms.owners.merged(device_id, "
-        "planned_load_term::STATE), std::memory_order_release);")
-            and len(MERGE_WRITE_RE.findall(t)) == 2 and len(MERGE_WRITE_RE.findall(b)) == 2)
+        "planned_load_term::STATE), std::memory_order_release);",
+        "g_planned_nextn_dev_bytes[device_id].store(g_planned_load_terms.owners.merged(device_id, "
+        "planned_load_term::NEXTN_DEV_BYTES), std::memory_order_release);")
+            and len(MERGE_WRITE_RE.findall(t)) == 3 and len(MERGE_WRITE_RE.findall(b)) == 3)
 
 
-_SETTER_BODY = ("{ const planned_load_term_value values[] = { "
+_SETTER_BODY = ("{ size_t nextn = 0; if (!zone_block_bytes(nextn_bytes, &nextn)) { return false; } "
+                "const planned_load_term_value values[] = { "
                 "{ planned_load_term::COMPUTE, bytes }, "
-                "{ planned_load_term::DENSE_SCRATCH_CONTEXTS, contexts }, }; "
+                "{ planned_load_term::DENSE_SCRATCH_CONTEXTS, contexts }, "
+                "{ planned_load_term::NEXTN_DEV_BYTES, nextn }, }; "
                 "return planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) { "
-                "return g_planned_load_terms.owners.set(device_id, owner, values, 2, replaced); }); }")
+                "return g_planned_load_terms.owners.set(device_id, owner, values, 3, replaced); }); }")
 
 
 def claim_setter_stores_the_owners_term(cache: str) -> bool:
-    """The compute setter is the owner store for the compute term and the number of contexts it covers, both in one
-    locked step so no reader sees one without the other, and carries the owner instead of a live flag."""
+    """The compute setter is the owner store for the compute term, the number of contexts it covers and the next-n
+    rows at the zone's block grain, all in one locked step so no reader sees one without the others, and carries the
+    owner instead of a live flag."""
     return (body(norm(cache), SETTER_SIG) == _SETTER_BODY
             and claim_owner_store_republishes_under_the_lock(cache) and claim_publish_is_the_merge_with_release(cache))
 
@@ -488,7 +493,7 @@ def _once(raw: str, old: str, new: str, within: str = "") -> str:
 
 
 _TERM_SET = ("} else if (!ggml_sycl::unified_cache_set_planned_compute_term(device, effect.owner.owner, bytes, "
-             "n_contexts)) {")
+             "n_contexts, nextn_bytes)) {")
 
 
 def test_mutant_reserve_with_headroom_fails():
@@ -621,15 +626,22 @@ def test_mutant_compute_setter_storing_the_state_term_fails():
 
 def test_mutant_compute_setter_dropping_the_contexts_fails():
     assert not claim_setter_stores_the_owners_term(
-        _once(CACHE, "owners.set(device_id, owner, values, 2, replaced)",
+        _once(CACHE, "owners.set(device_id, owner, values, 3, replaced)",
               "owners.set(device_id, owner, values, 1, replaced)",
+              within=SETTER_SIG))
+
+
+def test_mutant_compute_setter_dropping_the_next_n_rows_fails():
+    assert not claim_setter_stores_the_owners_term(
+        _once(CACHE, "owners.set(device_id, owner, values, 3, replaced)",
+              "owners.set(device_id, owner, values, 2, replaced)",
               within=SETTER_SIG))
 
 
 def test_mutant_setter_carrying_the_live_flag_fails():
     assert not claim_setter_stores_the_owners_term(
         _once(CACHE, SETTER_SIG, "bool unified_cache_set_planned_compute_term(int device_id, lifecycle::SlotToken owner, "
-                                 "size_t bytes, uint32_t contexts, bool other_model_live)"))
+                                 "size_t bytes, uint32_t contexts, size_t nextn_bytes, bool other_model_live)"))
 
 
 def test_mutant_publish_relaxed_fails():

@@ -735,13 +735,15 @@ static bool fake_reserve_compute(struct ggml_sycl_load_txn,
                                  const uint64_t * chunks,
                                  uint32_t         n,
                                  uint32_t         n_ctx,
-                                 uint32_t         n_contexts) {
+                                 uint32_t         n_contexts,
+                                 uint64_t         nextn_bytes) {
     uint64_t sum = 0;
     for (uint32_t i = 0; i < n; ++i) {
         sum += chunks[i];
     }
     g_reserve_seq.push_back("compute " + std::to_string(device) + " " + std::to_string(sum) + " " +
-                            std::to_string(n_ctx) + " x" + std::to_string(n_contexts));
+                            std::to_string(n_ctx) + " x" + std::to_string(n_contexts) +
+                            (nextn_bytes != 0 ? " nextn " + std::to_string(nextn_bytes) : ""));
     return std::find(g_reserve_decline_compute.begin(), g_reserve_decline_compute.end(), device) ==
            g_reserve_decline_compute.end();
 }
@@ -1042,6 +1044,7 @@ static void test_draft_context_counted_with_the_head_only() {
         CHECK(r.devices[2].device == 1 && r.devices[2].total == 70, "a device only the draft computes on");
         CHECK(d0.contexts == 2 && r.devices[2].contexts == 1, "device 0 carries %u context(s), device 1 %u",
               d0.contexts, r.devices[2].contexts);
+        CHECK(d0.nextn_dev_bytes == 0, "no output device named, no next-n rows: %zu", d0.nextn_dev_bytes);
     }
     CHECK(r.n_splits == 5 && r.trace == (std::vector<std::string>{ "target", "draft" }), "splits %d, %zu trace lines",
           r.n_splits, r.trace.size());
@@ -1055,6 +1058,26 @@ static void test_draft_context_counted_with_the_head_only() {
     });
     CHECK(r.ok && r.devices.size() == 2 && r.devices[0].total == 1000 && r.draft_uncounted == "no draft",
           "uncounted draft: '%s'", r.draft_uncounted.c_str());
+
+    // a counted draft puts the next-n rows on the output device only
+    r = target;
+    llama_load_measure_count_draft(r, true, 1, shape, draft_of, 0, 67141632);
+    CHECK(r.devices.size() == 3 && r.devices[0].nextn_dev_bytes == 67141632 && r.devices[1].nextn_dev_bytes == 0 &&
+              r.devices[2].nextn_dev_bytes == 0,
+          "the next-n rows of a counted draft");
+    // and a load of two contexts with no head plans none
+    r                     = target;
+    r.devices[0].contexts = 2;
+    llama_load_measure_count_draft(r, false, 1, shape, draft_of, 0, 67141632);
+    CHECK(r.devices[0].nextn_dev_bytes == 0, "no head asked for, yet %zu next-n bytes", r.devices[0].nextn_dev_bytes);
+
+    // the rows are the context's batch and sequences: 8192 wide for a batch of 2048 and one sequence, the context
+    // default, is the log's buffer; a named batch, context and sequence count move it
+    CHECK(llama_load_measure_nextn_dev_bytes(8192, 0, 0, 262144, 64) == 67141632, "the default batch and sequence");
+    CHECK(llama_load_measure_nextn_dev_bytes(8192, 4096, 4, 262144, 64) == size_t(8192) * 4100 * 4, "4096 and 4");
+    CHECK(llama_load_measure_nextn_dev_bytes(8192, 4096, 1, 1024, 64) == size_t(8192) * 1025 * 4, "within n_ctx");
+    CHECK(llama_load_measure_nextn_dev_bytes(1, 2, 1, 0, 64) == 64, "padded to the buffer type's alignment");
+    asked.clear();
 
     // a target that measured nothing is not followed by a draft measure
     asked.clear();

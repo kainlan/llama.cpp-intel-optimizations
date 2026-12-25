@@ -1157,6 +1157,9 @@ struct zone_runtime_terms {
     size_t dequant_f16          = 0;  // the dense f16 dequant buffer
     size_t compute              = 0;  // the compute buffer the load measured
     size_t state                = 0;  // the context memory the load measured on the plain buffer type
+    // The device next-n rows of a load that announces an MTP head: one buffer, whose context allocates it after its
+    // compute buffer.
+    size_t nextn_dev            = 0;
 
     // The backend contexts the load runs on the device (two with a counted draft context). Each claims its own host
     // scatter, Q8_1 src1 and f16 dequant scratch, so those three are planned once per context; the other terms are

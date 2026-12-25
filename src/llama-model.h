@@ -1161,6 +1161,11 @@ struct llama_model {
     // llama_model_params::n_rs_seq_hint, for the load-time measures.
     uint32_t get_n_rs_seq_hint() const { return params.n_rs_seq_hint; }
 
+    // llama_model_params::n_batch_hint and n_seq_max_hint, for the MTP head's device rows in the load plan.
+    uint32_t get_n_batch_hint() const { return params.n_batch_hint; }
+
+    uint32_t get_n_seq_max_hint() const { return params.n_seq_max_hint; }
+
     // llama_model_params::load_mtp: a draft context will run beside the target.
     bool get_load_mtp() const { return params.load_mtp; }
 

@@ -1119,6 +1119,10 @@ static std::atomic<uint32_t> g_planned_compute_term_n_ubatch[GGML_SYCL_MAX_DEVIC
 // type, the recurrent state, which takes the RUNTIME zone before the compute buffer), at the same grain. The merge
 // over the owners on the device, like the compute term.
 static std::atomic<size_t>   g_planned_state_term_bytes[GGML_SYCL_MAX_DEVICES]{};
+// llama.cpp-9gah: the device next-n rows of an MTP head's target context, at the same grain, merged the same way.
+static std::atomic<size_t>   g_planned_nextn_dev_bytes[GGML_SYCL_MAX_DEVICES]{};
+// How many of those next-n buffers exist on the device now. While there is none the planned bytes are held.
+static std::atomic<uint32_t> g_planned_nextn_dev_live[GGML_SYCL_MAX_DEVICES]{};
 
 // llama.cpp-ihk6: the planned load terms by owner (canonical contract 12.4): each live model's contribution, and the
 // load in flight's, per device, keyed by model slot and slot generation. Since llama.cpp-45qo they include the dense
@@ -3226,6 +3230,9 @@ static void planned_load_terms_publish_locked() {
             g_planned_load_terms.owners.merged(device_id, planned_load_term::COMPUTE), std::memory_order_release);
         g_planned_state_term_bytes[device_id].store(
             g_planned_load_terms.owners.merged(device_id, planned_load_term::STATE), std::memory_order_release);
+        g_planned_nextn_dev_bytes[device_id].store(
+            g_planned_load_terms.owners.merged(device_id, planned_load_term::NEXTN_DEV_BYTES),
+            std::memory_order_release);
         planned_dense_scratch_publish_locked(device_id);
     }
 }
@@ -3281,14 +3288,27 @@ static bool unified_cache_set_planned_load_term(int                  device_id,
 bool unified_cache_set_planned_compute_term(int                  device_id,
                                             lifecycle::SlotToken owner,
                                             size_t               bytes,
-                                            uint32_t             contexts) {
+                                            uint32_t             contexts,
+                                            size_t               nextn_bytes) {
+    size_t nextn = 0;
+    if (!zone_block_bytes(nextn_bytes, &nextn)) {
+        return false;
+    }
     const planned_load_term_value values[] = {
         { planned_load_term::COMPUTE,                bytes    },
         { planned_load_term::DENSE_SCRATCH_CONTEXTS, contexts },
+        { planned_load_term::NEXTN_DEV_BYTES,        nextn    },
     };
     return planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) {
-        return g_planned_load_terms.owners.set(device_id, owner, values, 2, replaced);
+        return g_planned_load_terms.owners.set(device_id, owner, values, 3, replaced);
     });
+}
+
+size_t unified_cache_get_planned_nextn_dev_bytes(int device_id) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return 0;
+    }
+    return g_planned_nextn_dev_bytes[device_id].load(std::memory_order_acquire);
 }
 
 uint32_t unified_cache_get_planned_dense_scratch_contexts(int device_id) {
@@ -4013,6 +4033,25 @@ size_t unified_cache_get_planned_scratch_hold(int device_id) {
     return state.hold;
 }
 
+size_t unified_cache_get_planned_nextn_dev_held_bytes(int device_id) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES ||
+        g_planned_nextn_dev_live[device_id].load(std::memory_order_acquire) != 0) {
+        return 0;
+    }
+    return unified_cache_get_planned_nextn_dev_bytes(device_id);
+}
+
+void unified_cache_note_planned_nextn_dev(int device_id, bool allocated) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    if (allocated) {
+        g_planned_nextn_dev_live[device_id].fetch_add(1, std::memory_order_acq_rel);
+    } else {
+        g_planned_nextn_dev_live[device_id].fetch_sub(1, std::memory_order_acq_rel);
+    }
+}
+
 void unified_cache_get_planned_scratch_hold_state(int device_id, size_t * bytes, uint64_t * owner) {
     if (bytes) {
         *bytes = 0;
@@ -4093,6 +4132,9 @@ size_t unified_cache_note_runtime_request(int device_id, size_t bytes, bool reco
         }
         hold = state.hold;
     }
+    // The next-n rows are planned by a load and allocated after its contexts, so their share is held here whatever the
+    // last context published (llama.cpp-9gah).
+    hold += unified_cache_get_planned_nextn_dev_held_bytes(device_id);
     if (warn_refused) {
         GGML_LOG_WARN(
             "[SCRATCH] device %d: more than %zu distinct n_ubatch rungs recorded compute-buffer requests; "
@@ -4365,6 +4407,8 @@ bool unified_cache_get_planned_runtime_zone_requirement(int device_id, size_t * 
     terms.dequant_f16          = dequant_f16;
     terms.compute              = compute;
     terms.state                = state;
+    // The device next-n rows of an MTP head, which the target allocates after both contexts (llama.cpp-9gah).
+    terms.nextn_dev            = unified_cache_get_planned_nextn_dev_bytes(device_id);
     terms.contexts             = unified_cache_get_planned_dense_scratch_contexts(device_id);
     return zone_runtime_requirement(terms, out);
 }
@@ -8863,7 +8907,7 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
             "[UNIFIED-CACHE] Runtime zone raised to %.1f MB for PP scratch planning "
             "(pipeline=%.1f MB, moe_onednn=%.1f MB, moe_onednn_in_kv=%.1f MB, moe_control=%.1f MB, "
             "moe_host_scatter=%.1f KB, moe_mmid_pool=%.1f MB, mmq_src1=%.1f MB, dequant_f16=%.1f MB, compute=%.1f MB, "
-            "state=%.1f MB, dense_contexts=%u)\n",
+            "state=%.1f MB, nextn_dev=%.1f MB, dense_contexts=%u)\n",
             runtime_zone / (1024.0 * 1024.0), planned_pp_pipeline / (1024.0 * 1024.0),
             ring_in_runtime / (1024.0 * 1024.0), ring_in_kv / (1024.0 * 1024.0),
             planned_moe_control.bytes / (1024.0 * 1024.0),
@@ -8873,6 +8917,7 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
             unified_cache_get_planned_dequant_f16_scratch_bytes(dev_id) / (1024.0 * 1024.0),
             unified_cache_get_planned_compute_term_bytes(dev_id) / (1024.0 * 1024.0),
             unified_cache_get_planned_state_term_bytes(dev_id) / (1024.0 * 1024.0),
+            unified_cache_get_planned_nextn_dev_bytes(dev_id) / (1024.0 * 1024.0),
             unified_cache_get_planned_dense_scratch_contexts(dev_id));
     }
 
@@ -22922,6 +22967,8 @@ bool unified_alloc(const alloc_request & req_in, alloc_handle * out) {
             hold_at_decision = unified_cache_note_runtime_request(
                 req.device, alloc_size,
                 req.intent.constraints.spill_to_kv_zone_before_raw && !req.intent.constraints.forbid_vram_zone_spill);
+            // A request that draws a planned share of the hold is not held back by its own share (llama.cpp-9gah).
+            hold_at_decision -= std::min(hold_at_decision, req.intent.constraints.draws_planned_hold_bytes);
             auto * hold_cache = get_unified_cache_for_device(req.device);
             hold_spill        = hold_cache && hold_cache->arena_active() &&
                          zone_runtime_alloc_held_back(zid == vram_zone_id::RUNTIME,

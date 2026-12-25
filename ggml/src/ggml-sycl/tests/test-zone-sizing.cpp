@@ -5764,6 +5764,65 @@ int main() {
         CHECK(zone.available() == hold, "the plan leaves the hold and not a byte more");
     }
 
+    // Case 56: the same load, where the target also takes its next-n rows (8192 wide, one for each batch row and
+    // sequence) from the RUNTIME zone before the draft asks for its compute buffer.
+    {
+        constexpr size_t control = 301312;
+        constexpr size_t ring    = 441450496;
+        constexpr size_t scatter = 65792;
+        constexpr size_t mmq     = 4718848;
+        constexpr size_t src0    = 33554432;
+        constexpr size_t src1    = 8388608;
+        constexpr size_t state   = 73190144;
+        constexpr size_t target  = 992797440;
+        constexpr size_t draft   = 979353600;
+        constexpr size_t nextn   = 67141632;
+
+        ggml_sycl::zone_runtime_terms terms;
+        terms.base             = ring + control;
+        terms.moe_host_scatter = scatter;
+        terms.mmq_src1         = mmq;
+        terms.dequant_f16      = src0 + src1;
+        terms.compute          = target + draft;
+        terms.state            = state;
+        terms.nextn_dev        = nextn;
+        terms.contexts         = 2;
+
+        size_t requirement = 0;
+        size_t reserved    = 0;
+        CHECK(ggml_sycl::zone_runtime_requirement(terms, &requirement), "requirement");
+        CHECK(ggml_sycl::zone_runtime_reserved_bytes(0, requirement, &reserved), "reserved");
+
+        ggml_sycl::tlsf_allocator zone(reserved);
+        for (const size_t bytes : { control, ring, state, target, mmq, mmq, scatter, scatter, src1, nextn }) {
+            CHECK(zone.allocate(bytes) != SIZE_MAX, "a buffer the plan counts did not fit");
+        }
+        const ggml_sycl::zone_planned_buffer planned[] = {
+            { 2 * src0, 0     },
+            { src1,     0     },
+            { nextn,    nextn }
+        };
+        size_t hold = 0;
+        CHECK(ggml_sycl::zone_planned_scratch_hold_bytes(planned, 3, &hold) && hold == 75497472,
+              "an allocated share of the next-n rows is not held");
+
+        if (ggml_sycl::zone_runtime_alloc_held_back(true, false, zone.available(), hold, draft)) {
+            std::printf("draft held back: available=%zu hold=%zu draft=%zu short=%zu\n", zone.available(), hold, draft,
+                        hold + draft - zone.available());
+            CHECK(false, "the draft's compute buffer spills");
+        }
+        CHECK(zone.allocate(draft) != SIZE_MAX, "draft");
+        CHECK(zone.available() == hold, "the plan leaves the hold and not a byte more");
+
+        // A load with two contexts and no MTP head plans no next-n rows: its zone is the other terms' exactly.
+        ggml_sycl::zone_runtime_terms plain = terms;
+        plain.nextn_dev                     = 0;
+        size_t plain_requirement            = 0;
+        CHECK(ggml_sycl::zone_runtime_requirement(plain, &plain_requirement) &&
+                  plain_requirement == ring + control + 2 * (scatter + mmq + src0 + src1) + target + draft + state,
+              "no next-n rows planned, none in the requirement");
+    }
+
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");
     return 0;
 }

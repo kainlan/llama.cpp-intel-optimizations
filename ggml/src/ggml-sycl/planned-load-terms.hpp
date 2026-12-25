@@ -4,8 +4,9 @@
 // Copyright (C) 2024-2026 Intel Corporation
 // SPDX-License-Identifier: MIT
 //
-// A load reserves two planned RUNTIME terms per device (llama.cpp-p6i0): the compute term (the scheduler's compute
-// buffer) and the state term (the context memory on the device's plain buffer type). Several models can be live on
+// A load reserves three planned RUNTIME terms per device (llama.cpp-p6i0, llama.cpp-9gah): the compute term (the
+// scheduler's compute buffer), the state term (the context memory on the device's plain buffer type) and the device
+// next-n rows of a load that announces an MTP head. Several models can be live on
 // one device, so each owner keeps its own contribution and the term a device reads is the merge, the largest
 // contribution of the owners on it. Canonical contract 12.4 keys every reset by an explicit owner; here the key is the
 // owner's model slot and slot generation. The slot is reserved and its generation minted when the load transaction
@@ -71,6 +72,7 @@ enum class planned_load_term {
     MMQ_SRC1_REJECTED,            // 1: the Q8_1 src1 figure overflowed its sizing
     DEQUANT_F16_REJECTED,         // 1: the f16 dequant figure overflowed its sizing
     DENSE_SCRATCH_CONTEXTS,       // the contexts the load measured over: each draws its own dense scratch
+    NEXTN_DEV_BYTES,              // the device next-n rows of an MTP head's target context (llama.cpp-9gah)
     COUNT,                        // not a term: the number of terms, so a term added above is counted with it
 };
 

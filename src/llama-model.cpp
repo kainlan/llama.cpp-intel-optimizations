@@ -5115,6 +5115,8 @@ llama_model_params llama_model_default_params() {
         /*.n_ctx_hint                  =*/ 0,
         /*.n_ubatch_hint               =*/ 0,
         /*.n_rs_seq_hint               =*/ 0,
+        /*.n_batch_hint                =*/ 0,
+        /*.n_seq_max_hint              =*/ 0,
     };
     // clang-format on
 
