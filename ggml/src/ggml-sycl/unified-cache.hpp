@@ -1334,6 +1334,12 @@ struct placement_plan {
     // A load fact the runtime context transaction does not re-derive. 0 for a multi-device plan, whose builder does
     // not estimate it.
     size_t                                     kv_context_host_bytes           = 0;
+    // llama.cpp-3f0i: what other live models held in the shared KV+weight zones this plan packed, and the room that
+    // left for it (unified_cache_kv_weight_capacity), summed over the plan's devices. Both 0 with one model loaded.
+    size_t                                     other_models_held_bytes         = 0;
+    size_t                                     other_models_room_bytes         = 0;
+    // A multi-device plan's parts of other_models_held_bytes, parallel to `devices`; empty for a single-device plan.
+    std::vector<size_t>                        per_device_other_models_held;
     // The explicit micro-batch's PP MoE oneDNN scratch ring decision (single-device plans; see the struct).
     placement_explicit_ubatch                  explicit_ubatch;
     // Device room the load plan held in the WEIGHT zone, after the KV room and before the routed experts, for the
@@ -2882,6 +2888,38 @@ inline std::string placement_plan_loader_pool_refusal(const placement_plan & pla
            " host_budget=" + std::to_string(plan.host_budget) + " loader_zone=" + std::to_string(terms.loader_zone) +
            " loader_grown=" + std::to_string(terms.loader_grown) +
            " loader_device=" + std::to_string(plan.loader_device);
+}
+
+// What other live models held of `device`'s shared zone when `plan` was packed (llama.cpp-3f0i).
+inline size_t placement_plan_other_models_held_on(const placement_plan & plan, int device) {
+    if (!plan.multi_device) {
+        return plan.other_models_held_bytes;
+    }
+    for (size_t i = 0; i < plan.devices.size() && i < plan.per_device_other_models_held.size(); ++i) {
+        if (plan.devices[i] == device) {
+            return plan.per_device_other_models_held[i];
+        }
+    }
+    return 0;
+}
+
+// The refusal of a plan that neither side can hold (llama.cpp-3f0i): other live models hold part of the shared zone,
+// so weights overflow to the host, and the host budget cannot take what the plan charges there (host_bytes: its host
+// weights and host KV). host_planned_bytes is not that figure: it is what a fresh pinned pool would commit, several
+// GiB with no weight on the host. Empty for any other plan: with one model loaded an over-budget host plan stays the
+// host ledger's warning.
+inline std::string placement_plan_other_models_refusal(const placement_plan & plan) {
+    if (plan.other_models_held_bytes == 0 || !(plan.host_bytes > plan.host_budget)) {
+        return {};
+    }
+    constexpr double MB = 1024.0 * 1024.0;
+    char             text[320];
+    std::snprintf(text, sizeof(text),
+                  "this model needs %.1f MB for its weights and KV, the device has %.1f MB free for it and %.1f MB "
+                  "is held by other models; the %.1f MB planned on the host exceed the host budget of %.1f MB",
+                  (plan.vram_bytes + plan.host_bytes) / MB, plan.other_models_room_bytes / MB,
+                  plan.other_models_held_bytes / MB, plan.host_bytes / MB, plan.host_budget / MB);
+    return text;
 }
 
 // The loader pool's check once the host weights are placed: how far loader_device's WEIGHT zone grew, from `baseline`,
@@ -6120,6 +6158,19 @@ class unified_cache {
 
     // Diagnostics / tests.
     uint32_t live_model_mask() const;
+
+    // The load boundary of a model (llama.cpp-3f0i). Publishes which other models are live, reaps the weights the
+    // reclaim rule takes at a load boundary, and records what the live models then hold in the shared KV+weight zone,
+    // which this load's planners leave to them. Called before the load allocates anything.
+    void begin_model_load(uint32_t live_mask);
+
+    // The end of that load, committed or not: the figure below was its own, so it is cleared.
+    void end_model_load();
+
+    // The shared-zone bytes the live models held when the load in progress began; 0 with no other model live and
+    // outside a load. The load's own allocations are never in it, so every re-plan of the load reads the same figure.
+    // The lifecycle registry refuses a model teardown while a load is active (Registry::prepare_teardown).
+    size_t   other_models_held_bytes() const;
     size_t   owner_tagged_entry_count() const;
 
     void reset_stats();
@@ -7239,6 +7290,8 @@ class unified_cache {
     // Guarded by rw_mutex_ like entries_, so a reclaim decision and the liveness
     // it is based on cannot disagree.
     uint32_t live_model_mask_ = 0;
+    // begin_model_load()'s figure until end_model_load(), under rw_mutex_ (llama.cpp-3f0i).
+    size_t   other_models_held_bytes_ = 0;
 
     // Live SYCL backend buffers, by tagged owner id. Guarded by rw_mutex_ for
     // the same reason live_model_mask_ is: a reclaim decision and the liveness
@@ -10506,8 +10559,11 @@ size_t unified_cache_kv_arena_used(int device_id);
 // functions on purpose:
 //
 // unified_cache_kv_weight_capacity(): how many bytes of weights plus KV the
-// device CAN hold -- kv_weight_capacity() of its budget and the zone. It is a
-// before-materialization question, so the planners pack weights against it.
+// load in progress can put on the device -- kv_weight_capacity() of its budget
+// and the zone, less what other live models hold in the zone
+// (unified_cache::other_models_held_bytes(), also written to
+// *other_models_held). It is a before-materialization question, so the
+// planners pack weights against it.
 // `multi_device` mirrors the multi-device planner, which does not read a
 // per-device zone out of the single GLOBAL cache.
 //
@@ -10521,7 +10577,10 @@ size_t unified_cache_kv_arena_used(int device_id);
 // (kv_reads_device_arena()), so it gets the budget-based headroom -- which in
 // GLOBAL mode is cache 0's for every device, so that combination has no
 // per-device KV headroom and is unsupported (see kv_reads_device_arena()).
-size_t unified_cache_kv_weight_capacity(int device_id, size_t vram_budget, bool multi_device);
+size_t unified_cache_kv_weight_capacity(int      device_id,
+                                        size_t   vram_budget,
+                                        bool     multi_device,
+                                        size_t * other_models_held = nullptr);
 size_t unified_cache_kv_vram_available(int device_id, bool multi_device);
 // Whether the effective cache mode (AUTO resolved) is GLOBAL, so the runtime-
 // context transaction can warn that a multi-device plan is unsupported there.

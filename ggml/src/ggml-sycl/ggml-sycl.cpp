@@ -11706,6 +11706,36 @@ static ggml_sycl::mem_handle   ggml_sycl_host_expert_alloc(int device, size_t si
 
 static thread_local bool g_sycl_abort_load_exit = false;
 
+// Clears what begin_model_load() recorded on every device that has a cache: the figure was the ending load's own
+// (llama.cpp-3f0i). Nothing may leave it: it runs in a destructor, and in load_begin's failed path ahead of the
+// call that ends the transaction.
+static void ggml_sycl_end_model_load_room() noexcept {
+    try {
+        const int total_gpus = ggml_sycl_info().total_gpu_count;
+        for (int d = 0; d < total_gpus && d < GGML_SYCL_MAX_DEVICES; d++) {
+            if (auto * cache = ggml_sycl::get_existing_unified_cache_for_device(d)) {
+                cache->end_model_load();
+            }
+        }
+    } catch (const ggml_sycl_fallback_error &) {
+        throw;
+    } catch (const std::exception & e) {
+        GGML_LOG_ERROR("[SYCL] could not clear the ending load's held figure: %s\n", e.what());
+    } catch (...) {
+        GGML_LOG_ERROR("[SYCL] could not clear the ending load's held figure\n");
+    }
+}
+
+struct ggml_sycl_model_load_room_end {
+    bool armed;
+
+    ~ggml_sycl_model_load_room_end() {
+        if (armed) {
+            ggml_sycl_end_model_load_room();
+        }
+    }
+};
+
 static void ggml_sycl_model_loading_effects(bool loading, bool outer) {
     // Transaction depth/authority lives only in Registry.
     if (loading) {
@@ -11730,12 +11760,7 @@ static void ggml_sycl_model_loading_effects(bool loading, bool outer) {
             for (int d = 0; d < total_gpus && d < GGML_SYCL_MAX_DEVICES; d++) {
                 auto * cache = ggml_sycl::get_unified_cache_for_device(d);
                 if (cache) {
-                    // Publish liveness before the reset consults it: this is a
-                    // LOAD boundary, so any other model's weights -- including
-                    // the ones sitting idle at zero leases between graphs -- must
-                    // survive it (llama.cpp-0qlw).
-                    cache->set_live_model_mask(live_mask);
-                    cache->reset_model_weight_entries(ggml_sycl::weight_reclaim_mode::LOAD_BOUNDARY);
+                    cache->begin_model_load(live_mask);
                 }
             }
         }
@@ -12671,6 +12696,8 @@ ggml_sycl_lifecycle_result ggml_backend_sycl_model_load_begin(ggml_sycl_load_txn
     g_sycl_in_model_load.store(false, std::memory_order_release);
     ggml_sycl::offload_stats_set_phase(ggml_sycl::offload_phase::UNKNOWN);
     g_sycl_abort_load_exit = false;
+    // A load that did not begin has no load_end: its figure goes here.
+    ggml_sycl_end_model_load_room();
     const auto ticket = registry ? registry->prepare_end(result.txn, false) : ggml_sycl::lifecycle::finish_ticket{};
     if (ticket.finisher) {
         const bool cleanup_ok = ggml_sycl_abort_owner_effects_noexcept(ticket.token, "load_begin/rollback");
@@ -13124,6 +13151,8 @@ ggml_sycl_lifecycle_result ggml_backend_sycl_model_load_end(ggml_sycl_load_txn  
         // This call finishes the outer load that load_begin opened, so the load's span closes on every return and
         // throw from here (§5.3 "Gates").
         ggml_sycl_file_mapped_load_span_close file_mapped_load_span{ ticket.outer };
+        // So does the figure begin_model_load() took; the preload has read it for its refusal by then (llama.cpp-3f0i).
+        ggml_sycl_model_load_room_end         room_end{ ticket.outer };
 
         // This call finishes the load: when it ends normally from here, the load's early terms are done and the
         // guard clears them after the registry ended the transaction.  The handler clears them after its own end
@@ -13302,8 +13331,10 @@ ggml_sycl_lifecycle_result ggml_backend_sycl_model_load_end(ggml_sycl_load_txn  
             const auto recovery = registry->recover_binding_failure({ txn.id });
             // A throw before the finisher ticket (probe_end, the candidate scope, prepare_end) left the span open.
             // A recovery that becomes the finisher rolls back the whole outer load, so the span closes at the end
-            // of this arm, after the abort. A replay is not the finisher, so it does not close the span.
+            // of this arm, after the abort. A replay is not the finisher, so it does not close the span. The load's
+            // held figure goes on the same terms.
             ggml_sycl_file_mapped_load_span_close file_mapped_load_span{ recovery.finisher && recovery.outer };
+            ggml_sycl_model_load_room_end         room_end{ recovery.finisher && recovery.outer };
             if (!recovery.finisher) {
                 return ggml_sycl_load_end_replay_result(recovery, model);
             }
@@ -16622,6 +16653,7 @@ struct ggml_sycl_ring_no_weight_room {
 };
 
 static ggml_sycl_ring_no_weight_room ggml_sycl_ring_no_weight_room_reason(const ggml_sycl::placement_plan & plan,
+                                                                          int                               device,
                                                                           size_t weight_room) {
     if (weight_room > 0) {
         return {};
@@ -16629,6 +16661,9 @@ static ggml_sycl_ring_no_weight_room ggml_sycl_ring_no_weight_room_reason(const 
     if (!ggml_sycl_ring_planner_reads_zone(plan)) {
         return { "its multi-device plan in GLOBAL cache mode packs every device to its budget and reads no WEIGHT zone",
                  true };
+    }
+    if (ggml_sycl::placement_plan_other_models_held_on(plan, device) != 0) {
+        return { "other live models hold all of the shared zone its plan could read", false };
     }
     return { "its plan reads no WEIGHT room on the device, which has no active arena or no budget in the plan", false };
 }
@@ -17700,7 +17735,7 @@ static ggml_sycl_stage_ring_drop ggml_sycl_stage_drop_displacing_ring(
                 ggml_sycl::moe_pp_ring_experts_worth(weights.data(), weights.size(), runtime_room));
         } else {
             const ggml_sycl_ring_no_weight_room no_room =
-                ggml_sycl_ring_no_weight_room_reason(plan, zone.weight_with_ring);
+                ggml_sycl_ring_no_weight_room_reason(plan, device, zone.weight_with_ring);
             if (no_room.reason != nullptr) {
                 GGML_LOG_INFO(
                     "[SYCL-PLAN] device %d keeps its PP MoE oneDNN scratch ring (%.1f MB): a drop would give the "
@@ -18662,6 +18697,21 @@ static bool ggml_sycl_stage_refuse_loader_pool_plan(const ggml_sycl::placement_p
     return true;
 }
 
+// Refuses the load for a plan neither the device nor the host can hold while other models are loaded
+// (placement_plan_other_models_refusal, llama.cpp-3f0i): logs one ERROR naming the figures and returns true, and the
+// stage then returns GGML_SYCL_LIFECYCLE_PLAN_REJECTED. Returns false, logging nothing, for any other plan.
+static bool ggml_sycl_stage_refuse_other_models_plan(const ggml_sycl::placement_plan * plan, bool early) {
+    if (plan == nullptr) {
+        return false;
+    }
+    const std::string refusal = ggml_sycl::placement_plan_other_models_refusal(*plan);
+    if (refusal.empty()) {
+        return false;
+    }
+    GGML_LOG_ERROR("[HOST-PLAN] load refused: %s (early=%d)\n", refusal.c_str(), early ? 1 : 0);
+    return true;
+}
+
 ggml_sycl_lifecycle_result ggml_backend_sycl_stage_load_inventory_plan(const ggml_sycl_tensor_inventory *   inventory,
                                                                        const ggml_sycl_placement_envelope * envelope,
                                                                        bool                                 early) {
@@ -18816,6 +18866,9 @@ ggml_sycl_lifecycle_result ggml_backend_sycl_stage_load_inventory_plan(const ggm
                 if (!candidate_is_current(decision.snapshot)) {
                     throw std::runtime_error("stale host provisioning candidate before allocation");
                 }
+                if (ggml_sycl_stage_refuse_other_models_plan(decision.snapshot->plan.get(), early)) {
+                    return GGML_SYCL_LIFECYCLE_PLAN_REJECTED;
+                }
                 if (ggml_sycl_stage_refuse_cross_card_expert_plan(decision.snapshot->plan.get())) {
                     return GGML_SYCL_LIFECYCLE_PLAN_REJECTED;
                 }
@@ -18847,6 +18900,9 @@ ggml_sycl_lifecycle_result ggml_backend_sycl_stage_load_inventory_plan(const ggm
         // when the early one did not.
         const auto early_candidate =
             early ? ggml_sycl::lifecycle_find_candidate_placement_plan(effect.owner.load.value) : nullptr;
+        if (early_candidate && ggml_sycl_stage_refuse_other_models_plan(early_candidate->plan.get(), early)) {
+            return GGML_SYCL_LIFECYCLE_PLAN_REJECTED;
+        }
         if (early_candidate && ggml_sycl_stage_refuse_cross_card_expert_plan(early_candidate->plan.get())) {
             return GGML_SYCL_LIFECYCLE_PLAN_REJECTED;
         }
@@ -19204,7 +19260,7 @@ static bool ggml_sycl_plan_dry_run_drop_displacing_ring(int                     
     if (ggml_sycl::moe_pp_ring_decide(ggml_sycl::moe_pp_ring_dry_run_answer(can_return, runtime_room)) !=
         ggml_sycl::moe_pp_ring_decision::DROP) {
         ggml_sycl_put_back_ring_terms(device, with_ring);
-        const ggml_sycl_ring_no_weight_room no_room = ggml_sycl_ring_no_weight_room_reason(plan, weight_room);
+        const ggml_sycl_ring_no_weight_room no_room = ggml_sycl_ring_no_weight_room_reason(plan, device, weight_room);
         if (no_room.reason != nullptr) {
             GGML_LOG_INFO(
                 "[PLAN-DRY-RUN] device=%d keeps its PP MoE oneDNN scratch ring (%.1f MB): a drop returns no room it "
@@ -49955,6 +50011,57 @@ static void ggml_sycl_preload_model_weights() {
                     cache->process_deferred_frees_public();
                 }
             };
+            // Waits for every copy this preload submitted: the window first, then the queues, for any submission the
+            // window does not track. A wait that throws is logged and the rest are still waited for; the first
+            // exception is returned for the caller to rethrow. An error that only reaches ggml_sycl_async_handler
+            // does not throw here.
+            auto s1_drain_all = [&](const char * reason) {
+                std::exception_ptr failed;
+                for (auto & pending : s1_in_flight) {
+                    try {
+                        s1_wait_event(pending, reason);
+                    } catch (const ggml_sycl_fallback_error &) {
+                        throw;
+                    } catch (const std::exception & e) {
+                        GGML_LOG_ERROR("[S1-PRELOAD] copy failed: %s: %s\n", pending.label.c_str(), e.what());
+                        if (!failed) {
+                            failed = std::current_exception();
+                        }
+                    }
+                }
+                s1_in_flight.clear();
+                try {
+                    cache->get_queue().wait();
+                    cache->get_bcs_queue().wait_and_throw();
+                    stream.wait();
+                } catch (const sycl::exception & e) {
+                    GGML_LOG_ERROR("[S1-PRELOAD] queue.wait() failed: %s\n", e.what());
+                }
+                return failed;
+            };
+            // A planned weight the preload cannot place ends the load, not the process (llama.cpp-3f0i): no room the plan
+            // could not see (a hole too small, a neighbour that grew after the load began, a charge below what the copy
+            // takes), an owner control that could not be minted, or a materialization that was rejected. The copies in
+            // flight finish first, so the load's abort releases nothing a DMA still writes; the abort gives back what this
+            // load staged.
+            auto s1_refuse_no_room = [&](const char * name, size_t bytes) {
+                s1_drain_all("no-room");
+                const auto plan   = ggml_sycl_cache_plan_owner(cache);
+                size_t     needed = plan->vram_bytes;
+                for (size_t i = 0; plan->multi_device && i < plan->devices.size() && i < plan->per_device_vram.size();
+                     ++i) {
+                    if (plan->devices[i] == device) {
+                        needed = plan->per_device_vram[i];
+                    }
+                }
+                constexpr double MB = 1024.0 * 1024.0;
+                GGML_LOG_ERROR(
+                    "[S1-PRELOAD] load refused: could not place %s (%.1f MB) on device %d: this model needs %.1f MB "
+                    "there, %.1f MB of the shared zone is free and %.1f MB is held by other models\n",
+                    name ? name : "?", bytes / MB, device, needed / MB,
+                    cache->zone_available(ggml_sycl::vram_zone_id::WEIGHT) / MB, cache->other_models_held_bytes() / MB);
+                throw std::runtime_error("S1 preload could not place a planned weight on its device");
+            };
 
             // Part A: configure the host arena once the placement plan is known.
             // This partitions the pre-allocated pinned pool into persistent and
@@ -50802,8 +50909,7 @@ static void ggml_sycl_preload_model_weights() {
                             GGML_LOG_ERROR(
                                 "[S1-PRELOAD] device expert materialization failed after direct-stage attempt: "
                                 "tensor=%s expert=%ld device=%d layout=%s bytes=%zu have_plan=%d "
-                                "zone_used=%.1fMB zone_avail=%.1fMB largest=%.1fMB; aborting before inference with "
-                                "incomplete expert placement\n",
+                                "zone_used=%.1fMB zone_avail=%.1fMB largest=%.1fMB; refusing the load\n",
                                 tensor->name ? tensor->name : "?", (long) e, device,
                                 ggml_sycl_layout_mode_name(expert_preload_layout), expert_preload_bytes,
                                 have_plan ? 1 : 0,
@@ -50816,9 +50922,7 @@ static void ggml_sycl_preload_model_weights() {
                                         "action=stage-device-failed-fatal ok=0\n",
                                         tname.c_str(), (long long) e, device);
                             }
-                            GGML_ABORT(
-                                "[S1-PRELOAD] planned expert materialization failed; aborting before inference with "
-                                "incomplete device placement");
+                            s1_refuse_no_room(tensor->name, expert_preload_bytes);
                         }
                         // Back-pressure: wait on oldest event when window full
                         while (s1_in_flight.size() >= s1_max_in_flight) {
@@ -51200,22 +51304,14 @@ static void ggml_sycl_preload_model_weights() {
                             dense_failed++;
                             if (!ggml_sycl_cache_plan_owner(cache)->entries.empty() &&
                                 (dense_planned_on_this_device || dense_alternate_on_this_device)) {
-                                GGML_ABORT(
-                                    "[S1-PRELOAD] planned dense materialization failed for %s; aborting before "
-                                    "inference "
-                                    "with incomplete device placement",
-                                    tensor->name ? tensor->name : "?");
+                                s1_refuse_no_room(tensor->name, src_size);
                             }
                         }
                     } else {
                         dense_failed++;
                         if (!ggml_sycl_cache_plan_owner(cache)->entries.empty() &&
                             (dense_planned_on_this_device || dense_alternate_on_this_device)) {
-                            GGML_ABORT(
-                                "[S1-PRELOAD] planned dense materialization failed for %s; aborting before inference "
-                                "with "
-                                "incomplete device placement",
-                                tensor->name ? tensor->name : "?");
+                            s1_refuse_no_room(tensor->name, dst_size);
                         }
                     }
                 }
@@ -51226,19 +51322,8 @@ static void ggml_sycl_preload_model_weights() {
                 }
             }
 
-            // Drain remaining in-flight events from sliding window
-            for (auto & pending : s1_in_flight) {
-                s1_wait_event(pending, "bulk-final-drain");
-            }
-            s1_in_flight.clear();
-
-            // Safety net: drain all queues in case of untracked submissions
-            try {
-                cache->get_queue().wait();
-                cache->get_bcs_queue().wait_and_throw();
-                stream.wait();
-            } catch (const sycl::exception & e) {
-                GGML_LOG_ERROR("[S1-PRELOAD] queue.wait() failed: %s\n", e.what());
+            if (const std::exception_ptr failed = s1_drain_all("bulk-final-drain")) {
+                std::rethrow_exception(failed);
             }
             ggml_sycl_watchdog_heartbeat();
 

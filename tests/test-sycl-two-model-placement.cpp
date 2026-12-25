@@ -7,8 +7,12 @@
 // the weights are stand-ins: a buffer type whose name says it is this backend's, so tensor->extra->model_id is the
 // ownership record, over storage no device backs.  No queue or cache is touched.
 //
+// The --arena cases are about the room a second load plans in (llama.cpp-3f0i): the shared KV+weight zone less what
+// the other live models hold.  They run on a real unified_cache on the OpenCL CPU device, so nothing touches a GPU.
+//
 // Usage:
 //   ./build/bin/test-sycl-two-model-placement
+//   ONEAPI_DEVICE_SELECTOR=opencl:cpu ./build/bin/test-sycl-two-model-placement --arena
 
 #include "common.hpp"
 #include "ggml-backend-impl.h"
@@ -16,13 +20,21 @@
 #include "ggml-sycl-test.hpp"
 #include "ggml-sycl.h"
 #include "ggml.h"
+#include "kv-runtime-demotion.hpp"
+#include "mem-handle.hpp"
+#include "test-skip.h"
+#include "unified-cache.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <string>
+#include <sycl/sycl.hpp>
+#include <utility>
 #include <vector>
 
 using namespace ggml_sycl;
@@ -483,9 +495,254 @@ void test_get_rows_follows_its_table() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// --arena: the room a load plans in while another model is loaded.
+// ---------------------------------------------------------------------------
+
+constexpr size_t MOCK_BUDGET = 320ULL * 1024 * 1024;
+constexpr size_t GRAIN       = tlsf_allocator::block_grain;
+
+// The failing pair's figures (B70, Glimmer 30B Q8_0 and its draft model), in MB of a 28207 MB shared zone.
+constexpr size_t ZONE_MB   = 28207;
+constexpr size_t TARGET_MB = 27015;
+constexpr size_t DRAFT_MB  = 1488;
+
+// The mock's environment, set before anything reads it (as test-sycl-lazy-reclaim-mock sets it).
+void set_mock_environment() {
+    setenv("GGML_SYCL_UNIFIED_CACHE_MODE", "per_device", 1);
+    setenv("GGML_SYCL_COMPUTE_ARENA_MB", "1", 1);
+    setenv("GGML_SYCL_RUNTIME_ARENA_MB", "1", 1);
+    unsetenv("GGML_SYCL_NONFA_ATTN_SCRATCH_MB");
+    set_unified_cache_budget(MOCK_BUDGET);
+}
+
+struct mock_arena {
+    sycl::queue     q;
+    unified_cache * cache = nullptr;
+    size_t          zone  = 0;  // the shared KV+weight zone
+
+    // `mb` of the failing run's zone, at this zone's size.
+    size_t scaled(size_t mb) const { return zone / ZONE_MB * mb / GRAIN * GRAIN; }
+
+    // Bytes in the shared zone that no weight entry names: what a live model's weights and KV are to the zone.
+    alloc_owner occupy(size_t bytes) const {
+        allocation_result got = unified_cache_zone_allocate_owner(DEVICE, vram_zone_id::WEIGHT, bytes, GRAIN);
+        CHECK(bool(got), "the mock zone holds the bytes the case occupies");
+        return std::move(got.owner);
+    }
+
+    size_t room(size_t budget = MOCK_BUDGET, size_t * held = nullptr) const {
+        return unified_cache_kv_weight_capacity(DEVICE, budget, /*multi_device=*/false, held);
+    }
+};
+
+// A draft model of eight two-weight layers, `bytes` in all.
+std::vector<std::pair<std::string, size_t>> draft_inventory(size_t bytes) {
+    std::vector<std::pair<std::string, size_t>> inventory;
+    for (int layer = 0; layer < 8; ++layer) {
+        for (const char * role : { "attn_q", "ffn_up" }) {
+            inventory.emplace_back("blk." + std::to_string(layer) + "." + role + ".weight", bytes / 16 / GRAIN * GRAIN);
+        }
+    }
+    return inventory;
+}
+
+placement_plan plan_draft(size_t bytes, size_t host_budget = SIZE_MAX, size_t budget = MOCK_BUDGET) {
+    return compute_placement_plan(draft_inventory(bytes), budget, DEVICE, placement_kv_info{}, nullptr, 0, host_budget);
+}
+
+size_t entries_on_host(const placement_plan & plan) {
+    return std::count_if(plan.entries.begin(), plan.entries.end(),
+                         [](const placement_entry & e) { return !e.on_device; });
+}
+
+std::vector<bool> residencies(const placement_plan & plan) {
+    std::vector<bool> out;
+    for (const placement_entry & e : plan.entries) {
+        out.push_back(e.on_device);
+    }
+    return out;
+}
+
+// No other model live: the room is the budget and the zone as before, whatever occupies the zone, and every plan is
+// the one an empty zone gives.
+void test_room_with_one_model(mock_arena & m) {
+    m.cache->begin_model_load(0);
+    const placement_plan empty = plan_draft(m.scaled(DRAFT_MB));
+    alloc_owner          stays = m.occupy(m.scaled(TARGET_MB));
+
+    m.cache->begin_model_load(0);
+    size_t held = 1;
+    CHECK(m.room(MOCK_BUDGET, &held) == kv_weight_capacity(MOCK_BUDGET, m.zone), "one model: the room as before");
+    CHECK(held == 0, "one model: nothing is held by another");
+    const placement_plan plan = plan_draft(m.scaled(DRAFT_MB));
+    CHECK(residencies(plan) == residencies(empty), "one model: the same plan");
+    CHECK(plan.vram_bytes == empty.vram_bytes && plan.host_bytes == empty.host_bytes, "one model: the same totals");
+    CHECK(plan.other_models_held_bytes == 0, "one model: the plan names no other");
+
+    // Over its host budget, one model is still only warned about (the host ledger), never refused here.
+    const placement_plan over = plan_draft(m.scaled(DRAFT_MB), /*host_budget=*/1, /*budget=*/m.scaled(DRAFT_MB) / 2);
+    CHECK(entries_on_host(over) > 0 && over.host_bytes > over.host_budget, "the plan is over its budget");
+    CHECK(placement_plan_other_models_refusal(over).empty(), "one model: no refusal");
+}
+
+// A live model holds most of the zone: the second load's room is what it left.
+void test_room_beside_a_live_model(mock_arena & m) {
+    const size_t held_bytes = m.scaled(TARGET_MB);
+    alloc_owner  target     = m.occupy(held_bytes);
+    m.cache->begin_model_load(1u << 0);
+
+    size_t held = 0;
+    CHECK(m.room(MOCK_BUDGET, &held) == m.zone - held_bytes, "the room is the zone less the other's bytes");
+    CHECK(held == held_bytes, "the other's bytes are reported");
+    CHECK(m.room(held_bytes + 4096) == 4096, "a budget below the zone loses the other's bytes too");
+    CHECK(m.room(held_bytes / 2) == 0, "a budget below what the other holds leaves no room");
+
+    const size_t         left  = m.zone - held_bytes;
+    const placement_plan small = plan_draft(left / 2);
+    CHECK(entries_on_host(small) == 0, "a draft that fits is wholly on the device");
+
+    // It asks nothing of the host, however small the host budget: what a fresh pinned pool would commit
+    // (host_planned_bytes) is not what the plan puts there.
+    const placement_plan fits = plan_draft(left / 2, /*host_budget=*/1);
+    CHECK(entries_on_host(fits) == 0 && fits.host_bytes == 0, "the draft puts nothing on the host");
+    CHECK(fits.host_planned_bytes > fits.host_budget, "a fresh pinned pool would still pass this budget");
+    CHECK(placement_plan_other_models_refusal(fits).empty(), "nothing overflows: no refusal");
+
+    const placement_plan partly = plan_draft(m.scaled(DRAFT_MB));
+    CHECK(entries_on_host(partly) > 0 && entries_on_host(partly) < partly.entries.size(),
+          "a draft that fits partly puts the rest on the host");
+    CHECK(partly.vram_bytes <= left, "its device bytes are within what was left");
+    CHECK(partly.other_models_held_bytes == held_bytes, "the plan names what the other holds");
+    CHECK(placement_plan_other_models_refusal(partly).empty(), "the host takes the overflow: no refusal");
+
+    // A re-plan of this load, with some of its own weights staged, has the same room and makes the same plan.
+    alloc_owner own = m.occupy(left / 2);
+    CHECK(m.room() == left, "the load's own bytes do not count against it");
+    CHECK(residencies(plan_draft(m.scaled(DRAFT_MB))) == residencies(partly), "the re-plan is the same plan");
+
+    const placement_plan refused = plan_draft(m.scaled(DRAFT_MB), /*host_budget=*/1);
+    const std::string    why     = placement_plan_other_models_refusal(refused);
+    CHECK(refused.host_bytes > refused.host_budget, "its overflow is over the host budget");
+    CHECK(why.find("held by other models") != std::string::npos && why.find(" MB") != std::string::npos,
+          "a plan neither side can hold is refused with its figures");
+
+    // A multi-device plan keeps each device's own part: the second device here has no cache, so nothing is held on it.
+    const std::vector<device_budget> two = {
+        { DEVICE,     MOCK_BUDGET, MOCK_BUDGET },
+        { DEVICE + 1, MOCK_BUDGET, MOCK_BUDGET },
+    };
+    const placement_plan multi = compute_multi_device_plan(
+        two, draft_inventory(m.scaled(DRAFT_MB)), 8, multi_gpu_mode::HYBRID, placement_kv_info{}, nullptr, 0, SIZE_MAX);
+    CHECK(multi.multi_device && multi.other_models_held_bytes == held_bytes, "the two-device plan names the total");
+    CHECK(multi.per_device_other_models_held == std::vector<size_t>({ held_bytes, 0 }),
+          "each device's own part is recorded");
+    CHECK(placement_plan_other_models_held_on(multi, DEVICE) == held_bytes, "the held bytes are the first device's");
+    CHECK(placement_plan_other_models_held_on(multi, DEVICE + 1) == 0, "nothing is held on the second");
+    CHECK(placement_plan_other_models_held_on(partly, DEVICE) == held_bytes, "one device: the plan's figure");
+}
+
+// The figure is the load's own. The load's end clears it, committed or not, so a model freed later is not counted
+// while its neighbour lives, and the next load takes what the zone then holds.
+void test_room_after_the_load_ends(mock_arena & m) {
+    const size_t stays_bytes = m.scaled(DRAFT_MB);
+    const size_t goes_bytes  = m.scaled(TARGET_MB) / 2;
+    const size_t whole       = kv_weight_capacity(MOCK_BUDGET, m.zone);
+    size_t       held        = 1;
+    alloc_owner  stays       = m.occupy(stays_bytes);
+    {
+        alloc_owner goes = m.occupy(goes_bytes);
+        m.cache->begin_model_load((1u << 0) | (1u << 1));
+        CHECK(m.room() == whole - stays_bytes - goes_bytes, "during the load both live models' bytes are held");
+        m.cache->end_model_load();
+        CHECK(m.room(MOCK_BUDGET, &held) == whole && held == 0, "after the load nothing is held");
+    }
+    m.cache->set_live_model_mask(1u << 0);  // the second model's teardown, the first still live
+    held = 1;
+    CHECK(m.room(MOCK_BUDGET, &held) == whole && held == 0, "a freed model's bytes are not held beside a live one");
+    m.cache->begin_model_load(1u << 0);
+    m.room(MOCK_BUDGET, &held);
+    CHECK(held == stays_bytes, "the next load counts what the live model holds now");
+    m.cache->end_model_load();
+}
+
+// A real weight entry's bytes are held while its model lives and are room once the model is freed.
+void test_freed_models_weight_is_room(mock_arena & m) {
+    constexpr size_t WEIGHT_BYTES = 64 * 1024;
+    const size_t     target_bytes = m.scaled(TARGET_MB) / 2;
+    alloc_owner      target       = m.occupy(target_bytes);
+
+    ggml_sycl_cache_id key = {};
+    key.valid              = true;
+    key.model_id           = 4242;
+    key.aux_id             = 1;
+    key.nbytes             = WEIGHT_BYTES;
+    key.name_hash          = 4243;
+    key.type               = GGML_TYPE_F32;
+    key.tp_world_size      = 1;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        key.ne[i]          = i == 0 ? WEIGHT_BYTES / sizeof(float) : 1;
+        key.tp_local_ne[i] = key.ne[i];
+    }
+    void * src = sycl::malloc_host(WEIGHT_BYTES, m.q);
+    std::memset(src, 1, WEIGHT_BYTES);
+    {
+        mem_handle lease;
+        const auto staged = m.cache->direct_stage_expert(key, src, WEIGHT_BYTES, WEIGHT_BYTES, GGML_LAYOUT_AOS, nullptr,
+                                                         nullptr, &m.q, &lease);
+        CHECK(staged.ok, "the third model's weight stages");
+        m.q.wait();
+    }
+    m.cache->note_model_load_end(/*slot=*/2, /*load_txn_id=*/0);
+
+    m.cache->begin_model_load((1u << 0) | (1u << 2));
+    size_t held = 0;
+    m.room(MOCK_BUDGET, &held);
+    CHECK(held == target_bytes + WEIGHT_BYTES, "both live models' bytes are held");
+
+    m.cache->release_model_slot(2);
+    m.cache->begin_model_load(1u << 0);
+    m.room(MOCK_BUDGET, &held);
+    CHECK(held == target_bytes, "a freed model's weight is room again");
+    sycl::free(src, m.q);
+}
+
+int run_arena_cases() {
+    set_mock_environment();
+    mock_arena m;
+    m.q = sycl::queue(sycl::cpu_selector_v, sycl::property::queue::in_order{});
+    if (m.q.get_device().get_info<sycl::info::device::max_mem_alloc_size>() / 100 * 95 < MOCK_BUDGET) {
+        std::fprintf(stderr, "VOID: the device cannot hold the mock arena in one chunk\n");
+        return LLAMA_TEST_EXIT_SKIP;
+    }
+    m.cache = unified_cache_register_for_queue(DEVICE, m.q);
+    if (m.cache == nullptr || !m.cache->arena_active() || m.cache->zone_capacity(vram_zone_id::WEIGHT) == 0) {
+        std::fprintf(stderr, "VOID: the mock cache has no shared zone\n");
+        return LLAMA_TEST_EXIT_SKIP;
+    }
+    m.zone = m.cache->zone_capacity(vram_zone_id::WEIGHT);
+    CHECK(m.zone <= MOCK_BUDGET, "the budget covers the zone");
+
+    test_room_with_one_model(m);
+    test_room_beside_a_live_model(m);
+    test_room_after_the_load_ends(m);
+    test_freed_models_weight_is_room(m);
+    m.cache->set_live_model_mask(0);
+
+    if (g_failures != 0) {
+        std::fprintf(stderr, "test-sycl-two-model-placement --arena: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test-sycl-two-model-placement --arena: all ok\n");
+    return 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--arena") == 0) {
+        return run_arena_cases();
+    }
     setenv("GGML_SYCL_STRICT_LEASES", "0", 1);
     test_small_draft_loaded_after_the_target();
     test_target_loaded_after_the_draft();

@@ -773,7 +773,8 @@ INTERNAL_WRAPPER_SITES = {
         "const auto phase_plan_owner = ggml_sycl_cache_plan_owner(cache);": 1,
         "const auto placement = (*ggml_sycl_cache_plan_owner(cache))": 5,
         # ggml_sycl_moe_plan_owner_for_device fetches the cache's owner once and answers with it: a decode node asks.
-        "const auto plan = ggml_sycl_cache_plan_owner(cache);": 2,
+        # The third is the preload's room refusal, which reads the plan once for the figure it names.
+        "const auto plan = ggml_sycl_cache_plan_owner(cache);": 3,
         "const auto plan_hybrid_owner = ggml_sycl_cache_plan_owner(plan_cache_hybrid);": 1,
         "const auto plan_owner = cache ? ggml_sycl_cache_plan_owner(cache) : nullptr;": 1,
         # Two of these are the preload's: one per tensor for the bulk decline and each expert's slot sizing, and one
