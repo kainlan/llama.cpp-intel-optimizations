@@ -27,6 +27,10 @@ This gate pins the fix, which needs a GPU to run and so is pinned here by its so
     guard is the one file-scope recording_end_guard the keyed segment recorder already used, and it cannot be copied,
     since a copy would end the recording twice.
 
+It also pins that the keyed segment recorder keeps the nodes of a fused Qwen4 recurrent-layer stage that declines
+(llama.cpp-p1ia): the planner leaves every such stage in its segments, and the recording loop dispatches the node
+itself when the stage consumes nothing.
+
 Every claim is checked against the tree, and a fixed table of mutants (each a one-place edit of the tree's text, or one
 move) must each be rejected by the claim it targets, on every run; where a row names a problem, that claim must report
 exactly that one.
@@ -248,6 +252,29 @@ def staged_problems(texts: dict) -> list:
     return problems
 
 
+def function_body(code: str, bare: str, signature: str) -> str:
+    start = code.find(signature)
+    assert start >= 0, "no %s" % signature
+    params_end = match_close(bare, bare.index("(", start))
+    return ws(block_at(code, bare, bare.index("{", params_end)))
+
+
+def keyed_stage_problems(texts: dict) -> list:
+    code, bare = views(texts[SYCL_REL])
+    problems = []
+    planner = function_body(code, bare, "static std::vector<moe_graph_keyed_item> moe_graph_keyed_plan(")
+    if "qwen4_gdn" in planner or "qwen4_decode_gdn" in planner:
+        problems.append("the keyed planner must leave every recurrent-layer stage in its segments")
+    helper = function_body(code, bare, "static bool moe_graph_dispatch_qwen4_block(")
+    if "if (consumed == 0) { return false; }" not in helper:
+        problems.append("moe_graph_dispatch_qwen4_block must return false when no stage consumed a node")
+    recorder = function_body(code, bare, "static void moe_graph_record_segment_slot(")
+    if ("if (!moe_graph_dispatch_qwen4_block(sycl_ctx, cgraph, i, item.end)) { "
+            "moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]); }") not in recorder:
+        problems.append("the keyed recording loop must dispatch a node that no fused stage took")
+    return problems
+
+
 CLAIMS = (
     ("the unrecordable error is its own SYCL-free std::runtime_error, apart from the fallback error", type_problems),
     ("bin-broadcast's recording throw raises the unrecordable error naming the op and source", binbcast_problems),
@@ -257,6 +284,7 @@ CLAIMS = (
     ("the whole-graph re-record runs the graph directly on the unrecordable error",
      lambda t: site_problems(t, REREC_ANCHOR, False)),
     ("one file-scope recording_end_guard ends a recording an exception leaves open", guard_problems),
+    ("a fused recurrent-layer stage that declines keeps its recorded segments", keyed_stage_problems),
 )
 
 
@@ -391,6 +419,18 @@ MUTANTS = (
     ("recording_end_guard drops its copy assignment's explicit delete", 5,
      lambda t: replace_once(t, SYCL_REL, "recording_end_guard & operator=(const recording_end_guard &) = delete;", ""),
      GUARD_COPYABLE),
+    ("the keyed planner takes recurrent-layer stages out of its segments", 6,
+     lambda t: replace_after(t, "moe_graph_keyed_plan(",
+                             "ggml_sycl_qwen4_decode_moe_planned(*sycl_ctx, cgraph, i, qwen4_block)",
+                             "ggml_sycl_qwen4_decode_moe_planned(*sycl_ctx, cgraph, i, qwen4_block) || "
+                             "ggml_sycl::qwen4_gdn::walk(cgraph, i, gdn_block)")),
+    ("the keyed recording loop drops the node a stage declined", 6,
+     lambda t: replace_after(t, "static void moe_graph_record_segment_slot(",
+                             "moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);\n                }",
+                             "}")),
+    ("a declined stage counts as dispatched", 6,
+     lambda t: replace_after(t, "static bool moe_graph_dispatch_qwen4_block(",
+                             "return false;", "return true;")),
 )
 
 
