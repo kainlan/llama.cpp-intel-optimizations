@@ -842,7 +842,9 @@ extern "C" {
     //   leaf     - batch index, in that decode, of the last entry to keep. The root and the entries between are kept
     //   pos_next - the position after the leaf, checked against it
     // For an ordinary (linear) decode, leaf = -1 removes the entries from pos_next on, like llama_memory_seq_rm().
-    // Returns false and changes nothing if there is no such tree, or if rows of the path are no longer in the memory.
+    // Returns false and changes nothing if there is no such tree, if rows of the path are no longer in the memory, or
+    // if llama_memory_seq_add() or llama_memory_seq_div() moved an entry of the tree. A pending tree that was moved
+    // stays pending: the sequence is refused for decode and save until its entries are removed (llama_memory_seq_rm()).
     LLAMA_API bool llama_memory_seq_commit_path(
             struct llama_context * ctx,
                     llama_seq_id   seq_id,
@@ -852,6 +854,8 @@ extern "C" {
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)
+    // With token trees (see llama_batch_ext_set_parent()): a copy of a pending tree is pending as well, and a
+    // destination that holds a pending tree of its own loses it, all but its root
     LLAMA_API void llama_memory_seq_cp(
             llama_memory_t mem,
               llama_seq_id seq_id_src,

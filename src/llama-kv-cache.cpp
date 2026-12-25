@@ -773,6 +773,11 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
             p1 = std::numeric_limits<llama_pos>::max();
         }
 
+        // the record of the destination is replaced below, so a tree of its own could no longer be committed
+        if (seq_tree_pending(seq_id_dst)) {
+            seq_rm(seq_id_dst, v_trees[seq_id_dst].front().pos + 1, -1);
+        }
+
         for (uint32_t i = 0; i < cells.size(); ++i) {
             if (!cells.pos_in(i, p0, p1)) {
                 continue;
@@ -783,10 +788,8 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
             }
         }
 
-        // a copy of a pending tree is pending as well
-        if (!v_trees[seq_id_src].empty()) {
-            v_trees[seq_id_dst] = v_trees[seq_id_src];
-        }
+        // a copy of a pending tree is pending as well, and an old record of the destination ends here
+        v_trees[seq_id_dst] = v_trees[seq_id_src];
 
         return;
     }
@@ -1039,6 +1042,13 @@ bool llama_kv_cache::seq_can_commit_path(llama_seq_id seq_id, llama_pos pos_next
 
     const auto & tree  = v_trees[seq_id];
     const auto & cells = v_cells[seq_to_stream[seq_id]];
+
+    // llama_memory_seq_add() or _div() moved an entry: a commit by this record would leave a moved one behind
+    for (const auto & entry : tree) {
+        if (cells.seq_has(entry.cell, seq_id) && cells.pos_get(entry.cell) != entry.pos) {
+            return false;
+        }
+    }
 
     // the entries are in batch order and a parent is before its children: walk up in one pass from the back
     int32_t idx = leaf;
@@ -2436,7 +2446,8 @@ void llama_kv_cache::set_input_attn_mask(
         const int64_t n_cells = get_size();
 
         if (ubatch->parent) {
-            GGML_ASSERT(sinfo && (int64_t) sinfo->n_stream() == n_stream && (int64_t) sinfo->size() == n_tps);
+            // the slices of the mask are not the KV streams: a unified cache has one stream and can have several slices
+            GGML_ASSERT(sinfo && sinfo->n_stream()*sinfo->size() == n_tokens);
 
             std::bitset<LLAMA_MAX_SEQ> seq_tree;
             for (uint32_t i = 0; i < n_tokens; ++i) {
@@ -2449,7 +2460,7 @@ void llama_kv_cache::set_input_attn_mask(
             for (uint32_t i = 0; i < n_tokens; ++i) {
                 if (seq_tree.test(ubatch->seq_id[i][0])) {
                     const int64_t s = i/n_tps;
-                    cell_entry[s*n_cells + sinfo->idxs[s][i%n_tps]] = i;
+                    cell_entry[s*n_cells + sinfo->idxs[i/sinfo->size()][i%sinfo->size()]] = i;
                 }
             }
         }

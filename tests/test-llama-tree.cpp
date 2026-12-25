@@ -477,13 +477,158 @@ static void test_slot_bound(llama_model * model, bool fa) {
     }
 }
 
+// equal runs of two sequences give the mask one slice per sequence, while the cells are in one stream
+static void test_two_trees(llama_model * model, bool fa) {
+    llama_context_ptr ctx = make_context(model, fa, 2, true);
+    llama_context_ptr ref = make_context(model, fa);
+
+    std::mt19937 rng(7);
+
+    const std::vector<llama_token> s0 = random_tokens(rng, 20);
+    const std::vector<llama_token> s1 = random_tokens(rng, 11);
+    decode_chain(ctx.get(), 0, s0, 0, 0);
+    decode_chain(ctx.get(), 1, s1, 0, 0);
+
+    const tree a = random_tree(rng, 8, 3);
+    const tree b = random_tree(rng, 8, 3);
+
+    std::vector<entry> entries = tree_entries(a, 0, s0.size());
+    for (const auto & e : tree_entries(b, 1, s1.size(), a.n())) {
+        entries.push_back(e);
+    }
+
+    logits_t got;
+    const int32_t rc = decode(ctx.get(), entries, &got);
+    CHECK(rc == 0, "two trees: decode failed, rc = %d", rc);
+    if (rc == 0) {
+        check_tree(ref.get(), s0, a, logits_t(got.begin(), got.begin() + a.n()), "first tree");
+        check_tree(ref.get(), s1, b, logits_t(got.begin() + a.n(), got.end()), "second tree");
+    }
+}
+
+// the same two slices with an ordinary chain of the other sequence in front of the tree
+static void test_beside_chain(llama_model * model, bool fa) {
+    llama_context_ptr ctx = make_context(model, fa, 2, true);
+    llama_context_ptr ref = make_context(model, fa);
+
+    std::mt19937 rng(8);
+
+    const std::vector<llama_token> s0 = random_tokens(rng, 20);
+    std::vector<llama_token>       s1 = random_tokens(rng, 11);
+    decode_chain(ctx.get(), 0, s0, 0, 0);
+    decode_chain(ctx.get(), 1, s1, 0, 0);
+
+    const tree t = random_tree(rng, 8, 3);
+    const std::vector<llama_token> next = random_tokens(rng, t.n());
+
+    std::vector<entry> entries = chain_entries(1, next, s1.size());
+    for (const auto & e : tree_entries(t, 0, s0.size(), next.size())) {
+        entries.push_back(e);
+    }
+
+    logits_t got;
+    const int32_t rc = decode(ctx.get(), entries, &got);
+    CHECK(rc == 0, "tree beside a chain: decode failed, rc = %d", rc);
+    if (rc != 0) {
+        return;
+    }
+
+    check_tree(ref.get(), s0, t, logits_t(got.begin() + next.size(), got.end()), "tree beside a chain");
+
+    s1.insert(s1.end(), next.begin(), next.end());
+
+    llama_memory_clear(llama_get_memory(ref.get()), true);
+    const logits_t want = decode_chain(ref.get(), 0, s1, 0, next.size());
+
+    for (size_t i = 0; i < next.size() && i < want.size(); ++i) {
+        check_logits(got[i], want[i], "chain beside a tree", i);
+    }
+}
+
+// a copy within one stream ends the destination's record: the record of a removed tree must not bound the cell search
+// for the rows that the copy brought
+static void test_copy_old_tree(llama_model * model, bool fa) {
+    llama_context_ptr ctx = make_context(model, fa, 2, true);
+    llama_memory_t    mem = llama_get_memory(ctx.get());
+
+    std::mt19937 rng(9);
+
+    decode_chain(ctx.get(), 0, random_tokens(rng, 20), 0, 0);
+    CHECK(decode(ctx.get(), tree_entries(random_tree(rng, 8, 3), 0, 20)) == 0, "tree decode failed");
+    llama_memory_seq_rm(mem, 0, -1, -1);
+
+    llama_pos pos = 250;
+    decode_chain(ctx.get(), 1, random_tokens(rng, pos), 0, 0);
+    llama_memory_seq_cp(mem, 1, 0, -1, -1);
+
+    for (int i = 0; i < 12; ++i) {
+        const int32_t rc = decode(ctx.get(), chain_entries(1, random_tokens(rng, N_UBATCH), pos));
+        CHECK(rc == 0, "batch %d after the copy: rc = %d", i, rc);
+        if (rc != 0) {
+            return;
+        }
+        pos += N_UBATCH;
+    }
+}
+
+// a copy onto a sequence with a pending tree replaces its record, so that tree has to go, all but its root
+static void test_copy_pending(llama_model * model, bool fa) {
+    llama_context_ptr ctx = make_context(model, fa, 2, true);
+    llama_memory_t    mem = llama_get_memory(ctx.get());
+
+    std::mt19937 rng(10);
+
+    decode_chain(ctx.get(), 0, random_tokens(rng, 20), 0, 0);
+    decode_chain(ctx.get(), 1, random_tokens(rng, 20), 0, 0);
+
+    // sequence 0: three entries below the root and a sibling. sequence 1: two siblings below the root
+    const tree a = { random_tokens(rng, 5), { -1, 0, 1, 2, 0 }, { 0, 1, 2, 3, 1 } };
+    const tree b = { random_tokens(rng, 3), { -1, 0, 0 },       { 0, 1, 1 }       };
+
+    CHECK(decode(ctx.get(), tree_entries(a, 0, 20)) == 0, "first tree decode failed");
+    CHECK(decode(ctx.get(), tree_entries(b, 1, 20)) == 0, "second tree decode failed");
+
+    llama_memory_seq_cp(mem, 1, 0, -1, -1);
+
+    // the copy is pending: keep the root of the copied tree
+    CHECK(llama_memory_seq_commit_path(ctx.get(), 0, 21, 0), "commit of the copied tree failed");
+    CHECK(llama_memory_seq_pos_max(mem, 0) == 20, "rows of the destination's own tree are left, pos_max = %d",
+          llama_memory_seq_pos_max(mem, 0));
+}
+
+// a position shift of a pending tree, here of one entry off the path to be kept: commit must not succeed and leave the
+// moved entry behind
+static void test_shifted_tree(llama_model * model, bool fa) {
+    llama_context_ptr ctx = make_context(model, fa);
+    llama_memory_t    mem = llama_get_memory(ctx.get());
+
+    std::mt19937 rng(11);
+
+    decode_chain(ctx.get(), 0, random_tokens(rng, 20), 0, 0);
+
+    const tree t = { random_tokens(rng, 4), { -1, 0, 0, 2 }, { 0, 1, 1, 2 } };
+    CHECK(decode(ctx.get(), tree_entries(t, 0, 20)) == 0, "tree decode failed");
+
+    llama_memory_seq_add(mem, 0, 22, -1, 5);
+
+    CHECK(!llama_memory_seq_commit_path(ctx.get(), 0, 22, 1), "committed a shifted tree");
+    CHECK(llama_memory_seq_pos_max(mem, 0) == 27, "the memory changed, pos_max = %d",
+          llama_memory_seq_pos_max(mem, 0));
+
+    errors.clear();
+    CHECK(decode(ctx.get(), { { 0, 1, 28, -1 } }) < 0, "accepted: a decode after a shifted tree");
+    check_refused_by("a decode after a shifted tree", "holds an uncommitted token tree");
+}
+
 // the parent links are input data: a chain and trees of the same width run on one graph
 static void test_graph_reuse(llama_model * model, bool fa) {
     llama_context_ptr ctx = make_context(model, fa);
+    llama_context_ptr ref = make_context(model, fa);
 
     std::mt19937 rng(6);
 
-    decode_chain(ctx.get(), 0, random_tokens(rng, 20), 0, 0);
+    const std::vector<llama_token> prefix = random_tokens(rng, 20);
+    decode_chain(ctx.get(), 0, prefix, 0, 0);
 
     CHECK(decode(ctx.get(), chain_entries(0, random_tokens(rng, 16), 20)) == 0, "chain decode failed");
     llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 20, -1);
@@ -493,8 +638,13 @@ static void test_graph_reuse(llama_model * model, bool fa) {
 
         const int32_t n_reused = llama_perf_context(ctx.get()).n_reused;
 
-        CHECK(decode(ctx.get(), tree_entries(t, 0, 20)) == 0, "tree decode failed");
+        logits_t got;
+        const int32_t rc = decode(ctx.get(), tree_entries(t, 0, 20), &got);
+        CHECK(rc == 0, "tree decode failed, rc = %d", rc);
         CHECK(llama_perf_context(ctx.get()).n_reused == n_reused + 1, "round %d: the graph was not reused", round);
+        if (rc == 0) {
+            check_tree(ref.get(), prefix, t, got, "reused graph");
+        }
 
         llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 20, -1);
     }
@@ -789,6 +939,11 @@ int main(int argc, char ** argv) {
         run("slot_bound",    test_slot_bound);
         run("chain",         test_chain);
         run("graph_reuse",   test_graph_reuse);
+        run("two_trees",     test_two_trees);
+        run("beside_chain",  test_beside_chain);
+        run("copy_old_tree", test_copy_old_tree);
+        run("copy_pending",  test_copy_pending);
+        run("shifted_tree",  test_shifted_tree);
 
         const int before = n_fail;
         test_refusals(model.get());
