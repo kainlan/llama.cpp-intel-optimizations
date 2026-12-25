@@ -736,6 +736,11 @@ cannot be reserved, the context opens as today. 8,192 cells hold the 4,493-token
 63 triplets, 0.8 to 1.0 percent of those resident (measured: 62 of 7,465 at e7a521a602, 63 of 6,604 at 6eed1f029a). A
 larger room waits for the prompt price, which is **not known** (condition 2).
 
+Only `qwen4exp` asks for a room, and a plan with more than one KV stream gets none. From the plan to the context that
+allocates the slots, the room is not free KV room. `ggml_sycl_kv_capacity_live()` takes its bytes off the live KV
+headroom, and the runtime-context transaction counts them as pending KV. Once the device holds the slots, the live
+headroom already excludes them.
+
 **Graph memory.** The device compute buffer is already reserved for the host form at the full context: 2,754.6 MiB
 (measured). The whole short arm, prompts of 512 tokens included, needed 528.2 MiB at 2,048 cells (measured). A
 one-token graph over 8,192 cells should fit in the existing buffer (inferred), and the allocator replaces a buffer

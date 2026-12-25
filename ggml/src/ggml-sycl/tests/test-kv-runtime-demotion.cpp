@@ -3591,6 +3591,14 @@ static int case_decode_room_switch_off() {
     const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
     CHECK_EQ(room.refusal, ggml_sycl::kv_decode_room_refusal::OFF, "nobody asked");
     CHECK(room.bytes == 0 && room.n_cells == 0 && room.slots.empty(), "the switch off takes nothing from the plan");
+
+    // with the switch on, a model whose architecture builds no room asks for the switch-off plan
+    using ggml_sycl::kv_decode_room_wanted_cells;
+    in.wanted_cells = kv_decode_room_wanted_cells("1", false);
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(in).refusal, ggml_sycl::kv_decode_room_refusal::OFF, "no room for it");
+    CHECK_EQ(kv_decode_room_wanted_cells("1", true), ggml_sycl::KV_DECODE_ROOM_CELLS, "the switch asks");
+    CHECK_EQ(kv_decode_room_wanted_cells(nullptr, true), 0, "unset");
+    CHECK_EQ(kv_decode_room_wanted_cells("0", true), 0, "any other value is off");
     return 0;
 }
 
@@ -3629,6 +3637,36 @@ static int case_decode_room_covers_the_layers_it_demotes() {
     CHECK(room.held(), "the room is held");
     CHECK_EQ(room.slots.size(), 2, "both layers get a slot");
     CHECK_EQ(room.bytes, 2 * 8192 * LAYER_ROW, "and both are charged");
+    return 0;
+}
+
+// The context opens before the room is allocated, so the free figure its KV fit reads still holds the room's bytes.
+// Counted as KV room, they put a layer the planner moved for the room back on the card.
+static int case_decode_room_is_not_free_kv() {
+    using namespace decode_room_fixture;
+    using ggml_sycl::kv_decode_room_unheld_bytes;
+    ggml_sycl::kv_decode_room_input in = ten_layers();
+    in.slots.resize(2);
+    in.slots[0].kv_device = 0;
+    const size_t free     = LAYER_ROW * N_CTX + ggml_sycl::kv_alloc_slack_per_layer;  // the experts leave this free
+    in.pack_bound         = in.remaining - free;
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
+    CHECK(room.held() && room.slots.size() == 2, "the planner moved layer 0 to the host for the room");
+
+    ggml_sycl::kv_residency_input open;
+    open.load_kv_device = { 0, -1 };
+    open.layer_kv_bytes = { LAYER_ROW * N_CTX, LAYER_ROW * N_CTX };
+    open.swa_layer_mask = { 0, 0 };
+    open.devices        = { 0 };
+    open.available      = { free - kv_decode_room_unheld_bytes(room, 0, 0, false, true) };
+    CHECK_EQ(ggml_sycl::plan_runtime_kv_residency(open).kv_device[0], -1, "and the context keeps it there");
+
+    CHECK_EQ(kv_decode_room_unheld_bytes(room, 0, 0, true, true), 0, "held slots are allocated, not free");
+    CHECK_EQ(kv_decode_room_unheld_bytes(room, 0, 1, false, true), 0, "another device loses nothing");
+    CHECK_EQ(kv_decode_room_unheld_bytes(room, 0, 0, false, false), 0, "a context the room does not serve");
+    CHECK_EQ(kv_decode_room_unheld_bytes(ggml_sycl::kv_decode_room(), 0, 0, false, true), 0, "no room planned");
+    CHECK(ggml_sycl::kv_decode_room_serves(false, 1) && ggml_sycl::kv_decode_room_serves(true, 4), "one stream");
+    CHECK(!ggml_sycl::kv_decode_room_serves(false, 4), "four streams");
     return 0;
 }
 
@@ -5100,6 +5138,9 @@ int main() {
         return rc;
     }
     if (int rc = run_case("decode_room_covers_the_layers_it_demotes", case_decode_room_covers_the_layers_it_demotes)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_is_not_free_kv", case_decode_room_is_not_free_kv)) {
         return rc;
     }
     if (int rc = run_case("decode_room_refusals", case_decode_room_refusals)) {

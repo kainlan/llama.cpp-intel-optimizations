@@ -4521,8 +4521,10 @@ no larger than the one the load sized it for, when it keeps the load's ring (see
   and the all-VRAM `-c` hints also read: the live KV headroom
   (`unified_cache_kv_vram_available()`, read now, so after anything that yielded
   VRAM to KV), plus an admitted context's already-allocated KV, plus this
-  device's ring slots in the KV zone. A refusal names the largest `-ub`
-  (multiple of 32) that fits, as before.
+  device's ring slots in the KV zone, less the bytes of a planned decode KV
+  room whose slots the device does not hold yet (section 8.5 of
+  [sycl-kv-commits-with-fill.md](../design/sycl-kv-commits-with-fill.md)). A
+  refusal names the largest `-ub` (multiple of 32) that fits, as before.
 
 B50 GPT-OSS figures, with 370.8 MB of RUNTIME left after the weight slot:
 

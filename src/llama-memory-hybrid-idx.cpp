@@ -58,8 +58,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
     }()) {
-    // only the qwen4exp graph keys its reuse on the form, another one could run a graph that names the other tensors
-    if (no_alloc || model.arch != LLM_ARCH_QWEN4EXP) {
+    if (no_alloc || !llama_kv_room_arch(model.arch)) {
         return;
     }
 

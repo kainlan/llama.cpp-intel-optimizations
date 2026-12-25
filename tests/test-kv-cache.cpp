@@ -400,6 +400,21 @@ struct room_pair {
     void seq_rm(llama_seq_id seq, llama_pos p0, llama_pos p1) {
         room_expect(dev->seq_rm(seq, p0, p1) == host->seq_rm(seq, p0, p1), "seq_rm differs", name);
     }
+
+    // only a whole sequence copies, into one that holds nothing
+    void seq_cp(llama_seq_id src, llama_seq_id dst) {
+        seq_rm(dst, -1, -1);
+        dev->seq_cp(src, dst, -1, -1);
+        host->seq_cp(src, dst, -1, -1);
+        next[dst] = next[src];
+    }
+
+    // of the two sequences, `seq` stays
+    void seq_keep(llama_seq_id seq) {
+        dev->seq_keep(seq);
+        host->seq_keep(seq);
+        next[1 - seq] = 0;
+    }
 };
 
 // the CPU buffer type, with room for `room_buffers_left` buffers
@@ -828,6 +843,8 @@ static void test_decode_room() {
     // that fail in either direction
     uint32_t n_refused_steps = 0;
     uint32_t n_refused_reads = 0;
+    uint32_t n_copies_of_seq = 0;
+    uint32_t n_keeps         = 0;
     for (uint32_t seed = 1; seed <= 20; ++seed) {
         room_queue q;  // outlives the memory
         room_pair  m(*model, "random");
@@ -858,7 +875,7 @@ static void test_decode_room() {
             budget                 = INT_MAX;
             // every one-token step may move in: the run compares bytes, the stay rule has its own test
             m.dev->get_room()->get_stay() = llama_kv_room_stay{};
-            switch (rand(24)) {
+            switch (rand(26)) {
                 case 0:
                     m.step(2 + rand(6), seq);
                     break;
@@ -952,6 +969,15 @@ static void test_decode_room() {
                     } catch (const std::runtime_error &) {
                     }
                     break;
+                case 14:
+                    // the two sequences then share cells and pooled rows
+                    m.seq_cp(seq, 1 - seq);
+                    ++n_copies_of_seq;
+                    break;
+                case 15:
+                    m.seq_keep(seq);
+                    ++n_keeps;
+                    break;
                 default:
                     n_room += m.step(1, seq) == LLAMA_KV_FORM_ROOM;
                     break;
@@ -964,6 +990,7 @@ static void test_decode_room() {
     }
     room_expect(n_refused_steps > 0 && n_refused_reads > 0, "no copy of the run failed a step and a state read",
                 "random");
+    room_expect(n_copies_of_seq > 0 && n_keeps > 0, "the run copied or kept no sequence", "random");
 }
 
 int main() {

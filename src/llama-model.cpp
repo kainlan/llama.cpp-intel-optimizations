@@ -451,6 +451,7 @@ static std::unique_ptr<bool[]> llama_model_sycl_attn_sinks_layers(const llama_mo
 }
 
 static void llama_model_sycl_populate_inventory(ggml_sycl_tensor_inventory &         inventory,
+                                                llm_arch                             arch,
                                                 std::vector<ggml_sycl_tensor_info> & tensors,
                                                 const bool *                         swa_layer_mask,
                                                 const bool *                         sinks_layer_mask,
@@ -655,6 +656,8 @@ static void llama_model_sycl_populate_inventory(ggml_sycl_tensor_inventory &    
     // The weight layer that executes each KV slot (llama_model_sycl_build_kv_layer_arrays), one entry per slot.
     inventory.kv_layer_phys       = kv_layer_phys;
     inventory.kv_layer_phys_count = kv_layer_phys != nullptr ? n_layer : 0;
+    // whether the planner may reserve device memory for this model's decode KV room
+    inventory.kv_decode_room_arch = llama_kv_room_arch(arch);
 
     uint32_t    n_head_ctx_max        = 0;
     uint32_t    n_head_swa_max        = 0;
@@ -854,11 +857,11 @@ static bool llama_model_sycl_build_early_inventory(llama_model_loader &         
     const std::unique_ptr<bool[]> sinks_layer_mask = llama_model_sycl_attn_sinks_layers(model, ml, n_layer);
 
     ggml_sycl_tensor_inventory & inventory = out.inventory;
-    llama_model_sycl_populate_inventory(inventory, out.tensors, out.swa_layer_mask.get(), sinks_layer_mask.get(),
-                                        out.kv_layer_arrays.k_width.get(), out.kv_layer_arrays.v_width.get(),
-                                        out.kv_layer_arrays.kind.get(), out.kv_layer_arrays.idx_k_width.get(),
-                                        out.kv_layer_arrays.phys.get(), out.total_size, max_pp_pipeline_weight_bytes,
-                                        hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint());
+    llama_model_sycl_populate_inventory(
+        inventory, model.arch, out.tensors, out.swa_layer_mask.get(), sinks_layer_mask.get(),
+        out.kv_layer_arrays.k_width.get(), out.kv_layer_arrays.v_width.get(), out.kv_layer_arrays.kind.get(),
+        out.kv_layer_arrays.idx_k_width.get(), out.kv_layer_arrays.phys.get(), out.total_size,
+        max_pp_pipeline_weight_bytes, hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint());
     llama_model_sycl_set_inventory_host_backing(inventory, ml, use_mlock);
     llama_model_sycl_set_inventory_lazy_tables(inventory, ml, out.lazy);
     return true;
@@ -936,7 +939,7 @@ static void llama_model_sycl_set_late_inventory(llama_model_loader & ml,
     const std::unique_ptr<bool[]> sinks_layer_mask = llama_model_sycl_attn_sinks_layers(model, ml, n_layer);
 
     ggml_sycl_tensor_inventory inventory = {};
-    llama_model_sycl_populate_inventory(inventory, tensors, swa_layer_mask.get(), sinks_layer_mask.get(),
+    llama_model_sycl_populate_inventory(inventory, model.arch, tensors, swa_layer_mask.get(), sinks_layer_mask.get(),
                                         kv_layer_arrays.k_width.get(), kv_layer_arrays.v_width.get(),
                                         kv_layer_arrays.kind.get(), kv_layer_arrays.idx_k_width.get(),
                                         kv_layer_arrays.phys.get(), total_size, max_pp_pipeline_weight_bytes, hparams,
