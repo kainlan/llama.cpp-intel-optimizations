@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <utility>
 
 // Whether a ubatch of a llama_decode call is a check batch: the call carries 2 to 4 tokens and asks for the output of
 // every one of them, on one sequence, in a causal generation context. Speculative decoding sends such a call to check
@@ -29,3 +31,15 @@ inline bool llama_is_check_batch(uint32_t n_tokens_batch,
 inline bool llama_is_draft_call(bool mtp_context, uint32_t n_tokens_batch, uint32_t n_seqs_ubatch) {
     return mtp_context && (n_tokens_batch == 1 || (n_tokens_batch >= 2 && n_tokens_batch <= 4 && n_seqs_ubatch == 1));
 }
+
+// Holds the mark for one ubatch's graph: set on entry, taken off on every way out, a throw included.
+struct llama_check_batch_mark {
+    llama_check_batch_mark(std::function<void(bool)> set_mark, bool marked) : set(std::move(set_mark)) { set(marked); }
+
+    ~llama_check_batch_mark() { set(false); }
+
+    llama_check_batch_mark(const llama_check_batch_mark &)             = delete;
+    llama_check_batch_mark & operator=(const llama_check_batch_mark &) = delete;
+
+    std::function<void(bool)> set;
+};

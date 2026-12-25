@@ -1,7 +1,8 @@
-// A marked check batch of 1 to 4 tokens through the decode routes of MUL_MAT_ID: a planned
-// model of synthetic Q8_0 experts, half of them on the card and half on the host, run with 1 to 4 rows marked as a
-// check batch, and with 2 to 4 rows unmarked (the general prompt route). Every output is compared with ggml-cpu's
-// MUL_MAT_ID on the same bytes.
+// A marked check batch of 1 to 4 tokens through the decode routes of MUL_MAT_ID: a planned model of synthetic Q8_0
+// experts, run with 1 to 4 rows marked as a check batch, and with 2 to 4 rows unmarked (the general prompt route).
+// Half of the experts are on the card and half on the host, which takes the event-chained hybrid route; with
+// --all-on-card every expert is on the card, which takes the direct route. Every output is compared with ggml-cpu's
+// MUL_MAT_ID on the same bytes. The one-op graph is too small to be recorded, so replay is not covered.
 //
 // --plant-wrong-row-order compares each row of a multi-row run with its neighbour's reference; the test must then
 // fail, which shows the comparison sees a row mix-up.
@@ -36,7 +37,7 @@ constexpr int n_hidden     = 2048;
 constexpr int n_out        = 64;
 constexpr int n_card       = 16;  // experts the capped pack keeps on the card
 constexpr int n_tokens_max = 4;
-constexpr int n_iterations = 3;   // warm-up, record and replay of the graph's segments
+constexpr int n_iterations = 3;   // each with its own ids and activations
 
 const char * const tensor_names[] = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
                                       "blk.0.ffn_down_exps.weight" };
@@ -159,7 +160,7 @@ void check_rows(const std::vector<float> & got,
     require(tokens == 1 || !row_matches(got, ref, 0, 1), std::string(what) + ": rows 0 and 1 do not differ");
 }
 
-void require_split(const moe_planned_fixture::planned_model & model) {
+void require_split(const moe_planned_fixture::planned_model & model, bool all_on_card) {
     const auto live = ggml_sycl::lifecycle_find_placement_plan(model.model.model_id, model.model.load_txn_id);
     require(live && live->plan, "the model's placement plan was not found");
     std::vector<int> on_card(n_experts, -1);
@@ -178,7 +179,9 @@ void require_split(const moe_planned_fixture::planned_model & model) {
                 card |= where == 1;
                 host |= where == 0;
             }
-            require(card && host, "row " + std::to_string(t) + " does not select both card and host experts");
+            require(card && host != all_on_card,
+                    "row " + std::to_string(t) +
+                        (all_on_card ? " selects a host expert" : " does not select both card and host experts"));
         }
     }
 }
@@ -202,7 +205,7 @@ void commit_host_pools(ggml_backend_t backend, ggml_backend_t cpu, ggml_tensor *
             "the host pool plan was refused");
 }
 
-int run(bool plant) {
+int run(bool plant, bool all_on_card) {
     // The route lines are the evidence of which path ran.
 #if defined(_WIN32)
     require(_putenv_s("GGML_SYCL_MOE_ROUTE_LOG", "1") == 0, "route log");
@@ -219,10 +222,10 @@ int run(bool plant) {
     std::mt19937                       rng(1234);
     moe_planned_fixture::planned_shape shape{ GGML_TYPE_Q8_0, n_experts, n_slots, n_hidden, n_out,
                                               tensor_names,   3,         512,     512 };
-    ggml_sycl_q1_nvfp4_test_cap_device_expert_groups(n_card);
+    ggml_sycl_q1_nvfp4_test_cap_device_expert_groups(all_on_card ? -1 : n_card);
     moe_planned_fixture::planned_model model(shape, "test-moe-check-batch-device.gguf", rng);
     ggml_sycl_q1_nvfp4_test_cap_device_expert_groups(-1);
-    require_split(model);
+    require_split(model, all_on_card);
 
     ggml_backend_reg_t reg  = ggml_backend_dev_backend_reg(ggml_backend_get_device(model.backend));
     using set_check_batch_t = void (*)(ggml_backend_t, bool);
@@ -248,10 +251,15 @@ int run(bool plant) {
             const auto got = marked.run(model.backend, tokens, iteration);
             set_check_batch(model.backend, false);
             check_rows(got, ref, tokens, plant, "marked");
-            const std::string line =
-                "route=hybrid rows=" + std::to_string(tokens * n_slots) + " tokens=" + std::to_string(tokens) + "\n";
-            require(tokens == 1 || g_log.find(line) != std::string::npos,
-                    "a marked check batch did not take the hybrid decode route");
+            const std::string rows =
+                " rows=" + std::to_string(tokens * n_slots) + " tokens=" + std::to_string(tokens) + "\n";
+            const size_t      at   = g_log.find(rows);
+            // the route's name stands before the row count on the same line
+            const size_t      from = at == std::string::npos ? 0 : g_log.rfind('\n', at) + 1;
+            const std::string line = at == std::string::npos ? "" : g_log.substr(from, at - from);
+            require(tokens == 1 || line.find(all_on_card ? "decode direct" : "route=hybrid") != std::string::npos,
+                    std::string("a marked check batch did not take the ") + (all_on_card ? "direct" : "hybrid") +
+                        " decode route");
         }
 
         if (tokens == 1) {
@@ -275,13 +283,20 @@ int run(bool plant) {
 }  // namespace
 
 int main(int argc, char ** argv) {
-    const bool plant = argc == 2 && std::strcmp(argv[1], "--plant-wrong-row-order") == 0;
-    if (argc != 1 && !plant) {
-        std::fprintf(stderr, "usage: %s [--plant-wrong-row-order]\n", argv[0]);
-        return 1;
+    bool plant       = false;
+    bool all_on_card = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--plant-wrong-row-order") == 0) {
+            plant = true;
+        } else if (std::strcmp(argv[i], "--all-on-card") == 0) {
+            all_on_card = true;
+        } else {
+            std::fprintf(stderr, "usage: %s [--all-on-card] [--plant-wrong-row-order]\n", argv[0]);
+            return 1;
+        }
     }
     try {
-        return run(plant);
+        return run(plant, all_on_card);
     } catch (const std::exception & e) {
         std::printf("FAIL: %s\n", e.what());
         return 1;

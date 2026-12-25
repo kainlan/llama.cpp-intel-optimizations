@@ -709,6 +709,18 @@ static bool ggml_sycl_fa_mask_sinks_refresh_safe(const ggml_cgraph * cgraph) {
     return true;
 }
 
+// fa_decode_kernel_obs counts one-row dispatches only, so its clearance covers one-row attention only. A check batch
+// (2 to 4 rows) is decode too, but it takes other attention kernels, and no recording of those has been verified.
+static bool ggml_sycl_fa_one_row(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node && node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0] && node->src[0]->ne[1] > 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool ggml_sycl_graph_has_op(const ggml_cgraph * cgraph, enum ggml_op op) {
     if (!cgraph) {
         return false;
@@ -118913,7 +118925,7 @@ class ggml_sycl_block_exec_dense_run {
                     break;
             }
             f.fa_observed_safe   = ctx_.fa_decode_kernel_obs.all_verified_safe();
-            f.fa_mask_sinks_safe = ggml_sycl_fa_mask_sinks_refresh_safe(cgraph_);
+            f.fa_mask_sinks_safe = ggml_sycl_fa_one_row(cgraph_) && ggml_sycl_fa_mask_sinks_refresh_safe(cgraph_);
         }
         graphs_off_ = ggml_sycl::dense_exec_graph_first_off(f);
         split_lap(split_.facts_us);
@@ -139339,7 +139351,9 @@ normal_dispatch:
         // check (mask/sinks now dims-checked too, see task comment c-wbw9)
         // plus the standard input-refresh mechanism, so re-scanning every
         // node on the steady-state replay hot path would be pure overhead.
-        const bool coverage_ok = sycl_ctx->exec_graph != nullptr || ggml_sycl_fa_mask_sinks_refresh_safe(cgraph);
+        // The row count is asked on every call: a check batch can meet a one-token exec_graph.
+        const bool coverage_ok                         = ggml_sycl_fa_one_row(cgraph) &&
+                                 (sycl_ctx->exec_graph != nullptr || ggml_sycl_fa_mask_sinks_refresh_safe(cgraph));
         const bool engage =
             allow_mode == ggml_sycl_fa_graph_allow_mode::FORCE_ON ||
             (allow_mode == ggml_sycl_fa_graph_allow_mode::AUTO && observed_all_verified_safe && coverage_ok);

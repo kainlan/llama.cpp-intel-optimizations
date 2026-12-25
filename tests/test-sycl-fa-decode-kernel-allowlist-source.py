@@ -36,6 +36,16 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "ggml/src/ggml-sycl/common.hpp"
+GATES = ROOT / "ggml/src/ggml-sycl/ggml-sycl.cpp"
+
+# The observation counts one-row dispatches only (ne01 <= 1), so both gates that act on it must also require that the
+# graph's attention has one row: a check batch of 2 to 4 rows is decode too, and takes kernels nobody observed
+# (llama.cpp-1yvn).
+ONE_ROW_FN = "static bool ggml_sycl_fa_one_row(const ggml_cgraph * cgraph) {"
+ONE_ROW_GATES = (
+    r"const bool coverage_ok\s*=\s*ggml_sycl_fa_one_row\(cgraph\)\s*&&\s*\(",
+    r"f\.fa_mask_sinks_safe\s*=\s*ggml_sycl_fa_one_row\(cgraph_\)\s*&&",
+)
 
 OBSERVATION_STRUCT = "struct fa_decode_kernel_observation {"
 CLASSIFY_FN = "static kernel_family classify(const char * kernel) {"
@@ -165,6 +175,34 @@ def allowlist_violations(source: str) -> list[str]:
         )
 
     return found
+
+
+def one_row_violations(source: str) -> list[str]:
+    found: list[str] = []
+    body = function_or_none(source, ONE_ROW_FN)
+    if body is None:
+        found.append(f"{ONE_ROW_FN} is missing")
+    elif not re.search(r"GGML_OP_FLASH_ATTN_EXT[^{]*src\[0\]->ne\[1\] > 1\) \{\s*return false;", body):
+        found.append("ggml_sycl_fa_one_row() no longer refuses attention of more than one row")
+    for gate in ONE_ROW_GATES:
+        if len(re.findall(gate, source)) != 1:
+            found.append(f"a recording gate does not require one-row attention: {gate}")
+    # one definition of each fact, or a new gate could read the observation without the row check
+    if source.count("fa_decode_kernel_obs.all_verified_safe()") != len(ONE_ROW_GATES):
+        found.append("all_verified_safe() is read by a gate this test does not know")
+    return found
+
+
+def test_recording_gates_require_one_row() -> None:
+    source = GATES.read_text()
+    assert one_row_violations(source) == []
+    for old, new in (
+        ("const bool coverage_ok = ggml_sycl_fa_one_row(cgraph) && (", "const bool coverage_ok = ("),
+        ("f.fa_mask_sinks_safe = ggml_sycl_fa_one_row(cgraph_) && ", "f.fa_mask_sinks_safe = "),
+        ("node->src[0]->ne[1] > 1) {\n            return false;", "node->src[0]->ne[1] > 4) {\n            return false;"),
+    ):
+        assert source.count(old) == 1, f"mutation anchor not unique: {old}"
+        assert one_row_violations(source.replace(old, new)), f"mutation was not witnessed: {new}"
 
 
 def test_decode_kernel_allowlist_is_positive_and_named() -> None:

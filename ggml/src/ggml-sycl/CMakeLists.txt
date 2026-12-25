@@ -9693,9 +9693,10 @@ if (BUILD_TESTING AND NOT GGML_BACKEND_DL)
         ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;GGML_SYCL_OP_TIMEOUT_MS=110000"
         TIMEOUT 120)
 
-    # A marked check batch of 1 to 4 tokens through the decode routes, experts split between the card
-    # and the host by the device expert group cap. It loads a planned model onto the card, so it carries "cache" and
-    # runs by name or in the serial cache pass. --plant-wrong-row-order is its own negative control, run by hand.
+    # A marked check batch of 1 to 4 tokens through the decode routes: experts split between the card and the host by
+    # the device expert group cap (hybrid route), or all on the card (direct route). Each loads a planned model onto
+    # the card, so it carries "cache" and runs by name or in the serial cache pass. --plant-wrong-row-order is the
+    # negative control of both, run by hand.
     add_executable(test-moe-check-batch-device
         tests/test-moe-check-batch-device.cpp)
     target_include_directories(test-moe-check-batch-device PRIVATE
@@ -9707,7 +9708,14 @@ if (BUILD_TESTING AND NOT GGML_BACKEND_DL)
     set_target_properties(test-moe-check-batch-device PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_test(NAME sycl-moe-check-batch-device COMMAND test-moe-check-batch-device)
+    add_test(NAME sycl-moe-check-batch-device-all-on-card COMMAND test-moe-check-batch-device --all-on-card)
     set_tests_properties(sycl-moe-check-batch-device PROPERTIES
+        LABELS "sycl;moe;device;cache;production-route"
+        SKIP_RETURN_CODE 77
+        RUN_SERIAL TRUE
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;GGML_SYCL_OP_TIMEOUT_MS=110000"
+        TIMEOUT 180)
+    set_tests_properties(sycl-moe-check-batch-device-all-on-card PROPERTIES
         LABELS "sycl;moe;device;cache;production-route"
         SKIP_RETURN_CODE 77
         RUN_SERIAL TRUE

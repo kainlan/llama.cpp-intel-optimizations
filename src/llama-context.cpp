@@ -7049,16 +7049,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        // marked for this ubatch's graph, unmarked again once it has been computed or has failed
         const bool check_batch = llama_is_check_batch(n_tokens_all, n_outputs_all, ubatch.n_tokens, ubatch.n_seqs_unq,
                                                       cparams.causal_attn, cparams.embeddings);
         const bool draft_call =
             llama_is_draft_call(cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP, n_tokens_all, ubatch.n_seqs_unq);
-        set_check_batch(check_batch || draft_call);
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        const llm_graph_result * res = nullptr;
+        {
+            const llama_check_batch_mark mark([this](bool on) { set_check_batch(on); }, check_batch || draft_call);
 
-        set_check_batch(false);
+            res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module

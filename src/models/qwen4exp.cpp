@@ -744,7 +744,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     const bool crop = crop_before_nextn(inp_out_ids);
     if (crop) {
         // everything below is per token, so drop the rows that produce no output. The draft driver feeds the prompt
-        // and the last checked batch with no output at all: only the attention's cache writes are left of those calls
+        // and the last checked batch with no output at all: those calls stop after the attention, which they need for
+        // its cache writes
         cur             = ggml_get_rows(ctx0, cur, inp_out_ids);
         attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
 

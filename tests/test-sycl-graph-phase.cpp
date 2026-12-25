@@ -10,6 +10,7 @@
 #include "ggml-sycl/graph-signature.hpp"
 
 #include <cstdio>
+#include <stdexcept>
 
 #define CHECK(cond, msg)                      \
     do {                                      \
@@ -268,6 +269,29 @@ int test_draft_call_rule() {
     return 0;
 }
 
+// The mark ends with its ubatch, also when the computation throws.
+int test_mark_is_scoped() {
+    bool       marked = false;
+    const auto set    = [&](bool on) {
+        marked = on;
+    };
+    bool seen = false;
+    {
+        const llama_check_batch_mark mark(set, true);
+        seen = marked;
+    }
+    CHECK(seen && !marked, "the mark holds inside its scope and is off after it");
+    seen = false;
+    try {
+        const llama_check_batch_mark mark(set, true);
+        seen = marked;
+        throw std::runtime_error("compute");
+    } catch (const std::runtime_error &) {
+    }
+    CHECK(seen && !marked, "a throw takes the mark off");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -282,6 +306,7 @@ int main() {
     rc |= test_signature_separates_row_counts();
     rc |= test_check_batch_rule();
     rc |= test_draft_call_rule();
+    rc |= test_mark_is_scoped();
     if (rc == 0) {
         std::printf("test-sycl-graph-phase: all checks passed\n");
     }
