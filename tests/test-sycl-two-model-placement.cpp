@@ -456,6 +456,29 @@ void test_layer_map_follows_its_model() {
     CHECK(map.on_cpu.size() == 30 && map.on_cpu[25] && map.plan_forced[25], "a host layer past the inventory's count");
 }
 
+// A token embedding the plan keeps on the host is read by its GET_ROWS on the CPU backend; a device one stays on SYCL.
+void test_get_rows_follows_its_table() {
+    for (bool on_host : { true, false }) {
+        test_model       model(71001);
+        published_models models;
+        placement_plan   plan = all_on_device(10);
+        placement_entry  e;
+        e.name          = "token_embd.weight";
+        e.get_rows_only = true;
+        e.on_device     = !on_host;
+        e.target_device = on_host ? -1 : DEVICE;
+        plan.entries.push_back(e);
+        plan.build_index();
+        models.load(model.id, std::move(plan));
+
+        ggml_tensor * table = model.weight("token_embd.weight");
+        ggml_tensor * ids   = ggml_new_tensor_1d(model.ctx, GGML_TYPE_I32, 4);
+        ggml_tensor * rows  = ggml_get_rows(model.ctx, table, ids);
+        ggml_set_name(rows, "inp_tokens");
+        CHECK(declined(rows) == on_host, "GET_ROWS goes where its table is");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -472,6 +495,7 @@ int main() {
     test_host_weight_in_a_cpu_buffer();
     test_weight_with_no_model_id_is_not_resolved();
     test_layer_map_follows_its_model();
+    test_get_rows_follows_its_table();
     if (g_failures != 0) {
         std::fprintf(stderr, "test-sycl-two-model-placement: %d failure(s)\n", g_failures);
         return 1;
