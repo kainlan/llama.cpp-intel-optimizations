@@ -6371,10 +6371,42 @@ enum class ggml_sycl_planned_weight_residency : uint8_t {
     HOST    = 2,
 };
 
+// True for the buffer types this backend makes: their names all start with "SYCL".
+inline bool ggml_sycl_buft_is_ours(ggml_backend_buffer_type_t buft) {
+    return std::strncmp(ggml_backend_buft_name(buft), "SYCL", 4) == 0;
+}
+
+// True for a tensor another backend holds in host memory, such as a ggml-cpu buffer.  The CPU_REPACK buffer type has
+// no is_host, so its device answers too.
+inline bool ggml_sycl_tensor_in_foreign_host_buffer(const ggml_tensor * tensor) {
+    while (tensor && tensor->view_src) {
+        tensor = tensor->view_src;
+    }
+    if (!tensor || !tensor->buffer) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(tensor->buffer);
+    if (ggml_sycl_buft_is_ours(buft)) {
+        return false;
+    }
+    if (ggml_backend_buft_is_host(buft)) {
+        return true;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    return dev && (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+                   ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL);
+}
+
 inline ggml_sycl_planned_weight_residency ggml_sycl_get_planned_weight_residency(const ggml_tensor * tensor,
                                                                                  int                 device) {
     if (!tensor || !ggml_sycl_tensor_is_weight(tensor) || tensor->name[0] == '\0') {
         return ggml_sycl_planned_weight_residency::UNKNOWN;
+    }
+
+    // Such a weight records no model id, so with several models published no plan can be asked about it.  Its buffer
+    // already says where it is; reading that off the storage instead would allocate a pinned copy of it.
+    if (ggml_sycl::lifecycle_several_models_published() && ggml_sycl_tensor_in_foreign_host_buffer(tensor)) {
+        return ggml_sycl_planned_weight_residency::HOST;
     }
 
     const auto plan_owner = ggml_sycl::weight_placement_plan_owner(tensor);

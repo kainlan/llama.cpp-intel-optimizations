@@ -613,11 +613,13 @@ costs one atomic load. With several they return the owner's entry in the
 immutable `lifecycle_model_plans` view, which is rebuilt whenever a plan is
 published, replaced or erased, so an unloaded model's plan leaves with it. The
 model id comes from the weight's wrapper, or from the context's execution owner.
-A tensor with no model id (a hand-built graph) is answered by the bound load
-candidate, or by no plan. An op with no weight operand (ROPE, a view, a residual
-add) names no model, so it is declined for the host only when every published
-plan that has its layer puts that layer on the host: that can cost a copy to the
-device, and it never moves an op off the device because of another model's layer.
+A tensor with no model id is answered by the bound load candidate, or by no
+plan. That is a hand-built graph, or a host weight in a ggml-cpu buffer, whose
+buffer says it is on the host. An op with no weight operand (ROPE, a view, a
+residual add) names no model, so it is declined for the host only when every
+published plan that has its layer puts that layer on the host: that can cost a
+copy to the device, and it never moves an op off the device because of another
+model's layer.
 The KV placement questions, the MoE executor's plan reads and a few by-name
 load-time queries still read the publication (the follow-up of llama.cpp-7hcy).
 

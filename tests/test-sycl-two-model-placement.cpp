@@ -12,6 +12,7 @@
 
 #include "common.hpp"
 #include "ggml-backend-impl.h"
+#include "ggml-cpu/repack.h"
 #include "ggml-sycl-test.hpp"
 #include "ggml-sycl.h"
 #include "ggml.h"
@@ -25,6 +26,10 @@
 #include <vector>
 
 using namespace ggml_sycl;
+
+// Fills of the data-pointer cache that found no allocator identity (ggml-sycl.cpp).  Resolving pageable host bytes
+// ends in one, after it has staged a copy of them.
+uint64_t ggml_sycl_graph_ptr_cache_uncached_fill();
 
 namespace {
 
@@ -372,6 +377,61 @@ void test_experts_are_the_owners_answer() {
     CHECK(!declined(mul_mat_id(device)), "experts the owner placed on the device");
 }
 
+// A weight in a ggml-cpu buffer, as the loader gives a planner-host dense weight: no extra, so no model id.
+struct cpu_weight {
+    ggml_backend_buffer_t buffer;
+    ggml_tensor *         weight;
+    ggml_tensor *         mul_mat;
+
+    cpu_weight(test_model & model, int layer, ggml_backend_buffer_type_t buft) {
+        buffer = ggml_backend_buft_alloc_buffer(buft, 4096);
+        ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        mul_mat        = model.mul_mat(layer);
+        weight         = mul_mat->src[0];
+        weight->buffer = buffer;
+        weight->data   = ggml_backend_buffer_get_base(buffer);
+        weight->extra  = nullptr;
+    }
+
+    ~cpu_weight() { ggml_backend_buffer_free(buffer); }
+
+    cpu_weight(const cpu_weight &)             = delete;
+    cpu_weight & operator=(const cpu_weight &) = delete;
+};
+
+// With several models such a weight names no plan, and its buffer says it is on the host.  Asking must not resolve it:
+// the resolver stages a copy of pageable host bytes, and supports_op allocates nothing.
+void test_host_weight_in_a_cpu_buffer() {
+    for (ggml_backend_buffer_type_t buft : { ggml_backend_cpu_buffer_type(), ggml_backend_cpu_repack_buffer_type() }) {
+        test_model       tiered(71001), draft(71002);
+        published_models models;
+        models.load(tiered.id, layers_plan(10, 5));
+        cpu_weight host(tiered, 7, buft);
+
+        const bool alone = declined(host.mul_mat);
+        CHECK(alone, "one model: a host weight in a ggml-cpu buffer goes to the CPU");
+
+        models.load(draft.id, all_on_device(5));
+        const uint64_t fills = ggml_sycl_graph_ptr_cache_uncached_fill();
+        CHECK(declined(host.mul_mat) == alone, "two models: the same answer");
+        CHECK(residency(host.weight) == ON_HOST, "two models: its buffer says it is on the host");
+        CHECK(ggml_sycl_graph_ptr_cache_uncached_fill() == fills, "nothing resolved the weight to answer");
+    }
+}
+
+// A weight of this backend's that records no model is not resolved either: a published plan is enough to leave it.
+void test_weight_with_no_model_id_is_not_resolved() {
+    test_model       a(71001), b(71002), unrecorded(0);
+    published_models models;
+    models.load(a.id, all_on_device(10));
+    models.load(b.id, all_on_device(10));
+
+    ggml_tensor *  op    = unrecorded.mul_mat(7);
+    const uint64_t fills = ggml_sycl_graph_ptr_cache_uncached_fill();
+    CHECK(!declined(op), "no plan names it: it is not claimed for the host");
+    CHECK(ggml_sycl_graph_ptr_cache_uncached_fill() == fills, "nothing resolved the weight to answer");
+}
+
 // A context's CPU-offload layer map is seeded from its own model's plan.
 void test_layer_map_follows_its_model() {
     test_model       tiered(71001), device(71002);
@@ -409,6 +469,8 @@ int main() {
     test_unknown_owner_gets_no_plan();
     test_other_device_is_the_owners_answer();
     test_experts_are_the_owners_answer();
+    test_host_weight_in_a_cpu_buffer();
+    test_weight_with_no_model_id_is_not_resolved();
     test_layer_map_follows_its_model();
     if (g_failures != 0) {
         std::fprintf(stderr, "test-sycl-two-model-placement: %d failure(s)\n", g_failures);

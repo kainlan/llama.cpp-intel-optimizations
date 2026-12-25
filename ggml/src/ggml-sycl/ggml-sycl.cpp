@@ -3137,8 +3137,7 @@ static uint64_t ggml_sycl_weight_model_id(const ggml_tensor * tensor) noexcept {
     if (!tensor || !tensor->extra) {
         return 0;
     }
-    if (tensor->buffer &&
-        std::strncmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(tensor->buffer)), "SYCL", 4) != 0) {
+    if (tensor->buffer && !ggml_sycl_buft_is_ours(ggml_backend_buffer_get_type(tensor->buffer))) {
         return 0;
     }
     return static_cast<const ggml_tensor_extra_gpu *>(tensor->extra)->model_id;
@@ -107177,7 +107176,6 @@ static void dump_non_fa_attention_tensor(ggml_backend_sycl_context & ctx, struct
     }
 }
 
-// Build the layer device map from tensor inventory.
 // The layer count a context's map is sized for: one past the highest layer of any tensor in the inventory.
 static size_t ggml_sycl_inventory_layer_count() {
     std::lock_guard lock(g_tensor_inventory_mutex);
@@ -140756,8 +140754,9 @@ static bool ggml_sycl_weight_executes_on_host(const ggml_tensor * tensor, int de
         return true;
     }
 
-    // A plan that names the weight's model is authoritative: only without one is residency read off the storage.
-    if (!ggml_sycl::weight_placement_plan_owner(tensor)->entries.empty()) {
+    // A published plan, the current one or the one that names the weight's model, is authoritative: only without one
+    // is residency read off the storage.  A weight that names no model among several published reads nothing either.
+    if (ggml_sycl_has_global_plan() || !ggml_sycl::weight_placement_plan_owner(tensor)->entries.empty()) {
         return false;
     }
 
@@ -140833,7 +140832,8 @@ static bool ggml_sycl_op_layer_planned_on_host(const ggml_tensor * op, int layer
     }
     for (int s = 0; s < GGML_MAX_SRC && op->src[s] != nullptr; ++s) {
         if (ggml_sycl_tensor_is_weight(op->src[s])) {
-            return plan_says_host(*ggml_sycl::weight_placement_plan_owner(op->src[s]));
+            return ggml_sycl_tensor_in_foreign_host_buffer(op->src[s]) ||
+                   plan_says_host(*ggml_sycl::weight_placement_plan_owner(op->src[s]));
         }
     }
     // Id 0 names no model: the load this thread is finishing, else no plan.
