@@ -8,7 +8,7 @@
 // structure is taken. The kernels below are written against this backend's Q8_0 layout, quantizer and unary ops.
 //
 // Each stage is two launches on one in-order queue, and no kernel waits between work-groups.
-//   CONV_TO_GDN  conv: per row, the depthwise convolution (q and k to scratch, v through SiLU to its place) and the
+//   CONV_TO_GDN  conv: per row, the depthwise convolution and SiLU (q and k to scratch, v to its place) and the
 //                beta/alpha input quantized to Q8_1;
 //                norm: one sub-group per q head, k head, beta value and gate value of a row.
 //   GDN_TO_OUT   norm: one work-group per (row, head): RMS norm, weight, sigmoid gate, quantized to Q8_1;
@@ -26,6 +26,9 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <set>
+#include <utility>
 
 bool ggml_sycl_qwen4_decode_gdn_enabled() {
     static const bool on = [] {
@@ -39,7 +42,19 @@ namespace ggml_sycl::qwen4_gdn {
 namespace {
 
 constexpr int SG          = WARP_SIZE;
-constexpr int QK_CHANNELS = HEAD_DIM * 2 * KQ_HEADS;  // q and k, the first part of each row of the convolution
+constexpr int QK_CHANNELS = kernel::QK_CHANNELS;
+static_assert(SG == kernel::LANES, "the shared arithmetic strides a head by the sub-group size");
+
+// The activations of the kernels: the backend's unary ops, so a fused value matches the op it replaces.
+struct device_math {
+    static float silu(const float x) { return ggml_sycl_unary::op_silu(x); }
+
+    static float sigmoid(const float x) { return ggml_sycl_unary::op_sigmoid(x); }
+
+    static float softplus(const float x) { return ggml_sycl_unary::op_softplus(x); }
+
+    static float rsqrt(const float x) { return sycl::rsqrt(x); }
+};
 
 // One row's scratch of CONV_TO_GDN: q and k before their norms, then the beta/alpha input as Q8_1. A Q8_1 vector is
 // its quants followed by one half2 (scale, sum) per block.
@@ -113,13 +128,9 @@ __dpct_inline__ float dot_q8_row(const void *   matrix,
     return partial;
 }
 
-// This lane's share, and the sub-group's sum, of the squares of one head. The head's values are lane + 32 n.
+// The sub-group's sum of the squares of one head.
 __dpct_inline__ float head_sum_of_squares(const float * head, const sycl::sub_group & sg) {
-    float acc = 0.0f;
-    for (int c = sg.get_local_linear_id(); c < HEAD_DIM; c += SG) {
-        acc += head[c] * head[c];
-    }
-    return sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+    return sycl::reduce_over_group(sg, kernel::head_squares(head, sg.get_local_linear_id()), sycl::plus<float>());
 }
 
 sycl::event launch_conv(const launch_args & a) {
@@ -152,20 +163,10 @@ sycl::event launch_conv(const launch_args & a) {
                     char *    mine  = scratch + row * CONV_ROW_BYTES;
 
                     if (part < conv_items) {
-                        // One channel per item, the sum in the order the SSM_CONV kernel takes it.
-                        const int     channel = part * static_cast<int>(local) + it.get_local_id(0);
-                        const size_t  ncs     = CONV_K - 1 + tokens;
-                        const float * s       = in + (row / tokens) * ncs * N_CHANNELS + channel * ncs + row % tokens;
-                        const float * w       = conv_w + channel * CONV_K;
-                        float         sum     = 0.0f;
-                        for (int j = 0; j < CONV_K; j++) {
-                            sum += s[j] * w[j];
-                        }
-                        if (channel < QK_CHANNELS) {
-                            reinterpret_cast<float *>(mine + OFF_QK)[channel] = sum;
-                        } else {
-                            silu[static_cast<size_t>(row) * N_CHANNELS + channel] = ggml_sycl_unary::op_silu(sum);
-                        }
+                        // One channel per item.
+                        const int channel = part * static_cast<int>(local) + it.get_local_id(0);
+                        kernel::conv_channel<device_math>(in, conv_w, tokens, row, channel,
+                                                          reinterpret_cast<float *>(mine + OFF_QK), silu);
                     } else {
                         const auto sg    = it.get_sub_group();
                         const int  block = sg.get_group_linear_id() +
@@ -211,15 +212,11 @@ sycl::event launch_norm(const launch_args & a) {
 
                                  if (index < 2 * KQ_HEADS) {
                                      const bool    is_q = index < KQ_HEADS;
-                                     const float * head =
-                                         reinterpret_cast<const float *>(mine + OFF_QK) + index * HEAD_DIM;
-                                     const float sum   = head_sum_of_squares(head, sg);
-                                     const float scale = sycl::rsqrt(sum / HEAD_DIM + (is_q ? eps_q : eps_k));
-                                     float *     dst   = (is_q ? q_out : k_out) +
-                                                   (static_cast<size_t>(row) * KQ_HEADS + index % KQ_HEADS) * HEAD_DIM;
-                                     for (int c = lane; c < HEAD_DIM; c += SG) {
-                                         dst[c] = (scale * head[c]) * (is_q ? scale_q : scale_k);
-                                     }
+                                     const float * qk    = reinterpret_cast<const float *>(mine + OFF_QK);
+                                     const float   sum   = head_sum_of_squares(qk + index * HEAD_DIM, sg);
+                                     const float   scale = kernel::rms_scale<device_math>(sum, is_q ? eps_q : eps_k);
+                                     kernel::qk_store(qk, row, index, lane, scale, is_q ? scale_q : scale_k, q_out,
+                                                      k_out);
                                      return;
                                  }
 
@@ -228,12 +225,7 @@ sycl::event launch_norm(const launch_args & a) {
                                  const float    sum = sycl::reduce_over_group(
                                      sg, dot_q8_row(ba_w, BA_OUT, N_EMBD, o, cur, lane), sycl::plus<float>());
                                  if (lane == 0) {
-                                     if (o < V_HEADS) {
-                                         beta[row * V_HEADS + o] = ggml_sycl_unary::op_sigmoid(sum);
-                                     } else {
-                                         const int h             = o - V_HEADS;
-                                         gate[row * V_HEADS + h] = ggml_sycl_unary::op_softplus(sum + dt[h]) * alpha[h];
-                                     }
+                                     kernel::gate_store<device_math>(sum, row, o, dt, alpha, beta, gate);
                                  }
                              });
         });
@@ -263,16 +255,15 @@ sycl::event launch_out_norm(const launch_args & a) {
                                  const int  row   = group / V_HEADS;
                                  const int  hd    = group % V_HEADS;
 
-                                 const float * head  = gdn_out + static_cast<size_t>(row) * OUT_IN + hd * HEAD_DIM;
-                                 const float * gate  = z + static_cast<size_t>(row) * z_stride + hd * HEAD_DIM;
+                                 const float * head  = gdn_out + kernel::out_head(row, hd);
+                                 const float * gate  = z + kernel::z_head(row, hd, z_stride);
                                  const float   sum   = head_sum_of_squares(head, sg);
-                                 const float   scale = sycl::rsqrt(sum / HEAD_DIM + eps);
+                                 const float   scale = kernel::rms_scale<device_math>(sum, eps);
                                  int8_t *      out_q = reinterpret_cast<int8_t *>(scratch + row * OUT_ROW_BYTES);
 
                                  for (int n = 0; n < HEAD_SGS; n++) {
                                      const int   c = lane + n * SG;
-                                     const float value =
-                                         (scale * head[c]) * norm_w[c] * ggml_sycl_unary::op_sigmoid(gate[c]);
+                                     const float value = kernel::out_value<device_math>(head, gate, norm_w, scale, c);
                                      quantize_block(value, out_q, OUT_IN, hd * HEAD_SGS + n, sg);
                                  }
                              });
@@ -314,12 +305,35 @@ sycl::event launch_out_mul_mat(const launch_args & a) {
     });
 }
 
-void warn_decline(const decline why) {
-    static std::atomic<uint32_t> seen{ 0 };
-    const uint32_t               bit = 1u << static_cast<int>(why);
-    if ((seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
-        GGML_LOG_WARN("[QWEN4-GDN] fused decode declined: %s (each reason is reported once)\n", decline_name(why));
+// The first tensor a stage could not bind, and the check that refused it.
+struct refusal {
+    const ggml_tensor * tensor = nullptr;
+    const char *        why    = nullptr;
+
+    void note(const ggml_tensor * t, const char * reason) {
+        if (why == nullptr) {
+            tensor = t;
+            why    = reason != nullptr ? reason : "not bindable";
+        }
     }
+};
+
+// Once for each decline and refusing check: the checks are string literals, so their number is bounded.
+void warn_decline(const decline why, const refusal & refused = {}) {
+    static std::mutex                             mutex;
+    static std::set<std::pair<int, const char *>> seen;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!seen.emplace(static_cast<int>(why), refused.why).second) {
+            return;
+        }
+    }
+    if (refused.why == nullptr) {
+        GGML_LOG_WARN("[QWEN4-GDN] fused decode declined: %s (each reason is reported once)\n", decline_name(why));
+        return;
+    }
+    GGML_LOG_WARN("[QWEN4-GDN] fused decode declined: %s: %s: %s (each reason is reported once)\n", decline_name(why),
+                  refused.tensor != nullptr ? refused.tensor->name : "?", refused.why);
 }
 
 }  // namespace
@@ -349,10 +363,17 @@ sycl::event launch(const launch_args & args) {
 namespace {
 
 // Device memory for the launches of a recording command graph: they run again after this dispatch is gone, so the
-// scratch is a graph temporary of its own in the RUNTIME zone. The eager path's SCRATCH slice is reset between tokens.
+// scratch is a graph temporary in the RUNTIME zone. The eager path's SCRATCH slice is reset between tokens. The stages
+// of one recording share it: the stream is in order (decide() declines otherwise), so no two of them run at once, in a
+// replay either.
 ggml_sycl::mem_handle recorded_scratch_handle(ggml_backend_sycl_context & ctx,
                                               sycl::queue *               stream,
                                               const size_t                bytes) {
+    ggml_sycl::mem_handle * const shared = ggml_sycl::graph_recording_scratch_slot();
+    if (shared != nullptr && shared->valid() && shared->size() >= bytes) {
+        return *shared;
+    }
+
     ggml_sycl::alloc_request req{};
     req.queue                                     = stream;
     req.device                                    = ctx.device;
@@ -364,6 +385,7 @@ ggml_sycl::mem_handle recorded_scratch_handle(ggml_backend_sycl_context & ctx,
     req.intent.constraints.must_device            = true;
     req.intent.constraints.prefer_vram_zone       = ggml_sycl::vram_zone_id::RUNTIME;
     req.intent.constraints.forbid_vram_zone_spill = true;
+    req.intent.constraints.cascade_step           = true;  // a refusal declines the stage to the ordinary kernels
 
     ggml_sycl::allocation_result allocation = ggml_sycl::unified_allocate_owner(req);
     if (!allocation) {
@@ -374,6 +396,9 @@ ggml_sycl::mem_handle recorded_scratch_handle(ggml_backend_sycl_context & ctx,
     const ggml_sycl::resolved_ptr ptr = handle.resolve(ctx.device);
     if (!ptr || !ptr.on_device) {
         return {};
+    }
+    if (shared != nullptr) {
+        *shared = handle;
     }
     return handle;
 }
@@ -400,14 +425,19 @@ const void * bind_dense_soa(const ggml_tensor *                  w,
 }
 
 // Where `t`'s data is on the device, through the buffer it is a view of. Null where that buffer has no dense one.
-float * bind_tensor(const ggml_sycl_qwen4_moe_hooks & hooks, const ggml_tensor * t) {
+float * bind_tensor(const ggml_sycl_qwen4_moe_hooks & hooks, const ggml_tensor * t, refusal & refused) {
     const ggml_tensor * root = t->view_src ? t->view_src : t;
     if (root->buffer != t->buffer || t->view_offs % sizeof(float) != 0 ||
         static_cast<const char *>(t->data) != static_cast<const char *>(root->data) + t->view_offs) {
+        refused.note(t, "view does not lie where its source says");
         return nullptr;
     }
     float * base = hooks.compute(hooks.self, root);
-    return base ? base + t->view_offs / sizeof(float) : nullptr;
+    if (base == nullptr) {
+        refused.note(t, hooks.why != nullptr ? hooks.why(hooks.self) : nullptr);
+        return nullptr;
+    }
+    return base + t->view_offs / sizeof(float);
 }
 
 // Resolves the operands and weights the launches use into `args` and states what it found in `f`.
@@ -415,12 +445,15 @@ void bind_stage(ggml_backend_sycl_context &       ctx,
                 const block &                     b,
                 const ggml_sycl_qwen4_moe_hooks & hooks,
                 facts &                           f,
-                launch_args &                     args) {
+                launch_args &                     args,
+                refusal &                         refused) {
     const auto aos = [&](const int role) {
         const void * ptr = hooks.weight_aos(hooks.self, b.weights[role]);
         if (ptr != nullptr) {
             f.weights[role].layout  = weight_layout::AOS;
             f.weights[role].on_card = true;
+        } else {
+            refused.note(b.weights[role], hooks.why != nullptr ? hooks.why(hooks.self) : nullptr);
         }
         return static_cast<const float *>(ptr);
     };
@@ -429,11 +462,13 @@ void bind_stage(ggml_backend_sycl_context &       ctx,
         if (ptr != nullptr) {
             f.weights[role].layout  = weight_layout::SOA;
             f.weights[role].on_card = true;
+        } else {
+            refused.note(b.weights[role], "no resident SOA copy on the card");
         }
         return ptr;
     };
     const auto operand = [&](const ggml_tensor * t) {
-        float * ptr      = bind_tensor(hooks, t);
+        float * ptr      = bind_tensor(hooks, t, refused);
         f.operands_ready = f.operands_ready && ptr != nullptr;
         return ptr;
     };
@@ -446,6 +481,11 @@ void bind_stage(ggml_backend_sycl_context &       ctx,
         args.k          = operand(b.k);
         args.gate       = operand(b.gate);
         args.beta       = operand(b.beta);
+        if (f.operands_ready &&
+            !conv_outputs_apart(b, args.conv_input, args.cur, args.silu, args.q, args.k, args.gate, args.beta)) {
+            refused.note(b.silu, "the convolution's outputs overlap an operand");
+            f.operands_ready = false;
+        }
         args.conv_w     = aos(W_CONV);
         args.ba_w       = soa(W_BA);
         args.dt         = aos(W_DT);
@@ -463,17 +503,12 @@ void bind_stage(ggml_backend_sycl_context &       ctx,
 
 }  // namespace ggml_sycl::qwen4_gdn
 
-int ggml_sycl_qwen4_decode_gdn_try(ggml_backend_sycl_context &       ctx,
-                                   ggml_cgraph *                     cgraph,
-                                   const int                         i,
-                                   const int                         end,
-                                   const ggml_sycl_qwen4_moe_hooks & hooks) {
+int ggml_sycl_qwen4_decode_gdn_try(ggml_backend_sycl_context &         ctx,
+                                   ggml_cgraph *                       cgraph,
+                                   const ggml_sycl::qwen4_gdn::block & b,
+                                   const ggml_sycl_qwen4_moe_hooks &   hooks) {
     using namespace ggml_sycl::qwen4_gdn;
 
-    block b;
-    if (!ggml_sycl_qwen4_decode_gdn_enabled() || !walk(cgraph, i, b) || b.first != i || i + b.consumed() > end) {
-        return 0;
-    }
     facts f = facts_of(cgraph, b);
 
     const int     device = ctx.device;
@@ -497,13 +532,14 @@ int ggml_sycl_qwen4_decode_gdn_try(ggml_backend_sycl_context &       ctx,
     }
 
     std::vector<ggml_sycl::mem_handle> & owners = *hooks.owners;
+    refusal                              refused;
     if (!f.observers && !f.ple_layer && f.rows >= 1 && f.rows <= MAX_ROWS) {
-        bind_stage(ctx, b, hooks, f, args);
+        bind_stage(ctx, b, hooks, f, args, refused);
     }
 
     const decline why = decide(f);
     if (why != decline::NONE) {
-        warn_decline(why);
+        warn_decline(why, refused);
         return 0;
     }
 

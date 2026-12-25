@@ -121642,6 +121642,9 @@ static ggml_sycl_qwen4_moe_hooks ggml_sycl_qwen4_decode_moe_hooks(ggml_backend_s
     hooks.weight_aos = [](void * self, const ggml_tensor * w) {
         return static_cast<ggml_sycl_q4_bindings *>(self)->bind_weight(w);
     };
+    hooks.why = [](void * self) {
+        return static_cast<ggml_sycl_q4_bindings *>(self)->fail;
+    };
     hooks.expert_table = ggml_sycl_moe_decode_direct_table;
     hooks.owners       = &bindings.owners;
     return hooks;
@@ -121750,7 +121753,7 @@ static int ggml_sycl_qwen4_decode_gdn_dispatch(ggml_backend_sycl_context &      
     }
 
     ggml_sycl_q4_bindings bindings{ ctx.device, {} };
-    return ggml_sycl_qwen4_decode_gdn_try(ctx, cgraph, i, end, ggml_sycl_qwen4_decode_moe_hooks(ctx, bindings));
+    return ggml_sycl_qwen4_decode_gdn_try(ctx, cgraph, b, ggml_sycl_qwen4_decode_moe_hooks(ctx, bindings));
 }
 #endif
 

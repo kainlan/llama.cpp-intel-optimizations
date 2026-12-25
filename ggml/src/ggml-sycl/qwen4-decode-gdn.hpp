@@ -15,6 +15,7 @@
 // this stage.
 #pragma once
 
+#include "fusion-alias.hpp"
 #include "qwen4-decode-moe.hpp"
 
 #include <algorithm>
@@ -199,6 +200,102 @@ inline decline decide(const facts & f) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// The arithmetic of the kernels in qwen4-decode-gdn.cpp, one work-item at a time and free of SYCL, so that
+// test-sycl-qwen4-decode-gdn-plan runs these same functions against the ggml CPU ops. `M` supplies silu, sigmoid,
+// softplus and rsqrt: the backend's unary ops in a kernel, the std:: ones in the test. `row` counts the tokens of all
+// sequences: token row % tokens of sequence row / tokens.
+namespace kernel {
+
+constexpr int LANES       = 32;                       // the sub-group size the kernels require
+constexpr int QK_CHANNELS = HEAD_DIM * 2 * KQ_HEADS;  // q and k, the first part of each row of the convolution
+
+// One channel of one row of the convolution, through SiLU: the graph takes q, k and v all as views of the SiLU. q and k
+// go to `qk` (the row's own scratch, for their norms) and v to its place in the graph's SiLU tensor.
+template <class M>
+inline void conv_channel(const float * in,
+                         const float * conv_w,
+                         const int     tokens,
+                         const int     row,
+                         const int     channel,
+                         float *       qk,
+                         float *       silu) {
+    const size_t  ncs = CONV_K - 1 + tokens;
+    const float * s   = in + static_cast<size_t>(row / tokens) * ncs * N_CHANNELS + channel * ncs + row % tokens;
+    const float * w   = conv_w + channel * CONV_K;
+    float         sum = 0.0f;
+    for (int j = 0; j < CONV_K; j++) {
+        sum += s[j] * w[j];
+    }
+    const float value = M::silu(sum);
+    if (channel < QK_CHANNELS) {
+        qk[channel] = value;
+    } else {
+        silu[static_cast<size_t>(row) * N_CHANNELS + channel] = value;
+    }
+}
+
+// A lane's share of the sum of the squares of one head; the shares of all lanes add to the whole.
+inline float head_squares(const float * head, const int lane) {
+    float acc = 0.0f;
+    for (int c = lane; c < HEAD_DIM; c += LANES) {
+        acc += head[c] * head[c];
+    }
+    return acc;
+}
+
+// The scale of the RMS norm of a head whose squares sum to `squares`: ggml_rms_norm()'s 1 / sqrt(mean + eps).
+template <class M> inline float rms_scale(const float squares, const float eps) {
+    return M::rsqrt(squares / HEAD_DIM + eps);
+}
+
+// A lane's share of head `index` of a row, the q heads first and then the k heads: normed, scaled and put in its tensor.
+inline void qk_store(const float * qk,
+                     const int     row,
+                     const int     index,
+                     const int     lane,
+                     const float   scale,
+                     const float   factor,
+                     float *       q,
+                     float *       k) {
+    const float * head = qk + index * HEAD_DIM;
+    float * dst = (index < KQ_HEADS ? q : k) + (static_cast<size_t>(row) * KQ_HEADS + index % KQ_HEADS) * HEAD_DIM;
+    for (int c = lane; c < HEAD_DIM; c += LANES) {
+        dst[c] = (scale * head[c]) * factor;
+    }
+}
+
+// Output `o` of the beta/alpha MUL_MAT of a row, through its activation: the beta values first, then alpha, whose gate
+// is softplus(alpha + dt) * a.
+template <class M>
+inline void
+gate_store(const float sum, const int row, const int o, const float * dt, const float * a, float * beta, float * gate) {
+    if (o < V_HEADS) {
+        beta[row * V_HEADS + o] = M::sigmoid(sum);
+    } else {
+        const int h             = o - V_HEADS;
+        gate[row * V_HEADS + h] = M::softplus(sum + dt[h]) * a[h];
+    }
+}
+
+// Where head `hd` of row `row` starts in the gated delta net's output, and in the gate view, whose rows are `stride`
+// floats apart.
+inline size_t out_head(const int row, const int hd) {
+    return static_cast<size_t>(row) * OUT_IN + hd * HEAD_DIM;
+}
+
+inline size_t z_head(const int row, const int hd, const size_t stride) {
+    return static_cast<size_t>(row) * stride + hd * HEAD_DIM;
+}
+
+// Value `c` of a head of the gated delta net's output: normed, weighted and through the output gate.
+template <class M>
+inline float out_value(const float * head, const float * z, const float * w, const float scale, const int c) {
+    return (scale * head[c]) * w[c] * M::sigmoid(z[c]);
+}
+
+}  // namespace kernel
+
+// ---------------------------------------------------------------------------------------------------------------------
 // The walks: find a stage in a graph, anchored at its first node. They match by edges, not by names (the layer number
 // alone comes from a name), then ask that the matched nodes and nothing that computes form one run of the graph.
 
@@ -238,6 +335,7 @@ namespace detail {
 
 namespace moe = ggml_sycl::qwen4_moe::detail;
 using moe::is_op;
+using moe::is_plain_mm;
 using moe::is_reshape_like;
 using moe::op_param_f32;
 using moe::view_offset;
@@ -264,7 +362,7 @@ inline bool has_ple(const ggml_cgraph * g, const int from, const int layer) {
     char gate[32];
     char prev[32];
     std::snprintf(gate, sizeof(gate), "ple_gate-%d", layer);
-    std::snprintf(prev, sizeof(prev), "l_out-%d", layer - 1);
+    std::snprintf(prev, sizeof(prev), "l_last-%d", layer - 1);
     for (int n = from; n >= 0; n--) {
         const char * name = g->nodes[n]->name;
         if (std::strcmp(name, gate) == 0) {
@@ -288,6 +386,12 @@ inline bool is_view_of(const ggml_tensor * t, const ggml_tensor * of, const size
 
 inline bool dims(const ggml_tensor * t, const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3) {
     return t->ne[0] == ne0 && t->ne[1] == ne1 && t->ne[2] == ne2 && t->ne[3] == ne3;
+}
+
+// The graph's own use count of `t`: it covers the readers in the other scheduler splits too.
+inline int32_t use_count(const ggml_cgraph * g, const ggml_tensor * t) {
+    const size_t pos = ggml_hash_find(&g->visited_hash_set, t);
+    return pos != GGML_HASHSET_FULL && ggml_bitset_get(g->visited_hash_set.used, pos) ? g->use_counts[pos] : 0;
 }
 
 // Records the graph indices of b.nodes, the first at b.first, and sets b.last; false if a node is missing or some
@@ -373,7 +477,7 @@ inline bool match_conv(const ggml_cgraph * g, ggml_tensor * gdn, block & b) {
     }
     ggml_tensor * beta_view = beta->src[0];
     ggml_tensor * ba        = beta_view->src[0];
-    if (!is_op(ba, GGML_OP_MUL_MAT) || !is_view_of(alpha, ba, V_HEADS * sizeof(float))) {
+    if (!is_op(ba, GGML_OP_MUL_MAT) || !is_plain_mm(ba) || !is_view_of(alpha, ba, V_HEADS * sizeof(float))) {
         return false;
     }
     const size_t ba_row = ba->nb[1];
@@ -403,7 +507,7 @@ inline bool match_out(const ggml_cgraph * g, ggml_tensor * out, block & b) {
     ggml_tensor * rms     = g->nodes[b.first];
     ggml_tensor * gdn_out = rms->src[0];
     ggml_tensor * flat    = out->src[1];
-    if (!is_reshape_like(flat)) {
+    if (!is_plain_mm(out) || !is_reshape_like(flat)) {
         return false;
     }
     ggml_tensor * gated = flat->src[0];
@@ -483,7 +587,8 @@ inline bool walk(const ggml_cgraph * g, const int i, block & out) {
     return false;
 }
 
-// The use counts of the tensors the kernels consume without writing them: all their readers must be in the run.
+// The use counts of the tensors the kernels consume without writing them: all their readers, in any scheduler split,
+// must be in the run.
 inline std::vector<node_use> node_uses(const ggml_cgraph * g, const block & b) {
     std::vector<const ggml_tensor *> unwritten;
     if (b.st == stage::CONV_TO_GDN) {
@@ -511,18 +616,16 @@ inline std::vector<node_use> node_uses(const ggml_cgraph * g, const block & b) {
     std::vector<node_use> uses(unwritten.size());
     for (size_t k = 0; k < unwritten.size(); k++) {
         uses[k].graph_output = (unwritten[k]->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
+        uses[k].uses         = detail::use_count(g, unwritten[k]);
     }
-    // One pass: a reader comes after what it reads, so nothing before the run can be one.
-    for (int n = b.first; n < g->n_nodes; n++) {
+    for (int n = b.first; n <= b.last; n++) {
         for (const ggml_tensor * src : g->nodes[n]->src) {
             if (src == nullptr) {
                 continue;
             }
             const auto it = std::find(unwritten.begin(), unwritten.end(), src);
             if (it != unwritten.end()) {
-                node_use & u = uses[static_cast<size_t>(it - unwritten.begin())];
-                u.uses++;
-                u.uses_in_block += n <= b.last ? 1 : 0;
+                uses[static_cast<size_t>(it - unwritten.begin())].uses_in_block++;
             }
         }
     }
@@ -531,14 +634,38 @@ inline std::vector<node_use> node_uses(const ggml_cgraph * g, const block & b) {
         node_use silu;
         silu.graph_output  = (b.silu->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
         silu.uses_in_block = 3;
-        for (int n = b.first; n < g->n_nodes; n++) {
-            for (const ggml_tensor * src : g->nodes[n]->src) {
-                silu.uses += src == b.silu ? 1 : 0;
-            }
-        }
+        silu.uses          = detail::use_count(g, b.silu);
         uses.push_back(silu);
     }
     return uses;
+}
+
+// Whether the launches of CONV_TO_GDN may write their outputs where the graph allocator put them, given the pointers
+// the kernels use. The allocator goes by the unfused order, where conv_input and cur are free once their last reader
+// has run, and the first launch writes the SiLU's v region while it still reads both. The five outputs are all read by
+// the gated delta net, so they must be apart from each other too. q, k, the gate and beta are written after both reads
+// are done, so they may sit where conv_input or cur was.
+inline bool conv_outputs_apart(const block & b,
+                               const void *  conv_input,
+                               const void *  cur,
+                               const void *  silu,
+                               const void *  q,
+                               const void *  k,
+                               const void *  gate,
+                               const void *  beta) {
+    const ggml_sycl_fusion_operand writes[] = {
+        { b.silu, silu, false },
+        { b.q,    q,    false },
+        { b.k,    k,    false },
+        { b.gate, gate, false },
+        { b.beta, beta, false },
+    };
+    const ggml_sycl_fusion_operand reads[] = {
+        { b.conv_input, conv_input, false },
+        { b.cur,        cur,        false }
+    };
+    return ggml_sycl_fusion_alias_check(writes, 5, nullptr, 0).verdict == GGML_SYCL_FUSION_ALIAS_SAFE &&
+           ggml_sycl_fusion_alias_check(writes, 1, reads, 2).verdict == GGML_SYCL_FUSION_ALIAS_SAFE;
 }
 
 // The facts the graph states by itself; the caller adds residency, layouts, operands, the device limit and observers.
@@ -647,14 +774,13 @@ sycl::event launch(const launch_args & args);
 
 bool ggml_sycl_qwen4_decode_gdn_enabled();
 
-// Runs the stage that starts at node i of cgraph and ends before `end`, if the env turns it on and every fact allows.
-// Returns the number of nodes consumed, or 0 with nothing submitted and nothing marked. The caller has checked the
-// observers (a probe, a trace, an offload, a split) before it calls; a recording command graph is allowed. The hooks
-// are the MoE block's.
-int ggml_sycl_qwen4_decode_gdn_try(ggml_backend_sycl_context &       ctx,
-                                   ggml_cgraph *                     cgraph,
-                                   int                               i,
-                                   int                               end,
-                                   const ggml_sycl_qwen4_moe_hooks & hooks);
+// Runs stage `b`, which walk() found in cgraph, if every fact allows. Returns the number of nodes consumed, or 0 with
+// nothing submitted and nothing marked. The caller has checked the env, the end of its node range and the observers (a
+// probe, a trace, an offload, a split) before it calls; a recording command graph is allowed. The hooks are the MoE
+// block's.
+int ggml_sycl_qwen4_decode_gdn_try(ggml_backend_sycl_context &         ctx,
+                                   ggml_cgraph *                       cgraph,
+                                   const ggml_sycl::qwen4_gdn::block & b,
+                                   const ggml_sycl_qwen4_moe_hooks &   hooks);
 
 #endif  // SYCL_LANGUAGE_VERSION

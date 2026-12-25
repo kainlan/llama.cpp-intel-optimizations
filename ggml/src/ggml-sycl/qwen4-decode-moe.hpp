@@ -7,8 +7,8 @@
 // gate. The router MUL_MAT before it stays where it is. The plan part here needs no SYCL, so a host test checks the
 // decline table; the kernels and the launch are in qwen4-decode-moe.cpp.
 //
-// On by default (llama.cpp-5zwi). Env GGML_SYCL_QWEN4_FUSED_DECODE=0 turns it off, and
-// ggml_sycl_qwen4_decode_moe_enabled() is the one place that reads it.
+// On by default (llama.cpp-5zwi). Env GGML_SYCL_QWEN4_FUSED_DECODE=0 turns it off, read in
+// ggml_sycl_qwen4_decode_moe_enabled(). The value 2 also turns on qwen4-decode-gdn.cpp, which reads it itself.
 #pragma once
 
 #include "ggml-impl.h"
@@ -255,6 +255,12 @@ inline bool is_reshape_like(const ggml_tensor * t) {
     return t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW);
 }
 
+// A matmul the launches may compute: no scale_a, which only the node's own dispatch applies, and no precision tag,
+// which the ordinary kernels honour and these do not.
+inline bool is_plain_mm(const ggml_tensor * t) {
+    return ggml_get_src_scale(t, 0) == nullptr && t->op_params[0] == GGML_PREC_UNDEFINED;
+}
+
 inline bool is_mm(const ggml_tensor * t, const ggml_tensor * x) {
     return is_op(t, GGML_OP_MUL_MAT) && t->src[1] == x;
 }
@@ -355,6 +361,11 @@ inline bool match_root(const ggml_cgraph * g, const int i_sm, ggml_tensor * root
     if (!is_reshape_like(xr) || xr->src[0] != b.x || xr->ne[0] != b.x->ne[0] || xr->ne[1] != 1 ||
         xr->ne[2] != b.x->ne[1]) {
         return false;
+    }
+    for (const ggml_tensor * mm : { sh_gate, sh_down, sh_glu->src[0], sh_glu->src[1], experts, gate_mm, up_mm }) {
+        if (!is_plain_mm(mm)) {
+            return false;
+        }
     }
     b.weights[W_GATE_EXPS] = gate_mm->src[0];
     b.weights[W_UP_EXPS]   = up_mm->src[0];
@@ -580,6 +591,8 @@ struct ggml_sycl_qwen4_moe_hooks {
     float * (*compute)(void * self, const ggml_tensor * t)         = nullptr;
     // The device buffer of an array-of-structures weight, or null.
     const void * (*weight_aos)(void * self, const ggml_tensor * w) = nullptr;
+    // The check that made the last compute or weight_aos return null, or null where none is known.
+    const char * (*why)(void * self)                               = nullptr;
     ggml_sycl_qwen4_expert_table_fn      expert_table              = nullptr;
     // The launch moves its leases here; they live until its last event.
     std::vector<ggml_sycl::mem_handle> * owners                    = nullptr;

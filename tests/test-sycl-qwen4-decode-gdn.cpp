@@ -6,8 +6,9 @@
 // nodes (which the fused path declines) and SYCL with the builder's names (which it takes). Each arm keeps its own
 // convolution and delta net state of four sequences on the host, so an error in a state carries into the later steps.
 //
-// --swap runs the fused arm with each state as it was before its last write, the effect of the state write and the
-// state read changing places. That run must fail.
+// --swap is the control of the comparison: the fused arm reads each state as it was before its last write, the effect
+// of the state write and the state read changing places. It must exit 3 (the stale states were detected); 0 cannot
+// happen, and 1 says the control measured nothing.
 //
 // GPU work, lead session only:
 //   source /opt/intel/oneapi/setvars.sh --force
@@ -24,6 +25,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,6 +46,8 @@ constexpr int OUT_IN     = HEAD_DIM * V_HEADS;
 constexpr int MAX_ROWS   = 4;
 constexpr int N_SLOTS    = 4;
 constexpr int N_STEPS    = 64;
+
+constexpr int N_ONE_ROW_STEPS = 32;
 constexpr int LAYER      = 3;
 
 constexpr size_t CONV_STATE = static_cast<size_t>(CONV_K - 1) * N_CHANNELS;
@@ -157,9 +161,16 @@ bool make_weight_set(weight_set & set, const weight_data & data, ggml_backend_bu
     return true;
 }
 
-void set_weight_data(const weight_set & set, const weight_data & data) {
+// `writes` > 1 splits each upload. The SYCL set_tensor reorders a quantized weight in a device buffer when one write
+// covers it, and the fused path binds only the canonical layout.
+void set_weight_data(const weight_set & set, const weight_data & data, const int writes = 1) {
     for (int r = 0; r < W_COUNT; r++) {
-        ggml_backend_tensor_set(set.t[r], data.items[r].bytes.data(), 0, data.items[r].bytes.size());
+        const std::vector<uint8_t> & bytes = data.items[r].bytes;
+        const size_t                 half  = writes > 1 ? bytes.size() / 2 : bytes.size();
+        ggml_backend_tensor_set(set.t[r], bytes.data(), 0, half);
+        if (half < bytes.size()) {
+            ggml_backend_tensor_set(set.t[r], bytes.data() + half, half, bytes.size() - half);
+        }
     }
 }
 
@@ -207,7 +218,7 @@ void build(step_graph &       g,
     g.gdn_out  = ggml_new_tensor_4d(c, GGML_TYPE_F32, HEAD_DIM, HEAD_DIM, V_HEADS, S);
 
     ggml_tensor * cur = ggml_neg(c, g.input);
-    name(cur, "l_out", LAYER - 1);
+    name(cur, "l_last", LAYER - 1);
 
     ggml_tensor * qkvz       = ggml_mul_mat(c, w.t[W_QKVZ], cur);
     ggml_tensor * qkv_mixed  = ggml_view_3d(c, qkvz, N_CHANNELS, T, S, qkvz->nb[1], qkvz->nb[1] * T, 0);
@@ -455,6 +466,10 @@ int run(ggml_backend_t     sycl_backend,
     today.reset_state();
     fused.reset_state();
 
+    const uint64_t submits_at_start = ggml_backend_sycl_graph_exec_submits();
+    uint64_t       submits_today    = 0;
+    uint64_t       submits_fused    = 0;
+
     spread out{ "output", N_EMBD };
     spread conv{ "conv state", CONV_STATE };
     spread gdn{ "delta net state", HEAD_STATE };
@@ -477,8 +492,14 @@ int run(ggml_backend_t     sycl_backend,
         step_result r_cpu;
         step_result r_today;
         step_result r_fused;
-        if (!run_step(cpu, slots, T, input, r_cpu) || !run_step(today, slots, T, input, r_today) ||
-            !run_step(fused, slots, T, input, r_fused)) {
+        bool           computed  = run_step(cpu, slots, T, input, r_cpu);
+        const uint64_t submits_a = ggml_backend_sycl_graph_exec_submits();
+        computed                 = computed && run_step(today, slots, T, input, r_today);
+        const uint64_t submits_b = ggml_backend_sycl_graph_exec_submits();
+        computed                 = computed && run_step(fused, slots, T, input, r_fused);
+        submits_today += submits_b - submits_a;
+        submits_fused += ggml_backend_sycl_graph_exec_submits() - submits_b;
+        if (!computed) {
             std::printf("FAIL: step %d (%d x %d) did not compute\n", step, S, T);
             ++g_failures;
             break;
@@ -492,14 +513,14 @@ int run(ggml_backend_t     sycl_backend,
         const bool gdn_ok  = gdn.check(r_today.gdn, r_fused.gdn, r_cpu.gdn);
         if (!out_ok || !conv_ok || !gdn_ok) {
             if (bad_steps++ < 4) {
-                std::printf("FAIL: step %d (%d x %d): output %s, conv state %s, delta net state %s\n", step, S, T,
-                            out_ok ? "ok" : "far", conv_ok ? "ok" : "far", gdn_ok ? "ok" : "far");
+                std::printf("%s step %d (%d x %d): conv state %s, delta net state %s, output %s\n",
+                            swap ? "far:" : "FAIL:", step, S, T, conv_ok ? "ok" : "far", gdn_ok ? "ok" : "far",
+                            out_ok ? "ok" : "far");
             }
         }
         t_today.add(r_today.ms);
         t_fused.add(r_fused.ms);
     }
-    CHECK(bad_steps == 0);
     CHECK(not_fused == 0);
     CHECK(fused_today == 0);
     std::printf("steps %d: far %d, not fused %d, ordinary arm not ordinary %d\n", N_STEPS, bad_steps, not_fused,
@@ -510,9 +531,56 @@ int run(ggml_backend_t     sycl_backend,
     }
     std::printf("mean step: ordinary %.3f ms (%d), fused %.3f ms (%d)\n", t_today.mean(), t_today.n, t_fused.mean(),
                 t_fused.n);
+    // A submit count does not say which nodes a command graph holds, so nothing is asserted about replay here.
+    std::printf(
+        "recorded path: not covered by this test (command graphs submitted since start %llu: ordinary arm "
+        "%llu, fused arm %llu)\n",
+        static_cast<unsigned long long>(ggml_backend_sycl_graph_exec_submits() - submits_at_start),
+        static_cast<unsigned long long>(submits_today), static_cast<unsigned long long>(submits_fused));
+
+    if (swap) {
+        // The comparison is proven only if the fused kernels ran and it saw what they read.
+        const bool detected = g_failures == 0 && bad_steps > 0;
+        std::printf("--swap: %d of %d steps far, %d not fused: %s\n", bad_steps, N_STEPS, not_fused,
+                    detected ? "stale states detected" : "control INVALID");
+        cpu.free();
+        today.free();
+        fused.free();
+        return detected ? 3 : 1;
+    }
+    CHECK(bad_steps == 0);
+
+    // One row per step, the shape of a decode: the mixed shapes above say little about it.
+    {
+        cpu.reset_state();
+        today.reset_state();
+        fused.reset_state();
+        timing one_today;
+        timing one_fused;
+        for (int step = 0; step < N_ONE_ROW_STEPS; step++) {
+            const std::vector<float> input = random_normal(rng, N_EMBD, 0.0f, 1.0f);
+            step_result              r_cpu;
+            step_result              r_today;
+            step_result              r_fused;
+            if (!run_step(cpu, { 0 }, 1, input, r_cpu) || !run_step(today, { 0 }, 1, input, r_today) ||
+                !run_step(fused, { 0 }, 1, input, r_fused)) {
+                std::printf("FAIL: one-row step %d did not compute\n", step);
+                ++g_failures;
+                break;
+            }
+            CHECK(r_fused.ba_kept && r_fused.gated_kept);
+            CHECK(out.check(r_today.out, r_fused.out, r_cpu.out));
+            CHECK(conv.check(r_today.conv, r_fused.conv, r_cpu.conv));
+            CHECK(gdn.check(r_today.gdn, r_fused.gdn, r_cpu.gdn));
+            one_today.add(r_today.ms);
+            one_fused.add(r_fused.ms);
+        }
+        std::printf("mean one-row step: ordinary %.3f ms (%d), fused %.3f ms (%d)\n", one_today.mean(), one_today.n,
+                    one_fused.mean(), one_fused.n);
+    }
 
     // Five rows: the fused path declines, so the named graph is computed by the ordinary kernels.
-    if (!swap) {
+    {
         cpu.reset_state();
         today.reset_state();
         fused.reset_state();
@@ -563,13 +631,15 @@ int main(int argc, char ** argv) {
     weight_set cpu_w;
     weight_set sycl_w;
     if (!make_weight_set(cpu_w, data, ggml_backend_get_default_buffer_type(cpu_backend)) ||
-        !make_weight_set(sycl_w, data, ggml_backend_sycl_host_buffer_type())) {
+        !make_weight_set(sycl_w, data, ggml_backend_sycl_buffer_type(0))) {
         std::printf("FAIL: weight buffers\n");
         return 1;
     }
     set_weight_data(cpu_w, data);
 
-    // The device copies of dense weights are made by a model load, so the upload runs inside one.
+    // The fused path takes a weight from a SYCL or a mapped buffer. A default load serves dense weights from a mapped
+    // one, which only a load plan over a mapped file can make, so these are in a device buffer. Their resident copies
+    // are made by a model load, so the upload runs inside one.
     ggml_sycl_load_txn    load{};
     ggml_sycl_model_token model{};
     if (ggml_backend_sycl_model_load_begin(&load) != GGML_SYCL_LIFECYCLE_OK) {
@@ -579,7 +649,7 @@ int main(int argc, char ** argv) {
     for (ggml_tensor * t : sycl_w.t) {
         ggml_backend_sycl_register_host_weight_tensor(ggml_backend_get_device(sycl_backend), t);
     }
-    set_weight_data(sycl_w, data);
+    set_weight_data(sycl_w, data, 2);
     if (ggml_backend_sycl_model_load_end(load, true, &model) != GGML_SYCL_LIFECYCLE_OK) {
         std::printf("FAIL: model_load_end\n");
         return 1;
@@ -592,6 +662,6 @@ int main(int argc, char ** argv) {
     (void) ggml_backend_sycl_model_unloaded_token(model);
     ggml_backend_free(sycl_backend);
     ggml_backend_free(cpu_backend);
-    std::printf("%s%s: %s\n", "test-sycl-qwen4-decode-gdn", swap ? " --swap" : "", rc == 0 ? "OK" : "FAILED");
+    std::printf("test-sycl-qwen4-decode-gdn%s: %s\n", swap ? " --swap" : "", rc == (swap ? 3 : 0) ? "OK" : "FAILED");
     return rc;
 }

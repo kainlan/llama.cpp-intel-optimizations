@@ -645,8 +645,9 @@ llama_build_and_test(test-sycl-qwen4-decode-moe-plan.cpp LABEL "sycl hostonly" L
 target_include_directories(test-sycl-qwen4-decode-moe-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src
                                                                   ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
 
-# The same for the two fused ranges of a resident Qwen4 recurrent layer (ggml-sycl/qwen4-decode-gdn.hpp).
-llama_build_and_test(test-sycl-qwen4-decode-gdn-plan.cpp LABEL "sycl hostonly" LINK ggml-base)
+# The same for the two fused ranges of a resident Qwen4 recurrent layer (ggml-sycl/qwen4-decode-gdn.hpp), and their
+# kernels' arithmetic against the ggml CPU ops, which needs ggml-cpu.
+llama_build_and_test(test-sycl-qwen4-decode-gdn-plan.cpp LABEL "sycl hostonly" LINK ggml-cpu ggml-base)
 target_include_directories(test-sycl-qwen4-decode-gdn-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src
                                                                   ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
 
@@ -893,7 +894,7 @@ if (GGML_SYCL AND GGML_SYCL_GRAPH AND NOT GGML_BACKEND_DL)
 endif()
 
 # The fused ranges of a resident Qwen4 recurrent layer (ggml-sycl/qwen4-decode-gdn.cpp) on a device against the separate
-# kernels and the CPU backend. Synthetic weights in the shipped shapes, no model load. The --swap mode must fail.
+# kernels and the CPU backend. Synthetic weights in the shipped shapes, no model load. The --swap control must exit 3.
 if (GGML_SYCL AND GGML_SYCL_GRAPH AND NOT GGML_BACKEND_DL)
     llama_build_and_test(test-sycl-qwen4-decode-gdn.cpp LABEL "sycl gpu-serial" LINK ggml-sycl ggml-cpu ggml-base)
     target_include_directories(test-sycl-qwen4-decode-gdn PRIVATE ${CMAKE_SOURCE_DIR}/ggml/include)

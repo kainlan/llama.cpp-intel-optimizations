@@ -1040,6 +1040,12 @@ void set_graph_retained_handle_sink(std::vector<mem_handle> * sink);
 // address is not an identity (it can be reused by the next recording), which is why this is a counter.
 uint64_t graph_retention_token();
 
+// The scratch slot of this thread's current sink attachment, or null while no sink is attached. Stages of one recording
+// may share an allocation through it where they never run at once: on an in-order queue the graph chains them, and two
+// submissions of that graph do not overlap. The slot holds a second lease on a handle the caller also gives the sink,
+// and every attach and detach empties it.
+mem_handle * graph_recording_scratch_slot();
+
 // Drain event-bound handle retainers. When wait_all is true, wait for every
 // retained event before dropping the retained mem_handle copies. This only runs
 // normal mem_handle destructors; backing memory is freed only when the last

@@ -223,6 +223,34 @@ static void walk_refuses_a_block_that_is_not_qwen4() {
     CHECK(!walk(g.gf, -1, b));
 }
 
+// The launches compute the block's matmuls themselves, so one that carries a precision tag or a scale_a, which only its
+// own dispatch applies, is refused.
+static void walk_refuses_a_matmul_that_asks_for_more_than_a_product() {
+    graph g;
+    block b;
+    build(g, {});
+    CHECK(walk(g.gf, g.sm, b));
+    ggml_tensor * scale    = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, 1);
+    int           n_matmul = 0;
+    for (int i = g.sm + 1; i < g.gf->n_nodes; i++) {
+        ggml_tensor * mm = g.gf->nodes[i];
+        if (mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID) {
+            continue;
+        }
+        n_matmul++;
+        CHECK(ggml_prec_set_acc(mm, GGML_PREC_F32));
+        CHECK(!walk(g.gf, g.sm, b));
+        CHECK(ggml_prec_set_acc(mm, GGML_PREC_UNDEFINED));
+
+        const int i_scale = mm->op == GGML_OP_MUL_MAT ? 2 : 3;
+        mm->src[i_scale]  = scale;
+        CHECK(!walk(g.gf, g.sm, b));
+        mm->src[i_scale] = nullptr;
+        CHECK(walk(g.gf, g.sm, b));
+    }
+    CHECK(n_matmul == 7);
+}
+
 // The fact of a weight the backend found no copy of on the card.
 static weight_fact off_card(weight_fact w) {
     w.layout          = weight_layout::OTHER;
@@ -312,6 +340,7 @@ int main() {
     walk_reads_the_weight_scale();
     walk_reads_the_weights_by_their_role();
     walk_refuses_a_block_that_is_not_qwen4();
+    walk_refuses_a_matmul_that_asks_for_more_than_a_product();
     each_fact_has_its_own_decline();
     a_block_node_read_outside_the_block_declines();
     a_block_node_marked_as_output_declines();
