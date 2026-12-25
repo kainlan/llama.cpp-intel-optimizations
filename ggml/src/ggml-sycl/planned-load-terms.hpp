@@ -248,6 +248,22 @@ class planned_load_terms {
         return c == nullptr || (context != 0 && (context_index(*c, context) >= 0 || context_index(*c, 0) >= 0));
     }
 
+    // The owner backend context `context` is recorded for on `device`, into `*owner`. False, writing nothing, when no
+    // owner there holds an entry for it.
+    bool context_owner(int device, uint64_t context, lifecycle::SlotToken * owner) const {
+        if (!device_in_range(device) || context == 0 || owner == nullptr) {
+            return false;
+        }
+        for (uint32_t slot = 0; slot < slot_count; ++slot) {
+            const planned_load_term_contribution & c = contributions_[device][slot];
+            if (c.generation != 0 && context_index(c, context) >= 0) {
+                *owner = lifecycle::SlotToken{ slot, c.generation };
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Remove backend context `context`'s entry on `device` (the context released its hold or is destroyed), writing
     // the owner it was recorded for to `*owner` (may be null). A backend context publishes for one model, so at most
     // one owner holds it. True when an entry was removed.

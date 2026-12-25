@@ -6178,16 +6178,33 @@ int main() {
         const size_t     built   = size_t{ 22464 } * 512 + 265814016 + size_t{ 39936 } * 512 + compute;
         const size_t     need    = size_t{ 37440 } * 2048 + 265814016 + size_t{ 39936 } * 2048 + compute;
         CHECK(need > built, "the draft's plan asks more than the zone holds");
-        CHECK(zone_arena_kept_runtime_need(built, need, need, compute) == built,
+        // SIZE_MAX for terms that are not parts of the requirement, which no built zone holds
+        const auto unspillable = [](size_t requirement, size_t compute_term, size_t dense_max, size_t dense_models) {
+            size_t out = SIZE_MAX;
+            (void) ggml_sycl::zone_runtime_unspillable_bytes(requirement, compute_term, dense_max, dense_models, &out);
+            return out;
+        };
+        CHECK(zone_arena_kept_runtime_need(built, need, unspillable(need, compute, 0, 0)) == built,
               "the zone holds everything but the compute term, so it serves as it is");
-        CHECK(zone_arena_kept_runtime_need(built, need, need, 0) == need, "with no compute term nothing gives way");
-        CHECK(zone_arena_kept_runtime_need(need - compute - 1, need, need, compute) == need,
+        CHECK(zone_arena_kept_runtime_need(built, need, unspillable(need, 0, 0, 0)) == need,
+              "with no compute term nothing gives way");
+        CHECK(zone_arena_kept_runtime_need(need - compute - 1, need, unspillable(need, compute, 0, 0)) == need,
               "a zone short of the other terms is still short");
-        CHECK(zone_arena_kept_runtime_need(need - compute, need, need, compute) == need - compute,
+        CHECK(zone_arena_kept_runtime_need(need - compute, need, unspillable(need, compute, 0, 0)) == need - compute,
               "a zone that holds the other terms exactly serves");
-        CHECK(zone_arena_kept_runtime_need(need, need, need, compute) == need, "a sufficient zone changes nothing");
-        CHECK(zone_arena_kept_runtime_need(built, need, 0, compute) == need,
+        CHECK(zone_arena_kept_runtime_need(need, need, unspillable(need, compute, 0, 0)) == need,
+              "a sufficient zone changes nothing");
+        CHECK(zone_arena_kept_runtime_need(built, need, unspillable(0, compute, 0, 0)) == need,
               "an unanswered requirement changes nothing");
+        // The requirement counts one dense scratch set; each model's context holds its own, so their sum stands there
+        const size_t dense = 4046 * MB / 10;
+        CHECK(unspillable(need, compute, dense, dense) == need - compute, "one model: the set it already counts");
+        CHECK(unspillable(need, compute, dense, dense + MB) == need - compute + MB,
+              "two models: what their sets add beyond the one counted");
+        CHECK(zone_arena_kept_runtime_need(need - compute, need, unspillable(need, compute, dense, dense + MB)) == need,
+              "a zone that holds one set and not both is short");
+        CHECK(unspillable(need, compute, need, need) == SIZE_MAX, "a set that is not part of the requirement");
+        CHECK(unspillable(need, compute, 0, SIZE_MAX) == SIZE_MAX, "a sum that overflows");
     }
 
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");

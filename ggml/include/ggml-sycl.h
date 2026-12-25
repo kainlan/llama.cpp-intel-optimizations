@@ -82,16 +82,15 @@ GGML_BACKEND_API void ggml_backend_sycl_shutdown(void);
 // llama.cpp-5ozz: the target's zones cannot be rebuilt once it is live, so they are also sized for what the draft's
 // own load will ask of them (the oneDNN pair and Graph floor, the dense scratch in RUNTIME). Those come from the
 // draft's inventory: a caller opens a draft measure, measures the draft by a no-alloc load (libllama reports its
-// inventory with ggml_backend_sycl_record_draft_measure while one is open), and announces. The announcement applies
-// what was recorded to each device it gives bytes, and taking it back (or a new open) forgets it. A measure that
-// records nothing leaves the zones sized for the target alone.
+// inventory with ggml_backend_sycl_record_draft_measure, which records it only while one is open), and announces. The
+// announcement applies what was recorded to each device it gives bytes and forgets it, as a new open does. A measure
+// that records nothing leaves the zones sized for the target alone.
 GGML_BACKEND_API void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
                                                              const size_t *             bytes,
                                                              size_t                     n_devs,
                                                              size_t                     n_kv_layers,
                                                              size_t                     n_weights);
 GGML_BACKEND_API void ggml_backend_sycl_open_draft_measure(void);
-GGML_BACKEND_API bool ggml_backend_sycl_draft_measure_open(void);
 GGML_BACKEND_API void ggml_backend_sycl_record_draft_measure(const struct ggml_sycl_tensor_inventory *   inventory,
                                                              const struct ggml_sycl_placement_envelope * envelope);
 
