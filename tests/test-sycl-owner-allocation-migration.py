@@ -1129,7 +1129,7 @@ def check_segmented_call_ends(code: str) -> list:
         problems.append("end does not publish and release every device's host-attention slot")
     for name, body, first_use in (("record", record, "moe_graph_collect_dispatch_indices(cgraph)"),
                                   ("replay", replay, "while (seg_idx <"),
-                                  ("keyed record", keyed_record, "moe_graph_keyed_plan(cgraph)"),
+                                  ("keyed record", keyed_record, "moe_graph_keyed_plan(sycl_ctx, cgraph)"),
                                   ("keyed replay", keyed_replay, "while (seg_idx <")):
         at = body.find("moe_graph_segmented_call_begin(sycl_ctx, cgraph);")
         use = body.find(first_use)
@@ -1575,6 +1575,13 @@ def check_keyed_slot_input_staging(code: str, common: str) -> list:
                      r"moe_graph_replay_segment_slot\(", compute):
         problems.append("a replay does not drop a slot whose inputs stage elsewhere, then refresh its inputs, "
                         "before replaying it")
+    # llama.cpp-87g7: the plan takes a fused Qwen4 block out of the recorded runs by where its experts are, which the
+    # slot key does not say, so a replan drops the slot.
+    if not re.search(r"\}\s*else if \(slot->plan_epoch != moe_segment_slot_plan_epoch\(\)\)\s*\{\s*"
+                     r"GGML_SYCL_DEBUG\([^\n]*\);\s*sycl_ctx->moe_segment_slots\.forget\(slot_key\);\s*"
+                     r"compute_impl_unlocked\(\);\s*\}", compute) or \
+            "slot.plan_epoch                                         = moe_segment_slot_plan_epoch();" not in code:
+        problems.append("a replay does not drop a slot planned before a replan")
     return problems
 
 
@@ -1591,7 +1598,12 @@ with gate('keyed-slot-input-staging'):
          r"\3\2\1"),
         ("replay skips the check", "runtime", r"else if \(!moe_segment_slot_staging_matches\(sycl_ctx, cgraph, \*slot\)\)",
          "else if (false)"),
-        ("mismatch keeps the slot", "runtime", r"\n\s*sycl_ctx->moe_segment_slots\.forget\(slot_key\);", ""),
+        ("mismatch keeps the slot", "runtime",
+         r"(input staging changed under a slot; re-recording\\n\"\);)\s*sycl_ctx->moe_segment_slots\.forget\(slot_key\);",
+         r"\1"),
+        ("replan keeps the slot", "runtime",
+         r"(replan under a slot; re-recording\\n\"\);)\s*sycl_ctx->moe_segment_slots\.forget\(slot_key\);", r"\1"),
+        ("replan is not checked", "runtime", r"slot->plan_epoch != moe_segment_slot_plan_epoch\(\)", "false"),
         ("check ignores identity", "runtime", r" \|\|\s*\(rec\.valid\(\) && !rec\.stable_identity_equal\(now\)\)", ""),
         ("replay without the input refresh", "runtime",
          r"(compute_impl_unlocked\(\);\s*\}\s*else\s*\{)\s*moe_segment_slot_refresh_inputs\(sycl_ctx, cgraph, \*slot\);", r"\1"),

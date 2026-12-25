@@ -214,6 +214,10 @@ FILES = [
     # opt-in, and the ops of a CPU-bound layer, to ggml_sycl_compute_forward_cpu; its submits to the device queue are
     # host_task bodies (a host_task on the device queue counts, see the docstring)
     "cpu-dispatch.cpp",
+    # the fused decode MoE block (router, gate and up, down): ggml_sycl_qwen4_decode_moe_dispatch (ggml-sycl.cpp) calls
+    # ggml_sycl_qwen4_decode_moe_try for 1 to 4 rows of a resident Qwen4 layer; opt-in GGML_SYCL_QWEN4_FUSED_DECODE, so
+    # like the XMX sorted MoE route it is kept so it stays censused
+    "qwen4-decode-moe.cpp",
 ]
 
 # Every other source under ggml/src/ggml-sycl that holds a launch-like call (either class, before any receiver or

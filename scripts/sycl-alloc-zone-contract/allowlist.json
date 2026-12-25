@@ -573,6 +573,14 @@
       "reason": "The NVFP4 resident decode route's Q8_1 input slice in the SCRATCH zone, spill forbidden. A refusal has a declared next path in the caller: the route declines the node by name (reason=scratch) and the admitted MUL_MAT_ID route runs it from its own workspace, so the miss is a counted cascade miss, not a plan fault."
     },
     {
+      "id": "H-QWEN4-DECODE-SCRATCH",
+      "code": "H-CASCADE",
+      "key": "qwen4-decode-moe.cpp::scratch_handle::declaration:req:0a08dde2::write:cascade_step#0",
+      "count": 1,
+      "outcome": "CASCADE",
+      "reason": "The fused Qwen4 decode block's shared scratch in the SCRATCH zone, spill forbidden. A refusal has a declared next path in the caller: the block declines by name (reason=scratch) before anything is enqueued and the dispatch hook runs its nodes one by one, so the miss is a counted cascade miss, not a plan fault."
+    },
+    {
       "id": "H-ZONE-EXACT-OWNER",
       "code": "H-CASCADE",
       "key": "unified-cache.cpp::unified_cache_zone_allocate_owner::declaration:req:f988257e::write:cascade_step#0",

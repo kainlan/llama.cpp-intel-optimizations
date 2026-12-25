@@ -7396,6 +7396,7 @@ struct ggml_backend_sycl_context {
         std::vector<int>                   boundary_nodes;  // dispatched directly between segments
         std::vector<int32_t>               input_refs;      // graph inputs: leaf i as i, node n src j as -(n*S+j)-1
         int                                graphed_segments = 0;
+        uint64_t                           plan_epoch       = 0;  // moe_segment_slot_plan_epoch() at the plan
     };
 
     struct moe_graph_moe_dispatch {

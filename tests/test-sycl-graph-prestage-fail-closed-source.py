@@ -503,6 +503,8 @@ def evaluate(backend, common, memo_hdr, class_hdr=None):
         stamp(r"moe_token_stamps_note_step\(MOE_TOKEN_STEP_PRESTAGE_END\)") +
         r"const auto \* slot = sycl_ctx->moe_segment_slots\.payload\(slot_key\);\s*if\s*\(!slot\)\s*\{\s*"
         r"compute_impl_unlocked\(\);\s*\}\s*"
+        r"else if\s*\(slot->plan_epoch != moe_segment_slot_plan_epoch\(\)\)\s*\{[^{}]*?"
+        r"sycl_ctx->moe_segment_slots\.forget\(slot_key\);\s*compute_impl_unlocked\(\);\s*\}\s*"
         r"else if\s*\(!moe_segment_slot_staging_matches\(sycl_ctx, cgraph, \*slot\)\)\s*\{[^{}]*?"
         r"sycl_ctx->moe_segment_slots\.forget\(slot_key\);\s*compute_impl_unlocked\(\);\s*\}\s*"
         r"else\s*\{\s*moe_segment_slot_refresh_inputs\(sycl_ctx, cgraph, \*slot\);\s*" +
