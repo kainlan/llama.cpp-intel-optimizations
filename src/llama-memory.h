@@ -167,6 +167,19 @@ struct llama_memory_i {
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;
 
+    //
+    // token trees, see llama_batch_ext_set_parent()
+    //
+
+    // true if the memory can hold a tree and reduce it to one path afterwards
+    virtual bool get_can_tree() const { return false; }
+
+    // true if the sequence holds two entries of a tree at one position
+    virtual bool seq_tree_pending(llama_seq_id /*seq_id*/) const { return false; }
+
+    // see llama_memory_seq_commit_path(), leaf is a batch index of the decode that processed the tree
+    virtual bool seq_commit_path(llama_seq_id /*seq_id*/, llama_pos /*pos_next*/, int32_t /*leaf*/) { return false; }
+
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
     //

@@ -837,6 +837,18 @@ extern "C" {
                  llama_pos p0,
                  llama_pos p1);
 
+    // Keep one path of the tree that the last decode of the sequence processed (see llama_batch_ext_set_parent()) and
+    // remove the other entries of that tree. Nothing is copied: the removed cells are free for later entries.
+    //   leaf     - batch index, in that decode, of the last entry to keep. The root and the entries between are kept
+    //   pos_next - the position after the leaf, checked against it
+    // For an ordinary (linear) decode, leaf = -1 removes the entries from pos_next on, like llama_memory_seq_rm().
+    // Returns false and changes nothing if there is no such tree, or if rows of the path are no longer in the memory.
+    LLAMA_API bool llama_memory_seq_commit_path(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+                       llama_pos   pos_next,
+                         int32_t   leaf);
+
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)
@@ -1146,6 +1158,26 @@ extern "C" {
                                 struct llama_batch_ext * batch,
                                                int32_t   idx,
                                        const llama_pos * pos);
+
+    // Parent links, to decode a tree of candidate tokens that follow one sequence in one pass.
+    // parent is the batch index of an earlier entry, or -1 (the default) for none. Without any parent a batch is
+    // decoded as always. A sequence with parent links holds one tree in the batch:
+    //     - only its first entry has no parent, every other one names an earlier entry of the same sequence
+    //     - each entry of the tree belongs to that sequence alone, and its position is the position of its parent + 1
+    //       (entries with the same parent share one position)
+    //     - an entry attends to the memory of its sequence, to its ancestors and to itself, and to no other entry
+    //     - the root and all the entries below it must be processed in one micro-batch
+    // Entries of other sequences in the same batch are ordinary ones (with separate KV streams, -kvu off, the batch
+    // must hold one sequence only).
+    // While a sequence holds two entries at one position, it cannot be decoded or saved: keep one path with
+    // llama_memory_seq_commit_path(), or remove the entries (llama_memory_seq_rm() from the root's child on).
+    // Refused for: memories other than the plain and sliding-window KV cache, M-RoPE, non-causal attention, pooled
+    // embeddings, MTP/draft contexts, backend samplers on that sequence, tensor split mode, and models that read
+    // token history by position (PLE n-grams, k-pooled indexers).
+    LLAMA_API bool llama_batch_ext_set_parent(
+                                struct llama_batch_ext * batch,
+                                               int32_t   idx,
+                                               int32_t   parent);
 
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 
