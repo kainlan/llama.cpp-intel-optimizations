@@ -346,6 +346,7 @@ def check_viii_token_table(t):
     return (bool(fn)
             and CTX_TABLE + "(model, ctx_other)" in gate
             and "|| token_table_cpu)" in gate
+            and "(table == nullptr || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && ctx_other != nullptr" in fn
             and "ctx_other->get_model().tok_embd" in fn
             and "ggml_get_rows(" in fn
             and "ggml_backend_dev_supports_buft(" in fn

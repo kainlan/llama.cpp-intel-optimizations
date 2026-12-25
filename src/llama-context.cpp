@@ -796,12 +796,13 @@ static bool llama_context_sycl_plan_has_cpu_work(ggml_backend_dev_t dev) {
 
 // llama.cpp-c6g7: whether the CPU backend runs the GET_ROWS that reads the token embedding table: the scheduler's own
 // rule, the first device that supports both the table's buffer and the op. The table is this model's, or `ctx_other`'s
-// when this model has none (a DFlash or Eagle3 draft reads its target's). The last published plan does not answer
+// when this model has none (a DFlash or Eagle3 draft reads its target's) or never reads its own (the Gemma 4
+// assistant gathers its input rows from its target's). The last published plan does not answer
 // this: a load that maps no file leaves a host table out of the final plan, and a draft's plan never names its
 // target's table.
 static bool llama_context_token_table_read_on_cpu(const llama_model & model, const llama_context * ctx_other) {
     ggml_tensor * table = model.tok_embd;
-    if (table == nullptr && ctx_other != nullptr) {
+    if ((table == nullptr || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && ctx_other != nullptr) {
         table = ctx_other->get_model().tok_embd;
     }
     if (table == nullptr || table->buffer == nullptr) {
