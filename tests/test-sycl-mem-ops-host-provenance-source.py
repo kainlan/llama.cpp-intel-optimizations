@@ -81,8 +81,10 @@ THE CONTRACT.  With comments blanked:
      lands host-pinned in a host zone; see the hazard note above).
   G. (ggml-sycl.cpp, moe-decode-hostpath.hpp) the event-chained route refuses an out-of-order queue, flushes or keeps
      every pending scatter between its entry flush and its pool reservation (a keep only through
-     moe_sibling_pending_keep, which requires disjoint spans), copies the ids into its entries on that queue after the
-     reservation and makes its job wait that copy, and publishes the same queue as the scatter's stream; the slot flush
+     moe_sibling_pending_keep, which requires disjoint spans); after the reservation it copies the ids on that queue,
+     into a staging the layer's later ops reuse or into its own entries, and on each of the three paths makes its job
+     wait the copy's event, moves staged ids into its entries in the job and keeps the staging until the join; it
+     publishes the same queue as the scatter's stream; the slot flush
      flushes the sibling then the primary, records its events as the last flush and retains every job buffer until
      its join; the retained route waits the last flush's events or a queue barrier as moe_cpu_job_order_decide says,
      which answers WAIT_QUEUE for a job that made no activation copy.
@@ -204,6 +206,35 @@ ROUTE_FLUSH = "} else { flush_pending_cpu_scatter(); reuse = reusable();"
 ROUTE_IDS_D2H = ("const sycl::event ids_d2h = ggml_sycl::mem_copy_async(pool.ids_handle(), first * sizeof(int32_t), "
                  "ids_storage.handle, ids_storage.view_offset, ids_bytes, *stream);")
 ROUTE_IDS_WAIT = "job_inputs.events.push_back(ids_d2h);"
+# The layer's ids are copied once, into a shared staging, and gate, up and down read that copy (llama.cpp-9lo7).  Each
+# of the three ways an op gets its ids hands the copy's event to the job: the reuse of the recorded copy, a fresh copy
+# into the staging, and, when no staging can be had, a copy into the op's own pool entries (ROUTE_IDS_D2H).
+ROUTE_IDS_REUSE = "if (ids_reusable(!(shares_row && reuse))) {"
+ROUTE_IDS_STAGE = ("} else if (g_moe_shared_ids_staging.ensure(*stream, device, 32 * sizeof(int32_t), "
+                   "ggml_sycl::alloc_role::EXPERT_STAGING, ggml_sycl::runtime_category::HOST_COMPUTE, "
+                   '"moe_shared_ids_host")) {')
+ROUTE_IDS_POOL = "} else { g_moe_shared_ids = {};"
+ROUTE_IDS_REUSE_STEPS = (
+    ("ids_keepalive = g_moe_shared_ids_staging.as_mem_handle();", "does not hold the staging it reads"),
+    ("ids_stage = g_moe_shared_ids_staging.as<int32_t>();", "does not hand the job the staging"),
+    ("job_inputs.events.push_back(g_moe_shared_ids.d2h);", "does not wait the recorded ids copy"),
+)
+ROUTE_IDS_STAGE_STEPS = (
+    ("ids_keepalive = g_moe_shared_ids_staging.as_mem_handle();", "does not hold the staging it fills"),
+    ("ids_stage = g_moe_shared_ids_staging.as<int32_t>();", "does not hand the job the staging"),
+    ("const sycl::event ids_d2h = ggml_sycl::mem_copy_async(ids_keepalive, 0, ids_storage.handle, "
+     "ids_storage.view_offset, ids_bytes, *stream);", "does not copy the ids into the staging on the stream"),
+    ("g_moe_shared_ids.d2h = ids_d2h;", "does not record the copy's own event for the layer's later ops"),
+    (ROUTE_IDS_WAIT, "does not wait its ids copy"),
+)
+ROUTE_IDS_POOL_STEPS = (
+    (ROUTE_IDS_D2H, "does not copy the ids into its reserved entries on the in-order queue"),
+    (ROUTE_IDS_WAIT, "does not wait its ids copy"),
+)
+# The job's resolve step, which the worker runs after the prologue's waits, moves the staged ids into its entries.
+ROUTE_IDS_RESOLVE = ("if (ids_stage) { std::memcpy(ids_rows, ids_stage, static_cast<size_t>(n_ids) * "
+                     "sizeof(int32_t)); }")
+ROUTE_IDS_KEEPALIVE = "slot.flagged.ids_keepalive = std::move(ids_keepalive);"
 # The route hands the prologue its gate observer too (trace level 4): the observer only reads the events the prologue
 # waits, so the statement must still move the one job_inputs, the ids copy included, into the prologue.
 ROUTE_PROLOGUE = ("std::function<void()> job_prologue = moe_cpu_job_prologue(*stream, std::move(job_inputs), src0, "
@@ -565,15 +596,23 @@ def check_ring(s: dict) -> None:
                        (ROUTE_FLUSH, "does not flush the pending scatter before it reserves")):
         if text not in region:
             fail("G", f"the event-chained route {what} ({text!r})")
-    ids = route.find(ROUTE_IDS_D2H)
+    ids = route.find(ROUTE_IDS_REUSE)
     if ids < reserve:
-        fail("G", "the event-chained route does not copy the ids into its reserved entries on the in-order queue")
-    wait = route.find(ROUTE_IDS_WAIT, ids)
+        fail("G", "the event-chained route does not take its ids after it reserves the entries it writes them to")
+    for test, steps, how in ((ROUTE_IDS_REUSE, ROUTE_IDS_REUSE_STEPS, "reusing the layer's ids"),
+                             (ROUTE_IDS_STAGE, ROUTE_IDS_STAGE_STEPS, "staging the ids"),
+                             (ROUTE_IDS_POOL, ROUTE_IDS_POOL_STEPS, "copying the ids into the pool")):
+        _, branch = branch_of(route, test, "G")
+        in_order(branch, steps, "G", f"the event-chained route, {how},")
     prologue = route.find(ROUTE_PROLOGUE)
     submit = route.find(ROUTE_SUBMIT)
-    if wait < 0 or prologue < 0 or submit < 0 or not (wait < prologue < submit):
+    if prologue < 0 or submit < 0 or not (ids < prologue < submit) or route.find(ROUTE_IDS_POOL) > prologue:
         fail("G", "the event-chained route's job does not wait its ids copy, so it could rewrite entries an earlier "
                   "scatter still reads")
+    in_order(route, ((ROUTE_IDS_RESOLVE, "does not move the staged ids into its entries"),
+                     (ROUTE_SUBMIT, "does not submit the job"),
+                     (ROUTE_IDS_KEEPALIVE, "does not keep the ids staging for the job's scatter slot")),
+             "G", "the event-chained route")
     if ROUTE_STREAM not in route or route.count(ROUTE_SLOT_STREAM) != 1:
         fail("G", "the event-chained route's scatter is not published on the queue its copies were made on")
     keep = flat_body(s["hostpath"], KEEP_SIG, "G")
@@ -796,7 +835,19 @@ def self_test(s: dict) -> int:
          sub(r"(\} else \{\n\s*)flush_pending_cpu_scatter\(\);\n(\s*reuse = reusable\(\);)", r"\1\2")),
         ("G", "backend", "route keeps without the keep predicate",
          sub(r"kept(\s*)= ggml_sycl::moe_sibling_pending_keep\(keep\);", r"kept\1= true;")),
-        ("G", "backend", "route's job does not wait its ids copy", sub(r"\n\s*job_inputs\.events\.push_back\(ids_d2h\);", "")),
+        ("G", "backend", "route reusing the ids does not wait the recorded copy",
+         sub(r"\n\s*job_inputs\.events\.push_back\(g_moe_shared_ids\.d2h\);", "")),
+        ("G", "backend", "route's job does not wait its staged ids copy",
+         sub(r"\n\s*job_inputs\.events\.push_back\(ids_d2h\);", "")),
+        ("G", "backend", "route's job does not wait its pool ids copy",
+         sub(r"\n\s*job_inputs\.events\.push_back\(ids_d2h\);(\n\s*\}\n\s*if \(record->has_ready\))", r"\1")),
+        ("G", "backend", "route records another event for the layer's ids",
+         sub(r"g_moe_shared_ids\.d2h(\s*)= ids_d2h;", r"g_moe_shared_ids.d2h\1= sycl::event{};")),
+        ("G", "backend", "route's job never moves the staged ids into its entries",
+         sub(r"std::memcpy\(ids_rows, ids_stage,[^;]*;", ";")),
+        ("G", "backend", "route's scatter slot drops the ids staging",
+         sub(r"\n\s*slot\.flagged\.ids_keepalive\s*= std::move\(ids_keepalive\);", "")),
+        ("G", "backend", "ids staging not retained until the join", sub(r",\s*&s\.flagged\.ids_keepalive", "")),
         ("G", "backend", "route's job has no prologue",
          sub(r"moe_cpu_job_prologue\(\*stream, std::move\(job_inputs\), src0, ctx\.gate_probe\.get\(\), "
              r"gate \? &\*gate : nullptr\)", "std::function<void()>{}")),
@@ -804,13 +855,12 @@ def self_test(s: dict) -> int:
          sub(r"(moe_cpu_job_prologue\(\*stream, std::move\(job_inputs\), src0), ctx\.gate_probe\.get\(\), "
              r"gate \? &\*gate : nullptr\)", r"\1)")),
         ("G", "backend", "route's prologue built before the ids wait",
-         sub(r"(\n\s*const uint64_t ids_trace_id = [^\n]*\n)(\s*job_inputs\.events\.push_back\(ids_d2h\);)"
-             r"([\s\S]*?)(\n\s*std::function<void\(\)> job_prologue =\s*moe_cpu_job_prologue\([^;]*;)",
-             r"\1\4\2\3")),
+         sub(r"(\n\s*const int64_t\s+ids_begin_ns = [^\n]*)([\s\S]*?)"
+             r"(\n\s*std::function<void\(\)> job_prologue =\s*moe_cpu_job_prologue\([^;]*;)", r"\3\1\2")),
         ("G", "backend", "route's ids wait lands after the job is submitted",
-         chain(sub(r"\n\s*job_inputs\.events\.push_back\(ids_d2h\);", ""),
+         chain(sub(r"\n\s*job_inputs\.events\.push_back\(g_moe_shared_ids\.d2h\);", ""),
                sub(r"(cpu_pool\.submit_batch\(\{\}, std::move\(job_prologue\),[^;]*;)",
-                   r"\1\n    job_inputs.events.push_back(ids_d2h);"))),
+                   r"\1\n    job_inputs.events.push_back(g_moe_shared_ids.d2h);"))),
         ("G", "backend", "route's scatter published on another queue",
          sub(r"(slot\.weight_pinned\s*= nullptr;\n\s*slot\.out_handle\s*= pool\.out_handle\(\);[\s\S]*?slot\.stream\s*= )stream;",
              r"\1&ggml_sycl_get_device(device).default_queue();")),
@@ -819,7 +869,7 @@ def self_test(s: dict) -> int:
              r"r\.op_count\);", "return r.same_row_geometry;")),
         ("G", "hostpath", "overlapping spans called disjoint",
          sub(r"return a_first \+ a_count <= b_first \|\| b_first \+ b_count <= a_first;", "return a_first <= b_first || b_first <= a_first;")),
-        ("G", "backend", "flags not retained until the join", sub(r", &s\.flagged\.flags_handle", "")),
+        ("G", "backend", "flags not retained until the join", sub(r",\s*&s\.flagged\.flags_handle", "")),
         ("G", "backend", "job buffers not retained",
          sub(r"\n\s*ggml_sycl::retain_handles_until_event\(std::move\(job_buffers\), joins\[k\]\);", "")),
         ("G", "backend", "last flush not recorded", sub(r"\n\s*g_cpu_scatter_last_flush\.events(\s*)= ws\.events;", "")),
