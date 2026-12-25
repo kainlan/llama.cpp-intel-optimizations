@@ -1038,9 +1038,9 @@ static void test_q8_split_line() {
     ggml_sycl::moe_stream_q8_split adm;
     adm.gpu_experts = 26;
     adm.gpu_rows    = 688;
-    ggml_sycl::moe_stream_q8_split_line(line, sizeof(line), 30, 4, 77, 128, 67, adm, 26, 688, 1024);
+    ggml_sycl::moe_stream_q8_split_line(line, sizeof(line), 30, 4, 78, 128, 67, adm, 26, 688, 1024);
     CHECK(std::strcmp(line,
-                      "[MOE-Q8-SPLIT] layer=30 batch=4 graph_seq=77 tokens=128 pct=67 adm_experts=26 adm_gpu_rows=688 "
+                      "[MOE-Q8-SPLIT] layer=30 batch=4 graph_seq=78 tokens=128 pct=67 adm_experts=26 adm_gpu_rows=688 "
                       "gpu_experts=26 gpu_rows=688 rows=1024\n") == 0);
 }
 

@@ -51,10 +51,8 @@
 #ifndef K1_NO_SYCL
 #    include "ggml-sycl.h"
 #    include "sycl-selector-fallback.hpp"
-#    include "test-skip.h"
-#else
-#    define LLAMA_TEST_EXIT_SKIP 77
 #endif
+#include "test-skip.h"
 
 #include <algorithm>
 #include <chrono>
