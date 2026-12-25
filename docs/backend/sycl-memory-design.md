@@ -365,6 +365,75 @@ The limit: AUTO that resolves off is not known at load. Such a context has the 1
 the zone lacks, so on a card with no room outside the arena it is refused at a smaller context than an explicit
 `-fa off` load is. A caller that does not set the hint is in the same position.
 
+### A target's plan leaves room for the draft it starts with (llama.cpp-wr5u)
+
+A draft model is loaded after its target, so a target planned alone can fill the zone and leave the draft on the host
+(Glimmer 30B Q8_0 with DFlash-2 on the B70: 18.7 tokens a second against about 37 with the draft on the card). The
+target is therefore told what is coming. `common_init_from_params` measures the draft without allocating it
+(`common_draft_model_measure`) and passes its weights and context memory per device, with its layers and weight tensors,
+to `ggml_backend_sycl_announce_draft_model`. The KV is measured as F16, whatever `-ctkd` and `-ctvd` say, because the
+planner that places the draft charges F16 (`kv_layer_bytes_for_kind`), and each device named also gets what the draft's
+load takes beyond its bytes: the KV fit's slack for its layers and one allocator block a weight. It measures without
+making the draft's context
+(`common_measure_model_memory`, `llama_model_measure_memory_breakdown`): a DFlash or EAGLE-3 draft with no token
+embedding or output of its own reads them from the target, so it has no context before the target is loaded. A weight
+buffer counts on the device its buffer type belongs to, also when the host can see it
+(`common_measure_memory_figure`): SYCL binds a weight the card holds to `SYCL_Host` or `SYCL_Mapped`, and the cache puts
+it on the card, so a rule that read host-visible as host announced the KV alone (measured on the B70: 50 MB of about
+1540). Context memory on such a type stays host memory. The measure loads with `no_host`, so a layer kept on the CPU
+binds a CPU buffer and not the GPU's host type. One INFO line prints the measured weights and context memory per device
+and host. A weight the planner will keep on the host although its layer is on the card (a gathered-only table) counts on
+the card, which is the safe side. The figure
+leaves out the draft's compute buffers, which are not in the zone the plan packs, and a memory that is the target's
+(gemma4-assistant) counts nothing. The announcement is taken back after the target's first context, so the draft's own
+load does not subtract it. A measure that fails is one WARN naming the first error, and the target loads as it would
+alone. Nothing is announced for an MTP draft inside the target's own file (there is no separate draft model) or for a
+target with no device layers and no device named (`-ngl 0`).
+
+Where the announced figure can be off:
+
+- Two cards: the no-alloc load of the draft splits its layers over the cards by free memory, and the real load fills the
+  best dense device first, so the room can be kept on the card the draft does not load on (llama.cpp-1gu7).
+- Another model already loaded: `ggml_backend_sycl_kv_layer_on_device_from_dev`, which says where a layer's KV goes,
+  answers from the last published plan (the call names no model), so a draft layer's KV can be measured on the host and
+  the figure can be low.
+- `examples/speculative` loads its draft with the target's cache types and micro-batch, not the draft's.
+
+The rule is `placement_plan_keep_draft_room()`, in one place for the single- and multi-device planners:
+
+- The plan is first the one the target gets alone. Then weights that are only gathered from (`get_rows_only`, the token
+  table) move to the host until the zone has the announced room free: the smallest one that covers what is short, else
+  the largest, and again.
+- Nothing else moves. A draft that costs the target a layer, a layer's KV or an expert is worse than one without room,
+  so what the tables cannot free the draft does without. The room is kept beside the KV's allocation slack
+  (`kv_alloc_slack_per_layer`, 64 KiB for each KV layer on the device): the planner charges a KV layer its bytes, and
+  the context's fit asks for the slack too, so a room that took it would cost the target a layer's KV.
+- A host that cannot take a moved table keeps it on the card. No table moves whose bytes would take `host_bytes` past
+  the host budget (a pinned copy or a locked mapping counts there, an unlocked mapping does not), so the draft's room
+  never makes a plan that neither side can hold beside another model. What that figure does not show, the pinned pool's
+  whole chunks and the lazy tables' room, is checked on the finished plan: when it is over its host budget with the
+  context's host-tier KV, or a lazy table refuses it (before the routed experts' pin is withdrawn for it), the planner
+  makes the plan again with no room, and the draft does without.
+- The kept room is recorded on the plan (`placement_plan::draft_kept_for`). While the draft is announced, the pipeline
+  ring decision, the dense second-copy headroom, a probe's KV fit and the prompt ring's admission leave it out.
+- The draft's room may cost the target speed, never a context. So KV that grows at the context past what the load planned
+  (more sequences, an SWA model) is fitted against the whole live room, in a publish and in the dry run, and the `-c`
+  hints quote that room. A layer's KV goes to the host only when the whole room does not hold it, as without a draft: a
+  target layer's KV on the host costs CPU attention for every token, and a draft layer on the host costs less.
+- The same holds for the prompt ring (`pp_moe_onednn_admit_ring_beside_draft`). It is admitted beside the kept room. A
+  publish whose ring that refuses is admitted once more with the room free, and takes from it what the ring holds in the
+  KV zone and the compute-buffer reserve it was admitted with, so a later read admits the same ring. A ring refused both
+  times gets the refusal it gets without a draft. A probe keeps the room, so the automatic `-ub` still picks a smaller
+  micro-batch before it eats into the draft's room. The ladder's probes run on a context whose KV is admitted, so they
+  fit no KV (`kv_residency_needs_refit`), and the ring's admission is what stops them there. The load's refusal of an
+  explicit `-ub` compares RUNTIME bytes only, so the kept room does not reach it.
+- What the KV or the ring took is no longer kept (`ggml_sycl_draft_room_record`, one INFO line each), so nothing later
+  subtracts it.
+- One WARN names what was kept and which weights are on the host for it; a second one says when the host could not take
+  them.
+
+With no announcement every figure is the one a lone model gets.
+
 ## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
 
 The division of labour between the planner and the dispatcher is fixed, and it

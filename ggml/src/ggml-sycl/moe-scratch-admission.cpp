@@ -274,6 +274,30 @@ pp_moe_onednn_ring_admission pp_moe_onednn_admit_ring(const pp_moe_onednn_ring_a
     return result;
 }
 
+pp_moe_onednn_ring_beside_draft pp_moe_onednn_admit_ring_beside_draft(pp_moe_onednn_ring_admission_inputs in,
+                                                                      size_t draft_kept_bytes,
+                                                                      bool   may_use_draft_room) {
+    const size_t                    capacity = in.kv_zone_available_bytes;
+    pp_moe_onednn_ring_beside_draft result;
+    result.draft_kept_bytes        = draft_kept_bytes;
+    result.kv_zone_available_bytes = capacity > draft_kept_bytes ? capacity - draft_kept_bytes : 0;
+    in.kv_zone_available_bytes     = result.kv_zone_available_bytes;
+    result.ring                    = pp_moe_onednn_admit_ring(in);
+    if (result.ring.admit || !may_use_draft_room || draft_kept_bytes == 0) {
+        return result;
+    }
+    result.kv_zone_available_bytes = capacity;
+    in.kv_zone_available_bytes     = capacity;
+    result.ring                    = pp_moe_onednn_admit_ring(in);
+    if (result.ring.admit) {
+        // Only a ring with a KV-zone part gets here, and its admission held part and reserve within the headroom.
+        const size_t left =
+            result.ring.kv_zone_headroom_bytes - result.ring.compute_reserve_bytes - result.ring.kv_zone_bytes;
+        result.draft_kept_bytes = std::min(draft_kept_bytes, left);
+    }
+    return result;
+}
+
 uint32_t pp_moe_onednn_context_ring_n_ubatch(uint32_t load_n_ubatch, uint32_t n_ubatch) {
     return n_ubatch != 0 && n_ubatch <= load_n_ubatch ? load_n_ubatch : n_ubatch;
 }

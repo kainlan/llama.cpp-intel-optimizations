@@ -136,7 +136,7 @@ REFUSE_LITERAL = ('"[SYCL-PLAN] runtime context update rejected: PP MoE oneDNN s
                   '%.1f MB, more than the RUNTIME zone can hold with every device-resident expert re-placed to the '
                   'host tier (%.1f MB)%s (device=%d)\\n", xub.n_ubatch, xub.ring_bytes / mb, '
                   'xub.max_ring_runtime_bytes / mb, fits, ctx->device);')
-RING_REPLAN = "ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, ring_n_ubatch, probe_mode, &ring_kv_zone);"
+RING_REPLAN = "ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, ring_n_ubatch, probe_mode, &ring_kv_zone, &ring_draft_left);"
 # The ring a context re-plans for: the one the load sized the ring for when the context's own is no larger. The load's
 # record of it is written by the load's two ring publishes only, so no context's re-plan moves it.
 RING_N_UBATCH = ("const uint32_t ring_n_ubatch = ggml_sycl::pp_moe_onednn_context_ring_n_ubatch("

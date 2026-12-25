@@ -14909,6 +14909,48 @@ bool ggml_backend_sycl_has_active_placement_plan(void) {
     return ggml_sycl_has_global_plan();
 }
 
+// The plan's device-resident KV on `device`, with the tiered allocator's
+// per-layer slack: what the KV zone must hold for it.
+static size_t ggml_sycl_device_kv_bytes_with_slack(const ggml_sycl::placement_plan & plan, int device) {
+    size_t n_resident = 0;
+    for (const auto & [layer, owner] : plan.kv_device) {
+        n_resident += owner == device && layer >= 0 && plan.kv_size_for_layer(static_cast<uint32_t>(layer)) > 0;
+    }
+    return plan.device_kv_vram_bytes(device) + n_resident * ggml_sycl::kv_alloc_slack_per_layer;
+}
+
+// llama.cpp-wr5u: what `plan` still keeps on `device` for a draft model: something only while one is announced, which is
+// until it is loaded. Once loaded its bytes are missing from the live figure.
+static size_t ggml_sycl_draft_room_kept(const ggml_sycl::placement_plan & plan, int device) {
+    return ggml_sycl::unified_cache_draft_model_bytes(device) != 0 ? plan.draft_kept_for(device) : 0;
+}
+
+// Only `left` bytes of the room kept on `device` stay kept: what `taker` of this context took of it is no longer, so
+// every later reader of the plan leaves out the rest.
+static void ggml_sycl_draft_room_record(ggml_sycl::placement_plan & plan, int device, const char * taker, size_t left) {
+    const size_t kept = plan.draft_kept_for(device);
+    if (left >= kept) {
+        return;
+    }
+    GGML_LOG_INFO(
+        "[SYCL-PLAN] device %d: %s of this context takes %.1f MB of the room kept for the draft model, "
+        "%.1f MB stays kept\n",
+        device, taker, (kept - left) / (1024.0 * 1024.0), left / (1024.0 * 1024.0));
+    plan.draft_kept_bytes[device] = left;
+}
+
+// llama.cpp-wr5u: the target's KV comes before the draft. What the KV `plan` now holds on `device` took of the room kept
+// for the draft, of the `headroom` its fit read, is recorded as taken.
+static void ggml_sycl_kv_takes_draft_room(ggml_sycl::placement_plan & plan, int device, size_t headroom) {
+    const size_t kept = ggml_sycl_draft_room_kept(plan, device);
+    if (kept == 0) {
+        return;
+    }
+    ggml_sycl_draft_room_record(
+        plan, device, "the KV",
+        ggml_sycl::kv_draft_room_left(kept, headroom, ggml_sycl_device_kv_bytes_with_slack(plan, device)));
+}
+
 // The measure plan override's two writers.  The thread-local is
 // written only here.  Install builds nothing: it finds the plan moua staged for the
 // load -- the probe placement's at (a), the load's candidate at (b) and (c) -- and
@@ -14940,6 +14982,7 @@ static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_measu
             const size_t kv   = load_plan.device_kv_vram_bytes(device);
             non_kv            = used > kv ? used - kv : 0;
         }
+        // the KV may use the room kept for the draft, as in a publish (ggml_sycl_kv_takes_draft_room)
         const size_t capacity = ggml_sycl::unified_cache_kv_weight_capacity(device, budget, load_plan.multi_device);
         headroom.push_back(load_plan.kv_capacity_after_dense_hold(capacity > non_kv ? capacity - non_kv : 0));
     }
@@ -15000,6 +15043,9 @@ static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_measu
     }
     plan.refresh_kv_byte_totals();
     plan.refresh_layer_block_kv_devices();
+    for (size_t i = 0; i < devices.size(); ++i) {
+        ggml_sycl_kv_takes_draft_room(plan, devices[i], headroom[i]);
+    }
     if (!plan.rebuild_runtime_per_device_vram()) {
         why = "the per-device KV accounting failed for n_ctx " + std::to_string(shape.n_ctx);
         return nullptr;
@@ -16638,7 +16684,8 @@ static size_t ggml_sycl_ring_plan_weight_room(int device, const ggml_sycl::place
             }
         }
     }
-    return ggml_sycl::unified_cache_kv_weight_capacity(device, budget, plan.multi_device);
+    return ggml_sycl::unified_cache_kv_weight_capacity(device, budget, plan.multi_device, nullptr,
+                                                       plan.draft_kept_for(device));
 }
 
 // Why a ring decision read no WEIGHT room under the planner that made `plan`, from the figure
@@ -19639,17 +19686,30 @@ static uint32_t ggml_sycl_largest_fitting_n_ctx(const ggml_sycl::placement_plan 
 // resets while the ring a previous context left may still exist. Another
 // device's ring bytes stay counted as used, which can only make a
 // multi-device "-c" hint smaller. The "-c" hints, the KV re-fit and the ring's
-// admission all read this one number.
+// admission all read this number. `keep_draft_room` takes off the room `plan`
+// keeps for a draft model (ggml_sycl_draft_room_kept, llama.cpp-wr5u). The
+// draft's room may cost the target speed, never a context, so the "-c" hints
+// and the KV fit of a publish read without it (ggml_sycl_kv_takes_draft_room()
+// then records what the KV took), and so does the ring's admission, which is
+// given the kept room beside this figure (pp_moe_onednn_admit_ring_beside_draft).
+// A probe's KV fit reads with it. The micro-batch ladder's probes fit no KV
+// (their context is admitted and its KV shape unchanged,
+// kv_residency_needs_refit()), so the ring's admission is where they leave the
+// room out.
 static size_t ggml_sycl_kv_capacity_live(const ggml_sycl::placement_plan & plan,
                                          int                               device,
                                          const ggml_sycl::placement_plan * admitted,
-                                         int                               ring_device) {
+                                         int                               ring_device,
+                                         bool                              keep_draft_room) {
     size_t capacity = ggml_sycl::unified_cache_kv_vram_available(device, plan.multi_device);
     if (admitted) {
         capacity += admitted->device_kv_vram_bytes(device);
     }
     if (device == ring_device) {
         capacity += ggml_sycl::unified_cache_get_pp_moe_onednn_kv_zone_bytes_held(device);
+    }
+    if (keep_draft_room) {
+        capacity -= std::min(capacity, ggml_sycl_draft_room_kept(plan, device));
     }
     return plan.kv_capacity_after_dense_hold(capacity);
 }
@@ -19679,7 +19739,7 @@ static uint32_t ggml_sycl_largest_fitting_n_ctx_live(const ggml_sycl::placement_
         if (n_resident == 0) {
             continue;
         }
-        const size_t   capacity = ggml_sycl_kv_capacity_live(plan, d, admitted, ring_device);
+        const size_t   capacity = ggml_sycl_kv_capacity_live(plan, d, admitted, ring_device, /*keep_draft_room=*/false);
         const uint32_t fits     = ggml_sycl_largest_fitting_n_ctx(plan, all_vram, kv_info, d, capacity,
                                                                   n_resident * ggml_sycl::kv_alloc_slack_per_layer);
         best                    = any ? std::min(best, fits) : fits;
@@ -20836,7 +20896,11 @@ static bool ggml_sycl_replan_moe_mmvq_scratch(int                               
 // placed in the KV zone when what KV leaves free there, less a compute-buffer
 // reserve, admits it (pp_moe_onednn_admit_ring()). The placement is published
 // with the ceiling, so every later reserve allocates each slot from the same
-// zone, and restored with it on a refusal.
+// zone, and restored with it on a refusal. That admission is made beside the
+// room kept for a draft model (llama.cpp-wr5u). A publish's ring refused that
+// way is admitted again with the room free, so no draft costs a context; where
+// that ring is then reserved, `draft_left_bytes` gets what is still kept. A
+// ring that took none of the room leaves it as it was.
 // llama.cpp-tsfl: `probe_mode` (default false, unchanged behaviour) is set
 // by the shared runtime-context transaction body when it is only evaluating
 // a candidate for ggml_backend_sycl_probe_runtime_context_for_model() -- it
@@ -20898,7 +20962,8 @@ struct ggml_sycl_runtime_pending_terms {
 // it has admitted KV. Without it (the rollbacks) the ring is restored to a
 // size that fit before, and its KV-zone part is not re-admitted.
 struct ggml_sycl_ring_kv_zone_inputs {
-    size_t kv_capacity_bytes     = 0;      // ggml_sycl_kv_capacity_live() on the device, the ring counted as free
+    size_t kv_capacity_bytes     = 0;      // ggml_sycl_kv_capacity_live() there, ring counted free, nothing kept
+    size_t draft_kept_bytes      = 0;      // of that, what the plan keeps for a draft model (ggml_sycl_draft_room_kept)
     size_t kv_bytes              = 0;      // the plan's device KV there, with the allocator's per-layer slack
     size_t runtime_pending_bytes = 0;      // RUNTIME bytes the transaction places after the ring
     size_t budget_room_bytes     = 0;      // ggml_sycl_device_vram_budget_room() before the ring is charged
@@ -20925,16 +20990,6 @@ static size_t ggml_sycl_device_vram_budget_room(const ggml_sycl::placement_plan 
     return 0;
 }
 
-// The plan's device-resident KV on `device`, with the tiered allocator's
-// per-layer slack: what the KV zone must hold for it.
-static size_t ggml_sycl_device_kv_bytes_with_slack(const ggml_sycl::placement_plan & plan, int device) {
-    size_t n_resident = 0;
-    for (const auto & [layer, owner] : plan.kv_device) {
-        n_resident += owner == device && layer >= 0 && plan.kv_size_for_layer(static_cast<uint32_t>(layer)) > 0;
-    }
-    return plan.device_kv_vram_bytes(device) + n_resident * ggml_sycl::kv_alloc_slack_per_layer;
-}
-
 // What a refused ring re-plan saw on the arena route, in bytes, for the term line below.
 struct ggml_sycl_ring_refusal_runtime_view {
     uint32_t                                        n_ubatch          = 0;  // the micro-batch refused
@@ -20949,6 +21004,7 @@ struct ggml_sycl_ring_refusal_runtime_view {
     size_t                                          output_bytes      = 0;  // per slot, as the re-plan sized it
     uint32_t                                        ring_depth        = 0;
     size_t                                          kv_largest_block  = 0;  // the KV zone's largest free block read
+    size_t                                          kv_capacity       = 0;  // the KV capacity the admission read
     const ggml_sycl_ring_kv_zone_inputs *           kv_zone           = nullptr;
     const ggml_sycl::pp_moe_onednn_ring_admission * admission         = nullptr;
     bool                                            probe_mode        = false;  // a probe rung: its refusal is INFO
@@ -21023,18 +21079,19 @@ static void ggml_sycl_log_ring_refusal_runtime_terms(int device, const ggml_sycl
         pending.dense_scratch_bytes, pending.compute_term_bytes, pending.state_term_bytes, pending.host_scatter_bytes,
         pending.mmid_pools_bytes, unattributed, v.kv_zone ? 1 : 0, v.net_bytes, v.ring_request, v.weight_slot_bytes,
         v.activation_bytes, v.output_bytes, v.ring_depth, a.activation_slot_bytes, a.output_slot_bytes, a.kv_zone_bytes,
-        a.activation_in_kv_zone ? 1 : 0, a.output_in_kv_zone ? 1 : 0, a.kv_zone_headroom_bytes,
-        v.kv_zone ? v.kv_zone->kv_capacity_bytes : 0, v.kv_zone ? v.kv_zone->kv_bytes : 0, a.compute_reserve_bytes,
-        v.kv_largest_block, v.kv_zone ? v.kv_zone->budget_room_bytes : 0, v.restored_n_ubatch, answerable ? 1 : 0,
-        floor_bytes, requirement, planned_zone, fixed, pipeline, control.bytes, host_scatter, compute, state, mmid_pool,
-        dense, mmq_src1, dequant_f16, v.kv_zone ? v.kv_zone->dense_at_txn_start_bytes : 0, ring_runtime, ring, ring_kv);
+        a.activation_in_kv_zone ? 1 : 0, a.output_in_kv_zone ? 1 : 0, a.kv_zone_headroom_bytes, v.kv_capacity,
+        v.kv_zone ? v.kv_zone->kv_bytes : 0, a.compute_reserve_bytes, v.kv_largest_block,
+        v.kv_zone ? v.kv_zone->budget_room_bytes : 0, v.restored_n_ubatch, answerable ? 1 : 0, floor_bytes, requirement,
+        planned_zone, fixed, pipeline, control.bytes, host_scatter, compute, state, mmid_pool, dense, mmq_src1,
+        dequant_f16, v.kv_zone ? v.kv_zone->dense_at_txn_start_bytes : 0, ring_runtime, ring, ring_kv);
 }
 
 static ggml_sycl_ring_replan_result ggml_sycl_replan_pp_moe_onednn_ring(
     int                                   device,
     uint32_t                              n_ubatch,
-    bool                                  probe_mode = false,
-    const ggml_sycl_ring_kv_zone_inputs * kv_zone    = nullptr) {
+    bool                                  probe_mode       = false,
+    const ggml_sycl_ring_kv_zone_inputs * kv_zone          = nullptr,
+    size_t *                              draft_left_bytes = nullptr) {
     const size_t weight_slot_bytes = ggml_sycl::unified_cache_get_planned_pp_moe_onednn_weight_slot_bytes(device);
     if (weight_slot_bytes == 0) {
         return ggml_sycl_ring_replan_result::OK;  // dense model: no MoE PP ring was ever planned
@@ -21142,8 +21199,8 @@ static ggml_sycl_ring_replan_result ggml_sycl_replan_pp_moe_onednn_ring(
     const size_t runtime_pending   = arena && kv_zone ? kv_zone->runtime_pending_bytes : 0;
     const size_t runtime_net_bytes = capacity_bytes > runtime_pending ? capacity_bytes - runtime_pending : 0;
 
-    ggml_sycl::pp_moe_onednn_ring_admission admission;
-    size_t                                  kv_zone_largest_block_bytes = std::numeric_limits<size_t>::max();
+    ggml_sycl::pp_moe_onednn_ring_beside_draft decided;  // the admission, and what a draft's room came to
+    size_t                                     kv_zone_largest_block_bytes = std::numeric_limits<size_t>::max();
     if (arena) {
         ggml_sycl::pp_moe_onednn_ring_admission_inputs admit_in;
         kv_zone_largest_block_bytes =
@@ -21162,8 +21219,11 @@ static ggml_sycl_ring_replan_result ggml_sycl_replan_pp_moe_onednn_ring(
         admit_in.n_expert_used        = ggml_sycl::unified_cache_get_planned_pp_moe_onednn_n_expert_used(device);
         admit_in.ring_depth           = ring_depth;
         admit_in.n_ubatch             = n_ubatch;
-        admission                     = ggml_sycl::pp_moe_onednn_admit_ring(admit_in);
+        decided = ggml_sycl::pp_moe_onednn_admit_ring_beside_draft(admit_in, kv_zone ? kv_zone->draft_kept_bytes : 0,
+                                                                   !probe_mode);
     }
+    const ggml_sycl::pp_moe_onednn_ring_admission & admission = decided.ring;
+
     const uint32_t fits = arena ?
                               admission.largest_fitting_n_ubatch :
                               ggml_sycl::unified_cache_largest_fitting_n_ubatch_for_pp_moe_onednn(
@@ -21232,6 +21292,7 @@ static ggml_sycl_ring_replan_result ggml_sycl_replan_pp_moe_onednn_ring(
             view.output_bytes      = new_output_slot_bytes;
             view.ring_depth        = ring_depth;
             view.kv_largest_block  = kv_zone_largest_block_bytes;
+            view.kv_capacity       = kv_zone ? decided.kv_zone_available_bytes : 0;
             view.kv_zone           = kv_zone;
             view.admission         = &admission;
             view.probe_mode        = probe_mode;
@@ -21270,6 +21331,9 @@ static ggml_sycl_ring_replan_result ggml_sycl_replan_pp_moe_onednn_ring(
     if (cache->reserve_pp_moe_onednn_scratch(weight_slot_bytes, new_activation_slot_bytes, new_output_slot_bytes,
                                              ring_depth)) {
         ggml_sycl::unified_cache_set_planned_pp_moe_onednn_n_ubatch(device, n_ubatch);
+        if (draft_left_bytes && kv_zone && decided.draft_kept_bytes < kv_zone->draft_kept_bytes) {
+            *draft_left_bytes = decided.draft_kept_bytes;
+        }
         // llama.cpp-tsfl (round 1 F3): this line is unconditionally WARN
         // regardless of probe_mode; the trial the probe exists for is a
         // ladder over several candidates, and each accepted one prints this
@@ -21838,7 +21902,9 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
         std::vector<ggml_sycl::optional_layout_snapshot> optional_layouts;
         for (int device : in.devices) {
             // No admitted plan: KV still allocated counts as used (see above).
-            in.available.push_back(ggml_sycl_kv_capacity_live(next_plan, device, nullptr, ctx->device));
+            // a probe takes none of the draft's room (the micro-batch ladder's do not get here: admitted context)
+            in.available.push_back(ggml_sycl_kv_capacity_live(next_plan, device, nullptr, ctx->device,
+                                                              /*keep_draft_room=*/probe_mode));
             optional_layouts.push_back(
                 ggml_sycl::unified_cache_optional_layouts_snapshot(device, next_plan.multi_device));
             in.optional_layouts.push_back(optional_layouts.back().fit);
@@ -21962,7 +22028,8 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
             }
             if (refit) {
                 for (size_t i = 0; i < in.devices.size(); ++i) {
-                    in.available[i] = ggml_sycl_kv_capacity_live(next_plan, in.devices[i], nullptr, ctx->device);
+                    in.available[i] = ggml_sycl_kv_capacity_live(next_plan, in.devices[i], nullptr, ctx->device,
+                                                                 /*keep_draft_room=*/false);
                 }
                 in.optional_layouts.clear();
                 residency = ggml_sycl::plan_runtime_kv_residency(in);
@@ -22175,6 +22242,18 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
             }
         }
         return refuse(ggml_sycl::moe_mmid_runtime_reason_name(replan_reason));
+    }
+
+    // llama.cpp-wr5u: with the KV's residency final, and before the ring reads what is kept. A probe publishes nothing,
+    // so it records nothing.
+    if (!probe_mode) {
+        const std::vector<int> kv_devices =
+            next_plan.multi_device ? next_plan.devices : std::vector<int>{ next_plan.device_id };
+        for (const int device : kv_devices) {
+            ggml_sycl_kv_takes_draft_room(next_plan, device,
+                                          ggml_sycl_kv_capacity_live(next_plan, device, admitted_kv, ctx->device,
+                                                                     /*keep_draft_room=*/false));
+        }
     }
 
     // Announces the recorded demotions, once, against the final plan. Called
@@ -22435,7 +22514,9 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     const bool mmid_route_reachable = ggml_sycl_moe_mmid_route_reachable(*ctx);
 
     ggml_sycl_ring_kv_zone_inputs ring_kv_zone;
-    ring_kv_zone.kv_capacity_bytes = ggml_sycl_kv_capacity_live(next_plan, ctx->device, admitted_kv, ctx->device);
+    ring_kv_zone.kv_capacity_bytes =
+        ggml_sycl_kv_capacity_live(next_plan, ctx->device, admitted_kv, ctx->device, /*keep_draft_room=*/false);
+    ring_kv_zone.draft_kept_bytes  = ggml_sycl_draft_room_kept(next_plan, ctx->device);
     ring_kv_zone.kv_bytes          = ggml_sycl_device_kv_bytes_with_slack(next_plan, ctx->device);
     ring_kv_zone.readmit           = ring_readmit;
     // Read after the MMID pools passed the budget check and before the charge
@@ -22523,8 +22604,9 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // retry. Only that shape maps to BUSY; every other refusal
     // (DOES_NOT_FIT) is the deterministic "this size does not fit" answer
     // and stays a PLAN_REJECTED-mapped refusal, unchanged from before.
+    size_t                             ring_draft_left = std::numeric_limits<size_t>::max();  // no room taken
     const ggml_sycl_ring_replan_result ring_replan_result =
-        ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, ring_n_ubatch, probe_mode, &ring_kv_zone);
+        ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, ring_n_ubatch, probe_mode, &ring_kv_zone, &ring_draft_left);
     if (ring_replan_result == ggml_sycl_ring_replan_result::RELEASE_REFUSED) {
         // refusal already logged (ERROR normally, INFO in probe mode)
         return busy("busy (PP MoE oneDNN scratch ring claimed by an in-flight dispatch)");
@@ -22534,6 +22616,7 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
         // the largest fitting -ub
         return refuse("PP MoE oneDNN scratch ring does not fit");
     }
+    ggml_sycl_draft_room_record(next_plan, ctx->device, "the prompt ring", ring_draft_left);
     // Ring slots in the shared KV zone take space the plan's vram_bytes
     // accounts for (weights + KV + MMID pool) and the weight stager reserves
     // against, so they are charged there, on every device of the plan. Each
@@ -51222,10 +51305,12 @@ static void ggml_sycl_preload_model_weights() {
                             // when the cache-local one is not -- that would reserve against a
                             // plan the allocator is not honouring.
                             const auto   plan_owner   = ggml_sycl::coherent_cache_placement_plan_owner(cache);
+                            // The room the plan left free for a draft model is owed to it too (llama.cpp-wr5u).
                             const size_t woq_headroom = plan_owner ?
                                                             (plan_owner->vram_bytes > dense_primary_staged_bytes ?
                                                                  plan_owner->vram_bytes - dense_primary_staged_bytes :
-                                                                 0) :
+                                                                 0) +
+                                                                plan_owner->draft_kept_for(device) :
                                                             512ull * 1024ull * 1024ull;
                             // Same authority as the guard: did the plan promise this copy?
                             const bool   woq_planned =
@@ -139701,6 +139786,27 @@ static ggml_backend_buffer_type_t ggml_backend_sycl_device_get_host_buffer_type(
     return ggml_backend_sycl_host_buffer_type();
 }
 
+void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
+                                            const size_t *             bytes,
+                                            size_t                     n_devs,
+                                            size_t                     n_kv_layers,
+                                            size_t                     n_weights) {
+    sycl_module_mutation_guard module_guard;
+    if (!module_guard) {
+        return;
+    }
+    ggml_sycl::unified_cache_clear_draft_announcement();
+    // what the draft's load takes beyond its bytes: the KV fit's slack for each layer and up to a block a weight
+    const size_t rounding =
+        n_kv_layers * ggml_sycl::kv_alloc_slack_per_layer + n_weights * ggml_sycl::tlsf_allocator::block_grain;
+    for (size_t i = 0; i < n_devs; ++i) {
+        if (devs[i] != nullptr && bytes[i] > 0 && ggml_backend_dev_backend_reg(devs[i]) == ggml_backend_sycl_reg()) {
+            const ggml_backend_sycl_device_context * ctx = (const ggml_backend_sycl_device_context *) devs[i]->context;
+            ggml_sycl::unified_cache_announce_draft_model(ctx->device, bytes[i] + rounding);
+        }
+    }
+}
+
 ggml_backend_buffer_type_t ggml_backend_sycl_kv_buffer_type_from_dev(ggml_backend_dev_t dev) {
     sycl_module_mutation_guard module_guard;
     if (!module_guard) return nullptr;
@@ -142517,6 +142623,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_kv_buffer_type_from_dev") == 0) {
         return (void *) ggml_backend_sycl_kv_buffer_type_from_dev;
+    }
+    if (strcmp(name, "ggml_backend_sycl_announce_draft_model") == 0) {
+        return (void *) ggml_backend_sycl_announce_draft_model;
     }
     if (strcmp(name, "ggml_backend_sycl_push_kv_layer_mask_from_dev") == 0) {
         return (void *) ggml_backend_sycl_push_kv_layer_mask_from_dev;
