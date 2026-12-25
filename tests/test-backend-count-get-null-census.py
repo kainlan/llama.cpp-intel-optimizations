@@ -38,6 +38,8 @@ EXPECTED_BY_FILE = {
     "tests/test-fp8.cpp": 1,
     "tests/test-gguf.cpp": 1,
     "tests/test-llama-archs.cpp": 1,
+    # its --sycl mode searches for a SYCL card and null-checks every get (llama.cpp-wr5u)
+    "tests/test-llama-draft-memory.cpp": 1,
     # upstream's mtmd projector test: a has-GPU scan and a backend-list walk,
     # both null-checked by the fork (aa16847 sync)
     "tests/test-mtmd-model.cpp": 2,
@@ -142,14 +144,15 @@ expected_classes = Counter({
     # tensor, fp8, sleep) make it 33; the two walks in upstream's
     # test-mtmd-model.cpp (aa16847 sync) make it 35. The probe harness no longer
     # walks the registry (llama.cpp-6ky6): 34. backend-ops/main.cpp's two walks,
-    # backend-allreduce's and moe-cache-ops' make it 38.
-    "null-checked-consumer": 38,
+    # backend-allreduce's and moe-cache-ops' make it 38; test-llama-draft-memory's
+    # card search makes it 39.
+    "null-checked-consumer": 39,
     "comparison-only": 9,
 })
 if classified != expected_classes:
     fail(f"classification drifted: {dict(classified)}")
-if sum(classified.values()) != 47:
-    fail(f"expected 47 classified calls, found {sum(classified.values())}")
+if sum(classified.values()) != 48:
+    fail(f"expected 48 classified calls, found {sum(classified.values())}")
 if Counter({path: count for path, count in COMPARISON_ONLY.items()}) != Counter(
     relative
     for relative, text, match, line in calls
@@ -159,5 +162,5 @@ if Counter({path: count for path, count in COMPARISON_ONLY.items()}) != Counter(
 
 print(
     "backend count/get census: PASS "
-    "(47/47 classified: 38 null-checked, 9 comparison-only; unsafe 0)"
+    "(48/48 classified: 39 null-checked, 9 comparison-only; unsafe 0)"
 )

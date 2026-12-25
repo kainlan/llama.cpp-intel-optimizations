@@ -241,6 +241,9 @@ static bool write_drafts(char * path_reading, char * path_own) {
 static ggml_backend_dev_t sycl_gpu() {
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
         const ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (!dev) {
+            continue;  // a disabled device slot reads back as null
+        }
         if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
             std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "SYCL") == 0) {
             return dev;
