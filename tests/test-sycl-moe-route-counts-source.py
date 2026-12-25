@@ -767,7 +767,9 @@ def self_test(raws: dict[str, str]) -> int:
                   "record->host_weight[static_cast<size_t>(e)] != nullptr);")])
     expect_fail("count-loop-one-too-far", "P14", B, [(COUNT_FOR, "for (int64_t k = 0; k < n_ids + 1; ++k) {")])
     expect_fail("count-loop-starts-at-one", "P14", B, [(COUNT_FOR, "for (int64_t k = 1; k < n_ids; ++k) {")])
-    expect_fail("count-range-test-dropped", "P14", B, [(COUNT_RANGE, "if (e >= 0) {")])
+    # A test-only trace repeats the range test, so the anchor takes the counted call under it.
+    counted = "\n                    record->route_counts->add_decode("
+    expect_fail("count-range-test-dropped", "P14", B, [(COUNT_RANGE + counted, "if (e >= 0) {" + counted)])
     expect_fail("prompt-negative-block-guard-dropped", "P8", B,
                 [("    if (block < 0) {\n        return;\n    }\n    for (size_t i = 0; i < n; ++i) {",
                   "    for (size_t i = 0; i < n; ++i) {")])
