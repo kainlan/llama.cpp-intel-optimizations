@@ -620,6 +620,32 @@ static void llama_context_sycl_hold_epoch_refresh(const std::vector<ggml_backend
     }
 }
 
+// llama.cpp-wr5u: says once, after the context's final reserve, that the room kept for a draft model is gone. The trial
+// asks only about rungs above the default, so a pinned -ub and the default rung can take it. This only logs.
+static void llama_context_sycl_note_draft_room(const std::vector<ggml_backend_ptr> & backends, uint32_t n_ubatch) {
+    for (auto & backend : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        if (!llama_context_dev_is_sycl(dev)) {
+            continue;
+        }
+#    ifdef GGML_USE_SYCL
+        auto draft_room_fn = &ggml_backend_sycl_planned_draft_room_fits;
+#    else
+        auto draft_room_fn = llama_context_sycl_draft_room_proc(dev);
+        if (!draft_room_fn) {
+            continue;
+        }
+#    endif
+        if (!draft_room_fn(backend.get())) {
+            LLAMA_LOG_WARN(
+                "[SYCL-PLAN] with n_ubatch=%u the KV zone no longer holds the room kept for the draft model: "
+                "part of the draft may load in host memory and run slower\n",
+                n_ubatch);
+            return;
+        }
+    }
+}
+
 // llama.cpp-kpjw: the realized hold-spill check over every SYCL backend of a context, for a reserve that ran at
 // `n_ubatch` (see ggml_backend_sycl_planned_hold_spill_fits in ggml-sycl.h). False when ANY backend's compute buffers
 // the planned dense scratch kept out of the RUNTIME zone spilled outside the arena and left its card under the driver
@@ -2239,6 +2265,11 @@ llama_context::llama_context(
             sched_reserve();
         }
         auto_ubatch_prep.reset();
+#if defined(GGML_USE_SYCL) || defined(GGML_BACKEND_DL)
+        if (llama_context_has_sycl_backend(backends)) {
+            llama_context_sycl_note_draft_room(backends, cparams.n_ubatch);
+        }
+#endif
 
         // llama.cpp-kpjw: the realized hold-spill check, for the reserve that is final whichever way it was made. The
         // ladder asks it per rung (try_candidate); a pinned -ub, or a ladder that never ran, reserves once with nobody

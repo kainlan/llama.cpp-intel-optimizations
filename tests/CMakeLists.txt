@@ -4736,8 +4736,8 @@ if (GGML_SYCL)
     # The same rule on the buffer types a real SYCL device binds. A no_alloc load names them and allocates no weight, but
     # it opens a card, so it carries `model`, which the ctest sweep excludes, and is run by hand, pinned to the B70. It
     # exits 77 with no SYCL device.
-    llama_test(test-llama-draft-memory NAME test-llama-draft-memory-sycl LABEL model ARGS --sycl)
-    set_tests_properties(test-llama-draft-memory-sycl PROPERTIES
+    llama_test(test-llama-draft-memory NAME test-llama-sycl-draft-memory LABEL model ARGS --sycl)
+    set_tests_properties(test-llama-sycl-draft-memory PROPERTIES
         LABELS "model;sycl;tensor-placement;gpu-serial"
         RUN_SERIAL TRUE
         TIMEOUT 120
@@ -5859,7 +5859,7 @@ endif()
 # {512, 1024, 2048, 4096} ladder and its n_batch/n_ctx/MoE-ceiling caps, the
 # per-candidate probe (BUSY backoff, STALE_IDENTITY, would_demote_kv),
 # publish-before-reserve ordering, the host-fallback query consulted after
-# reserve, the settle step, the nine stop-reason strings (including "cached"
+# reserve, the settle step, the stop-reason strings (including "cached"
 # for a tuning-cache hit, see below, and "compute buffers did not fit" for a
 # candidate whose compute-buffer reserve throws), and exactly one [SYCL-PLAN]
 # auto n_ubatch= WARN. Host-only, reads the sources as text. Same

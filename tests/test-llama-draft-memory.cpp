@@ -6,7 +6,7 @@
 // what one binds is given to the figure rule (common_measure_memory_figure) as values here.
 //
 // --sycl measures the same drafts on a real SYCL device, so the figure rule reads the buffer types that device binds. A
-// no_alloc load allocates no weight. Registered apart (test-llama-draft-memory-sycl), pinned to level_zero:0; it exits
+// no_alloc load allocates no weight. Registered apart (test-llama-sycl-draft-memory), pinned to level_zero:0; it exits
 // 77 without a SYCL device.
 
 #include "../src/llama-ext.h"

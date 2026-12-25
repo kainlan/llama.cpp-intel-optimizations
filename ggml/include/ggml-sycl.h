@@ -876,7 +876,7 @@ GGML_BACKEND_API bool ggml_backend_sycl_ubatch_cache_lookup_layout1(const struct
 // Persist the chosen n_ubatch for this exact key (atomic write; see
 // tuning-cache-io.hpp). `reason` is recorded verbatim -- llama.cpp-7n6n
 // made the only caller (llama_context::sycl_select_auto_ubatch()) pass
-// its OWN actual stop reason here (one of the eight-string vocabulary that
+// its OWN actual stop reason here (one of the stop reasons that
 // function documents), not a fixed "ladder" literal: doing so is what lets
 // a future lookup on this entry (above) tell a terminal outcome from a
 // transient one. That caller never passes "cached" (a hit that produces an

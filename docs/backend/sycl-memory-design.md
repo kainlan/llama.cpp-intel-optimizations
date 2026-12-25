@@ -383,11 +383,13 @@ it on the card, so a rule that read host-visible as host announced the KV alone 
 binds a CPU buffer and not the GPU's host type. One INFO line prints the measured weights and context memory per device
 and host. A weight the planner will keep on the host although its layer is on the card counts on the card, which is the
 safe side. A draft's own token table counts as host: it is an input-layer tensor, which the load keeps on the CPU, so
-under `no_host` it binds a CPU buffer. The figure leaves out the draft's compute buffers, which are not in the zone the
-plan packs, and a memory that is the target's (gemma4-assistant) counts nothing. The announcement is taken back after
-the target's first context, so the draft's own load does not subtract it. A measure that fails is one WARN naming the
-first error, and the target loads as it would alone. Nothing is announced for an MTP draft inside the target's own file
-(there is no separate draft model) or for a target with no device layers and no device named (`-ngl 0`).
+under `no_host` it binds a CPU buffer. In a real load the draft's plan may still place that table on the card after the
+layers, and the announced room does not include it. The figure leaves out the draft's compute buffers, which are not in
+the zone the plan packs, and a memory that is the target's (gemma4-assistant) counts nothing. The announcement is taken
+back after the target's first context, so the draft's own load does not subtract it. A measure that fails is one WARN
+naming the first error, and the target loads as it would alone. Nothing is announced for an MTP draft inside the
+target's own file (there is no separate draft model) or for a target with no device layers and no device named
+(`-ngl 0`).
 
 Where the announced figure can be off:
 
@@ -438,7 +440,9 @@ The rule is `placement_plan_keep_draft_room()`, in one place for the single- and
   reserved its buffers, the trial asks `ggml_backend_sycl_planned_draft_room_fits`, and the rung loses with
   `the draft model's room` when the KV zone no longer holds it. The default rung is not asked, so the room never takes
   `-ub` below the default and never costs a context. A MoE model can lose the room at the default, on purpose: its
-  publish at 512 may take the room for the ring, as above.
+  publish at 512 may take the room for the ring, as above. A pinned `-ub`, and the default rung of a dense model, are
+  not asked in the trial, so their compute buffers can take the draft's room. After the context's final reserve the
+  question is asked once more, only to print one WARN when the room is gone: nothing is refused, lowered or retried.
 - What the KV or the ring took is no longer kept (`ggml_sycl_draft_room_record`, one INFO line each), so nothing later
   subtracts it.
 - One WARN names what was kept and which weights are on the host for it; a second one says when the host could not take
