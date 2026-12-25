@@ -606,17 +606,21 @@ OWNING_READER_NAMES = (
     "coherent_placement_plan_owner",
     "coherent_cache_placement_plan_owner",
     "cache_placement_coherence",
+    # llama.cpp-7hcy: a question about one model's weight or layer is answered from that model's plan.
+    "model_placement_plan_owner",
+    "weight_placement_plan_owner",
 )
 OWNING_READER_SITES = {
     "ggml/src/ggml-sycl/common.hpp": Counter({
-        "if (ggml_sycl::coherent_placement_plan_owner(cache)->entries.size() != 0 && is_composite_moe_weight) {": 1,
-        # Three single-load readers, each one coherent read held in plan_owner for a different fact:
+        # llama.cpp-7hcy: the composite-MoE refusal asks the publication and the plan of the weight's own model, so
+        # two loaded models only widen it.
+        "if (is_composite_moe_weight && (ggml_sycl::coherent_placement_plan_owner(cache)->entries.size() != 0 ||": 1,
+        "!ggml_sycl::weight_placement_plan_owner(tensor)->entries.empty())) {": 1,
+        # Three weight facts, each one read of the owning model's plan held in plan_owner:
         # ggml_sycl_get_planned_weight_residency (885c7bd16), ggml_sycl_weight_is_planned_on_other_device
         # (169b25c42, llama.cpp-21jd) and ggml_sycl_get_planned_weight_layout (f20bb3a5c, llama.cpp-qhfp:
         # the layout the plan materialises, which supports_op asks before it admits a (type, layout) pair).
-        # The third was the one that took this from 2 to 3: no other reader returns the plan entry's
-        # layout, so it re-derives nothing (llama.cpp-2xvk).
-        "const auto plan_owner = ggml_sycl::coherent_placement_plan_owner(cache);": 3,
+        "const auto plan_owner = ggml_sycl::weight_placement_plan_owner(tensor);": 3,
         "return !ggml_sycl::coherent_placement_plan_owner(cache)->entries.empty();": 1,
     }),
     "ggml/src/ggml-sycl/expert-prefetch.cpp": Counter({
@@ -629,7 +633,28 @@ OWNING_READER_SITES = {
         "call.plan = ggml_sycl::coherent_cache_placement_plan_owner(call.cache);": 1,
         "return ggml_sycl::global_placement_plan_owner();": 1,
         "std::shared_ptr<const placement_plan> global_placement_plan_owner() noexcept {": 1,
-        "return global_placement_plan_owner();": 1,
+        # 1 -> 4: with at most one published model the owner accessors answer with the publication
+        # (llama.cpp-7hcy), twice in model_placement_plan_owner and once in weight_placement_plan_owner.
+        "return global_placement_plan_owner();": 4,
+        "std::shared_ptr<const placement_plan> model_placement_plan_owner(uint64_t model_id) noexcept {": 1,
+        "std::shared_ptr<const placement_plan> weight_placement_plan_owner(const ggml_tensor * tensor) noexcept {": 1,
+        "return model_placement_plan_owner(::ggml_sycl_weight_model_id(tensor));": 1,
+        # A weight-less op during a load asks for no model, which is that load's candidate (llama.cpp-7hcy).
+        "if (const auto loading = ggml_sycl::model_placement_plan_owner(0); !loading->entries.empty()) {": 1,
+        # ggml_sycl_context_plan_owner: the model the context executes.
+        "return ggml_sycl::model_placement_plan_owner(bound ? owner.model.value : 0);": 1,
+        # The dense dispatch readers, each asking about one weight: the oneDNN PP gate, BF16 direct admission,
+        # mul_mat_weight_resolves_to_host, the MoE all-experts-on-host and weight_executes_on_host queries, and
+        # the weight operand of an op in op_layer_planned_on_host.
+        "const auto owner = ggml_sycl::weight_placement_plan_owner(src0);": 1,
+        "const auto plan = ggml_sycl::weight_placement_plan_owner(src0);": 1,
+        "const auto plan_owner = ggml_sycl::weight_placement_plan_owner(src0);": 1,
+        "const auto plan_owner = ggml_sycl::weight_placement_plan_owner(tensor);": 1,
+        # ggml_sycl_weight_executes_on_host leaves residency unread off the storage once a plan is published, the
+        # current one or the weight's own; op_layer_planned_on_host asks the weight operand's plan after its buffer
+        # (llama.cpp-7hcy).
+        "if (ggml_sycl_has_global_plan() || !ggml_sycl::weight_placement_plan_owner(tensor)->entries.empty()) {": 1,
+        "plan_says_host(*ggml_sycl::weight_placement_plan_owner(op->src[s]));": 1,
         "std::shared_ptr<const placement_plan> coherent_placement_plan_owner(const unified_cache * cache) noexcept {": 1,
         "return ggml_sycl::coherent_placement_plan_owner(cache);": 1,
         "std::shared_ptr<const placement_plan> coherent_cache_placement_plan_owner(const unified_cache * cache) noexcept {": 1,
@@ -668,6 +693,8 @@ OWNING_READER_SITES = {
     }),
     "ggml/src/ggml-sycl/unified-cache.hpp": Counter({
         "std::shared_ptr<const placement_plan> global_placement_plan_owner() noexcept;": 1,
+        "std::shared_ptr<const placement_plan> model_placement_plan_owner(uint64_t model_id) noexcept;": 1,
+        "std::shared_ptr<const placement_plan> weight_placement_plan_owner(const ggml_tensor * tensor) noexcept;": 1,
         "std::shared_ptr<const placement_plan> coherent_placement_plan_owner(const unified_cache * cache) noexcept;": 1,
         "std::shared_ptr<const placement_plan> coherent_cache_placement_plan_owner(const unified_cache * cache) noexcept;": 1,
         "placement_cache_read cache_placement_coherence(const unified_cache * cache) noexcept;": 1,
@@ -731,6 +758,11 @@ def _owning_reader_sites():
 # The NVFP4 resident decode route asks ggml_sycl_moe_plan_owner_for_device on every decode node, so that function
 # fetches the cache's owner once and answers with that copy: its empty test and its return leave their two statements
 # for one `const auto plan` (4 -> 3 and 1 -> 0, 1 -> 2); the same snapshot is read, so no new reader kind.
+# llama.cpp-7hcy: with two models loaded the cache's and the publication's plan are the last published model's. The
+# dense dispatch and scheduler reads moved to ggml_sycl_context_plan_owner() (a context, no weight) and to the owner
+# accessors (OWNING_READER_SITES above): the two simple-consumer predicates and needs-secondary, the layer map's seed
+# and its per-layer classification, mul_mat_weight_resolves_to_host, the MoE all-experts-on-host query and
+# op_layer_planned_on_host. build_layer_device_map is gone.
 INTERNAL_WRAPPER_SITES = {
     "ggml_sycl_cache_plan_owner": Counter({
         "(*ggml_sycl_cache_plan_owner(cache))": 1,
@@ -738,7 +770,6 @@ INTERNAL_WRAPPER_SITES = {
         "(*ggml_sycl_cache_plan_owner(plan_cache)).multi_device;": 1,
         "(plan_cache && !ggml_sycl_cache_plan_owner(plan_cache)->entries.empty());": 1,
         "auto cache_plan = ggml_sycl_cache_plan_owner(cache);": 1,
-        "cache && !ggml_sycl_cache_plan_owner(cache)->entries.empty()) {": 4,
         "const auto phase_plan_owner = ggml_sycl_cache_plan_owner(cache);": 1,
         "const auto placement = (*ggml_sycl_cache_plan_owner(cache))": 5,
         # ggml_sycl_moe_plan_owner_for_device fetches the cache's owner once and answers with it: a decode node asks.
@@ -747,7 +778,7 @@ INTERNAL_WRAPPER_SITES = {
         "const auto plan_owner = cache ? ggml_sycl_cache_plan_owner(cache) : nullptr;": 1,
         # Two of these are the preload's: one per tensor for the bulk decline and each expert's slot sizing, and one
         # for a DPAS rollback's restore, each fetched once for the tensor's experts rather than once per expert.
-        "const auto plan_owner = ggml_sycl_cache_plan_owner(cache);": 14,
+        "const auto plan_owner = ggml_sycl_cache_plan_owner(cache);": 9,
         "const auto plan_owner = ggml_sycl_cache_plan_owner(plan_cache);": 4,
         "const auto plan_owner = ggml_sycl_cache_plan_owner(route_cache);": 1,
         "const auto plan_ref_owner = ggml_sycl_cache_plan_owner(plan_cache);": 1,
@@ -757,13 +788,11 @@ INTERNAL_WRAPPER_SITES = {
         "const bool plan_active = cache && !ggml_sycl_cache_plan_owner(cache)->entries.empty();": 1,
         "const bool plan_preloaded = cache && !ggml_sycl_cache_plan_owner(cache)->entries.empty();": 1,
         "const bool use_planner = plan_cache && !ggml_sycl_cache_plan_owner(plan_cache)->entries.empty() &&": 1,
-        "const int layer_dev = (*ggml_sycl_cache_plan_owner(cache)).get_layer_device(layer_id);": 1,
-        "const int planned_device = (*ggml_sycl_cache_plan_owner(cache)).get_layer_device(layer_id);": 1,
         "ggml_sycl_cache_plan_owner(cache)->count_planned_experts(src0->name, n_experts, device);": 1,
         "ggml_sycl_cache_plan_owner(cache)->is_on_device(dense_name, device);": 1,
         "ggml_sycl_configure_host_zones_for_plan(cache, device, ggml_sycl_cache_plan_owner(cache));": 1,
         "if (!cache || ggml_sycl_cache_plan_owner(cache)->entries.empty() || tensor->name[0] == '\\0') {": 1,
-        "if (!cache || ggml_sycl_cache_plan_owner(cache)->entries.empty()) {": 16,
+        "if (!cache || ggml_sycl_cache_plan_owner(cache)->entries.empty()) {": 11,
         "if (!cgraph || !cache || ggml_sycl_cache_plan_owner(cache)->entries.empty()) {": 2,
         "if (!ggml_sycl_cache_plan_owner(cache)->entries.empty() &&": 2,
         "if (!ggml_sycl_cache_plan_owner(cache)->entries.empty() && !dense_name.empty()) {": 2,
@@ -773,7 +802,6 @@ INTERNAL_WRAPPER_SITES = {
         "if (plan_cache && !ggml_sycl_cache_plan_owner(plan_cache)->entries.empty()) {": 3,
         "in.has_placement_plan = cache && !ggml_sycl_cache_plan_owner(cache)->entries.empty();": 1,
         "plan_cache_hybrid && !ggml_sycl_cache_plan_owner(plan_cache_hybrid)->entries.empty();": 1,
-        "return !ggml_sycl_placement_plan_uses_other_device((*ggml_sycl_cache_plan_owner(cache)), current_device);": 1,
         "return cache && !ggml_sycl_cache_plan_owner(cache)->entries.empty() &&": 1,
         "return cache && !ggml_sycl_cache_plan_owner(cache)->entries.empty();": 1,
         "return ggml_sycl_has_global_plan() || (plan_cache && !ggml_sycl_cache_plan_owner(plan_cache)->entries.empty());": 1,
@@ -781,12 +809,10 @@ INTERNAL_WRAPPER_SITES = {
         "return ggml_sycl_cache_plan_owner(cache)->all_experts_on_device(src0->name, n_experts, device);": 1,
         "return ggml_sycl_placement_plan_moe_needs_other_device((*ggml_sycl_cache_plan_owner(plan_cache)),": 1,
         "return ggml_sycl_placement_plan_needs_secondary_devices((*ggml_sycl_cache_plan_owner(plan_cache)));": 1,
-        "return ggml_sycl_placement_plan_uses_other_device((*ggml_sycl_cache_plan_owner(cache)), current_device);": 1,
         "static std::shared_ptr<const ggml_sycl::placement_plan> ggml_sycl_cache_plan_owner(": 2,
         "stream_plan_owner = cache ? ggml_sycl_cache_plan_owner(cache) : nullptr;": 1,
     }),
     "ggml_sycl_global_plan_owner": Counter({
-        "!ggml_sycl_placement_plan_uses_other_device((*ggml_sycl_global_plan_owner()), current_device);": 1,
         # The MoE inference buffers' sizing (ggml_sycl_moe_buffer_params_from_plan) reads the published plan once, at
         # the device's first graph, for the control layout whose total is the RUNTIME zone's planned MoE CONTROL term.
         "const auto plan = ggml_sycl_global_plan_owner();": 1,
@@ -796,10 +822,12 @@ INTERNAL_WRAPPER_SITES = {
         "const auto room_plan = ggml_sycl_global_plan_owner();": 1,
         "ggml_sycl_placement_plan_moe_needs_other_device((*ggml_sycl_global_plan_owner()), ctx.device);": 1,
         "ggml_sycl_placement_plan_needs_secondary_devices((*ggml_sycl_global_plan_owner()));": 1,
-        "ggml_sycl_placement_plan_uses_other_device((*ggml_sycl_global_plan_owner()), current_device);": 1,
         "plan_known && ggml_sycl_placement_plan_needs_moe_secondary_devices((*ggml_sycl_global_plan_owner()));": 1,
         "return !ggml_sycl_global_plan_owner()->entries.empty();": 1,
-        "return ggml_sycl_global_plan_owner();": 2,
+        # 2 -> 3: ggml_sycl_context_plan_owner answers with the publication while at most one model is published;
+        # op_layer_planned_on_host does the same in its two arms.
+        "return ggml_sycl_global_plan_owner();": 3,
+        "return plan_says_host(*ggml_sycl_global_plan_owner());": 2,
         "static std::shared_ptr<const ggml_sycl::placement_plan> ggml_sycl_global_plan_owner() {": 1,
     }),
     "ggml_sycl_global_plan_snapshot": Counter({
@@ -886,6 +914,11 @@ INTERNAL_WRAPPER_SITES = {
         "return candidate ? candidate : ggml_sycl_global_plan_snapshot();": 1,
         "static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_global_plan_snapshot() {": 1,
     }),
+    "ggml_sycl_context_plan_owner": Counter({
+        "static std::shared_ptr<const ggml_sycl::placement_plan> ggml_sycl_context_plan_owner(": 1,
+        "const auto plan_owner = ggml_sycl_context_plan_owner(ctx);": 3,
+        "const auto plan_owner = ggml_sycl_context_plan_owner(&ctx);": 2,
+    }),
     "ggml_sycl_has_global_plan": Counter({
         # llama.cpp-jn7l: the planned MoE prompt condition moved from the compute entry into
         # ggml_sycl_moe_prompt_runs_direct, which the entry and ggml_sycl_split_may_be_recorded both ask.
@@ -894,11 +927,13 @@ INTERNAL_WRAPPER_SITES = {
         "const bool plan_known = ggml_sycl_has_global_plan();": 1,
         "gpu_prefix_end < 0 && !(ggml_sycl_has_global_plan() && ggml_sycl_graph_has_host_inputs(cgraph)) &&": 1,
         "if (!ggml_sycl_has_global_plan() || !plan_owner->has_dense_entry(tensor_name)) {": 1,
+        # Asks only whether any plan is published, before residency would be read off the storage (llama.cpp-7hcy).
+        "if (ggml_sycl_has_global_plan() || !ggml_sycl::weight_placement_plan_owner(tensor)->entries.empty()) {": 1,
         "if (ggml_sycl_has_global_plan() && ggml_sycl_graph_has_host_inputs(cgraph) &&": 1,
         "if (ggml_sycl_has_global_plan() || has_runtime_plan() || g_moe_multi_gpu_active.load(std::memory_order_acquire)) {": 1,
         "if (ggml_sycl_has_global_plan()) {": 2,
         "if (use_sycl_graph && cached_is_decode && ggml_sycl_has_global_plan() && ggml_sycl_graph_has_host_inputs(cgraph)) {": 1,
-        "return ggml_sycl_has_global_plan() &&": 4,
+        "return ggml_sycl_has_global_plan() &&": 2,
         "return ggml_sycl_has_global_plan() ||": 1,
         "return ggml_sycl_has_global_plan() || (plan_cache && !ggml_sycl_cache_plan_owner(plan_cache)->entries.empty());": 1,
         "return ggml_sycl_has_global_plan();": 1,

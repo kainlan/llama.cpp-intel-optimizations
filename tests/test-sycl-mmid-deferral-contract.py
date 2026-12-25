@@ -146,7 +146,8 @@ def poison_one_site(text, marker):
 
 
 CAS_FN = "bool lifecycle_replace_placement_plan("
-CAS_HOLDER = "std::shared_ptr<void> displaced_mmid"
+# the holder's declaration, in any alignment the formatter gives it
+CAS_HOLDER_RE = re.compile(r"std::shared_ptr<void>\s+displaced_mmid")
 # g_lifecycle_plan_mutex is a witnessed mutex, so the guard deduces its type; any alignment of the name
 CAS_LOCK_RE = re.compile(r"std::lock_guard(?:<[^>]*>)?\s+lock\(g_lifecycle_plan_mutex\);")
 CAS_HAND_OUT = "stable_workspace, &displaced_mmid)"
@@ -157,7 +158,8 @@ def check_cas_releases_after_plan_lock(cache):
     if not fn:
         return False, "plan CAS not found (renamed?)"
     lock_match = CAS_LOCK_RE.search(fn)
-    holder, hand_out = fn.find(CAS_HOLDER), fn.find(CAS_HAND_OUT)
+    holder_match = CAS_HOLDER_RE.search(fn)
+    holder, hand_out = holder_match.start() if holder_match else -1, fn.find(CAS_HAND_OUT)
     lock = lock_match.start() if lock_match else -1
     if lock < 0:
         return False, "plan CAS no longer takes the plan lock with a lock_guard named lock (renamed?)"
@@ -239,9 +241,10 @@ def poison_load_end(text):
 def poison_cas_holder_under_lock(cache):
     """The regression itself: the holder declared after the plan lock, so it is destroyed while the lock is held."""
     fn = body(cache, CAS_FN)
-    at = fn.find(CAS_HOLDER)
-    if at < 0:
+    match = CAS_HOLDER_RE.search(fn)
+    if not match:
         return cache
+    at = match.start()
     line_end = fn.find("\n", at)
     holder_line = fn[at:line_end + 1]
     without = fn.replace(holder_line, "", 1)

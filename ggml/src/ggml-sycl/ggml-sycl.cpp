@@ -2837,6 +2837,10 @@ static std::atomic<bool> g_moe_multi_gpu_active{ false };
 // Lifecycle publication authority. C++17 atomic shared_ptr free functions are
 // used because std::atomic<std::shared_ptr<T>> is C++20-only. There is no
 // mutable process-global plan: builders publish a fresh immutable snapshot.
+// It holds the LAST published model's plan.  A question about a particular
+// weight, layer or context goes through weight_placement_plan_owner() or
+// model_placement_plan_owner(), which answer from that model's own plan when
+// several are loaded (llama.cpp-7hcy).
 static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> g_placement_publication;
 
 static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_bound_load_candidate() noexcept {
@@ -3124,6 +3128,21 @@ static bool ggml_sycl_has_global_plan() {
     return !ggml_sycl_global_plan_owner()->entries.empty();
 }
 
+// The model id a weight's wrapper records, through views; 0 when none is recorded.  Only this backend's buffers carry
+// a ggml_tensor_extra_gpu: a CPU_REPACK weight's extra is ggml-cpu's own object (llama.cpp-ir18).
+static uint64_t ggml_sycl_weight_model_id(const ggml_tensor * tensor) noexcept {
+    while (tensor && tensor->view_src) {
+        tensor = tensor->view_src;
+    }
+    if (!tensor || !tensor->extra) {
+        return 0;
+    }
+    if (tensor->buffer && !ggml_sycl_buft_is_ours(ggml_backend_buffer_get_type(tensor->buffer))) {
+        return 0;
+    }
+    return static_cast<const ggml_tensor_extra_gpu *>(tensor->extra)->model_id;
+}
+
 namespace ggml_sycl {
 static const std::shared_ptr<const placement_plan> & empty_placement_plan_owner() noexcept {
     static const auto empty = std::make_shared<const placement_plan>();
@@ -3138,6 +3157,32 @@ std::shared_ptr<const placement_plan> global_placement_plan_owner() noexcept {
     const auto authority =
         candidate ? candidate : std::atomic_load_explicit(&g_placement_publication, std::memory_order_acquire);
     return authority && authority->plan ? authority->plan : empty_placement_plan_owner();
+}
+
+// The lookup costs one atomic load while at most one model is published.  With several it is one shared_ptr load of
+// the per-model view (the cost of the publication load it replaces) and a scan of one entry per loaded model.
+std::shared_ptr<const placement_plan> model_placement_plan_owner(uint64_t model_id) noexcept {
+    if (g_measure_plan_override || !lifecycle_several_models_published()) {
+        return global_placement_plan_owner();
+    }
+    const auto models = lifecycle_published_model_plans();
+    if (!models) {
+        return global_placement_plan_owner();
+    }
+    for (const auto & snapshot : models->latest) {
+        if (model_id != 0 && snapshot->model_id == model_id) {
+            return snapshot->plan ? snapshot->plan : empty_placement_plan_owner();
+        }
+    }
+    const auto candidate = ggml_sycl_bound_load_candidate();
+    return candidate && candidate->plan ? candidate->plan : empty_placement_plan_owner();
+}
+
+std::shared_ptr<const placement_plan> weight_placement_plan_owner(const ggml_tensor * tensor) noexcept {
+    if (!lifecycle_several_models_published()) {
+        return global_placement_plan_owner();
+    }
+    return model_placement_plan_owner(::ggml_sycl_weight_model_id(tensor));
 }
 
 std::shared_ptr<const placement_plan> coherent_placement_plan_owner(const unified_cache * cache) noexcept {
@@ -3259,6 +3304,18 @@ static bool ggml_sycl_placement_plan_moe_needs_other_device(const ggml_sycl::pla
 // ---------------------------------------------------------------------------
 static bool ggml_sycl_execution_current_owner(const ggml_backend_sycl_context *  ctx,
                                               ggml_sycl::lifecycle::ModelToken & owner);
+
+// The plan of the model `ctx` executes, for the dispatch questions that have a context and no weight (a layer, a
+// graph).  While at most one model is published this is the publication and the context is not asked, so no lock.
+static std::shared_ptr<const ggml_sycl::placement_plan> ggml_sycl_context_plan_owner(
+    const ggml_backend_sycl_context * ctx) {
+    if (!ggml_sycl::lifecycle_several_models_published()) {
+        return ggml_sycl_global_plan_owner();
+    }
+    ggml_sycl::lifecycle::ModelToken owner{};
+    const bool                       bound = ggml_sycl_execution_current_owner(ctx, owner);
+    return ggml_sycl::model_placement_plan_owner(bound ? owner.model.value : 0);
+}
 
 static thread_local ggml_sycl::lifecycle::ModelToken g_dispatch_owner{};
 static thread_local bool                             g_dispatch_owner_bound = false;
@@ -6542,6 +6599,7 @@ static bool ggml_sycl_is_device_vram_buffer(const ggml_tensor * t);
 static bool ggml_sycl_is_host_resident_weight(const ggml_tensor * src0, sycl::queue * stream);
 // Forward declaration: check if weight executes on host rather than GPU (defined in dispatch section).
 static bool ggml_sycl_weight_executes_on_host(const ggml_tensor * tensor, int device);
+static bool ggml_sycl_op_is_planned_on_host(const ggml_tensor * op, int device);
 static bool ggml_sycl_weight_residency_is_observable(const ggml_tensor * tensor);
 // Forward declaration: check if blind preload should be skipped (defined in MoE preload section).
 bool        ggml_sycl_should_skip_blind_preload(int64_t n_experts);
@@ -16212,9 +16270,8 @@ void ggml_backend_sycl_set_sched_placement_plan(ggml_backend_sched_t sched) {
 
 // Layer-to-device map for CPU offload dispatch
 // Built lazily on first compute pass; maps layer_id -> true if layer's weights are host-resident
-static std::vector<bool> g_layer_on_cpu;
-static std::vector<bool> g_layer_plan_forced;
-static std::atomic<bool> g_layer_map_initialized{ false };
+// Counts load boundaries: a context's layer map (ggml_sycl_layer_map) seeded before the latest one is seeded again.
+static std::atomic<uint64_t> g_layer_map_generation{ 1 };
 
 // Helper: Get total system RAM in bytes
 static size_t get_system_memory_bytes() {
@@ -17085,6 +17142,33 @@ void test_set_kv_placement_plan(const placement_plan & plan, uint32_t n_layers, 
     auto                        snapshot = ggml_sycl_make_provisional_plan_snapshot(std::move(next), kv_info, n_layers);
     std::lock_guard             lock(g_tensor_inventory_mutex);
     ggml_sycl_publish_plan_locked(snapshot);
+}
+
+std::shared_ptr<const lifecycle_plan_snapshot> test_publish_model_plan(uint64_t       model_id,
+                                                                       uint64_t       load_txn_id,
+                                                                       placement_plan plan) {
+    lifecycle_stage_placement_plan(load_txn_id, std::move(plan));
+    std::shared_ptr<const lifecycle_plan_snapshot> published;
+    if (!lifecycle_publish_placement_plan(model_id, load_txn_id, /*slot=*/0, /*slot_generation=*/1, 0, 0,
+                                          /*have_actual=*/false, &published)) {
+        lifecycle_abort_placement_plan(load_txn_id);
+        return nullptr;
+    }
+    std::lock_guard lock(g_tensor_inventory_mutex);
+    ::ggml_sycl_publish_plan_locked(published);
+    return published;
+}
+
+void test_unload_model_plan(uint64_t                                               model_id,
+                            uint64_t                                               load_txn_id,
+                            const std::shared_ptr<const lifecycle_plan_snapshot> & latest_live) {
+    lifecycle_erase_placement_plan(model_id, load_txn_id);
+    std::lock_guard lock(g_tensor_inventory_mutex);
+    ::ggml_sycl_publish_plan_locked(latest_live);
+}
+
+bool test_op_planned_on_host(const ggml_tensor * op, int device) {
+    return ::ggml_sycl_op_is_planned_on_host(op, device);
 }
 
 void test_clear_kv_placement_plan() {
@@ -43151,8 +43235,9 @@ static bool ggml_sycl_moe_secondary_dispatch_supports_layout(ggml_type type, lay
 
 static int ggml_sycl_routable_device_count();
 
-// `plan` is the placement the question is about: the global plan at runtime, or
-// the plan under construction when the planner predicts WOQ copies. The planner
+// `plan` is the placement the question is about: the plan of the model that owns
+// the weight at dispatch, the current plan while a load stages WOQ copies, or the
+// plan under construction when the planner predicts them. The planner
 // used to ask this about the PREVIOUS global plan, so a two-card split predicted
 // copies that staging -- asking about the split -- then never made (llama.cpp-21jd).
 static ggml_sycl::onednn_pp_placement ggml_sycl_onednn_pp_placement_for(const ggml_sycl::placement_plan * plan) {
@@ -43181,12 +43266,16 @@ static bool ggml_sycl_onednn_pp_woq_alternates_allowed_for_current_placement() {
 // weight is resident on that device: placement decides the executor, and the
 // oneDNN PP paths dequantize the resident layout into scratch on `device`.
 // Before llama.cpp-1d0n a split refused this outright, which put every B70
-// layer of a dense split on mmq_generic (9.2x the matmul time).
+// layer of a dense split on mmq_generic (9.2x the matmul time).  Whether it is
+// a split is read from the plan of the model that owns `src0`, not from the
+// last published plan (llama.cpp-7hcy).
 // `placement_out`, when given, receives the placement the answer came from.
 static bool ggml_sycl_onednn_pp_executable_on_device(const ggml_tensor *              src0,
                                                      int                              device,
                                                      ggml_sycl::onednn_pp_placement * placement_out = nullptr) {
-    const ggml_sycl::onednn_pp_placement placement = ggml_sycl_onednn_pp_current_placement();
+    const auto                           owner = ggml_sycl::weight_placement_plan_owner(src0);
+    const ggml_sycl::onednn_pp_placement placement =
+        ggml_sycl_onednn_pp_placement_for(owner->entries.empty() ? nullptr : owner.get());
     if (placement_out) {
         *placement_out = placement;
     }
@@ -72193,13 +72282,15 @@ static bool ggml_sycl_plan_simple_consumer_device(const ggml_tensor *           
     return out->execution_device >= 0;
 }
 
-static int ggml_sycl_planned_layer_device_for_simple_consumer(const ggml_tensor * dst, int current_device) {
+static int ggml_sycl_planned_layer_device_for_simple_consumer(const ggml_backend_sycl_context * ctx,
+                                                              const ggml_tensor *               dst,
+                                                              int                               current_device) {
     if (!dst || current_device < 0 || current_device >= GGML_SYCL_MAX_DEVICES) {
         return -1;
     }
 
-    auto * cache = ggml_sycl::get_unified_cache_for_device(current_device);
-    if (!cache || ggml_sycl_cache_plan_owner(cache)->entries.empty()) {
+    const auto plan_owner = ggml_sycl_context_plan_owner(ctx);
+    if (plan_owner->entries.empty()) {
         return -1;
     }
 
@@ -72237,40 +72328,31 @@ static int ggml_sycl_planned_layer_device_for_simple_consumer(const ggml_tensor 
         return -1;
     }
 
-    const int planned_device = (*ggml_sycl_cache_plan_owner(cache)).get_layer_device(layer_id);
+    const int planned_device = plan_owner->get_layer_device(layer_id);
     if (planned_device < 0 || planned_device >= ggml_sycl_routable_device_count()) {
         return -1;
     }
     return planned_device;
 }
 
-static bool ggml_sycl_plan_real_simple_consumer_dispatch(const ggml_tensor *                     dst,
+static bool ggml_sycl_plan_real_simple_consumer_dispatch(const ggml_backend_sycl_context *       ctx,
+                                                         const ggml_tensor *                     dst,
                                                          int                                     current_device,
                                                          ggml_sycl_simple_consumer_device_plan * out) {
-    const int planned_device = ggml_sycl_planned_layer_device_for_simple_consumer(dst, current_device);
+    const int planned_device = ggml_sycl_planned_layer_device_for_simple_consumer(ctx, dst, current_device);
     return ggml_sycl_plan_simple_consumer_device(dst, current_device, planned_device, out);
 }
 
-static bool ggml_sycl_current_plan_needs_secondary_devices(int current_device) {
-    if (current_device >= 0 && current_device < GGML_SYCL_MAX_DEVICES) {
-        if (auto * cache = ggml_sycl::get_existing_unified_cache_for_device(current_device);
-            cache && !ggml_sycl_cache_plan_owner(cache)->entries.empty()) {
-            return ggml_sycl_placement_plan_uses_other_device((*ggml_sycl_cache_plan_owner(cache)), current_device);
-        }
-    }
-    return ggml_sycl_has_global_plan() &&
-           ggml_sycl_placement_plan_uses_other_device((*ggml_sycl_global_plan_owner()), current_device);
+// Both answer for the plan of the model `ctx` executes.
+static bool ggml_sycl_current_plan_needs_secondary_devices(const ggml_backend_sycl_context * ctx, int current_device) {
+    const auto plan_owner = ggml_sycl_context_plan_owner(ctx);
+    return !plan_owner->entries.empty() && ggml_sycl_placement_plan_uses_other_device(*plan_owner, current_device);
 }
 
-static bool ggml_sycl_current_plan_is_single_device_for_graph(int current_device) {
-    if (current_device >= 0 && current_device < GGML_SYCL_MAX_DEVICES) {
-        if (auto * cache = ggml_sycl::get_existing_unified_cache_for_device(current_device);
-            cache && !ggml_sycl_cache_plan_owner(cache)->entries.empty()) {
-            return !ggml_sycl_placement_plan_uses_other_device((*ggml_sycl_cache_plan_owner(cache)), current_device);
-        }
-    }
-    return ggml_sycl_has_global_plan() &&
-           !ggml_sycl_placement_plan_uses_other_device((*ggml_sycl_global_plan_owner()), current_device);
+static bool ggml_sycl_current_plan_is_single_device_for_graph(const ggml_backend_sycl_context * ctx,
+                                                              int                               current_device) {
+    const auto plan_owner = ggml_sycl_context_plan_owner(ctx);
+    return !plan_owner->entries.empty() && !ggml_sycl_placement_plan_uses_other_device(*plan_owner, current_device);
 }
 
 static thread_local int g_sycl_simple_consumer_route_depth = 0;
@@ -72300,12 +72382,12 @@ static bool ggml_sycl_try_route_simple_consumer(ggml_backend_sycl_context & ctx,
         return false;
     }
 
-    if (dst && dst->op == GGML_OP_GET_ROWS && !ggml_sycl_current_plan_needs_secondary_devices(ctx.device)) {
+    if (dst && dst->op == GGML_OP_GET_ROWS && !ggml_sycl_current_plan_needs_secondary_devices(&ctx, ctx.device)) {
         return false;
     }
 
     ggml_sycl_simple_consumer_device_plan plan{};
-    if (!ggml_sycl_plan_real_simple_consumer_dispatch(dst, ctx.device, &plan)) {
+    if (!ggml_sycl_plan_real_simple_consumer_dispatch(&ctx, dst, ctx.device, &plan)) {
         GGML_SYCL_DEBUG("[SYCL] simple consumer routing declined: op=%s dst=%s plan unavailable ctx=%d\n",
                         ggml_op_name(dst ? dst->op : GGML_OP_NONE), dst && dst->name ? dst->name : "", ctx.device);
         return false;
@@ -72319,7 +72401,7 @@ static bool ggml_sycl_try_route_simple_consumer(ggml_backend_sycl_context & ctx,
             plan.src_needs_staging[1] ? 1 : 0);
         return false;
     }
-    if (plan.execution_device == ctx.device && !ggml_sycl_current_plan_needs_secondary_devices(ctx.device)) {
+    if (plan.execution_device == ctx.device && !ggml_sycl_current_plan_needs_secondary_devices(&ctx, ctx.device)) {
         GGML_SYCL_DEBUG(
             "[SYCL] simple consumer routing declined: op=%s dst=%s local single-device plan ctx=%d target=%d\n",
             ggml_op_name(dst->op), dst->name ? dst->name : "", ctx.device, plan.execution_device);
@@ -73581,7 +73663,7 @@ bool ggml_sycl_test_plan_real_simple_consumer_dispatch(const ggml_tensor *      
         return false;
     }
     ggml_sycl_simple_consumer_device_plan plan{};
-    if (!ggml_sycl_plan_real_simple_consumer_dispatch(dst, current_device, &plan)) {
+    if (!ggml_sycl_plan_real_simple_consumer_dispatch(nullptr, dst, current_device, &plan)) {
         return false;
     }
     out->execution_device     = plan.execution_device;
@@ -92840,8 +92922,9 @@ static bool ggml_sycl_moe_bf16_direct_route_available(const ggml_tensor * op, in
         op->nb[0] != sizeof(float)) {
         return false;
     }
-    const auto plan = ggml_sycl_moe_plan_owner_for_device(device);
-    if (plan) {
+    // Admission and run time both ask here, so both ask the plan of the model that owns the weight.
+    const auto plan = ggml_sycl::weight_placement_plan_owner(src0);
+    if (!plan->entries.empty()) {
         layout_mode layout = GGML_LAYOUT_AOS;
         return ggml_sycl_moe_tensor_plan_primary_layout(*plan, src0, device, &layout) && layout == GGML_LAYOUT_AOS;
     }
@@ -107178,108 +107261,45 @@ static void dump_non_fa_attention_tensor(ggml_backend_sycl_context & ctx, struct
     }
 }
 
-// Build the layer device map from tensor inventory.
-// Initializes g_layer_on_cpu vector sized by max layer.
-// Actual CPU/GPU classification is done incrementally in should_dispatch_to_cpu()
-// when weight tensors are first seen (since cache keys require tensor pointers).
-static void build_layer_device_map(int device) {
-    // Determine max layer from tensor inventory
-    int max_layer = -1;
-    {
-        std::lock_guard lock(g_tensor_inventory_mutex);
-        for (const auto & [name, size] : g_tensor_inventory) {
-            int lid = ggml_sycl::extract_layer_id(name.c_str());
-            if (lid > max_layer) {
-                max_layer = lid;
-            }
-        }
+// The layer count a context's map is sized for: one past the highest layer of any tensor in the inventory.
+static size_t ggml_sycl_inventory_layer_count() {
+    std::lock_guard lock(g_tensor_inventory_mutex);
+    int             max_layer = -1;
+    for (const auto & [name, size] : g_tensor_inventory) {
+        max_layer = std::max(max_layer, ggml_sycl::extract_layer_id(name.c_str()));
     }
-
-    if (max_layer < 0) {
-        // No layers found — caller sets g_layer_map_initialized
-        return;
-    }
-
-    // Initialize all layers as GPU (false = not on CPU)
-    // Layer classification happens incrementally in should_dispatch_to_cpu()
-    // NOTE: caller must set g_layer_map_initialized AFTER g_layer_classified.assign()
-    // to avoid a race where another thread sees the flag but an unsized vector.
-    g_layer_on_cpu.assign(static_cast<size_t>(max_layer + 1), false);
-    g_layer_plan_forced.assign(static_cast<size_t>(max_layer + 1), false);
-
-    auto * cache = ggml_sycl::get_unified_cache_for_device(device);
-    if (!cache || ggml_sycl_cache_plan_owner(cache)->entries.empty()) {
-        return;
-    }
-
-    const auto plan_owner = ggml_sycl_cache_plan_owner(cache);
-
-    const auto & plan = *plan_owner;
-    for (const auto & [layer_id, target_device] : plan.layer_device) {
-        if (layer_id >= 0 && static_cast<size_t>(layer_id) < g_layer_on_cpu.size()) {
-            g_layer_on_cpu[layer_id] = target_device < 0;
-        }
-    }
+    return static_cast<size_t>(max_layer + 1);
 }
 
-// Mutex protecting g_layer_on_cpu writes during incremental classification
+// Mutex protecting a context's layer map while it is seeded and while a layer is classified
 static std::mutex g_layer_map_mutex;
 
-// Per-layer tracking: which layers have been classified (true = resolved)
-static std::vector<bool> g_layer_classified;
-
-// Load-boundary reset for the layer/CPU-offload map (llama.cpp-k7b0).
-//
-// g_layer_map_initialized is a double-checked-locking "run once" guard around
-// build_layer_device_map()/seed_layer_plan_classification() (see the two call
-// sites below, both gated the same way). Before this fix it was set once and
-// NEVER reset, which made it a "run once per PROCESS" guard rather than the
-// "run once per MODEL" guard its own callers assume: in test-llama-archs'
-// ~131-architecture sequential sweep, only the FIRST loaded model ever ran
-// build_layer_device_map(), so g_layer_on_cpu/g_layer_plan_forced/
-// g_layer_classified stayed sized (and populated) for that first model's
-// layer count and CPU/GPU placement for every architecture loaded after it.
-// A later model with fewer layers would read a PREVIOUS model's stale
-// per-layer CPU-offload decision for any layer index the first model also
-// had; a later model with more layers would silently never classify the
-// extra ones (every read is bounds-checked against the stale, smaller
-// vector size, so this fails quiet rather than crashing -- exactly the "OK
-// but wrong" shape the KV-sizing defect that motivated this audit had).
-//
-// Clearing the vectors here is defense in depth, not the load-bearing part:
-// every read site bounds-checks against .size() before indexing, so an
-// empty vector between this reset and the next lazy rebuild reads as "no
-// layers classified yet", the correct cold-start answer. Resetting the
-// atomic flag is what actually matters -- it is what makes
-// build_layer_device_map() and seed_layer_plan_classification() run again
-// for the next model's first compute call.
+// Load-boundary reset for the layer/CPU-offload maps (llama.cpp-k7b0): a context's map is good for the loads that
+// preceded its seeding.  Before this reset existed the map was seeded once per process, so every later model ran on
+// the first one's layer count and CPU/GPU placement.
 static void ggml_sycl_reset_layer_map_state() {
     std::lock_guard<std::mutex> lock(g_layer_map_mutex);
-    g_layer_on_cpu.clear();
-    g_layer_plan_forced.clear();
-    g_layer_classified.clear();
-    g_layer_map_initialized.store(false, std::memory_order_release);
+    g_layer_map_generation.fetch_add(1, std::memory_order_release);
 }
 
-static void seed_layer_plan_classification(int device) {
-    auto * cache = ggml_sycl::get_unified_cache_for_device(device);
-    if (!cache || ggml_sycl_cache_plan_owner(cache)->entries.empty()) {
-        return;
+// The context's layer map, seeded from its own model's plan at the first use after a load boundary.  The layers the
+// plan does not name are classified in should_dispatch_to_cpu() as their weights are first seen (the cache keys need
+// the tensors).
+static ggml_sycl_layer_map & ggml_sycl_context_layer_map(ggml_backend_sycl_context & ctx) {
+    ggml_sycl_layer_map & map        = ctx.layer_map;
+    const uint64_t        generation = g_layer_map_generation.load(std::memory_order_acquire);
+    if (map.load_generation.load(std::memory_order_acquire) == generation) {
+        return map;
     }
-
-    const auto plan_owner = ggml_sycl_cache_plan_owner(cache);
-
-    const auto & plan = *plan_owner;
-    for (const auto & [layer_id, target_device] : plan.layer_device) {
-        if (layer_id < 0 || static_cast<size_t>(layer_id) >= g_layer_classified.size()) {
-            continue;
-        }
-        g_layer_on_cpu[layer_id]     = target_device < 0;
-        g_layer_classified[layer_id] = true;
-        if (static_cast<size_t>(layer_id) < g_layer_plan_forced.size()) {
-            g_layer_plan_forced[layer_id] = true;
-        }
+    const auto                  plan_owner = ggml_sycl_context_plan_owner(&ctx);
+    const size_t                n_layers   = ggml_sycl_inventory_layer_count();
+    std::lock_guard<std::mutex> lock(g_layer_map_mutex);
+    if (map.load_generation.load(std::memory_order_relaxed) != generation) {
+        map.reset_to_plan(n_layers, *plan_owner);
+        // Stored after the vectors are sized, so a reader that sees the generation sees them.
+        map.load_generation.store(generation, std::memory_order_release);
     }
+    return map;
 }
 
 static thread_local const int8_t * g_preclassified_cpu_flags = nullptr;
@@ -107516,11 +107536,10 @@ static bool ggml_sycl_mul_mat_weight_resolves_to_host(const ggml_backend_sycl_co
         return false;
     }
     if (src0->name[0] != '\0') {
-        if (auto * cache = ggml_sycl::get_unified_cache_for_device(ctx.device);
-            cache && !ggml_sycl_cache_plan_owner(cache)->entries.empty()) {
-            const auto   plan_owner = ggml_sycl_cache_plan_owner(cache);
-            const auto & plan       = *plan_owner;
-            const int    layer_id   = ggml_sycl::extract_layer_id(src0->name);
+        const auto plan_owner = ggml_sycl::weight_placement_plan_owner(src0);
+        if (!plan_owner->entries.empty()) {
+            const auto & plan     = *plan_owner;
+            const int    layer_id = ggml_sycl::extract_layer_id(src0->name);
             if (layer_id >= 0) {
                 auto layer_it = plan.layer_device.find(layer_id);
                 if (layer_it != plan.layer_device.end()) {
@@ -107776,20 +107795,7 @@ static bool should_dispatch_to_cpu(ggml_backend_sycl_context & ctx, const ggml_t
         ggml_sycl_result_output_diag(ctx, dst, "cpu-offload-unavailable", false, nullptr, cpu_offload_available);
         return false;
     }
-    // Initialize map structure lazily (sizes the vector, doesn't classify).
-    // The release store must happen AFTER g_layer_classified is sized to
-    // prevent a race where a concurrent reader passes the acquire check
-    // but accesses an empty g_layer_classified vector.
-    if (!g_layer_map_initialized.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(g_layer_map_mutex);
-        if (!g_layer_map_initialized.load(std::memory_order_relaxed)) {
-            build_layer_device_map(ctx.device);
-            g_layer_classified.assign(g_layer_on_cpu.size(), false);
-            g_layer_plan_forced.assign(g_layer_on_cpu.size(), false);
-            seed_layer_plan_classification(ctx.device);
-            g_layer_map_initialized.store(true, std::memory_order_release);
-        }
-    }
+    ggml_sycl_layer_map & layers = ggml_sycl_context_layer_map(ctx);
 
     int layer_id = -1;
 
@@ -107800,13 +107806,13 @@ static bool should_dispatch_to_cpu(ggml_backend_sycl_context & ctx, const ggml_t
             return false;
         }
         layer_id = ggml_sycl::extract_layer_id(src0->name);
-        if (layer_id < 0 || layer_id >= (int) g_layer_on_cpu.size()) {
+        if (layer_id < 0 || layer_id >= (int) layers.on_cpu.size()) {
             // T4 Gap 3: name-less / per-expert slice tensors from mul_mat_id may
             // not match the "blk.N.*" pattern. Before returning false, honor the
             // weight buffer's host flag so host-resident MXFP4 experts route to
             // CPU instead of falling through to GPU dispatch (the MXFP4-direct
             // wedge trigger in ggml_sycl_mul_mat). Option (b) from the T3 audit:
-            // defer classification for these ops — skip g_layer_classified[]
+            // defer classification for these ops — skip layers.classified[]
             // entirely (no synthetic layer_id slot) and let the caller flush
             // per-op. Safe because name-less MoE slice dispatches are a rare
             // hot-path occurrence. Use ggml_backend_buffer_is_host(buffer) (a
@@ -107822,17 +107828,15 @@ static bool should_dispatch_to_cpu(ggml_backend_sycl_context & ctx, const ggml_t
         }
 
         // Classify this layer on first encounter using resolve_allocation()
-        if (!g_layer_classified[layer_id]) {
+        if (!layers.classified[layer_id]) {
+            const auto                  plan_owner = ggml_sycl_context_plan_owner(&ctx);
             std::lock_guard<std::mutex> lock(g_layer_map_mutex);
-            if (!g_layer_classified[layer_id]) {
+            if (!layers.classified[layer_id]) {
                 bool on_cpu             = false;
                 bool have_plan_decision = false;
-                if (auto * cache = ggml_sycl::get_unified_cache_for_device(ctx.device);
-                    cache && !ggml_sycl_cache_plan_owner(cache)->entries.empty()) {
-                    const auto   plan_owner = ggml_sycl_cache_plan_owner(cache);
-                    const auto & plan       = *plan_owner;
-                    auto         it         = plan.layer_device.find(layer_id);
-                    if (it != plan.layer_device.end()) {
+                if (!plan_owner->entries.empty()) {
+                    auto it = plan_owner->layer_device.find(layer_id);
+                    if (it != plan_owner->layer_device.end()) {
                         on_cpu             = it->second < 0;
                         have_plan_decision = true;
                     }
@@ -107848,10 +107852,10 @@ static bool should_dispatch_to_cpu(ggml_backend_sycl_context & ctx, const ggml_t
                     on_cpu = true;
                 }
 
-                g_layer_on_cpu[layer_id]     = on_cpu;
-                g_layer_classified[layer_id] = true;
-                if (static_cast<size_t>(layer_id) < g_layer_plan_forced.size()) {
-                    g_layer_plan_forced[layer_id] = have_plan_decision;
+                layers.on_cpu[layer_id]     = on_cpu;
+                layers.classified[layer_id] = true;
+                if (static_cast<size_t>(layer_id) < layers.plan_forced.size()) {
+                    layers.plan_forced[layer_id] = have_plan_decision;
                 }
 
                 if (on_cpu) {
@@ -107871,21 +107875,21 @@ static bool should_dispatch_to_cpu(ggml_backend_sycl_context & ctx, const ggml_t
             return false;
         }
         layer_id = ggml_sycl::extract_layer_id(dst->name);
-        if (layer_id < 0 || layer_id >= (int) g_layer_on_cpu.size()) {
+        if (layer_id < 0 || layer_id >= (int) layers.on_cpu.size()) {
             return false;
         }
         // Only route if layer was already classified — don't classify from non-weight ops
-        if (!g_layer_classified[layer_id]) {
+        if (!layers.classified[layer_id]) {
             return false;
         }
     }
 
-    bool result = g_layer_on_cpu[layer_id];
+    bool result = layers.on_cpu[layer_id];
 
     // Cost model: for large batches (prompt processing), GPU is faster even with
     // streaming overhead.  Only dispatch to CPU for small batches (token generation).
     // dst->ne[1] reflects the token count for MUL_MAT, RMS_NORM, ADD, etc.
-    if (result && (static_cast<size_t>(layer_id) >= g_layer_plan_forced.size() || !g_layer_plan_forced[layer_id])) {
+    if (result && (static_cast<size_t>(layer_id) >= layers.plan_forced.size() || !layers.plan_forced[layer_id])) {
         const int cpu_batch_threshold = ggml_sycl_cpu_batch_threshold_for_tensor(dst);
         int64_t   batch               = dst->ne[1];
         if (batch > cpu_batch_threshold) {
@@ -109504,7 +109508,7 @@ static bool ggml_sycl_compute_forward_impl(ggml_backend_sycl_context & ctx, stru
     // used to be hoisted out of the short-circuit below into an
     // unconditional call on this line, so it ran for every node during
     // ordinary graph recording too (side effects: g_last_dispatch memo,
-    // lazy g_layer_on_cpu classification, diagnostics budget) -- the
+    // lazy layer-map classification, diagnostics budget) -- the
     // dispatch-site call is restored to its original short-circuited form
     // just below, and the trace gets its OWN call, gated behind
     // moe_routing_branch_trace_this_node so it only ever fires when the
@@ -113279,7 +113283,7 @@ static void classify_cpu_layer_blocks(ggml_backend_sycl_context & ctx,
     // Phase 1: classify layers from weight MUL_MATs
     // Force-classify all layers by scanning graph weights.
     // This calls should_dispatch_to_cpu() which triggers lazy classification
-    // via g_layer_on_cpu / g_layer_classified globals.
+    // in the context's layer map.
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
         if (!node || node->op != GGML_OP_MUL_MAT) {
@@ -113296,6 +113300,8 @@ static void classify_cpu_layer_blocks(ggml_backend_sycl_context & ctx,
         // Trigger lazy classification for this layer
         should_dispatch_to_cpu(ctx, node);
     }
+
+    const ggml_sycl_layer_map & layers = ggml_sycl_context_layer_map(ctx);
 
     // Phase 2: propagate to all nodes
     for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -113355,10 +113361,10 @@ static void classify_cpu_layer_blocks(ggml_backend_sycl_context & ctx,
             continue;
         }
 
-        // Invariant: g_layer_classified.size() == g_layer_on_cpu.size()
-        // (both sized at initialization in build_layer_device_map)
-        if (layer_id >= 0 && layer_id < (int) g_layer_on_cpu.size() && g_layer_classified[layer_id] &&
-            g_layer_on_cpu[layer_id]) {
+        // Invariant: layers.classified.size() == layers.on_cpu.size()
+        // (both sized by ggml_sycl_layer_map::reset_to_plan)
+        if (layer_id >= 0 && layer_id < (int) layers.on_cpu.size() && layers.classified[layer_id] &&
+            layers.on_cpu[layer_id]) {
             node_cpu_flags[i] = 1;
         } else {
             node_cpu_flags[i] = 0;
@@ -113439,8 +113445,8 @@ static void classify_cpu_layer_blocks(ggml_backend_sycl_context & ctx,
                         }
                     }
                 }
-                const bool plan_forced_cpu = layer_id >= 0 && layer_id < (int) g_layer_plan_forced.size() &&
-                                             g_layer_plan_forced[layer_id] && g_layer_on_cpu[layer_id];
+                const bool plan_forced_cpu = layer_id >= 0 && layer_id < (int) layers.plan_forced.size() &&
+                                             layers.plan_forced[layer_id] && layers.on_cpu[layer_id];
                 // Smart-pointer gate (see g0jrj rootcause §3-A): do not
                 // keep a MoE-routing-chain MUL_MAT as CPU-routed when its
                 // weight is currently VRAM-resident.  PP graphs reset CPU
@@ -120938,21 +120944,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     if (g_sycl_tp_config.is_multiprocess && g_ggml_sycl_tp_debug) {
         fprintf(stderr, "[RANK %d] GRAPH_COMPUTE_IMPL: after set_main_device\n", g_sycl_tp_config.mpi_rank);
     }
-    // Eagerly initialize layer device map for CPU offload so that the graph
+    // Eagerly seed the context's layer map for CPU offload so that the graph
     // gate in graph_compute() can detect CPU layers on subsequent calls.
-    // The release store must happen AFTER g_layer_classified.assign() to
-    // prevent a race where a concurrent reader sees the flag but an unsized vector.
     if (ggml_sycl_cpu_offload_active_for_compute(ggml_sycl_cpu_offload_enabled(), ggml_sycl_info().has_cpu_device,
-                                                 sycl_ctx) &&
-        !g_layer_map_initialized.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lock(g_layer_map_mutex);
-        if (!g_layer_map_initialized.load(std::memory_order_relaxed)) {
-            build_layer_device_map(sycl_ctx->device);
-            g_layer_classified.assign(g_layer_on_cpu.size(), false);
-            g_layer_plan_forced.assign(g_layer_on_cpu.size(), false);
-            seed_layer_plan_classification(sycl_ctx->device);
-            g_layer_map_initialized.store(true, std::memory_order_release);
-        }
+                                                 sycl_ctx)) {
+        (void) ggml_sycl_context_layer_map(*sycl_ctx);
     }
     // MoE hybrid initialization has been moved to ggml_backend_sycl_graph_compute()
     // so that warmup profiling overhead is NOT counted as PP time.  By the time we
@@ -125736,14 +125732,15 @@ static ggml_sycl::graph_segment_cache::key moe_segment_slot_key(
 // the context's own device only for a destination outside device memory, where this backend's graph nodes never are.
 // So: no cross-card expert path, and one routable device or a plan that keeps this context on its own device. The
 // expert-path term does not consult the plan because the plan test does not look at alternate layouts.
-// Asked when the memo arms for a key, never on a hit: the plan is the published one, and a publication bumps the
-// tenant generation that is in the key, so a matching key read the same plan; the switch and the device count are
-// fixed for the process.
+// Asked when the memo arms for a key, never on a hit: the plan is the context's model's published one, and a
+// publication bumps the tenant generation that is in the key, so a matching key read the same plan; the switch and
+// the device count are fixed for the process.
 static bool graph_prologue_memo_may_arm(const ggml_backend_sycl_context * ctx) {
     if (ggml_sycl_moe_multi_gpu_requested()) {
         return false;
     }
-    return ggml_sycl_routable_device_count() <= 1 || ggml_sycl_current_plan_is_single_device_for_graph(ctx->device);
+    return ggml_sycl_routable_device_count() <= 1 ||
+           ggml_sycl_current_plan_is_single_device_for_graph(ctx, ctx->device);
 }
 
 // Starts a wrapper's call on the memo under the key of `cgraph` and the caller's phase, with the arming condition.
@@ -136932,8 +136929,11 @@ normal_dispatch:
     };
 
     if (ggml_sycl_cpu_offload_enabled() && ggml_sycl_info().has_cpu_device) {
-        bool has_cpu_layers = g_layer_map_initialized.load(std::memory_order_acquire) &&
-                              std::any_of(g_layer_on_cpu.begin(), g_layer_on_cpu.end(), [](bool v) { return v; });
+        const ggml_sycl_layer_map & layers = sycl_ctx->layer_map;
+        const bool                  seeded = layers.load_generation.load(std::memory_order_acquire) ==
+                            g_layer_map_generation.load(std::memory_order_acquire);
+        const bool has_cpu_layers =
+            seeded && std::any_of(layers.on_cpu.begin(), layers.on_cpu.end(), [](bool v) { return v; });
         if (has_cpu_layers) {
             // Find the first node that dispatches to CPU.
             int first_cpu_node = total_n_nodes;
@@ -137395,7 +137395,7 @@ normal_dispatch:
         use_sycl_graph = false;
     }
     if (use_sycl_graph && ggml_sycl_routable_device_count() > 1 &&
-        !ggml_sycl_current_plan_is_single_device_for_graph(sycl_ctx->device)) {
+        !ggml_sycl_current_plan_is_single_device_for_graph(sycl_ctx, sycl_ctx->device)) {
         static std::atomic<bool> logged{ false };
         if (!logged.exchange(true, std::memory_order_acq_rel)) {
             GGML_LOG_INFO(
@@ -139318,7 +139318,7 @@ bool ggml_backend_sycl_kv_layer_on_device_from_dev(ggml_backend_dev_t dev, int32
     if (!module_guard) {
         return true;   // neutral: preserve on-device default
     }
-    GGML_UNUSED(dev);  // the placement plan is process-global, not per-device
+    GGML_UNUSED(dev);  // the call names no model: the LAST published plan answers (llama.cpp-7hcy follow-up)
     const auto snapshot = ggml_sycl_global_plan_snapshot();
     if (!snapshot || !snapshot->plan) {
         return true;
@@ -139446,8 +139446,8 @@ static bool ggml_sycl_plan_has_cpu_work(const ggml_sycl::placement_plan & plan) 
     return ggml_sycl_plan_cpu_work_reason(plan) != nullptr;
 }
 
-// Same process-global limitation as ggml_backend_sycl_kv_layer_on_device_from_dev:
-// the plan is not per device, so a LATER model's publish is what an EARLIER
+// Same limitation as ggml_backend_sycl_kv_layer_on_device_from_dev: the call
+// names no model, so a LATER model's publish is what an EARLIER
 // context's re-reserve reads. llama-context re-asks right before each scheduler
 // it builds; a context whose scheduler already exists keeps the answer it had.
 bool ggml_backend_sycl_plan_has_cpu_work(ggml_backend_dev_t dev) {
@@ -139455,7 +139455,7 @@ bool ggml_backend_sycl_plan_has_cpu_work(ggml_backend_dev_t dev) {
     if (!module_guard) {
         return false;  // neutral: keep today's host buft
     }
-    GGML_UNUSED(dev);  // the placement plan is process-global, not per-device
+    GGML_UNUSED(dev);  // the call names no model: the LAST published plan answers (llama.cpp-7hcy follow-up)
     // A measure-only context asks this on every scheduler it builds; its lines would
     // read as a real load's, so they stay quiet while the measure plan override is active.
     const auto snapshot = ggml_sycl_global_plan_snapshot();
@@ -140788,12 +140788,10 @@ static bool ggml_sycl_moe_tensor_all_experts_on_host(const ggml_tensor * tensor,
         return false;
     }
 
-    auto * cache = ggml_sycl::get_unified_cache_for_device(device);
-    if (!cache || ggml_sycl_cache_plan_owner(cache)->entries.empty()) {
+    const auto plan_owner = ggml_sycl::weight_placement_plan_owner(tensor);
+    if (plan_owner->entries.empty()) {
         return false;
     }
-
-    const auto plan_owner = ggml_sycl_cache_plan_owner(cache);
 
     const int64_t n_experts = tensor->ne[2] > 0 ? tensor->ne[2] : 1;
     return plan_owner->count_experts_on_device(tensor->name, n_experts, device) == 0;
@@ -140841,7 +140839,9 @@ static bool ggml_sycl_weight_executes_on_host(const ggml_tensor * tensor, int de
         return true;
     }
 
-    if (ggml_sycl_planner_authoritative_residency_active(device)) {
+    // A published plan, the current one or the one that names the weight's model, is authoritative: only without one
+    // is residency read off the storage.  A weight that names no model among several published reads nothing either.
+    if (ggml_sycl_has_global_plan() || !ggml_sycl::weight_placement_plan_owner(tensor)->entries.empty()) {
         return false;
     }
 
@@ -140903,6 +140903,49 @@ static bool ggml_sycl_glu_weight_executes_on_host(const ggml_tensor * weight, vo
     return ggml_sycl_weight_executes_on_host(weight, *static_cast<const int *>(ctx));
 }
 
+// Whether the plan puts `op`'s layer on the host.  With at most one published model the plan is the publication, and
+// a layer it has no entry for reads as host.  With several it is the plan of the op's weight operand, or of the load
+// this thread is finishing.  An op without either (ROPE, a view, a residual add) names no model: it is declined only
+// when every published plan that has the layer puts it on the host.  That can only under-decline, which costs a copy
+// to the device; it never moves an op off the device for another model's layer count (llama.cpp-7hcy).
+static bool ggml_sycl_op_layer_planned_on_host(const ggml_tensor * op, int layer_id) {
+    auto plan_says_host = [layer_id](const ggml_sycl::placement_plan & plan) {
+        return !plan.entries.empty() && plan.get_layer_device(layer_id) < 0;
+    };
+    if (g_measure_plan_override || !ggml_sycl::lifecycle_several_models_published()) {
+        return plan_says_host(*ggml_sycl_global_plan_owner());
+    }
+    for (int s = 0; s < GGML_MAX_SRC && op->src[s] != nullptr; ++s) {
+        if (ggml_sycl_tensor_is_weight(op->src[s])) {
+            return ggml_sycl_tensor_in_foreign_host_buffer(op->src[s]) ||
+                   plan_says_host(*ggml_sycl::weight_placement_plan_owner(op->src[s]));
+        }
+    }
+    // Id 0 names no model: the load this thread is finishing, else no plan.
+    if (const auto loading = ggml_sycl::model_placement_plan_owner(0); !loading->entries.empty()) {
+        return plan_says_host(*loading);
+    }
+    const auto models = ggml_sycl::lifecycle_published_model_plans();
+    if (!models) {
+        return plan_says_host(*ggml_sycl_global_plan_owner());
+    }
+    bool on_host = false;
+    for (const auto & snapshot : models->latest) {
+        if (!snapshot->plan) {
+            continue;
+        }
+        const auto layer = snapshot->plan->layer_device.find(layer_id);
+        if (layer == snapshot->plan->layer_device.end()) {
+            continue;
+        }
+        if (layer->second >= 0) {
+            return false;
+        }
+        on_host = true;
+    }
+    return on_host;
+}
+
 static bool ggml_sycl_op_is_planned_on_host(const ggml_tensor * op, int device) {
     if (!op || device < 0) {
         return false;
@@ -140958,11 +141001,6 @@ static bool ggml_sycl_op_is_planned_on_host(const ggml_tensor * op, int device) 
         return n04bq_tr_final(true, "glu_input_host_produced");
     }
 
-    auto * cache = ggml_sycl::get_unified_cache_for_device(device);
-    if (!cache || ggml_sycl_cache_plan_owner(cache)->entries.empty()) {
-        return n04bq_tr_final(false, "no_plan");
-    }
-
     if (!ggml_sycl_layer_plan_applies_to_op(op)) {
         return n04bq_tr_final(false, "layer_plan_not_applicable");
     }
@@ -140972,9 +141010,8 @@ static bool ggml_sycl_op_is_planned_on_host(const ggml_tensor * op, int device) 
         return n04bq_tr_final(false, "no_layer_id");
     }
 
-    const int  layer_dev = (*ggml_sycl_cache_plan_owner(cache)).get_layer_device(layer_id);
-    const bool ret       = layer_dev < 0;
-    return n04bq_tr_final(ret, ret ? "layer_device<0" : "layer_device>=0");
+    const bool ret = ggml_sycl_op_layer_planned_on_host(op, layer_id);
+    return n04bq_tr_final(ret, ret ? "layer_on_host" : "layer_not_on_host");
 }
 
 static bool ggml_backend_sycl_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {

@@ -5059,6 +5059,35 @@ set_tests_properties(test-sycl-measure-plan-override PROPERTIES
     TIMEOUT 120
 )
 
+# Test: with two models loaded, a weight's, layer's or expert's placement is answered from its own model's plan
+# (llama.cpp-7hcy).  Host code only: the weights are stand-ins no device backs, so no queue or cache is touched.
+# The publication controls it drives are compiled only into the private object backend.
+if (NOT GGML_BACKEND_DL)
+add_executable(test-sycl-two-model-placement
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-two-model-placement.cpp
+)
+target_include_directories(test-sycl-two-model-placement PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-sycl-two-model-placement PRIVATE ${TENSOR_PLACEMENT_TEST_SYCL_OPTIONS})
+target_link_options(test-sycl-two-model-placement PRIVATE ${TENSOR_PLACEMENT_TEST_SYCL_OPTIONS})
+target_compile_definitions(test-sycl-two-model-placement PRIVATE
+    GGML_SYCL_WARP_SIZE=32
+    GGML_SYCL_DNNL=${GGML_SYCL_DNNL}
+    GGML_SYCL_PRIVATE_TESTING=1
+)
+target_link_libraries(test-sycl-two-model-placement PRIVATE ggml-sycl-private-fixtures)
+add_test(NAME test-sycl-two-model-placement COMMAND test-sycl-two-model-placement)
+set_tests_properties(test-sycl-two-model-placement PROPERTIES
+    LABELS "sycl;tensor-placement;cross-model;host;tdd"
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0,1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 120
+)
+endif()
+
 # Test: the chunk-cap core, the plan_caps copy and the plan scopes (llama.cpp-zhcn;
 # H6a).  A PRIVATE_TESTING device buft touches no device, so this needs none.
 add_executable(test-sycl-plan-caps
