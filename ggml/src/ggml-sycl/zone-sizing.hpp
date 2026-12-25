@@ -572,9 +572,9 @@ bool zone_q8_0_woq_takes_rows(const zone_q8_0_woq_rows_facts & facts, arm_serves
            arm_serves();
 }
 
-// llama.cpp-612r: the most rows of a product that run on MMVQ_SOA when the Q4_0 weight is stored SOA. MMVQ reads the
-// weight once for each row. The unified arm's ESIMD kernel walks all of K in one thread for each output tile, and a
-// call cost at least 5 ms at 2 to 4 rows (B70, a 30B drafter's weights).
+// llama.cpp-612r: the most rows of a product that run on MMVQ_SOA when the Q4_0 weight is stored SOA. MMVQ takes up to
+// 8 rows in one launch, reading the weight once (llama.cpp-typc). The unified arm's ESIMD kernel walks all of K in one
+// thread for each output tile, and a call cost at least 5 ms at 2 to 4 rows (B70, a 30B drafter's weights).
 constexpr int64_t k_zone_q4_0_mmvq_max_rows = 8;
 
 // The facts of one product that decide whether it runs on MMVQ_SOA ahead of the unified arm.

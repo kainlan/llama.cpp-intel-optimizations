@@ -359,8 +359,12 @@ def test_mmvq_decode_arms_use_shared_helper_with_bytes_set() -> None:
         "mulmat.mmvq.q6_k_soa":       ("block_q6_K", "QK_K"),
     }
     assert set(bytes_formula) == set(bodies)
+    # The Q4_0 SOA and coalesced arms have two launchers each under one label: one activation row, and several rows in
+    # one launch (llama.cpp-typc). Each launcher charges the weight's bytes once.
+    launchers = {"mulmat.mmvq.q4_0_soa": 2, "mulmat.mmvq.q4_0_coalesced": 2}
     for label, body in bodies.items():
-        assert f'"{label}"' in body, f"{label}: missing profile label"
+        sites = launchers.get(label, 1)
+        assert body.count(f'"{label}"') == sites, f"{label}: expected the profile label at {sites} launch site(s)"
         assert "mmvq_profile_label(" in body, f"{label}: does not call the shared mmvq_profile_label() helper"
         assert "profile_label.bytes" in body, f"{label}: does not set profile_label.bytes"
         # Whitespace-proof: match the field assignment regardless of the column
@@ -372,21 +376,14 @@ def test_mmvq_decode_arms_use_shared_helper_with_bytes_set() -> None:
         for field in ("name", "category", "queue_kind", "metadata", "device"):
             assert not re.search(rf"profile_label\.{field}\s*=", body), f"{label}: still hand-assigns .{field}"
 
-        # Exactly one assignment: re.findall (not re.search, which only reports whether
+        # One assignment per launcher: re.findall (not re.search, which only reports whether
         # a first match exists) so a stray duplicate assignment left behind by a bad
         # merge or copy-paste is caught rather than silently ignored.
         bytes_assignments = re.findall(r"profile_label\.bytes\s*=\s*([^;]+);", body)
-        assert len(bytes_assignments) == 1, (
-            f"{label}: expected exactly one profile_label.bytes assignment, found {len(bytes_assignments)}"
+        assert len(bytes_assignments) == sites, (
+            f"{label}: expected {sites} profile_label.bytes assignment(s), found {len(bytes_assignments)}"
         )
-        bytes_expr = bytes_assignments[0]
         block_type, qk_const = bytes_formula[label]
-        assert f"sizeof({block_type})" in bytes_expr, (
-            f"{label}: bytes formula does not reference sizeof({block_type}): {bytes_expr!r}"
-        )
-        assert re.search(rf"\b{qk_const}\b", bytes_expr), (
-            f"{label}: bytes formula does not reference {qk_const}: {bytes_expr!r}"
-        )
         # Shape, not just presence: (size_t) ncols * nrows * sizeof(<block>) / <QK>,
         # in that order -- so multiplying by QK instead of dividing, dropping the
         # nrows factor, or dropping the (size_t) cast (silently narrowing the
@@ -398,10 +395,17 @@ def test_mmvq_decode_arms_use_shared_helper_with_bytes_set() -> None:
             + r"\s*\)\s*/\s*"
             + re.escape(qk_const)
         )
-        assert shape.search(bytes_expr), (
-            f"{label}: bytes formula does not match the expected "
-            f"(size_t) ncols * nrows * sizeof({block_type}) / {qk_const} shape: {bytes_expr!r}"
-        )
+        for bytes_expr in bytes_assignments:
+            assert f"sizeof({block_type})" in bytes_expr, (
+                f"{label}: bytes formula does not reference sizeof({block_type}): {bytes_expr!r}"
+            )
+            assert re.search(rf"\b{qk_const}\b", bytes_expr), (
+                f"{label}: bytes formula does not reference {qk_const}: {bytes_expr!r}"
+            )
+            assert shape.search(bytes_expr), (
+                f"{label}: bytes formula does not match the expected "
+                f"(size_t) ncols * nrows * sizeof({block_type}) / {qk_const} shape: {bytes_expr!r}"
+            )
 
 
 def test_mmvq_moe_id_kernels_have_named_profile_labels() -> None:
