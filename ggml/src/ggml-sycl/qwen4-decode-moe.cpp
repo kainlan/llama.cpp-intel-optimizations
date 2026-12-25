@@ -342,10 +342,8 @@ sycl::event launch(const launch_args & args) {
     }
 }
 
-namespace {
-
-// The slice of the context's SCRATCH zone the three launches share, reused while it is large enough and on this queue.
-// The slot is the one the resident decode MUL_MAT_ID uses: on one in-order queue its kernels and these cannot overlap.
+// The slot is the one the resident decode MUL_MAT_ID uses: on one in-order queue its kernels and a fused stage's cannot
+// overlap.
 ggml_sycl::mem_handle scratch_handle(ggml_backend_sycl_context & ctx, sycl::queue * stream, const size_t bytes) {
     if (ctx.resident_decode_q8_scratch.valid() && ctx.resident_decode_q8_scratch_device == ctx.device &&
         ctx.resident_decode_q8_scratch_queue == stream && ctx.resident_decode_q8_scratch_bytes >= bytes) {
@@ -378,6 +376,8 @@ ggml_sycl::mem_handle scratch_handle(ggml_backend_sycl_context & ctx, sycl::queu
     ctx.resident_decode_q8_scratch_queue  = stream;
     return handle;
 }
+
+namespace {
 
 // A dense Q8_0 weight in its device SOA copy. The lease moves into `owners`, and a pending upload into `depends`.
 const void * bind_dense_soa(const ggml_tensor *                  w,

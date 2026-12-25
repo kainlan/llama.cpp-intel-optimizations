@@ -348,26 +348,23 @@ sycl::event launch(const launch_args & args) {
 
 namespace {
 
-// Device memory for the launches. Eagerly it is the context's resident decode slot in the SCRATCH zone, reused while
-// it is large enough and on this queue: on one in-order queue its users cannot overlap. While a command graph records
-// it is a graph temporary of its own, because the recorded launches run again after this dispatch is gone.
-ggml_sycl::mem_handle scratch_handle(ggml_backend_sycl_context & ctx,
-                                     sycl::queue *               stream,
-                                     const size_t                bytes,
-                                     const bool                  recording) {
-    if (!recording && ctx.resident_decode_q8_scratch.valid() && ctx.resident_decode_q8_scratch_device == ctx.device &&
-        ctx.resident_decode_q8_scratch_queue == stream && ctx.resident_decode_q8_scratch_bytes >= bytes) {
-        return ctx.resident_decode_q8_scratch;
-    }
+// Device memory for the launches of a recording command graph: they run again after this dispatch is gone, so the
+// scratch is a graph temporary of its own in the RUNTIME zone. The eager path's SCRATCH slice is reset between tokens.
+ggml_sycl::mem_handle recorded_scratch_handle(ggml_backend_sycl_context & ctx,
+                                              sycl::queue *               stream,
+                                              const size_t                bytes) {
     ggml_sycl::alloc_request req{};
-    req.queue  = stream;
-    req.device = ctx.device;
-    req.size   = bytes;
-    req.intent = ggml_sycl_transient_device_intent("qwen4_gdn_decode");
-    if (!recording) {
-        req.intent.constraints.forbid_vram_zone_spill = true;
-    }
-    req.intent.constraints.cascade_step     = true;
+    req.queue                                     = stream;
+    req.device                                    = ctx.device;
+    req.size                                      = bytes;
+    req.suppress_failure_log                      = true;
+    req.intent.role                               = ggml_sycl::alloc_role::GRAPH_TMP;
+    req.intent.category                           = ggml_sycl::runtime_category::GRAPH;
+    req.intent.cohort_id                          = "qwen4_gdn_decode";
+    req.intent.constraints.must_device            = true;
+    req.intent.constraints.prefer_vram_zone       = ggml_sycl::vram_zone_id::RUNTIME;
+    req.intent.constraints.forbid_vram_zone_spill = true;
+
     ggml_sycl::allocation_result allocation = ggml_sycl::unified_allocate_owner(req);
     if (!allocation) {
         return {};
@@ -377,12 +374,6 @@ ggml_sycl::mem_handle scratch_handle(ggml_backend_sycl_context & ctx,
     const ggml_sycl::resolved_ptr ptr = handle.resolve(ctx.device);
     if (!ptr || !ptr.on_device) {
         return {};
-    }
-    if (!recording) {
-        ctx.resident_decode_q8_scratch        = handle;
-        ctx.resident_decode_q8_scratch_bytes  = bytes;
-        ctx.resident_decode_q8_scratch_device = ctx.device;
-        ctx.resident_decode_q8_scratch_queue  = stream;
     }
     return handle;
 }
@@ -517,7 +508,9 @@ int ggml_sycl_qwen4_decode_gdn_try(ggml_backend_sycl_context &       ctx,
     }
 
     const bool                  recording = ggml_sycl_graph_recording_this_thread();
-    const ggml_sycl::mem_handle scratch   = scratch_handle(ctx, stream, scratch_bytes(b.st, args.rows), recording);
+    const size_t                bytes     = scratch_bytes(b.st, args.rows);
+    const ggml_sycl::mem_handle scratch   = recording ? recorded_scratch_handle(ctx, stream, bytes) :
+                                                        ggml_sycl::qwen4_moe::scratch_handle(ctx, stream, bytes);
     if (!scratch.valid()) {
         warn_decline(decline::SCRATCH);
         return 0;

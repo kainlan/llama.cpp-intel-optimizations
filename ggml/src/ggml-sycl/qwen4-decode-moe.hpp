@@ -561,6 +561,11 @@ sycl::event launch(const launch_args & args);
 // Reads the block's top-8 ids of `row` back from the scratch of a finished launch, for tests.
 const int32_t * scratch_ids(const void * scratch, int row);
 
+// The slice of the context's SCRATCH zone a fused decode chain writes through, reused while it is large enough and on
+// `stream`, which is in order. Empty when the zone refuses it. Not for launches a command graph records: the zone is
+// reset at graph boundaries.
+ggml_sycl::mem_handle scratch_handle(ggml_backend_sycl_context & ctx, sycl::queue * stream, size_t bytes);
+
 }  // namespace ggml_sycl::qwen4_moe
 
 using ggml_sycl_qwen4_expert_table_fn = const void * const * (*) (ggml_backend_sycl_context &,
