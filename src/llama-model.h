@@ -1023,6 +1023,9 @@ struct llama_model {
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 
+    // the tables the graphs read with ggml_get_rows(), recorded by the loader as it creates them
+    std::vector<struct ggml_tensor *> gather_tables;
+
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
 

@@ -338,17 +338,20 @@ proven structural, upstream, where `requires_host_staging` and the HOST tier are
 modelled).
 
 **A gather-only embedding table goes to the host first (llama.cpp-c6g7).** A weight the loader marks gather-only
-(`get_rows_only`: an input-layer table read by GET_ROWS, one row a token; never a tied `token_embd`, which is also the
-output head) costs a few KB copied per token on the CPU, where a decoder layer on the CPU costs its whole compute. The
-single-device planner therefore places it after the dense layers, their KV and the context's KV room: it takes the
-device only if it fits what they left. A model that fits is planned as before, and a dense model short by less than
-the table keeps every layer on the device; the two-card planner does not reorder. ggml-cpu runs the GET_ROWS because
-the plan says host. That is CPU work: its output reaches the SYCL split as a `#` copy, and a dense model's context
-then records no command graph (llama.cpp-f4sy). llama-context asks the scheduler's question about the table itself
-(`llama_context_token_table_read_on_cpu`), because the last published plan can miss it: a load that maps no file drops
-a host table from the final plan, and a draft that reads its target's table has a plan of its own. The room the table
-leaves stays free for a Q8_0 model; a Q4_0 model fills it with dense WOQ copies, which only a context's KV admission
-can take back (a second model's load cannot, llama.cpp-wr5u).
+(`get_rows_only`: an input-layer table read by GET_ROWS, one row a token, or one of a DFlash-2 selector's two candidate
+tables, a few rows a drafted token; never a tied `token_embd`, which is also the output head) costs a few KB copied per
+token on the CPU, where a decoder layer on the CPU costs its whole compute. The single-device planner therefore places
+it after the dense layers, their KV and the context's KV room: it takes the device only if it fits what they left. A
+model that fits is planned as before, and a dense model short by less than the table keeps every layer on the device;
+the two-card planner does not reorder. ggml-cpu runs the GET_ROWS because the plan says host. That is CPU work: its
+output reaches the SYCL split as a `#` copy, and a dense model's context then records no command graph
+(llama.cpp-f4sy). llama-context asks the scheduler's question about every table the graph gathers from
+(`llama_context_gather_table_read_on_cpu`; the loader records each tensor whose kind its op table reads with
+`GGML_OP_GET_ROWS`, so the list holds `per_layer_token_embd` and the selector's tables too), over every device the
+scheduler is given, the target's included. It does not rely on the last published plan, which can miss such a table: a
+load that maps no file drops a host table from the final plan, and a draft that reads its target's table has a plan of
+its own. The room the table leaves stays free for a Q8_0 model; a Q4_0 model fills it with dense WOQ copies, which only
+a context's KV admission can take back (a second model's load cannot, llama.cpp-wr5u).
 
 ### The executor cost model and the prefill ring (owner ruling 2026-10-19)
 

@@ -102,6 +102,25 @@ CHUNKED_THROW = ('throw ggml_sycl_fallback_error("mul_mat\'s f16 arm has no plan
                  'weight");')
 UNREGISTERED = "the model loader registers no usage for the LM head or a draft model's fc"
 USAGE_SIG = "auto usage_from_tensor = [](llm_tensor t) -> ggml_backend_sycl_tensor_usage {"
+CERTAIN_SOA_FACTS = "the certain-SOA adapter fills every fact from the name, the row, the override and the policy"
+CERTAIN_SOA_SIG = "bool ggml_sycl_q4_0_certain_soa(const char * name, int64_t ne0) {"
+# the whole body: a fact set to a constant, or set again further down, changes which weights keep their planned copy
+CERTAIN_SOA_BODY = """{
+    const tensor_usage usage = infer_tensor_usage(name);
+    layout_mode override_layout = GGML_LAYOUT_AOS;
+    const bool overridden = ggml_sycl_layout_override_active(override_layout);
+    const layout_mode policy = layout_policy::get_with_override(GGML_TYPE_Q4_0, usage, -1);
+    ggml_sycl::zone_q4_0_certain_soa_facts facts;
+    facts.name = name;
+    facts.row_elements = ne0;
+    facts.tile_elements = int64_t{ QK4_0 } * MMVQ_COALESCED_TILE_BLOCKS;
+    facts.reorder_allowed = ggml_sycl_reorder_allowed_for_type(GGML_TYPE_Q4_0);
+    facts.override_other = overridden && override_layout != GGML_LAYOUT_SOA;
+    facts.output_head = usage == tensor_usage::OUTPUT_WEIGHT;
+    facts.policy_soa = policy == GGML_LAYOUT_SOA;
+    facts.policy_coalesced = policy == GGML_LAYOUT_COALESCED;
+    return ggml_sycl::zone_q4_0_certain_soa(facts);
+}"""
 OUTPUT_UNKNOWN = "case LLM_TENSOR_OUTPUT: return GGML_SYCL_TENSOR_USAGE_UNKNOWN;"
 DEFAULT_UNKNOWN = "default: return GGML_SYCL_TENSOR_USAGE_UNKNOWN;"
 UNKNOWN_STORES_NOTHING = "if (mapped == tensor_usage::UNKNOWN) { return true; }"
@@ -407,7 +426,9 @@ def check(srcs):
     usage_fn = nows(function_body(strip_comments(srcs["loader"]), USAGE_SIG))
     results[UNREGISTERED] = (
         nows(OUTPUT_UNKNOWN) in usage_fn and nows(DEFAULT_UNKNOWN) in usage_fn and "LLM_TENSOR_FC:" not in usage_fn
-        and nows(UNKNOWN_STORES_NOTHING) in nows(backend_code))
+        and "LLM_TENSOR_CLS_OUT:" not in usage_fn and nows(UNKNOWN_STORES_NOTHING) in nows(backend_code))
+    results[CERTAIN_SOA_FACTS] = (
+        nows(function_body(backend_code, CERTAIN_SOA_SIG)) == nows(CERTAIN_SOA_BODY))
     return results
 
 
@@ -654,6 +675,13 @@ if args.self_test:
         (UNREGISTERED, "loader", DEFAULT_UNKNOWN, "default: return GGML_SYCL_TENSOR_USAGE_FFN_WEIGHT;"),
         (UNREGISTERED, "loader", "case LLM_TENSOR_FFN_GATE:", "case LLM_TENSOR_FC: case LLM_TENSOR_FFN_GATE:"),
         (UNREGISTERED, "backend", UNKNOWN_STORES_NOTHING, "if (mapped == tensor_usage::UNKNOWN) {}"),
+        (UNREGISTERED, "loader", "case LLM_TENSOR_FFN_GATE:", "case LLM_TENSOR_CLS_OUT: case LLM_TENSOR_FFN_GATE:"),
+        (CERTAIN_SOA_FACTS, "backend", "facts.output_head = usage == tensor_usage::OUTPUT_WEIGHT;",
+         "facts.output_head = true;"),
+        (CERTAIN_SOA_FACTS, "backend", "facts.override_other = overridden && override_layout != GGML_LAYOUT_SOA;",
+         "facts.override_other = false;"),
+        (CERTAIN_SOA_FACTS, "backend", "return ggml_sycl::zone_q4_0_certain_soa(facts);",
+         "facts.output_head = true; return ggml_sycl::zone_q4_0_certain_soa(facts);"),
     ]
     covered = {name for name, *_ in mutants}
     dead = [name for name in results if name not in covered]

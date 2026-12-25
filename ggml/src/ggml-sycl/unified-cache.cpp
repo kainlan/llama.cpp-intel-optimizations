@@ -26961,8 +26961,9 @@ static std::atomic<size_t> g_test_chunked_f16_pair_weights{ 0 };
 static std::atomic<size_t> g_test_chunked_f16_pair_activations{ 0 };
 
 void test_set_chunked_f16_pair(size_t weights_bytes, size_t activations_bytes) {
-    g_test_chunked_f16_pair_weights.store(weights_bytes, std::memory_order_release);
+    // the activations half first: a reader reads the weights half first, so one that sees it sees both
     g_test_chunked_f16_pair_activations.store(activations_bytes, std::memory_order_release);
+    g_test_chunked_f16_pair_weights.store(weights_bytes, std::memory_order_release);
 }
 #endif
 
@@ -41361,9 +41362,10 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining);
     }
 
-    // llama.cpp-c6g7: a gather-only table (get_rows_only: token_embd, one GET_ROWS per ubatch, one row per token)
-    // costs a few KB copied per token on the host, where a decoder layer there costs its whole compute. It takes the
-    // device only if it fits what the dense layers, their KV and the context's room left.
+    // llama.cpp-c6g7, llama.cpp-76pj: a gather-only table (get_rows_only: an input layer's table, read by GET_ROWS a
+    // row a token, or one of a DFlash-2 selector's two candidate tables, a few rows a drafted token) costs a few rows
+    // copied on the host, where a decoder layer there costs its whole compute. It takes the device only if it fits
+    // what the dense layers, their KV and the context's room left; the selector tables are meant to be among them.
     for (size_t idx : gather_only_indices) {
         place_standalone(idx);
         const placement_entry & entry = plan.entries[idx];
