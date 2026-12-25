@@ -12,17 +12,30 @@
 //
 // Env GGML_SYCL_QWEN4_FUSED_DECODE=2 turns it on; unset, or any other value, leaves it off. The fused MoE block reads
 // the same variable and is on unless it is 0. ggml_sycl_qwen4_decode_gdn_enabled() is the one place that reads it for
-// this stage.
+// these stages.
 #pragma once
 
 #include "fusion-alias.hpp"
 #include "qwen4-decode-moe.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
+#include <string_view>
 #include <vector>
+
+// Whether the fused recurrent-layer stages run: the load-time plan and the dispatcher ask here.
+inline bool ggml_sycl_qwen4_decode_gdn_enabled() {
+    static const bool on = [] {
+        const char * value = std::getenv("GGML_SYCL_QWEN4_FUSED_DECODE");
+        return value != nullptr && std::strcmp(value, "2") == 0;
+    }();
+    return on;
+}
 
 namespace ggml_sycl::qwen4_gdn {
 
@@ -58,6 +71,8 @@ enum class decline : int {
     ESCAPE,     // a tensor the kernels do not write is read, or must be written out, outside them
     GROUP,      // the card cannot hold the work-group the kernels need
     SCRATCH,    // the cache has no room for the block the launches share
+    RANGE,      // the stage ends past the node range its walker was given
+    HELD,       // another dispatch or a precomputed result has one of the nodes
 };
 
 inline const char * decline_name(const decline d) {
@@ -88,6 +103,10 @@ inline const char * decline_name(const decline d) {
             return "group";
         case decline::SCRATCH:
             return "scratch";
+        case decline::RANGE:
+            return "range";
+        case decline::HELD:
+            return "held";
     }
     return "unknown";
 }
@@ -199,6 +218,43 @@ inline decline decide(const facts & f) {
     return decline::NONE;
 }
 
+// What the two stages of one backend context did, for the one line it logs at its end. A stage is counted where the
+// walk meets it, so a recorded graph is counted once, however often it is replayed.
+struct stage_counts {
+    static constexpr int OUTCOMES = static_cast<int>(decline::HELD) + 1;
+
+    uint64_t n[2][2][OUTCOMES] = {};  // [recorded][stage][outcome]; decline::NONE is a stage that ran
+
+    void add(const bool recorded, const stage st, const decline why) {
+        n[recorded ? 1 : 0][static_cast<int>(st)][static_cast<int>(why)]++;
+    }
+
+    // "eager conv ran=2 ple-layer=1; recorded out scratch=1": the groups and outcomes that have a count, or empty.
+    std::string line() const {
+        std::string out;
+        for (int r = 0; r < 2; r++) {
+            for (int s = 0; s < 2; s++) {
+                std::string group;
+                for (int o = 0; o < OUTCOMES; o++) {
+                    if (n[r][s][o] == 0) {
+                        continue;
+                    }
+                    group += ' ';
+                    group += o == 0 ? "ran" : decline_name(static_cast<decline>(o));
+                    group += '=' + std::to_string(n[r][s][o]);
+                }
+                if (!group.empty()) {
+                    out += out.empty() ? "" : "; ";
+                    out += r == 0 ? "eager " : "recorded ";
+                    out += s == 0 ? "conv" : "out";
+                    out += group;
+                }
+            }
+        }
+        return out;
+    }
+};
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The arithmetic of the kernels in qwen4-decode-gdn.cpp, one work-item at a time and free of SYCL, so that
 // test-sycl-qwen4-decode-gdn-plan runs these same functions against the ggml CPU ops. `M` supplies silu, sigmoid,
@@ -294,6 +350,59 @@ inline float out_value(const float * head, const float * z, const float * w, con
 }
 
 }  // namespace kernel
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The device scratch of the two stages. One row of CONV_TO_GDN holds q and k before their norms, then the beta/alpha
+// input as Q8_1; one row of GDN_TO_OUT the normed and gated heads as Q8_1. A Q8_1 vector is its quants followed by one
+// pair of half floats (scale, sum) per block.
+constexpr int    Q8_1_BLOCK      = 32;
+constexpr size_t Q8_1_PAIR_BYTES = 4;
+constexpr size_t OFF_QK          = 0;
+constexpr size_t OFF_CUR         = OFF_QK + kernel::QK_CHANNELS * sizeof(float);
+constexpr size_t CONV_ROW_BYTES  = OFF_CUR + N_EMBD + N_EMBD / Q8_1_BLOCK * Q8_1_PAIR_BYTES;
+constexpr size_t OUT_ROW_BYTES   = OUT_IN + OUT_IN / Q8_1_BLOCK * Q8_1_PAIR_BYTES;
+static_assert(CONV_ROW_BYTES % sizeof(float) == 0 && OUT_ROW_BYTES % sizeof(float) == 0, "rows must stay aligned");
+
+// Bytes of scratch one stage of `rows` rows needs.
+inline size_t scratch_bytes(const stage st, const int rows) {
+    return static_cast<size_t>(rows) * (st == stage::CONV_TO_GDN ? CONV_ROW_BYTES : OUT_ROW_BYTES);
+}
+
+// The one block both stages use: the larger stage at MAX_ROWS.
+inline size_t scratch_block_bytes() {
+    return std::max(scratch_bytes(stage::CONV_TO_GDN, MAX_ROWS), scratch_bytes(stage::GDN_TO_OUT, MAX_ROWS));
+}
+
+// A model tensor as the load-time plan knows it.
+struct planned_tensor {
+    std::string_view name;
+    int64_t          ne0    = 0;
+    int64_t          ne1    = 0;
+    int              device = -1;  // of the tensor's layer; -1 on the CPU
+};
+
+// Bytes of the one scratch block each context holds on `device` for the recurrent-layer stages:
+// scratch_block_bytes(), or 0 when no layer on that card can run a stage. A recorded graph keeps the block's address, so it is
+// claimed at this size and never grows. A layer can run a stage when it has the recurrent convolution weight and no
+// per-layer-embedding convolution.
+inline size_t planned_scratch_bytes(const std::vector<planned_tensor> & tensors, const int device) {
+    constexpr std::string_view conv = "ssm_conv1d.weight";
+    for (const planned_tensor & t : tensors) {
+        if (t.device != device || device < 0 || t.ne0 != CONV_K || t.ne1 != N_CHANNELS || t.name.size() < conv.size() ||
+            t.name.substr(t.name.size() - conv.size()) != conv) {
+            continue;
+        }
+        const std::string_view block   = t.name.substr(0, t.name.size() - conv.size());  // "blk.N."
+        const bool             has_ple = std::any_of(tensors.begin(), tensors.end(), [&](const planned_tensor & o) {
+            return o.name.size() > block.size() && o.name.substr(0, block.size()) == block &&
+                   o.name.substr(block.size()) == "ple_conv1d.weight";
+        });
+        if (!has_ple) {
+            return scratch_block_bytes();
+        }
+    }
+    return 0;
+}
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The walks: find a stage in a graph, anchored at its first node. They match by edges, not by names (the layer number
@@ -728,9 +837,6 @@ struct ggml_backend_sycl_context;
 
 namespace ggml_sycl::qwen4_gdn {
 
-// Bytes of scratch one stage of `rows` rows needs.
-size_t scratch_bytes(stage st, int rows);
-
 struct launch_args {
     sycl::queue *            queue   = nullptr;  // in order
     stage                    st      = stage::CONV_TO_GDN;
@@ -772,12 +878,10 @@ sycl::event launch(const launch_args & args);
 
 }  // namespace ggml_sycl::qwen4_gdn
 
-bool ggml_sycl_qwen4_decode_gdn_enabled();
-
 // Runs stage `b`, which walk() found in cgraph, if every fact allows. Returns the number of nodes consumed, or 0 with
 // nothing submitted and nothing marked. The caller has checked the env, the end of its node range and the observers (a
 // probe, a trace, an offload, a split) before it calls; a recording command graph is allowed. The hooks are the MoE
-// block's.
+// block's. Either way the outcome is counted in ctx.qwen4_gdn_counts.
 int ggml_sycl_qwen4_decode_gdn_try(ggml_backend_sycl_context &         ctx,
                                    ggml_cgraph *                       cgraph,
                                    const ggml_sycl::qwen4_gdn::block & b,

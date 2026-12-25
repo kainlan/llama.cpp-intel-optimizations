@@ -1123,7 +1123,7 @@ bool zone_runtime_requirement(const zone_runtime_terms & terms, size_t * out) {
         return false;
     }
     const size_t contexts      = terms.contexts > 1 ? terms.contexts : 1;
-    const size_t per_context[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16 };
+    const size_t per_context[] = { terms.moe_host_scatter, terms.qwen4_gdn, terms.mmq_src1, terms.dequant_f16 };
     const size_t added[]       = { terms.compute, terms.state, terms.moe_mmid_device_pool, terms.nextn_dev };
     size_t       total         = terms.base;
     for (const size_t term : per_context) {

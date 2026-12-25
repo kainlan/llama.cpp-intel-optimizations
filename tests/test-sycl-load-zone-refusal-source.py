@@ -344,6 +344,7 @@ PLANNER_SETTERS = {
     "unified_cache_set_planned_moe_host_scatter_scratch_bytes",
     "unified_cache_set_planned_moe_mmvq_scratch_bytes",
     "unified_cache_set_planned_moe_mmid_device_pool_bytes",
+    "unified_cache_set_planned_qwen4_gdn_scratch_bytes",
 }
 # The pair's setter stores the halves and then their total as the sum. The terms' restore stores each under its own
 # group: the halves on their own and the sum by its own setter, so the record can leave the sum out of what it puts back
@@ -419,6 +420,7 @@ KNOWN_GROUP_STORES = (
     ("LOAD_PUBLISHED_GROUP_ZONE_PLAN", "cache->onednn_zone_plan_store(onednn_zone_plan);"),
     ("LOAD_PUBLISHED_GROUP_MOE_MMVQ", "unified_cache_set_planned_moe_mmvq_scratch_bytes("),
     ("LOAD_PUBLISHED_GROUP_MOE_MMID", "unified_cache_set_planned_moe_mmid_device_pool_bytes("),
+    ("LOAD_PUBLISHED_GROUP_QWEN4_GDN", "unified_cache_set_planned_qwen4_gdn_scratch_bytes("),
 )
 CALL_RE = re.compile(r"\b\w+\(")
 # The record's zone-plan arm: the plan goes back by a test against what this load left in it.

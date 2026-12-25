@@ -30,14 +30,6 @@
 #include <set>
 #include <utility>
 
-bool ggml_sycl_qwen4_decode_gdn_enabled() {
-    static const bool on = [] {
-        const char * value = std::getenv("GGML_SYCL_QWEN4_FUSED_DECODE");
-        return value != nullptr && std::strcmp(value, "2") == 0;
-    }();
-    return on;
-}
-
 namespace ggml_sycl::qwen4_gdn {
 namespace {
 
@@ -56,14 +48,7 @@ struct device_math {
     static float rsqrt(const float x) { return sycl::rsqrt(x); }
 };
 
-// One row's scratch of CONV_TO_GDN: q and k before their norms, then the beta/alpha input as Q8_1. A Q8_1 vector is
-// its quants followed by one half2 (scale, sum) per block.
-constexpr size_t OFF_QK         = 0;
-constexpr size_t OFF_CUR        = OFF_QK + QK_CHANNELS * sizeof(float);
-constexpr size_t CONV_ROW_BYTES = OFF_CUR + N_EMBD + N_EMBD / QK8_1 * sizeof(sycl::half2);
-// One row's scratch of GDN_TO_OUT: the normed and gated heads as Q8_1.
-constexpr size_t OUT_ROW_BYTES  = OUT_IN + OUT_IN / QK8_1 * sizeof(sycl::half2);
-static_assert(CONV_ROW_BYTES % sizeof(float) == 0 && OUT_ROW_BYTES % sizeof(float) == 0, "rows must stay aligned");
+static_assert(Q8_1_BLOCK == QK8_1 && Q8_1_PAIR_BYTES == sizeof(sycl::half2), "the planned rows are Q8_1 rows");
 
 constexpr int HEAD_SGS = HEAD_DIM / SG;  // sub-groups that cover one head
 static_assert(HEAD_DIM % SG == 0, "a head must be a whole number of sub-groups");
@@ -338,10 +323,6 @@ void warn_decline(const decline why, const refusal & refused = {}) {
 
 }  // namespace
 
-size_t scratch_bytes(const stage st, const int rows) {
-    return static_cast<size_t>(rows) * (st == stage::CONV_TO_GDN ? CONV_ROW_BYTES : OUT_ROW_BYTES);
-}
-
 sycl::event launch(const launch_args & args) {
     const bool  conv = args.st == stage::CONV_TO_GDN;
     launch_args a    = args;
@@ -361,47 +342,6 @@ sycl::event launch(const launch_args & args) {
 }
 
 namespace {
-
-// Device memory for the launches of a recording command graph: they run again after this dispatch is gone, so the
-// scratch is a graph temporary in the RUNTIME zone. The eager path's SCRATCH slice is reset between tokens. The stages
-// of one recording share it: the stream is in order (decide() declines otherwise), so no two of them run at once, in a
-// replay either.
-ggml_sycl::mem_handle recorded_scratch_handle(ggml_backend_sycl_context & ctx,
-                                              sycl::queue *               stream,
-                                              const size_t                bytes) {
-    ggml_sycl::mem_handle * const shared = ggml_sycl::graph_recording_scratch_slot();
-    if (shared != nullptr && shared->valid() && shared->size() >= bytes) {
-        return *shared;
-    }
-
-    ggml_sycl::alloc_request req{};
-    req.queue                                     = stream;
-    req.device                                    = ctx.device;
-    req.size                                      = bytes;
-    req.suppress_failure_log                      = true;
-    req.intent.role                               = ggml_sycl::alloc_role::GRAPH_TMP;
-    req.intent.category                           = ggml_sycl::runtime_category::GRAPH;
-    req.intent.cohort_id                          = "qwen4_gdn_decode";
-    req.intent.constraints.must_device            = true;
-    req.intent.constraints.prefer_vram_zone       = ggml_sycl::vram_zone_id::RUNTIME;
-    req.intent.constraints.forbid_vram_zone_spill = true;
-    req.intent.constraints.cascade_step           = true;  // a refusal declines the stage to the ordinary kernels
-
-    ggml_sycl::allocation_result allocation = ggml_sycl::unified_allocate_owner(req);
-    if (!allocation) {
-        return {};
-    }
-    ggml_sycl::mem_handle handle =
-        ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
-    const ggml_sycl::resolved_ptr ptr = handle.resolve(ctx.device);
-    if (!ptr || !ptr.on_device) {
-        return {};
-    }
-    if (shared != nullptr) {
-        *shared = handle;
-    }
-    return handle;
-}
 
 // A dense Q8_0 weight in its device SOA copy. The lease moves into `owners`, and a pending upload into `depends`.
 const void * bind_dense_soa(const ggml_tensor *                  w,
@@ -537,22 +477,23 @@ int ggml_sycl_qwen4_decode_gdn_try(ggml_backend_sycl_context &         ctx,
         bind_stage(ctx, b, hooks, f, args, refused);
     }
 
-    const decline why = decide(f);
+    const bool    recording = ggml_sycl_graph_recording_this_thread();
+    const decline why       = decide(f);
     if (why != decline::NONE) {
         warn_decline(why, refused);
+        ctx.qwen4_gdn_counts.add(recording, b.st, why);
         return 0;
     }
 
-    const bool                  recording = ggml_sycl_graph_recording_this_thread();
-    const size_t                bytes     = scratch_bytes(b.st, args.rows);
-    const ggml_sycl::mem_handle scratch   = recording ? recorded_scratch_handle(ctx, stream, bytes) :
-                                                        ggml_sycl::qwen4_moe::scratch_handle(ctx, stream, bytes);
-    if (!scratch.valid()) {
+    // Claimed when the runtime plan was published; a context whose plan had no room tries again here.
+    args.scratch = ctx.qwen4_gdn_scratch.ensure_buffer(scratch_block_bytes(), device, *stream);
+    if (args.scratch == nullptr) {
         warn_decline(decline::SCRATCH);
+        ctx.qwen4_gdn_counts.add(recording, b.st, decline::SCRATCH);
         return 0;
     }
-    args.scratch = scratch.resolve(device).ptr;
-    owners.push_back(scratch);
+    ctx.qwen4_gdn_scratch.stats(device).note_use(scratch_bytes(b.st, args.rows));
+    owners.push_back(ctx.qwen4_gdn_scratch.handle(device));
 
     // A recorded launch cannot depend on an event from outside its graph: a pending weight upload is waited for here.
     if (recording) {
@@ -575,6 +516,8 @@ int ggml_sycl_qwen4_decode_gdn_try(ggml_backend_sycl_context &         ctx,
             ggml_sycl_set_tensor_ready_event(b.out, device, done, stream);
         }
     }
+
+    ctx.qwen4_gdn_counts.add(recording, b.st, decline::NONE);
 
     static std::atomic<uint32_t> first{ 0 };
     const uint32_t               bit = recording ? 2u : 1u;

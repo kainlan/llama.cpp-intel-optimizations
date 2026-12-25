@@ -31,8 +31,9 @@ the sycl-runtime-alloc ctest (binary test-sycl-runtime-alloc, source
 ggml/src/ggml-sycl/tests/test-unified-runtime-alloc.cpp) checks the restore against the cache's own state.
 
 The scan for the planner's terms reads a fixed list of function bodies in unified-cache.cpp (PLANNER_SIGS):
-populate_host_zone_sizing, publish_moe_host_scatter_term, publish_moe_mmid_device_pool_term, record_host_ledger_plan,
-placement_plan_size_host_side, compute_placement_plan and compute_multi_device_plan. It does not follow the calls those
+populate_host_zone_sizing, publish_moe_host_scatter_term, publish_qwen4_gdn_scratch_term,
+publish_moe_mmid_device_pool_term, record_host_ledger_plan, placement_plan_size_host_side, compute_placement_plan and
+compute_multi_device_plan. It does not follow the calls those
 bodies make, so a setter reached only through a function outside the list is not seen: a planner function that starts
 to publish a term joins the list. PLANNER_TERMS_TODAY keeps a scan that reads the wrong bodies from passing by finding
 nothing.
@@ -182,6 +183,7 @@ PURE_SIG = "bool zone_runtime_requirement(const zone_runtime_terms & terms, size
 REQ_FIELDS = (
     "terms.base = base;",
     "terms.moe_host_scatter = moe_host_scatter;",
+    "terms.qwen4_gdn = unified_cache_get_planned_qwen4_gdn_scratch_bytes(device_id);",
     "terms.moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);",
     "terms.mmq_src1 = mmq_src1;",
     "terms.dequant_f16 = dequant_f16;",
@@ -193,7 +195,8 @@ REQ_FIELDS = (
 REQ_RETURN = "return zone_runtime_requirement(terms, out);"
 # The terms each context claims for itself, planned once for every context, and the terms that are already totals.
 PURE_CONTEXTS = "const size_t contexts = terms.contexts > 1 ? terms.contexts : 1;"
-PURE_PER_CONTEXT = "const size_t per_context[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16 };"
+PURE_PER_CONTEXT = ("const size_t per_context[] = { terms.moe_host_scatter, terms.qwen4_gdn, terms.mmq_src1, "
+                    "terms.dequant_f16 };")
 PURE_ADDED = "const size_t added[] = { terms.compute, terms.state, terms.moe_mmid_device_pool, terms.nextn_dev };"
 PURE_LOOP = (
     "size_t total = terms.base;",
@@ -235,6 +238,7 @@ RESTORE_SIG = "void planner_published_terms::restore(int device) const"
 PLANNER_SIGS = (
     "static void populate_host_zone_sizing(",
     "static void publish_moe_host_scatter_term(",
+    "static void publish_qwen4_gdn_scratch_term(",
     "static void publish_moe_mmid_device_pool_term(",
     "static void record_host_ledger_plan(",
     "static void placement_plan_size_host_side(",
@@ -254,6 +258,7 @@ PLANNER_TERMS_TODAY = {
     "nonfa_attn_scratch_shape",
     "moe_mmvq_scratch_bytes",
     "moe_mmid_device_pool_bytes",
+    "qwen4_gdn_scratch_bytes",
 }
 
 

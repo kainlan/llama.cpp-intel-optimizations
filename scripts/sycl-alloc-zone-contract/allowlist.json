@@ -578,15 +578,7 @@
       "key": "qwen4-decode-moe.cpp::scratch_handle::declaration:req:0a08dde2::write:cascade_step#0",
       "count": 1,
       "outcome": "CASCADE",
-      "reason": "The shared scratch of the fused Qwen4 decode stages (the MoE block, and the two ends of the recurrent layer when they are not recorded) in the SCRATCH zone, spill forbidden. A refusal has a declared next path in the caller: the block or stage declines by name (reason=scratch) before anything is enqueued and the dispatch hook runs its nodes one by one, so the miss is a counted cascade miss, not a plan fault."
-    },
-    {
-      "id": "H-QWEN4-GDN-RECORDED-SCRATCH",
-      "code": "H-CASCADE",
-      "key": "qwen4-decode-gdn.cpp::recorded_scratch_handle::declaration:req:0a08dde2::write:cascade_step#0",
-      "count": 1,
-      "outcome": "CASCADE",
-      "reason": "The scratch the fused Qwen4 recurrent layer stages of one recording share, in the RUNTIME zone, spill forbidden. A refusal has a declared next path in the caller: the stage declines by name (reason=scratch) before anything is enqueued and the dispatch hook runs its nodes one by one, so the miss is a counted cascade miss, not a plan fault."
+      "reason": "The fused Qwen4 decode block's shared scratch in the SCRATCH zone, spill forbidden. A refusal has a declared next path in the caller: the block declines by name (reason=scratch) before anything is enqueued and the dispatch hook runs its nodes one by one, so the miss is a counted cascade miss, not a plan fault."
     },
     {
       "id": "H-ZONE-EXACT-OWNER",

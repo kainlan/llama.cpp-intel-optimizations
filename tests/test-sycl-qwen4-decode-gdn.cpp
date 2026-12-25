@@ -6,6 +6,10 @@
 // nodes (which the fused path declines) and SYCL with the builder's names (which it takes). Each arm keeps its own
 // convolution and delta net state of four sequences on the host, so an error in a state carries into the later steps.
 //
+// The last part runs one-row steps on a fresh pair of contexts, whose graphs are recorded into command graphs and
+// replayed, and reads the count of stage outcomes the fused context logs at its end: every stage it met must have run.
+// No load plan exists here, so the fused stages claim their scratch at the first stage that asks.
+//
 // --swap is the control of the comparison: the fused arm reads each state as it was before its last write, the effect
 // of the state write and the state read changing places. It must exit 3 (the stale states were detected); 0 cannot
 // happen, and 1 says the control measured nothing.
@@ -31,6 +35,8 @@
 #include <cstring>
 #include <map>
 #include <random>
+#include <sstream>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -446,6 +452,123 @@ struct timing {
     double mean() const { return n > 0 ? sum / n : 0.0; }
 };
 
+// Keeps the stage count a context logs when it ends, and passes every line on.
+struct count_capture {
+    ggml_log_callback next      = nullptr;
+    void *            next_data = nullptr;
+    std::string       line;
+};
+
+void keep_count_line(const ggml_log_level level, const char * text, void * user_data) {
+    count_capture & capture = *static_cast<count_capture *>(user_data);
+    if (std::strstr(text, "[QWEN4-GDN] stages by outcome") != nullptr) {
+        capture.line += text;
+    }
+    capture.next(level, text, capture.next_data);
+}
+
+// Frees the backend and returns the count line its context logged; empty when it counted no stage.
+std::string free_and_read_counts(ggml_backend_t backend) {
+    count_capture capture;
+    ggml_log_get(&capture.next, &capture.next_data);
+    ggml_log_set(keep_count_line, &capture);
+    ggml_backend_free(backend);
+    ggml_log_set(capture.next, capture.next_data);
+    return capture.line;
+}
+
+// The line has a "recorded conv" and a "recorded out" group, and no group holds an outcome other than "ran".
+bool every_stage_ran_and_some_recorded(const std::string & line) {
+    const size_t at = line.find("): ");
+    if (at == std::string::npos) {
+        return false;
+    }
+    bool               conv = false;
+    bool               out  = false;
+    std::istringstream groups(line.substr(at + 3));
+    for (std::string group; std::getline(groups, group, ';');) {
+        std::istringstream words(group);
+        std::string        mode;
+        std::string        stage;
+        words >> mode >> stage;
+        for (std::string outcome; words >> outcome;) {
+            if (outcome.rfind("ran=", 0) != 0) {
+                return false;
+            }
+        }
+        conv = conv || (mode == "recorded" && stage == "conv");
+        out  = out || (mode == "recorded" && stage == "out");
+    }
+    return conv && out;
+}
+
+// One row per step on contexts that have computed nothing else, so each records its one graph and replays it.
+void run_recorded(ggml_backend_t cpu_backend, const weight_set & sycl_w, const weight_set & cpu_w, std::mt19937 & rng) {
+    ggml_backend_t today_backend = ggml_backend_sycl_init(0);
+    ggml_backend_t fused_backend = ggml_backend_sycl_init(0);
+    if (!today_backend || !fused_backend) {
+        std::printf("FAIL: no backend for the recorded steps\n");
+        ++g_failures;
+        ggml_backend_free(today_backend);
+        ggml_backend_free(fused_backend);
+        return;
+    }
+    arm cpu;
+    cpu.backend = cpu_backend;
+    cpu.weights = &cpu_w;
+    arm today;
+    today.backend = today_backend;
+    today.weights = &sycl_w;
+    arm fused;
+    fused.backend = fused_backend;
+    fused.weights = &sycl_w;
+    fused.named   = true;
+    cpu.reset_state();
+    today.reset_state();
+    fused.reset_state();
+
+    spread   out{ "output", N_EMBD };
+    spread   conv{ "conv state", CONV_STATE };
+    spread   gdn{ "delta net state", HEAD_STATE };
+    uint64_t submits = 0;
+    int      bad     = 0;
+    for (int step = 0; step < N_ONE_ROW_STEPS; step++) {
+        const std::vector<float> input = random_normal(rng, N_EMBD, 0.0f, 1.0f);
+        step_result              r_cpu;
+        step_result              r_today;
+        step_result              r_fused;
+        bool           computed = run_step(cpu, { 0 }, 1, input, r_cpu) && run_step(today, { 0 }, 1, input, r_today);
+        const uint64_t submits_before = ggml_backend_sycl_graph_exec_submits();
+        computed                      = computed && run_step(fused, { 0 }, 1, input, r_fused);
+        submits += ggml_backend_sycl_graph_exec_submits() - submits_before;
+        if (!computed) {
+            std::printf("FAIL: recorded step %d did not compute\n", step);
+            ++g_failures;
+            break;
+        }
+        CHECK(r_fused.ba_kept && r_fused.gated_kept);
+        const bool out_ok  = out.check(r_today.out, r_fused.out, r_cpu.out);
+        const bool conv_ok = conv.check(r_today.conv, r_fused.conv, r_cpu.conv);
+        const bool gdn_ok  = gdn.check(r_today.gdn, r_fused.gdn, r_cpu.gdn);
+        bad += out_ok && conv_ok && gdn_ok ? 0 : 1;
+    }
+    CHECK(bad == 0);
+    CHECK(submits > 0);
+
+    cpu.free();
+    today.free();
+    fused.free();
+    ggml_backend_free(today_backend);
+    const std::string counts = free_and_read_counts(fused_backend);
+    CHECK(every_stage_ran_and_some_recorded(counts));
+    std::printf("recorded one-row steps %d: far %d, command graphs submitted %llu, stage counts: %s", N_ONE_ROW_STEPS,
+                bad, static_cast<unsigned long long>(submits), counts.empty() ? "none\n" : counts.c_str());
+    for (const spread * s : { &out, &conv, &gdn }) {
+        std::printf("largest relative L2 against the CPU, recorded %s: ordinary %.3e, fused %.3e\n", s->what, s->today,
+                    s->fused);
+    }
+}
+
 int run(ggml_backend_t     sycl_backend,
         ggml_backend_t     cpu_backend,
         const weight_set & sycl_w,
@@ -466,10 +589,6 @@ int run(ggml_backend_t     sycl_backend,
     today.reset_state();
     fused.reset_state();
 
-    const uint64_t submits_at_start = ggml_backend_sycl_graph_exec_submits();
-    uint64_t       submits_today    = 0;
-    uint64_t       submits_fused    = 0;
-
     spread out{ "output", N_EMBD };
     spread conv{ "conv state", CONV_STATE };
     spread gdn{ "delta net state", HEAD_STATE };
@@ -489,16 +608,11 @@ int run(ggml_backend_t     sycl_backend,
         slots.resize(S);
         const std::vector<float> input = random_normal(rng, static_cast<size_t>(N_EMBD) * S * T, 0.0f, 1.0f);
 
-        step_result    r_cpu;
-        step_result    r_today;
-        step_result    r_fused;
-        bool           computed  = run_step(cpu, slots, T, input, r_cpu);
-        const uint64_t submits_a = ggml_backend_sycl_graph_exec_submits();
-        computed                 = computed && run_step(today, slots, T, input, r_today);
-        const uint64_t submits_b = ggml_backend_sycl_graph_exec_submits();
-        computed                 = computed && run_step(fused, slots, T, input, r_fused);
-        submits_today += submits_b - submits_a;
-        submits_fused += ggml_backend_sycl_graph_exec_submits() - submits_b;
+        step_result r_cpu;
+        step_result r_today;
+        step_result r_fused;
+        const bool  computed = run_step(cpu, slots, T, input, r_cpu) && run_step(today, slots, T, input, r_today) &&
+                              run_step(fused, slots, T, input, r_fused);
         if (!computed) {
             std::printf("FAIL: step %d (%d x %d) did not compute\n", step, S, T);
             ++g_failures;
@@ -531,13 +645,6 @@ int run(ggml_backend_t     sycl_backend,
     }
     std::printf("mean step: ordinary %.3f ms (%d), fused %.3f ms (%d)\n", t_today.mean(), t_today.n, t_fused.mean(),
                 t_fused.n);
-    // A submit count does not say which nodes a command graph holds, so nothing is asserted about replay here.
-    std::printf(
-        "recorded path: not covered by this test (command graphs submitted since start %llu: ordinary arm "
-        "%llu, fused arm %llu)\n",
-        static_cast<unsigned long long>(ggml_backend_sycl_graph_exec_submits() - submits_at_start),
-        static_cast<unsigned long long>(submits_today), static_cast<unsigned long long>(submits_fused));
-
     if (swap) {
         // The comparison is proven only if the fused kernels ran and it saw what they read.
         const bool detected = g_failures == 0 && bad_steps > 0;
@@ -599,6 +706,8 @@ int run(ggml_backend_t     sycl_backend,
     cpu.free();
     today.free();
     fused.free();
+
+    run_recorded(cpu_backend, sycl_w, cpu_w, rng);
     return g_failures == 0 ? 0 : 1;
 }
 

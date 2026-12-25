@@ -39,6 +39,7 @@
 #include "presets.hpp"
 #include "q8-dense-layout-rule.hpp"
 #include "queue-profiling.hpp"
+#include "qwen4-decode-gdn.hpp"
 #include "soa-reorder-types.hpp"
 #include "sycl-kernel-profiler.hpp"
 #include "sycl_hw.hpp"
@@ -6578,6 +6579,9 @@ struct ggml_sycl_dequant_f16_retire_marker_kernel;
 // Kernel name for the marker that retires a grown host-expert MoE scatter scratch backing (llama.cpp-cre6).
 struct ggml_sycl_moe_host_scatter_retire_marker_kernel;
 
+// Kernel name for the marker that retires a grown fused Qwen4 recurrent-layer scratch block (qwen4-decode-gdn.hpp).
+struct ggml_sycl_qwen4_gdn_retire_marker_kernel;
+
 // Counters for one planned RUNTIME-zone scratch slot (llama.cpp-479i). They exist so a normal run can PROVE the
 // planned buffer was used, at WARN level (INFO is invisible at default verbosity): a perplexity that is the same
 // with the arm on and off proves nothing about whether the arm ran.
@@ -8148,6 +8152,17 @@ struct ggml_backend_sycl_context {
     planned_runtime_scratch_t<ggml_sycl_moe_host_scatter_retire_marker_kernel> moe_host_scatter_scratch{
         "moe-host-scatter"
     };
+
+    // Per-context, per-device scratch of the two fused Qwen4 recurrent-layer stages (qwen4-decode-gdn.hpp), recorded
+    // and eager alike: a recorded graph keeps its address, so the block is claimed whole, at
+    // unified_cache_get_planned_qwen4_gdn_scratch_bytes(), when the runtime-context transaction publishes
+    // (ggml_sycl_qwen4_gdn_claim_plan). The stages share it because the context's stream is in order, a graph's
+    // launches are chained and a replay is submitted to that stream. A context with no plan for it claims it at the
+    // first stage.
+    planned_runtime_scratch_t<ggml_sycl_qwen4_gdn_retire_marker_kernel> qwen4_gdn_scratch{ "qwen4-gdn-decode" };
+
+    // What those stages did in this context, logged as one line when it ends.
+    ggml_sycl::qwen4_gdn::stage_counts qwen4_gdn_counts;
 
     // One WARN-level line per planned scratch cohort and device that was used (uses, allocs, capacity against the
     // plan, peak demand). Emitted once, at teardown, so a normal run proves the planned buffers were exercised.

@@ -148,7 +148,6 @@ struct graph_recording_sink_state {
     std::vector<mem_handle> * sink     = nullptr;
     uint64_t                  epoch_id = 0;
     uint64_t                  token    = 0;  // process-unique per attachment; 0 while detached
-    mem_handle                scratch;       // graph_recording_scratch_slot()
 };
 
 std::atomic<uint64_t>                   g_graph_retention_token_counter{ 0 };
@@ -3096,12 +3095,7 @@ void set_graph_retained_handle_sink(std::vector<mem_handle> * sink) {
     if (g_graph_recording_sink.epoch_id == 0) ++g_graph_recording_sink.epoch_id;
     g_graph_recording_sink.token =
         sink ? g_graph_retention_token_counter.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
-    g_graph_retained_handle_sink   = sink;
-    g_graph_recording_sink.scratch = {};
-}
-
-mem_handle * graph_recording_scratch_slot() {
-    return g_graph_retained_handle_sink ? &g_graph_recording_sink.scratch : nullptr;
+    g_graph_retained_handle_sink = sink;
 }
 
 uint64_t graph_retention_token() {

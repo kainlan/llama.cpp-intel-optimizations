@@ -4108,7 +4108,7 @@ int main() {
         zone_runtime_terms probe   = planning;
         size_t * const     terms[] = { &probe.base,     &probe.moe_host_scatter, &probe.moe_mmid_device_pool,
                                        &probe.mmq_src1, &probe.dequant_f16,      &probe.compute,
-                                       &probe.state };
+                                       &probe.state,    &probe.qwen4_gdn };
         for (size_t * term : terms) {
             const size_t kept = *term;
             size_t       sum  = 0;
@@ -4123,7 +4123,8 @@ int main() {
 
     // ---- Case 37b: the scratch each context claims is planned once for each context --------------------------------
     // A load with a draft context on the device runs two backend contexts, and each claims its own host scatter,
-    // Q8_1 src1 and f16 dequant scratch. The figures hold for any dequant figure, zero included.
+    // Qwen4 recurrent-layer, Q8_1 src1 and f16 dequant scratch. The figures hold for any dequant figure, zero
+    // included.
     {
         constexpr size_t MiB = 1024ull * 1024ull;
         using ggml_sycl::zone_planned_shares_drawn;
@@ -4136,6 +4137,7 @@ int main() {
         load.compute              = 3 * MiB;
         load.state                = 5 * MiB;
         load.moe_host_scatter     = 62 * 1024;
+        load.qwen4_gdn            = 74752;
         load.mmq_src1             = 4718592;
         for (const size_t dequant : { size_t(0), 8 * MiB, 40 * MiB }) {
             load.dequant_f16 = dequant;
@@ -4146,7 +4148,7 @@ int main() {
             CHECK(zone_runtime_requirement(load, &one), "a one-context requirement is unanswerable");
             load.contexts = 2;
             CHECK(zone_runtime_requirement(load, &two) &&
-                      two - one == load.moe_host_scatter + load.mmq_src1 + load.dequant_f16,
+                      two - one == load.moe_host_scatter + load.qwen4_gdn + load.mmq_src1 + load.dequant_f16,
                   "a second context does not add exactly one share of the per-context scratch");
             load.contexts = 0;
             CHECK(zone_runtime_requirement(load, &none) && none == one, "no context count does not mean one context");

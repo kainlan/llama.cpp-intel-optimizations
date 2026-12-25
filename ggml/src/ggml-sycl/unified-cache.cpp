@@ -33,6 +33,7 @@
 #include "onednn-woq.hpp"
 #include "planned-load-terms.hpp"
 #include "queue-profiling.hpp"
+#include "qwen4-decode-gdn.hpp"
 #include "range-index.hpp"
 #include "scratch-test-mutant.hpp"
 #include "sycl-timeline.hpp"
@@ -3162,6 +3163,23 @@ size_t unified_cache_get_planned_moe_host_scatter_scratch_bytes(int device_id) {
     return g_planned_moe_host_scatter_bytes[device_id].load(std::memory_order_acquire);
 }
 
+// llama.cpp-p1ia: planned bytes of the fused Qwen4 recurrent-layer scratch (RUNTIME zone).
+static std::atomic<size_t> g_planned_qwen4_gdn_bytes[GGML_SYCL_MAX_DEVICES]{};
+
+void unified_cache_set_planned_qwen4_gdn_scratch_bytes(int device_id, size_t bytes) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    g_planned_qwen4_gdn_bytes[device_id].store(bytes, std::memory_order_release);
+}
+
+size_t unified_cache_get_planned_qwen4_gdn_scratch_bytes(int device_id) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return 0;
+    }
+    return g_planned_qwen4_gdn_bytes[device_id].load(std::memory_order_acquire);
+}
+
 // The MoE MMID workspace's device pools a context holds in the RUNTIME zone; see the declaration.
 static std::atomic<size_t> g_planned_moe_mmid_device_pool_bytes[GGML_SYCL_MAX_DEVICES]{};
 
@@ -4037,11 +4055,14 @@ bool unified_cache_dense_scratch_runtime_fit(int        device_id,
                                               unified_cache_get_planned_moe_control_requirement(device_id), &other)) {
         other = 0;  // unanswerable: the zone sizing keeps its default and so does this check
     }
-    // The host-expert MoE scatter scratch (llama.cpp-cre6) does not follow n_ubatch either. Each context holds one.
-    const size_t moe_host_scatter = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device_id);
-    const size_t scatter_shares =
-        moe_host_scatter > SIZE_MAX / snapshot.contexts ? SIZE_MAX : moe_host_scatter * snapshot.contexts;
-    other                             = scatter_shares > SIZE_MAX - other ? SIZE_MAX : other + scatter_shares;
+    // The host-expert MoE scatter scratch (llama.cpp-cre6) and the fused Qwen4 recurrent-layer scratch
+    // (llama.cpp-p1ia) do not follow n_ubatch either. Each context holds one of each.
+    for (const size_t one_context_bytes : { unified_cache_get_planned_moe_host_scatter_scratch_bytes(device_id),
+                                            unified_cache_get_planned_qwen4_gdn_scratch_bytes(device_id) }) {
+        const size_t shares =
+            one_context_bytes > SIZE_MAX / snapshot.contexts ? SIZE_MAX : one_context_bytes * snapshot.contexts;
+        other = shares > SIZE_MAX - other ? SIZE_MAX : other + shares;
+    }
     // Nor does the MoE MMID workspace's device pool the plan sized, which a context holds for its lifetime: the zone
     // was raised by it, so a rung is not admitted into the room the pool holds.
     const size_t moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);
@@ -4474,6 +4495,7 @@ bool unified_cache_get_planned_runtime_zone_requirement(int device_id, size_t * 
     zone_runtime_terms terms;
     terms.base                 = base;
     terms.moe_host_scatter     = moe_host_scatter;
+    terms.qwen4_gdn            = unified_cache_get_planned_qwen4_gdn_scratch_bytes(device_id);
     // The MoE MMID workspace's device pools: a context holds them in this zone from its creation to its teardown.
     terms.moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);
     terms.mmq_src1             = mmq_src1;
@@ -4492,6 +4514,7 @@ planner_published_terms planner_published_terms::snapshot(int device) {
     terms.nonfa     = unified_cache_get_planned_nonfa_attn_scratch_shape(device);
     terms.control   = unified_cache_get_planned_moe_control_requirement(device);
     terms.scatter   = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device);
+    terms.qwen4_gdn = unified_cache_get_planned_qwen4_gdn_scratch_bytes(device);
     terms.moe_mmvq  = unified_cache_get_planned_moe_mmvq_scratch_bytes(device);
     terms.mmid_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device);
     return terms;
@@ -4503,6 +4526,7 @@ void planner_published_terms::restore(int device) const {
     unified_cache_set_planned_nonfa_attn_scratch_shape(device, nonfa.n_head, nonfa.n_ubatch, nonfa.n_ctx);
     unified_cache_set_planned_moe_control_requirement(device, control);
     unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, scatter);
+    unified_cache_set_planned_qwen4_gdn_scratch_bytes(device, qwen4_gdn);
     unified_cache_set_planned_moe_mmvq_scratch_bytes(device, moe_mmvq);
     unified_cache_set_planned_moe_mmid_device_pool_bytes(device, mmid_pool);
 }
@@ -4572,7 +4596,8 @@ uint32_t load_published_terms::differing(const load_published_terms & other) con
            bit(a.scatter != b.scatter, LOAD_PUBLISHED_GROUP_SCATTER) |
            bit(!zone_onednn_plan_same(onednn_zone_plan, other.onednn_zone_plan), LOAD_PUBLISHED_GROUP_ZONE_PLAN) |
            bit(a.moe_mmvq != b.moe_mmvq, LOAD_PUBLISHED_GROUP_MOE_MMVQ) |
-           bit(a.mmid_pool != b.mmid_pool, LOAD_PUBLISHED_GROUP_MOE_MMID);
+           bit(a.mmid_pool != b.mmid_pool, LOAD_PUBLISHED_GROUP_MOE_MMID) |
+           bit(a.qwen4_gdn != b.qwen4_gdn, LOAD_PUBLISHED_GROUP_QWEN4_GDN);
 }
 
 void load_published_terms::take_groups(const load_published_terms & from, uint32_t groups) {
@@ -4622,6 +4647,9 @@ void load_published_terms::take_groups(const load_published_terms & from, uint32
     }
     if (groups & LOAD_PUBLISHED_GROUP_MOE_MMID) {
         planner.mmid_pool = from.planner.mmid_pool;
+    }
+    if (groups & LOAD_PUBLISHED_GROUP_QWEN4_GDN) {
+        planner.qwen4_gdn = from.planner.qwen4_gdn;
     }
 }
 
@@ -4682,6 +4710,9 @@ void load_published_terms::restore(int device, uint32_t groups) const noexcept {
     }
     if (groups & LOAD_PUBLISHED_GROUP_MOE_MMID) {
         unified_cache_set_planned_moe_mmid_device_pool_bytes(device, planner.mmid_pool);
+    }
+    if (groups & LOAD_PUBLISHED_GROUP_QWEN4_GDN) {
+        unified_cache_set_planned_qwen4_gdn_scratch_bytes(device, planner.qwen4_gdn);
     }
 }
 
@@ -8970,7 +9001,8 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     }
     if (planned_runtime_scratch > runtime_floor) {
         // Every term of the requirement is named, so two lines whose totals differ say which term moved;
-        // moe_host_scatter, mmq_src1 and dequant_f16 are one context's and are held dense_contexts times. The ring is
+        // moe_host_scatter, qwen4_gdn, mmq_src1 and dequant_f16 are one context's and are held dense_contexts times. The
+        // ring is
         // split as unified_cache_get_planned_runtime_zone_requirement() splits it, from the same getters: ring slots
         // placed in the shared KV zone are not RUNTIME demand, so moe_onednn is the rest and moe_onednn_in_kv is
         // printed apart, outside the sum.
@@ -8979,12 +9011,14 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
         GGML_LOG_INFO(
             "[UNIFIED-CACHE] Runtime zone raised to %.1f MB for PP scratch planning "
             "(pipeline=%.1f MB, moe_onednn=%.1f MB, moe_onednn_in_kv=%.1f MB, moe_control=%.1f MB, "
-            "moe_host_scatter=%.1f KB, moe_mmid_pool=%.1f MB, mmq_src1=%.1f MB, dequant_f16=%.1f MB, compute=%.1f MB, "
+            "moe_host_scatter=%.1f KB, qwen4_gdn=%.1f KB, moe_mmid_pool=%.1f MB, mmq_src1=%.1f MB, "
+            "dequant_f16=%.1f MB, compute=%.1f MB, "
             "state=%.1f MB, nextn_dev=%.1f MB, dense_contexts=%u)\n",
             runtime_zone / (1024.0 * 1024.0), planned_pp_pipeline / (1024.0 * 1024.0),
             ring_in_runtime / (1024.0 * 1024.0), ring_in_kv / (1024.0 * 1024.0),
             planned_moe_control.bytes / (1024.0 * 1024.0),
             unified_cache_get_planned_moe_host_scatter_scratch_bytes(dev_id) / 1024.0,
+            unified_cache_get_planned_qwen4_gdn_scratch_bytes(dev_id) / 1024.0,
             unified_cache_get_planned_moe_mmid_device_pool_bytes(dev_id) / (1024.0 * 1024.0),
             unified_cache_get_planned_mmq_src1_scratch_bytes(dev_id) / (1024.0 * 1024.0),
             unified_cache_get_planned_dequant_f16_scratch_bytes(dev_id) / (1024.0 * 1024.0),
@@ -38379,6 +38413,36 @@ static void publish_moe_host_scatter_term(const placement_plan &                
     }
 }
 
+// llama.cpp-p1ia: the scratch of the fused Qwen4 recurrent-layer stages, published per device: one block per context,
+// claimed whole at qwen4_gdn::planned_scratch_bytes(). A recorded graph bakes in its address, so it is sized here and
+// never grows. Nothing is planned while the fused decode switch is off.
+static void publish_qwen4_gdn_scratch_term(const placement_plan &                     plan,
+                                           const std::vector<placement_tensor_info> & tensor_inventory) {
+    std::vector<ggml_sycl::qwen4_gdn::planned_tensor> tensors;
+    if (ggml_sycl_qwen4_decode_gdn_enabled()) {
+        for (const auto & item : tensor_inventory) {
+            const int layer = expert_layer_from_tensor_name(item.name.c_str());
+            if (layer < 0 || !item.has_shape()) {
+                continue;
+            }
+            const int device = plan.devices.empty() ? plan.device_id : plan.get_layer_device(layer);
+            tensors.push_back({ item.name, item.ne[0], item.ne[1], device });
+        }
+    }
+    std::vector<int> devices = plan.devices;
+    if (devices.empty()) {
+        devices.push_back(plan.device_id);
+    }
+    for (int device : devices) {
+        const size_t bytes = ggml_sycl::qwen4_gdn::planned_scratch_bytes(tensors, device);
+        unified_cache_set_planned_qwen4_gdn_scratch_bytes(device, bytes);
+        if (bytes != 0) {
+            GGML_LOG_INFO("[SYCL-PLAN] Qwen4 recurrent-layer scratch on device %d: %.1f KB (RUNTIME zone)\n", device,
+                          bytes / 1024.0);
+        }
+    }
+}
+
 // The MoE MMID workspace's device pools, published per device as a RUNTIME zone term. A context allocates each owner's
 // pool from that zone when it is created and holds it until its teardown, so a zone sized without them hands their
 // room to whatever comes after, and the compute buffer the zone was sized for no longer fits. The figures are the pools
@@ -41825,6 +41889,7 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
     // Build the name->index lookup for O(1) queries
     plan.build_index();
     publish_moe_host_scatter_term(plan, tensor_inventory, n_experts, kv_info.n_expert_used);
+    publish_qwen4_gdn_scratch_term(plan, tensor_inventory);
     log_moe_placement_diagnostics("PLACEMENT-MOE", plan, n_experts);
 
     // Log placement summary per priority level
@@ -43910,6 +43975,7 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
 
     plan.build_index();
     publish_moe_host_scatter_term(plan, tensor_inventory, n_experts, kv_info.n_expert_used);
+    publish_qwen4_gdn_scratch_term(plan, tensor_inventory);
     log_moe_placement_diagnostics("PLACEMENT-MOE", plan, n_experts);
 
     // Build runtime query maps for multi-device inference routing.

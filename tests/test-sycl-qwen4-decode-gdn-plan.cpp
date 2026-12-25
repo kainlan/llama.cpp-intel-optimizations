@@ -656,6 +656,56 @@ static void a_range_whose_outputs_overlap_what_it_reads_declines() {
     CHECK(apart(at(3), at(1), at(3)));
 }
 
+// A block-3 recurrent convolution weight, as the load-time plan records it.
+static planned_tensor conv_weight(const int device, const int64_t channels = N_CHANNELS) {
+    return { "blk.3.ssm_conv1d.weight", CONV_K, channels, device };
+}
+
+// q and k of 16 heads of 128 as floats, then the beta/alpha input of 2048 as Q8_1, for four rows.
+static void a_recurrent_layer_on_the_card_plans_the_conv_stage_at_four_rows() {
+    constexpr size_t want = 4 * (4096 * sizeof(float) + 2048 + 2048 / 32 * 4);
+    CHECK(planned_scratch_bytes({ conv_weight(1) }, 1) == want);
+    CHECK(scratch_bytes(stage::CONV_TO_GDN, MAX_ROWS) <= want);
+    CHECK(scratch_bytes(stage::GDN_TO_OUT, MAX_ROWS) <= want);
+}
+
+static void a_card_without_such_a_layer_plans_nothing() {
+    const planned_tensor other = { "blk.3.attn_q.weight", CONV_K, N_CHANNELS, 0 };
+    CHECK(planned_scratch_bytes({ conv_weight(0) }, 1) == 0);
+    CHECK(planned_scratch_bytes({ conv_weight(-1) }, 0) == 0);
+    CHECK(planned_scratch_bytes({ conv_weight(0, 1024) }, 0) == 0);
+    CHECK(planned_scratch_bytes({ other }, 0) == 0);
+}
+
+// The per-layer-embedding layer declines both stages; a later tensor of another layer does not change that.
+static void a_per_layer_embedding_layer_plans_nothing() {
+    const planned_tensor        ple     = { "blk.3.ple_conv1d.weight", 3, 1, 0 };
+    const planned_tensor        other   = { "blk.30.attn_q.weight", 8, 8, 0 };
+    std::vector<planned_tensor> tensors = { conv_weight(0), ple, other };
+    CHECK(planned_scratch_bytes(tensors, 0) == 0);
+    tensors.push_back({ "blk.30.ssm_conv1d.weight", CONV_K, N_CHANNELS, 0 });
+    CHECK(planned_scratch_bytes(tensors, 0) != 0);
+}
+
+// The context-end line: a group for each of recorded or eager and stage that has a count, "ran" for a stage that ran
+// and the decline's name otherwise.
+static void stage_counts_state_each_outcome_by_recording_and_stage() {
+    stage_counts c;
+    CHECK(c.line().empty());
+    c.add(false, stage::CONV_TO_GDN, decline::NONE);
+    c.add(false, stage::CONV_TO_GDN, decline::NONE);
+    c.add(false, stage::CONV_TO_GDN, decline::PLE_LAYER);
+    c.add(true, stage::GDN_TO_OUT, decline::SCRATCH);
+    c.add(true, stage::GDN_TO_OUT, decline::NONE);
+    CHECK(c.line() == "eager conv ran=2 ple-layer=1; recorded out ran=1 scratch=1");
+    c.add(false, stage::GDN_TO_OUT, decline::OBSERVERS);
+    c.add(true, stage::CONV_TO_GDN, decline::RANGE);
+    c.add(true, stage::CONV_TO_GDN, decline::HELD);
+    CHECK(c.line() ==
+          "eager conv ran=2 ple-layer=1; eager out observers=1; recorded conv range=1 held=1; "
+          "recorded out ran=1 scratch=1");
+}
+
 int main() {
     both_ranges_are_accepted_for_one_to_four_rows();
     a_range_is_the_nodes_it_replaces();
@@ -665,6 +715,10 @@ int main() {
     the_ple_layer_and_an_unnamed_layer_decline();
     a_tensor_the_kernels_do_not_write_may_not_be_read_outside();
     a_range_whose_outputs_overlap_what_it_reads_declines();
+    a_recurrent_layer_on_the_card_plans_the_conv_stage_at_four_rows();
+    a_card_without_such_a_layer_plans_nothing();
+    a_per_layer_embedding_layer_plans_nothing();
+    stage_counts_state_each_outcome_by_recording_and_stage();
     the_conv_range_computes_what_the_cpu_ops_compute();
     the_out_range_computes_what_the_cpu_ops_compute();
     fprintf(stderr, "%s: %d failed\n", __FILE__, n_failed);

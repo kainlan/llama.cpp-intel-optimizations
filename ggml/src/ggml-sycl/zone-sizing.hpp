@@ -1204,6 +1204,7 @@ bool zone_arena_scratch_accepts(const zone_arena_reserve_shape & shape, size_t o
 struct zone_runtime_terms {
     size_t base                 = 0;  // PP pipeline scratch + the ring's RUNTIME part + MoE CONTROL, checked as one sum
     size_t moe_host_scatter     = 0;  // the host-expert MoE scatter scratch, published by the placement plan
+    size_t qwen4_gdn            = 0;  // the fused Qwen4 recurrent-layer scratch, published by the placement plan
     // The MoE MMID workspace's device pools whose owner is the device, published by the placement plan: a context
     // holds them from its creation to its teardown, so the zone is sized for them like any other tenant.
     size_t moe_mmid_device_pool = 0;
