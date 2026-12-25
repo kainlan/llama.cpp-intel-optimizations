@@ -144,6 +144,14 @@ llama_tokens common_ngram_copy::draft(const llama_tokens & prompt, llama_token s
     return llama_tokens(tokens.begin() + pos, tokens.begin() + pos + n_pending);
 }
 
+int32_t common_ngram_copy_fit(int32_t n_max, uint32_t n_ubatch, uint32_t n_seq) {
+    const int64_t n_fit = (int64_t) (n_ubatch / std::max(n_seq, 1u)) - 1;
+    return (int32_t) std::max<int64_t>(0, std::min<int64_t>(n_max, n_fit));
+}
+
+// n_accepted counts the tokens of the copy that the target took. It is one high after a checkpoint
+// replay (a target that cannot take a long draft back): the replayed draft carries the target's own
+// token, so a copy with all but one token taken reads as full (llama.cpp-4jzv)
 void common_ngram_copy::accept(int32_t n_accepted) {
     if (n_pending == 0) {
         return;
@@ -159,6 +167,7 @@ void common_ngram_copy::accept(int32_t n_accepted) {
     }
 
     in_streak = true;
-    pos_next  = pos_pending + n_accepted;
+    // the target's own token follows the accepted ones into the history: the copy goes on one past it
+    pos_next  = pos_pending + n_accepted + 1;
     n_len     = full ? std::min(2 * n_len + 1, config.n_max) : config.n_first;
 }

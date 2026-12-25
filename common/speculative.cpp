@@ -2816,8 +2816,8 @@ struct common_speculative_impl_ngram_copy : public common_speculative_impl {
                 continue;
             }
 
-            // n_max <= 0 means the caller sets no limit of its own
-            *dp.result = seqs[seq_id].draft(*dp.prompt, dp.id_last, dp.n_max > 0 ? dp.n_max : n_max);
+            // n_max is the caller's room, 0 is none and -1 sets no limit of its own
+            *dp.result = seqs[seq_id].draft(*dp.prompt, dp.id_last, dp.n_max >= 0 ? dp.n_max : n_max);
         }
     }
 
@@ -3569,7 +3569,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 // rejected tail can cost a sliding-window cache cells that the rollback still needs
                 llama_context * ctx_tgt = config.params.draft.ctx_tgt;
                 if (ctx_tgt) {
-                    const int32_t n_fit = std::max<int32_t>(0, llama_n_ubatch(ctx_tgt) / n_seq - 1);
+                    const int32_t n_fit = common_ngram_copy_fit(config_copy.n_max, llama_n_ubatch(ctx_tgt), n_seq);
                     if (config_copy.n_max > n_fit) {
                         SPC_WRN("ngram-copy n_max limited from %d to %d by n_ubatch = %u and %u sequences\n",
                                 config_copy.n_max, n_fit, llama_n_ubatch(ctx_tgt), n_seq);
@@ -3851,7 +3851,7 @@ void common_speculative_print_stats(const common_speculative * spec) {
     });
     if (show_split) {
         for (const auto & impl : spec->impls) {
-            SPC_INF("%16s: rounds = %6zu, tokens offered = %6zu, tokens accepted = %6zu\n",
+            SPC_INF("%16s: since start, all slots: rounds = %6zu, tokens offered = %6zu, tokens accepted = %6zu\n",
                     common_speculative_type_to_str(impl->type).c_str(), impl->n_gen_drafts, impl->n_gen_tokens,
                     impl->n_acc_tokens);
         }

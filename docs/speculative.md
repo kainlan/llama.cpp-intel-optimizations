@@ -267,7 +267,7 @@ Example Video:
 
 ### Copy lookup (`ngram-copy`)
 
-For editing a file or quoting the prompt, where long runs of the output repeat tokens that are already in the context. It finds the longest earlier match of the last tokens and offers what followed it. A round it has nothing for goes to the next type in the list, so it is meant to run beside a draft model:
+For editing a file or quoting the prompt, where long runs of the output repeat tokens that are already in the context. It looks at the 4 newest places where the last 4 tokens occurred before, and at where its last copy would go on, takes the one with the longest match behind it and offers what followed there. A round it has nothing for goes to the next type in the list, so it is meant to run beside a draft model:
 
 ```bash
 llama-server -m target.gguf -md draft.gguf --spec-type ngram-copy,draft-dflash2 --spec-draft-n-max 7
@@ -282,7 +282,9 @@ The policy:
 
 The cap is independent of `--spec-draft-n-max`: it does not widen the draft model's block, and the draft model's limit does not shorten a copy. The target checks a copy in one pass, so the cap is also limited to `n_ubatch / n_parallel - 1`. The output is checked token by token by the target, as with every draft.
 
-With `ngram-copy` selected, the statistics show at the info log level (the default of `llama-server`; `llama-cli` needs `-lv 3`), for each type, the rounds it drafted, the tokens it offered and the tokens accepted.
+Selecting `ngram-copy` costs memory: the target context reserves one row of logits, `n_vocab` x 4 bytes, for each token of the longest copy and for every slot. With the default cap and a vocabulary of 200k tokens that is about 52 MB of host memory per slot, against 6.5 MB for a draft model's block of 7. The graph reservation and any backend sampling chains grow with it. A smaller `--spec-ngram-copy-n-max` or micro-batch reserves less. Where placement is tight, read the startup log for a change.
+
+With `ngram-copy` selected, the statistics show at the info log level (the default of `llama-server`; `llama-cli` needs `-lv 3`), for each type, the rounds it drafted, the tokens it offered and the tokens accepted. These are totals since the server started, over all slots, not the figures of one request.
 
 ## Command-Line Options
 

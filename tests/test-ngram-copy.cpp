@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <vector>
 
 static int n_failed = 0;
 
@@ -319,19 +320,19 @@ static void test_continuation() {
         append(start, key);
         append(start, range(1000 + 100 * i, 10));
     }
-    append(start, slice(source, 7, 8));
+    append(start, slice(source, 10, 8));
 
     session s;
     s.start(start);
     llama_tokens draft = s.draft();
-    CHECK(draft == slice(source, 15, 15));
+    CHECK(draft == slice(source, 18, 15));
     if (draft.size() != 15) {
         return;
     }
-    // the last four accepted tokens are the key, which the six newer places have too
-    s.verify(draft, 15, source[30]);
+    // the copy and the target's own token after it end on the key, which six newer places have too
+    s.verify(draft, 15, source[33]);
     draft = s.draft();
-    CHECK(draft.size() == 31 && draft[0] == source[31]);
+    CHECK(draft.size() == 31 && draft[0] == source[34]);
 }
 
 static void test_match_at_the_end() {
@@ -383,24 +384,30 @@ static void test_cost() {
 // through common_speculative, as the server drives it
 //
 
-static llama_tokens spec_draft(common_speculative * spec,
-                               const llama_tokens & prompt,
-                               llama_token          sampled,
-                               int32_t              n_room) {
-    llama_tokens result;
-    common_speculative_get_draft_params(spec, 0) = {
-        /* .drafting = */ true,
-        /* .n_max    = */ n_room,
-        /* .pos0     = */ (llama_pos) prompt.size(),
-        /* .id_last  = */ sampled,
-        /* .prompt   = */ &prompt,
-        /* .result   = */ &result,
-        /* .result_q = */ nullptr,
-        /* .temp     = */ 0.0f,
-        /* .seed     = */ 0,
-    };
+// one round for every sequence at once, the way the server drafts
+static std::vector<llama_tokens> spec_draft_all(common_speculative *                 spec,
+                                                const std::vector<const session *> & seqs,
+                                                int32_t                              n_room) {
+    std::vector<llama_tokens> results(seqs.size());
+    for (size_t i = 0; i < seqs.size(); i++) {
+        common_speculative_get_draft_params(spec, (llama_seq_id) i) = {
+            /* .drafting = */ true,
+            /* .n_max    = */ n_room,
+            /* .pos0     = */ (llama_pos) seqs[i]->prompt.size(),
+            /* .id_last  = */ seqs[i]->sampled,
+            /* .prompt   = */ &seqs[i]->prompt,
+            /* .result   = */ &results[i],
+            /* .result_q = */ nullptr,
+            /* .temp     = */ 0.0f,
+            /* .seed     = */ 0,
+        };
+    }
     common_speculative_draft(spec);
-    return result;
+    return results;
+}
+
+static llama_tokens spec_draft(common_speculative * spec, const session & s, int32_t n_room = 1000) {
+    return spec_draft_all(spec, { &s }, n_room)[0];
 }
 
 // what the combination does with the n-gram types that were there before the copy lookup
@@ -428,7 +435,10 @@ static void test_combine_priority() {
             return llama_tokens();
         }
         common_speculative_begin(spec.get(), 0, prompt);
-        const llama_tokens draft = spec_draft(spec.get(), prompt, sampled, 1000);
+        session s;
+        s.prompt                 = prompt;
+        s.sampled                = sampled;
+        const llama_tokens draft = spec_draft(spec.get(), s);
         common_speculative_accept(spec.get(), 0, (uint16_t) draft.size());
         return draft;
     };
@@ -466,9 +476,13 @@ static void test_combine_copy() {
     session s = quoting(8);
     common_speculative_begin(spec.get(), 0, s.prompt);
 
+    // no room is no draft, -1 is no limit of the caller's
+    CHECK(spec_draft(spec.get(), s, 0).empty());
+    CHECK(spec_draft(spec.get(), s, -1) == slice(file, 18, 15));
+
     int pos = 18;
     for (const int n : { 15, 31, 40 }) {
-        const llama_tokens draft = spec_draft(spec.get(), s.prompt, s.sampled, 1000);
+        const llama_tokens draft = spec_draft(spec.get(), s);
         CHECK(draft == slice(file, pos, n));
         if ((int) draft.size() != n) {
             return;
@@ -481,6 +495,108 @@ static void test_combine_copy() {
         pos += 1;
     }
     common_speculative_print_stats(spec.get());
+}
+
+// ngram-simple ahead of the copy lookup: the rounds it takes must leave the copy's state alone
+static void test_combine_beside() {
+    common_params_speculative params;
+    params.types               = { COMMON_SPECULATIVE_TYPE_NGRAM_COPY, COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE };
+    params.ngram_simple.size_n = 12;  // longer than the quotes the copy lookup starts from
+    params.ngram_simple.size_m = 16;
+
+    // a session in which the model has quoted 8 tokens of the file, and the copy lookup has drafted
+    const auto start = [&](common_speculative_ptr & spec, session & s) {
+        common_params_speculative copy = params;
+        spec.reset(common_speculative_init(copy, 1));
+        s = quoting(8);
+        common_speculative_begin(spec.get(), 0, s.prompt);
+        const llama_tokens draft = spec_draft(spec.get(), s);
+        CHECK(draft == slice(file, 18, 15));
+        return draft;
+    };
+    // a round that ngram-simple drafts, with its verdict
+    const auto other_round = [&](common_speculative_ptr & spec, session & s, int n_accepted) {
+        s.say(slice(file, 200, 12));
+        const llama_tokens draft = spec_draft(spec.get(), s);
+        CHECK(draft == slice(file, 212, 16));
+        common_speculative_accept(spec.get(), 0, (uint16_t) n_accepted);
+    };
+
+    common_speculative_ptr spec;
+    session                s;
+
+    // the streak goes on: 4 tokens are still enough, and the length has grown
+    llama_tokens draft = start(spec, s);
+    common_speculative_accept(spec.get(), 0, (uint16_t) draft.size());
+    s.verify(draft, (int) draft.size(), 1);
+    other_round(spec, s, 0);
+    s.say(slice(file, 300, 4));
+    CHECK(spec_draft(spec.get(), s) == slice(file, 304, 31));
+
+    // the pause is neither ended nor used up
+    draft = start(spec, s);
+    common_speculative_accept(spec.get(), 0, 0);
+    s.verify(draft, 0, 1);
+    other_round(spec, s, 16);
+    for (int i = 0; i < 2; i++) {
+        s.say(slice(file, 300, 8));
+        CHECK(spec_draft(spec.get(), s).empty());
+    }
+    s.say(slice(file, 400, 8));
+    CHECK(spec_draft(spec.get(), s) == slice(file, 408, 15));
+
+    // a copy that got no verdict is not judged by another type's
+    start(spec, s);
+    other_round(spec, s, 0);
+    s.say(slice(file, 300, 8));
+    CHECK(spec_draft(spec.get(), s) == slice(file, 308, 15));
+}
+
+static void test_combine_two_sequences() {
+    common_params_speculative params;
+    params.types = { COMMON_SPECULATIVE_TYPE_NGRAM_COPY };
+
+    common_speculative_ptr spec(common_speculative_init(params, 2));
+    CHECK(spec != nullptr);
+    if (spec == nullptr) {
+        return;
+    }
+
+    session      s0 = quoting(8);
+    session      s1;
+    llama_tokens start = file;
+    append(start, { 1, 2, 3 });
+    append(start, slice(file, 100, 8));
+    s1.start(start);
+
+    common_speculative_begin(spec.get(), 0, s0.prompt);
+    common_speculative_begin(spec.get(), 1, s1.prompt);
+
+    std::vector<llama_tokens> drafts = spec_draft_all(spec.get(), { &s0, &s1 }, 1000);
+    CHECK(drafts[0] == slice(file, 18, 15));
+    CHECK(drafts[1] == slice(file, 108, 15));
+
+    // the first is taken in full, the second not at all
+    common_speculative_accept(spec.get(), 0, (uint16_t) drafts[0].size());
+    common_speculative_accept(spec.get(), 1, 0);
+    s0.verify(drafts[0], (int) drafts[0].size(), file[33]);
+    s1.verify(drafts[1], 0, 1);
+    s1.say(slice(file, 200, 8));
+
+    drafts = spec_draft_all(spec.get(), { &s0, &s1 }, 1000);
+    CHECK(drafts[0] == slice(file, 34, 31));
+    CHECK(drafts[1].empty());
+}
+
+static void test_fit() {
+    CHECK(common_ngram_copy_fit(63, 512, 1) == 63);
+    CHECK(common_ngram_copy_fit(63, 512, 4) == 63);
+    CHECK(common_ngram_copy_fit(200, 512, 4) == 127);
+    CHECK(common_ngram_copy_fit(63, 64, 1) == 63);
+    CHECK(common_ngram_copy_fit(63, 32, 1) == 31);
+    CHECK(common_ngram_copy_fit(63, 32, 4) == 7);
+    CHECK(common_ngram_copy_fit(63, 4, 4) == 0);
+    CHECK(common_ngram_copy_fit(63, 2, 4) == 0);
 }
 
 int main() {
@@ -500,6 +616,9 @@ int main() {
     test_cost();
     test_combine_priority();
     test_combine_copy();
+    test_combine_beside();
+    test_combine_two_sequences();
+    test_fit();
 
     if (n_failed > 0) {
         fprintf(stderr, "%d checks failed\n", n_failed);

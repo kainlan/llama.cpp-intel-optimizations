@@ -3,8 +3,9 @@
 // common/ngram-copy.h: copy lookup drafting (--spec-type ngram-copy)
 //
 // When a model edits a file or quotes its prompt, long runs of the output repeat tokens that are
-// already there. This drafter finds the longest earlier match of the last tokens and offers what
-// followed it, for the target to check in one pass. Where it has nothing to offer, the next
+// already there. This drafter looks at the newest places where the last few tokens occurred, and at
+// where its last copy would go on, takes the one with the longest match behind it and offers what
+// followed there, for the target to check in one pass. Where it has nothing to offer, the next
 // implementation in the list drafts the round, usually a draft model.
 //
 // The state is one per sequence. Nothing here needs a model or a context.
@@ -24,6 +25,10 @@ struct common_ngram_copy_config {
     int32_t n_accept_min = 5;   // a partly accepted copy with fewer tokens than this starts a cooldown
     int32_t n_cooldown   = 2;   // rounds without a copy after a bad one
 };
+
+// the longest copy, up to n_max, that one target micro-batch holds together with the token before it,
+// for each of n_seq sequences that draft at once
+int32_t common_ngram_copy_fit(int32_t n_max, uint32_t n_ubatch, uint32_t n_seq);
 
 struct common_ngram_copy {
     // length of the indexed n-gram, and the match needed within a streak
