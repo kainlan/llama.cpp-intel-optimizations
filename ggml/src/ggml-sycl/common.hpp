@@ -7356,7 +7356,8 @@ struct ggml_backend_sycl_context {
     std::atomic<bool> graph_phase_is_decode{ false };
 
     // llama's mark for the graphs of a check batch (ggml_backend_sycl_set_check_batch): 2 to 4 rows of one sequence
-    // that take the decode route (graph-phase.hpp). A one-token draft step of an MTP context carries it too. Read on the thread that computes the graph.
+    // that take the decode route (graph-phase.hpp). An MTP draft context's calls of 1 to 4 tokens carry it too. Read on
+    // the thread that computes the graph.
     std::atomic<bool> check_batch{ false };
 
     // Set per graph_compute call under graph_mutex, before the graph-entry walks: this split may go into a command

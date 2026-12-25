@@ -34,9 +34,10 @@
 // sequence that asks for every token's output, which speculative decoding sends to check a draft
 // (src/llama-check-batch.h holds the rule). Such a graph is classified as decode at any row count, so its splits are
 // keyed as decode splits and its routed matmuls try the decode routes. The mark comes from the caller: a row count
-// alone cannot tell a check batch from the last rows of a prompt, which stay on the prompt path. A one-token step of an
-// MTP draft context carries the mark too: its first matmul can have several rows for the one token (qwen4exp projects a
-// row per hyper-connection stream), which rule 1 would read as a prompt.
+// alone cannot tell a check batch from the last rows of a prompt, which stay on the prompt path. The calls of
+// an MTP draft context that carry 1 to 4 tokens have the mark too, a draft step and the catch-up on a checked batch: the
+// first matmul can have several rows per token (qwen4exp projects a row per hyper-connection stream), which rule 1 would
+// read as a prompt.
 //
 // SYCL-free on purpose so tests/test-sycl-graph-phase.cpp can run it on
 // synthetic ggml graphs without a device.

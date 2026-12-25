@@ -20,9 +20,12 @@ inline bool llama_is_check_batch(uint32_t n_tokens_batch,
            n_outputs_batch == n_tokens_batch && n_tokens_ubatch >= 2 && n_seqs_ubatch == 1;
 }
 
-// Whether a ubatch is a draft step: a call of one token in an MTP draft context. An MTP graph may work on several rows
-// per token (qwen4exp projects one row per hyper-connection stream), so a backend that counts the rows of the first
-// matmul would read the step as a prompt. llama gives it the check batch's mark, which says decode at any row count.
-inline bool llama_is_draft_step(bool mtp_context, uint32_t n_tokens_batch) {
-    return mtp_context && n_tokens_batch == 1;
+// Whether a ubatch belongs to the drafting itself: a call of an MTP draft context that carries one token, or 2 to 4
+// tokens of one sequence. The first is a draft step. The second is the catch-up on the batch the target just checked; it
+// asks for no output, so its rows look like the end of a prompt. A draft context has no prompt path worth keeping for a
+// few tokens: a prompt that short is marked too. An MTP graph may work on several rows per token (qwen4exp projects one
+// row per hyper-connection stream), so a backend that counts the rows of the first matmul would read even one token as a
+// prompt. llama gives these calls the check batch's mark, which says decode at any row count.
+inline bool llama_is_draft_call(bool mtp_context, uint32_t n_tokens_batch, uint32_t n_seqs_ubatch) {
+    return mtp_context && (n_tokens_batch == 1 || (n_tokens_batch >= 2 && n_tokens_batch <= 4 && n_seqs_ubatch == 1));
 }

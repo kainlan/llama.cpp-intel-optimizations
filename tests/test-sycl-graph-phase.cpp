@@ -252,14 +252,19 @@ int test_check_batch_rule() {
     return 0;
 }
 
-// The first split of a qwen4exp draft step projects 4 rows for its one token.
-int test_draft_step_rule() {
+// The first split of a qwen4exp draft call projects 4 rows per token.
+int test_draft_call_rule() {
     graph_fixture g;
     g.add_dense(4);
     CHECK(!g.is_decode(true, false), "4 rows of one draft token read as a prompt without the mark");
-    CHECK(g.is_decode(true, llama_is_draft_step(true, 1)), "a one-token draft step is decode");
-    CHECK(!llama_is_draft_step(true, 4), "a draft context catching up on several tokens is not a draft step");
-    CHECK(!llama_is_draft_step(false, 1), "a target context's token is classified by its graph");
+    CHECK(g.is_decode(true, llama_is_draft_call(true, 1, 1)), "a one-token draft step is decode");
+    for (uint32_t n = 2; n <= 4; n++) {
+        CHECK(llama_is_draft_call(true, n, 1), "a draft context's catch-up on a checked batch is decode");
+        CHECK(!llama_is_draft_call(false, n, 1), "a target's few tokens are not a draft call");
+    }
+    CHECK(!llama_is_draft_call(true, 5, 1), "five tokens in a draft context are a prompt");
+    CHECK(!llama_is_draft_call(true, 4, 2), "several sequences of several tokens are not marked");
+    CHECK(!llama_is_draft_call(false, 1, 1), "a target context's token is classified by its graph");
     return 0;
 }
 
@@ -276,7 +281,7 @@ int main() {
     rc |= test_marked_check_batch_is_decode();
     rc |= test_signature_separates_row_counts();
     rc |= test_check_batch_rule();
-    rc |= test_draft_step_rule();
+    rc |= test_draft_call_rule();
     if (rc == 0) {
         std::printf("test-sycl-graph-phase: all checks passed\n");
     }
