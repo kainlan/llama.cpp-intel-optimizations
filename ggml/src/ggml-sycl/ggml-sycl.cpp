@@ -179,6 +179,7 @@
 #include "ggml-sycl/tenant-claim-scope.hpp"
 #include "ggml-sycl/tlsf-allocator.hpp"
 #include "ggml-sycl/top-k-mask.hpp"
+#include "ggml-sycl/top-k-rows.hpp"
 #include "ggml-sycl/topk.hpp"
 #include "model-lifecycle.hpp"
 #include "sycl-kernel-profiler.hpp"
@@ -583,7 +584,7 @@ static bool ggml_sycl_graph_diag_enabled() {
 // Owner ruling (round 9, decode replay now proven correct -- see task
 // comment log, dyi3 c-z3di): default UNSET is now AUTO, the observation-
 // gated mode (engage only for FA nodes this dispatcher has observed
-// reaching the graph-replay-safe ESIMD partitioned decode kernel, see
+// reaching a graph-replay-safe decode kernel, see
 // fa_decode_kernel_observation in common.hpp) -- also reachable via the
 // literal string "auto" as an explicit spelling of the default. "1" (or
 // any nonzero integer) force-engages the graph regardless of the
@@ -110873,6 +110874,9 @@ static bool ggml_sycl_compute_forward_impl(ggml_backend_sycl_context & ctx, stru
         case GGML_OP_TOP_K_MASK:
             ggml_sycl_op_top_k_mask(ctx, safe_dst);
             break;
+        case GGML_OP_CUSTOM:
+            ggml_sycl_op_top_k_rows(ctx, safe_dst);  // asserts the predicate supports_op asks
+            break;
         case GGML_OP_DUP:
             ggml_sycl_dup(ctx, dst);
             break;
@@ -138790,7 +138794,8 @@ normal_dispatch:
         // comment c-wbw9) and D512_TILE (gemma4's D=512 global-attention
         // layers, verified individually in llama.cpp-86a7 -- same
         // graph-safe launch idiom as ESIMD_PARTITIONED, oneDNN structurally
-        // excluded from decode entirely). Any other observed kernel (oneDNN
+        // excluded from decode entirely) and QSA_ROWS (the row-list kernel,
+        // llama.cpp-i7kf). Any other observed kernel (oneDNN
         // SDPA outside decode's reach, VEC safe-decode, XMX, ...) keeps the
         // exclusion, same as before this task, unless explicitly forced
         // with GGML_SYCL_FLASH_ATTN_GRAPH_ALLOW=1.
@@ -138813,13 +138818,14 @@ normal_dispatch:
                 GGML_LOG_INFO(
                     "[SYCL-GRAPH] Decode graph contains FLASH_ATTN_EXT; keeping attention nodes out of SYCL command "
                     "graphs (mode=%s observed_all_verified_safe=%d coverage_ok=%d esimd_partitioned=%llu "
-                    "d512_tile=%llu other=%llu%s). Verified replay-safe only for the ESIMD-partitioned and "
-                    "D512-tile decode kernels; set GGML_SYCL_FLASH_ATTN_GRAPH_ALLOW=1 to force other shapes for "
-                    "controlled diagnostics, or =0 to force this off.\n",
+                    "d512_tile=%llu qsa_rows=%llu other=%llu%s). Verified replay-safe only for the ESIMD-partitioned, "
+                    "D512-tile and row-list decode kernels; set GGML_SYCL_FLASH_ATTN_GRAPH_ALLOW=1 to force other "
+                    "shapes for controlled diagnostics, or =0 to force this off.\n",
                     allow_mode == ggml_sycl_fa_graph_allow_mode::FORCE_OFF ? "force-off" : "auto",
                     (int) observed_all_verified_safe, (int) coverage_ok,
                     (unsigned long long) sycl_ctx->fa_decode_kernel_obs.esimd_partitioned_count,
                     (unsigned long long) sycl_ctx->fa_decode_kernel_obs.d512_tile_count,
+                    (unsigned long long) sycl_ctx->fa_decode_kernel_obs.qsa_rows_count,
                     (unsigned long long) sycl_ctx->fa_decode_kernel_obs.other_kernel_count,
                     sycl_ctx->fa_decode_kernel_obs.other_kernel_count > 0 ?
                         " -- the 'other' family is what is blocking engagement here" :
@@ -138836,10 +138842,11 @@ normal_dispatch:
             if (!logged_auto.exchange(true, std::memory_order_acq_rel)) {
                 GGML_LOG_INFO(
                     "[SYCL-GRAPH] Decode graph contains FLASH_ATTN_EXT; engaging SYCL command graph replay "
-                    "(GGML_SYCL_FLASH_ATTN_GRAPH_ALLOW=auto observed esimd_partitioned=%llu d512_tile=%llu, no "
-                    "other kernel seen)\n",
+                    "(GGML_SYCL_FLASH_ATTN_GRAPH_ALLOW=auto observed esimd_partitioned=%llu d512_tile=%llu "
+                    "qsa_rows=%llu, no other kernel seen)\n",
                     (unsigned long long) sycl_ctx->fa_decode_kernel_obs.esimd_partitioned_count,
-                    (unsigned long long) sycl_ctx->fa_decode_kernel_obs.d512_tile_count);
+                    (unsigned long long) sycl_ctx->fa_decode_kernel_obs.d512_tile_count,
+                    (unsigned long long) sycl_ctx->fa_decode_kernel_obs.qsa_rows_count);
             }
         }
     }
@@ -142286,6 +142293,9 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
             return ggml_sycl_lightning_indexer_supported(op);
         case GGML_OP_TOP_K_MASK:
             return ggml_sycl_top_k_mask_supported(op);
+        case GGML_OP_CUSTOM:
+            // "ggml_internal_top_k_rows" is the only custom op with a kernel
+            return ggml_sycl_top_k_rows_supported(op);
         case GGML_OP_SSM_CONV:
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_SSM_SCAN:

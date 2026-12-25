@@ -21,6 +21,8 @@
 
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 // The device copy of a graph input that the graph pre-stage made this token, or nullptr. A kernel being recorded reads
 // that copy instead of the input's host bytes: raw host staging cannot be recorded, and running the segment directly
@@ -99,6 +101,27 @@ static inline void * ggml_sycl_graph_input_recordable_ptr(ggml_backend_sycl_cont
                                                  "graph-recordable");
     }
     return ptr;
+}
+
+// The pointer an op's kernel reads its operand `src` through, or nullptr for an absent optional operand: the
+// recordable pointer over the ggml_nbytes(src) the pre-stage copied from the tensor's own data, which is the span the
+// kernel addresses. A staged copy's handle joins `owners`, the op's terminal owners.
+template <typename T>
+static inline T * ggml_sycl_graph_input_src_ptr(ggml_backend_sycl_context &          ctx,
+                                                ggml_sycl::sycl_tensor               src,
+                                                std::vector<ggml_sycl::mem_handle> & owners,
+                                                const char *                         op_name) {
+    const ggml_tensor * t = src.raw();
+    if (t == nullptr) {
+        return nullptr;
+    }
+    ggml_sycl::mem_handle staged;
+    void * ptr = ggml_sycl_graph_input_recordable_ptr(ctx, t, ggml_nbytes(t), ctx.device, staged, op_name);
+    if (staged.valid()) {
+        owners.push_back(std::move(staged));
+    }
+    GGML_ASSERT(ptr != nullptr && "graph input source data not resolved");
+    return static_cast<T *>(ptr);
 }
 
 #endif  // GGML_SYCL_GRAPH_INPUT_STAGED_HPP

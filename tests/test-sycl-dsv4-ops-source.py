@@ -304,30 +304,31 @@ def evaluate(backend, hc, hc_header, hc_kernels, hc_predicates, lid, lid_header,
         tkm_arm is not None and "placement_declines" not in tkm_arm
 
     # --- the top-k mask reads its sources through the shared staged-input lookup ------------------------------------
-    helper = function_body(tkm, r"\bstatic\s+T\s*\*\s*top_k_mask_src_ptr\s*\([^)]*\)\s*\{")
-    results["anchor: top_k_mask_src_ptr exists"] = helper is not None
+    helper = function_body(
+        staged, r"\bstatic\s+inline\s+T\s*\*\s*ggml_sycl_graph_input_src_ptr\s*\([^)]*\)\s*\{")
+    results["anchor: ggml_sycl_graph_input_src_ptr exists"] = helper is not None
     helper = helper or ""
-    results["top_k_mask_src_ptr returns null for an absent operand"] = \
+    results["the source lookup returns null for an absent operand"] = \
         re.search(r"if\s*\(\s*t\s*==\s*nullptr\s*\)\s*\{\s*return\s+nullptr\s*;", helper) is not None
     # the span the pre-stage copied from the tensor's own data is the span the kernel addresses
-    results["top_k_mask_src_ptr asks the shared recordable lookup for the span the pre-stage copied"] = \
+    results["the source lookup asks the shared recordable lookup for the span the pre-stage copied"] = \
         re.search(r"ggml_sycl_graph_input_recordable_ptr\s*\(\s*ctx\s*,\s*t\s*,\s*ggml_nbytes\s*\(\s*t\s*\)", helper) \
         is not None
-    results["top_k_mask_src_ptr keeps the staging handle in the op's owners"] = \
+    results["the source lookup keeps the staging handle in the op's owners"] = \
         re.search(r"owners\s*\.\s*push_back\s*\(\s*std::move\s*\(\s*staged\s*\)\s*\)", helper) is not None
     # one lookup for every op, so the top-k mask cannot drift from bin-broadcast or from the pre-stage
     results["top-k-mask.cpp keeps no staging lookup of its own"] = \
         "graph_input_stage_lookup" not in tkm and "ggml_sycl_prestage_is_input" not in tkm
     tkm_exec = function_body(tkm, r"\bvoid\s+ggml_sycl_op_top_k_mask\s*\([^)]*\)\s*\{") or ""
     for i in range(5):
-        results[f"top-k mask src {i} is read through top_k_mask_src_ptr"] = \
-            re.search(r"top_k_mask_src_ptr\s*<[^>]*>\s*\(\s*ctx\s*,\s*dst\.src\(\s*" + str(i) + r"\s*\)\s*,\s*owners\s*\)",
-                      tkm_exec) is not None
+        results[f"top-k mask src {i} is read through the source lookup"] = \
+            re.search(r"ggml_sycl_graph_input_src_ptr\s*<[^>]*>\s*\(\s*ctx\s*,\s*dst\.src\(\s*" + str(i) +
+                      r"\s*\)\s*,\s*owners\s*,", tkm_exec) is not None
     results["no top-k mask source is resolved around the helper"] = \
         re.search(r"src\s*\(\s*\d\s*\)\s*\.\s*resolve", tkm_exec) is None and "->data" not in tkm
     # a source that throws must do so before the kernel is in the recording
     launch = tkm_exec.find("top_k_mask_launch(")
-    reads = [m.start() for m in re.finditer(r"top_k_mask_src_ptr\s*<", tkm_exec)]
+    reads = [m.start() for m in re.finditer(r"ggml_sycl_graph_input_src_ptr\s*<", tkm_exec)]
     results["every top-k mask source is resolved before the kernel is submitted"] = \
         launch >= 0 and len(reads) == 5 and max(reads) < launch
     # the staging handles live as long as the kernel can read them: the recording's lifetime, or the kernel's event
@@ -531,27 +532,32 @@ if args.self_test:
         ("a direct run refused a host source", "outside a recording the recordable lookup resolves as every op does",
          with_(staged=mutate(sources["staged"], "if (!ggml_sycl_graph_recording_this_thread()) {\n        return "
                              "ggml_sycl_resolve_tensor_ptr(tensor, device);\n    }", ""))),
-        ("top-k mask bypasses the shared lookup", "top_k_mask_src_ptr asks the shared recordable lookup for the span the pre-stage copied",
-         with_(tkm=mutate(sources["tkm"], "ggml_sycl_graph_input_recordable_ptr(ctx, t, ggml_nbytes(t), ctx.device, staged, \"top-k mask\")",
-                          "src.resolve_ptr()"))),
+        ("the source lookup bypasses the shared one",
+         "the source lookup asks the shared recordable lookup for the span the pre-stage copied",
+         with_(staged=mutate(sources["staged"],
+                             "ggml_sycl_graph_input_recordable_ptr(ctx, t, ggml_nbytes(t), ctx.device, staged, op_name)",
+                             "src.resolve_ptr()"))),
         ("top-k mask grows a lookup of its own", "top-k-mask.cpp keeps no staging lookup of its own",
          with_(tkm=sources["tkm"] + "\nstatic void * f(ggml_backend_sycl_context & ctx, const ggml_tensor * t) {"
                                     " void * p = nullptr; ctx.graph_input_stage_lookup(t, 4, 0, nullptr, &p); return p; }\n")),
-        ("top-k mask drops the staging handle", "top_k_mask_src_ptr keeps the staging handle in the op's owners",
-         with_(tkm=mutate(sources["tkm"], "owners.push_back(std::move(staged));", "(void) staged;"))),
-        ("top-k mask resolves an absent operand", "top_k_mask_src_ptr returns null for an absent operand",
-         with_(tkm=mutate(sources["tkm"], "if (t == nullptr) {\n        return nullptr;\n    }", ""))),
-        ("top-k mask blocks resolved directly", "top-k mask src 3 is read through top_k_mask_src_ptr",
-         with_(tkm=mutate(sources["tkm"], "top_k_mask_src_ptr<const int32_t>(ctx, dst.src(3), owners)",
+        ("the source lookup drops the staging handle", "the source lookup keeps the staging handle in the op's owners",
+         with_(staged=mutate(sources["staged"], "owners.push_back(std::move(staged));", "(void) staged;"))),
+        ("the source lookup resolves an absent operand", "the source lookup returns null for an absent operand",
+         with_(staged=mutate(sources["staged"], "if (t == nullptr) {\n        return nullptr;\n    }", ""))),
+        ("top-k mask blocks resolved directly", "top-k mask src 3 is read through the source lookup",
+         with_(tkm=mutate(sources["tkm"],
+                          "ggml_sycl_graph_input_src_ptr<const int32_t>(ctx, dst.src(3), owners, \"top-k mask\")",
                           "dst.src(3).resolve_as<const int32_t>()"))),
         ("top-k mask extra resolved directly", "no top-k mask source is resolved around the helper",
-         with_(tkm=mutate(sources["tkm"], "top_k_mask_src_ptr<const int32_t>(ctx, dst.src(4), owners)",
-                          "top_k_mask_src_ptr<const int32_t>(ctx, dst.src(4), owners) ? dst.src(4).resolve_as<const int32_t>() : nullptr"))),
+         with_(tkm=mutate(sources["tkm"],
+                          "ggml_sycl_graph_input_src_ptr<const int32_t>(ctx, dst.src(4), owners, \"top-k mask\")",
+                          "dst.src(4).resolve_as<const int32_t>()"))),
         ("top-k mask reads a source's data", "no top-k mask source is resolved around the helper",
          with_(tkm=sources["tkm"] + "\nstatic const void * f(const ggml_tensor * t) { return t->data; }\n")),
         ("top-k mask resolves a source after the launch", "every top-k mask source is resolved before the kernel is submitted",
          with_(tkm=mutate(sources["tkm"], "    GGML_ASSERT(launched);",
-                          "    GGML_ASSERT(launched);\n    args.extra = top_k_mask_src_ptr<const int32_t>(ctx, dst.src(4), owners);"))),
+                          "    GGML_ASSERT(launched);\n    args.extra = ggml_sycl_graph_input_src_ptr<const int32_t>("
+                          "ctx, dst.src(4), owners, \"top-k mask\");"))),
         ("top-k mask ticket never committed", "the staging handles join a retention ticket committed on the kernel's event",
          with_(tkm=mutate(sources["tkm"], "ticket.commit(done);", ""))),
         ("top-k mask ticket holds no owners", "the staging handles join a retention ticket committed on the kernel's event",

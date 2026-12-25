@@ -6,8 +6,8 @@ without a test catching it.
 
 llama.cpp-86a7: fa_decode_kernel_observation (common.hpp) classifies every
 observed decode-shape (ne01<=1) FLASH_ATTN_EXT dispatch into a named
-kernel_family (ESIMD_PARTITIONED, D512_TILE, or the unverified fallback
-OTHER) and only engages SYCL command-graph replay in AUTO mode when EVERY
+kernel_family (ESIMD_PARTITIONED, D512_TILE, QSA_ROWS, or the unverified
+fallback OTHER) and only engages SYCL command-graph replay in AUTO mode when EVERY
 observation fell into a verified-safe family -- other_kernel_count == 0.
 D512_TILE (gemma4's D=512 global-attention layers, launch_fattn_tile_d512)
 was added to the allowlist in this round after individually establishing
@@ -16,6 +16,9 @@ before (no wait()/malloc at submission, shared graph-input-staging pointer
 resolution, and oneDNN -- the one dispatch-time-only decline in this
 kernel's neighborhood -- structurally cannot reach decode at all, ne01=1
 being below its own MIN_NCOLS floor).
+QSA_ROWS (the row-list kernel of fattn-qsa-rows.cpp) was added on the same
+grounds: one submit with no wait() or malloc, and a replay compares the
+pointers and shapes of the operands, the row list and its mask included.
 
 The two failure modes this guards against are specific and have specific
 fixes elsewhere if they are ever genuinely needed: (1) classify() stops
@@ -107,10 +110,10 @@ def allowlist_violations(source: str) -> list[str]:
     if struct_body is None:
         return [f"{OBSERVATION_STRUCT} is missing"]
 
-    # The named set itself: at minimum the two verified-safe families this
-    # round established, plus the unverified fallback they are checked
-    # against. A named enum, not a bare integer threshold.
-    for member in ("ESIMD_PARTITIONED", "D512_TILE", "OTHER"):
+    # The named set itself: the verified-safe families plus the unverified
+    # fallback they are checked against. A named enum, not a bare integer
+    # threshold.
+    for member in ("ESIMD_PARTITIONED", "D512_TILE", "QSA_ROWS", "OTHER"):
         if member not in struct_body:
             found.append(f"kernel_family is missing the '{member}' enumerator")
 
@@ -118,9 +121,13 @@ def allowlist_violations(source: str) -> list[str]:
     if classify_body is None:
         found.append(f"{CLASSIFY_FN} is missing")
     else:
-        # Both verified-safe families must be reached through an actual
-        # named string comparison, not assumed.
-        for kernel_name, family in (("esimd_f16", "ESIMD_PARTITIONED"), ("d512_tile", "D512_TILE")):
+        # Each verified-safe family must be reached through an actual named
+        # string comparison, not assumed.
+        for kernel_name, family in (
+            ("esimd_f16", "ESIMD_PARTITIONED"),
+            ("d512_tile", "D512_TILE"),
+            ("qsa_rows", "QSA_ROWS"),
+        ):
             guard = re.search(
                 r'if \(std::strcmp\(kernel, "' + re.escape(kernel_name) + r'"\) == 0\) \{\s*'
                 r"return kernel_family::" + family + r";",
@@ -130,7 +137,7 @@ def allowlist_violations(source: str) -> list[str]:
                 found.append(
                     f'classify() no longer guards "{family}" behind an std::strcmp(kernel, "{kernel_name}") '
                     "check -- this is the blanket-relax failure mode: an unconditional or unguarded return "
-                    "here would silently readmit any kernel name, not just the two verified ones"
+                    "here would silently readmit any kernel name, not just the verified ones"
                 )
 
         # The fallback for anything not explicitly matched above must be the
@@ -150,6 +157,11 @@ def allowlist_violations(source: str) -> list[str]:
             "all_verified_safe() no longer requires other_kernel_count == 0 -- this is the open-vs-closed "
             "allowlist failure mode: without it, any number of unverified-kernel observations would still "
             "report the decode graph as safe to auto-engage"
+        )
+    elif "qsa_rows_count" not in safe_body:
+        found.append(
+            "all_verified_safe() does not count qsa_rows_count -- a decode graph whose only attention is the "
+            "row-list kernel would never engage replay"
         )
 
     return found
@@ -182,10 +194,11 @@ def test_mutations_are_witnessed() -> None:
     # longer blocks auto-engagement.
     opened = source.replace(
         "        bool all_verified_safe() const {\n"
-        "            return (esimd_partitioned_count + d512_tile_count) > 0 && other_kernel_count == 0;\n"
+        "            return (esimd_partitioned_count + d512_tile_count + qsa_rows_count) > 0"
+        " && other_kernel_count == 0;\n"
         "        }",
         "        bool all_verified_safe() const {\n"
-        "            return (esimd_partitioned_count + d512_tile_count) > 0;\n"
+        "            return (esimd_partitioned_count + d512_tile_count + qsa_rows_count) > 0;\n"
         "        }",
         1,
     )
