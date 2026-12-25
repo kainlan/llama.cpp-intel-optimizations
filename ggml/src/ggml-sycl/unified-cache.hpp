@@ -3398,7 +3398,15 @@ bool     unified_cache_planned_dense_scratch_bytes_at(int device_id, uint32_t n_
 bool     unified_cache_set_planned_compute_term(int                  device_id,
                                                 lifecycle::SlotToken owner,
                                                 size_t               bytes,
-                                                uint32_t             contexts = 1);
+                                                uint32_t             contexts    = 1,
+                                                size_t               nextn_bytes = 0);
+// llama.cpp-9gah: the device next-n rows of a load that announces an MTP head, at the zone's block grain, merged over
+// the owners like the compute term. The target context draws them after both compute buffers, so the zone is sized for
+// them and, while no such buffer exists, unified_cache_note_runtime_request() adds them to the hold it answers. 0 with
+// none. The held figure is the planned one until a buffer is noted allocated, and again once each is noted freed.
+size_t   unified_cache_get_planned_nextn_dev_bytes(int device_id);
+size_t   unified_cache_get_planned_nextn_dev_held_bytes(int device_id);
+void     unified_cache_note_planned_nextn_dev(int device_id, bool allocated);
 size_t   unified_cache_get_planned_compute_term_bytes(int device_id);
 uint32_t unified_cache_get_planned_dense_scratch_contexts(int device_id);
 // The micro-batch the planned compute term was measured at on the device, for the hold-spill fit to credit the term
@@ -9035,6 +9043,9 @@ struct alloc_constraints {
     // request class (it was the caller's own fallback, reached only when the allocator refused outright). Set by
     // the buffer allocator alone; every other request class keeps the pre-existing spill path.
     bool         spill_to_kv_zone_before_raw = false;
+    // llama.cpp-9gah: the planned bytes this request draws from the planned hold (the next-n rows' share). The hold
+    // does not keep the request out of the room planned for it. 0 for every other request.
+    size_t       draws_planned_hold_bytes    = 0;
 };
 
 // Construction-site label. Each type a site builds and hands to an allocator

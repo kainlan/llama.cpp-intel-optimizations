@@ -518,16 +518,6 @@ bool zone_mmq_src1_scratch_bytes(size_t bytes_per_token, uint32_t n_ubatch, size
     return true;
 }
 
-// `bytes` as the SCRATCH zone's allocator places them, into *out: rounded up to its block grain. False, with *out
-// untouched, for a size within one grain of SIZE_MAX, which tlsf_allocator::round_request refuses too.
-static bool zone_scratch_block_bytes(size_t bytes, size_t * out) {
-    if (bytes > SIZE_MAX - k_zone_arena_alignment) {
-        return false;
-    }
-    *out = (bytes + k_zone_arena_alignment - 1) & ~(k_zone_arena_alignment - 1);
-    return true;
-}
-
 bool zone_moe_mmvq_op_bytes(const zone_moe_mmvq_operand & op, int64_t n_tokens, int64_t n_expert_used, size_t * out) {
     if (!out) {
         return false;
@@ -557,7 +547,7 @@ bool zone_moe_mmvq_op_bytes(const zone_moe_mmvq_operand & op, int64_t n_tokens, 
     size_t     total = 0;
     const auto place = [&](size_t bytes) {
         size_t placed = 0;
-        if (!zone_scratch_block_bytes(bytes, &placed) || placed > SIZE_MAX - total) {
+        if (!zone_block_bytes(bytes, &placed) || placed > SIZE_MAX - total) {
             return false;
         }
         total += placed;
@@ -1119,7 +1109,7 @@ bool zone_runtime_requirement(const zone_runtime_terms & terms, size_t * out) {
     }
     const size_t contexts      = terms.contexts > 1 ? terms.contexts : 1;
     const size_t per_context[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16 };
-    const size_t added[]       = { terms.compute, terms.state, terms.moe_mmid_device_pool };
+    const size_t added[]       = { terms.compute, terms.state, terms.moe_mmid_device_pool, terms.nextn_dev };
     size_t       total         = terms.base;
     for (const size_t term : per_context) {
         if (term > (SIZE_MAX - total) / contexts) {

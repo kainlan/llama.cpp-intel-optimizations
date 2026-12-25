@@ -527,6 +527,17 @@ static void test(const char * executable) {
         assert(common_context_params_to_llama(rs_params).n_rs_seq == 3);
     }
 
+    // The batch and the sequences reach the load as the context will have them, the batch within a named context
+    {
+        common_params batch_params;
+        batch_params.n_batch    = 4096;
+        batch_params.n_parallel = 4;
+        assert(common_model_params_to_llama(batch_params).n_batch_hint == 4096);
+        assert(common_model_params_to_llama(batch_params).n_seq_max_hint == 4);
+        batch_params.n_ctx = 1024;
+        assert(common_model_params_to_llama(batch_params).n_batch_hint == 1024);
+    }
+
 #ifndef _WIN32
     // --help and --version stay metadata-only with -c given: they exit inside the parse, so nothing after it (the
     // model parameters, the load) runs. Exec a fresh parser: fork alone inherits the logger's

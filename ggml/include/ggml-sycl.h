@@ -782,6 +782,12 @@ GGML_BACKEND_API void ggml_backend_sycl_planned_hold_epoch_refresh(ggml_backend_
 // thread-local depth.
 GGML_BACKEND_API void ggml_backend_sycl_compute_alloc_scope(bool enter);
 
+// llama.cpp-9gah: brackets the allocation of the device next-n rows (h_nextn_dev, the target context of a load that
+// announces an MTP head). A load reserves RUNTIME room for them (ggml_backend_sycl_load_reserve_compute_term's
+// nextn_bytes) and the backend keeps it from other requests; the buffer allocated inside this scope takes that room.
+// Scopes nest; a close with none open is ignored. Changes only a thread-local depth.
+GGML_BACKEND_API void ggml_backend_sycl_planned_nextn_alloc_scope(bool enter);
+
 // llama.cpp-nphx: whether the SYCL auto micro-batch selection trial
 // (llama_context::sycl_select_auto_ubatch(), llama.cpp-xojq Task 4b) is
 // enabled -- GGML_SYCL_AUTO_UBATCH, default ON.
@@ -2004,7 +2010,8 @@ GGML_BACKEND_API bool ggml_backend_sycl_load_record_compute_term(struct ggml_syc
 // the backend sizes a planned RUNTIME term from them at its allocator's grain, with no headroom, so the weight pack
 // leaves room for the scheduler's compute buffer.  n_contexts is how many contexts those peaks cover on the device
 // (one, or two with the draft of an MTP head): each draws its own dense scratch from RUNTIME, so the plan holds that
-// many shares of it.  It never touches the ledger the record writes.  False, reserving
+// many shares of it.  nextn_bytes is the h_nextn device buffer of an MTP head on that device (0 for none), planned as
+// its own term and held until the buffer is allocated.  It never touches the ledger the record writes.  False, reserving
 // nothing, when txn is not the open load transaction, when n_ctx is 0, when device is out of range or has no VRAM
 // arena, when chunk_bytes is null with n_chunks > 0 or the sum overflows, or while the backend admits no mutation;
 // the load then goes on with its compute buffer unplanned.
@@ -2014,7 +2021,8 @@ GGML_BACKEND_API bool ggml_backend_sycl_load_reserve_compute_term(struct ggml_sy
                                                                   const uint64_t *          chunk_bytes,
                                                                   uint32_t                  n_chunks,
                                                                   uint32_t                  n_ctx,
-                                                                  uint32_t                  n_contexts);
+                                                                  uint32_t                  n_contexts,
+                                                                  uint64_t                  nextn_bytes);
 
 // The reservation's units (llama.cpp-p6i0): the bytes ggml_backend_sycl_load_reserve_compute_term would size from
 // chunk_bytes[0..n_chunks), written to *out, with no state read or written.  The loader's admitted check sizes the

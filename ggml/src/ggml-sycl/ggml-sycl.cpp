@@ -20357,6 +20357,15 @@ void ggml_backend_sycl_compute_alloc_scope(bool enter) {
     }
 }
 
+// The device next-n rows' scope (ggml-sycl.h).
+void ggml_backend_sycl_planned_nextn_alloc_scope(bool enter) {
+    if (enter) {
+        ggml_sycl::planned_nextn_alloc_scope_enter();
+    } else {
+        ggml_sycl::planned_nextn_alloc_scope_leave();
+    }
+}
+
 // The auto-ubatch trial's per-rung check (see ggml_sycl_check_hold_spill_realized): true when this backend's
 // context fits the one hold-spill function at `n_ubatch` with the rung's compute buffers in place. The trial calls
 // it after the rung's sched_reserve() returned. A refusal is logged by name (at INFO: the loss is recoverable, the
@@ -21007,9 +21016,11 @@ struct ggml_sycl_runtime_pending_terms {
     size_t state_term_bytes    = 0;  // the load's planned state term
     size_t host_scatter_bytes  = 0;  // the planned host-expert scatter scratch this context does not hold yet
     size_t mmid_pools_bytes    = 0;  // the next plan's MMID workspace pools on the device
+    size_t nextn_dev_bytes     = 0;  // the planned device next-n rows that no buffer holds yet
 
     size_t sum() const {
-        return dense_scratch_bytes + compute_term_bytes + state_term_bytes + host_scatter_bytes + mmid_pools_bytes;
+        return dense_scratch_bytes + compute_term_bytes + state_term_bytes + host_scatter_bytes + mmid_pools_bytes +
+               nextn_dev_bytes;
     }
 };
 
@@ -21133,24 +21144,26 @@ static void ggml_sycl_log_ring_refusal_runtime_terms(int device, const ggml_sycl
     GGML_LOG_WARN(
         "[SYCL-PLAN] %sRUNTIME zone terms (bytes): device=%d n_ubatch=%u; admission: zone=%zu used=%zu available=%zu "
         "pending=%zu (dense_scratch=%zu compute=%zu state=%zu host_scatter_unheld=%zu mmid_pools=%zu "
-        "unattributed=%zu; txn_inputs=%d) net=%zu ring_request=%zu (weights=%zu activation=%zu output=%zu per slot, "
+        "nextn_dev_unheld=%zu unattributed=%zu; txn_inputs=%d) net=%zu ring_request=%zu (weights=%zu activation=%zu "
+        "output=%zu per slot, "
         "depth=%u) admission_slots (activation=%zu output=%zu) candidate_kv_zone_part=%zu (activation=%d output=%d "
         "headroom=%zu kv_capacity=%zu kv=%zu compute_reserve=%zu largest_block=%zu budget_room=%zu); plan, recomputed "
         "from the terms published now (ring restored to n_ubatch=%u; on a publish dense is this transaction's "
         "re-plan): answerable=%d floor=%zu requirement=%zu zone_for_requirement=%zu fixed=%zu (pipeline=%zu "
-        "control=%zu host_scatter=%zu plan_compute=%zu plan_state=%zu mmid_pool=%zu) dense=%zu (mmq_src1=%zu "
+        "control=%zu host_scatter=%zu plan_compute=%zu plan_state=%zu mmid_pool=%zu nextn_dev=%zu) dense=%zu "
+        "(mmq_src1=%zu "
         "dequant_f16=%zu, each of %zu context(s); dense_at_txn_start=%zu) ring_runtime=%zu (ring=%zu "
         "restored_kv_zone_part=%zu)\n",
         v.probe_mode ? "probe: " : "", device, v.n_ubatch, v.zone_bytes, v.used_bytes, v.available_bytes, pending_bytes,
         pending.dense_scratch_bytes, pending.compute_term_bytes, pending.state_term_bytes, pending.host_scatter_bytes,
-        pending.mmid_pools_bytes, unattributed, v.kv_zone ? 1 : 0, v.net_bytes, v.ring_request, v.weight_slot_bytes,
-        v.activation_bytes, v.output_bytes, v.ring_depth, a.activation_slot_bytes, a.output_slot_bytes, a.kv_zone_bytes,
-        a.activation_in_kv_zone ? 1 : 0, a.output_in_kv_zone ? 1 : 0, a.kv_zone_headroom_bytes,
-        v.kv_zone ? v.kv_zone->kv_capacity_bytes : 0, v.kv_zone ? v.kv_zone->kv_bytes : 0, a.compute_reserve_bytes,
-        v.kv_largest_block, v.kv_zone ? v.kv_zone->budget_room_bytes : 0, v.restored_n_ubatch, answerable ? 1 : 0,
-        floor_bytes, requirement, planned_zone, fixed, pipeline, control.bytes, host_scatter, compute, state, mmid_pool,
-        dense, mmq_src1, dequant_f16, contexts, v.kv_zone ? v.kv_zone->dense_at_txn_start_bytes : 0, ring_runtime, ring,
-        ring_kv);
+        pending.mmid_pools_bytes, pending.nextn_dev_bytes, unattributed, v.kv_zone ? 1 : 0, v.net_bytes, v.ring_request,
+        v.weight_slot_bytes, v.activation_bytes, v.output_bytes, v.ring_depth, a.activation_slot_bytes,
+        a.output_slot_bytes, a.kv_zone_bytes, a.activation_in_kv_zone ? 1 : 0, a.output_in_kv_zone ? 1 : 0,
+        a.kv_zone_headroom_bytes, v.kv_zone ? v.kv_zone->kv_capacity_bytes : 0, v.kv_zone ? v.kv_zone->kv_bytes : 0,
+        a.compute_reserve_bytes, v.kv_largest_block, v.kv_zone ? v.kv_zone->budget_room_bytes : 0, v.restored_n_ubatch,
+        answerable ? 1 : 0, floor_bytes, requirement, planned_zone, fixed, pipeline, control.bytes, host_scatter,
+        compute, state, mmid_pool, ggml_sycl::unified_cache_get_planned_nextn_dev_bytes(device), dense, mmq_src1,
+        dequant_f16, contexts, v.kv_zone ? v.kv_zone->dense_at_txn_start_bytes : 0, ring_runtime, ring, ring_kv);
 }
 
 static ggml_sycl_ring_replan_result ggml_sycl_replan_pp_moe_onednn_ring(
@@ -22664,6 +22677,10 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // compute buffer. Counted twice on a re-publish while it is live, like the term above: conservative.
     ring_kv_zone.runtime_pending_bytes += ggml_sycl::unified_cache_get_planned_state_term_bytes(ctx->device);
     ring_kv_zone.pending_terms.state_term_bytes = ring_kv_zone.runtime_pending_bytes - ring_kv_zone.pending_terms.sum();
+    // The device next-n rows of an MTP head are allocated after every context of the pair, so while none exists the
+    // ring leaves their planned room (llama.cpp-9gah).
+    ring_kv_zone.runtime_pending_bytes += ggml_sycl::unified_cache_get_planned_nextn_dev_held_bytes(ctx->device);
+    ring_kv_zone.pending_terms.nextn_dev_bytes = ring_kv_zone.runtime_pending_bytes - ring_kv_zone.pending_terms.sum();
     // The host-expert MoE scatter scratch (llama.cpp-cre6) is claimed after the ring as well; the part this context
     // does not hold yet is what is still to be placed.
     {
@@ -42262,6 +42279,9 @@ struct ggml_backend_sycl_buffer_context {
     // A buffer lent one slot of the decode KV room: the table it came from and the slot it gives back. Null otherwise.
     std::shared_ptr<ggml_sycl::kv_decode_room_table>               room_table;
     int                                                            room_slot = -1;
+    // The buffer is the device next-n rows a load planned RUNTIME room for (llama.cpp-9gah): the room is held again
+    // once it is freed.
+    bool                                                           holds_planned_nextn = false;
     // The room device's failures when the slot was lent: one recorded since fails the room's copies and waits.
     ggml_sycl_async_failure_cursor                                 room_cursor;
 
@@ -42323,6 +42343,9 @@ struct ggml_backend_sycl_buffer_context {
         // The slot goes back after the wait above, so the next buffer that takes it is not written by this one.
         if (room_table) {
             room_table->vacate(room_slot);
+        }
+        if (holds_planned_nextn) {
+            ggml_sycl::unified_cache_note_planned_nextn_dev(device, false);
         }
         // Drop this buffer's weight provenance before the extras go: the cache
         // entries it admitted, the identity rows it registered, and the owner
@@ -54655,6 +54678,10 @@ static ggml_backend_buffer_t ggml_backend_sycl_buffer_publish(ggml_backend_buffe
             cache->note_buffer_owner_live(ctx->buffer_owner.model.value);
         }
     }
+    if (ggml_sycl::planned_nextn_alloc_scope_active()) {
+        ctx->holds_planned_nextn = true;
+        ggml_sycl::unified_cache_note_planned_nextn_dev(ctx->device, true);
+    }
     return ggml_backend_buffer_init(buft, ggml_backend_sycl_buffer_interface, ctx, size);
 }
 
@@ -54750,7 +54777,8 @@ bool ggml_backend_sycl_load_reserve_compute_term(ggml_sycl_load_txn txn,
                                                  const uint64_t *   chunk_bytes,
                                                  uint32_t           n_chunks,
                                                  uint32_t           n_ctx,
-                                                 uint32_t           n_contexts) {
+                                                 uint32_t           n_contexts,
+                                                 uint64_t           nextn_bytes) {
     sycl_module_mutation_guard module_guard;
     if (!module_guard) {
         return false;
@@ -54773,8 +54801,8 @@ bool ggml_backend_sycl_load_reserve_compute_term(ggml_sycl_load_txn txn,
                 why = "no VRAM arena on the device";
             } else if (!ggml_sycl_load_compute_term_size(chunk_bytes, n_chunks, &bytes)) {
                 why = "the chunk list is null or overflows";
-            } else if (!ggml_sycl::unified_cache_set_planned_compute_term(device, effect.owner.owner, bytes,
-                                                                          n_contexts)) {
+            } else if (!ggml_sycl::unified_cache_set_planned_compute_term(device, effect.owner.owner, bytes, n_contexts,
+                                                                          nextn_bytes)) {
                 why = "the term was not stored";
             }
         }
@@ -54786,9 +54814,9 @@ bool ggml_backend_sycl_load_reserve_compute_term(ggml_sycl_load_txn txn,
         }
         GGML_LOG_INFO(
             "[LOAD-PLAN] compute term reserved in RUNTIME on device %d: %.1f MiB planned (%.1f MiB for this "
-            "load, %u chunk(s), n_ctx %u, %u context(s))\n",
+            "load, %u chunk(s), n_ctx %u, %u context(s), next-n rows %.1f MiB)\n",
             device, ggml_sycl::unified_cache_get_planned_compute_term_bytes(device) / (1024.0 * 1024.0),
-            bytes / (1024.0 * 1024.0), n_chunks, n_ctx, n_contexts);
+            bytes / (1024.0 * 1024.0), n_chunks, n_ctx, n_contexts, nextn_bytes / (1024.0 * 1024.0));
         return true;
     } catch (...) {
         return false;
@@ -54960,6 +54988,12 @@ static ggml_backend_buffer_t ggml_backend_sycl_buffer_type_alloc_buffer(ggml_bac
                 // would take room this context's KV is about to be placed in. The scheduler's compute scope is the
                 // discriminator (see kv_zone_first above).
                 runtime_req.intent.constraints.spill_to_kv_zone_before_raw = kv_zone_first;
+                // The next-n rows take the room the load planned for them; the hold keeps everyone else off it
+                // (llama.cpp-9gah).
+                if (ggml_sycl::planned_nextn_alloc_scope_active()) {
+                    runtime_req.intent.constraints.draws_planned_hold_bytes =
+                        ggml_sycl::unified_cache_get_planned_nextn_dev_held_bytes(buft_ctx->device);
+                }
                 ggml_sycl::alloc_handle runtime_h{};
                 ggml_sycl::unified_alloc(runtime_req, &runtime_h);
                 // Nothing in the arena placed it, or the publish below refuses it: the legacy path decides and logs
@@ -143796,6 +143830,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_compute_alloc_scope") == 0) {
         return (void *) ggml_backend_sycl_compute_alloc_scope;
+    }
+    if (strcmp(name, "ggml_backend_sycl_planned_nextn_alloc_scope") == 0) {
+        return (void *) ggml_backend_sycl_planned_nextn_alloc_scope;
     }
     if (strcmp(name, "ggml_backend_sycl_planned_hold_epoch_refresh") == 0) {
         return (void *) ggml_backend_sycl_planned_hold_epoch_refresh;

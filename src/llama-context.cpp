@@ -754,9 +754,9 @@ static std::string llama_context_sycl_compute_refusal_text(const std::vector<ggm
     return text;
 }
 
-// llama.cpp-kpjw: opens the SYCL backend's scheduler-compute scope for its lifetime (see
-// llama_context::sycl_compute_scope_fn). A null function (no SYCL backend, or a library without the export) opens
-// nothing.
+// llama.cpp-kpjw: opens one of the SYCL backend's allocation scopes for its lifetime: the scheduler-compute scope (see
+// llama_context::sycl_compute_scope_fn) or the next-n rows' scope (llama_context::h_nextn_dev_alloc). A null function
+// (no SYCL backend, or a library without the export) opens nothing.
 struct sycl_compute_scope_guard {
     void (*fn)(bool);
 
@@ -5154,11 +5154,22 @@ static llama_load_measure_result llama_load_stage_measure(const llama_model &   
         out.refusal = llama_load_measure_refusal_text(stage, -1, "a weight stand-in buffer was refused");
         return out;
     }
-    llama_load_measure_result measured = llama_load_measure(model, shape, load_txn, stage);
-    llama_load_measure_count_draft(measured, model.get_load_mtp(), model.hparams.n_layer_nextn, shape,
-                                   [&](const llama_load_measure_shape & draft_shape) {
-                                       return llama_load_measure(model, draft_shape, load_txn, stage);
-                                   });
+    llama_load_measure_result measured   = llama_load_measure(model, shape, load_txn, stage);
+    ggml_backend_dev_t        output     = model.dev_output();
+    int32_t                   output_dev = -1;
+    size_t                    nextn      = 0;
+    if (output != nullptr && llama_context_dev_is_sycl(output)) {
+        output_dev = llama_context_sycl_device_index(output, -1);
+        nextn      = llama_load_measure_nextn_dev_bytes(
+            model.hparams.n_embd_nextn(), model.get_n_batch_hint(), model.get_n_seq_max_hint(), shape.n_ctx,
+            ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(output)));
+    }
+    llama_load_measure_count_draft(
+        measured, model.get_load_mtp(), model.hparams.n_layer_nextn, shape,
+        [&](const llama_load_measure_shape & draft_shape) {
+            return llama_load_measure(model, draft_shape, load_txn, stage);
+        },
+        output_dev, nextn);
     llama_load_measure_log_trace(measured);
     if (!measured.draft_uncounted.empty()) {
         LLAMA_LOG_WARN("[LOAD-PLAN] the draft context is not counted in the compute term: %s\n",
@@ -5969,10 +5980,27 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(),
+                                     llama_h_nextn_dev_rows(cparams.n_batch, cparams.n_seq_max));
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
-    buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
+    // A SYCL load planned RUNTIME room for these rows; the buffer allocated inside the backend's scope takes it
+    void (*nextn_scope)(bool) = nullptr;
+#if defined(GGML_USE_SYCL) || defined(GGML_BACKEND_DL)
+    if (llama_context_dev_is_sycl(h_nextn_dev_dev)) {
+#    ifdef GGML_USE_SYCL
+        nextn_scope = &ggml_backend_sycl_planned_nextn_alloc_scope;
+#    else
+        nextn_scope = reinterpret_cast<void (*)(bool)>(
+            llama_context_sycl_proc_addr(h_nextn_dev_dev, "ggml_backend_sycl_planned_nextn_alloc_scope"));
+#    endif
+    }
+#endif
+    {
+        sycl_compute_scope_guard scope(nextn_scope);  // the same enter/leave guard, on the next-n rows' scope
+        buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(),
+                                                                       ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
+    }
     if (!buf_h_nextn_dev) {
         return fail("failed to allocate the h_nextn device buffer");
     }

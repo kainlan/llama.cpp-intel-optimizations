@@ -286,7 +286,38 @@ struct llama_load_measure_device {
     // The contexts whose chunks are in this term: the target, and the draft of an MTP head when it is counted. Each
     // draws its own dense scratch from the RUNTIME zone, so the reservation plans one share for each.
     uint32_t            contexts    = 1;
+    // The device rows of an MTP head's h_nextn (llama_h_nextn_dev_bytes), on the device the target allocates them on,
+    // when the draft context is counted; 0 elsewhere. The load plans them beside the compute term.
+    size_t              nextn_dev_bytes = 0;
 };
+
+// The rows of the h_nextn device buffer of a context with this batch and these sequences: one for each token of a batch
+// and one for each sequence.
+inline uint32_t llama_h_nextn_dev_rows(uint32_t n_batch, uint32_t n_seq_max) {
+    return n_batch + n_seq_max;
+}
+
+// The bytes of that buffer on a buffer type of this alignment.
+inline size_t llama_h_nextn_dev_bytes(uint32_t n_embd_nextn, uint32_t n_batch, uint32_t n_seq_max, size_t alignment) {
+    const size_t bytes = size_t(n_embd_nextn) * llama_h_nextn_dev_rows(n_batch, n_seq_max) * sizeof(float);
+    return GGML_PAD(bytes, alignment);
+}
+
+// The h_nextn device bytes of the context the caller is about to create, from its hints (0 = the context default) and
+// the measure's context size, which bounds the batch as the context does.
+inline size_t llama_load_measure_nextn_dev_bytes(uint32_t n_embd_nextn,
+                                                 uint32_t n_batch_hint,
+                                                 uint32_t n_seq_max_hint,
+                                                 uint32_t n_ctx,
+                                                 size_t   alignment) {
+    const llama_context_params defaults  = llama_context_default_params();
+    uint32_t                   n_batch   = n_batch_hint != 0 ? n_batch_hint : defaults.n_batch;
+    const uint32_t             n_seq_max = std::max(1u, n_seq_max_hint != 0 ? n_seq_max_hint : defaults.n_seq_max);
+    if (n_ctx != 0) {
+        n_batch = std::min(n_batch, n_ctx);
+    }
+    return llama_h_nextn_dev_bytes(n_embd_nextn, n_batch, n_seq_max, alignment);
+}
 
 // The reservation's door for one measured device (llama.cpp-p6i0): its per-chunk peaks, at the n_ctx it was
 // measured at.
@@ -294,7 +325,8 @@ inline bool llama_sycl_l4_reserve_compute_term(const llama_sycl_l4_procs &      
                                                struct ggml_sycl_load_txn         txn,
                                                const llama_load_measure_device & d,
                                                uint32_t                          n_ctx) {
-    return llama_sycl_l4_reserve_compute_term(procs, txn, d.device, d.chunk_bytes, n_ctx, d.contexts);
+    return llama_sycl_l4_reserve_compute_term(procs, txn, d.device, d.chunk_bytes, n_ctx, d.contexts,
+                                              d.nextn_dev_bytes);
 }
 
 struct llama_load_measure_result {
@@ -317,13 +349,16 @@ struct llama_load_measure_result {
 // A load that carries an MTP head (llama_model_params::load_mtp) is followed by a second context, the draft, with
 // its own compute buffer (and state) beside the target's. Measures it through `measure` at the target's shape and
 // appends its chunks and totals to the target's per device. The target's KV residency stays the answer. A draft the
-// measure cannot take leaves the target's term as it is and says why in `draft_uncounted`.
+// measure cannot take leaves the target's term as it is and says why in `draft_uncounted`. A counted draft also puts
+// `nextn_bytes`, the h_nextn rows the target will draw, on `nextn_device`.
 template <typename measure_fn>
 inline void llama_load_measure_count_draft(llama_load_measure_result & measured,
                                            bool                        load_mtp,
                                            uint32_t                    n_layer_nextn,
                                            llama_load_measure_shape    shape,
-                                           measure_fn &&               measure) {
+                                           measure_fn &&               measure,
+                                           int32_t                     nextn_device = -1,
+                                           size_t                      nextn_bytes  = 0) {
     if (!load_mtp || n_layer_nextn == 0 || !measured.ok || measured.devices.empty()) {
         return;
     }
@@ -350,6 +385,11 @@ inline void llama_load_measure_count_draft(llama_load_measure_result & measured,
         mine->state_bytes += d.state_bytes;
         mine->contexts += 1;
         mine->cap = d.cap > mine->cap ? d.cap : mine->cap;
+    }
+    for (auto & m : measured.devices) {
+        if (!m.host && m.device == nextn_device) {
+            m.nextn_dev_bytes = nextn_bytes;
+        }
     }
     measured.n_splits = draft.n_splits > measured.n_splits ? draft.n_splits : measured.n_splits;
     measured.trace.insert(measured.trace.end(), draft.trace.begin(), draft.trace.end());

@@ -5766,6 +5766,20 @@ through the probe reservation and the admitted record to the late check. A mutan
   control. A buffer that lands `zone=runtime` beside a nonzero term is the reservation at work. One that lands
   `zone=raw` beside a nonzero term is a reservation that did not hold it.
 
+**The device next-n rows of an MTP head** (`llama.cpp-9gah`). The target context of a model with an MTP head allocates
+`h_nextn_dev`, `n_embd_nextn` x (`n_batch` + `n_seq_max`) F32 values, in the RUNTIME zone after both contexts.
+
+- A load that announces the head (`llama_model_params::load_mtp`) and counts the draft context in the compute term plans
+  those bytes too, rounded to the zone's block grain. The batch and the sequence count come from
+  `llama_model_params::n_batch_hint` and `n_seq_max_hint`, 0 meaning the context default, with the batch bounded by the
+  measure's context size. `llama_h_nextn_dev_rows` is the one row count, read by the plan and by the allocation.
+- The RUNTIME requirement adds the term after the state term, and the `Runtime zone raised` line prints it as
+  `nextn_dev=`. A load that announces no head plans none.
+- While no such buffer exists, the bytes are part of the hold that keeps other requests out of the room, and the ring
+  re-plan leaves them. The buffer allocated inside `ggml_backend_sycl_planned_nextn_alloc_scope` draws them, and they are
+  held again once it is freed.
+- A context created with a larger batch or more sequences than the load was told allocates rows the term does not cover.
+
 **What it costs, and where those bytes used to come from.** The compute buffer used to live raw, outside the arena,
 in the external headroom. zhcn D9 found that on the B50 with GPT-OSS, and the B70 logs for Qwen3.8 show the same.
 The external headroom is the driver's working memory, and it is kept whole and disjoint from this term. So the bytes
@@ -5789,9 +5803,9 @@ recovery path: it measures the driver's working set and sizes the headroom from 
   the arena, and the trial accepts both. So a dense auto pick above 512 can land `zone=raw`, in the external headroom.
   That is an open finding, not an invariant of this design, tracked as `llama.cpp-nkr8`. MoE models are capped at 512
   by the picker (`llama_auto_ubatch_moe_ceiling`), so their term is the auto pick's.
-- Every load-time path runs at `n_seq_max` 1 and cannot see the context's sequence count. The probe, the admitted stage
-  and the late check all build their measure context at the caller's context and micro-batch and take every other
-  parameter from the defaults. So the state term holds one sequence's state, and the late check compares one
+- Every load-time measure runs at `n_seq_max` 1. The probe, the admitted stage and the late check all build their
+  measure context at the caller's context and micro-batch and take every other parameter from the defaults. The next-n
+  rows above are the one term sized from the caller's sequence count. So the state term holds one sequence's state, and the late check compares one
   sequence's state with one sequence's state. A context with `-np` above 1 allocates about `n_seq_max` times that
   state, RUNTIME-first and before its compute buffer. The excess takes RUNTIME room from the compute term, and the
   buffer's last chunk can land `zone=raw`. The context constructor names it. Right after its memory exists, it compares
@@ -5803,13 +5817,13 @@ recovery path: it measures the driver's working set and sizes the headroom from 
   `[LOAD-PLAN] state term not planned on device N`, which does not blame the one-sequence measure. It never refuses:
   `-np` is a normal user option, and a context the user asked for is placed and warned, never shrunk or refused.
   `tests/test-sycl-load-measure-source.py` pins the WARN and pins that neither the comparison nor its text helper
-  refuses. The fix is to transport the caller's `n_seq_max` into the load's measure, as `-c` and `-ub` now are. It is
-  tracked as `llama.cpp-0zyy`. The state is summed per buffer type, so a type holding several buffers can round up by
+  refuses. The fix is to give the load's measure the caller's `n_seq_max`, as it has `-c` and `-ub`; the load receives it
+  as `n_seq_max_hint`, which the measure does not use yet. It is tracked as `llama.cpp-0zyy`. The state is summed per buffer type, so a type holding several buffers can round up by
   one grain per extra buffer beyond the term.
 - A second model whose term is larger than the live one's raises the RUNTIME requirement. The late zone rebuild is
   refused while the first model holds allocations, so that load reaches the abort in
   `compute_and_store_plan_for_inventory`. `llama.cpp-ouur` refuses it by name instead.
-- This is a stepping stone. moua L6 retires both planned RUNTIME terms into the `FIRST_CONTEXT` head slot in the
+- This is a stepping stone. moua L6 retires two planned RUNTIME terms into the `FIRST_CONTEXT` head slot in the
   shared zone: the compute term and the recurrent-state term, which the RUNTIME requirement adds after it. Then only
   the bodies of `ggml_backend_sycl_load_reserve_compute_term` and `ggml_backend_sycl_load_reserve_state_term` change.
 

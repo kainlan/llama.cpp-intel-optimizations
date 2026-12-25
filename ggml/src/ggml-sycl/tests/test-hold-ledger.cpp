@@ -190,6 +190,25 @@ int main() {
               "every call the cap refused is counted, so the truncation is never silent");
     }
 
+    // ---- the next-n rows of an MTP head are held until their buffer exists (llama.cpp-9gah) ---------------------------
+    {
+        hold_owner                 o(dev);
+        const lifecycle::SlotToken load{ 0, 1 };
+        check(unified_cache_set_planned_compute_term(dev, load, 0, 2, 64 * MiB + 1), "the next-n term is stored");
+        const size_t share = unified_cache_get_planned_nextn_dev_bytes(dev);
+        check(share >= 64 * MiB + 1, "planned at the zone's block grain, never less than asked");
+        check(unified_cache_note_runtime_request(dev, MiB, false) == 76 * MiB + share,
+              "no buffer yet: the hold keeps the rows' share beside the published figure");
+        unified_cache_note_planned_nextn_dev(dev, true);
+        check(unified_cache_note_runtime_request(dev, MiB, false) == 76 * MiB,
+              "the buffer exists: its share leaves the hold");
+        unified_cache_note_planned_nextn_dev(dev, false);
+        check(unified_cache_note_runtime_request(dev, MiB, false) == 76 * MiB + share,
+              "the buffer is freed: the share is held again");
+        check(unified_cache_set_planned_compute_term(dev, load, 0, 1, 0), "the term is cleared");
+        check(unified_cache_note_runtime_request(dev, MiB, false) == 76 * MiB, "no term, no share: a plain load");
+    }
+
     printf("PASS: hold ledger\n");
     return 0;
 }

@@ -2233,6 +2233,14 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     // the rollback sequences common_context_params_to_llama gives the context
     mparams.n_rs_seq_hint = params.speculative.need_n_rs_seq();
 
+    // the logical batch, clamped to a named context as llama_context clamps it, and the sequences
+    mparams.n_batch_hint = 0;
+    if (params.n_batch > 0) {
+        mparams.n_batch_hint =
+            params.n_ctx > 0 ? std::min((uint32_t) params.n_batch, (uint32_t) params.n_ctx) : (uint32_t) params.n_batch;
+    }
+    mparams.n_seq_max_hint = params.n_parallel > 0 ? (uint32_t) params.n_parallel : 0;
+
     return mparams;
 }
 

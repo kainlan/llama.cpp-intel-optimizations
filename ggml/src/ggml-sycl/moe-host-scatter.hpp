@@ -17,6 +17,8 @@
 //
 // SYCL-free on purpose so tests/test-sycl-moe-host-scatter.cpp can run it without a device.
 
+#include "zone-sizing.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -275,7 +277,8 @@ inline bool moe_host_scatter_scratch_bytes(size_t n_expert_used, bool split_gate
 // decode route uploads a tensor's n_experts-entry table into the scratch before its kernel (llama.cpp-7pvo); on the
 // in-order queue that upload and a flush's copies never use the scratch at once, so it holds the larger of the two.
 // Zero when no tensor qualifies, as for an all-VRAM placement: neither the scatter nor the route runs there, so
-// nothing is planned, claimed or reported. False on overflow.
+// nothing is planned, claimed or reported. The answer is the block the zone draws (zone_block_bytes), because the
+// zone is sized from it and one share is claimed for each context. False on overflow.
 inline bool moe_host_scatter_scratch_bytes_for_device(const std::vector<moe_host_scatter_tensor> & tensors,
                                                       int                                          device,
                                                       size_t                                       n_expert_used,
@@ -292,7 +295,7 @@ inline bool moe_host_scatter_scratch_bytes_for_device(const std::vector<moe_host
         }
         *out = std::max(*out, std::max(bytes, t.n_experts * sizeof(const void *)));
     }
-    return true;
+    return zone_block_bytes(*out, out);
 }
 
 }  // namespace ggml_sycl
