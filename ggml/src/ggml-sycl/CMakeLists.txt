@@ -3078,6 +3078,7 @@ add_executable(test-sycl-fattn-qsa-rows-plan
 )
 target_include_directories(test-sycl-fattn-qsa-rows-plan PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
     ${CMAKE_CURRENT_SOURCE_DIR}/../../include
 )
 target_link_libraries(test-sycl-fattn-qsa-rows-plan PRIVATE ggml-base)

@@ -1,6 +1,7 @@
 // Host test of the plan of the row-list flash attention kernel (fattn-qsa-rows.hpp, llama.cpp-pdlw): which ops it
-// accepts and how it divides them. It builds tensor headers by hand, reads no data and links nothing.
+// accepts, how it divides them and where their K/V may sit. It builds tensor headers by hand and reads no data.
 #include "fattn-qsa-rows.hpp"
+#include "ggml-backend-impl.h"  // a buffer that is not host memory, built by hand
 
 #include <cstdio>
 #include <cstring>
@@ -179,10 +180,42 @@ static void test_declines() {
     }
 }
 
+static void test_kv_in_host_memory() {
+    ggml_backend_buffer_t host = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 64);
+    CHECK(host != nullptr);
+    ggml_backend_buffer_type device_buft{};  // no is_host: device memory
+    ggml_backend_buffer      device{};
+    device.buft = &device_buft;
+    {
+        graph g(100);
+        CHECK(!qsa::kv_in_host_memory(&g.dst));
+        g.q.buffer = g.mask.buffer = g.rows.buffer = host;
+        g.k.buffer = g.v.buffer = &device;
+        CHECK(!qsa::kv_in_host_memory(&g.dst));
+        g.k.buffer = host;
+        CHECK(qsa::kv_in_host_memory(&g.dst));
+    }
+    {
+        graph g(100);
+        g.v.buffer = host;
+        CHECK(qsa::kv_in_host_memory(&g.dst));
+    }
+    {
+        // the cache's K and V are views of the cache tensor, which owns the buffer
+        graph       g(100);
+        ggml_tensor cache{};
+        cache.buffer = host;
+        g.k.view_src = &cache;
+        CHECK(qsa::kv_in_host_memory(&g.dst));
+    }
+    ggml_backend_buffer_free(host);
+}
+
 int main() {
     test_sizes();
     test_query_rows();
     test_declines();
+    test_kv_in_host_memory();
     if (g_fail) {
         std::fprintf(stderr, "%d check(s) failed\n", g_fail);
         return 1;

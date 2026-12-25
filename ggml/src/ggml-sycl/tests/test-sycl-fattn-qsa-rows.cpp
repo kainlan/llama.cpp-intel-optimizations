@@ -14,6 +14,10 @@
 // distances from today's CPU: the masked CPU reference path, and the CPU row form. The row form counts as a CPU path
 // because it is what runs today for an op with a row list, the path this kernel replaces. No constant is added.
 //
+// The last case runs the op through ggml_backend_sched, as a model graph reaches it: the scheduler puts it on the card
+// with K and V in device buffers and on the CPU with K and V in host memory, and the card computes the graph twice,
+// reusing its allocation, with another row list and mask the second time.
+//
 // --time runs the timed cases through qsa_rows::launch on a queue of its own and prints the median device time of the
 // kernel (event profiling), with the same accuracy rule.
 //
@@ -96,6 +100,25 @@ void fill_block_list(const spec & s, int n_kv, std::mt19937 & rng, std::vector<i
     std::fill(rows.begin() + e, rows.end(), -1);
 }
 
+// The list and mask the CPU gets: it has no padding entries, so they become a listed cell that is masked out.
+void make_reference(const spec & s, inputs & in) {
+    in.rows_ref = in.rows;
+    in.mask_ref = in.mask;
+    for (int st = 0; st < s.n_stream; ++st) {
+        for (int i = 0; i < s.n_rows; ++i) {
+            int32_t & c = in.rows_ref[(size_t) st * s.n_rows + i];
+            if (c >= 0 && c < in.n_kv) {
+                continue;
+            }
+            // any listed cell: the CPU would read the NaN of an unlisted one
+            c = in.rows_ref[(size_t) st * s.n_rows];
+            for (int b = 0; b < s.n_batch; ++b) {
+                in.mask_ref[((size_t) st * s.n_batch + b) * s.n_rows + i] = NEG;
+            }
+        }
+    }
+}
+
 // Without n_block the listed cells are drawn at random over the whole K and V. The last query row of the last stream has
 // no live cell when there is more than one query row.
 inputs make_inputs(const spec & s) {
@@ -165,21 +188,7 @@ inputs make_inputs(const spec & s) {
         }
     }
 
-    in.rows_ref = in.rows;
-    in.mask_ref = in.mask;
-    for (int st = 0; st < s.n_stream; ++st) {
-        for (int i = 0; i < s.n_rows; ++i) {
-            int32_t & c = in.rows_ref[(size_t) st * s.n_rows + i];
-            if (c >= 0 && c < in.n_kv) {
-                continue;
-            }
-            // any listed cell: the CPU would read the NaN of an unlisted one
-            c = in.rows_ref[(size_t) st * s.n_rows];
-            for (int b = 0; b < s.n_batch; ++b) {
-                in.mask_ref[((size_t) st * s.n_batch + b) * s.n_rows + i] = NEG;
-            }
-        }
-    }
+    make_reference(s, in);
     return in;
 }
 
@@ -395,6 +404,123 @@ void print_bounds(const bounds & b) {
            b.masked.rms);
 }
 
+// The next step on the same K and V: a list of cells the first one does not name, in another order, and another mask.
+// One stream, K and V without NaN: the first list's cells are read by the first compute.
+inputs next_step(const spec & s, const inputs & first) {
+    GGML_ASSERT(s.n_stream == 1 && s.n_block == 0);
+    std::mt19937                          rng(99);
+    std::uniform_real_distribution<float> val(-1.0f, 1.0f);
+
+    std::vector<uint8_t> used(first.n_kv, 0);
+    for (int32_t c : first.rows) {
+        if (c >= 0 && c < first.n_kv) {
+            used[c] = 1;
+        }
+    }
+    std::vector<int32_t> cells;
+    for (int c = 0; c < first.n_kv; ++c) {
+        if (!used[c]) {
+            cells.push_back(c);
+        }
+    }
+    GGML_ASSERT((int) cells.size() >= s.n_rows);
+    std::shuffle(cells.begin(), cells.end(), rng);
+
+    inputs in = first;
+    std::copy_n(cells.begin(), s.n_rows, in.rows.begin());
+    for (float & x : in.mask) {
+        x = x == NEG ? NEG : val(rng);
+    }
+    make_reference(s, in);
+    return in;
+}
+
+// The one-node graph in a scheduler over {device, cpu}, K and V in a buffer of kv_backend. Returns true when the
+// scheduler places the op on want and, for the device, both computes are within the bounds.
+bool run_sched(ggml_backend_t cpu,
+               ggml_backend_t cpu_ref,
+               ggml_backend_t sycl,
+               const spec &   s,
+               ggml_backend_t kv_backend) {
+    const bool         on_card = kv_backend == sycl;
+    ggml_backend_t     want    = on_card ? sycl : cpu;
+    const char * const label   = on_card ? "sched" : "sched host K/V";
+
+    inputs first = make_inputs(s);
+    first.k      = first.k_clean;
+    first.v      = first.v_clean;
+
+    ggml_init_params kv_ip  = { 2 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context *   kv_ctx = ggml_init(kv_ip);
+    ggml_init_params ip     = { 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context *   ctx    = ggml_init(ip);
+    GGML_ASSERT(kv_ctx && ctx);
+
+    ggml_tensor *         kc        = ggml_new_tensor_3d(kv_ctx, GGML_TYPE_F16, s.head_dim, s.n_head_kv, first.n_kv);
+    ggml_tensor *         vc        = ggml_new_tensor_3d(kv_ctx, GGML_TYPE_F16, s.head_dim, s.n_head_kv, first.n_kv);
+    ggml_backend_buffer_t kv_buffer = ggml_backend_alloc_ctx_tensors(kv_ctx, kv_backend);
+    GGML_ASSERT(kv_buffer);
+    set_f32(kc, to_cache_layout(first.k, s.head_dim, first.n_kv, s.n_head_kv));
+    set_f32(vc, to_cache_layout(first.v, s.head_dim, first.n_kv, s.n_head_kv));
+
+    ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, s.head_dim, s.n_batch, s.n_head, s.n_stream);
+    ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, s.n_rows, s.n_batch, 1, s.n_stream);
+    ggml_tensor * rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, s.n_rows, s.n_stream);
+    ggml_set_input(q);
+    ggml_set_input(mask);
+    ggml_set_input(rows);
+    ggml_set_name(mask, "attn_mask");
+    ggml_set_name(rows, "kv_rows");
+    ggml_tensor * k   = ggml_permute(ctx, kc, 0, 2, 1, 3);
+    ggml_tensor * v   = ggml_permute(ctx, vc, 0, 2, 1, 3);
+    ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, mask, rows, SCALE, 0.0f, 0.0f);
+    ggml_set_output(out);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+
+    ggml_backend_t       backends[2] = { sycl, cpu };
+    ggml_backend_sched_t sched       = ggml_backend_sched_new(backends, nullptr, 2, 64, false, false);
+    GGML_ASSERT(sched);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
+
+    // supports_op is the plan: with K and V on the card it accepts exactly what make_plan() does
+    const bool supported = ggml_backend_dev_supports_op(ggml_backend_get_device(sycl), out);
+    const bool placed    = ggml_backend_sched_get_tensor_backend(sched, out) == want;
+    const bool plan_ok   = ggml_sycl::qsa_rows::make_plan(out).accepted;
+    bool       ok        = placed && plan_ok && supported == on_card;
+    printf("%-18s supports_op %d plan %d placed %s | %s\n", label, supported, plan_ok,
+           ggml_backend_name(ggml_backend_sched_get_tensor_backend(sched, out)), ok ? "ok" : "FAIL");
+
+    if (on_card && ok) {
+        const inputs steps[2] = { first, next_step(s, first) };
+        for (int i = 0; i < 2; ++i) {
+            const inputs & in = steps[i];
+            const bounds   b  = make_bounds(cpu, cpu_ref, sycl, s, in, 1, nullptr);
+            set_f32(q, in.q);
+            set_f32(mask, in.mask);
+            ggml_backend_tensor_set(rows, in.rows.data(), 0, ggml_nbytes(rows));
+            GGML_ASSERT(ggml_backend_sched_graph_compute(sched, graph) == GGML_STATUS_SUCCESS);
+            ggml_backend_sched_synchronize(sched);
+            std::vector<float> got(ggml_nelements(out));
+            ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+
+            const error e    = compare(got, b.ref);
+            const bool  step = passes(e, b);
+            printf("%-18s step %d max %.3g rms %.3g", label, i, e.max, e.rms);
+            print_bounds(b);
+            printf(" | %s\n", step ? "ok" : "FAIL");
+            ok = ok && step;
+        }
+    }
+    fflush(stdout);
+
+    ggml_backend_sched_free(sched);
+    ggml_free(ctx);
+    ggml_backend_buffer_free(kv_buffer);
+    ggml_free(kv_ctx);
+    return ok;
+}
+
 // Device memory of the test's own queue, freed with it.
 template <typename T> struct device_array {
     sycl::queue & queue;
@@ -584,6 +710,9 @@ int main(int argc, char ** argv) {
             fflush(stdout);
             failed += ok ? 0 : 1;
         }
+        const spec sched_spec = { "sched", 256, 16, 2, 1, 1, 1000, false, false };
+        failed += run_sched(cpu, cpu_ref, sycl, sched_spec, sycl) ? 0 : 1;
+        failed += run_sched(cpu, cpu_ref, sycl, sched_spec, cpu) ? 0 : 1;
     }
 
     ggml_backend_free(cpu_ref);

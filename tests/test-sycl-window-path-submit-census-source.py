@@ -134,6 +134,9 @@ FILES = [
     "fattn.cpp",
     "fattn-onednn.cpp",  # ggml_sycl_flash_attn_ext_onednn, the default prompt route
     "fattn-dpas.cpp",
+    # flash attention over a K/V row list: ggml_sycl_fattn_rows (fattn.cpp) -> qsa_rows::launch, for the qwen4exp
+    # graph's ggml_flash_attn_ext_rows of up to 4 query rows (the plan declines more)
+    "fattn-qsa-rows.cpp",
     "fattn-tile.cpp",
     "fattn-esimd-f16.hpp",
     "fattn-mma.hpp",
@@ -247,8 +250,6 @@ EXCLUDED_FILES = {
                           "ggml_sycl_op_set_rows_paged): " + NOT_BUILT,
     "dmmv.cpp": "dequantize-mul-mat-vec, the one-row (decode) MUL_MAT route",
     "dmmv-esimd.hpp": "dequantize-mul-mat-vec in ESIMD, the one-row (decode) MUL_MAT route",
-    "fattn-qsa-rows.cpp": "flash attention over a K/V row list (ggml_sycl_fattn_rows): supports_op declines src[5], so "
-                          "no scheduled graph reaches it; when it admits src[5], move this file to FILES",
     "gpu-sampler.hpp": "sampling (ggml_sycl_sample_token*), after the graph",
     "cont-batching.hpp": "multi-sequence sampling (ggml_sycl_multi_seq_sample*), after the graph",
     "persistent-tg-kernel.cpp": "the persistent token-generation kernel, decode only",

@@ -2855,10 +2855,11 @@ bool ggml_sycl_flash_attn_ext_supported(const ggml_tensor * dst) {
         return false;
     }
 
-    // Upstream's ggml_flash_attn_ext_rows puts a K/V row list in src[5]. ggml_sycl_fattn_rows() runs some of them, and
-    // the device test drives it. Declining here keeps such an op off SYCL in a scheduled graph.
+    // Upstream's ggml_flash_attn_ext_rows puts a K/V row list in src[5]. ggml_sycl_fattn_rows() runs such an op, and
+    // make_plan() is the one answer for both: the executor aborts on an op it declines. Where the K/V may sit is a
+    // placement question, asked by supports_op.
     if (dst->src[5] != nullptr) {
-        return false;
+        return ggml_sycl::qsa_rows::make_plan(dst).accepted;
     }
 
     // Upstream's compact bias (ggml_flash_attn_ext_set_bias: src[6] bias, src[7] optional bias rows, no src[8]) has no
@@ -3866,8 +3867,8 @@ static const char * ggml_sycl_fattn_graph_input_ptr(ggml_backend_sycl_context & 
     return nullptr;
 }
 
-// FLASH_ATTN_EXT over a K/V row list (src[5]), see fattn-qsa-rows.hpp. supports_op declines src[5], so no scheduled
-// graph gets here: an op the plan declines is a caller error.
+// FLASH_ATTN_EXT over a K/V row list (src[5]), see fattn-qsa-rows.hpp. supports_op admits src[5] only where
+// make_plan() accepts, so an op the plan declines here was sent past supports_op: a caller error.
 static void ggml_sycl_fattn_rows(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor safe_dst) {
     namespace qsa = ggml_sycl::qsa_rows;
 
@@ -3927,6 +3928,28 @@ static void ggml_sycl_fattn_rows(ggml_backend_sycl_context & ctx, ggml_sycl::syc
     args.dst   = safe_dst.resolve_as<float>();
     memcpy(&args.scale, (const float *) dst->op_params + 0, sizeof(float));
     GGML_ASSERT(args.q && args.k && args.v && args.dst && (plan.n_cells == 0 || (args.mask && args.rows)));
+
+    // Graph replay compares these with the op's operands, the list and mask included, and re-records on a change.
+    if (ggml_sycl_graph_recording_this_thread() && ctx.fa_graph_ptrs_recording) {
+        ggml_backend_sycl_context::fa_graph_ptr_snapshot snap;
+        snap.q    = args.q;
+        snap.k    = args.k;
+        snap.v    = args.v;
+        snap.dst  = args.dst;
+        snap.mask = mask_ptr;
+        snap.rows = rows_ptr;
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            snap.q_ne[i]    = q.raw()->ne[i];
+            snap.k_ne[i]    = k.raw()->ne[i];
+            snap.v_ne[i]    = v.raw()->ne[i];
+            snap.dst_ne[i]  = dst->ne[i];
+            snap.mask_ne[i] = mask->ne[i];
+            snap.rows_ne[i] = kv_rows->ne[i];
+        }
+        ctx.fa_graph_ptrs.push_back(snap);
+    }
+    // Not a verified-safe decode kernel, so a graph holding it is not recorded by default.
+    ctx.fa_decode_kernel_obs.observe("qsa_rows");
 
     qsa::launch(*stream, plan, args);
 }

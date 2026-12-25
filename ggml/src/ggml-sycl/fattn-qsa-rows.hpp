@@ -9,6 +9,7 @@
 #ifndef GGML_SYCL_FATTN_QSA_ROWS_HPP
 #define GGML_SYCL_FATTN_QSA_ROWS_HPP
 
+#include "ggml-backend.h"
 #include "ggml.h"
 
 #include <cstddef>
@@ -161,6 +162,18 @@ inline plan make_plan(const ggml_tensor * dst) {
     p.n_cells       = n_cells;
     p.n_work_groups = (int64_t) p.n_query_rows * n_head;
     return p;
+}
+
+// K or V in host memory (a host KV buffer, or --no-kv-offload's CPU one): a card reads no host K/V, so supports_op
+// keeps such a row-list op on the CPU. A view answers for the tensor it views.
+inline bool kv_in_host_memory(const ggml_tensor * dst) {
+    for (int i = 1; i <= 2; ++i) {
+        const ggml_tensor * t = dst->src[i]->view_src != nullptr ? dst->src[i]->view_src : dst->src[i];
+        if (t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace qsa_rows

@@ -53,7 +53,14 @@ template <typename T, int HeadDim> static sycl::event launch_rows(sycl::queue & 
     constexpr int SLOT_FLOATS = HeadDim + SLOT_EXTRA;
     constexpr int SLM_BYTES   = THREADS * SLOT_FLOATS * (int) sizeof(float);
 
-    return ggml_sycl_profile_op(queue, "fattn.qsa_rows", [&] {
+    ggml_sycl_profile_label label{};
+    label.name       = "fattn.qsa_rows";
+    label.category   = "op";
+    label.queue_kind = "compute";
+    if (ggml_sycl_kernel_profile_enabled()) {
+        label.device = ggml_sycl_get_device_id_from_queue(queue);
+    }
+    return ggml_sycl_profile_submit(queue, label, [&](sycl::queue &) {
         return queue.submit([&](sycl::handler & cgh) {
             const size_t global = (size_t) p.n_work_groups * THREADS;
 
