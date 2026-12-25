@@ -587,7 +587,7 @@ void report_timing(ggml_backend_t backend, const router_weights & router, fused_
 
 int main() {
     // "Today" below must be the separate kernels.
-    unsetenv("GGML_SYCL_QWEN4_FUSED_DECODE");
+    setenv("GGML_SYCL_QWEN4_FUSED_DECODE", "0", 1);
 
     std::unique_ptr<std::remove_pointer_t<ggml_backend_t>, backend_deleter> backend;
     std::unique_ptr<sycl::queue>                                            queue;

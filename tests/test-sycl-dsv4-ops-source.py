@@ -566,8 +566,9 @@ if args.self_test:
          with_(tkm_kernels=sources["tkm_kernels"].replace("sycl::group_barrier(item.get_group());", ""))),
         ("top-k mask barrier after the writes", "top-k mask kernel: -inf fill, then a group barrier, then the kept cells",
          with_(tkm_kernels=mutate(mutate(sources["tkm_kernels"], "sycl::group_barrier(item.get_group());", ""),
-                                  "            }\n        });\n}",
-                                  "            }\n            sycl::group_barrier(item.get_group());\n        });\n}"))),
+                                  "                    }\n                }\n            });\n    });\n}",
+                                  "                    }\n                    sycl::group_barrier(item.get_group());\n"
+                                  "                }\n            });\n    });\n}"))),
         ("a top-k mask control passes when it compares equal", "every top-k mask control requires its wrong oracle to differ",
          with_(tkm_test=mutate(sources["tkm_test"], '" without the extra cells is rejected", n > 0,',
                                '" without the extra cells is rejected", n >= 0,'))),
