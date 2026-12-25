@@ -303,6 +303,68 @@ finished, and the load's abort gives back what it staged. The other model stays 
 
 The boundary reclaim is eager today. When lazy reclaim replaces it, this figure must leave out the reclaimable room.
 
+### The SCRATCH zone at a graph start, and what each arena zone used (llama.cpp-ni7y)
+
+The zone plan says what the SCRATCH zone must hold: the larger of its default (`zone_scratch_default_bytes`: 128 MiB,
+512 MiB for a load without flash attention, or `GGML_SYCL_COMPUTE_ARENA_MB`) and the non-FA attention raise, without the MoE batched MMVQ bound, whose
+requests have a miss path. That one figure
+sizes the zone and is what a graph start demands: the ensure stores it on every exit that leaves a zone holding it
+(`zone_scratch_planned_next`: a rebuilt zone takes the plan's figure; a kept one the larger of the two, or its
+capacity when the plan's figure is above it, as for a zone kept short of the non-FA estimate), and
+`ggml_sycl_check_graph_scratch_headroom` aborts when the zone is built short of it or does not have it free
+(`zone_scratch_graph_start`). Until 2026-12-25 the check demanded a constant 512 MB, so any smaller zone aborted the
+first graph.
+
+SCRATCH, RUNTIME and ONEDNN each keep a `zone_use` record under their allocator group's mutex: the used bytes at their
+highest, the largest request placed and the largest missed, each with the purpose that asked (the request's
+`zone_purpose`, else its cohort, else its call site). The cache logs one `[UNIFIED-CACHE] <ZONE> zone use:` WARN per
+used zone at teardown. `llama-cli` drops WARN, so read it from a run with `-v` or from another tool.
+
+### The SCRATCH default, and what a zone miss does (llama.cpp-ni7y)
+
+The default is the room for the consumers no plan sizes: 128 MiB since 2026-12-25, 512 MiB before. Measured then, the
+zone's high-water was 0.01 MB or less with no miss (Muse Glimmer 30B Q8_0 with and without its drafter on the B70,
+Mistral 7B Q4_0 and the GPT-OSS 20B count gate on the B50). None of those runs is a MoE model on the batched MMVQ
+experts. The non-FA attention consumer fills the zone: on the B50, Mistral with `-fa off -p 2048` reached 512 of 512 MB
+with 22 live at the old size and 128 of 128 MB with 9 live at the new one (llama.cpp-auq8, c-gxxh). A plan
+with a consumer holds at least that consumer's bytes: the non-FA estimate by `max`, the MoE bound plus the default, so
+that the unplanned consumers keep their room while the expert ops hold theirs. A size `GGML_SYCL_COMPUTE_ARENA_MB`
+names is used as the default and gets nothing added beside the bound.
+
+The op temp pool (`ggml_sycl_pool_leg`) takes the zone, or else device memory outside the arena. Past both,
+`ggml_sycl_pool_alloc` throws `ggml_sycl_fallback_error` and the graph compute returns `GGML_STATUS_FAILED`. It gives
+no host-pinned memory: a GPU op does not read host memory.
+
+The arena cannot be rebuilt once weights are live, and the 512 MiB default had covered three needs that arise then.
+Each now takes less of the zone:
+
+- **A MoE bound re-sized for a context's larger micro-batch.** The zone keeps the load's size, and an expert op whose
+  scratch does not fit takes the miss path ("The SCRATCH zone and the MoE batched MMVQ scratch bound").
+- **The non-FA attention need of a context.** The load does not know the context. It knows that flash attention is off
+  when the caller says so ("A load without flash attention" below). The part the zone does not hold is device memory
+  outside the arena. The runtime-context guard counts it: its reserve is `R` plus 512 MiB less the zone's capacity
+  ("A non-tensor consumer").
+- **A second model's load, or any later ensure while the arena is in use.** The zone is kept when it holds the
+  floor, which is the arena size. A MoE bound takes the miss path for what does not fit, and a non-FA estimate above the zone, from the new
+  model or from a context already accepted, does not refuse the load: the graph start then expects the capacity the
+  zone holds, and one WARN names both figures. A zone below the floor still refuses.
+
+**A load without flash attention** keeps the 512 MiB default (llama.cpp-ni7y): the guard's outside-arena reserve was
+fitted with that zone, and a context that opened then must still open. On the B50 figures the guard admits 7424 tokens
+with it and 3328 with a 128 MiB zone. `llama_model_params::flash_attn_type_hint` carries the setting to the load
+(`common_model_params_to_llama`, `llama-bench`, the diffusion CLI, libmtmd's own layer loads;
+`test-sycl-ctx-hint-default-source` checks every hand-built load), the placement envelope carries DISABLED for it and
+for an architecture that forces flash attention off (`llm_arch_forces_flash_attn_off`), and the inventory publishes it
+for the device ahead of the ensure that sizes the zones (`unified_cache_set_planned_flash_attn_off`). It raises the
+default alone. The floor
+stays the arena size (`ggml_sycl_compute_arena_bytes`, 128 MiB), which is also what the load reserves in the zone and
+what the chunk-cap probe counts, so a second such load beside a live model keeps a 128 MiB zone and is not refused.
+`GGML_SYCL_COMPUTE_ARENA_MB` wins over it.
+
+The limit: AUTO that resolves off is not known at load. Such a context has the 128 MiB zone, and the guard counts what
+the zone lacks, so on a card with no room outside the arena it is refused at a smaller context than an explicit
+`-fa off` load is. A caller that does not set the hint is in the same position.
+
 ### A target's plan leaves room for the draft it starts with (llama.cpp-wr5u)
 
 A draft model is loaded after its target, so a target planned alone can fill the zone and leave the draft on the host
@@ -3620,9 +3682,14 @@ happens next depends on the expert type:
 
 The rule, `zone_scratch_zone_plan` (test-zone-sizing Cases 47 to 49): what the
 zone must hold (`required`) is the larger of its default
-(`GGML_SYCL_COMPUTE_ARENA_MB`, 512 MiB) and the non-FA attention raise, which
-has no miss path; the zone is planned at the larger of that and the bound held
-to two limits, `wanted = max(required, min(bound, quarter, required + room))`:
+(`GGML_SYCL_COMPUTE_ARENA_MB`, else 128 MiB, or 512 MiB for a load without flash
+attention) and the non-FA attention raise,
+which has no miss path; the zone is planned at the larger of that and the bound,
+with the headroom for unplanned consumers on top (the default when the variable
+names no size, 0 when it does; nothing for a plan with no bound), held to two
+limits, `wanted = max(required, min(bound + headroom, quarter, required + room))`.
+A limit that holds the bound but not the headroom drops headroom and names no
+clamp (Case 58):
 
 - `quarter` is a quarter of the available budget, the one figure the ensure
   also clamps the non-FA raise to, so that no SCRATCH raise for a consumer with
@@ -3840,7 +3907,7 @@ eligibility.
 log, not carried over by analogy.** An earlier version of this formula
 copied the oneDNN floor's c=1.5 by analogy, and it under-covered the
 repro: the log (session scratchpad `oyfl/fa_off-2026-09-07.log`) shows the
-SCRATCH zone at 460.0 MB of its 512 MB capacity immediately before the
+SCRATCH zone at 460.0 MB of its then 512 MB capacity immediately before the
 failing request, whose own raw (no concurrency factor) demand at that
 shape (n_head=32, n_ubatch=512, n_ctx=8192) is exactly 256 MiB — so the
 real pressure was `460 + 256 = 716` MiB against a 256 MiB single-shot
@@ -3965,7 +4032,7 @@ own hardware merits, not the guard's opinion) on Mistral 7B Q4_0,
 | B70 | 11264 | 1056 MiB | ran clean |
 | B70 | 12288 | 1152 MiB | 4 outside-arena staging failures, survived only on the scalar fallback |
 
-`p6144`/`p7168` both exceed the 512 MiB SCRATCH zone yet ran clean on
+`p6144`/`p7168` both exceed the then 512 MiB SCRATCH zone yet ran clean on
 BOTH cards, and the B70 additionally ran `p8192` clean — all three would
 have been wrongly refused by the zone-capacity predicate, which keys off
 a resource (this one SCRATCH zone) unrelated to what actually runs out
@@ -3995,7 +4062,12 @@ that wants that context to run should not silently get a
 perf-degraded one instead) gives `893 < R <= 989` MiB; the intersection
 is `893 < R <= 955` MiB, and `R = 928 MiB` was chosen near its middle —
 margins at the four measured bracket points are 27–69 MB, i.e. at the
-sweep's own 1024-token resolution, not exact. `R` absorbs the oneDNN
+sweep's own 1024-token resolution, not exact. The sweep ran with a
+512 MiB SCRATCH zone that held part of the staging, and the zone's floor is
+now 128 MiB, so `reserve` is `R` plus 512 MiB less the zone's capacity
+(`zone_nonfa_outside_reserve_bytes()`, llama.cpp-ni7y; a larger zone earns
+nothing). No new sweep was run: on the B50 the non-flash-attention 2048 and
+4096 token prompts already fail on master (llama.cpp-auq8). `R` absorbs the oneDNN
 overflow, the `src1` staging buffer, and the B50's residual k1ev
 consumption, all **only over the measured range**; a shape well beyond it
 is refused conservatively rather than extrapolated.

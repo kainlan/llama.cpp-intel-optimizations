@@ -186,7 +186,11 @@ def claim_nonfa_free_comes_from_the_ledger(sycl_cpp: str) -> bool:
         re.search(
             r"const size_t free_cmp = hold_query \? ggml_sycl::unified_cache_hold_free_before\(device, hold_query->owner, "
             r"free_mem, hold_query->rung_live\) : free_mem; "
-            r"if \(ggml_sycl::unified_cache_nonfa_attn_scratch_fits_headroom\(nonfa_demand, free_cmp\)\)",
+            r"ggml_sycl::unified_cache \* zone_cache = ggml_sycl::get_existing_unified_cache_for_device\(device\); "
+            r"const size_t scratch_zone_bytes = zone_cache != nullptr \? "
+            r"zone_cache->zone_capacity\(ggml_sycl::vram_zone_id::SCRATCH\) : 0; "
+            r"if \(ggml_sycl::unified_cache_nonfa_attn_scratch_fits_headroom\("
+            r"nonfa_demand, free_cmp, scratch_zone_bytes\)\)",
             s,
         )
     )
@@ -383,7 +387,7 @@ def claim_non_fa_check_counts_the_hold_term(sycl_cpp: str) -> bool:
             r"const size_t nonfa_demand = ggml_sycl::zone_hold_nonfa_demand\(nonfa_scratch_demand, hold_spill_bytes\);",
             s,
         )
-        and "unified_cache_nonfa_attn_scratch_fits_headroom(nonfa_demand, free_cmp)" in s
+        and "unified_cache_nonfa_attn_scratch_fits_headroom(nonfa_demand, free_cmp, scratch_zone_bytes)" in s
     )
 
 
@@ -610,6 +614,16 @@ def test_mutant_non_fa_reads_a_bare_driver_figure_fails_the_claim():
         SYCL_CPP,
         "ggml_sycl::unified_cache_hold_free_before(device, hold_query->owner, free_mem, hold_query->rung_live) :\n            free_mem;",
         "free_mem :\n            free_mem;",
+    )
+    assert not claim_nonfa_free_comes_from_the_ledger(mutated)
+
+
+def test_mutant_non_fa_assumes_the_fitted_zone_fails_the_claim():
+    # llama.cpp-ni7y: the guard passes the zone the arena has, not the one the reserve was fitted with.
+    mutated = _once(
+        SYCL_CPP,
+        "zone_cache != nullptr ? zone_cache->zone_capacity(ggml_sycl::vram_zone_id::SCRATCH) : 0;",
+        "ggml_sycl::k_zone_nonfa_fit_scratch_bytes;",
     )
     assert not claim_nonfa_free_comes_from_the_ledger(mutated)
 

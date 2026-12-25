@@ -1213,6 +1213,9 @@ struct cmd_params_instance {
         // room (see equal_mparams).
         mparams.n_ubatch_hint = n_ubatch_hint();
 
+        // A load without flash attention plans room for attention without it (see bench_shared_load_flash_attn).
+        mparams.flash_attn_type_hint = flash_attn;
+
         mparams.n_gpu_layers = n_gpu_layers;
         if (!devices.empty()) {
             mparams.devices = const_cast<ggml_backend_dev_t *>(devices.data());
@@ -1326,6 +1329,18 @@ static uint32_t bench_shared_load_n_ctx(const std::vector<cmd_params_instance> &
         n_ctx = std::max(n_ctx, instances[j].n_ctx());
     }
     return n_ctx;
+}
+
+// The flash-attention hint a model load is told: off when any of the instances that will share it runs without flash
+// attention. A change of -fa does not reload the model (equal_mparams leaves it out), as with the context above.
+static llama_flash_attn_type bench_shared_load_flash_attn(const std::vector<cmd_params_instance> & instances,
+                                                          size_t                                   i) {
+    for (size_t j = i + 1; j < instances.size() && instances[j].equal_mparams(instances[i]); ++j) {
+        if (instances[j].flash_attn == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
+            return LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        }
+    }
+    return instances[i].flash_attn;
 }
 
 static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_params & params) {
@@ -2349,6 +2364,8 @@ int llama_bench(int argc, char ** argv) {
         auto cparams = inst.to_llama_cparams();
         // the load is told the largest context of the instances that share it (bench_shared_load_n_ctx)
         mparams.n_ctx_hint = bench_shared_load_n_ctx(params_instances, params_idx - 1);
+        // and runs any of them without flash attention (bench_shared_load_flash_attn)
+        mparams.flash_attn_type_hint = bench_shared_load_flash_attn(params_instances, params_idx - 1);
 
         bool do_fit = inst.fit_target != cmd_params_defaults.fit_params_target[0] ||
                       inst.fit_min_ctx != cmd_params_defaults.fit_params_min_ctx[0];

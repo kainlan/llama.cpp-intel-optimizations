@@ -11778,7 +11778,7 @@ static void ggml_sycl_model_loading_effects(bool loading, bool outer) {
         // --- Compute Arena: reserve VRAM for compute scratch BEFORE weight preload ---
         // This guarantees FP16 attention scratch has VRAM even after weights fill budget.
         // Reserved unconditionally (arena is needed regardless of weight placement).
-        // Sized by ggml_sycl_compute_arena_bytes (512 MB, or GGML_SYCL_COMPUTE_ARENA_MB=N,
+        // Sized by ggml_sycl_compute_arena_bytes (128 MB, or GGML_SYCL_COMPUTE_ARENA_MB=N,
         // 0 to disable): the same function the chunk cap's probe set reads.
         const size_t arena_bytes = ggml_sycl::ggml_sycl_compute_arena_bytes(0);
         if (arena_bytes > 0) {
@@ -17014,6 +17014,12 @@ static void populate_inventory_globals(ggml_backend_sycl_context * ctx, const gg
             inventory_maxima.dequant_f16_chunked.weight_bytes / (1024.0 * 1024.0),
             dense_planned.dequant_f16 ? "" : unplanned);
     }
+    // llama.cpp-ni7y: the caller told this load its context runs without flash attention (the placement envelope's
+    // DISABLED, llama_flash_attn_type). Published ahead of the ensure that sizes the zones, and only ever set: a model
+    // still loaded on the device may need it.
+    if (g_placement_envelope_set && g_placement_envelope.flash_attn_type == 0) {
+        ggml_sycl::unified_cache_set_planned_flash_attn_off(ctx->device, true);
+    }
     const ggml_sycl_inventory_planner_inputs published =
         ggml_sycl_inventory_publish_planner_inputs(ctx->device, inventory);
     g_tensor_inventory_pp_pipeline_scratch_bytes           = published.pp_pipeline_scratch_bytes;
@@ -20563,12 +20569,17 @@ static bool ggml_sycl_check_nonfa_attn_scratch(int                              
                                                                                    hold_query->rung_live) :
                                          free_mem;
 
-    if (ggml_sycl::unified_cache_nonfa_attn_scratch_fits_headroom(nonfa_demand, free_cmp)) {
+    // llama.cpp-ni7y: the reserve depends on the SCRATCH zone the arena has, which holds part of the staging.
+    ggml_sycl::unified_cache * zone_cache = ggml_sycl::get_existing_unified_cache_for_device(device);
+    const size_t               scratch_zone_bytes =
+        zone_cache != nullptr ? zone_cache->zone_capacity(ggml_sycl::vram_zone_id::SCRATCH) : 0;
+    if (ggml_sycl::unified_cache_nonfa_attn_scratch_fits_headroom(nonfa_demand, free_cmp, scratch_zone_bytes)) {
         return true;
     }
 
     const double   mb             = 1024.0 * 1024.0;
-    const size_t   reserve        = ggml_sycl::unified_cache_nonfa_attn_outside_arena_reserve_bytes();
+    const size_t   reserve        = ggml_sycl::zone_nonfa_outside_reserve_bytes(
+        ggml_sycl::unified_cache_nonfa_attn_outside_arena_reserve_bytes(), scratch_zone_bytes);
     // Computed in double precision, not by summing nonfa_demand + reserve as
     // size_t first -- unified_cache_nonfa_attn_scratch_fits_headroom() above
     // already made the refuse/fits decision with its own overflow guard;
@@ -20585,7 +20596,8 @@ static bool ggml_sycl_check_nonfa_attn_scratch(int                              
     // unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(), the
     // inverse of fits_headroom()'s own comparison above, rather than
     // re-subtracting the reserve by hand here -- the two must not drift.
-    const size_t   capacity_bytes = ggml_sycl::unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(free_cmp);
+    const size_t   capacity_bytes =
+        ggml_sycl::unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(free_cmp, scratch_zone_bytes);
     const uint32_t fits_headroom_ctx =
         ggml_sycl::unified_cache_largest_fitting_n_ctx_for_nonfa_attn_scratch(capacity_bytes, n_head, n_ubatch);
     GGML_SYCL_RUNTIME_TXN_REFUSAL(
@@ -22359,7 +22371,7 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // (llama.cpp-k1ev, filed for that still-unexplained consumer). The
     // SCRATCH-zone-capacity check was itself falsified by a later sweep on
     // this merged tree (o3a0 + oyfl + rqak, f594574bf): p6144/p7168 both
-    // exceed the 512 MiB SCRATCH zone yet ran clean guard-off on BOTH
+    // exceed the then 512 MiB SCRATCH zone yet ran clean guard-off on BOTH
     // cards, and the B70 additionally ran p8192 clean -- all three would
     // have been wrongly refused by the zone-capacity predicate, which keys
     // off a resource (the SCRATCH zone) unrelated to what actually runs out
@@ -22375,9 +22387,11 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // `free` LIVE device free memory read at guard time (not the arena's
     // stored external_headroom(), so a budget-pct override or another
     // tenant on the card -- e.g. ComfyUI holding VRAM on the B70 -- changes
-    // the answer honestly) and `reserve` the EMPIRICAL 928 MiB constant
+    // the answer honestly) and `reserve` the EMPIRICAL 928 MiB constant R
     // (unified_cache_nonfa_attn_outside_arena_reserve_bytes(),
-    // unified-cache.cpp) bracketed from hardware: B50 859 < R <= 955 MiB,
+    // unified-cache.cpp) plus what the SCRATCH zone holds less than the 512
+    // MiB zone R was fitted with (zone_nonfa_outside_reserve_bytes(),
+    // llama.cpp-ni7y). R is bracketed from hardware: B50 859 < R <= 955 MiB,
     // B70 893 < R <= 989 MiB, intersection 893 < R <= 955 MiB. See that
     // constant's own derivation comment for the exact measured points and
     // arithmetic, and docs/backend/sycl-memory-design.md's "A non-tensor
@@ -62098,42 +62112,10 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
                 return ptr;
             }
 
-            auto try_host_fallback = [&]() -> void * {
-                ggml_sycl::alloc_request req{};
-                req.queue                               = qptr;
-                req.device                              = device;
-                req.size                                = rounded_size;
-                req.intent.role                         = ggml_sycl::alloc_role::EXPERT_STAGING;
-                req.intent.category                     = ggml_sycl::runtime_category::STAGING;
-                req.intent.cohort_id                    = "sycl-pool-scratch-fallback";
-                req.intent.constraints.must_host_pinned = true;
-                req.intent.constraints.must_device      = false;
-                req.intent.constraints.use_pinned_pool  = true;
-
-                ggml_sycl::allocation_result allocation = ggml_sycl::unified_allocate_owner(req);
-                if (!allocation) return nullptr;
-                const size_t fallback_size = allocation.owner.metadata().size;
-                ggml_sycl::mem_handle owner =
-                    ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
-                const auto resolved = owner.resolve();
-                if (!resolved.ptr || resolved.on_device || ggml_sycl_ptr_is_invalid_sentinel(resolved.ptr)) {
-                    return nullptr;
-                }
-
-                {
-                    std::lock_guard<std::mutex> lock(arena_handles_mutex);
-                    arena_handles[resolved.ptr] = std::move(owner);
-                }
-                *actual_size = fallback_size;
-                return resolved.ptr;
-            };
-
-            ptr = try_host_fallback();
-            if (ptr) {
-                pp_scratch_profile_note_pool_alloc(rounded_size, true);
-                return ptr;
-            }
-            GGML_LOG_WARN("[POOL-LEG] arena exhausted (requested %zu bytes)\n", rounded_size);
+            // No host-pinned fallback: a GPU op does not read host memory. The caller refuses by name
+            // (ggml_sycl_pool_alloc).
+            GGML_LOG_WARN("[POOL-LEG] no device memory for %zu bytes, in the SCRATCH zone or outside the arena\n",
+                          rounded_size);
             return nullptr;
         }
 
@@ -62220,7 +62202,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
             if (cache && cache->arena_active()) {
                 const size_t                 aligned    = (rounded_size + 255) & ~size_t(255);
                 ggml_sycl::allocation_result allocation = ggml_sycl::unified_cache_zone_allocate_owner(
-                    device, ggml_sycl::vram_zone_id::SCRATCH, aligned, 256);
+                    device, ggml_sycl::vram_zone_id::SCRATCH, aligned, 256, "op_temp_pool");
                 if (allocation) {
                     ggml_sycl::mem_handle owner =
                         ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
@@ -62240,11 +62222,8 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
                 }
             }
         }
-        // Arena full or not reserved — fall back to unified cache.
-        // When VRAM is available, this returns device memory.  When VRAM is
-        // full (weights + KV consumed most of it), the cache automatically
-        // falls back to host-pinned memory (sycl::malloc_host) which the GPU
-        // can still access via PCIe zero-copy — slower but correct.
+        // Arena full or not reserved — ask the unified cache for device memory.
+        // There is no host-pinned fallback: a GPU op does not read host memory.
         {
             ggml_sycl::alloc_request req{};
             req.queue                = qptr;
@@ -62253,6 +62232,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
             req.intent.role          = ggml_sycl::alloc_role::COMPUTE;
             req.intent.category      = ggml_sycl::runtime_category::COMPUTE;
             req.intent.cohort_id     = "sycl-device-pool-legacy";
+            req.intent.constraints.must_device = true;
             req.suppress_failure_log = true;
 
             ggml_sycl::allocation_result allocation = ggml_sycl::unified_allocate_owner(req);
@@ -62261,7 +62241,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
                 ggml_sycl::mem_handle owner =
                     ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
                 const auto resolved = owner.resolve();
-                if (resolved.ptr && !ggml_sycl_ptr_is_invalid_sentinel(resolved.ptr)) {
+                if (resolved.ptr && resolved.on_device && !ggml_sycl_ptr_is_invalid_sentinel(resolved.ptr)) {
                     ptr                 = resolved.ptr;
                     *actual_size        = allocation_size;
                     active_handles[ptr] = { allocation_size, std::move(owner) };
@@ -62270,7 +62250,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
         }
 
         if (!ptr) {
-            GGML_LOG_WARN("%s: can't allocate %lu bytes (neither VRAM nor host-pinned)\n", __func__, rounded_size);
+            GGML_LOG_WARN("%s: no device memory for %lu bytes\n", __func__, rounded_size);
             return nullptr;
         }
         pool_size += *actual_size;
@@ -77672,8 +77652,8 @@ static bool ggml_sycl_copy_ids_to_host(ggml_backend_sycl_context & ctx,
             }
         } else {
             const size_t                  total_ids = ids_host.size();
-            ggml_sycl_pool_alloc<int32_t> packed_ids(ctx.pool(), total_ids);
-            int32_t *                     packed_ids_d = packed_ids.get();
+            ggml_sycl_pool_alloc<int32_t> packed_ids(ctx.pool());
+            int32_t *                     packed_ids_d = packed_ids.try_alloc(total_ids);
             if (!packed_ids_d) {
                 return false;
             }
@@ -119450,7 +119430,6 @@ static void ggml_sycl_trace_queue_wait(queue_ptr           q,
 static void ggml_sycl_check_graph_scratch_headroom(int device) {
     constexpr size_t non_arena_min_external_headroom = 512ull * 1024ull * 1024ull;
     constexpr size_t arena_min_external_headroom     = kSyclArenaMinExternalHeadroomBytes;
-    constexpr size_t arena_min_scratch_capacity      = 512ull * 1024ull * 1024ull;
 
     size_t free_vram  = 0;
     size_t total_vram = 0;
@@ -119458,26 +119437,35 @@ static void ggml_sycl_check_graph_scratch_headroom(int device) {
 
     auto * cache = ggml_sycl::get_unified_cache_for_device(device);
     if (cache && cache->arena_active()) {
+        // The SCRATCH zone is held to the figure the plan says it must hold, which is what sized it
+        // (scratch_zone_planned_bytes); a zone the MoE batched MMVQ bound raised above it may hold the excess.
+        const size_t scratch_planned   = cache->scratch_zone_planned_bytes();
         const size_t scratch_capacity  = cache->compute_arena_capacity();
         const size_t scratch_available = cache->zone_available(ggml_sycl::vram_zone_id::SCRATCH);
-        GGML_SYCL_DEBUG("[GRAPH-COMPUTE] device %d arena scratch=%.1f/%.1f MB external_free=%.1f MB / total=%.1f MB\n",
-                        device, scratch_available / (1024.0 * 1024.0), scratch_capacity / (1024.0 * 1024.0),
-                        free_vram / (1024.0 * 1024.0), total_vram / (1024.0 * 1024.0));
-        if (scratch_capacity < arena_min_scratch_capacity) {
-            GGML_LOG_WARN(
-                "[GRAPH-COMPUTE] device %d arena scratch zone under-planned: capacity=%.1f MB target=%.1f MB. "
-                "Aborting before graph launch; planner/runtime reservation must be corrected.\n",
-                device, scratch_capacity / (1024.0 * 1024.0), arena_min_scratch_capacity / (1024.0 * 1024.0));
-            GGML_ABORT("[GRAPH-COMPUTE] insufficient arena scratch capacity before graph launch");
-        }
-        if (scratch_available < arena_min_scratch_capacity) {
-            GGML_LOG_WARN(
-                "[GRAPH-COMPUTE] device %d arena scratch zone not reset: available=%.1f MB target=%.1f MB. "
-                "Aborting before graph launch; scratch ownership must be released before reset.\n",
-                device, scratch_available / (1024.0 * 1024.0), arena_min_scratch_capacity / (1024.0 * 1024.0));
-            ggml_sycl::unified_cache_dump_live_zone_allocations(device, ggml_sycl::vram_zone_id::SCRATCH,
-                                                                "graph-scratch-headroom");
-            GGML_ABORT("[GRAPH-COMPUTE] arena scratch unavailable before graph launch");
+        GGML_SYCL_DEBUG(
+            "[GRAPH-COMPUTE] device %d arena scratch=%.1f/%.1f MB (planned %.1f MB) external_free=%.1f MB "
+            "/ total=%.1f MB\n",
+            device, scratch_available / (1024.0 * 1024.0), scratch_capacity / (1024.0 * 1024.0),
+            scratch_planned / (1024.0 * 1024.0), free_vram / (1024.0 * 1024.0), total_vram / (1024.0 * 1024.0));
+        switch (ggml_sycl::zone_scratch_graph_start(scratch_planned, scratch_capacity, scratch_available)) {
+            case ggml_sycl::zone_scratch_start::UNDER_PLANNED:
+                GGML_LOG_WARN(
+                    "[GRAPH-COMPUTE] device %d arena scratch zone under-planned: capacity=%.1f MB target=%.1f MB. "
+                    "Aborting before graph launch; planner/runtime reservation must be corrected.\n",
+                    device, scratch_capacity / (1024.0 * 1024.0), scratch_planned / (1024.0 * 1024.0));
+                GGML_ABORT("[GRAPH-COMPUTE] insufficient arena scratch capacity before graph launch");
+                break;
+            case ggml_sycl::zone_scratch_start::NOT_RELEASED:
+                GGML_LOG_WARN(
+                    "[GRAPH-COMPUTE] device %d arena scratch zone not reset: available=%.1f MB target=%.1f MB. "
+                    "Aborting before graph launch; scratch ownership must be released before reset.\n",
+                    device, scratch_available / (1024.0 * 1024.0), scratch_planned / (1024.0 * 1024.0));
+                ggml_sycl::unified_cache_dump_live_zone_allocations(device, ggml_sycl::vram_zone_id::SCRATCH,
+                                                                    "graph-scratch-headroom");
+                GGML_ABORT("[GRAPH-COMPUTE] arena scratch unavailable before graph launch");
+                break;
+            case ggml_sycl::zone_scratch_start::OK:
+                break;
         }
         if (free_vram < arena_min_external_headroom) {
             GGML_LOG_WARN(

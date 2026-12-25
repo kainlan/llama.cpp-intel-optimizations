@@ -400,6 +400,9 @@ bool zone_moe_mmvq_scratch_bytes(const std::vector<zone_moe_mmvq_operand> & ops,
 // the arena costs anything: the dispatch refuses the buffer late and by name, a refusal that never aborts and that
 // for a type with no fallback is a failed compute. The route an op of another type falls to then makes its own
 // allocations.
+// `moe_headroom_bytes` is planned on top of a non-zero bound, for the consumers no plan sizes: they allocate from the
+// zone while the expert ops hold their buffers. It is room and not the bound, so a limit that holds the bound but not
+// the headroom drops headroom without a clamp.
 // SIZE_MAX for either limit is no limit, for a caller with no budget or no reserve to answer to. `clamp` names the
 // limit that held the zone below the bound. A zone that live allocations keep below the bound misses the same way, so
 // it is kept rather than refused. Pure.
@@ -410,10 +413,32 @@ enum class zone_scratch_clamp {
 };
 
 struct zone_scratch_plan {
-    size_t             required = 0;
+    size_t             floor    = 0;  // what every zone holds: a zone kept under live allocations must hold it
+    size_t             required = 0;  // what a rebuilt zone must hold
     size_t             wanted   = 0;
     zone_scratch_clamp clamp    = zone_scratch_clamp::NONE;
 };
+
+// What the SCRATCH zone holds for the consumers no plan sizes: the arena's default, and the room a plan keeps beside
+// the MoE batched MMVQ bound. Measured on 4cb7a52fce (2026-12-25, llama.cpp-ni7y): the zone's high-water was 0.01 MB or
+// less, with no zone miss, on Muse Glimmer 30B Q8_0 with and without its DFlash drafter (B70), Mistral 7B Q4_0 and the
+// GPT-OSS 20B count gate (B50). The 512 MB reserved before was memory the weights could not use.
+constexpr size_t k_zone_scratch_unplanned_bytes = 128ull * 1024ull * 1024ull;
+
+// The SCRATCH zone the non-FA guard's outside-arena reserve was fitted with (llama.cpp-pvjr), and the default of a load
+// without flash attention (zone_scratch_default_bytes).
+constexpr size_t k_zone_nonfa_fit_scratch_bytes = 512ull * 1024ull * 1024ull;
+
+// `reserve_bytes`, plus what a SCRATCH zone of `scratch_capacity_bytes` holds less than the zone the reserve was
+// fitted with: that much more staging comes from outside the arena. A larger zone lowers nothing. Saturating. Pure.
+size_t zone_nonfa_outside_reserve_bytes(size_t reserve_bytes, size_t scratch_capacity_bytes);
+
+// The SCRATCH zone's default. `arena_bytes` is what ggml_sycl_compute_arena_bytes() returns: what the model load
+// reserves and every zone holds; `named` says GGML_SYCL_COMPUTE_ARENA_MB set it, which wins. A load whose caller said
+// flash attention is off (llama_model_params::flash_attn_type_hint) plans the zone the non-FA guard's outside-arena
+// reserve was fitted with, so that its guard admits the contexts it admitted before the default shrank
+// (llama.cpp-ni7y). Pure.
+size_t zone_scratch_default_bytes(size_t arena_bytes, bool named, bool flash_attn_off);
 
 // What the SCRATCH zone must hold: the larger of the arena's default and the non-FA attention estimate. Pure.
 size_t zone_scratch_required_bytes(size_t default_bytes, size_t nonfa_bytes);
@@ -422,11 +447,15 @@ zone_scratch_plan zone_scratch_zone_plan(size_t default_bytes,
                                          size_t nonfa_bytes,
                                          size_t moe_mmvq_bytes,
                                          size_t budget_cap_bytes,
-                                         size_t room_bytes);
+                                         size_t room_bytes,
+                                         size_t moe_headroom_bytes = 0,
+                                         size_t floor_bytes        = SIZE_MAX);
 
 // The SCRATCH bytes a rebuild that something live blocks asks of a zone of `capacity_bytes`: `plan.wanted` when the
-// zone holds it (nothing to keep) or when it holds less than `plan.required` (it is short of what it must hold), and
-// the capacity itself between the two, where only the MoE batched MMVQ bound is short and the zone is kept as it is.
+// zone holds it (nothing to keep) or when it holds less than `plan.floor` (it is short of the default), and the
+// capacity itself between the two. There the non-FA estimate or the MoE batched MMVQ bound is what is short, and both
+// consumers take device memory outside the arena for what the zone does not hold, so the zone is kept rather than
+// refused: the non-FA estimate of an earlier context stays recorded, and a later load must not be refused for it.
 // Pure.
 size_t zone_scratch_kept_bytes(const zone_scratch_plan & plan, size_t capacity_bytes);
 
@@ -1423,13 +1452,21 @@ bool zone_kept_onednn_warn_due(uint64_t latched_txn, uint64_t load_txn);
 // bound alone is kept rather than refused.
 std::string zone_arena_refusal_text(const zone_arena_refusal & refusal);
 
-// How a cache's SCRATCH zone was used over its life, for the line the cache logs at teardown. The zone is shared by
-// per-op scratch and is sized for the MoE batched MMVQ bound (zone_scratch_zone_plan), so this is what says how much
-// of it was in use at once against that size and how many allocations made that up. A miss is a placement the zone
-// refused: its caller either spilled it to raw device memory outside the arena (the MoE batched MMVQ scratch among
-// them) or refused it (reserve_persistent_scratch and unified_cache::arena_alloc do).
-// The cache updates it under the SCRATCH allocator group's mutex, which every allocation in the zone already holds.
-struct zone_scratch_use {
+// Who asked a zone for a request: a purpose name, or, for a request that has none, the line that made it.
+struct zone_request_origin {
+    const char * purpose = nullptr;
+    const char * file    = nullptr;
+    int          line    = 0;
+};
+
+// How one arena zone (SCRATCH, RUNTIME or ONEDNN) was used over its cache's life, for the line the cache logs at
+// teardown. The SCRATCH zone is shared by per-op scratch and is sized by zone_scratch_zone_plan, so this is what says
+// how much of a zone was in use at once against its size, how many allocations made that up, and who asked for the
+// largest block. A miss is a placement the zone refused: its caller either placed it elsewhere (raw device memory
+// outside the arena, or for a compute buffer the KV zone) or refused it (reserve_persistent_scratch and
+// unified_cache::arena_alloc do). The cache updates it under the zone's allocator group mutex, which every allocation
+// in the zone already holds.
+struct zone_use {
     size_t requests              = 0;  // requests the zone placed
     size_t largest_request_bytes = 0;  // the largest of them
     size_t high_water_bytes      = 0;  // the zone's used bytes at their highest, allocator rounding included
@@ -1437,17 +1474,44 @@ struct zone_scratch_use {
     size_t misses                = 0;  // requests the zone could not place
     size_t miss_bytes            = 0;  // their bytes, summed (saturating)
     size_t largest_miss_bytes    = 0;  // the largest of them
+    char   largest_request_name[64]{};  // who asked for the largest placed request, cut to the field
+    char   largest_miss_name[64]{};     // who asked for the largest miss, cut to the field
 };
 
-// A request of `request_bytes` the zone placed, leaving `used_bytes` in use in `live` allocations. Pure.
-void zone_scratch_use_note_alloc(zone_scratch_use & use, size_t request_bytes, size_t used_bytes, size_t live);
+// A request of `request_bytes` the zone placed for `origin`, leaving `used_bytes` in use in `live` allocations. Pure.
+void zone_use_note_alloc(zone_use &                  use,
+                         size_t                      request_bytes,
+                         size_t                      used_bytes,
+                         size_t                      live,
+                         const zone_request_origin & origin);
 
-// A request of `request_bytes` the zone could not place. Pure.
-void zone_scratch_use_note_miss(zone_scratch_use & use, size_t request_bytes);
+// A request of `request_bytes` for `origin` that the zone could not place. Pure.
+void zone_use_note_miss(zone_use & use, size_t request_bytes, const zone_request_origin & origin);
 
-// The teardown line, without a newline, for the zone of `capacity_bytes` on `device`. Empty when the zone placed
-// nothing and missed nothing. Pure.
-std::string zone_scratch_use_text(const zone_scratch_use & use, int device, size_t capacity_bytes);
+// The teardown line, without a newline, for the zone named `zone` of `capacity_bytes` on `device`. Empty when the zone
+// placed nothing and missed nothing. Pure.
+std::string zone_use_text(const zone_use & use, const char * zone, int device, size_t capacity_bytes);
+
+// The figure a graph start holds the SCRATCH zone to, after an ensure that left a zone of `capacity_bytes` for a plan
+// that needs `required_bytes` and no less than `floor_bytes` (zone_scratch_plan), when `held_bytes` was held before it.
+// A rebuilt (or first) zone takes this plan's figure; a kept one the larger of the two, since an earlier, larger plan
+// still describes it. A kept zone that holds the floor and not this plan is held to all of itself: the graph start
+// cannot ask it for more, and everything in it is the plan's. A zone below the floor keeps the larger figure, which it
+// cannot hold, so that the graph start refuses it. Pure.
+size_t zone_scratch_planned_next(size_t held_bytes,
+                                 size_t required_bytes,
+                                 size_t floor_bytes,
+                                 size_t capacity_bytes,
+                                 bool   rebuilt);
+
+// What a graph start finds in a SCRATCH zone planned for `planned_bytes`: a zone built short of the plan, or one that
+// does not have the planned bytes free, which something still holds. Pure.
+enum class zone_scratch_start {
+    OK,
+    UNDER_PLANNED,
+    NOT_RELEASED,
+};
+zone_scratch_start zone_scratch_graph_start(size_t planned_bytes, size_t capacity_bytes, size_t available_bytes);
 
 // The worst-case bytes the hold can push outside the arena at candidate rung `n_ubatch`: the plan (the most the
 // hold can be) plus the largest spill-capable RUNTIME request, because a held-back request spills whole. The

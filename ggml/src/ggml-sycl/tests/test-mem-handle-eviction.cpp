@@ -1656,7 +1656,7 @@ static bool test_in_flight_kernel_lease_blocks_eviction(sycl::queue & q) {
 //        alloc_size >= tail_bytes + k_min_shared_bytes
 //      where tail_bytes = oneDNN + RUNTIME + SCRATCH zone bytes and
 //      k_min_shared_bytes = 16 MiB.  At production defaults (256 + 512 +
-//      512 MiB) that floor is ~1296 MiB, which a small per-entry-cache
+//      128 MiB) that floor is ~912 MiB, which a small per-entry-cache
 //      budget was never going to clear -- an earlier version of this case
 //      used exactly that shape and silently [SKIP]ped on every run as a
 //      result (caught in spec review).  This case instead pins

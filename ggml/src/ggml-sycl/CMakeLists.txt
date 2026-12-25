@@ -4280,7 +4280,7 @@ set_tests_properties(sycl-runtime-alloc-arena-teardown-refusal-classes PROPERTIE
 # the released arena again and runs the release a failed load deferred; and a device's published terms go back to a
 # default load_published_terms, their start values. Its own process, because its first arm reads a process where
 # nothing has been published. It allocates arenas on the device, one at a time: 64 MiB ones, and for the two arms whose
-# start reserves the arena again a 2 GiB early arena, which holds the 1296 MiB of the start's default zones with room.
+# start reserves the arena again a 2 GiB early arena, which holds the 912 MiB of the start's default zones with room.
 # So it carries `cache` and runs alone with that family, not in the sweep.
 add_test(NAME sycl-runtime-alloc-last-release-empties-the-arena
     COMMAND test-sycl-runtime-alloc --case last_release_empties_the_arena

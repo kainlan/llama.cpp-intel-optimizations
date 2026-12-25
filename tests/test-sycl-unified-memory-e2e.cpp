@@ -120,7 +120,7 @@ enum class test_result {
 // constraints set it (see the contract note at the top of this file):
 //
 //   * Large enough that the arena's default tail zones still fit.  At first
-//     init those are SCRATCH 512 MB + ONEDNN 256 MB + RUNTIME 512 MB = 1280 MB,
+//     init those are SCRATCH 128 MB + ONEDNN 256 MB + RUNTIME 512 MB = 896 MB,
 //     and arena_reserve() refuses a single-chunk arena below tail + 16 MB.
 //   * Small enough that the device keeps ample VRAM outside the arena, since
 //     ensure_cached_alloc() allocates there.  The fill subcases request roughly

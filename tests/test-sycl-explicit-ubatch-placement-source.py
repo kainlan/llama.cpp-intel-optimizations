@@ -376,9 +376,10 @@ PRE_GATE = ("if (" + PRE_DECIDE + " && !ggml_sycl_publish_load_ubatch_scratch(ct
             "(void) ggml_sycl_publish_load_ubatch_scratch(ctx->device, g_placement_kv_info.n_ubatch); }")
 
 # The transport.
-PARAM_FIELD = "uint32_t n_ctx_hint; uint32_t n_ubatch_hint; };"
+PARAM_FIELD = "uint32_t n_ctx_hint; uint32_t n_ubatch_hint; enum llama_flash_attn_type flash_attn_type_hint; };"
 # The default is the last positional initializer, labelled by a comment, so it is matched on the raw text.
-MODEL_DEFAULT_RE = re.compile(r"/\*\.n_ctx_hint\s*=\*/\s*0,\s*/\*\.n_ubatch_hint\s*=\*/\s*0,\s*\};")
+MODEL_DEFAULT_RE = re.compile(r"/\*\.n_ctx_hint\s*=\*/\s*0,\s*/\*\.n_ubatch_hint\s*=\*/\s*0,"
+                              r"\s*/\*\.flash_attn_type_hint\s*=\*/\s*LLAMA_FLASH_ATTN_TYPE_AUTO,\s*\};")
 INVENTORY_SET = "inventory.n_ubatch_context = n_ubatch_hint;"
 CALLER_PASSES = "hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint());"
 # The backend copies the inventory into its KV inputs through the one KV intake the plan dry run also uses

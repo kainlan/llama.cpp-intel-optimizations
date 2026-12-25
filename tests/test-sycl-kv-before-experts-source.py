@@ -130,7 +130,7 @@ ROOM_SIG = "static kv_context_room hold_kv_context_room(placement_plan & plan,"
 ROOM_LOG_SIG = "static void log_kv_context_room(const kv_context_room & room,"
 REFRESH_SIG = "void refresh_kv_byte_totals()"
 POPULATE_SIG = "static void llama_model_sycl_populate_inventory(ggml_sycl_tensor_inventory & inventory,"
-ENVELOPE_SIG = "static ggml_sycl_placement_envelope llama_model_sycl_make_placement_envelope()"
+ENVELOPE_SIG = "static ggml_sycl_placement_envelope llama_model_sycl_make_placement_envelope(const llama_model & model)"
 INVENTORY_STRUCT = "struct ggml_sycl_tensor_inventory {"
 
 DENSE_LOOP = "for (const auto & [layer_id, indices] : dense_layer_indices) {"
@@ -352,11 +352,12 @@ def claim_envelope_keeps_no_context(model: str) -> bool:
 
 
 def claim_api_carries_the_hint(llama_h: str, model: str) -> bool:
-    """llama_model_params carries the hint after the booleans, followed only by the micro-batch hint, and both
-    default to 0 (no request)."""
-    return ("bool load_mtp; uint32_t n_ctx_hint; uint32_t n_ubatch_hint; };" in norm(llama_h)
+    """llama_model_params carries the hint after the booleans, followed by the micro-batch and flash-attention hints,
+    and each defaults to no request (0, 0, AUTO)."""
+    return ("bool load_mtp; uint32_t n_ctx_hint; uint32_t n_ubatch_hint; enum llama_flash_attn_type flash_attn_type_hint; };" in norm(llama_h)
             and re.search(r"/\*\.load_mtp\s*=\*/\s*false,\s*/\*\.n_ctx_hint\s*=\*/\s*0,"
-                          r"\s*/\*\.n_ubatch_hint\s*=\*/\s*0,\s*\};", model) is not None)
+                          r"\s*/\*\.n_ubatch_hint\s*=\*/\s*0,"
+                          r"\s*/\*\.flash_attn_type_hint\s*=\*/\s*LLAMA_FLASH_ATTN_TYPE_AUTO,\s*\};", model) is not None)
 
 
 COMMON_SIG = "struct llama_model_params common_model_params_to_llama(common_params & params)"
@@ -601,7 +602,7 @@ def test_mutant_loader_rides_the_measure_context_fails():
     """The room keyed to the probe measure's n_ctx again."""
     assert not claim_loader_hands_the_requested_context(
         _once(MODEL, HINT_PICK, "inventory.n_ctx_context = llama_load_measure_n_ctx("
-              "llama_model_sycl_make_placement_envelope().n_ctx, hparams.n_ctx_train);"), MODEL_H, SYCL, SYCL_H,
+              "llama_model_sycl_make_placement_envelope(model).n_ctx, hparams.n_ctx_train);"), MODEL_H, SYCL, SYCL_H,
         RESOLVER)
 
 
@@ -669,8 +670,8 @@ def test_mutant_envelope_carries_the_hint_fails():
 
 def test_mutant_api_hint_not_last_fails():
     assert not claim_api_carries_the_hint(
-        _once(LLAMA_H, "bool load_mtp; uint32_t n_ctx_hint; uint32_t n_ubatch_hint; };",
-              "uint32_t n_ctx_hint; bool load_mtp; uint32_t n_ubatch_hint; };"), MODEL)
+        _once(LLAMA_H, "bool load_mtp; uint32_t n_ctx_hint; uint32_t n_ubatch_hint; enum llama_flash_attn_type flash_attn_type_hint; };",
+              "uint32_t n_ctx_hint; bool load_mtp; uint32_t n_ubatch_hint; enum llama_flash_attn_type flash_attn_type_hint; };"), MODEL)
 
 
 def test_mutant_common_drops_the_hint_fails():

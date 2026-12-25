@@ -6,11 +6,12 @@
 // carries the non-flash attention score matrix (n_head x n_ubatch x n_ctx x 4 B), and the SCRATCH zone the planned
 // non-flash attention scratch (n_head x n_ubatch x n_ctx x 2 B x 3). The zones grow only by a rebuild, and nothing is
 // rebuilt while a live model's allocations point into the arena. So a second load planned for a larger context than
-// the first, with a context small enough that RUNTIME and SCRATCH stay at their 512 MiB defaults, finds a zone too
-// small for its Graph floor and nothing else short. The floor is a reservation, not a requirement: what the zone
+// the first, with a context small enough that RUNTIME stays at its 512 MiB default, finds a zone too small for its
+// Graph floor and nothing else that refuses: a non-flash SCRATCH need above its 128 MiB default keeps that zone too
+// (llama.cpp-ni7y). The floor is a reservation, not a requirement: what the zone
 // cannot hold of it is served on the DIRECT path under its cap. The second load keeps the zones as they are, with one
 // "[VRAM-ARENA] device N keeps its ONEDNN zone of" WARN, instead of being refused. A larger context that outgrows
-// RUNTIME or SCRATCH too is a shortfall the keep does not cover, and that load is refused. In the reverse order the
+// RUNTIME too is a shortfall the keep does not cover, and that load is refused. In the reverse order the
 // first load sizes the zone for the larger floor, and the second takes the sufficient path with no keep.
 //
 // Each run loads the model twice through the llama API, creates a context on each load at the context its load was
@@ -60,9 +61,9 @@ constexpr const char * k_count_on      = " 6, 7, 8, 9, 10";
 constexpr int          k_n_predict     = 16;
 // Mistral 7B, 32 heads, at the 512-token micro-batch. The Graph floor is the 64 MiB minimum at a 512-token context
 // and 384 MiB at 4096, so a ONEDNN zone sized for the small one (256 MiB, the zone's minimum) cannot hold the large
-// one's beside the pair. 4096 keeps the other zones at their 512 MiB defaults: the score matrix in the RUNTIME
-// compute term is 256 MiB and the non-flash SCRATCH need 384 MiB. At 8192 they are 512 and 768 MiB, so the large
-// load would outgrow RUNTIME and SCRATCH as well and be refused rather than keep.
+// one's beside the pair. 4096 keeps the RUNTIME zone at its 512 MiB default: the score matrix in its compute term is
+// 256 MiB. The non-flash SCRATCH need of 384 MiB is above the 128 MiB zone, which is kept. At 8192 the score matrix is
+// 512 MiB, so the large load would outgrow RUNTIME as well and be refused rather than keep.
 constexpr uint32_t     k_n_ctx_small   = 512;
 constexpr uint32_t     k_n_ctx_large   = 4096;
 

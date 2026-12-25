@@ -5746,6 +5746,17 @@ if (Python3_Interpreter_FOUND)
         TIMEOUT 120)
 endif()
 
+# Source gate for the arena zones' use lines (SCRATCH, RUNTIME, ONEDNN) and for the graph start holding the SCRATCH zone
+# to the figure the zone plan stored, not to a constant. The pure rules are test-zone-sizing Cases 45 and 57. Host-only,
+# reads the sources as text.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-sycl-scratch-zone-use-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-scratch-zone-use-source.py
+        LABEL "sycl;python;source-assert;mutation"
+        TIMEOUT 120)
+endif()
+
 # Source gate for the load stage's two passes: every device plans and every refusal of the pass is decided before the
 # stage's effects (layer streaming, host zones, the stale ring's release), so a pass refused on any device runs none of
 # them, while a load refused in its late pass has run its early pass's effect, the stale ring's release; the decide

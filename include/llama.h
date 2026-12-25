@@ -384,6 +384,13 @@ extern "C" {
         // ring for this micro-batch and moves routed experts to the host tier when the ring needs their room. The
         // context may still be created with any n_ubatch.
         uint32_t n_ubatch_hint;
+
+        // the flash_attn_type the caller is about to create its context with (llama_context_params::flash_attn_type).
+        // A placement hint, read only when it is DISABLED: a backend that places weights at load (SYCL) then plans a
+        // larger per-op scratch zone, for attention without flash attention. AUTO can still turn out off when the
+        // context resolves it; the load cannot know that, and the context's own memory check covers what the zone
+        // lacks. The context may still be created with either.
+        enum llama_flash_attn_type flash_attn_type_hint;
     };
 
     struct llama_sampler_seq_config {

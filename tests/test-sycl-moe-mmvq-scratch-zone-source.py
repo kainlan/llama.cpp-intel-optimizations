@@ -25,10 +25,11 @@ functions the room is built from, so the bound never makes the reserve refuse a 
 it. It sums its tail once, after rounding the three zones and before any check reads it, with the wrap-checked sum the
 room's tails are summed with, and refuses a sum that wraps with one ERROR line.
 
-A rebuild that something live blocks keeps a SCRATCH zone short of the bound alone when the ONEDNN and RUNTIME zones
-hold their plan, binds the compute arena and keeps the ONEDNN plan, says so through the latched WARN and returns true
-before any teardown of the arena; it is never a new refusal. A ring that alone holds the arena defers that keep with a
-REBUILD_HELD refusal that names the holders, and the load's entry ensure recovers by releasing the ring or asking again.
+A rebuild that something live blocks keeps a SCRATCH zone that holds the default, short of what its plan wants, when
+the ONEDNN and RUNTIME zones hold their plan, binds the compute arena and keeps the ONEDNN plan, says so through the
+latched WARN and returns true before any teardown of the arena; it is never a new refusal. A ring that alone holds the
+arena defers that keep with a REBUILD_HELD refusal that names the holders, and the load's entry ensure recovers by
+releasing the ring or asking again.
 
 The runtime context transaction re-sizes the bound at the context's micro-batch after the oneDNN Graph check, never
 below the plan's figure, raises the published bound (never stores it plainly) only outside a probe, and the raise
@@ -238,7 +239,8 @@ ROOM = "scratch_room = zone_arena_scratch_room(scratch_shape, scratch_other_tail
 ACCEPTED_INIT = "bool scratch_accepted = false;"
 ACCEPTS = "scratch_accepted = zone_arena_scratch_accepts(scratch_shape, scratch_other_tail, scratch_required);"
 BOUND = "const size_t moe_mmvq_bound = unified_cache_get_planned_moe_mmvq_scratch_bytes(dev_id);"
-PLAN_ARGS = "moe_mmvq_bound, scratch_budget_cap, scratch_room);"
+PLAN_ARGS = ("moe_mmvq_bound, scratch_budget_cap, scratch_room, "
+             "scratch_named ? 0 : k_zone_scratch_unplanned_bytes, scratch_floor);")
 ZONE_PLAN = ("const zone_scratch_plan scratch_plan = zone_scratch_zone_plan(scratch_zone, scratch_nonfa, "
              + PLAN_ARGS)
 CLAMP_WARN = ("if (scratch_plan.clamp != zone_scratch_clamp::NONE) { scratch_zone_clamp_warn(dev_id, scratch_plan, "
@@ -281,7 +283,8 @@ def test_witness_zone_ignores_the_bound():
 
 
 def test_witness_zone_plan_reads_no_bound():
-    m = mutate_in(UC, ENSURE_SIG, PLAN_ARGS, "0, scratch_budget_cap, scratch_room);")
+    m = mutate_in(UC, ENSURE_SIG, PLAN_ARGS, "0, scratch_budget_cap, scratch_room, "
+                  "scratch_named ? 0 : k_zone_scratch_unplanned_bytes, scratch_floor);")
     assert not claim_zone_sized_from_the_bound(m)
 
 
@@ -576,7 +579,8 @@ def test_witness_scratch_tail_sums_inline():
 # ---- a blocked rebuild keeps the zone and says so ----
 
 KEEP_BINDS = "{ compute_arena_bind(); } #if GGML_SYCL_DNNL onednn_graph_direct_cap_snapshot_keep(); #endif };"
-KEEP_DEF = ("const auto keep_arena_as_built = [&]() { if (!compute_arena_ptr_ || !vram_owns(compute_arena_ptr_)) "
+KEEP_DEF = ("const auto keep_arena_as_built = [&]() { store_scratch_planned(false); "
+            "if (!compute_arena_ptr_ || !vram_owns(compute_arena_ptr_)) "
             + KEEP_BINDS)
 KEPT = "const size_t scratch_kept = zone_scratch_kept_bytes(scratch_plan, arena_zones.scratch);"
 BLOCKED = "if (scratch_kept < scratch_zone && !zone_arena_rebuild_allowed(holders)) {"
@@ -606,9 +610,9 @@ def claim_blocked_rebuild_keeps_the_zone(uc: str) -> bool:
 
 def test_a_blocked_rebuild_keeps_the_zone_and_says_so_once():
     assert claim_blocked_rebuild_keeps_the_zone(UC), (
-        "a rebuild that live allocations block must keep a SCRATCH zone short of the MoE batched MMVQ bound alone when "
-        "the ONEDNN and RUNTIME zones hold their plan, bind the compute arena, keep the ONEDNN plan, warn once per "
-        "wanted size naming the miss path, and return true before any arena teardown")
+        "a rebuild that live allocations block must keep a SCRATCH zone short of what its plan wants when the ONEDNN "
+        "and RUNTIME zones hold their plan, bind the compute arena, keep the ONEDNN plan, warn once per wanted size "
+        "(naming the miss path for the MoE bound), and return true before any arena teardown")
 
 
 def test_witness_blocked_keep_refuses():

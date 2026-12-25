@@ -701,9 +701,9 @@ def self_test(raws: dict[str, str]) -> int:
                   "const size_t      want       = size;")])
     expect_fail("no-room-on-a-closed-group", "R13", U,
                 [("    if (group.state != allocator_group_state::OPEN || !arena_zone_open(zone)) {\n"
-                  "        if (scratch) {",
+                  "        if (tracked) {",
                   "    if (group.state != allocator_group_state::OPEN || !arena_zone_open(zone)) {\n"
-                  "        *miss = zone_alloc_miss::NO_ROOM;\n        if (scratch) {")])
+                  "        *miss = zone_alloc_miss::NO_ROOM;\n        if (tracked) {")])
     expect_fail("gate-after-the-lock", "R13", U,
                 [("    if (unified_cache_is_graph_compute_active() || ggml_sycl_graph_inflight_count() != 0) {\n"
                   "        return 0;\n    }\n", ""),

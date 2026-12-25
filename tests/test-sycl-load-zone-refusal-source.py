@@ -314,6 +314,7 @@ PUBLISH_SETTERS_TODAY = {
     "unified_cache_set_planned_pp_moe_onednn_row_bytes",
     "unified_cache_set_planned_pp_moe_onednn_n_ubatch",
     "unified_cache_set_planned_pp_moe_onednn_load_n_ubatch",
+    "unified_cache_set_planned_flash_attn_off",
 }
 
 
@@ -418,6 +419,7 @@ KNOWN_GROUP_STORES = (
     ("LOAD_PUBLISHED_GROUP_SCATTER", "unified_cache_set_planned_moe_host_scatter_scratch_bytes("),
     ("LOAD_PUBLISHED_GROUP_ZONE_PLAN", "cache->onednn_zone_plan_store(onednn_zone_plan);"),
     ("LOAD_PUBLISHED_GROUP_MOE_MMVQ", "unified_cache_set_planned_moe_mmvq_scratch_bytes("),
+    ("LOAD_PUBLISHED_GROUP_FLASH_ATTN", "unified_cache_set_planned_flash_attn_off("),
     ("LOAD_PUBLISHED_GROUP_MOE_MMID", "unified_cache_set_planned_moe_mmid_device_pool_bytes("),
 )
 CALL_RE = re.compile(r"\b\w+\(")

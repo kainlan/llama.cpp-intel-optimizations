@@ -4715,49 +4715,74 @@ int main() {
         CHECK(room_over(smaller, 400 * MiB) == 200 * MiB, "the Graph room in the smaller zone is not the floor");
     }
 
-    // ---- Case 45: the SCRATCH zone's use over a cache's life, and the line its teardown logs ----------------------
+    // ---- Case 45: an arena zone's use over a cache's life, and the line its teardown logs ------------------------
     // The high-water keeps the live allocations of the moment it was set; a later placement below it changes neither.
+    // The largest request and the largest miss each keep who asked, the first of equal requests.
     {
         constexpr size_t MiB = 1024ull * 1024ull;
-        using ggml_sycl::zone_scratch_use;
-        using ggml_sycl::zone_scratch_use_note_alloc;
-        using ggml_sycl::zone_scratch_use_note_miss;
-        using ggml_sycl::zone_scratch_use_text;
+        using ggml_sycl::zone_request_origin;
+        using ggml_sycl::zone_use;
+        using ggml_sycl::zone_use_note_alloc;
+        using ggml_sycl::zone_use_note_miss;
+        using ggml_sycl::zone_use_text;
 
-        zone_scratch_use use;
-        CHECK(zone_scratch_use_text(use, 1, 512 * MiB).empty(), "an unused zone printed a line");
+        const zone_request_origin moe{ "moe_q8_1", "/src/ggml-sycl/mmvq.cpp", 10 };
+        const zone_request_origin ids{ "moe_ids", "/src/ggml-sycl/mmvq.cpp", 20 };
+        const zone_request_origin unnamed{ nullptr, "/src/ggml-sycl/getrows.cpp", 234 };
 
-        zone_scratch_use_note_alloc(use, 2 * MiB, 2 * MiB, 1);
-        zone_scratch_use_note_alloc(use, 9 * MiB, 11 * MiB, 2);
-        zone_scratch_use_note_alloc(use, 1 * MiB, 3 * MiB, 2);  // after frees: below the high-water
+        zone_use use;
+        CHECK(zone_use_text(use, "SCRATCH", 1, 512 * MiB).empty(), "an unused zone printed a line");
+
+        zone_use_note_alloc(use, 2 * MiB, 2 * MiB, 1, ids);
+        zone_use_note_alloc(use, 9 * MiB, 11 * MiB, 2, moe);
+        zone_use_note_alloc(use, 1 * MiB, 3 * MiB, 2, ids);  // after frees: below the high-water
         CHECK(use.requests == 3 && use.largest_request_bytes == 9 * MiB, "placements were not counted");
+        CHECK(std::strcmp(use.largest_request_name, "moe_q8_1") == 0, "the largest request lost its name");
         CHECK(use.high_water_bytes == 11 * MiB && use.live_at_high_water == 2,
               "the high-water did not keep the allocations live when it was set");
-        zone_scratch_use_note_alloc(use, 4 * MiB, 11 * MiB, 5);
+        zone_use_note_alloc(use, 9 * MiB, 11 * MiB, 5, ids);
         CHECK(use.live_at_high_water == 2, "an equal used figure replaced the high-water's moment");
+        CHECK(std::strcmp(use.largest_request_name, "moe_q8_1") == 0, "an equal request renamed the largest");
         CHECK(use.misses == 0 && use.miss_bytes == 0, "a placement counted as a miss");
 
-        zone_scratch_use_note_miss(use, 600 * MiB);
-        zone_scratch_use_note_miss(use, 40 * MiB);
+        zone_use_note_miss(use, 600 * MiB, unnamed);
+        zone_use_note_miss(use, 40 * MiB, moe);
         CHECK(use.misses == 2 && use.miss_bytes == 640 * MiB && use.largest_miss_bytes == 600 * MiB,
               "misses were not counted");
-        zone_scratch_use_note_miss(use, SIZE_MAX);
+        CHECK(std::strcmp(use.largest_miss_name, "getrows.cpp:234") == 0, "a request with no purpose lost its line");
+        zone_use_note_miss(use, SIZE_MAX, {});
         CHECK(use.miss_bytes == SIZE_MAX, "the missed bytes did not saturate");
+        CHECK(std::strcmp(use.largest_miss_name, "unnamed") == 0, "a request with no origin has no name");
 
-        zone_scratch_use only_misses;
-        zone_scratch_use_note_miss(only_misses, MiB);
-        CHECK(!zone_scratch_use_text(only_misses, 0, 0).empty(), "a zone that only missed printed nothing");
+        zone_use only_misses;
+        zone_use_note_miss(only_misses, MiB, moe);
+        CHECK(!zone_use_text(only_misses, "ONEDNN", 0, 0).empty(), "a zone that only missed printed nothing");
 
-        zone_scratch_use shown;
-        zone_scratch_use_note_alloc(shown, 9 * MiB, 13 * MiB + MiB / 2, 3);
-        zone_scratch_use_note_miss(shown, 2 * MiB);
-        const std::string line = zone_scratch_use_text(shown, 1, 512 * MiB);
+        // A purpose longer than the field is cut, never overrun.
+        const std::string long_purpose(200, 'x');
+        zone_use          long_name;
+        zone_use_note_alloc(long_name, MiB, MiB, 1, { long_purpose.c_str(), nullptr, 0 });
+        CHECK(std::strlen(long_name.largest_request_name) == sizeof(long_name.largest_request_name) - 1,
+              "a long purpose was not cut to the field");
+
+        zone_use shown;
+        zone_use_note_alloc(shown, 9 * MiB, 13 * MiB + MiB / 2, 3, moe);
+        zone_use_note_miss(shown, 2 * MiB, ids);
+        const std::string line = zone_use_text(shown, "SCRATCH", 1, 512 * MiB);
         CHECK(line ==
                   "[UNIFIED-CACHE] SCRATCH zone use: device=1 high-water=13.50 MB of 512.00 MB with 3 allocations "
-                  "live, largest request=9.00 MB, requests placed=1; zone misses (placements the zone refused, "
-                  "each spilled to raw device memory or refused by its caller): requests=1 bytes=2.00 MB "
-                  "largest=2.00 MB",
+                  "live, largest request=9.00 MB (moe_q8_1), requests placed=1; zone misses (placements the zone "
+                  "refused, each placed elsewhere or refused by its caller): requests=1 bytes=2.00 MB largest=2.00 MB "
+                  "(moe_ids)",
               "the teardown line's text changed");
+
+        zone_use placed_only;
+        zone_use_note_alloc(placed_only, MiB, MiB, 1, unnamed);
+        CHECK(zone_use_text(placed_only, "RUNTIME", 0, 64 * MiB) ==
+                  "[UNIFIED-CACHE] RUNTIME zone use: device=0 high-water=1.00 MB of 64.00 MB with 1 allocations live, "
+                  "largest request=1.00 MB (getrows.cpp:234), requests placed=1; zone misses (placements the zone "
+                  "refused, each placed elsewhere or refused by its caller): requests=0 bytes=0.00 MB largest=0.00 MB",
+              "a zone with no miss named one");
     }
 
     // ---- Case 46: the MoE batched MMVQ scratch one op holds, and the sum over a model's expert ops ---------------
@@ -5006,8 +5031,8 @@ int main() {
         CHECK(plan.required == 16 * MiB && plan.wanted == 16 * MiB, "a zone with no raise is not its default");
         CHECK(plan_of(0, 40 * layer_row * 2048).clamp == zone_scratch_clamp::NONE, "no limit clamped the bound");
 
-        // A rebuild something live blocks keeps a zone short of the bound alone, and asks the whole plan of one short
-        // of what it must hold, or of one that holds it all.
+        // A rebuild something live blocks keeps a zone that holds the default, and asks the whole plan of one short of
+        // the default, or of one that holds it all.
         plan = plan_of(0, 40 * layer_row * 2048);
         CHECK(zone_scratch_kept_bytes(plan, 1024 * MiB) == plan.wanted, "a zone that holds the bound was kept short");
         CHECK(zone_scratch_kept_bytes(plan, plan.wanted) == plan.wanted, "a zone of exactly the bound was kept short");
@@ -5017,7 +5042,9 @@ int main() {
         CHECK(zone_scratch_kept_bytes(plan, 256 * MiB) == plan.wanted,
               "a zone short of what it must hold was kept as if only the bound were short");
         plan = plan_of(640 * MiB, 700 * MiB);
-        CHECK(zone_scratch_kept_bytes(plan, 600 * MiB) == 700 * MiB, "a zone short of the non-FA raise was kept");
+        CHECK(zone_scratch_kept_bytes(plan, 600 * MiB) == 600 * MiB,
+              "a zone holding the default was refused for the non-FA raise");
+        CHECK(zone_scratch_kept_bytes(plan, 256 * MiB) == 700 * MiB, "a zone short of the default was kept");
         CHECK(zone_scratch_kept_bytes(plan, 660 * MiB) == 660 * MiB, "a zone that holds the non-FA raise was not kept");
 
         // A SCRATCH WARN that latches on a figure: once per figure, again only for a larger one.
@@ -5899,6 +5926,172 @@ int main() {
         facts                 = soa_facts("fc.weight", 33280);
         facts.reorder_allowed = false;
         CHECK(!certain(facts), "no reorder");
+    }
+
+    // ---- Case 57: what a graph start holds the SCRATCH zone to (llama.cpp-ni7y) ----------------------------------
+    // The demand is the figure the plan says the zone must hold, stored by the ensure that planned it, not a constant.
+    {
+        constexpr size_t MiB = 1024ull * 1024ull;
+        using ggml_sycl::zone_scratch_graph_start;
+        using ggml_sycl::zone_scratch_planned_next;
+        using ggml_sycl::zone_scratch_start;
+
+        // A zone planned below 512 MiB starts a graph when it is empty, and not when something holds part of it.
+        CHECK(zone_scratch_graph_start(64 * MiB, 64 * MiB, 64 * MiB) == zone_scratch_start::OK,
+              "a 64 MiB plan in an empty 64 MiB zone was refused");
+        CHECK(zone_scratch_graph_start(64 * MiB, 64 * MiB, 63 * MiB) == zone_scratch_start::NOT_RELEASED,
+              "a held zone passed");
+        CHECK(zone_scratch_graph_start(512 * MiB, 64 * MiB, 64 * MiB) == zone_scratch_start::UNDER_PLANNED,
+              "a zone short of its plan passed");
+        // A zone the MoE bound raised above the plan's figure may hold that excess at a graph start.
+        CHECK(zone_scratch_graph_start(512 * MiB, 900 * MiB, 512 * MiB) == zone_scratch_start::OK,
+              "the excess over the plan was demanded");
+
+        // A rebuilt zone takes this plan's figure, whatever an earlier one asked.
+        CHECK(zone_scratch_planned_next(800 * MiB, 64 * MiB, 64 * MiB, 64 * MiB, true) == 64 * MiB,
+              "a rebuild kept the earlier figure");
+        // A kept zone still holds the earlier, larger plan's consumers.
+        CHECK(zone_scratch_planned_next(800 * MiB, 64 * MiB, 64 * MiB, 900 * MiB, false) == 800 * MiB,
+              "a smaller plan shrank the kept zone's figure");
+        CHECK(zone_scratch_planned_next(64 * MiB, 800 * MiB, 64 * MiB, 900 * MiB, false) == 800 * MiB,
+              "a larger plan did not raise the figure");
+        // A zone kept above the default and below this plan is held to all of itself (llama.cpp-ni7y).
+        CHECK(zone_scratch_planned_next(128 * MiB, 384 * MiB, 128 * MiB, 359 * MiB, false) == 359 * MiB,
+              "a zone kept short of the plan was not held to its capacity");
+        // A kept zone of exactly the floor is held to its capacity.
+        CHECK(zone_scratch_planned_next(64 * MiB, 800 * MiB, 64 * MiB, 64 * MiB, false) == 64 * MiB,
+              "a zone that cannot hold the plan was held to it");
+        // A zone below the floor keeps the plan's figure, so the graph start refuses it: a give-back keep stores
+        // without having compared the zone with anything.
+        CHECK(zone_scratch_planned_next(64 * MiB, 384 * MiB, 128 * MiB, 64 * MiB, false) == 384 * MiB,
+              "a zone below the floor was held to its capacity");
+        CHECK(zone_scratch_graph_start(zone_scratch_planned_next(0, 128 * MiB, 128 * MiB, 64 * MiB, false), 64 * MiB,
+                                       64 * MiB) == zone_scratch_start::UNDER_PLANNED,
+              "a graph start accepted a zone below the floor");
+    }
+
+    // ---- Case 58: the default SCRATCH floor, and the room it leaves beside the MoE bound (llama.cpp-ni7y) ----------
+    // A plan with no consumer holds the floor alone. A non-FA or MoE plan holds at least its consumer's bytes, and a
+    // MoE plan holds the floor on top of its bound, so consumers without a plan keep their room beside it.
+    {
+        constexpr size_t MiB = 1024ull * 1024ull;
+        using ggml_sycl::k_zone_scratch_unplanned_bytes;
+        using ggml_sycl::zone_scratch_clamp;
+        using ggml_sycl::zone_scratch_plan;
+        using ggml_sycl::zone_scratch_zone_plan;
+
+        constexpr size_t floor = k_zone_scratch_unplanned_bytes;
+        CHECK(floor == 128 * MiB, "the floor for consumers without a plan is not 128 MiB");
+
+        zone_scratch_plan plan = zone_scratch_zone_plan(floor, 0, 0, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(plan.required == floor && plan.wanted == floor, "a plan with no consumer does not hold the floor alone");
+        plan = zone_scratch_zone_plan(16 * MiB, 0, 0, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(plan.wanted == 16 * MiB, "a plan with no bound got the room that goes beside a bound");
+
+        // A MoE plan: the bound of a 72-op model at 512 rows, and one smaller than the floor.
+        for (const size_t bound : { 231 * MiB, 6 * MiB, 700 * MiB }) {
+            plan = zone_scratch_zone_plan(floor, 0, bound, SIZE_MAX, SIZE_MAX, floor);
+            CHECK(plan.wanted == bound + floor, "a MoE plan does not hold the floor on top of its bound");
+            CHECK(plan.required == floor, "the MoE bound became bytes a rebuild must get");
+            CHECK(plan.clamp == zone_scratch_clamp::NONE, "a MoE plan within its limits clamped");
+        }
+
+        // A non-FA plan holds the larger of the floor and its estimate, as before.
+        plan = zone_scratch_zone_plan(floor, 384 * MiB, 0, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(plan.required == 384 * MiB && plan.wanted == 384 * MiB, "a non-FA plan is short of its estimate");
+        plan = zone_scratch_zone_plan(floor, 48 * MiB, 0, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(plan.required == floor && plan.wanted == floor, "a small non-FA estimate moved the floor");
+
+        // A limit between the bound and the bound plus the floor keeps the bound whole and drops room, with no clamp.
+        plan = zone_scratch_zone_plan(floor, 0, 700 * MiB, 800 * MiB, SIZE_MAX, floor);
+        CHECK(plan.wanted == 800 * MiB && plan.clamp == zone_scratch_clamp::NONE,
+              "a limit that holds the bound named a clamp");
+        plan = zone_scratch_zone_plan(floor, 0, 900 * MiB, 800 * MiB, SIZE_MAX, floor);
+        CHECK(plan.wanted == 800 * MiB && plan.clamp == zone_scratch_clamp::BUDGET, "a short bound named no clamp");
+        // The sum saturates.
+        plan = zone_scratch_zone_plan(floor, 0, SIZE_MAX - 1, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(plan.wanted == SIZE_MAX, "the bound plus the floor wrapped");
+
+        // No headroom (GGML_SYCL_COMPUTE_ARENA_MB names the zone): the plan is the larger of the two, as before.
+        plan = zone_scratch_zone_plan(1024 * MiB, 0, 231 * MiB, SIZE_MAX, SIZE_MAX, 0);
+        CHECK(plan.wanted == 1024 * MiB, "a named zone size grew by the MoE bound");
+    }
+
+    // ---- Case 60: the non-FA guard's reserve over the SCRATCH zone the arena has (llama.cpp-ni7y) -------------------
+    // The reserve was fitted with a 512 MiB zone holding part of the staging: what a smaller zone does not hold has to
+    // come from outside the arena too.
+    {
+        constexpr size_t MiB = 1024ull * 1024ull;
+        using ggml_sycl::zone_nonfa_outside_reserve_bytes;
+        CHECK(ggml_sycl::k_zone_nonfa_fit_scratch_bytes == 512 * MiB, "the reserve was fitted with a 512 MiB zone");
+        CHECK(zone_nonfa_outside_reserve_bytes(928 * MiB, 128 * MiB) == 1312 * MiB,
+              "a 128 MiB zone did not add the 384 MiB it no longer holds");
+        CHECK(zone_nonfa_outside_reserve_bytes(928 * MiB, 0) == 1440 * MiB, "no zone did not add all 512 MiB");
+        CHECK(zone_nonfa_outside_reserve_bytes(928 * MiB, 512 * MiB) == 928 * MiB, "the fitted zone moved the reserve");
+        CHECK(zone_nonfa_outside_reserve_bytes(928 * MiB, 900 * MiB) == 928 * MiB, "a larger zone lowered the reserve");
+        CHECK(zone_nonfa_outside_reserve_bytes(SIZE_MAX - 1, 0) == SIZE_MAX, "the reserve wrapped");
+    }
+
+    // ---- Case 59: what a blocked rebuild keeps a SCRATCH zone at (llama.cpp-ni7y) ---------------------------------
+    // Above the default floor nothing the plan asks refuses a zone that something live holds: the non-FA consumer and
+    // the expert ops take device memory outside the arena for what it does not hold. Below the floor it refuses.
+    {
+        constexpr size_t MiB = 1024ull * 1024ull;
+        using ggml_sycl::zone_scratch_kept_bytes;
+        using ggml_sycl::zone_scratch_plan;
+        using ggml_sycl::zone_scratch_zone_plan;
+
+        constexpr size_t  floor = ggml_sycl::k_zone_scratch_unplanned_bytes;
+        // A second load over a zone of the floor's size, with an accepted context's non-FA shape still recorded.
+        zone_scratch_plan plan  = zone_scratch_zone_plan(floor, 384 * MiB, 0, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(plan.wanted == 384 * MiB, "a rebuild no longer targets the non-FA estimate");
+        CHECK(zone_scratch_kept_bytes(plan, floor) == floor, "a zone holding the floor was refused for the estimate");
+        CHECK(zone_scratch_kept_bytes(plan, 256 * MiB) == 256 * MiB, "a zone above the floor was not kept");
+        CHECK(zone_scratch_kept_bytes(plan, 384 * MiB) == 384 * MiB, "a zone holding the estimate was not kept");
+        // With a MoE bound beside the estimate the floor still decides.
+        plan = zone_scratch_zone_plan(floor, 384 * MiB, 700 * MiB, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(zone_scratch_kept_bytes(plan, floor) == floor, "a zone holding the floor was refused for the bound");
+        // Below the floor the zone is short of what every consumer without a plan was promised.
+        plan = zone_scratch_zone_plan(floor, 384 * MiB, 0, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(zone_scratch_kept_bytes(plan, floor - 1) == plan.wanted, "a zone below the floor was kept");
+        // A named size is the floor: a zone short of it is refused.
+        plan = zone_scratch_zone_plan(1024 * MiB, 384 * MiB, 0, SIZE_MAX, SIZE_MAX, 0);
+        CHECK(zone_scratch_kept_bytes(plan, 512 * MiB) == plan.wanted, "a zone below a named size was kept");
+    }
+
+    // ---- Case 61: the SCRATCH default of a load without flash attention (llama.cpp-ni7y) ----------------------------
+    // Its caller said so at load, so the plan starts from the zone the non-FA guard's reserve was fitted with, and the
+    // floor stays what every zone holds: a zone something live keeps at the floor is kept, not refused.
+    {
+        constexpr size_t MiB = 1024ull * 1024ull;
+        using ggml_sycl::zone_scratch_default_bytes;
+        using ggml_sycl::zone_scratch_kept_bytes;
+        using ggml_sycl::zone_scratch_plan;
+        using ggml_sycl::zone_scratch_planned_next;
+        using ggml_sycl::zone_scratch_zone_plan;
+
+        constexpr size_t floor = ggml_sycl::k_zone_scratch_unplanned_bytes;
+        CHECK(zone_scratch_default_bytes(floor, false, false) == floor, "a load with flash attention got more");
+        CHECK(zone_scratch_default_bytes(floor, false, true) == 512 * MiB,
+              "a load without flash attention did not get the fitted zone");
+        // GGML_SYCL_COMPUTE_ARENA_MB wins over both, whatever it names.
+        for (const size_t named : { size_t{ 0 }, 64 * MiB, 1024 * MiB }) {
+            CHECK(zone_scratch_default_bytes(named, true, false) == named, "a named size was changed");
+            CHECK(zone_scratch_default_bytes(named, true, true) == named, "a named size was raised");
+        }
+
+        const zone_scratch_plan plan =
+            zone_scratch_zone_plan(512 * MiB, 0, 0, SIZE_MAX, SIZE_MAX, floor, /*floor_bytes=*/floor);
+        CHECK(plan.floor == floor && plan.required == 512 * MiB && plan.wanted == 512 * MiB,
+              "the fitted default moved the floor, or did not become what the zone must hold");
+        CHECK(zone_scratch_kept_bytes(plan, floor) == floor,
+              "a second load without flash attention was refused for the fitted zone");
+        CHECK(zone_scratch_kept_bytes(plan, floor - 1) == plan.wanted, "a zone below the floor was kept");
+        CHECK(zone_scratch_planned_next(floor, plan.required, plan.floor, floor, false) == floor,
+              "a graph start demands more than the kept zone holds");
+        // A floor above the default is no floor: a named zone below the floor argument is held to its name.
+        CHECK(zone_scratch_zone_plan(64 * MiB, 0, 0, SIZE_MAX, SIZE_MAX, 0, floor).floor == 64 * MiB,
+              "the floor rose above the default");
     }
 
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");

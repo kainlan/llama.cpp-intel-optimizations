@@ -246,6 +246,16 @@ def claim_draft_asks_for_its_context(spec: str) -> bool:
     return at >= 0 and ordered(n[at:], *SPEC_STEPS) and n.count("mparams.n_ctx_hint =") == 1
 
 
+# The flash-attention hint: common passes -fa to every load it makes, the draft paths among them (they build their
+# model params with common_model_params_to_llama).
+COMMON_FA_CALL = "mparams.flash_attn_type_hint = params.flash_attn_type;"
+
+
+def claim_common_passes_flash_attn(common: str) -> bool:
+    n = norm(common)
+    return COMMON_FA_CALL in body(n, COMMON_SIG) and n.count("mparams.flash_attn_type_hint =") == 1
+
+
 # ---- the resolution -------------------------------------------------------------------------------------------------
 
 
@@ -494,7 +504,168 @@ def claim_bench_tells_the_largest_shared_context(bench: str) -> bool:
     return SHARED_CTX_HINT in loop and loop.index(SHARED_CTX_HINT) < loop.index("if (do_fit) {")
 
 
+SHARED_FA_SIG = ("static llama_flash_attn_type bench_shared_load_flash_attn(const std::vector<cmd_params_instance> & "
+                 "instances, size_t i)")
+SHARED_FA_HINT = "mparams.flash_attn_type_hint = bench_shared_load_flash_attn(params_instances, params_idx - 1);"
+BENCH_FA = "mparams.flash_attn_type_hint = flash_attn;"
+SHARED_FA_ANY = ("for (size_t j = i + 1; j < instances.size() && instances[j].equal_mparams(instances[i]); ++j) { "
+                 "if (instances[j].flash_attn == LLAMA_FLASH_ATTN_TYPE_DISABLED) { "
+                 "return LLAMA_FLASH_ATTN_TYPE_DISABLED; } } return instances[i].flash_attn;")
+
+
+def claim_bench_tells_flash_attn_off(bench: str) -> bool:
+    """A change of -fa does not reload the model, so the load is told DISABLED when any of the consecutive instances
+    that share it runs without flash attention."""
+    n = norm(bench)
+    at = n.find("auto mparams = inst.to_llama_mparams();")
+    if at < 0 or "if (do_fit) {" not in n[at:]:
+        return False
+    loop = n[at:]
+    return (SHARED_FA_ANY in body(n, SHARED_FA_SIG) and BENCH_FA in n and SHARED_FA_HINT in loop
+            and loop.index(SHARED_FA_HINT) < loop.index("if (do_fit) {")
+            and "flash_attn" not in body(n, "bool equal_mparams(const cmd_params_instance & other) const"))
+
+
+# ---- model params built by hand -------------------------------------------------------------------------------------
+
+# A file that builds its own llama_model_params and also gives a context a flash_attn_type has to tell the load: the
+# load plans for flash attention unless llama_model_params::flash_attn_type_hint says it is off. The diffusion CLI and
+# libmtmd's own loads both passed -fa to the context and not to the load.
+HAND_DIRS = ("common", "examples", "tools", "src")
+HAND_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".mm")
+# a call, not the definition or the declaration in include/llama.h
+HAND_MODEL_PARAMS_RE = re.compile(r"(?<!llama_model_params )\bllama_model_default_params\s*\(\s*\)")
+HAND_FA_WRITE_RE = re.compile(r"(?:\.|->)\s*flash_attn_type\s*=(?!=)\s*([^;,}]+)")
+HAND_HINT_RE = re.compile(r"(?:\.|->)\s*flash_attn_type_hint\s*=(?!=)")
+
+
+def _fa_values(n: str) -> list:
+    return [v.strip() for v in HAND_FA_WRITE_RE.findall(n)]
+
+
+def _writes_enabled_only(n: str) -> bool:
+    return set(_fa_values(n)) == {"LLAMA_FLASH_ATTN_TYPE_ENABLED"}
+
+
+def _default_params_are_a_baseline_only(n: str) -> bool:
+    calls = len(HAND_MODEL_PARAMS_RE.findall(n))
+    bound = n.count("const llama_model_params default_mparams = llama_model_default_params();")
+    return calls == bound and re.search(r"[(,&*]\s*default_mparams\b", n) is None
+
+
+# path: (why the file needs no hint, the predicate that keeps the reason true)
+HAND_ALLOW = {
+    "common/fit.cpp": ("its llama_model_default_params() is the baseline it compares the caller's params with; the "
+                       "params it loads with come from the caller or from common_model_params_to_llama",
+                       _default_params_are_a_baseline_only),
+    "tools/sycl-kernel-bench/kernels/glimmer-pp/capture.cpp": (
+        "it only turns flash attention on, and the hint is read only when it is DISABLED", _writes_enabled_only),
+    "tools/sycl-kernel-bench/kernels/glimmer-pp/qualify.cpp": (
+        "it only turns flash attention on, and the hint is read only when it is DISABLED", _writes_enabled_only),
+}
+
+
+def hand_built_tree() -> dict:
+    """path -> normalized text of every file under HAND_DIRS that calls llama_model_default_params()."""
+    tree = {}
+    for top in HAND_DIRS:
+        for path in sorted((ROOT / top).rglob("*")):
+            if path.suffix in HAND_SUFFIXES and path.is_file():
+                text = path.read_text(errors="replace")
+                if "llama_model_default_params" in text:
+                    n = norm(text)
+                    if HAND_MODEL_PARAMS_RE.search(n):
+                        tree[path.relative_to(ROOT).as_posix()] = n
+    return tree
+
+
+def hand_built_needs_hint(n: str) -> bool:
+    """The file's contexts can run with something else than the default: it writes a flash_attn_type other than AUTO,
+    or takes its context params from common_context_params_to_llama, which carries -fa."""
+    return (any(v != "LLAMA_FLASH_ATTN_TYPE_AUTO" for v in _fa_values(n))
+            or "common_context_params_to_llama(" in n)
+
+
+def claim_hand_built_params_carry_flash_attn(tree: dict) -> bool:
+    for path, n in tree.items():
+        if not hand_built_needs_hint(n):
+            continue
+        if path in HAND_ALLOW:
+            if not HAND_ALLOW[path][1](n):
+                return False
+        elif not HAND_HINT_RE.search(n):
+            return False
+    # an entry for a file that no longer needs one is stale
+    return all(path in tree and hand_built_needs_hint(tree[path]) for path in HAND_ALLOW)
+
+
 # ---- the claims hold on the tree ------------------------------------------------------------------------------------
+
+
+def test_hand_built_params_carry_flash_attn():
+    tree = hand_built_tree()
+    # the census sees the sites that set it today, so it cannot pass by reading nothing
+    for path in (COMMON_REL, BENCH_REL, "examples/diffusion/diffusion-cli.cpp", "tools/mtmd/mtmd.cpp"):
+        assert path in tree and hand_built_needs_hint(tree[path]), path
+    missing = [p for p, n in tree.items()
+               if hand_built_needs_hint(n) and p not in HAND_ALLOW and not HAND_HINT_RE.search(n)]
+    assert claim_hand_built_params_carry_flash_attn(tree), "no flash_attn_type_hint in: " + ", ".join(missing)
+
+
+def _hand_mutant(path: str, old: str, new: str) -> dict:
+    tree = hand_built_tree()
+    tree[path] = _once(tree[path], old, new)
+    return tree
+
+
+def test_mutant_diffusion_drops_the_hint_fails():
+    tree = _hand_mutant("examples/diffusion/diffusion-cli.cpp",
+                        "model_params.flash_attn_type_hint = params.flash_attn_type;", "")
+    assert not claim_hand_built_params_carry_flash_attn(tree)
+
+
+def test_mutant_mtmd_drops_the_hint_fails():
+    tree = _hand_mutant("tools/mtmd/mtmd.cpp", "mparams.flash_attn_type_hint = flash_attn_type;", "")
+    assert not claim_hand_built_params_carry_flash_attn(tree)
+
+
+def test_mutant_an_allowed_tool_turns_flash_attn_off_fails():
+    tree = _hand_mutant("tools/sycl-kernel-bench/kernels/glimmer-pp/capture.cpp",
+                        "cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;",
+                        "cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;")
+    assert not claim_hand_built_params_carry_flash_attn(tree)
+
+
+def test_mutant_the_fit_loads_its_baseline_fails():
+    tree = hand_built_tree()
+    tree["common/fit.cpp"] += " llama_model_load_from_file(path, default_mparams);"
+    assert not claim_hand_built_params_carry_flash_attn(tree)
+
+
+
+def test_common_passes_flash_attn():
+    assert claim_common_passes_flash_attn(COMMON)
+
+
+def test_mutant_common_drops_flash_attn_fails():
+    assert not claim_common_passes_flash_attn(_once(COMMON, COMMON_FA_CALL, ""))
+
+
+def test_bench_tells_flash_attn_off():
+    assert claim_bench_tells_flash_attn_off(read(BENCH_REL))
+
+
+def test_mutant_bench_tells_the_first_flash_attn_fails():
+    bench = read(BENCH_REL)
+    text = _once(bench, SHARED_FA_HINT, "mparams.flash_attn_type_hint = inst.flash_attn;")
+    assert not claim_bench_tells_flash_attn_off(text)
+
+
+def test_mutant_bench_flash_attn_ignores_the_run_fails():
+    bench = read(BENCH_REL)
+    text = _once(bench, "return LLAMA_FLASH_ATTN_TYPE_DISABLED; } }", "return instances[i].flash_attn; } }")
+    assert not claim_bench_tells_flash_attn_off(text)
+
 
 
 def test_api_defines_the_default():
@@ -715,7 +886,7 @@ def test_mutant_loader_drops_the_provenance_fails():
 
 def test_mutant_loader_resolves_twice_fails():
     """A second call elsewhere in llama-model.cpp, here in the placement envelope."""
-    env_sig = "static ggml_sycl_placement_envelope llama_model_sycl_make_placement_envelope()"
+    env_sig = "static ggml_sycl_placement_envelope llama_model_sycl_make_placement_envelope(const llama_model & model)"
     n = norm(MODEL)
     at = n.find(env_sig)
     assert at >= 0

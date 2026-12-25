@@ -174,7 +174,9 @@ COMMON_IMPL_CODE = _blank_comments(COMMON_IMPL)
 # ggml_backend_sycl_test_* is a PRIVATE_TESTING seam and must sit inside an `#if defined(GGML_SYCL_PRIVATE_TESTING)`
 # block; several hooks may share one block. A function with any other name is production code, needs no guard, and
 # is not required to have one. The next adder is the L4 lane (impl/moua-l4).
-OWNER_FIRST_BASELINE_SITES = 24
+# llama.cpp-ni7y retired one: the op temp pool's host-pinned fallback, which gave a GPU op host memory when the
+# SCRATCH zone refused (24->23).
+OWNER_FIRST_BASELINE_SITES = 23
 NAMED_OWNER_FIRST_SITES = (
     ("ggml_backend_sycl_test_park_tenant_staging",
      "zhcn C7a (cec4a5f10): parks one host-pinned STAGING entry under a tenant cohort for the replay-only-call "

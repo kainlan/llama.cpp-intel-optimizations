@@ -2887,9 +2887,9 @@ static bool reserve_ring_and_pair(unified_cache & cache, int device) {
 
 // The budget of a hand-built cache in which a load's start reserves the arena again (reserve_released_arena). That
 // reserve builds the early arena the cache's constructor builds: the whole budget, with zones sized from the start
-// terms, a 512 MiB SCRATCH zone and a 512 MiB RUNTIME zone (the GGML_SYCL_COMPUTE_ARENA_MB and
+// terms, a 128 MiB SCRATCH zone and a 512 MiB RUNTIME zone (the GGML_SYCL_COMPUTE_ARENA_MB and
 // GGML_SYCL_RUNTIME_ARENA_MB defaults) and a 256 MiB ONEDNN zone, beside a KV and weight zone of at least 16 MiB:
-// 1296 MiB. Published terms only raise those zones, so a 64 MiB cache's start reserve is refused on every card, and
+// 912 MiB. Published terms only raise those zones, so a 64 MiB cache's start reserve is refused on every card, and
 // an arm on one measures no start. The arms that score the start's reserve run it at the zones a real start builds,
 // on a cache that holds them: 2 GiB of VRAM, held from the cache's construction to the arm's end (well under a
 // second), except between a release and the reserve after it. A card that cannot reserve it skips the arm.
