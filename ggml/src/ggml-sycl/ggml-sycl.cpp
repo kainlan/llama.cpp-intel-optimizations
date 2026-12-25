@@ -121651,9 +121651,23 @@ static bool ggml_sycl_qwen4_decode_moe_planned(ggml_backend_sycl_context &   ctx
     return ggml_sycl_qwen4_decode_moe_resident(ctx, cgraph, b, ggml_sycl_qwen4_decode_moe_hooks(ctx, bindings));
 }
 
-// The replan epoch a segment slot's plan holds for, or 0 while no plan depends on where the experts are.
-static uint64_t moe_segment_slot_plan_epoch() {
-    return ggml_sycl_qwen4_decode_moe_enabled() ? ggml_sycl::moe_route_table_current_replan_epoch() : 0;
+// Whether the segment plan of this graph depends on where the experts are: only one with a Qwen4 MoE block does,
+// resident or not. A graph of any other model keeps its slots across a replan.
+static bool ggml_sycl_qwen4_decode_moe_in_graph(const ggml_cgraph * cgraph) {
+    if (!ggml_sycl_qwen4_decode_moe_enabled()) {
+        return false;
+    }
+    ggml_sycl::qwen4_moe::block b;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op == GGML_OP_SOFT_MAX && ggml_sycl::qwen4_moe::walk(cgraph, i, b)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool moe_segment_slot_plan_current(const ggml_backend_sycl_context::moe_segment_slot & slot) {
+    return !slot.plan_by_residency || slot.plan_epoch == ggml_sycl::moe_route_table_current_replan_epoch();
 }
 
 // The fused Qwen4 MoE decode block (qwen4-decode-moe.hpp, GGML_SYCL_QWEN4_FUSED_DECODE) at node i, ending before
@@ -127520,7 +127534,8 @@ static void moe_graph_record_segment_slot(ggml_backend_sycl_context *           
     ggml_sycl_moe_precomputed_skip_new_graph();
     moe_segmented_dispatch_scope segmented_scope;
 
-    slot.plan_epoch                                         = moe_segment_slot_plan_epoch();
+    slot.plan_epoch                                         = ggml_sycl::moe_route_table_current_replan_epoch();
+    slot.plan_by_residency                                  = ggml_sycl_qwen4_decode_moe_in_graph(cgraph);
     const std::vector<moe_graph_keyed_item> plan            = moe_graph_keyed_plan(sycl_ctx, cgraph);
     queue_ptr                               stream          = sycl_ctx->stream();
     const int                               device          = sycl_ctx->device;
@@ -139674,7 +139689,7 @@ normal_dispatch:
                         if (!slot) {
                             // The gateway swapped an input's staging buffer and retired every slot after begin().
                             compute_impl_unlocked();
-                        } else if (slot->plan_epoch != moe_segment_slot_plan_epoch()) {
+                        } else if (!moe_segment_slot_plan_current(*slot)) {
                             // Experts may have moved, and the plan chose the fused blocks by where they were.
                             GGML_SYCL_DEBUG("[SYCL-SEG-SLOT] replan under a slot; re-recording\n");
                             sycl_ctx->moe_segment_slots.forget(slot_key);

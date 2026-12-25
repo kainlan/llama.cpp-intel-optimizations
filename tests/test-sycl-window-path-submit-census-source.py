@@ -212,8 +212,7 @@ FILES = [
     # host_task bodies (a host_task on the device queue counts, see the docstring)
     "cpu-dispatch.cpp",
     # the fused decode MoE block (router, gate and up, down): ggml_sycl_qwen4_decode_moe_dispatch (ggml-sycl.cpp) calls
-    # ggml_sycl_qwen4_decode_moe_try for 1 to 4 rows of a resident Qwen4 layer; opt-in GGML_SYCL_QWEN4_FUSED_DECODE, so
-    # like the XMX sorted MoE route it is kept so it stays censused
+    # ggml_sycl_qwen4_decode_moe_try for 1 to 4 rows of a resident Qwen4 layer; on unless GGML_SYCL_QWEN4_FUSED_DECODE=0
     "qwen4-decode-moe.cpp",
 ]
 

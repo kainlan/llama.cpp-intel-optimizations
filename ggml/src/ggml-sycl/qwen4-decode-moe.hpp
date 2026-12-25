@@ -7,8 +7,8 @@
 // gate. The router MUL_MAT before it stays where it is. The plan part here needs no SYCL, so a host test checks the
 // decline table; the kernels and the launch are in qwen4-decode-moe.cpp.
 //
-// Env GGML_SYCL_QWEN4_FUSED_DECODE=1 turns it on; unset is off, and ggml_sycl_qwen4_decode_moe_enabled() is the one
-// place that reads it.
+// On by default (llama.cpp-5zwi). Env GGML_SYCL_QWEN4_FUSED_DECODE=0 turns it off, and
+// ggml_sycl_qwen4_decode_moe_enabled() is the one place that reads it.
 #pragma once
 
 #include "ggml-impl.h"

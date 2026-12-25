@@ -1576,12 +1576,16 @@ def check_keyed_slot_input_staging(code: str, common: str) -> list:
         problems.append("a replay does not drop a slot whose inputs stage elsewhere, then refresh its inputs, "
                         "before replaying it")
     # llama.cpp-87g7: the plan takes a fused Qwen4 block out of the recorded runs by where its experts are, which the
-    # slot key does not say, so a replan drops the slot.
-    if not re.search(r"\}\s*else if \(slot->plan_epoch != moe_segment_slot_plan_epoch\(\)\)\s*\{\s*"
+    # slot key does not say, so a replan drops the slot. llama.cpp-5zwi: only a graph that holds such a block.
+    if not re.search(r"\}\s*else if \(!moe_segment_slot_plan_current\(\*slot\)\)\s*\{\s*"
                      r"GGML_SYCL_DEBUG\([^\n]*\);\s*sycl_ctx->moe_segment_slots\.forget\(slot_key\);\s*"
                      r"compute_impl_unlocked\(\);\s*\}", compute) or \
-            "slot.plan_epoch                                         = moe_segment_slot_plan_epoch();" not in code:
+            not re.search(r"slot\.plan_epoch\s*= ggml_sycl::moe_route_table_current_replan_epoch\(\);\s*"
+                          r"slot\.plan_by_residency\s*= ggml_sycl_qwen4_decode_moe_in_graph\(cgraph\);\s*"
+                          r"const std::vector<moe_graph_keyed_item> plan\s*= moe_graph_keyed_plan\(", code):
         problems.append("a replay does not drop a slot planned before a replan")
+    if "return !slot.plan_by_residency || slot.plan_epoch == ggml_sycl::moe_route_table_current_replan_epoch();" not in code:
+        problems.append("a replan does not drop exactly the slots whose plan depends on where the experts are")
     return problems
 
 
@@ -1603,7 +1607,9 @@ with gate('keyed-slot-input-staging'):
          r"\1"),
         ("replan keeps the slot", "runtime",
          r"(replan under a slot; re-recording\\n\"\);)\s*sycl_ctx->moe_segment_slots\.forget\(slot_key\);", r"\1"),
-        ("replan is not checked", "runtime", r"slot->plan_epoch != moe_segment_slot_plan_epoch\(\)", "false"),
+        ("replan is not checked", "runtime", r"!moe_segment_slot_plan_current\(\*slot\)", "false"),
+        ("a replan drops every model's slots", "runtime", r"return !slot\.plan_by_residency \|\| slot\.plan_epoch", "return slot.plan_epoch"),
+        ("a Qwen4 plan is not marked", "runtime", r"\n    slot\.plan_by_residency +=[^\n]*", ""),
         ("check ignores identity", "runtime", r" \|\|\s*\(rec\.valid\(\) && !rec\.stable_identity_equal\(now\)\)", ""),
         ("replay without the input refresh", "runtime",
          r"(compute_impl_unlocked\(\);\s*\}\s*else\s*\{)\s*moe_segment_slot_refresh_inputs\(sycl_ctx, cgraph, \*slot\);", r"\1"),
