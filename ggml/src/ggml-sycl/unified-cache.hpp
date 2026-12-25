@@ -905,6 +905,9 @@ struct placement_kv_info {
     // line names and which keys it, one line per table and load (§3.3, §10); 0 for a plan made outside a load, a dry
     // run's or a direct fixture's, which prints every decline.
     uint64_t                               lazy_load_txn           = 0;
+    // llama.cpp-wr5u: set by a planner that plans again with no room for the announced draft model, because the host
+    // could not take the tables it had moved for that room.
+    bool                                   no_draft_room           = false;
 
     bool valid() const { return n_layer > 0 && n_embd_k_gqa > 0 && n_embd_v_gqa > 0 && n_ctx > 0; }
 
@@ -1323,6 +1326,21 @@ struct placement_plan {
         return available > dense_hold_room_bytes ? available - dense_hold_room_bytes : 0;
     }
 
+    // llama.cpp-wr5u: per device, the room of the shared zone this plan left free for the draft model the process was
+    // started with (placement_plan_keep_draft_room). No entry and no KV is charged to it. Empty with none announced.
+    std::map<int, size_t> draft_kept_bytes;
+    // The planner's own facts behind planning again with no room (placement_plan_draft_room_refused_by_host): none is
+    // to be kept, tables were moved to the host for it, and the host could not take the plan as first placed (over its
+    // budget with the host-tier KV, or refused by a lazy table; read before a pin is withdrawn).
+    bool                  no_draft_room      = false;
+    bool                  draft_moved_tables = false;
+    bool                  host_side_short    = false;
+
+    size_t draft_kept_for(int device) const {
+        const auto it = draft_kept_bytes.find(device);
+        return it == draft_kept_bytes.end() ? 0 : it->second;
+    }
+
     // The device bytes of routed experts that room cost: the stored bytes a first-fit pack with the room added back
     // puts on the device, minus those the real pack put there (net). A load fact, for the log and the planner tests;
     // the runtime never promotes the experts back (fkpg).
@@ -1340,6 +1358,12 @@ struct placement_plan {
     // A load fact the runtime context transaction does not re-derive. 0 for a multi-device plan, whose builder does
     // not estimate it.
     size_t                                     kv_context_host_bytes           = 0;
+    // llama.cpp-3f0i: what other live models held in the shared KV+weight zones this plan packed, and the room that
+    // left for it (unified_cache_kv_weight_capacity), summed over the plan's devices. Both 0 with one model loaded.
+    size_t                                     other_models_held_bytes         = 0;
+    size_t                                     other_models_room_bytes         = 0;
+    // A multi-device plan's parts of other_models_held_bytes, parallel to `devices`; empty for a single-device plan.
+    std::vector<size_t>                        per_device_other_models_held;
     // The explicit micro-batch's PP MoE oneDNN scratch ring decision (single-device plans; see the struct).
     placement_explicit_ubatch                  explicit_ubatch;
     // Device room the load plan held in the WEIGHT zone, after the KV room and before the routed experts, for the
@@ -2934,6 +2958,38 @@ inline std::string placement_plan_loader_pool_refusal(const placement_plan & pla
            " loader_device=" + std::to_string(plan.loader_device);
 }
 
+// What other live models held of `device`'s shared zone when `plan` was packed (llama.cpp-3f0i).
+inline size_t placement_plan_other_models_held_on(const placement_plan & plan, int device) {
+    if (!plan.multi_device) {
+        return plan.other_models_held_bytes;
+    }
+    for (size_t i = 0; i < plan.devices.size() && i < plan.per_device_other_models_held.size(); ++i) {
+        if (plan.devices[i] == device) {
+            return plan.per_device_other_models_held[i];
+        }
+    }
+    return 0;
+}
+
+// The refusal of a plan that neither side can hold (llama.cpp-3f0i): other live models hold part of the shared zone,
+// so weights overflow to the host, and the host budget cannot take what the plan charges there (host_bytes: its host
+// weights and host KV). host_planned_bytes is not that figure: it is what a fresh pinned pool would commit, several
+// GiB with no weight on the host. Empty for any other plan: with one model loaded an over-budget host plan stays the
+// host ledger's warning.
+inline std::string placement_plan_other_models_refusal(const placement_plan & plan) {
+    if (plan.other_models_held_bytes == 0 || !(plan.host_bytes > plan.host_budget)) {
+        return {};
+    }
+    constexpr double MB = 1024.0 * 1024.0;
+    char             text[320];
+    std::snprintf(text, sizeof(text),
+                  "this model needs %.1f MB for its weights and KV, the device has %.1f MB free for it and %.1f MB "
+                  "is held by other models; the %.1f MB planned on the host exceed the host budget of %.1f MB",
+                  (plan.vram_bytes + plan.host_bytes) / MB, plan.other_models_room_bytes / MB,
+                  plan.other_models_held_bytes / MB, plan.host_bytes / MB, plan.host_budget / MB);
+    return text;
+}
+
 // The loader pool's check once the host weights are placed: how far loader_device's WEIGHT zone grew, from `baseline`,
 // its capacity when the load decided the card's host zones (configured them, or found them configured by an earlier
 // load and kept them), to `capacity`, its capacity now, against the growth the plan recorded for the loader's buffers,
@@ -3672,6 +3728,13 @@ void                             unified_cache_set_planned_nonfa_attn_scratch_sh
                                                                                     uint32_t n_ctx);
 nonfa_attn_scratch_planned_shape unified_cache_get_planned_nonfa_attn_scratch_shape(int device_id);
 
+// Whether a load on the device said its context runs without flash attention (the placement envelope's DISABLED): its
+// SCRATCH default is then zone_scratch_default_bytes' fitted zone. A load publishes true with its inventory, ahead of
+// the ensure that sizes the zones, and never false, since a model still loaded may need it; a failed load and the last
+// release put the earlier value back (load_published_terms).
+void unified_cache_set_planned_flash_attn_off(int device_id, bool off);
+bool unified_cache_get_planned_flash_attn_off(int device_id);
+
 // The formula itself, exported (unlike onednn_graph_scratch_zone_floor_bytes()
 // above, which is file-static and reached only through its test wrapper):
 // ggml_backend_sycl_set_runtime_context() (ggml-sycl.cpp) calls this directly
@@ -3710,12 +3773,13 @@ size_t unified_cache_nonfa_attn_outside_arena_reserve_bytes();
 
 // The guard's own fit/refuse predicate, pulled out as a pure function (no
 // device access) so a host-only test can pin it directly: fits iff
-// demand_bytes + unified_cache_nonfa_attn_outside_arena_reserve_bytes() <=
-// free_bytes, computed without overflowing size_t (a demand_bytes so large
+// demand_bytes + the reserve <= free_bytes, where the reserve is
+// zone_nonfa_outside_reserve_bytes() of the figure above and of the SCRATCH
+// zone's capacity (llama.cpp-ni7y), computed without overflowing size_t (a demand_bytes so large
 // that adding the reserve would wrap is treated as "does not fit" rather
 // than silently wrapping to a small sum that would otherwise read as
 // fitting).
-bool unified_cache_nonfa_attn_scratch_fits_headroom(size_t demand_bytes, size_t free_bytes);
+bool unified_cache_nonfa_attn_scratch_fits_headroom(size_t demand_bytes, size_t free_bytes, size_t scratch_zone_bytes);
 
 // The inverse of unified_cache_nonfa_attn_scratch_fits_headroom()'s
 // own comparison: returns (free_bytes - reserve), clamped to 0, i.e.
@@ -3730,7 +3794,7 @@ bool unified_cache_nonfa_attn_scratch_fits_headroom(size_t demand_bytes, size_t 
 // of calling this function risks drifting from fits_headroom() if the
 // reserve or the comparison ever changes; this function exists so there
 // is exactly one place that can drift.
-size_t unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(size_t free_bytes);
+size_t unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(size_t free_bytes, size_t scratch_zone_bytes);
 
 // True when GGML_SYCL_NONFA_ATTN_SCRATCH_MB=0 is set -- an explicit,
 // deliberate "disable this guard entirely" request, distinct from an unset
@@ -4034,7 +4098,8 @@ enum load_published_group : uint32_t {
     LOAD_PUBLISHED_GROUP_MOE_MMVQ    = 1u << 10,
     LOAD_PUBLISHED_GROUP_MOE_MMID    = 1u << 11,  // the planners' MoE MMID workspace device pools
     LOAD_PUBLISHED_GROUP_QWEN4_GDN   = 1u << 12,  // the planners' Qwen4 recurrent-layer scratch
-    LOAD_PUBLISHED_GROUP_ALL         = (1u << 13) - 1,
+    LOAD_PUBLISHED_GROUP_FLASH_ATTN  = 1u << 13,  // whether a load said flash attention is off
+    LOAD_PUBLISHED_GROUP_ALL         = (1u << 14) - 1,
 };
 
 struct load_published_terms {
@@ -4054,6 +4119,7 @@ struct load_published_terms {
     size_t                  onednn_weights        = 0;
     size_t                  onednn_activations    = 0;
     size_t                  onednn_stored         = 0;
+    bool                    flash_attn_off        = false;
     zone_onednn_plan        onednn_zone_plan{};
     planner_published_terms planner{};
 
@@ -6198,6 +6264,19 @@ class unified_cache {
 
     // Diagnostics / tests.
     uint32_t live_model_mask() const;
+
+    // The load boundary of a model (llama.cpp-3f0i). Publishes which other models are live, reaps the weights the
+    // reclaim rule takes at a load boundary, and records what the live models then hold in the shared KV+weight zone,
+    // which this load's planners leave to them. Called before the load allocates anything.
+    void begin_model_load(uint32_t live_mask);
+
+    // The end of that load, committed or not: the figure below was its own, so it is cleared.
+    void end_model_load();
+
+    // The shared-zone bytes the live models held when the load in progress began; 0 with no other model live and
+    // outside a load. The load's own allocations are never in it, so every re-plan of the load reads the same figure.
+    // The lifecycle registry refuses a model teardown while a load is active (Registry::prepare_teardown).
+    size_t   other_models_held_bytes() const;
     size_t   owner_tagged_entry_count() const;
 
     void reset_stats();
@@ -6643,6 +6722,10 @@ class unified_cache {
     size_t compute_arena_capacity() const;
     size_t compute_arena_used() const;
 
+    // The bytes the zone plan says the SCRATCH zone must hold, which every graph start demands free
+    // (zone_scratch_planned_next); 0 until an arena was planned.
+    size_t scratch_zone_planned_bytes() const { return scratch_zone_planned_bytes_.load(std::memory_order_acquire); }
+
     // === Inference Scratch Pool (epoch-refcounted, llama.cpp-2757 / iiff Option C) ===
     // Pre-allocated VRAM pool for per-op temporaries (Q8_1, FP16 dequant, etc.),
     // split into a small ring of equal-sized regions. Call reserve_scratch_pool()
@@ -6896,13 +6979,16 @@ class unified_cache {
     // allocation, exact authority registration, and token identity share the
     // same allocator-group transaction. A request the zone has no block for
     // reclaims kept rooms (reclaim_retired_room()) and is tried again.
-    void * zone_alloc(vram_zone_id                         zone,
-                      size_t                               size,
-                      size_t                               align = 256,
-                      uint64_t                             allocation_id = 0,
-                      arena_authority::allocation_record * exact = nullptr,
-                      bool (*registry_commit)(void *, const arena_authority::allocation_record &, void *) noexcept = nullptr,
-                      void *                               registry_context = nullptr);
+    void * zone_alloc(
+        vram_zone_id                         zone,
+        size_t                               size,
+        size_t                               align                                                   = 256,
+        uint64_t                             allocation_id                                           = 0,
+        arena_authority::allocation_record * exact                                                   = nullptr,
+        bool (*registry_commit)(void *, const arena_authority::allocation_record &, void *) noexcept = nullptr,
+        void *                      registry_context                                                 = nullptr,
+        // who asked, for the zone's use line: by default the line of the call
+        const zone_request_origin & origin = zone_request_origin{ nullptr, __builtin_FILE(), __builtin_LINE() });
 
     // A zone miss's reclaim for a request of `size` bytes: releases listed rooms whose record holds their owner alone
     // and whose last write reads done with no wait, oldest first, until the request's shortfall went back (the whole
@@ -7317,6 +7403,8 @@ class unified_cache {
     // Guarded by rw_mutex_ like entries_, so a reclaim decision and the liveness
     // it is based on cannot disagree.
     uint32_t live_model_mask_ = 0;
+    // begin_model_load()'s figure until end_model_load(), under rw_mutex_ (llama.cpp-3f0i).
+    size_t   other_models_held_bytes_ = 0;
 
     // Live SYCL backend buffers, by tagged owner id. Guarded by rw_mutex_ for
     // the same reason live_model_mask_ is: a reclaim decision and the liveness
@@ -7558,9 +7646,13 @@ class unified_cache {
     static constexpr size_t ARENA_ALLOCATOR_GROUP_COUNT = 4;
     std::array<allocator_group, ARENA_ALLOCATOR_GROUP_COUNT> arena_allocator_groups_{};
 
-    // How the SCRATCH zone was used over this cache's life, logged at teardown. Written by zone_alloc under the
-    // SCRATCH group's mutex, which that allocation already holds, and read under it at teardown.
-    zone_scratch_use scratch_zone_use_{};
+    // How the SCRATCH, RUNTIME and ONEDNN zones were used over this cache's life, indexed by vram_zone_id, logged at
+    // teardown. Written by zone_alloc under the zone's group mutex, which that allocation already holds, and read under
+    // it at teardown. The KV and WEIGHT entries stay empty.
+    zone_use arena_zone_use_[static_cast<int>(vram_zone_id::COUNT)]{};
+
+    // What the zone plan says the SCRATCH zone must hold (scratch_zone_planned_bytes()).
+    std::atomic<size_t> scratch_zone_planned_bytes_{ 0 };
 
     std::mutex arena_destroy_mutex_;  // serializes retryable explicit destroy transactions
     static size_t arena_allocator_group_index(vram_zone_id zone) noexcept;
@@ -7597,7 +7689,7 @@ class unified_cache {
     // refusal a reclaim can turn into a placement; NONE for every other one (a closed zone, a failed registration).
     enum class zone_alloc_miss { NONE, NO_ROOM };
     // One placement attempt, zone_alloc()'s body, with the identity already minted. It writes only NO_ROOM to `*miss`,
-    // and of a refusal records only its time, the zone's smallest largest-free block and the SCRATCH zone's miss note:
+    // and of a refusal records only its time, the zone's smallest largest-free block and the zone's miss note:
     // the refusal itself is zone_alloc()'s to record. `after_reclaim` marks the retry after a reclaim gave room back,
     // which the zone audit times as part of the call the first attempt counted.
     void * zone_alloc_once(vram_zone_id                         zone,
@@ -7607,6 +7699,7 @@ class unified_cache {
                            arena_authority::allocation_record * exact,
                            zone_registry_commit_fn              registry_commit,
                            void *                               registry_context,
+                           const zone_request_origin &          origin,
                            zone_alloc_miss *                    miss,
                            bool                                 after_reclaim);
     bool arena_register_exact(vram_zone_id zone, uint64_t allocation_id, size_t offset, size_t extent) noexcept;
@@ -9128,6 +9221,8 @@ struct alloc_request {
     // but the loader-thread sites that hold no lock; load_txn_id is that load's transaction, which a yield skips.
     bool                   may_yield      = false;
     uint64_t               load_txn_id    = 0;
+    // Names the request on its zone's use line when the cohort does not say who asked. Read by nothing else.
+    const char *           zone_purpose   = nullptr;
 };
 
 // Copyable, non-owning exact allocation identity and geometry. Registry rows,
@@ -10587,7 +10682,11 @@ size_t unified_cache_kv_arena_used(int device_id);
 // functions on purpose:
 //
 // unified_cache_kv_weight_capacity(): how many bytes of weights plus KV the
-// device CAN hold -- kv_weight_capacity() of its budget and the zone. It is a
+// load in progress can put on the device -- kv_weight_capacity() of its budget
+// and the zone, less what other live models hold in the zone
+// (unified_cache::other_models_held_bytes(), also written to
+// *other_models_held), less `kept_for_draft`, the room a plan already made
+// left free for a draft model (placement_plan::draft_kept_for). It is a
 // before-materialization question, so the planners pack weights against it.
 // `multi_device` mirrors the multi-device planner, which does not read a
 // per-device zone out of the single GLOBAL cache.
@@ -10602,7 +10701,18 @@ size_t unified_cache_kv_arena_used(int device_id);
 // (kv_reads_device_arena()), so it gets the budget-based headroom -- which in
 // GLOBAL mode is cache 0's for every device, so that combination has no
 // per-device KV headroom and is unsupported (see kv_reads_device_arena()).
-size_t unified_cache_kv_weight_capacity(int device_id, size_t vram_budget, bool multi_device);
+size_t unified_cache_kv_weight_capacity(int      device_id,
+                                        size_t   vram_budget,
+                                        bool     multi_device,
+                                        size_t * other_models_held = nullptr,
+                                        size_t   kept_for_draft    = 0);
+// llama.cpp-wr5u: the bytes of the shared zone the draft model the process was started with needs on `device_id` (its
+// weights and its context), announced before the target model is loaded and taken back after its first context
+// (ggml_backend_sycl_announce_draft_model). A plan made while it stands leaves that room as
+// placement_plan_keep_draft_room says. Reading it consumes nothing, so every plan of the load sees the same figure.
+void   unified_cache_announce_draft_model(int device_id, size_t bytes);
+void   unified_cache_clear_draft_announcement();
+size_t unified_cache_draft_model_bytes(int device_id);
 size_t unified_cache_kv_vram_available(int device_id, bool multi_device);
 // Whether the effective cache mode (AUTO resolved) is GLOBAL, so the runtime-
 // context transaction can warn that a multi-device plan is unsupported there.
@@ -10890,8 +11000,12 @@ bool unified_cache_zone_allocate(int device_id, vram_zone_id zone, size_t size, 
                                  size_t align = 256);
 // Intrusive counterpart for owner-first callers. The control and exact
 // registry identity exist before the zone pointer can escape.
-allocation_result unified_cache_zone_allocate_owner(int device_id, vram_zone_id zone, size_t size,
-                                                     size_t align = 256) noexcept;
+// `purpose` names the request on the zone's use line (alloc_request::zone_purpose).
+allocation_result unified_cache_zone_allocate_owner(int          device_id,
+                                                    vram_zone_id zone,
+                                                    size_t       size,
+                                                    size_t       align   = 256,
+                                                    const char * purpose = nullptr) noexcept;
 
 // Free a sub-allocation from a VRAM zone (TLSF reclaim). Returns false when
 // exact allocation authority still has an independently admitted lease.
@@ -11407,11 +11521,13 @@ bool ggml_sycl_device_has_zones(int device);
 
 // The device's compute-arena size: the one source for what the model load
 // reserves in the SCRATCH zone and for what the load-time probe (stage (a))
-// sizes the compute chunks against.  512 MB, or GGML_SYCL_COMPUTE_ARENA_MB
-// (0 turns the reservation off).  A second reader of that variable is a second
-// source for one fact; gate 36 pins that there is none.  moua's accessor of this
+// sizes the compute chunks against.  k_zone_scratch_unplanned_bytes (128 MB), or GGML_SYCL_COMPUTE_ARENA_MB
+// (0 turns the reservation off).  It is what every SCRATCH zone holds; the zone ensure plans more for a load without
+// flash attention (zone_scratch_default_bytes).  `named`, when given, says whether the variable
+// named the size.  A second reader of that variable is a second source for one
+// fact; gate 36 pins that there is none.  moua's accessor of this
 // name replaces this definition.
-size_t ggml_sycl_compute_arena_bytes(int device);
+size_t ggml_sycl_compute_arena_bytes(int device, bool * named = nullptr);
 
 // (ExpertPlacementTable removed — the cache IS the placement.
 //  Use is_expert_resident() / get_expert_device_ptr() for residency,

@@ -3237,6 +3237,11 @@ O_ROWS = (
                    ("f32_to_fp16", "activations_scratch", 3, "ctx.stream()"),
                    ("store", "weights_scratch", 3, "*ctx.stream()"),
                    ("row_gemm", "activations_scratch", 10, "ctx.stream()")), "decls": (), "callee_decls": ()},
+    {"term": "onednn_pp_a", "token": "acquire_onednn_pp_scratch", "file": "ggml-sycl.cpp",
+     "func": "ggml_sycl_mul_mat_q4_0_chunked_f16",
+     "consumers": (("f32_to_fp16", "activations", 3, "stream"),
+                   ("dequantize_rows_q4_0_soa_to_fp16", "weights", 4, "stream"),
+                   ("row_gemm", "activations", 10, "stream")), "decls": (), "callee_decls": ()},
     {"term": "set_rows_stage", "token": "ggml_sycl_set_rows_stage_ptr", "file": "set_rows.cpp", "func": "ggml_sycl_op_set_rows",
      "consumers": (("set_rows_validate_indices", "plan", 0, "*ctx.stream(plan.owner_device, 0)"),
                    ("ggml_sycl_fattn_xmx_update_packed_k_from_set_rows", "plan", 6, "ctx.stream(plan.owner_device, 0)")),
@@ -5473,15 +5478,15 @@ def matrix_cases_s2d1():
         "unified-cache.cpp", 'const char * env = std::getenv("GGML_SYCL_COMPUTE_ARENA_MB");',
         "const char * env = nullptr;"), "FAIL", "M-FLOOR", "does not apply"))
     A(Case("32", "ensure_planned_arena_zones stops calling the reader while rows still draw", replace_once(
-        "unified-cache.cpp", "size_t scratch_zone  = ggml_sycl_compute_arena_bytes(dev_id);",
-        "size_t scratch_zone = 512ULL * 1024 * 1024;"), "FAIL", "M-FLOOR", "does not apply"))
+        "unified-cache.cpp", "ggml_sycl_compute_arena_bytes(dev_id, &scratch_named);",
+        "512ULL * 1024 * 1024;"), "FAIL", "M-FLOOR", "does not apply"))
     A(Case("32", "the reader's getenv commented out while rows still draw", replace_once(
         "unified-cache.cpp", 'const char * env = std::getenv("GGML_SYCL_COMPUTE_ARENA_MB");',
         'const char * env = nullptr;  // const char * env = std::getenv("GGML_SYCL_COMPUTE_ARENA_MB");'),
            "FAIL", "M-FLOOR", "does not apply"))
     A(Case("32", "ensure_planned_arena_zones' call of the reader commented out while rows still draw", replace_once(
-        "unified-cache.cpp", "size_t scratch_zone  = ggml_sycl_compute_arena_bytes(dev_id);",
-        "size_t scratch_zone = 512ULL * 1024 * 1024;  // was ggml_sycl_compute_arena_bytes(dev_id);"),
+        "unified-cache.cpp", "ggml_sycl_compute_arena_bytes(dev_id, &scratch_named);",
+        "512ULL * 1024 * 1024;  // was ggml_sycl_compute_arena_bytes(dev_id, &scratch_named);"),
            "FAIL", "M-FLOOR", "does not apply"))
     A(Case("32", "the unmutated tables and floor (control)", plant("void zzplant_m() {\n}\n"), "PASS", planted=False))
     return c

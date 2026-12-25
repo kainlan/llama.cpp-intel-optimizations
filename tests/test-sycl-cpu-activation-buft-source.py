@@ -49,6 +49,8 @@ sycl_cpp = (root / "ggml/src/ggml-sycl/ggml-sycl.cpp").read_text()
 sycl_h = (root / "ggml/include/ggml-sycl.h").read_text()
 ctx_cpp = (root / "src/llama-context.cpp").read_text()
 cache_cpp = (root / "ggml/src/ggml-sycl/unified-cache.cpp").read_text()
+loader_cpp = (root / "src/llama-model-loader.cpp").read_text()
+model_cpp = (root / "src/llama-model.cpp").read_text()
 
 BUFT_FN = "ggml_backend_sycl_cpu_activation_buffer_type"
 NAME_FN = BUFT_FN + "_name"
@@ -60,8 +62,9 @@ DENSE_TYPE_FN = "ggml_sycl_plan_cpu_work_is_dense_type"
 COPY_ENTRY_FN = "copy_tensor_info_to_entry"
 CTX_PRED = "llama_context_sycl_plan_has_cpu_work"
 CTX_SELECT = "llama_context_cpu_compute_buft"
-# Whether the CPU backend runs the token table's GET_ROWS (llama.cpp-c6g7), asked by the selection.
-CTX_TABLE = "llama_context_token_table_read_on_cpu"
+# Whether the CPU backend runs the GET_ROWS of any table the graph gathers from (llama.cpp-c6g7, llama.cpp-lx7v), asked
+# by the selection. The loader records those tables as it creates them and hands the list to the model.
+CTX_TABLE = "llama_context_gather_table_read_on_cpu"
 NEW_CALL = "ggml_backend_sched_new(backend_ptrs"
 # Since the 19bc41dbb merge the one NEW_CALL lives in llama_context::sched_new, and each reserve builds its scheduler
 # by calling it on its state: SCHED_CALL is the construction point inside a reserve.
@@ -132,7 +135,10 @@ texts = {
         ctx_cpp, "static bool " + CTX_PRED + "(ggml_backend_dev_t dev) {", window=3000),
     "ctx_table_fn": function_window(
         ctx_cpp, "static bool " + CTX_TABLE + "(const llama_model & model, const llama_context * ctx_other) {",
-        window=3000),
+        window=4000),
+    "loader_create_fn": function_window(
+        loader_cpp, "struct ggml_tensor * llama_model_loader::create_tensor(", window=60000),
+    "model_cpp": model_cpp,
     "sched_reserve_fn": function_window(
         ctx_cpp, "sched_reserve_result llama_context::sched_reserve_impl(sched_reserve_mode mode, sched_reserve_state & state) {",
         window=40000),
@@ -336,25 +342,61 @@ def witness_viii_order(t):
     return t
 
 
-# --- (viii-c) the selection also asks where the token table's GET_ROWS runs: the scheduler's rule (buffer type and op)
-# on the table the graph reads, which is ctx_other's when the model has none. RED at 27344bbcea: the plan alone
-# decided, and it names neither a CPU-owned table of a load that maps no file nor a draft's target's table.
-def check_viii_token_table(t):
+# --- (viii-c) the selection also asks where the GET_ROWS of the gathered tables runs: the scheduler's rule (buffer type
+# and op) on each table the graph reads, ctx_other's token table when the model has none or never reads its own. RED at
+# 27344bbcea: the plan alone decided, and it names neither a CPU-owned table of a load that maps no file nor a draft's
+# target's table.
+def check_viii_gather_table(t):
     sel = strip_comments(t["ctx_select_fn"])
-    fn = strip_comments(t["ctx_table_fn"])
+    fn = " ".join(strip_comments(t["ctx_table_fn"]).split())
     gate = sel.split("llama_context_sycl_cpu_activation_buft(", 1)[0]
     return (bool(fn)
             and CTX_TABLE + "(model, ctx_other)" in gate
-            and "|| token_table_cpu)" in gate
-            and "(table == nullptr || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && ctx_other != nullptr" in fn
-            and "ctx_other->get_model().tok_embd" in fn
-            and "ggml_get_rows(" in fn
+            and "|| gather_table_cpu)" in gate
+            and "if (model.tok_embd == nullptr || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) { "
+                "tables.push_back(model_other.tok_embd); }" in fn
+            and "for (ggml_tensor * table : tables) {" in fn
+            and "ggml_get_rows(ctx.get(), table, ids)" in fn
             and "ggml_backend_dev_supports_buft(" in fn
-            and "ggml_backend_dev_supports_op(" in fn)
+            and "ggml_backend_dev_supports_op(" in fn
+            and "if (!on_device) { return true; }" in fn)
 
 
-def witness_viii_token_table(t):
-    t["ctx_select_fn"] = t["ctx_select_fn"].replace(" || token_table_cpu)", ")")
+def witness_viii_gather_table(t):
+    t["ctx_select_fn"] = t["ctx_select_fn"].replace(" || gather_table_cpu)", ")")
+    return t
+
+
+# --- (viii-d) every table the graph gathers from is asked, not the token table alone: the loader records each tensor it
+# creates whose resolved kind its op table reads with GET_ROWS, on both of its returns (a reused weight comes back on
+# the early one), and the model keeps that list. RED at 7115bf91e2: a host per_layer_token_embd or DFlash-2 selector
+# table on a load that maps no file left the SYCL_Host compute buffer.
+def check_viii_every_table(t):
+    fn = " ".join(strip_comments(t["ctx_table_fn"]).split())
+    loader = " ".join(strip_comments(t["loader_create_fn"]).split())
+    return ("tables = model.gather_tables;" in " ".join(fn.split())
+            and "const bool gathered = llm_tensor_info_for(selected_tn_tensor).op == GGML_OP_GET_ROWS;" in loader
+            and "if (gathered) { gather_tables.push_back(t); } return t;" in loader
+            and "if (gathered) { gather_tables.push_back(tensor); } return tensor;" in loader
+            and "gather_tables = ml.gather_tables;" in strip_comments(t["model_cpp"]))
+
+
+def witness_viii_every_table(t):
+    t["loader_create_fn"] = t["loader_create_fn"].replace("gather_tables.push_back(t);", ";")
+    return t
+
+
+# --- (viii-e) the question is asked over the devices the scheduler is given: this model's and ctx_other's. RED at
+# 7115bf91e2: a draft on one card whose target's table is on another was told the CPU reads it.
+def check_viii_scheduler_devices(t):
+    fn = " ".join(strip_comments(t["ctx_table_fn"]).split())
+    return ("devices = model.devices;" in fn
+            and "devices.insert(devices.end(), model_other.devices.begin(), model_other.devices.end());" in fn
+            and "std::any_of(devices.begin(), devices.end()," in fn)
+
+
+def witness_viii_scheduler_devices(t):
+    t["ctx_table_fn"] = t["ctx_table_fn"].replace("devices.insert(", "(void) (")
     return t
 
 
@@ -446,8 +488,12 @@ checks = [
      check_viii_selection_is_gated, witness_viii_gate),
     ("viii-b: the selection is re-made before each reserve's sched_new() (its ggml_backend_sched_new)",
      check_viii_selection_is_gated, witness_viii_order),
-    ("viii-c: the buft selection also asks where the token table's GET_ROWS runs, ctx_other's table included",
-     check_viii_token_table, witness_viii_token_table),
+    ("viii-c: the buft selection also asks where a gathered table's GET_ROWS runs, ctx_other's table included",
+     check_viii_gather_table, witness_viii_gather_table),
+    ("viii-d: every table the loader's op table reads with GET_ROWS is asked, per-layer ones included",
+     check_viii_every_table, witness_viii_every_table),
+    ("viii-e: the question is asked over this model's devices and ctx_other's",
+     check_viii_scheduler_devices, witness_viii_scheduler_devices),
     ("ix: the selection follows the last plan mutation (before each reserve's sched_new call)",
      check_ix_selection_follows_last_plan_mutation, witness_ix),
     ("ix-b: the one ggml_backend_sched_new is in sched_new, called only from the ALLOC and MEASURE reserves",

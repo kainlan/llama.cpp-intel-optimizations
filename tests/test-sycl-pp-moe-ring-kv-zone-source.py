@@ -153,15 +153,15 @@ def transaction_violations(sycl_cpp: str) -> list[str]:
     rollbacks = [c for c in calls if re.match(r"\s*ctx->device\s*,\s*pre_replan_pp_moe_ring_n_ubatch\b", c)]
     admitting = [c for c in calls if c not in rollbacks]
     if len(admitting) != 1 or not re.fullmatch(r"\s*ctx->device\s*,\s*ring_n_ubatch\s*,\s*probe_mode\s*,"
-                                               r"\s*&\s*ring_kv_zone\s*", admitting[0]):
+                                               r"\s*&\s*ring_kv_zone\s*,\s*&\s*ring_draft_left\s*", admitting[0]):
         found.append("the ring is not re-planned with the transaction's KV-zone inputs")
     if len(rollbacks) != 4 or any("ring_kv_zone" in c for c in rollbacks):
         found.append("a ring rollback is re-admitted against the KV zone")
 
-    call_at = txn.find("&ring_kv_zone)")
+    call_at = txn.find("&ring_kv_zone, &ring_draft_left)")
     final_residency = txn.find("if (!replan_ok) {")
     capacity = re.search(r"ring_kv_zone\.kv_capacity_bytes\s*=\s*ggml_sycl_kv_capacity_live\(\s*next_plan\s*,"
-                         r"\s*ctx->device\s*,\s*admitted_kv\s*,\s*ctx->device\s*\)\s*;", txn)
+                         r"\s*ctx->device\s*,\s*admitted_kv\s*,\s*ctx->device\s*,\s*false\s*\)\s*;", txn)
     if capacity is None or not 0 <= final_residency < capacity.start() < call_at:
         found.append("the ring is not admitted against the live KV capacity the final plan's KV was fitted to")
     kv_bytes = re.search(r"ring_kv_zone\.kv_bytes\s*=\s*ggml_sycl_device_kv_bytes_with_slack\(\s*next_plan\s*,"
@@ -175,7 +175,7 @@ def transaction_violations(sycl_cpp: str) -> list[str]:
 
     refit = re.search(r"plan_runtime_kv_residency\(in\)", txn)
     push = re.search(r"in\.available\.push_back\(\s*ggml_sycl_kv_capacity_live\(\s*next_plan\s*,\s*device\s*,"
-                     r"\s*nullptr\s*,\s*ctx->device\s*\)\s*\)\s*;", txn)
+                     r"\s*nullptr\s*,\s*ctx->device\s*,\s*probe_mode\s*\)\s*\)\s*;", txn)
     if push is None or refit is None or push.start() > refit.start():
         found.append("the KV re-fit does not count this device's ring KV-zone slots as free")
     if not re.search(r"const\s+size_t\s+ring_kv_zone_bytes\s*=\s*ggml_sycl::"
@@ -219,8 +219,8 @@ def replan_violations(sycl_cpp: str) -> list[str]:
                      r"\s*!\s*\(\s*kv_zone\s*&&\s*kv_zone->readmit\s*\)\s*\)\s*\{", body):
         found.append("the idempotent early return ignores a forced re-admission")
 
-    admit = re.search(r"if\s*\(\s*arena\s*\)\s*\{(.*?)admission\s*=\s*ggml_sycl::pp_moe_onednn_admit_ring\(\s*admit_in"
-                      r"\s*\)\s*;", body, re.S)
+    admit = re.search(r"if\s*\(\s*arena\s*\)\s*\{(.*?)decided\s*=\s*ggml_sycl::pp_moe_onednn_admit_ring_beside_draft\("
+                      r"\s*admit_in\s*,", body, re.S)
     if admit is None:
         found.append("the arena route does not ask pp_moe_onednn_admit_ring")
     else:
@@ -279,7 +279,7 @@ def hint_violations(sycl_cpp: str) -> list[str]:
     live = code_of(sycl_cpp, LIVE_HINT_SIGNATURE)
     if live is None:
         return ["the live -c hint is missing"]
-    if not re.search(r"ggml_sycl_kv_capacity_live\(\s*plan\s*,\s*d\s*,\s*admitted\s*,\s*ring_device\s*\)", live):
+    if not re.search(r"ggml_sycl_kv_capacity_live\(\s*plan\s*,\s*d\s*,\s*admitted\s*,\s*ring_device\s*,\s*false\s*\)", live):
         return ["the -c hint does not count the ring's KV-zone slots as free"]
     return []
 
@@ -404,18 +404,19 @@ def test_ring_kv_zone_wiring_holds() -> None:
 # the wiring the way a plausible edit would, and must turn its check red.
 MUTATIONS = [
     ("rollback-free call", "sycl",
-     "ring_n_ubatch, probe_mode, &ring_kv_zone)", "ring_n_ubatch, probe_mode)",
+     "ring_n_ubatch, probe_mode, &ring_kv_zone, &ring_draft_left)", "ring_n_ubatch, probe_mode)",
      "the ring is not re-planned with the transaction's KV-zone inputs"),
     ("rollback re-admitted", "sycl",
      "(void) ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, pre_replan_pp_moe_ring_n_ubatch);",
      "(void) ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, pre_replan_pp_moe_ring_n_ubatch, false, &ring_kv_zone);",
      "a ring rollback is re-admitted against the KV zone"),
     ("capacity ignores the admitted context", "sycl",
-     "ggml_sycl_kv_capacity_live(next_plan, ctx->device, admitted_kv, ctx->device);",
-     "ggml_sycl_kv_capacity_live(next_plan, ctx->device, nullptr, ctx->device);",
+     "ggml_sycl_kv_capacity_live(next_plan, ctx->device, admitted_kv, ctx->device, /*keep_draft_room=*/false);",
+     "ggml_sycl_kv_capacity_live(next_plan, ctx->device, nullptr, ctx->device, /*keep_draft_room=*/false);",
      "the ring is not admitted against the live KV capacity the final plan's KV was fitted to"),
     ("capacity read before the final plan", "sycl",
-     "    ring_kv_zone.kv_capacity_bytes = ggml_sycl_kv_capacity_live(next_plan, ctx->device, admitted_kv, ctx->device);\n",
+     "    ring_kv_zone.kv_capacity_bytes =\n"
+     "        ggml_sycl_kv_capacity_live(next_plan, ctx->device, admitted_kv, ctx->device, /*keep_draft_room=*/false);\n",
      "",
      "the ring is not admitted against the live KV capacity the final plan's KV was fitted to"),
     ("ring admitted against no KV", "sycl",
@@ -423,8 +424,8 @@ MUTATIONS = [
      "ring_kv_zone.kv_bytes          = 0;",
      "the ring is not admitted against the final plan's KV"),
     ("re-fit without the add-back", "sycl",
-     "ggml_sycl_kv_capacity_live(next_plan, device, nullptr, ctx->device));",
-     "ggml_sycl_kv_capacity_live(next_plan, device, nullptr, -1));",
+     "ggml_sycl_kv_capacity_live(next_plan, device, nullptr, ctx->device,",
+     "ggml_sycl_kv_capacity_live(next_plan, device, nullptr, -1,",
      "the KV re-fit does not count this device's ring KV-zone slots as free"),
     ("no forced re-admission", "sycl",
      "        ring_readmit = ring_kv_zone_bytes > 0;\n", "",
@@ -434,9 +435,11 @@ MUTATIONS = [
      "the ring is not admitted against the VRAM budget room its charge draws on"),
     ("budget room read after the re-plan", "sycl",
      ("    ring_kv_zone.budget_room_bytes = ggml_sycl_device_vram_budget_room(next_plan, ctx->device);\n",
-      "        ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, ring_n_ubatch, probe_mode, &ring_kv_zone);\n"),
+      "        ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, ring_n_ubatch, probe_mode, &ring_kv_zone, "
+      "&ring_draft_left);\n"),
      ("",
-      "        ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, ring_n_ubatch, probe_mode, &ring_kv_zone);\n"
+      "        ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, ring_n_ubatch, probe_mode, &ring_kv_zone, "
+      "&ring_draft_left);\n"
       "    ring_kv_zone.budget_room_bytes = ggml_sycl_device_vram_budget_room(next_plan, ctx->device);\n"),
      "the ring is not admitted against the VRAM budget room its charge draws on"),
     ("admission not given the budget room", "sycl",
@@ -502,7 +505,8 @@ MUTATIONS = [
      "                                                                         old_output_in_kv_zone);\n", "",
      "a refused re-plan does not restore the old slots' zones"),
     ("hint without the add-back", "sycl",
-     "ggml_sycl_kv_capacity_live(plan, d, admitted, ring_device)", "ggml_sycl_kv_capacity_live(plan, d, admitted, -1)",
+     "ggml_sycl_kv_capacity_live(plan, d, admitted, ring_device, /*keep_draft_room=*/false)",
+     "ggml_sycl_kv_capacity_live(plan, d, admitted, -1, /*keep_draft_room=*/false)",
      "the -c hint does not count the ring's KV-zone slots as free"),
     ("capacity without the ring add-back", "sycl",
      "    if (device == ring_device) {\n", "    if (false) {\n",

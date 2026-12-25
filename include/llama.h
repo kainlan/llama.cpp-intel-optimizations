@@ -406,6 +406,13 @@ extern "C" {
         // that a backend's load-time placement cannot read from the model. A clear bit is "not known". A placement
         // hint: the context may still be created any other way.
         uint32_t kv_hint;
+
+        // the flash_attn_type the caller is about to create its context with (llama_context_params::flash_attn_type).
+        // A placement hint, read only when it is DISABLED: a backend that places weights at load (SYCL) then plans a
+        // larger per-op scratch zone, for attention without flash attention. AUTO can still turn out off when the
+        // context resolves it; the load cannot know that, and the context's own memory check covers what the zone
+        // lacks. The context may still be created with either.
+        enum llama_flash_attn_type flash_attn_type_hint;
     };
 
     struct llama_sampler_seq_config {

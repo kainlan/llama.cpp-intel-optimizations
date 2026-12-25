@@ -46,6 +46,25 @@
 static thread_local mmvq_moe_dispatch_timing g_mmvq_moe_dispatch_timing;
 static thread_local ggml_sycl_mmvq_fused_add g_mmvq_fused_add;
 
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+static std::atomic<bool>     g_test_mmvq_q4_0_per_row{ false };
+static std::atomic<uint64_t> g_test_mmvq_q4_0_one_row_launches{ 0 };
+static std::atomic<uint64_t> g_test_mmvq_q4_0_multi_row_launches{ 0 };
+
+namespace ggml_sycl {
+
+void test_set_mmvq_q4_0_per_row(const bool per_row) {
+    g_test_mmvq_q4_0_per_row.store(per_row, std::memory_order_relaxed);
+}
+
+test_mmvq_q4_0_launch_counts test_get_mmvq_q4_0_launch_counts() {
+    return { g_test_mmvq_q4_0_one_row_launches.load(std::memory_order_relaxed),
+             g_test_mmvq_q4_0_multi_row_launches.load(std::memory_order_relaxed) };
+}
+
+}  // namespace ggml_sycl
+#endif
+
 void ggml_sycl_mmvq_set_fused_add(const ggml_sycl_mmvq_fused_add & add) {
     g_mmvq_fused_add = add;
 }
@@ -2318,6 +2337,9 @@ template <int qtype> class mmvq_reorder_slm_kernel_name;
 template <int qtype> class mmvq_reorder_column_split_kernel_name;
 template <int qtype> class mmvq_coalesced_kernel_name;
 template <int qtype> class mmvq_coalesced_column_split_kernel_name;
+// The multi-row forms of the two Q4_0 matvecs (llama.cpp-typc), one kernel for each activation row count.
+template <int qtype, int rows> class mmvq_reorder_rows_kernel_name;
+template <int qtype, int rows> class mmvq_coalesced_rows_kernel_name;
 template <int qtype> class mmvq_id_kernel_name;
 // The admitted adapter's instantiation of mul_mat_vec_q_id, which checks each id against the expert pointer table
 // before it reads through the slot. Its own name keeps the image every other caller runs unchanged.
@@ -2407,6 +2429,114 @@ static void mul_mat_vec_q_reorder(const void * __restrict__ vx,
     if (sg.leader()) {
         dst[row] = sum + mmvq_fused_add_value(fused_add, fused_add_ne0, fused_add_nb0, fused_add_row_base + row);
     }
+}
+
+// Calls `fn` with `rows` as a compile-time constant: the multi-row Q4_0 kernels are templates on the row count.
+template <typename fn_t> static void mmvq_q4_0_with_row_count(const int rows, fn_t && fn) {
+    static_assert(ggml_sycl::MMVQ_Q4_0_ROWS_PER_LAUNCH_MAX == 8, "add a case for each row count a launch may take");
+    switch (rows) {
+        case 2:
+            return fn(std::integral_constant<int, 2>{});
+        case 3:
+            return fn(std::integral_constant<int, 3>{});
+        case 4:
+            return fn(std::integral_constant<int, 4>{});
+        case 5:
+            return fn(std::integral_constant<int, 5>{});
+        case 6:
+            return fn(std::integral_constant<int, 6>{});
+        case 7:
+            return fn(std::integral_constant<int, 7>{});
+        case 8:
+            return fn(std::integral_constant<int, 8>{});
+        default:
+            GGML_ABORT("mmvq q4_0: no multi-row kernel for %d rows", rows);
+    }
+}
+
+// The end of a multi-row kernel: each row's sub-group sum and its write, as the one-row kernel ends. Row r writes
+// dst + r * dst_row_stride. The fused addend is the same for every activation row, as in the per-row loop, which
+// passes one addend to each of its launches.
+template <int ROWS>
+static __dpct_inline__ void mmvq_rows_finish(const sycl::nd_item<3> & nd_item,
+                                             const float (&partial_sum)[ROWS],
+                                             float *       dst,
+                                             const int64_t dst_row_stride,
+                                             const int     row,
+                                             const float * fused_add,
+                                             const int64_t fused_add_ne0,
+                                             const int64_t fused_add_nb0,
+                                             const int64_t fused_add_row_base) {
+    const auto sg = nd_item.get_sub_group();
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const float sum = sycl::reduce_over_group(sg, partial_sum[r], std::plus<>());
+        if (sg.leader()) {
+            dst[r * dst_row_stride + row] =
+                sum + mmvq_fused_add_value(fused_add, fused_add_ne0, fused_add_nb0, fused_add_row_base + row);
+        }
+    }
+}
+
+// The multi-row form of mul_mat_vec_q_reorder for Q4_0 (llama.cpp-typc): ROWS activation rows in one launch of the
+// same geometry and row assignment, one sub-group per weight row. Each block of the weight row is loaded once and
+// dotted with the block of every activation row. Per output the terms, their order and the sub-group reduction are
+// the one-row kernel's, so each output has the bits ROWS one-row launches give. Activation row r is at
+// vy + r * y_row_stride.
+template <int ROWS>
+static void mul_mat_vec_q4_0_reorder_rows(const void * __restrict__ vx,
+                                          const void * __restrict__ vy,
+                                          const size_t             y_row_stride,
+                                          float *                  dst,
+                                          const int64_t            dst_row_stride,
+                                          const int                ncols,
+                                          const int                nrows,
+                                          const int                total_nrows,
+                                          const int                row_low,
+                                          const sycl::nd_item<3> & nd_item,
+                                          const float *            fused_add,
+                                          const int64_t            fused_add_ne0,
+                                          const int64_t            fused_add_nb0,
+                                          const int64_t            fused_add_row_base) {
+    using block_type   = ggml_sycl_reordered::block_q_t<GGML_TYPE_Q4_0>;
+    using block_traits = typename block_type::traits;
+
+    const auto sg           = nd_item.get_sub_group();
+    const int  sg_range     = sg.get_group_linear_range();
+    const int  workgroup_id = nd_item.get_group_linear_id();
+    const int  sg_id        = sg.get_group_linear_id();
+    const int  row          = workgroup_id * sg_range + sg_id;
+
+    if (row >= nrows) {
+        return;
+    }
+
+    const int     blocks_per_row              = ncols / block_traits::qk;
+    constexpr int blocks_per_subgroup         = ceil_div(block_traits::vdr_mmvq * WARP_SIZE, block_traits::qi);
+    constexpr int block_elements_per_subgroup = block_traits::qi / block_traits::vdr_mmvq;
+    const int     nblocks                     = total_nrows * (ncols / block_traits::qk);
+
+    // One int step per lane: add_rows takes the weight's vdr_mmvq ints at iqs.
+    static_assert(block_elements_per_subgroup > 0 && block_elements_per_subgroup <= WARP_SIZE);
+
+    float partial_sum[ROWS] = {};
+    for (int i = sg.get_local_linear_id() / block_elements_per_subgroup; i < blocks_per_row; i += blocks_per_subgroup) {
+        const int ibx = (row_low + row) * blocks_per_row + i;  // x block index (global)
+
+        const auto     bx_offset = block_type::get_block_offset(ibx, nblocks);
+        const auto     d_offset  = ggml_sycl_reordered::soa_d_offset<block_type>(total_nrows, ncols, row_low + row, i);
+        // Y block index that aligns with ibx, in activation row 0
+        const int      iby       = i * block_type::block_to_q8_1_ratio();
+        const int8_t * q8_1_quant_ptr   = (const int8_t *) vy + iby * QK8_1;
+        const sycl::half2 * q8_1_ds_ptr = (const sycl::half2 *) ((const char *) vy + ncols + iby * sizeof(sycl::half2));
+        const int           iqs = block_traits::vdr_mmvq * (sg.get_local_linear_id() % block_elements_per_subgroup);
+
+        reorder_vec_dot_q_sycl<GGML_TYPE_Q4_0>().add_rows<ROWS>(vx, bx_offset, d_offset, q8_1_quant_ptr, q8_1_ds_ptr,
+                                                                y_row_stride, iqs, partial_sum);
+    }
+
+    mmvq_rows_finish<ROWS>(nd_item, partial_sum, dst, dst_row_stride, row, fused_add, fused_add_ne0, fused_add_nb0,
+                           fused_add_row_base);
 }
 
 // Where a sub-group of a column-split work-group works. A work-group holds 16 / chunks rows; a row's chunks are
@@ -2623,6 +2753,43 @@ static void mul_mat_vec_q_reorder_slm(const void * __restrict__ vx,
     }
 }
 
+// One lane's half block of a coalesced Q4_0 weight (its two words) against the same half of one activation block,
+// added into partial_sum. y_qs points at the activation block's quants, ds8 is that block's scale and sum, d the weight
+// block's scale. The one-row and the multi-row coalesced kernels both call it, so they take a term the same way.
+static __dpct_inline__ void mmvq_q4_0_coalesced_add_half(const int         v0,
+                                                         const int         v1,
+                                                         const int8_t *    y_qs,
+                                                         const int         half,
+                                                         const sycl::half2 ds8,
+                                                         const float       d,
+                                                         float &           partial_sum) {
+    // Load Y data matching the X half we're processing
+    // For half=0: Y elements 0-3, 16-19, 4-7, 20-23
+    // For half=1: Y elements 8-11, 24-27, 12-15, 28-31
+    const int y_offset = half * 8;                                           // 0 or 8 (in terms of bytes)
+    const int u0       = get_int_from_int8_aligned(y_qs, y_offset / 4);      // Y[0:3] or Y[8:11]
+    const int u1       = get_int_from_int8_aligned(y_qs, y_offset / 4 + 4);  // Y[16:19] or Y[24:27]
+    const int u2       = get_int_from_int8_aligned(y_qs, y_offset / 4 + 1);  // Y[4:7] or Y[12:15]
+    const int u3       = get_int_from_int8_aligned(y_qs, y_offset / 4 + 5);  // Y[20:23] or Y[28:31]
+
+    // Extract nibbles and compute dp4a
+    const int vi0_0 = (v0 >> 0) & 0x0F0F0F0F;  // low nibbles of word 0
+    const int vi1_0 = (v0 >> 4) & 0x0F0F0F0F;  // high nibbles of word 0
+    const int vi0_1 = (v1 >> 0) & 0x0F0F0F0F;  // low nibbles of word 1
+    const int vi1_1 = (v1 >> 4) & 0x0F0F0F0F;  // high nibbles of word 1
+
+    int sumi = 0;
+    sumi     = dpct::dp4a(vi0_0, u0, sumi);
+    sumi     = dpct::dp4a(vi1_0, u1, sumi);
+    sumi     = dpct::dp4a(vi0_1, u2, sumi);
+    sumi     = dpct::dp4a(vi1_1, u3, sumi);
+
+    // Apply scales: result = d4 * (sumi * ds8.x - 4 * ds8.y)
+    // The 4 comes from: 8 elements * (subtract 8 offset) / 16 = 4
+    const sycl::float2 ds8f = ds8.convert<float, sycl::rounding_mode::automatic>();
+    partial_sum += d * (sumi * ds8f.x() - 4.0f * ds8f.y());
+}
+
 // Warp-coalesced MMVQ kernel for Q4_0
 // Tensor layout: within each tile, data is word-major instead of block-major
 // Word w of block b is at: tile_offset + w * (TILE_BLOCKS*4) + b * 4
@@ -2692,32 +2859,7 @@ static void mul_mat_vec_q4_0_coalesced(const void * __restrict__ vx,  // Coalesc
                 const int v0 = *((const int *) (x_qs + tile_base + word0_offset));
                 const int v1 = *((const int *) (x_qs + tile_base + word1_offset));
 
-                // Load Y data matching the X half we're processing
-                // For half=0: Y elements 0-3, 16-19, 4-7, 20-23
-                // For half=1: Y elements 8-11, 24-27, 12-15, 28-31
-                const int y_offset = half * 8;  // 0 or 8 (in terms of bytes)
-                const int u0       = get_int_from_int8_aligned(y_qs + y_base, y_offset / 4);  // Y[0:3] or Y[8:11]
-                const int u1 = get_int_from_int8_aligned(y_qs + y_base, y_offset / 4 + 4);    // Y[16:19] or Y[24:27]
-                const int u2 = get_int_from_int8_aligned(y_qs + y_base, y_offset / 4 + 1);    // Y[4:7] or Y[12:15]
-                const int u3 = get_int_from_int8_aligned(y_qs + y_base, y_offset / 4 + 5);    // Y[20:23] or Y[28:31]
-
-                // Extract nibbles and compute dp4a
-                const int vi0_0 = (v0 >> 0) & 0x0F0F0F0F;  // low nibbles of word 0
-                const int vi1_0 = (v0 >> 4) & 0x0F0F0F0F;  // high nibbles of word 0
-                const int vi0_1 = (v1 >> 0) & 0x0F0F0F0F;  // low nibbles of word 1
-                const int vi1_1 = (v1 >> 4) & 0x0F0F0F0F;  // high nibbles of word 1
-
-                int sumi = 0;
-                sumi     = dpct::dp4a(vi0_0, u0, sumi);
-                sumi     = dpct::dp4a(vi1_0, u1, sumi);
-                sumi     = dpct::dp4a(vi0_1, u2, sumi);
-                sumi     = dpct::dp4a(vi1_1, u3, sumi);
-
-                // Apply scales: result = d4 * (sumi * ds8.x - 4 * ds8.y)
-                // The 4 comes from: 8 elements * (subtract 8 offset) / 16 = 4
-                const sycl::half2  ds8  = y_ds[y_block];
-                const sycl::float2 ds8f = ds8.convert<float, sycl::rounding_mode::automatic>();
-                partial_sum += d * (sumi * ds8f.x() - 4.0f * ds8f.y());
+                mmvq_q4_0_coalesced_add_half(v0, v1, y_qs + y_base, half, y_ds[y_block], d, partial_sum);
             }
         }
     }
@@ -2728,6 +2870,79 @@ static void mul_mat_vec_q4_0_coalesced(const void * __restrict__ vx,  // Coalesc
     if (sg.leader()) {
         dst[row] = sum + mmvq_fused_add_value(fused_add, fused_add_ne0, fused_add_nb0, fused_add_row_base + row);
     }
+}
+
+// The multi-row form of mul_mat_vec_q4_0_coalesced (llama.cpp-typc): ROWS activation rows in one launch of the same
+// geometry and row assignment. Each weight word is loaded once and dotted with every activation row's half block. Per
+// output the terms, their order and the sub-group reduction are the one-row kernel's. Activation row r is at
+// vy + r * y_row_stride.
+template <int ROWS>
+static void mul_mat_vec_q4_0_coalesced_rows(const void * __restrict__ vx,
+                                            const void * __restrict__ vy,
+                                            const size_t             y_row_stride,
+                                            float *                  dst,
+                                            const int64_t            dst_row_stride,
+                                            const int                ncols,
+                                            const int                nrows,
+                                            const sycl::nd_item<3> & nd_item,
+                                            const float *            fused_add,
+                                            const int64_t            fused_add_ne0,
+                                            const int64_t            fused_add_nb0,
+                                            const int64_t            fused_add_row_base) {
+    const auto sg           = nd_item.get_sub_group();
+    const int  sg_range     = sg.get_group_linear_range();
+    const int  workgroup_id = nd_item.get_group_linear_id();
+    const int  sg_id        = sg.get_group_linear_id();
+    const int  lane_id      = sg.get_local_linear_id();
+    const int  row          = workgroup_id * sg_range + sg_id;
+
+    if (row >= nrows) {
+        return;
+    }
+
+    constexpr int TILE_BLOCKS    = MMVQ_COALESCED_TILE_BLOCKS;
+    const int     blocks_per_row = ncols / QK4_0;
+    const int     tiles_per_row  = blocks_per_row / TILE_BLOCKS;
+
+    const int word_stride = TILE_BLOCKS * 4;
+
+    const uint8_t *   x_qs         = (const uint8_t *) vx;
+    const int         x_row_stride = ncols / 2;  // bytes per row of quants
+    const ggml_half * x_d          = (const ggml_half *) ((const char *) vx + nrows * x_row_stride);
+
+    float partial_sum[ROWS] = {};
+
+    for (int tile = 0; tile < tiles_per_row; tile++) {
+        const int tile_base = row * x_row_stride + tile * MMVQ_COALESCED_TILE_BYTES;
+
+        for (int block_in_tile = lane_id; block_in_tile < TILE_BLOCKS; block_in_tile += WARP_SIZE) {
+            const int   block_idx = row * blocks_per_row + tile * TILE_BLOCKS + block_in_tile;
+            const float d         = x_d[block_idx];
+
+            const int y_block = tile * TILE_BLOCKS + block_in_tile;
+            const int y_base  = y_block * QK8_1;
+
+            for (int half = 0; half < 2; ++half) {
+                const int word_base    = half * (2 * word_stride);
+                const int word0_offset = word_base + block_in_tile * 4;
+                const int word1_offset = word_base + word_stride + block_in_tile * 4;
+
+                const int v0 = *((const int *) (x_qs + tile_base + word0_offset));
+                const int v1 = *((const int *) (x_qs + tile_base + word1_offset));
+
+#pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    const char *        y    = (const char *) vy + r * y_row_stride;
+                    const sycl::half2 * y_ds = (const sycl::half2 *) (y + ncols);
+                    mmvq_q4_0_coalesced_add_half(v0, v1, (const int8_t *) y + y_base, half, y_ds[y_block], d,
+                                                 partial_sum[r]);
+                }
+            }
+        }
+    }
+
+    mmvq_rows_finish<ROWS>(nd_item, partial_sum, dst, dst_row_stride, row, fused_add, fused_add_ne0, fused_add_nb0,
+                           fused_add_row_base);
 }
 
 // Q6_K coalesced kernel - processes tile blocks with word-major layout
@@ -3783,6 +3998,55 @@ static void reorder_mul_mat_vec_q4_0_q8_1_sycl(const void *    vx,
     });
 }
 
+// llama.cpp-typc: `rows` activation rows (2 to MMVQ_Q4_0_ROWS_PER_LAUNCH_MAX) in one launch of the SOA kernel, with
+// the one-row launch's geometry. Activation row r is y_row_stride bytes after row r - 1 and writes
+// dst + r * dst_row_stride. The profile label is the one-row launch's with ";m=<rows>"; its bytes are the weight's,
+// read once.
+static void reorder_mul_mat_vec_q4_0_q8_1_rows_sycl(const void *    vx,
+                                                    const void *    vy,
+                                                    const size_t    y_row_stride,
+                                                    float *         dst,
+                                                    const int64_t   dst_row_stride,
+                                                    const int       rows,
+                                                    const int       ncols,
+                                                    const int       nrows,
+                                                    const int       total_nrows,
+                                                    const int       row_low,
+                                                    dpct::queue_ptr stream,
+                                                    const float *   fused_add,
+                                                    const int64_t   fused_add_ne0,
+                                                    const int64_t   fused_add_nb0,
+                                                    const int64_t   fused_add_row_base) {
+    GGML_ASSERT(ncols % QK4_0 == 0);
+    const int        block_num_y   = ceil_div(nrows, GGML_SYCL_MMV_Y);
+    constexpr size_t num_subgroups = 16;
+    const int        padded_num_y  = ggml_sycl::mmvq_pad_rows_to_workgroups(block_num_y, (int) num_subgroups);
+
+    const sycl::range<3> global_size(1, GGML_SYCL_MMV_Y, padded_num_y * WARP_SIZE);
+    const sycl::range<3> workgroup_size(1, GGML_SYCL_MMV_Y, num_subgroups * WARP_SIZE);
+
+    const std::string profile_metadata =
+        "ncols=" + std::to_string(ncols) + ";nrows=" + std::to_string(nrows) + ";m=" + std::to_string(rows);
+    ggml_sycl_profile_label profile_label =
+        mmvq_profile_label(*stream, "mulmat.mmvq.q4_0_soa", profile_metadata.c_str(), "mulmat");
+    profile_label.bytes = (size_t) ncols * nrows * sizeof(block_q4_0) / QK4_0;
+
+    (void) ggml_sycl_profile_submit(*stream, profile_label, [&](sycl::queue & profiled_queue) {
+        return profiled_queue.submit([&](sycl::handler & cgh) {
+            mmvq_q4_0_with_row_count(rows, [&](auto row_count) {
+                constexpr int ROWS = decltype(row_count)::value;
+                cgh.parallel_for<mmvq_reorder_rows_kernel_name<GGML_TYPE_Q4_0, ROWS>>(
+                    sycl::nd_range<3>(global_size, workgroup_size),
+                    [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                        mul_mat_vec_q4_0_reorder_rows<ROWS>(vx, vy, y_row_stride, dst, dst_row_stride, ncols, nrows,
+                                                            total_nrows, row_low, nd_item, fused_add, fused_add_ne0,
+                                                            fused_add_nb0, fused_add_row_base);
+                    });
+            });
+        });
+    });
+}
+
 // Q8_0 reorder MMVQ dispatch function
 // Note: total_nrows is the full tensor row count (ne01), nrows is the slice size (row_diff)
 //       row_low is the starting row offset for this slice (for split tensor support)
@@ -4231,6 +4495,53 @@ static void coalesced_mul_mat_vec_q4_0_q8_1_sycl(const void *    vx,
                     mul_mat_vec_q4_0_coalesced(vx, vy, dst, ncols, nrows, nd_item, fused_add, fused_add_ne0,
                                                fused_add_nb0, fused_add_row_base);
                 });
+        });
+    });
+}
+
+// llama.cpp-typc: the coalesced counterpart of reorder_mul_mat_vec_q4_0_q8_1_rows_sycl. nrows is the whole weight's
+// row count, as for the one-row coalesced launch.
+static void coalesced_mul_mat_vec_q4_0_q8_1_rows_sycl(const void *    vx,
+                                                      const void *    vy,
+                                                      const size_t    y_row_stride,
+                                                      float *         dst,
+                                                      const int64_t   dst_row_stride,
+                                                      const int       rows,
+                                                      const int       ncols,
+                                                      const int       nrows,
+                                                      dpct::queue_ptr stream,
+                                                      const float *   fused_add,
+                                                      const int64_t   fused_add_ne0,
+                                                      const int64_t   fused_add_nb0,
+                                                      const int64_t   fused_add_row_base) {
+    GGML_ASSERT(ncols % QK4_0 == 0);
+    GGML_ASSERT((ncols / QK4_0) % MMVQ_COALESCED_TILE_BLOCKS == 0);  // Must be multiple of tile size
+
+    const int        block_num_y   = ceil_div(nrows, GGML_SYCL_MMV_Y);
+    constexpr size_t num_subgroups = 16;
+    const int        padded_num_y  = ggml_sycl::mmvq_pad_rows_to_workgroups(block_num_y, (int) num_subgroups);
+
+    const sycl::range<3> global_size(1, GGML_SYCL_MMV_Y, padded_num_y * WARP_SIZE);
+    const sycl::range<3> workgroup_size(1, GGML_SYCL_MMV_Y, num_subgroups * WARP_SIZE);
+
+    const std::string profile_metadata =
+        "ncols=" + std::to_string(ncols) + ";nrows=" + std::to_string(nrows) + ";m=" + std::to_string(rows);
+    ggml_sycl_profile_label profile_label =
+        mmvq_profile_label(*stream, "mulmat.mmvq.q4_0_coalesced", profile_metadata.c_str(), "mulmat");
+    profile_label.bytes = (size_t) ncols * nrows * sizeof(block_q4_0) / QK4_0;
+
+    (void) ggml_sycl_profile_submit(*stream, profile_label, [&](sycl::queue & profiled_queue) {
+        return profiled_queue.submit([&](sycl::handler & cgh) {
+            mmvq_q4_0_with_row_count(rows, [&](auto row_count) {
+                constexpr int ROWS = decltype(row_count)::value;
+                cgh.parallel_for<mmvq_coalesced_rows_kernel_name<GGML_TYPE_Q4_0, ROWS>>(
+                    sycl::nd_range<3>(global_size, workgroup_size),
+                    [=](sycl::nd_item<3> nd_item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                        mul_mat_vec_q4_0_coalesced_rows<ROWS>(vx, vy, y_row_stride, dst, dst_row_stride, ncols, nrows,
+                                                              nd_item, fused_add, fused_add_ne0, fused_add_nb0,
+                                                              fused_add_row_base);
+                    });
+            });
         });
     });
 }
@@ -23514,16 +23825,44 @@ static void ggml_sycl_mmvq_dispatch(const ggml_tensor *     src0,
     const size_t  q8_1_ts  = sizeof(block_q8_1);
     const size_t  q8_1_bs  = QK8_1;
 
-    for (int i = 0; i < src1_ncols; i++) {
+    // llama.cpp-typc: a Q4_0 weight in SOA or coalesced layout takes several activation rows in one launch, which reads
+    // each weight block once for all of them (mmvq_q4_0_rows_next_launch). One activation row is the one-row kernel.
+    // The multi-row kernels step from one row to the next by a whole number of activation blocks.
+    bool q4_0_rows_form = src0->type == GGML_TYPE_Q4_0 &&
+                          (mmvq_mode == reorder_mode::SOA || mmvq_mode == reorder_mode::COALESCED) &&
+                          src1_padded_col_size % QK8_1 == 0;
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    q4_0_rows_form = q4_0_rows_form && !g_test_mmvq_q4_0_per_row.load(std::memory_order_relaxed);
+#endif
+    const size_t q8_1_row_bytes = src1_padded_col_size * q8_1_ts / q8_1_bs;
+
+    int launch_rows = 1;  // the activation rows the current iteration's launch takes
+    for (int i = 0; i < src1_ncols; i += launch_rows) {
         const size_t src1_ddq_i_offset = i * src1_padded_col_size * q8_1_ts / q8_1_bs;
         const char * src1_ddq_i_bs     = src1_ddq_i + src1_ddq_i_offset;
         float *      dst_dd_i_bs       = dst_dd_i + i * dst_row_stride;
+        launch_rows = q4_0_rows_form ? ggml_sycl::mmvq_q4_0_rows_next_launch(static_cast<int>(src1_ncols - i)) : 1;
         switch (src0->type) {
             case GGML_TYPE_Q4_0:
                 {
                     reorder_mode mode = mmvq_mode;
 
-                    if (mode == reorder_mode::COALESCED) {
+                    if (launch_rows > 1 && mode == reorder_mode::COALESCED) {
+                        GGML_SYCL_KTRACE("mmvq_q4_0_coalesced_rows", " ne00=%lld row_diff=%lld m=%d", (long long) ne00,
+                                         (long long) row_diff, launch_rows);
+                        mmvq_assert_coalesced_slice_supported(src0 ? src0->name : nullptr, ne01, row_low, row_diff);
+                        coalesced_mul_mat_vec_q4_0_q8_1_rows_sycl(
+                            src0_dd_i, src1_ddq_i_bs, q8_1_row_bytes, dst_dd_i_bs, dst_row_stride, launch_rows, ne00,
+                            row_diff, stream, fused_add, fused_add_ne0, fused_add_nb0, fused_add_row_base);
+                    } else if (launch_rows > 1) {
+                        GGML_SYCL_KTRACE("mmvq_q4_0_soa_rows", " ne00=%lld row_diff=%lld ne01=%lld row_low=%lld m=%d",
+                                         (long long) ne00, (long long) row_diff, (long long) ne01, (long long) row_low,
+                                         launch_rows);
+                        reorder_mul_mat_vec_q4_0_q8_1_rows_sycl(layout_base, src1_ddq_i_bs, q8_1_row_bytes, dst_dd_i_bs,
+                                                                dst_row_stride, launch_rows, ne00, row_diff, ne01,
+                                                                row_low, stream, fused_add, fused_add_ne0,
+                                                                fused_add_nb0, fused_add_row_base);
+                    } else if (mode == reorder_mode::COALESCED) {
                         GGML_SYCL_KTRACE("mmvq_q4_0_coalesced", " ne00=%lld row_diff=%lld", (long long) ne00,
                                          (long long) row_diff);
                         mmvq_assert_coalesced_slice_supported(src0 ? src0->name : nullptr, ne01, row_low, row_diff);
@@ -23863,6 +24202,12 @@ static void ggml_sycl_mmvq_dispatch(const ggml_tensor *     src0,
         // the retention ticket at the first such boundary, not after the whole
         // multi-column launcher (a later column may throw).
         if (on_first_submit) on_first_submit->mark_submitted(*stream);
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+        if (src0->type == GGML_TYPE_Q4_0 && (mmvq_mode == reorder_mode::SOA || mmvq_mode == reorder_mode::COALESCED)) {
+            (launch_rows > 1 ? g_test_mmvq_q4_0_multi_row_launches : g_test_mmvq_q4_0_one_row_launches)
+                .fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
 
         // DEBUG: Check output values for attn_output after kernel (layer 0 only)
         // Controlled by GGML_SYCL_TP_DEBUG environment variable

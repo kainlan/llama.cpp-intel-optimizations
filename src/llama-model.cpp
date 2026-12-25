@@ -278,12 +278,16 @@ static llama_load_measure_shape llama_model_load_measure_shape(const llama_model
                                             model.hparams.n_ctx_train, model.get_n_rs_seq_hint());
 }
 
-static ggml_sycl_placement_envelope llama_model_sycl_make_placement_envelope() {
+// The capacity inputs the placement planner is told ahead of the context. Only the flash attention is known: the
+// caller's hint (llama_model_params::flash_attn_type_hint), or DISABLED where the architecture forces it off. The
+// envelope's flash_attn_type uses llama_flash_attn_type's values.
+static ggml_sycl_placement_envelope llama_model_sycl_make_placement_envelope(const llama_model & model) {
     ggml_sycl_placement_envelope envelope = {};
     envelope.n_ctx                        = 0;
     envelope.n_ubatch                     = 0;
     envelope.n_seq_max                    = 1;
-    envelope.flash_attn_type              = -1;
+    envelope.flash_attn_type =
+        llm_arch_forces_flash_attn_off(model.arch) ? LLAMA_FLASH_ATTN_TYPE_DISABLED : model.get_flash_attn_type_hint();
     return envelope;
 }
 
@@ -740,34 +744,34 @@ static void llama_model_sycl_add_tensor_info(std::vector<ggml_sycl_tensor_info> 
 }
 
 // llama.cpp-8ony: the tensors the planner must not charge MUL_MAT scratch for. The loader's own op table
-// (llm_tensor_info_for) says which input-layer tensors are consumed by a row gather (GET_ROWS); a tied token embedding
-// is the one case where such a tensor is ALSO a MUL_MAT operand, and the loader's rule for that is the same one used
-// here: an output head the file does not carry is created as TENSOR_DUPLICATED token_embd and treated as
-// LLM_TENSOR_OUTPUT (llama_model_loader::create_tensor). The file's tensor set (weights_map) is the loader's fact for
-// "the file carries the head", and it is known before any tensor is created, so the early plan sees it too.
-// A false answer is the safe direction: it only keeps the tensor in the plan.
+// (llm_tensor_info_for) says which of the tables named here a row gather (GET_ROWS) consumes: the input layer's, and
+// the two candidate tables of a DFlash-2 selector (llama.cpp-76pj). A tied token embedding is the one case where such
+// a tensor is ALSO a MUL_MAT operand, and the loader's rule for that is the same one used here: an output head the
+// file does not carry is created as TENSOR_DUPLICATED token_embd and treated as LLM_TENSOR_OUTPUT
+// (llama_model_loader::create_tensor). The file's tensor set (weights_map) is the loader's fact for "the file carries
+// the head", and it is known before any tensor is created, so the early plan sees it too. A false answer is the safe
+// direction: it only keeps the tensor in the plan. A marked table is also placed after the layers, so a short load
+// puts it on the host before a layer; for the selector tables that is wanted, as for the embedding tables.
 static void llama_model_sycl_mark_get_rows_only(std::vector<ggml_sycl_tensor_info> & tensors,
                                                 const llama_model_loader &           ml) {
     const LLM_TN tn(ml.get_arch());
     const bool   file_carries_head = ml.weights_map.find(tn(LLM_TENSOR_OUTPUT, "weight").str()) != ml.weights_map.end();
-    static const llm_tensor input_tensors[] = {
-        LLM_TENSOR_TOKEN_EMBD,
-        LLM_TENSOR_POS_EMBD,
-        LLM_TENSOR_TOKEN_TYPES,
-        LLM_TENSOR_PER_LAYER_TOKEN_EMBD,
+    static const llm_tensor gather_tables[] = {
+        LLM_TENSOR_TOKEN_EMBD,           LLM_TENSOR_POS_EMBD,
+        LLM_TENSOR_TOKEN_TYPES,          LLM_TENSOR_PER_LAYER_TOKEN_EMBD,
+        LLM_TENSOR_DFLASH_SELECTOR_PREV, LLM_TENSOR_DFLASH_SELECTOR_NEXT,
     };
     for (ggml_sycl_tensor_info & tensor : tensors) {
         tensor.get_rows_only = false;
         if (tensor.name == nullptr) {
             continue;
         }
-        for (const llm_tensor input : input_tensors) {
-            const llm_tensor_info & info = llm_tensor_info_for(input);
-            if (info.layer != LLM_TENSOR_LAYER_INPUT || info.op != GGML_OP_GET_ROWS ||
-                tn(input, "weight").str() != tensor.name) {
+        for (const llm_tensor table : gather_tables) {
+            const llm_tensor_info & info = llm_tensor_info_for(table);
+            if (info.op != GGML_OP_GET_ROWS || tn(table, "weight").str() != tensor.name) {
                 continue;
             }
-            const bool tied_head = input == LLM_TENSOR_TOKEN_EMBD && !file_carries_head;
+            const bool tied_head = table == LLM_TENSOR_TOKEN_EMBD && !file_carries_head;
             tensor.get_rows_only = !tied_head;
         }
     }
@@ -888,7 +892,7 @@ static void llama_model_sycl_compute_early_plan(llama_model_loader & ml,
     if (!llama_model_sycl_build_early_inventory(ml, model, use_mlock, early)) {
         return;
     }
-    const ggml_sycl_placement_envelope envelope = llama_model_sycl_make_placement_envelope();
+    const ggml_sycl_placement_envelope envelope = llama_model_sycl_make_placement_envelope(model);
     llama_model_sycl_apply_inventory(early.inventory, envelope, true);
     // From here the bound load has a staged plan, and the loader's buffer-type choices ask it for the fact.
     ml.sycl_load_plan_staged = true;
@@ -954,7 +958,7 @@ static void llama_model_sycl_set_late_inventory(llama_model_loader & ml,
     llama_model_sycl_lazy_tables lazy;
     llama_model_sycl_set_inventory_lazy_tables(inventory, ml, lazy);
 
-    const ggml_sycl_placement_envelope envelope = llama_model_sycl_make_placement_envelope();
+    const ggml_sycl_placement_envelope envelope = llama_model_sycl_make_placement_envelope(model);
     llama_model_sycl_apply_inventory(inventory, envelope, false);
 
     LLAMA_LOG_INFO("%s: SYCL tensor inventory: %zu tensors, %.2f GiB (enables unified placement before allocation)\n",
@@ -1063,7 +1067,7 @@ bool llama_model_sycl_header_inventory(const char *                         fnam
         if (!llama_model_sycl_build_early_inventory(ml, *model, use_mlock, early)) {
             return false;
         }
-        const ggml_sycl_placement_envelope envelope = llama_model_sycl_make_placement_envelope();
+        const ggml_sycl_placement_envelope envelope = llama_model_sycl_make_placement_envelope(*model);
         callback(&early.inventory, &envelope, user_data);
         return true;
     } catch (const std::exception & e) {
@@ -3216,6 +3220,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     ml.done_getting_tensors();
+    gather_tables = ml.gather_tables;
 
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);
@@ -5141,6 +5146,7 @@ llama_model_params llama_model_default_params() {
         /*.n_batch_hint                =*/ 0,
         /*.n_seq_max_hint              =*/ 0,
         /*.kv_hint                     =*/ 0,
+        /*.flash_attn_type_hint        =*/ LLAMA_FLASH_ATTN_TYPE_AUTO,
     };
     // clang-format on
 

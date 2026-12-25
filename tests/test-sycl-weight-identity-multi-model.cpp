@@ -39,7 +39,7 @@
 //   - ggml_backend_sycl_model_load_begin -> ggml_sycl_model_loading_effects(true, outer=true)
 //     -> ggml_sycl_info().total_gpu_count and get_unified_cache_for_device() per device.
 //   - ggml_backend_sycl_model_load_end -> ggml_sycl_model_loading_effects(false, outer=true)
-//     -> ggml_sycl_info().total_gpu_count to reserve a 512 MB compute arena per device
+//     -> ggml_sycl_info().total_gpu_count to reserve a compute arena per device
 //     -> ggml_sycl_prepare_plan_publication_locked()/publish, which touches per-device caches.
 //   - ggml_backend_sycl_activate_model_plan -> the same publish path.
 //   - ggml_backend_sycl_model_unloaded_token -> ggml_sycl_teardown_owner_effects()

@@ -19,6 +19,10 @@
 // activation slot in the KV zone, -ub 4096 its 382.1 MB output slot, -ub 8192
 // both.
 //
+// Also the room the plan keeps of the KV zone for a draft model that is not
+// loaded yet (llama.cpp-wr5u, pp_moe_onednn_admit_ring_beside_draft()): it may
+// cost the target speed, never a context.
+//
 // Host-only: moe-scratch-admission.cpp carries no SYCL or backend dependency,
 // so this target compiles it directly, like test-moe-scratch-admission.
 
@@ -29,6 +33,7 @@
 #include <string>
 
 using ggml_sycl::pp_moe_onednn_admit_ring;
+using ggml_sycl::pp_moe_onednn_admit_ring_beside_draft;
 using ggml_sycl::pp_moe_onednn_explicit_ubatch_action;
 using ggml_sycl::pp_moe_onednn_explicit_ubatch_action_name;
 using ggml_sycl::pp_moe_onednn_explicit_ubatch_decide;
@@ -39,6 +44,7 @@ using ggml_sycl::pp_moe_onednn_explicit_ubatch_room;
 using ggml_sycl::pp_moe_onednn_packed_rows_at;
 using ggml_sycl::pp_moe_onednn_ring_admission;
 using ggml_sycl::pp_moe_onednn_ring_admission_inputs;
+using ggml_sycl::pp_moe_onednn_ring_beside_draft;
 
 namespace {
 
@@ -623,6 +629,93 @@ void test_inkling_b50_tg_context_keeps_the_load_ring() {
           "a placed -ub 2048 keeps its ring for the -p 512 and -n 128 contexts, not for a larger one");
 }
 
+// Every figure the admission answers with.
+bool same_admission(const pp_moe_onednn_ring_admission & a, const pp_moe_onednn_ring_admission & b) {
+    return a.admit == b.admit && a.activation_in_kv_zone == b.activation_in_kv_zone &&
+           a.output_in_kv_zone == b.output_in_kv_zone && a.activation_slot_bytes == b.activation_slot_bytes &&
+           a.output_slot_bytes == b.output_slot_bytes && a.kv_zone_bytes == b.kv_zone_bytes &&
+           a.kv_zone_headroom_bytes == b.kv_zone_headroom_bytes && a.compute_reserve_bytes == b.compute_reserve_bytes &&
+           a.largest_fitting_n_ubatch == b.largest_fitting_n_ubatch;
+}
+
+void test_ring_beside_the_draft_room() {
+    printf("B50 -ub 3072 beside 500 MiB kept for a draft:\n");
+    const size_t need = act_slot(3072);  // 146.1 MB
+    const size_t kept = 500 * kMiB;
+
+    // the room is left alone where the ring fits beside it
+    pp_moe_onednn_ring_admission_inputs in     = b50_inputs(3072, need + kept);
+    pp_moe_onednn_ring_beside_draft     beside = pp_moe_onednn_admit_ring_beside_draft(in, kept, true);
+    check(beside.ring.admit && beside.draft_kept_bytes == kept, "admitted beside the room, which stays whole");
+    check(beside.kv_zone_available_bytes == in.kv_zone_available_bytes - kept, "against the capacity less the room");
+
+    // a publish takes from the room what the ring needs, and no more
+    in     = b50_inputs(3072, need + 100 * kMiB);
+    beside = pp_moe_onednn_admit_ring_beside_draft(in, kept, true);
+    check(beside.ring.admit && beside.ring.kv_zone_bytes == need, "admitted only with the room");
+    check(beside.draft_kept_bytes == 100 * kMiB, "100 MiB stays kept: the headroom less the ring");
+    check(beside.kv_zone_available_bytes == in.kv_zone_available_bytes, "against the capacity with nothing kept");
+    check(pp_moe_onednn_admit_ring_beside_draft(in, beside.draft_kept_bytes, false).ring.admit,
+          "and a later read of what is still kept admits the same ring");
+
+    const size_t reserve             = 3072ull * kMiB;
+    in                               = b50_inputs(3072, need + reserve + 100 * kMiB);
+    in.compute_reserve_bytes_per_row = kMiB;
+    beside                           = pp_moe_onednn_admit_ring_beside_draft(in, kept, true);
+    check(beside.ring.admit && beside.draft_kept_bytes == 100 * kMiB,
+          "the compute reserve the ring was admitted with is no longer kept either");
+    check(pp_moe_onednn_admit_ring_beside_draft(in, beside.draft_kept_bytes, false).ring.admit,
+          "so a later read admits the same ring with its reserve");
+
+    in     = b50_inputs(3072, need);
+    beside = pp_moe_onednn_admit_ring_beside_draft(in, kept, true);
+    check(beside.ring.admit && beside.draft_kept_bytes == 0, "a ring that needs all of the headroom leaves no room");
+
+    // refused both ways: what it says is what it says without a draft
+    in     = b50_inputs(3072, need - 1);
+    beside = pp_moe_onednn_admit_ring_beside_draft(in, kept, true);
+    check(!beside.ring.admit && beside.draft_kept_bytes == kept, "refused with the room free too, and none is taken");
+    check(beside.kv_zone_available_bytes == in.kv_zone_available_bytes &&
+              same_admission(beside.ring, pp_moe_onednn_admit_ring(in)) && beside.ring.largest_fitting_n_ubatch == 3040,
+          "the figures and the largest -ub are the ones without a draft");
+
+    // the second try offers the room and nothing else
+    in                             = b50_inputs(3072, need + 100 * kMiB);
+    in.kv_zone_largest_block_bytes = need - 1;
+    beside                         = pp_moe_onednn_admit_ring_beside_draft(in, kept, true);
+    check(!beside.ring.admit && beside.draft_kept_bytes == kept, "the largest free block still refuses");
+    in                        = b50_inputs(3072, need + 100 * kMiB);
+    in.vram_budget_room_bytes = need - 1;
+    beside                    = pp_moe_onednn_admit_ring_beside_draft(in, kept, true);
+    check(!beside.ring.admit && beside.draft_kept_bytes == kept, "the VRAM budget room still refuses");
+
+    // a probe takes none of it, so the -ub ladder stops below the room
+    in     = b50_inputs(3072, need + 100 * kMiB);
+    beside = pp_moe_onednn_admit_ring_beside_draft(in, kept, false);
+    check(!beside.ring.admit && beside.draft_kept_bytes == kept, "a probe is refused and takes nothing");
+    check(beside.kv_zone_available_bytes == in.kv_zone_available_bytes - kept &&
+              beside.ring.largest_fitting_n_ubatch == 2560,
+          "against the capacity less the room: 2560 is its largest fit");
+
+    // a ring wholly in the RUNTIME zone takes nothing from the room, even one larger than the KV zone has left
+    in     = b50_inputs(512, 0);
+    beside = pp_moe_onednn_admit_ring_beside_draft(in, in.kv_zone_available_bytes + 1, true);
+    check(beside.ring.admit && beside.draft_kept_bytes == in.kv_zone_available_bytes + 1,
+          "-ub 512 is admitted and the room is untouched");
+    check(beside.kv_zone_available_bytes == 0, "a room past the capacity leaves 0, not a wrapped figure");
+
+    printf("No draft announced:\n");
+    for (const size_t headroom : { need - 1, need }) {
+        for (const bool may_use : { false, true }) {
+            in     = b50_inputs(3072, headroom);
+            beside = pp_moe_onednn_admit_ring_beside_draft(in, 0, may_use);
+            check(beside.draft_kept_bytes == 0 && beside.kv_zone_available_bytes == in.kv_zone_available_bytes &&
+                      same_admission(beside.ring, pp_moe_onednn_admit_ring(in)),
+                  "the same answer as the admission alone");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -643,6 +736,7 @@ int main() {
     test_explicit_ubatch_alignment_and_overflow();
     test_explicit_ubatch_action_names();
     test_inkling_b50_tg_context_keeps_the_load_ring();
+    test_ring_beside_the_draft_room();
 
     printf("%s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

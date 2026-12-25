@@ -777,7 +777,8 @@ INTERNAL_WRAPPER_SITES = {
         "const auto phase_plan_owner = ggml_sycl_cache_plan_owner(cache);": 1,
         "const auto placement = (*ggml_sycl_cache_plan_owner(cache))": 5,
         # ggml_sycl_moe_plan_owner_for_device fetches the cache's owner once and answers with it: a decode node asks.
-        "const auto plan = ggml_sycl_cache_plan_owner(cache);": 2,
+        # The third is the preload's room refusal, which reads the plan once for the figure it names.
+        "const auto plan = ggml_sycl_cache_plan_owner(cache);": 3,
         "const auto plan_hybrid_owner = ggml_sycl_cache_plan_owner(plan_cache_hybrid);": 1,
         "const auto plan_owner = cache ? ggml_sycl_cache_plan_owner(cache) : nullptr;": 1,
         # Two of these are the preload's: one per tensor for the bulk decline and each expert's slot sizing, and one
@@ -819,7 +820,9 @@ INTERNAL_WRAPPER_SITES = {
     "ggml_sycl_global_plan_owner": Counter({
         # The MoE inference buffers' sizing (ggml_sycl_moe_buffer_params_from_plan) reads the published plan once, at
         # the device's first graph, for the control layout whose total is the RUNTIME zone's planned MoE CONTROL term.
-        "const auto plan = ggml_sycl_global_plan_owner();": 1,
+        # The second is the auto micro-batch trial's question about the draft model's room
+        # (ggml_backend_sycl_planned_draft_room_fits), asked of the plan the rung just published (llama.cpp-wr5u).
+        "const auto plan = ggml_sycl_global_plan_owner();": 2,
         "const auto plan_owner = ggml_sycl_global_plan_owner();": 2,
         # The hold-spill fit (ggml_sycl_hold_spill_fit) reads the published plan once for the explicit micro-batch it
         # placed, whose RUNTIME zone holds the planned compute term: the fit credits a buffer no larger at that rung.
