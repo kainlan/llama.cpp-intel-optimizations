@@ -45,6 +45,9 @@ void test_set_bf16_onednn_walk_counted(bool counted);
 // The dense dequant buffers' graph-entry walk fails every grow above `bytes`, as a RUNTIME zone that cannot hold it
 // would; SIZE_MAX (the default) leaves the zone to decide.
 void test_set_dequant_f16_walk_limit(size_t bytes);
+// The chunked f16 route sizes its chunks from these planned halves of a oneDNN PP pair, which a process that loads no
+// model has none of; 0, 0 (the default) reads the device's plan.
+void test_set_chunked_f16_pair(size_t weights_bytes, size_t activations_bytes);
 #endif
 void               test_clear_host_weight_registry();
 bool               test_backend_supports_graphs(ggml_backend_t backend);

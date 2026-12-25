@@ -3475,6 +3475,12 @@ static bool planned_dequant_f16_inputs_locked(int                       device_i
                     &inputs->src1_bytes_per_token)) {
         return false;
     }
+    if (!owners.get(device_id, owner, planned_load_term::DEQUANT_F16_CHUNKED_WEIGHT_BYTES,
+                    &inputs->chunked.weight_bytes) ||
+        !owners.get(device_id, owner, planned_load_term::DEQUANT_F16_CHUNKED_SRC1_BYTES_PER_TOKEN,
+                    &inputs->chunked.src1_bytes_per_token)) {
+        return false;
+    }
     for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {
         zone_dequant_f16_pair & pair = inputs->pairs.pair[i];
         if (!owners.get(device_id, owner, planned_load_term_dequant_f16_pair_weight[i], &pair.weight_bytes) ||
@@ -3535,15 +3541,17 @@ bool unified_cache_set_planned_dequant_f16_scratch(int                          
     // load's pair moves to the zone it rebuilds, so a zone too small for the pair does not inflate the plan the RUNTIME
     // zone is sized for; one that can keep the zone moves to the kept plan over it (zone_onednn_pp_admission_next says
     // what a rebuild after that stores instead).
-    constexpr int           n_terms        = 3 + 2 * planned_load_term_dequant_f16_pair_count;
+    constexpr int           n_terms        = 5 + 2 * planned_load_term_dequant_f16_pair_count;
     planned_load_term_value terms[n_terms] = {
-        { planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES,         inputs.weight_bytes         },
-        { planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN, inputs.src1_bytes_per_token },
-        { planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH,             n_ubatch                    },
+        { planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES,          inputs.weight_bytes                 },
+        { planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN,  inputs.src1_bytes_per_token         },
+        { planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH,              n_ubatch                            },
+        { planned_load_term::DEQUANT_F16_CHUNKED_WEIGHT_BYTES,         inputs.chunked.weight_bytes         },
+        { planned_load_term::DEQUANT_F16_CHUNKED_SRC1_BYTES_PER_TOKEN, inputs.chunked.src1_bytes_per_token },
     };
     for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {
-        terms[3 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], inputs.pairs.pair[i].weight_bytes };
-        terms[4 + 2 * i] = { planned_load_term_dequant_f16_pair_src1[i], inputs.pairs.pair[i].src1_bytes_per_token };
+        terms[5 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], inputs.pairs.pair[i].weight_bytes };
+        terms[6 + 2 * i] = { planned_load_term_dequant_f16_pair_src1[i], inputs.pairs.pair[i].src1_bytes_per_token };
     }
     bool       planned = false;
     const bool stored  = planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) {
@@ -37816,6 +37824,10 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
                 desc.dequant_f16_if_unsupplied_src1_bytes_per_token = src1_bytes;
                 desc.pp_scratch_type_enabled =
                     onednn_pp_unified_scratch_enabled(item.type) && ggml_sycl_onednn_pp_type_admitted(item.type);
+                // llama.cpp-wr5u: the chunked f16 route reads a Q4_0 matrix stored SOA a range of rows at a time, so
+                // its copy leaves the plan where it does not fit the oneDNN PP pair.
+                desc.dequant_f16_chunkable = item.type == GGML_TYPE_Q4_0 && is_matrix &&
+                                             ggml_sycl_q4_0_planned_soa(item.name.c_str(), item.ne[0]);
             }
         }
         // The f16 activation row the oneDNN PP scratch is asked for when it supplies this weight's op (both callers of

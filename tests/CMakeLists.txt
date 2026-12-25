@@ -4468,6 +4468,26 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
         )
     endforeach()
 
+    # llama.cpp-wr5u: a Q4_0 weight whose f16 copy does not fit the planned oneDNN PP pair, run in chunks of output
+    # rows through it, against ggml's own Q4_0 dequantisation. It loads no model; the planned halves are a test input.
+    add_executable(test-sycl-q4-0-chunked-f16-backend test-sycl-q4-0-chunked-f16-backend.cpp)
+    target_link_libraries(test-sycl-q4-0-chunked-f16-backend PRIVATE ggml-sycl-private-fixtures)
+    target_include_directories(test-sycl-q4-0-chunked-f16-backend PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_definitions(test-sycl-q4-0-chunked-f16-backend PRIVATE
+        GGML_SYCL_WARP_SIZE=32
+        GGML_SYCL_PRIVATE_TESTING=1)
+    target_compile_options(test-sycl-q4-0-chunked-f16-backend PRIVATE "-fsycl" "-Wno-narrowing")
+    target_link_options(test-sycl-q4-0-chunked-f16-backend PRIVATE "-fsycl")
+    add_test(NAME test-sycl-q4-0-chunked-f16-backend COMMAND $<TARGET_FILE:test-sycl-q4-0-chunked-f16-backend>)
+    set_tests_properties(test-sycl-q4-0-chunked-f16-backend PROPERTIES
+        LABELS "sycl;quant;soa;device;gpu-serial"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77
+        TIMEOUT 300
+    )
+
     # Column-split form of the Q8_0 matvec against its row form and a CPU reference, SOA and coalesced. The cases are
     # in test-sycl-mmvq-q8-0-column-split-cases.h: the decode-profile shapes with and without a fused addend, SOA row
     # slices, and row counts that leave padded rows in the last work-group of each layout. It runs the production

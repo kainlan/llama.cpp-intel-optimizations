@@ -517,12 +517,15 @@ if args.self_test:
              "ggml_get_to_fp16_sycl_for_layout(src0->type, layout) == nullptr) {")], None),
         ("the router helper refuses an op that asks for F32 accumulation, and a call without the op", "backend",
          "if (!dst || dst->op_params[0] != GGML_PREC_UNDEFINED) {", "if (!dst) {"),
+        # The `return false` pins the helper's copy of the term: the chunked f16 plan asks it too (llama.cpp-wr5u).
         (SPLIT, "backend",
-         "(ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_tp(src0->buffer))",
-         "ggml_backend_buffer_is_sycl_tp(src0->buffer)"),
+         "(ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_tp(src0->buffer))) "
+         "{ return false; }",
+         "ggml_backend_buffer_is_sycl_tp(src0->buffer)) { return false; }"),
         (SPLIT, "backend",
-         "(ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_tp(src0->buffer))",
-         "ggml_backend_buffer_is_sycl_split(src0->buffer)"),
+         "(ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_tp(src0->buffer))) "
+         "{ return false; }",
+         "ggml_backend_buffer_is_sycl_split(src0->buffer)) { return false; }"),
         ("the router helper exists only in a build with the f16 dequant arm", "backend",
          "#if GGML_SYCL_DEQUANT_F16_ARM if (!src0 || !src1 ||", "if (!src0 || !src1 ||"),
         (WALK_MMQ, "backend",

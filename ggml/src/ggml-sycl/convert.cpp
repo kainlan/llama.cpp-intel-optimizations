@@ -188,9 +188,16 @@ static void dequantize_row_q4_0_sycl(const void * vx, dst_t * y, const int64_t k
     }
 }
 
+// `vx` holds the nibbles of `k` elements and `scales` their block scales; null: the scales follow the nibbles, as they
+// do when `vx` is a whole plane.
 template <typename dst_t>
-static sycl::event dequantize_row_q4_0_sycl_reorder_event(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
+static sycl::event dequantize_row_q4_0_sycl_reorder_event(const void *    vx,
+                                                          dst_t *         y,
+                                                          const int64_t   k,
+                                                          dpct::queue_ptr stream,
+                                                          const void *    scales = nullptr) {
     dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    const void * vd = scales ? scales : static_cast<const uint8_t *>(vx) + k / 2;
 
     int constexpr WARP_K = WARP_SIZE * QK4_0;
     const int n_warp     = (k + WARP_K - 1) / WARP_K;
@@ -198,7 +205,7 @@ static sycl::event dequantize_row_q4_0_sycl_reorder_event(const void * vx, dst_t
     return stream->parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, n_warp) * sycl::range<3>(1, 1, WARP_SIZE),
                                                   sycl::range<3>(1, 1, WARP_SIZE)),
                                 [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                                    dequantize_block_q4_0_reorder(vx, y, k, item_ct1);
+                                    dequantize_block_q4_0_reorder(vx, vd, y, k, item_ct1);
                                 });
 }
 
@@ -1548,6 +1555,14 @@ void dequantize_row_q8_0_coalesced_to_fp32_rowmajor(const void *    src,
                                                     int             nrows,
                                                     dpct::queue_ptr stream) {
     dequantize_row_q8_0_coalesced_rowmajor<float>(src, dst, blocks_per_row, nrows, stream);
+}
+
+void dequantize_rows_q4_0_soa_to_fp16(const void *    qs,
+                                      const void *    scales,
+                                      sycl::half *    dst,
+                                      int64_t         n_elems,
+                                      dpct::queue_ptr stream) {
+    (void) dequantize_row_q4_0_sycl_reorder_event<sycl::half>(qs, dst, n_elems, stream, scales);
 }
 
 // SOA→row-major FP16 dequant for oneDNN PP path.

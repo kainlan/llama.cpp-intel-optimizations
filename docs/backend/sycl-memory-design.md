@@ -5619,6 +5619,20 @@ primitive after the walk and building it again fails. The f16 fallback then draw
 not size for that op; it grows inside the RUNTIME zone with a `[SCRATCH]` WARN, or aborts naming the plan when the zone
 cannot hold it or a graph is being recorded.
 
+**A Q4_0 weight too large for the planned oneDNN PP pair has no f16 copy either (`llama.cpp-wr5u`).** The pair is
+sized for the per-layer weight families, so a single dense weight can be larger than its weights half: a draft model's
+`fc` (33280 x 6656) is 422.5 MiB in f16 against a half of 253.5 MiB. Such a product runs in chunks of output rows
+through the pair: each chunk of weight rows is dequantized once, and multiplied against as many activation rows at a
+time as the activations half holds, into its own columns of the destination, so neither half of the held pair grows.
+One rule says which weights run this way, `zone_onednn_pp_chunk_plan` (`zone-sizing.hpp`, host-tested in
+`test-zone-sizing`): not the ones whose whole copy passes the scratch's verdict, which keep the route they had. The
+dispatch asks it with the device's admission (`ggml_sycl_q4_0_chunked_f16_plan`, which adds what only the op knows: a
+2-D F32 product of 2 or more rows that the few-row `MMVQ_SOA` rule does not take, a weight loaded SOA, the scratch and
+oneDNN PP admissions), the unified arm and the legacy f16 arm run it, and the graph-entry walk counts no copy for it.
+The planner keeps the heaviest such singleton apart (`path_scoped_maxima::dequant_f16_chunked`) and counts it only
+where the rule does not take it; a second, lighter one counts as before. Its dispatch floor is 2 rows, below the dense
+oneDNN floor, because the plan holds no copy of the weight for any other f16 route to draw.
+
 The planner can also plan a copy that is never drawn. It knows a weight's usage from its name, and it answers AOS for a
 name it does not know; the model loader registers usage from the architecture's tensor list. The shared-expert FFN
 (`ffn_*_shexp`) is the known case: the loader registers it as FFN and loads it SOA, the planner does not know the name,

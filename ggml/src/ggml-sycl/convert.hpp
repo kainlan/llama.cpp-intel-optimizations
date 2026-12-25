@@ -201,6 +201,14 @@ void dequantize_row_q4_0_coalesced_to_fp16_rowmajor(
     int nrows,
     dpct::queue_ptr stream);
 
+// A range of rows of a Q4_0 SOA plane to row-major f16: `qs` is the first block's nibbles, `scales` its scale in the
+// plane's scale array (which starts after the nibbles of every row of the plane), `n_elems` a multiple of QK4_0.
+void dequantize_rows_q4_0_soa_to_fp16(const void *    qs,
+                                      const void *    scales,
+                                      sycl::half *    dst,
+                                      int64_t         n_elems,
+                                      dpct::queue_ptr stream);
+
 void dequantize_row_q4_0_soa_to_fp16_rowmajor(
     const void * src,
     sycl::half * dst,

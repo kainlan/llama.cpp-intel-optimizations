@@ -84,13 +84,20 @@ inline bool onednn_pp_executable(onednn_pp_placement p, bool weight_resident_on_
 //     row (SOA) or the unified kernel (AOS), not MMQ. Its arms have admitted
 //     every non-decode batch (M >= 2) since they were written, so that floor
 //     is kept here rather than moved to 16 without a measurement.
+//   CHUNKED_F16    -- a dense Q4_0 weight too large for the planned pair, run
+//     in chunks of output rows (zone_onednn_pp_chunk_plan). Its other routes
+//     need a copy of the whole weight that the plan no longer holds, so it
+//     takes every non-decode batch.
 enum class onednn_pp_route {
     DENSE_DISPATCH,
     MXFP4_DIRECT,
+    CHUNKED_F16,
 };
 
 // The MXFP4_DIRECT floor: every batch that is not decode.
 constexpr int64_t onednn_pp_mxfp4_direct_min_batch = 2;
+// The CHUNKED_F16 floor: every batch that is not decode.
+constexpr int64_t onednn_pp_chunked_f16_min_batch  = 2;
 
 inline int64_t onednn_pp_min_batch_for(onednn_pp_route route, int64_t dense_min_batch) {
     switch (route) {
@@ -98,6 +105,8 @@ inline int64_t onednn_pp_min_batch_for(onednn_pp_route route, int64_t dense_min_
             return dense_min_batch;
         case onednn_pp_route::MXFP4_DIRECT:
             return onednn_pp_mxfp4_direct_min_batch;
+        case onednn_pp_route::CHUNKED_F16:
+            return onednn_pp_chunked_f16_min_batch;
     }
     return dense_min_batch;
 }

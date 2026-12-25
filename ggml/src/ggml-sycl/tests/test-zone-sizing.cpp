@@ -5775,6 +5775,96 @@ int main() {
               "no weight copy is reserved, the activation rows are");
     }
 
+    // Chunked f16 products (llama.cpp-wr5u). A dense Q4_0 weight whose f16 copy does not fit the planned oneDNN PP
+    // pair runs in chunks of output rows through that pair, so its copy leaves the dense f16 plan.
+    {
+        using ggml_sycl::zone_onednn_pp_admission;
+        using ggml_sycl::zone_onednn_pp_chunk_plan;
+        // Rows of K = 32: 64 bytes each.
+        const auto pair_of = [](size_t weights, size_t activations) {
+            return zone_onednn_pp_admission{ true, weights + activations, weights, activations };
+        };
+        const auto takes = [](const zone_onednn_pp_admission & adm, int64_t n_rows, int64_t k) {
+            return zone_onednn_pp_chunk_plan(adm, n_rows, k).rows_per_chunk;
+        };
+        CHECK(takes(pair_of(6400, 512), 100, 32) == 0, "a weight of exactly the weights half keeps its route");
+        CHECK(takes(pair_of(6398, 512), 100, 32) == 64, "one element over runs in chunks, rounded up to 16 rows");
+        CHECK(zone_onednn_pp_chunk_plan(pair_of(6398, 512), 100, 32).act_rows == 8, "the activations half caps a GEMM");
+        // 1000 rows through a half that holds 320: four chunks, which 1000 does not divide by evenly at 16 rows.
+        CHECK(takes(pair_of(64 * 320, 512), 1000, 32) == 256, "the chunks are even and a multiple of 16");
+        CHECK(takes(pair_of(64 * 5, 512), 12, 32) == 4, "a half below 16 rows takes its chunks unrounded");
+        CHECK(takes(pair_of(32, 512), 100, 32) == 0, "a weights half below one row: no chunk");
+        CHECK(takes(pair_of(6400, 32), 200, 32) == 0, "an activations half below one row: no chunk");
+        CHECK(takes(zone_onednn_pp_admission{ true, 1000, 6400, 512 }, 200, 32) == 0,
+              "a chunk pair the bound refuses: no chunk");
+        CHECK(takes(zone_onednn_pp_admission{}, 100, 32) == 0, "no arena: no chunk");
+        CHECK(takes(pair_of(6398, 512), 0, 32) == 0 && takes(pair_of(6398, 512), 100, 0) == 0, "no shape: no chunk");
+        CHECK(takes(pair_of(6398, 512), INT64_MAX, INT64_MAX) == 0, "a shape past size_t: no chunk");
+
+        // The drafter's figures: fc is 33280 x 6656, the pair was planned at 253.5 MiB and 39936 bytes x 512 rows.
+        const size_t                   fc_copy = size_t{ 33280 } * 6656 * F16_BYTES;
+        const size_t                   fc_row  = size_t{ 33280 } * F16_BYTES;
+        const zone_onednn_pp_admission drafter = pair_of(265814016, size_t{ 39936 } * 512);
+        const auto                     fc_plan = zone_onednn_pp_chunk_plan(drafter, 6656, 33280);
+        CHECK(fc_plan.rows_per_chunk == 3328 && fc_plan.act_rows == 307, "fc runs in two chunks, 307 rows a GEMM");
+
+        const auto q4_weight = [&](const char * name, int64_t ne0, int64_t ne1) {
+            zone_tensor_desc d =
+                desc(name, static_cast<size_t>(ne0) * static_cast<size_t>(ne1) / 32 * 18, TYPE_Q4_0, ne0, ne1, 1, 1);
+            d.dequant_f16_if_unsupplied_weight_bytes         = d.reorder_size;
+            d.dequant_f16_if_unsupplied_src1_bytes_per_token = static_cast<size_t>(ne0) * F16_BYTES;
+            d.pp_scratch_type_enabled                        = true;
+            d.dequant_f16_chunkable                          = true;
+            return d;
+        };
+        // Four layers of one shape are a per-layer family: the pair is sized for them, so they never go to the
+        // chunked slot, though they are chunkable.
+        std::vector<zone_tensor_desc> inventory;
+        for (int i = 0; i < 4; ++i) {
+            inventory.push_back(q4_weight("blk.0.weight", 6656, 6656));
+        }
+        inventory.push_back(q4_weight("fc.weight", 33280, 6656));
+        const path_scoped_maxima m = zone_scoped_maxima(inventory);
+        CHECK(m.dequant_f16_chunked.weight_bytes == fc_copy && m.dequant_f16_chunked.src1_bytes_per_token == fc_row,
+              "the singleton is kept apart with its row");
+        CHECK(m.dequant_f16_weight_bytes == 0, "and is not among the copies that always count");
+
+        const auto planned = [](const path_scoped_maxima & maxima, const zone_onednn_pp_admission & adm) {
+            ggml_sycl::zone_dequant_f16_inputs in;
+            in.weight_bytes         = maxima.dequant_f16_weight_bytes;
+            in.src1_bytes_per_token = maxima.dequant_f16_src1_bytes_per_token;
+            in.pairs                = maxima.dequant_f16_pairs;
+            in.chunked              = maxima.dequant_f16_chunked;
+            size_t w                = 0;
+            ggml_sycl::zone_dequant_f16_planned_at(in, adm, 512, &w, nullptr);
+            return w;
+        };
+        CHECK(planned(m, drafter) == 0, "the plan holds no f16 copy of fc: the 422.5 MB leave it");
+        CHECK(planned(m, zone_onednn_pp_admission{}) == fc_copy, "with no arena there is no chunked route");
+        CHECK(planned(m, pair_of(2 * fc_copy, size_t{ 39936 } * 512)) == fc_copy,
+              "a weight that fits the pair keeps the plan it had");
+
+        // Only the heaviest chunkable singleton is kept apart; the lighter one counts as before.
+        inventory.push_back(q4_weight("output.weight", 6656, 40000));
+        const path_scoped_maxima two = zone_scoped_maxima(inventory);
+        CHECK(two.dequant_f16_chunked.weight_bytes == size_t{ 6656 } * 40000 * F16_BYTES &&
+                  two.dequant_f16_weight_bytes == fc_copy,
+              "the heavier singleton takes the slot and the other counts always");
+        std::swap(inventory[4], inventory[5]);
+        const path_scoped_maxima swapped = zone_scoped_maxima(inventory);
+        CHECK(swapped.dequant_f16_chunked.weight_bytes == two.dequant_f16_chunked.weight_bytes &&
+                  swapped.dequant_f16_weight_bytes == two.dequant_f16_weight_bytes,
+              "whatever order they come in");
+
+        // A singleton that cannot run in chunks, or whose type the scratch is off for, counts always.
+        std::vector<zone_tensor_desc> plain = { q4_weight("fc.weight", 33280, 6656) };
+        plain[0].dequant_f16_chunkable      = false;
+        CHECK(zone_scoped_maxima(plain).dequant_f16_weight_bytes == fc_copy, "not chunkable: counts always");
+        plain[0].dequant_f16_chunkable   = true;
+        plain[0].pp_scratch_type_enabled = false;
+        CHECK(zone_scoped_maxima(plain).dequant_f16_weight_bytes == fc_copy, "scratch off: counts always");
+    }
+
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");
     return 0;
 }

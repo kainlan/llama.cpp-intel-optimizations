@@ -155,7 +155,9 @@ MAIN_PINS = (
     # a decline is read before the event is dereferenced
     ("if (!group_event) { gemm_declined = true; break; } gemm_events.push_back(*group_event);", 1),
     # the polarity of every guard: a decline is the falsy result of a consumer, so each reads `if (!consumer(...))`
-    ("if (!DnnlGemmWrapper::row_gemm(", 5),
+    # The sixth is the chunked Q4_0 f16 route (llama.cpp-wr5u): its decline returns false, and the caller's own path
+    # then writes all of the output from the same inputs.
+    ("if (!DnnlGemmWrapper::row_gemm(", 6),
     ("if (!DnnlGemmWrapper::gemm(", 3),
     # The broadcast launch and the dot4, BF16 and BF16 grouped gemm lambdas; their uses are pinned below.
     ("return DnnlGemmWrapper::gemm(", 4),
