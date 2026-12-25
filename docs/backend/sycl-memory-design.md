@@ -288,15 +288,18 @@ Several models can be loaded at once, a target and its draft model for one. Ever
 weights and KV from one function, `unified_cache_kv_weight_capacity()`: the budget and the shared KV+weight zone, less
 what the other live models hold in that zone. The load boundary (`unified_cache::begin_model_load`) takes that figure
 after its reclaim and before the load allocates anything, so the load's own weights never count against it, and its
-late pass and mid-load re-plan read the same room. With no other model live the figure is 0 and every plan is the one a
-lone model gets. It is all the zone holds, not a sum over the other models' entries: KV carries no model identity. Their
-optional layout copies are in it too, since those yield to KV admission and never to a load's weights.
+late pass and mid-load re-plan read the same room. The load's end, committed or not, clears it
+(`unified_cache::end_model_load`). With no other model live the figure is 0 and every plan is the one a lone model
+gets. It is all the zone holds, not a sum over the other models' entries: KV carries no model identity. Their optional
+layout copies are in it too, since those yield to KV admission and never to a load's weights. It counts allocated bytes
+only: a first model that has no context yet has not allocated its KV, so that planned KV is not counted.
 
-Weights that do not fit go to the host in the planner's usual order. A plan whose host part the host budget cannot take
-either is refused at the stage (`placement_plan_other_models_refusal`); with no other model's bytes in the zone an
-over-budget host plan stays a warning of the host ledger. A planned weight the zone then will not take ends the load
-with an ERROR naming the figures (S1 preload), and the load's abort gives back what it staged. The other model stays
-loaded.
+Weights that do not fit go to the host in the planner's usual order. While another model holds part of the zone, a
+plan whose charged host bytes (its host weights and host KV, an unlocked mapping's bytes not among them) exceed the
+host budget is refused at the stage (`placement_plan_other_models_refusal`); with no other model's bytes in the zone an
+over-budget host plan stays a warning of the host ledger. A planned weight the preload then cannot place (no room, no
+owner, a rejected materialization) ends the load with an ERROR naming the figures, after the copies in flight have
+finished, and the load's abort gives back what it staged. The other model stays loaded.
 
 The boundary reclaim is eager today. When lazy reclaim replaces it, this figure must leave out the reclaimable room.
 
@@ -4351,7 +4354,7 @@ device's budget read again. That plan is final, and the stage is not asked
 again. A plan never stands against a WEIGHT zone smaller than the one it was
 packed for: materialization refuses a planned expert the zone cannot hold
 ("[DIRECT-STAGE] WEIGHT zone full ... refusing unplanned host fallback"), and
-the S1 preload then aborts the load ("planned expert materialization failed").
+the S1 preload then refuses the load ("[S1-PRELOAD] load refused: could not place ...").
 A WARN, "device N keeps its PP MoE oneDNN scratch ring ... its arena was rebuilt
 with a RUNTIME zone X MB smaller without it, but the WEIGHT room its plan packs
 against did not grow", names the WEIGHT room with the ring, without it and after
