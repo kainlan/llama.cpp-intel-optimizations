@@ -65,7 +65,8 @@ That is 12 model loads. 2K is 24 windows (24,552 scored tokens), 32K is 2 window
 
 Cost: a raw logits file is about 0.5 MB per scored token (vocabulary 248,320): about 12 GB per arm at 2K and
 16 GB at 32K. The script keeps at most two at a time (about 33 GB) and requires 40 GiB free. A 32K arm holds
-about 16 GB of logits in memory beside the 60 GB model. An arm took 15 to 20 minutes at 2K and 30 to 85 at 32K, with 16 threads at low priority.
+about 16 GB of logits in memory beside the 60 GB model. With 16 threads at low
+priority an arm took 12 to 58 minutes at 2K and 32 to 80 at 32K, pauses for other measurements included.
 
 ## Results
 
