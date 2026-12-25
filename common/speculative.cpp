@@ -173,10 +173,6 @@ bool common_speculative_are_compatible(
 
 using common_speculative_draft_params_vec = std::vector<common_speculative_draft_params>;
 
-// state of an implementation of speculative decoding
-//
-// each implementation has a unique type and a state that is implementation-specific
-// in a subclass of common_speculative_impl
 common_speculative_candidate_rank common_speculative_rank_candidate(const float * ids, const float * scores, size_t k,
                                                                     llama_token token) {
     common_speculative_candidate_rank res = { 0, 0.0f, scores[0], 0.0f };
@@ -205,6 +201,10 @@ common_speculative_candidate_rank common_speculative_rank_candidate(const float 
     return res;
 }
 
+// state of an implementation of speculative decoding
+//
+// each implementation has a unique type and a state that is implementation-specific
+// in a subclass of common_speculative_impl
 struct common_speculative_impl {
     const common_speculative_type type;
 

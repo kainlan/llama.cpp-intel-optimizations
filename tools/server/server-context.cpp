@@ -5374,8 +5374,8 @@ private:
 
                 GGML_ASSERT(accepted.size() >= 1);
 
-                // diagnostics only: a replay repeats tokens the target has already judged
-                if (!slot.spec_is_replay) {
+                // diagnostics only: a replay repeats tokens the target has already judged, and synthetic acceptance is not its verdict
+                if (!slot.spec_is_replay && synth_probs.empty()) {
                     common_speculative_verified(spec.get(), slot.id, n_draft, accepted);
                 }
 

@@ -1553,9 +1553,10 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
-    // An encoder pass returns a row for every token, so a model with an encoder keeps n_batch. A DFlash draft is read by
-    // decoding, so its decoder holds the rows that were asked for, and its encoder pass grows the output buffer to its own
-    // rows in output_reserve(). With embeddings on every token is an output, so that context keeps n_batch too.
+    // An encoder pass returns a row for every token, so a model with an encoder keeps n_batch. A DFlash drafter injects its
+    // features with a decode that asks for no output rows, so its context holds only the rows that were asked for; an
+    // explicit encode() grows the output buffer in output_reserve(). With embeddings on every token is an output, so that
+    // context keeps n_batch too.
     const bool full_outputs = llama_model_has_encoder(&model) && (model.arch != LLM_ARCH_DFLASH || cparams.embeddings);
     cparams.n_outputs_max   = params.n_outputs_max == 0 || full_outputs ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -6661,7 +6662,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    // the graph reserve holds this many output rows
+    // n_outputs_max limits the whole batch, not one micro-batch
     if (n_outputs_all > cparams.n_outputs_max) {
         LLAMA_LOG_ERROR("%s: the batch asks for %u output rows, the context has room for n_outputs_max = %u\n",
                 __func__, n_outputs_all, cparams.n_outputs_max);

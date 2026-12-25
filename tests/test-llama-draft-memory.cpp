@@ -316,6 +316,10 @@ static void check_decoder_reserve(const char * path, bool selector) {
     CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_ENCODE, batch.get()) == 0);
     CHECK(llama_get_embeddings_nextn_ith(ctx.get(), n_rows - 1) != nullptr);
 
+    // what a drafter does: the features are injected by a decode that asks for no output rows
+    llama_memory_clear(llama_get_memory(ctx.get()), true);
+    CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+
     // a decode that asks for more rows than the context holds is refused, not written past a buffer
     llama_memory_clear(llama_get_memory(ctx.get()), true);
     batch.clear();
@@ -332,7 +336,9 @@ static void check_decoder_reserve(const char * path, bool selector) {
     CHECK(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
     CHECK(llama_get_logits_ith(ctx.get(), 63) != nullptr);
 
-    // a DFlash2 drafting block asks for no output rows and reads its lattice: 4 candidate ids lead each row
+    // a DFlash2 drafting block asks for no output rows and reads its lattice: 4 candidate ids lead each row. A warning
+    // that the CPU compute buffer size does not match the expectation is expected here: the graph reserved at n_ubatch
+    // has no selector, so a model as small as this one needs more for its drafting block.
     if (selector) {
         llama_memory_clear(llama_get_memory(ctx.get()), true);
         batch.clear();
