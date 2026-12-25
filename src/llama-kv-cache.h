@@ -206,6 +206,19 @@ public:
     // and before its cells are marked. False: a copy failed, no graph may run.
     bool force_move(llama_kv_form side);
 
+    // GGML_SYCL_KV_DECODE_ROOM_SHADOW=n, a diagnostic read when the room is made: true once, at the n-th step in room
+    // form. shadow_step() then runs before the graph of that step.
+    bool shadow_due();
+
+    // builds and runs one graph of the ubatch in `form` with the eval callback and waits for it; false if it failed
+    using shadow_pass_t = std::function<bool(llama_kv_form form, ggml_backend_sched_eval_callback eval, void * data)>;
+
+    // Check 3 of docs/design/sycl-kv-commits-with-fill.md 8.4: the step's graph in room form, then in host form, then
+    // in room form again, and one WARN line for each layer and one for the step. The host pass goes on with the room
+    // pass's gated attention output, so each layer of both gets the same inputs. `state` is what a graph updates in
+    // place besides the KV; it is put back after every pass. Afterwards the KV and its records are as before.
+    void shadow_step(const std::vector<ggml_tensor *> & state, const shadow_pass_t & pass);
+
     // Records a cell the side `side` is about to write. Call it before the write runs.
     void mark(llama_kv_form side, uint32_t cell);
 
@@ -262,6 +275,9 @@ private:
     uint32_t move_every = 0;  // the period of force_move(), 0 is off
     uint32_t n_to_move  = 0;  // steps since the last forced move
     uint32_t n_forced   = 0;  // forced moves done
+
+    uint32_t shadow_at = 0;   // the step in room form that shadow_due() names, 0 is off
+    uint32_t n_in_room = 0;   // steps in room form, counted up to shadow_at
 
     std::vector<twin> twins;
     llama_memory_bufs bufs;

@@ -484,7 +484,52 @@ static void run_room_forced_moves(bool host_only) {
     fprintf(stderr, "test-memory-hybrid-idx-reserve: forced moves checked, %s form\n", host_only ? "host" : "room");
 }
 
+// GGML_SYCL_KV_DECODE_ROOM_SHADOW: one step also runs its graph in both forms. On one backend every input of the two
+// attentions is equal, and the step and what follows it keep every bit of a run without the shadow.
+static void run_room_shadow() {
+    set_env("GGML_SYCL_KV_DECODE_ROOM_SHADOW", "3");
+    room_fixture f;
+    const bool   built = f.init();
+    set_env("GGML_SYCL_KV_DECODE_ROOM_SHADOW", nullptr);
+    room_fixture plain;
+    if (!built || !plain.init()) {
+        return;
+    }
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(f.model.get()));
+
+    for (int i = 0; i <= 6; ++i) {
+        const int32_t n_tokens = i == 0 ? 20 : 1;
+        f.step(n_tokens, i);
+        plain.step(n_tokens, i);
+        CHECK(memcmp(llama_get_logits_ith(f.dev.get(), -1), llama_get_logits_ith(plain.dev.get(), -1),
+                     n_vocab * sizeof(float)) == 0,
+              "step %d: the shadow changed the logits", i);
+    }
+
+    auto state_of = [](llama_context * ctx) {
+        std::vector<uint8_t> res(llama_state_seq_get_size(ctx, 0));
+        CHECK(llama_state_seq_get_data(ctx, res.data(), res.size(), 0) == res.size(), "no state");
+        return res;
+    };
+    CHECK(state_of(f.dev.get()) == state_of(plain.dev.get()), "the shadow changed the state");
+
+    const std::string & log      = f.dev_log;
+    const int           n_layers = count_of(log, "llama_kv_room: shadow layer ");
+    CHECK(n_layers > 0, "no layer line:\n%s", log.c_str());
+    CHECK(count_of(log, "DIFFERS") == 0, "an input or a write differs:\n%s", log.c_str());
+    CHECK(count_of(log, "Q equal, K equal, V equal") == n_layers, "not every layer compared:\n%s", log.c_str());
+    CHECK(count_of(log, "llama_kv_room: shadow: step 3 in room form") == 1, "no step line:\n%s", log.c_str());
+    CHECK(count_of(log, "room 0,") + count_of(log, "host 0;") == 0, "a pass wrote no row:\n%s", log.c_str());
+    CHECK(count_of(log, "room pass repeated equal") == 1, "the state was not put back:\n%s", log.c_str());
+    CHECK(count_of(log, "with the room's attention equal") == 1, "the passes went apart:\n%s", log.c_str());
+    CHECK(count_of(plain.dev_log, "shadow") == 0, "a room without the switch ran a shadow");
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: the shadow checked\n%s", log.c_str());
+}
+
 int main() {
+    run_room_shadow();
     run_room_forced_moves(true);
     run_room_forced_moves(false);
     run_room_reserve();

@@ -189,6 +189,18 @@ static llama_kv_room * llama_context_kv_room(llama_memory_t memory) {
     return mem != nullptr ? mem->get_room() : nullptr;
 }
 
+// what a graph updates in place besides the KV: the recurrent states
+static std::vector<ggml_tensor *> llama_context_recurrent_state(llama_memory_t memory) {
+    std::vector<ggml_tensor *> res;
+    if (const auto * mem = dynamic_cast<const llama_memory_hybrid *>(memory)) {
+        const llama_memory_recurrent * recr = mem->get_mem_recr();
+        for (const auto * list : { &recr->r_l, &recr->s_l, &recr->p_l, &recr->spk_l, &recr->spv_l, &recr->spgb_l }) {
+            std::copy_if(list->begin(), list->end(), std::back_inserter(res), [](ggml_tensor * t) { return t; });
+        }
+    }
+    return res;
+}
+
 // The graph recordings of the SYCL backends name the decode room's tensors: its release drops them.
 static void llama_context_wire_kv_room(llama_memory_t memory, const std::vector<ggml_backend_ptr> & backends) {
     llama_kv_room * room = llama_context_kv_room(memory);
@@ -6251,6 +6263,32 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (entered || !kv_room_planned) {
             reserve_kv_room(room, entered ? "move in" : "reserve again");
         }
+    }
+
+    // the shadow of the decode room (GGML_SYCL_KV_DECODE_ROOM_SHADOW): graphs of this ubatch that run before its own
+    if (room != nullptr && mctx != nullptr && room->shadow_due()) {
+        const auto pass = [&](llama_kv_form form, ggml_backend_sched_eval_callback eval, void * eval_data) {
+            room->set_form(form);
+
+            auto * pass_res = get_gf_res_prev();
+            pass_res->reset();
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), eval, eval_data);
+
+            auto * pass_gf = model.build_graph(graph_params(pass_res, ubatch, mctx, gtype));
+            if (!pass_gf || !pass_res->allocate_with_inputs(&ubatch, [&] { return sched_alloc_graph(pass_gf); })) {
+                return false;
+            }
+            pass_res->set_inputs(&ubatch);
+            if (pass_res->inputs_failed() || graph_compute(pass_res->get_gf(), false) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_sched_synchronize(sched.get());
+            return true;
+        };
+        gf_res_prev_active = nullptr;  // the passes use its graph, the step builds its own again
+        room->shadow_step(llama_context_recurrent_state(memory.get()), pass);
+        room->set_form(LLAMA_KV_FORM_ROOM);
     }
 
     auto * res = get_gf_res_prev();
