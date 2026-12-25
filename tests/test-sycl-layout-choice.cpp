@@ -6637,6 +6637,69 @@ static bool run_dense_attention_ffn_layout_test() {
     return true;
 }
 
+// llama.cpp-2ca6: a dense weight whose name gives no usage (attn_gate, a shared-expert FFN) still has a layout that the
+// loader gives it, and the plan must ask for that layout before it reserves an f16 weight copy for the weight.
+struct unnamed_dense_case {
+    const char * name;
+    int64_t      k;
+    int64_t      n;
+};
+
+static constexpr unnamed_dense_case unnamed_dense_cases[] = {
+    { "blk.0.attn_gate.weight",      6656, 4096 },
+    { "blk.0.ffn_gate_shexp.weight", 2560, 4096 },
+};
+
+// The f16 weight bytes the plan reserves for one dense Q8_0 weight, expected to be `want`.
+static bool expect_planned_f16_weight(const unnamed_dense_case & c, size_t want) {
+    if (infer_tensor_usage(c.name) != tensor_usage::UNKNOWN) {
+        printf("FAIL: %s is expected to have no usage by name\n", c.name);
+        return false;
+    }
+    ggml_sycl::placement_tensor_info tensor{ c.name, static_cast<size_t>(c.k / 32 * 34 * c.n) };
+    tensor.type      = GGML_TYPE_Q8_0;
+    tensor.ne[0]     = c.k;
+    tensor.ne[1]     = c.n;
+    tensor.ne[2]     = 1;
+    tensor.ne[3]     = 1;
+    const auto zones = ggml_sycl::unified_cache_adapt_zone_inventory({ tensor });
+    if (zones.size() != 1 || zones[0].dequant_f16_src1_bytes_per_token == 0) {
+        printf("FAIL: %s must be planned as a dense Q8_0 MUL_MAT operand\n", c.name);
+        return false;
+    }
+    if (zones[0].dequant_f16_weight_bytes != want) {
+        printf("FAIL: %s plans %zu f16 weight bytes, expected %zu\n", c.name, zones[0].dequant_f16_weight_bytes, want);
+        return false;
+    }
+    return true;
+}
+
+// At the default settings the loader gives these weights SOA, the stored int8 plane the WoQ int8 arm reads, so no f16
+// copy is reserved for them.
+static bool run_unnamed_dense_f16_plan_test() {
+    bool ok = true;
+    for (const unnamed_dense_case & c : unnamed_dense_cases) {
+        ok = expect_planned_f16_weight(c, 0) && ok;
+    }
+    if (ok) {
+        printf("PASS: a dense Q8_0 weight with no usage by name plans no f16 copy when the loader gives it SOA\n");
+    }
+    return ok;
+}
+
+// Under GGML_SYCL_Q8_DENSE_AOS=1 the loader's role for these weights (attention or FFN) loads them AOS, which the name
+// does not show: the plan must keep the f16 copy. Its own ctest, as the setting is read once per process.
+static bool run_unnamed_dense_f16_plan_under_aos_test() {
+    bool ok = true;
+    for (const unnamed_dense_case & c : unnamed_dense_cases) {
+        ok = expect_planned_f16_weight(c, static_cast<size_t>(c.k * c.n) * 2) && ok;
+    }
+    if (ok) {
+        printf("PASS: a dense Q8_0 weight with no usage by name keeps its f16 copy where its role may load it AOS\n");
+    }
+    return ok;
+}
+
 // llama.cpp-o3h1: unit coverage for compute_vram_budget_authority(), THE
 // single source of truth six previously-independent sites (placement
 // planning, arena_reserve()'s physical budget, arena_reserve()'s own since-
@@ -7205,7 +7268,13 @@ static bool run_planned_layout_materializable_test() {
     return true;
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    // ctest sycl-layout-choice-q8-dense-aos runs this case alone, under GGML_SYCL_Q8_DENSE_AOS=1.
+    if (argc > 1 && std::strcmp(argv[1], "unnamed-dense-under-aos") == 0) {
+        const ggml_sycl_device_info              mock_info = make_mock_sycl_info();
+        ggml_sycl::test_sycl_info_override_guard info_guard(mock_info);
+        return run_unnamed_dense_f16_plan_under_aos_test() ? 0 : 1;
+    }
     if (!run_fused_gate_up_role_test()) {
         return 1;
     }
@@ -7235,6 +7304,7 @@ int main() {
         ggml_sycl::test_sycl_info_override_guard info_guard(mock_info);
 
         mock_ok = run_planned_layout_materializable_test() && mock_ok;
+        mock_ok = run_unnamed_dense_f16_plan_test() && mock_ok;
         mock_ok = run_mxfp4_moe_policy_test() && mock_ok;
         mock_ok = run_mxfp4_grouped_dpas_policy_test() && mock_ok;
         mock_ok = run_moe_device_policy_mock_test() && mock_ok;

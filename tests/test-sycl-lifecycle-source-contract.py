@@ -1032,6 +1032,8 @@ def _kv_decode_room_claims(active, llama_active):
     slot_alloc = body("static ggml_sycl::kv_region_handle ggml_sycl_kv_decode_room_slot_alloc(")
     room_open = body("static void ggml_sycl_kv_decode_room_open(")
     pending = body("static size_t ggml_sycl_kv_decode_room_pending_bytes(")
+    slots_held = body("static bool ggml_sycl_kv_decode_room_slots_held(")
+    pending_slots = body("static std::vector<size_t> ggml_sycl_kv_decode_room_pending_slot_bytes(")
     multi_stream = re.search(r"if\s*\(\s*!serves\s*\)\s*\{[^{}]*?return;\s*\}", room_open)
     return {
         "the KV capacity takes off a decode KV room no context holds yet": re.search(
@@ -1043,7 +1045,9 @@ def _kv_decode_room_claims(active, llama_active):
             r"\s*ctx->device\s*\)\s*;",
             body("static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(")) is not None,
         "a held decode KV room is not taken off again":
-            "static_cast<bool>(ggml_sycl_kv_decode_room_hold(device).held())" in pending,
+            "static_cast<bool>(ggml_sycl_kv_decode_room_hold(device).held())" in slots_held
+            and "ggml_sycl_kv_decode_room_slots_held(device)" in pending
+            and "ggml_sycl_kv_decode_room_slots_held(device)" in pending_slots,
         "a context with more streams opens no decode KV room":
             "serves      = ggml_sycl::kv_decode_room_serves(" in room_open
             and multi_stream is not None

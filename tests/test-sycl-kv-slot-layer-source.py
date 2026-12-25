@@ -186,7 +186,7 @@ def claim_every_aliasing_model_names_its_layers(models_h: str, model_srcs: dict)
 
 INVENTORY_STRUCT = "struct ggml_sycl_tensor_inventory {"
 INV_TAIL = ("uint32_t n_ubatch_measure; const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; "
-            "bool kv_decode_room_arch; }")
+            "bool kv_decode_room_arch; uint8_t kv_decode_room_hints; }")
 HEADER_PINS = (
     "static_assert(sizeof(ggml_sycl_tensor_inventory) == 224,",
     "static_assert(offsetof(ggml_sycl_tensor_inventory, n_ubatch_context) == 188,",
@@ -448,7 +448,7 @@ def test_mutant_map_inserted_before_the_micro_batch_fails():
     """Inserted instead of appended: n_ubatch_measure would move from the offset the consumer reads."""
     h = _once(SYCL_H, INV_TAIL,
               "const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; uint32_t n_ubatch_measure; "
-              "bool kv_decode_room_arch; }")
+              "bool kv_decode_room_arch; uint8_t kv_decode_room_hints; }")
     assert not claim_map_is_appended_and_pinned(h, SYCL)
 
 

@@ -1166,6 +1166,8 @@ struct llama_model {
 
     uint32_t get_n_seq_max_hint() const { return params.n_seq_max_hint; }
 
+    uint32_t get_kv_hint() const { return params.kv_hint; }
+
     // llama_model_params::load_mtp: a draft context will run beside the target.
     bool get_load_mtp() const { return params.load_mtp; }
 

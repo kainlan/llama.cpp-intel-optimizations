@@ -736,4 +736,4 @@ def test_baseline_suffix_jobs_must_match_their_layer_batch() -> None:
 
 
 if __name__ == "__main__":
-    sys.exit(subprocess.call([sys.executable, "-m", "pytest", __file__, "-q"]))
+    sys.exit(pytest.main([__file__, "-q"]))

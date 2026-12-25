@@ -359,6 +359,11 @@ enum ggml_sycl_host_weight_layout {
     GGML_SYCL_HOST_WEIGHT_LAYOUT_PLAIN = 2,  // a CPU-owned buffer in the file layout
 };
 
+// ggml_sycl_tensor_inventory::kv_decode_room_hints
+#define GGML_SYCL_KV_HINT_SPLIT_STREAMS 1  // more than one KV stream
+#define GGML_SYCL_KV_HINT_NO_FLASH_ATTN 2  // flash attention off
+#define GGML_SYCL_KV_HINT_NOT_F16       4  // K or V is not F16
+
 struct ggml_sycl_tensor_inventory {
     struct ggml_sycl_tensor_info * tensors;
     size_t                         count;
@@ -541,6 +546,10 @@ struct ggml_sycl_tensor_inventory {
     // device memory for one. It sits in the padding after kv_layer_phys_count, so it added no bytes and nothing at run
     // time tells an older libllama apart: libllama and libggml-sycl must be rebuilt together. false asks for no room.
     bool                                     kv_decode_room_arch;
+    // GGML_SYCL_KV_HINT_* bits of the context the model opens with (llama_model_params::kv_hint): each names why that
+    // context builds no KV room, so the planner holds none. In the padding too, under the same rebuild rule. A clear
+    // bit is "not known".
+    uint8_t                                  kv_decode_room_hints;
 };
 
 #if defined(__cplusplus) && UINTPTR_MAX == UINT64_MAX
@@ -555,6 +564,8 @@ static_assert(offsetof(ggml_sycl_tensor_inventory, n_ubatch_measure) == 204, "n_
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys) == 208, "kv_layer_phys moved");
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys_count) == 216, "kv_layer_phys_count moved");
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_decode_room_arch) == 220, "kv_decode_room_arch left the padding");
+static_assert(offsetof(ggml_sycl_tensor_inventory, kv_decode_room_hints) == 221,
+              "kv_decode_room_hints left the padding");
 static_assert(sizeof(ggml_sycl_lazy_table_info) == 88, "ggml_sycl_lazy_table_info layout changed");
 static_assert(offsetof(ggml_sycl_lazy_table_info, name) == 0, "lazy table name moved");
 static_assert(offsetof(ggml_sycl_lazy_table_info, type) == 8, "lazy table type moved");

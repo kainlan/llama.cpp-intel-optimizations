@@ -85,3 +85,11 @@ int main(int argc, char ** argv) {
     assert len(proof['calls']) == 131
     assert proof['calls'][3] == {'graph': 4, 'drain': 4, 'tokens': 230, 'width': 2048, 'events': 4, 'request': 3768320}
     assert proof['calls'][-1] == {'graph': 131, 'drain': 131, 'tokens': 1, 'width': 8192, 'events': 1, 'request': 65536}
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-q"]))

@@ -284,13 +284,14 @@ HINT_RESOLVE = "const llama_n_ctx_hint_resolution ctx_room = llama_n_ctx_hint_re
 # use), after the lazy tables (th32 §4.1), the micro-batch, the context's provenance and libllama's resolved storage
 # inputs (test-sycl-mapped-loader-source pins those), with the measured micro-batch in the lazy tables' padding.
 # Growing the struct moves none of the pinned offsets.
-HINT_PASS = "max_pp_pipeline_weight_bytes, hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint());"
+HINT_PASS = ("max_pp_pipeline_weight_bytes, hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint(), "
+             "model.get_kv_hint());")
 INV_TAIL = ("uint32_t kv_layer_count; uint32_t n_ctx_context; const uint32_t * kv_idx_k_width_per_layer; "
             "bool n_ctx_context_is_default; bool use_mmap_resolved; bool use_mlock_resolved; "
             "uint8_t host_weight_layout; uint32_t n_ubatch_context; "
             "const struct ggml_sycl_lazy_table_info * lazy_tables; uint32_t lazy_table_count; "
             "uint32_t n_ubatch_measure; const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; "
-            "bool kv_decode_room_arch; }")
+            "bool kv_decode_room_arch; uint8_t kv_decode_room_hints; }")
 # The backend copies the inventory into its KV inputs through the one KV intake the plan dry run also uses
 # (llama.cpp-4zup), written over the KV inputs it is handed; the stage hands it g_placement_kv_info.
 STAGE_SIG = ("static void populate_inventory_globals(ggml_backend_sycl_context * ctx, "
@@ -355,10 +356,10 @@ def claim_envelope_keeps_no_context(model: str) -> bool:
 def claim_api_carries_the_hint(llama_h: str, model: str) -> bool:
     """llama_model_params carries the hint after the booleans, followed only by the micro-batch, rollback-sequence, batch
     and sequence-count hints, and all default to 0 (no request)."""
-    return ("bool load_mtp; uint32_t n_ctx_hint; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; };" in norm(llama_h)
+    return ("bool load_mtp; uint32_t n_ctx_hint; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; uint32_t kv_hint; };" in norm(llama_h)
             and re.search(r"/\*\.load_mtp\s*=\*/\s*false,\s*/\*\.n_ctx_hint\s*=\*/\s*0,"
                           r"\s*/\*\.n_ubatch_hint\s*=\*/\s*0,\s*/\*\.n_rs_seq_hint\s*=\*/\s*0,"
-                          r"\s*/\*\.n_batch_hint\s*=\*/\s*0,\s*/\*\.n_seq_max_hint\s*=\*/\s*0,\s*\};", model) is not None)
+                          r"\s*/\*\.n_batch_hint\s*=\*/\s*0,\s*/\*\.n_seq_max_hint\s*=\*/\s*0,\s*/\*\.kv_hint\s*=\*/\s*0,\s*\};", model) is not None)
 
 
 COMMON_SIG = "struct llama_model_params common_model_params_to_llama(common_params & params)"
@@ -631,7 +632,7 @@ def test_mutant_late_builder_drops_the_hint_fails():
     at = n.find("static void llama_model_sycl_set_late_inventory(")
     assert at >= 0 and n.find(HINT_PASS, at) >= 0
     k = n.find(HINT_PASS, at)
-    mutant = n[:k] + "max_pp_pipeline_weight_bytes, hparams, 0, model.get_n_ubatch_hint());" + n[k + len(HINT_PASS):]
+    mutant = n[:k] + "max_pp_pipeline_weight_bytes, hparams, 0, model.get_n_ubatch_hint(), model.get_kv_hint());" + n[k + len(HINT_PASS):]
     assert not claim_loader_hands_the_requested_context(mutant, MODEL_H, SYCL, SYCL_H, RESOLVER)
 
 
@@ -644,7 +645,7 @@ def test_mutant_field_inserted_before_the_indexer_widths_fails():
 
 def test_mutant_field_appended_fails():
     """A field appended after the decode-room flag: the struct no longer ends where the consumer's size pin says."""
-    mutant = _once(SYCL_H, "bool kv_decode_room_arch; };", "bool kv_decode_room_arch; uint8_t spare; };")
+    mutant = _once(SYCL_H, "uint8_t kv_decode_room_hints; };", "uint8_t kv_decode_room_hints; uint8_t spare; };")
     assert not claim_loader_hands_the_requested_context(MODEL, MODEL_H, SYCL, mutant, RESOLVER)
 
 
@@ -671,8 +672,8 @@ def test_mutant_envelope_carries_the_hint_fails():
 
 def test_mutant_api_hint_not_last_fails():
     assert not claim_api_carries_the_hint(
-        _once(LLAMA_H, "bool load_mtp; uint32_t n_ctx_hint; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; };",
-              "uint32_t n_ctx_hint; bool load_mtp; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; };"), MODEL)
+        _once(LLAMA_H, "bool load_mtp; uint32_t n_ctx_hint; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; uint32_t kv_hint; };",
+              "uint32_t n_ctx_hint; bool load_mtp; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; uint32_t kv_hint; };"), MODEL)
 
 
 def test_mutant_common_drops_the_hint_fails():
