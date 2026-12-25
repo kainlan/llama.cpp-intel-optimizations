@@ -194,7 +194,7 @@ struct sdpa_partition_cache {
 // Check whether the current op is eligible for the oneDNN graph SDPA path.
 // Eligibility returns true when: no sinks, no softcap, no ALiBi/max-bias, no
 // FP8 KV, f16/f32 Q, f16 K/V (and if mask is present, f16 or f32 mask),
-// D <= 512, ncols >= 8 (PP batch), not multi-seq. Device-USM-ness of Q/K/V is
+// D <= 512, at least GGML_SYCL_FA_ONEDNN_MIN_NCOLS query rows (default 2), not multi-seq. Device-USM-ness of Q/K/V is
 // NOT checked here — that rejection happens one level later inside
 // ggml_sycl_flash_attn_ext_onednn via the kDeviceVAThreshold guards, because
 // the buffers can move between host-pinned and device between eligibility and
