@@ -1307,10 +1307,10 @@ static void usage_env() {
 
 // n_kv 1792 is the dec1 shape above; the others are the same position within the open pool block.
 static const shape TIME_SHAPES[] = {
-    { "dec1_kv1792",   1792,   1, 1766,   4, false },
-    { "dec1_kv2048",   2048,   1, 2022,   4, false },
-    { "dec1_kv8192",   8192,   1, 8166,   4, false },
-    { "dec1_kv32768",  32768,  1, 32742,  4, false },
+    { "dec1_kv1792", 1792, 1, 1766, 4, false },
+    { "dec1_kv2048", 2048, 1, 2022, 4, false },
+    { "dec1_kv8192", 8192, 1, 8166, 4, false },
+    { "dec1_kv32768", 32768, 1, 32742, 4, false },
     { "dec1_kv131072", 131072, 1, 131046, 4, false },
 };
 
