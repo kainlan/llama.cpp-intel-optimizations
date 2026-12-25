@@ -1417,12 +1417,23 @@ bool zone_arena_shortfall_is_reservation_only(const zone_arena_sizes & have,
                                               const zone_arena_sizes & need,
                                               size_t                   onednn_pair_bytes);
 
-// The RUNTIME zone a sizing that cannot rebuild checks the built zone against (llama.cpp-5ozz). The plan's requirement
-// counts the compute term, the room for a scheduler compute buffer, and that buffer alone has a second place: the
-// arena's KV zone takes it when RUNTIME does not serve it (alloc_constraints::spill_to_kv_zone_before_raw). So a zone of
-// `built_bytes` that holds `requirement` less `compute_term` serves as it is, and `built_bytes` is returned; otherwise
+// The bytes of a RUNTIME requirement that no other place can serve (llama.cpp-5ozz). The requirement counts the compute
+// term, the room for a scheduler compute buffer, and one dense scratch set, `dense_max`, the largest of each input over
+// the models on the device. The compute buffer has a second place (below). The dense scratch has none, and every model's
+// context holds its own set, so `dense_models`, the models' own plans summed, stands in `dense_max`'s place. False,
+// writing nothing, when the terms are not parts of the requirement or the sum overflows. Pure.
+bool zone_runtime_unspillable_bytes(size_t   requirement,
+                                    size_t   compute_term,
+                                    size_t   dense_max,
+                                    size_t   dense_models,
+                                    size_t * out);
+
+// The RUNTIME zone a sizing that cannot rebuild checks the built zone against (llama.cpp-5ozz). The compute buffer
+// alone has a second place: the arena's KV zone takes it when RUNTIME does not serve it
+// (alloc_constraints::spill_to_kv_zone_before_raw), and raw device memory when that is full. So a zone of `built_bytes`
+// that holds `unspillable` (zone_runtime_unspillable_bytes) serves as it is, and `built_bytes` is returned; otherwise
 // `runtime_zone`, the zone the plan asks for. Pure.
-size_t zone_arena_kept_runtime_need(size_t built_bytes, size_t runtime_zone, size_t requirement, size_t compute_term);
+size_t zone_arena_kept_runtime_need(size_t built_bytes, size_t runtime_zone, size_t unspillable);
 
 // The pair bytes an ONEDNN zone kept short must keep room for: the pair held in the zone now (`held_pair_bytes`, 0 when
 // none is, or when it lies outside the arena) or the pair plan `kept` describes, whichever is larger. Pure.
@@ -1447,8 +1458,8 @@ zone_onednn_plan zone_onednn_plan_keep_short(const zone_onednn_plan & held,
 // rebuilt arena stores the current figure outright. Pure.
 size_t zone_graph_direct_cap_snapshot_kept(size_t held_bytes, size_t current_bytes);
 
-// Whether a call that kept an ONEDNN zone short logs its WARN: once per load transaction and device. `latched_txn` is
-// the load the device's last WARN was for. A load's stage plans in two passes, and a micro-batch's grow leg asks for
+// Whether a call that kept a zone short (ONEDNN or RUNTIME, each with its own latch) logs its WARN: once per load
+// transaction and device. `latched_txn` is the load the device's last WARN of that kind was for. A load's stage plans in two passes, and a micro-batch's grow leg asks for
 // the zones again, so one kept zone would otherwise warn up to three times. Every call of a staged load carries its
 // transaction, a test's staged load included. A call outside a staged load (`load_txn` 0: a direct planner entry, a
 // test that asks the cache itself, a context's best-effort re-plan, the oneDNN pair's reserve) has no load to latch

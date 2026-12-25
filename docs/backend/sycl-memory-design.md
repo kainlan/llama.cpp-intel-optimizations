@@ -461,13 +461,20 @@ and its Graph-scratch shape. The dense inputs are stored in the planned-term tab
 All of it goes with the announcement, so the draft's own load reads only its own figures.
 
 - ONEDNN holds the larger of the two whole pairs and the larger Graph floor (`zone_onednn_plan_keep`).
-- RUNTIME takes each dense input's maximum over the models, so the widest Q8_1 row of either is paired with the largest
-  micro-batch of either. That asks more than any graph does, never less.
+- RUNTIME's requirement counts one dense set, each input's maximum over the models, so the widest Q8_1 row of either is
+  paired with the largest micro-batch of either. No context holds that set. A context claims, draws and holds its own
+  model's plan (`unified_cache_get_planned_context_dense_scratch`), and since none of those can spill, the zone holds
+  their sum: the sizing raises it to the sum where that is more than the one set and the compute term
+  (`zone_runtime_unspillable_bytes`), a kept zone is checked against it, a new context must fit its own plan beside the
+  other models' (`unified_cache_dense_scratch_runtime_fit`), and the hold is the sum of what each context has not drawn.
+- Of the draft's load, RUNTIME is told the dense scratch alone. The draft's MoE, state and non-FA scratch terms (the
+  last in SCRATCH) are not announced, so a draft that needs more of one than the target does meets zones sized
+  without it.
 - The micro-batch can still rise after the zones are built: the automatic `-ub` of the target's context is picked
   against them. The compute term then decides nothing. It is the one RUNTIME term with a second place (the arena's KV
-  zone, `alloc_constraints::spill_to_kv_zone_before_raw`), and the context-time fit already leaves it out, so a zone
-  that cannot be rebuilt is kept when it holds everything else (`zone_arena_kept_runtime_need`), with a WARN. Dense
-  scratch that does not fit still refuses the load.
+  zone, `alloc_constraints::spill_to_kv_zone_before_raw`, then raw device memory when that is full), and the
+  context-time fit already leaves it out, so a zone that cannot be rebuilt is kept when it holds everything else
+  (`zone_arena_kept_runtime_need`), with a WARN once a load. Dense scratch that does not fit still refuses the load.
 - The draft's compute buffers are not announced. They follow the same rule: RUNTIME, else the KV zone.
 
 ## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
@@ -5425,7 +5432,8 @@ serve, so it refused ordinary spills the overcommit guard used to resolve by evi
 The hold is per device, published by the context that owns the buffers
 (`ggml_sycl_planned_scratch_hold_refresh()`) with that context recorded as its owner, falls as the graph-entry walks
 bring each buffer to its plan, and is released by the same context's teardown (`unified_cache_release_planned_scratch_hold`
-clears only a hold its caller published, so one context going away cannot drop what another still needs). The owner is a
+gives back only the caller's part, so one context going away cannot drop what another still needs). The device holds the
+sum of what each context last set, since each has buffers of its own (`llama.cpp-5ozz`). The owner is a
 monotonic context id minted at construction (`unified_cache_mint_planned_scratch_owner`), not the context's address,
 which a later context can reuse. The hold bytes, owner, hold-spill counters and the largest-request mark are one
 per-device record behind a mutex, so a set, a release and a take cannot interleave into a torn pair, and one context's

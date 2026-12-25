@@ -232,7 +232,7 @@ ZONES_READ = ("arena_zones = { zone_capacity(vram_zone_id::SCRATCH), zone_capaci
               "zone_capacity(vram_zone_id::RUNTIME) };")
 HOLDERS = "refusal->holders = holders;"
 # Whether the zones would have been kept had the caller not asked to release a lone PP MoE ring first.
-KEEP_DEFERRED = "refusal->keep_deferred = reservation_only && defer_keep;"
+KEEP_DEFERRED = "refusal->keep_deferred = (reservation_only && defer_keep) || runtime_keep_deferred;"
 HELD_FILL = ("if (refusal != nullptr) { refusal->reason = zone_arena_refusal_reason::REBUILD_HELD; refusal->device = "
              "dev_id; " + NEED + " " + HAVE + " " + HOLDERS + " " + KEEP_DEFERRED + " } return false;")
 # A SCRATCH zone short of the MoE batched MMVQ bound alone, in an arena a lone ring holds, is kept only after the ring's

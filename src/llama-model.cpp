@@ -84,7 +84,6 @@ struct llama_model_sycl_lifecycle_hooks {
     // A read-only diagnostic hook at the start of the model's teardown. Optional: a backend without it is not refused.
     decltype(&ggml_backend_sycl_model_teardown_begin)          teardown_begin                = nullptr;
     // Optional (llama.cpp-5ozz): a draft model measured without its tensors reports its inventory through these.
-    decltype(&ggml_backend_sycl_draft_measure_open)            draft_measure_open            = nullptr;
     decltype(&ggml_backend_sycl_record_draft_measure)          record_draft_measure          = nullptr;
 };
 
@@ -124,8 +123,6 @@ static llama_model_sycl_lifecycle_hooks llama_model_sycl_hooks() {
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_mapped_buffer_from_file"));
         result.teardown_begin = reinterpret_cast<decltype(result.teardown_begin)>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_model_teardown_begin"));
-        result.draft_measure_open = reinterpret_cast<decltype(result.draft_measure_open)>(
-            ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_draft_measure_open"));
         result.record_draft_measure = reinterpret_cast<decltype(result.record_draft_measure)>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_record_draft_measure"));
         break;
@@ -901,7 +898,7 @@ static bool llama_model_sycl_build_early_inventory(llama_model_loader &         
 // Nothing is reported for any other measure.
 static void llama_model_sycl_record_draft_measure(llama_model_loader & ml, const llama_model & model, bool use_mlock) {
     const auto hooks = llama_model_sycl_hooks();
-    if (!hooks.draft_measure_open || !hooks.record_draft_measure || !hooks.draft_measure_open()) {
+    if (!hooks.record_draft_measure) {
         return;
     }
     llama_model_sycl_early_inventory early;

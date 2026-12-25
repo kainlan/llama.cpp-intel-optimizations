@@ -1352,8 +1352,64 @@ void test_zones_of_the_q4_pair(sycl::queue & q) {
     CHECK(unified_cache_get_planned_runtime_zone_requirement(DEVICE, &need) && need > after.runtime,
           "the case does ask for more RUNTIME than the zone holds");
 
-    // Only the compute term gives way: a draft whose dense scratch alone does not fit is still refused.
-    publish_dense(DRAFT_OWNER, { 600000, DRAFT_DENSE.f16_bytes, DRAFT_DENSE.f16_per_token }, 512);
+    // Both contexts open, the target's at 2048 and the draft's at 512. Each context has buffers of its own and draws
+    // its own model's set, and the kept zone holds the two. The device's figures, the largest of each input, put the
+    // draft's wider row at the target's micro-batch and are no context's set.
+    const uint64_t target_context = unified_cache_mint_planned_scratch_owner();
+    const uint64_t draft_context  = unified_cache_mint_planned_scratch_owner();
+    CHECK(unified_cache_replan_planned_dense_scratch(DEVICE, TARGET_OWNER, target_context, 2048, nullptr) &&
+              unified_cache_replan_planned_dense_scratch(DEVICE, DRAFT_OWNER, draft_context, 512, nullptr),
+          "the two contexts publish");
+    const planned_dense_scratch_plan target_set =
+        unified_cache_get_planned_context_dense_scratch(DEVICE, target_context);
+    const planned_dense_scratch_plan draft_set = unified_cache_get_planned_context_dense_scratch(DEVICE, draft_context);
+    const auto                       bytes_of  = [](const planned_dense_scratch_plan & set) {
+        return set.q8_bytes + set.f16_src0_bytes + set.f16_src1_bytes;
+    };
+    const auto q8_bytes_of = [](size_t per_token, uint32_t n_ubatch) {
+        size_t out = 0;
+        (void) zone_mmq_src1_scratch_bytes(per_token, n_ubatch, &out);
+        return out;
+    };
+    CHECK(target_set.q8_bytes == q8_bytes_of(TARGET_DENSE.q8_per_token, 2048) && target_set.q8_n_ubatch == 2048,
+          "the target's context draws the target's own row");
+    CHECK(draft_set.q8_bytes == q8_bytes_of(DRAFT_DENSE.q8_per_token, 512) && draft_set.f16_src0_bytes < F16_WEIGHT / 8,
+          "the draft's context draws the draft's own row and weight");
+    const size_t both = bytes_of(target_set) + bytes_of(draft_set);
+    CHECK(both <= after.runtime && 2 * unified_cache_get_planned_mmq_src1_scratch_bytes(DEVICE) +
+                                           2 * unified_cache_get_planned_dequant_f16_scratch_bytes(DEVICE) >
+                                       after.runtime,
+          "the two own sets fit the kept zone, two of the device's largest do not");
+    CHECK(unified_cache_get_planned_dense_scratch_models_bytes(DEVICE) == both, "the models' sets, summed");
+
+    size_t   asked = 0, capacity = 0;
+    uint32_t largest = 0;
+    CHECK(unified_cache_dense_scratch_runtime_fit(DEVICE, 2048, &asked, &capacity, &largest, TARGET_OWNER) &&
+              asked == both,
+          "the target's context fits its own set beside the draft's");
+    CHECK(
+        unified_cache_dense_scratch_runtime_fit(DEVICE, 512, &asked, &capacity, &largest, DRAFT_OWNER) && asked == both,
+        "and the draft's beside the target's");
+
+    // What no context has drawn yet is held for each, and a context's teardown gives back its own bytes alone.
+    unified_cache_set_planned_scratch_hold(DEVICE, bytes_of(target_set), target_context);
+    unified_cache_set_planned_scratch_hold(DEVICE, bytes_of(draft_set), draft_context);
+    CHECK(unified_cache_get_planned_scratch_hold(DEVICE) == both, "the hold keeps both sets' bytes");
+    CHECK(unified_cache_release_planned_scratch_hold(DEVICE, draft_context) &&
+              unified_cache_get_planned_scratch_hold(DEVICE) == bytes_of(target_set),
+          "the draft's teardown leaves the target's");
+    CHECK(unified_cache_release_planned_scratch_hold(DEVICE, target_context) &&
+              unified_cache_get_planned_scratch_hold(DEVICE) == 0,
+          "and the target's leaves nothing held");
+    CHECK(unified_cache_release_planned_dense_scratch_context(DEVICE, draft_context), "the draft's context goes");
+
+    // A second model as large as the target: the largest of each input stays where it was, the two sets do not fit.
+    publish_dense(DRAFT_OWNER, TARGET_DENSE, 2048);
+    CHECK(!unified_cache_ensure_planned_arena_zones(DEVICE), "a zone that holds one set and not both refuses");
+    CHECK(unified_cache_release_planned_dense_scratch_context(DEVICE, target_context), "the target's context goes");
+
+    // Only the compute term gives way: a draft whose own dense scratch alone does not fit is still refused.
+    publish_dense(DRAFT_OWNER, { 600000, DRAFT_DENSE.f16_bytes, DRAFT_DENSE.f16_per_token }, 2048);
     CHECK(!unified_cache_ensure_planned_arena_zones(DEVICE), "a zone short of the dense scratch still refuses");
     unified_cache_drop_planned_load_terms(DRAFT_OWNER);
     unified_cache_drop_planned_load_terms(TARGET_OWNER);
@@ -1374,9 +1430,15 @@ void test_zones_hold_the_drafts_wider_row(sycl::queue & q) {
     alloc_owner live = hold_arena();
     publish_dense(DRAFT_OWNER, DRAFT_DENSE, 512);
     CHECK(unified_cache_ensure_planned_arena_zones(DEVICE), "the draft loads into the zone the target built");
-    size_t need = 0;
-    CHECK(unified_cache_get_planned_runtime_zone_requirement(DEVICE, &need) && need <= built.runtime &&
-              need > built.runtime - 256,
+    // all of it: the two models' sets, which are more than the one set the requirement counts
+    size_t       need        = 0;
+    size_t       unspillable = 0;
+    const size_t one_set     = unified_cache_get_planned_mmq_src1_scratch_bytes(DEVICE) +
+                           unified_cache_get_planned_dequant_f16_scratch_bytes(DEVICE);
+    CHECK(unified_cache_get_planned_runtime_zone_requirement(DEVICE, &need) &&
+              zone_runtime_unspillable_bytes(
+                  need, 0, one_set, unified_cache_get_planned_dense_scratch_models_bytes(DEVICE), &unspillable) &&
+              unspillable > need && unspillable <= built.runtime && unspillable > built.runtime - 256,
           "and it needs all of that zone");
     unified_cache_drop_planned_load_terms(DRAFT_OWNER);
     unified_cache_drop_planned_load_terms(TARGET_OWNER);

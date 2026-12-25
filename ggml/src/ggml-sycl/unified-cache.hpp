@@ -3346,7 +3346,26 @@ bool     unified_cache_set_planned_dequant_f16_scratch(int                      
 // Both buffers' bytes together (what the RUNTIME zone requirement folds in), and each alone: the graph walk
 // ensures each buffer at max(its own plan, the graph's demand).
 size_t unified_cache_get_planned_dequant_f16_scratch_bytes(int device_id);
-size_t unified_cache_get_planned_dequant_f16_buffer_bytes(int device_id, bool src1);
+size_t   unified_cache_get_planned_dequant_f16_buffer_bytes(int device_id, bool src1);
+
+// The dense scratch one backend context draws and claims: its own model's plan (llama.cpp-5ozz). The getters above
+// answer the device's figures, the largest of each input over the models there, which can pair one model's activation
+// row with another's weight: a set larger than any context needs.
+struct planned_dense_scratch_plan {
+    size_t   q8_bytes       = 0;
+    size_t   f16_src0_bytes = 0;
+    size_t   f16_src1_bytes = 0;
+    uint32_t q8_n_ubatch    = 0;
+    uint32_t f16_n_ubatch   = 0;
+};
+
+// The plan of the model backend context `context` published its n_ubatch for on `device_id`, at that model's planned
+// n_ubatch. The device's figures for a context the table does not know, and on a device with one model, where the two
+// are the same.
+planned_dense_scratch_plan unified_cache_get_planned_context_dense_scratch(int device_id, uint64_t context);
+// Every model's own plan on `device_id`, both halves, summed: each model's context holds its own set, so this is what
+// the RUNTIME zone holds with all of them live.
+size_t                     unified_cache_get_planned_dense_scratch_models_bytes(int device_id);
 // llama.cpp-kpjw: re-derive both dense scratch plans when backend context `context` (its minted planned-scratch id)
 // publishes `n_ubatch`. The runtime-context transaction calls it with the runtime n_ubatch (auto-ubatch picks it after
 // load). llama.cpp-45qo: from `owner`'s own inputs, at the owner's planned n_ubatch, the largest of the values its live
@@ -3437,21 +3456,30 @@ bool             unified_cache_drop_planned_load_terms(lifecycle::SlotToken owne
 // looks the device's cache up, which takes g_cache_rw_mutex shared, or exclusive to create the cache. So the caller
 // holds neither: not the leaf, and not g_cache_rw_mutex in either mode (taking a std::shared_mutex again on a thread
 // that holds it is undefined, shared included).
-bool     unified_cache_dense_scratch_runtime_fit(int        device_id,
-                                                 uint32_t   n_ubatch,
-                                                 size_t *   needed,
-                                                 size_t *   capacity,
-                                                 uint32_t * largest_ubatch);
+// `owner` is the model of the context asking. What must fit is its own plan at `n_ubatch` and, beside it, the set each
+// other model on the device holds at that model's planned n_ubatch (llama.cpp-5ozz). An owner the table does not hold
+// asks for the device's merged figures.
+bool             unified_cache_dense_scratch_runtime_fit(int                  device_id,
+                                                         uint32_t             n_ubatch,
+                                                         size_t *             needed,
+                                                         size_t *             capacity,
+                                                         uint32_t *           largest_ubatch,
+                                                         lifecycle::SlotToken owner);
 // RUNTIME-zone bytes a spill-capable allocation must leave free for the planned dense scratch
 // (zone_planned_scratch_hold_bytes). Published by the backend context that owns the buffers; zero when every
 // planned buffer holds its plan. Forbid-spill requests are the claimants and are never held back.
 // The hold records WHICH backend context published it, as a monotonic context id (unified_cache_mint_planned_
 // scratch_owner; never an address, which a later context can reuse). A context that goes away releases only its
-// own hold (unified_cache_release_planned_scratch_hold returns false and changes nothing for any other owner), so
-// the teardown of one context cannot drop the hold another live context still depends on. The (bytes, owner) pair
-// moves as one unit behind a mutex.
+// own part (unified_cache_release_planned_scratch_hold returns false and changes nothing for a context that set
+// none and owns nothing), so the teardown of one context cannot drop the hold another live context still depends on.
+// The (bytes, owner) pair moves as one unit behind a mutex.
+// The device's hold is the SUM of what each context last set (llama.cpp-5ozz): every context holds its own set, so a
+// second context's publish adds its bytes and takes over the owner, and a release gives back only that context's
+// bytes. `bytes` is the setting context's own part, `owner` the context whose ledger the hold now is.
 uint64_t unified_cache_mint_planned_scratch_owner();
 void     unified_cache_set_planned_scratch_hold(int device_id, size_t bytes, uint64_t owner);
+// The bytes `owner` itself last set, 0 with none.
+size_t           unified_cache_get_planned_scratch_hold_part(int device_id, uint64_t owner);
 size_t   unified_cache_get_planned_scratch_hold(int device_id);
 void     unified_cache_get_planned_scratch_hold_state(int device_id, size_t * bytes, uint64_t * owner);
 bool     unified_cache_release_planned_scratch_hold(int device_id, uint64_t owner);
@@ -7454,6 +7482,8 @@ class unified_cache {
     // The load transaction whose keep of a short ONEDNN zone last warned on this device (zone_kept_onednn_warn_due). An
     // exchange, so two ensures of one load racing on the device warn once between them.
     std::atomic<uint64_t> onednn_zone_kept_warn_txn_{ 0 };
+    // The same latch for the keep of a RUNTIME zone short of the compute term (llama.cpp-5ozz).
+    std::atomic<uint64_t> runtime_zone_kept_warn_txn_{ 0 };
 
     // The largest SCRATCH figure a keep of a short SCRATCH zone has warned about on this device, 0 for none
     // (zone_scratch_warn_due). Raised by compare-exchange, so two ensures that keep the zone short of one figure

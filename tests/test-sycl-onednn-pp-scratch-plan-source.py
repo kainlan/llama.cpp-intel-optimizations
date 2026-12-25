@@ -79,7 +79,7 @@ KEPT_ZONE_EXITS = {
                   r"if \(zones_sufficient\) \{\s*onednn_zone_plan_keep_and_store\(live_plan\);\s*\}\s*return true;",
     "give-back held": r"options\.give_back->held = true;\s*" + _KEEP + r"return true;",
     "compute term kept": r"if \(arena_zones\.scratch >= scratch_zone && arena_zones\.onednn >= onednn_zone\) \{\s*"
-                         + _KEEP + r"return true;",
+                         + _KEEP + r"runtime_zone_kept_warn\(\);\s*return true;",
     "short scratch kept": r"if \(others_hold\) \{\s*" + _KEEP,
     "give-back rebuilt": r"if \(giving_back\) \{\s*" + _KEEP + r"options\.give_back->rebuilt = true;\s*return true;",
 }

@@ -150,7 +150,7 @@ DEFER = "const bool defer_keep = options.ring_release_first && zone_arena_only_r
 HELD_PAIR = "const size_t held_pair = arena_held_onednn_pair_bytes();"
 KEEP_CALL = f"const bool reservation_only = {KEEP_FN}(live_plan, arena_zones, need, held_pair, !defer_keep, "
 KEPT_RETURN = "if (reservation_only && !defer_keep) {"
-DEFERRED_MARK = "refusal->keep_deferred = reservation_only && defer_keep;"
+DEFERRED_MARK = "refusal->keep_deferred = (reservation_only && defer_keep) || runtime_keep_deferred;"
 PLAN_LOCK = "std::lock_guard<std::mutex> lock(onednn_zone_plan_mutex_);"
 SHORT_RULE = "zone_onednn_plan_keep_short(onednn_zone_plan_, live, have.onednn, held_pair_bytes)"
 ONLY_RULE = (
