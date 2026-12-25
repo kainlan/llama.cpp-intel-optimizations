@@ -37,6 +37,8 @@ struct spec {
     int          n_rows;  // row list length
     bool         q_f16;
     bool         timed;
+    int          n_kv  = 0;  // cells of K and V, 0: twice the list
+    int          n_pad = 0;  // entries at the end of the list that are padding (-1)
 };
 
 // Host contents of one case. K and V are [head_dim, n_kv, n_head_kv], rows [n_rows, n_stream], mask
@@ -57,14 +59,14 @@ struct inputs {
 constexpr float NEG   = -std::numeric_limits<float>::infinity();
 constexpr float SCALE = 0.125f;
 
-// Half of the cells are listed, in a scrambled order. The last query row of the last stream has no live cell when there
+// The listed cells are drawn at random over the whole K and V. The last query row of the last stream has no live cell when there
 // is more than one query row.
 inputs make_inputs(const spec & s) {
     std::mt19937                          rng(1234 + s.n_rows + s.head_dim);
     std::uniform_real_distribution<float> val(-1.0f, 1.0f);
 
     inputs in;
-    in.n_kv = 2 * s.n_rows;
+    in.n_kv = s.n_kv ? s.n_kv : 2 * s.n_rows;
 
     in.q.resize((size_t) s.head_dim * s.n_batch * s.n_head * s.n_stream);
     for (float & x : in.q) {
@@ -87,6 +89,7 @@ inputs make_inputs(const spec & s) {
     for (int st = 0; st < s.n_stream; ++st) {
         std::shuffle(cells.begin(), cells.end(), rng);
         std::copy(cells.begin(), cells.begin() + s.n_rows, in.rows.begin() + (size_t) st * s.n_rows);
+        std::fill_n(in.rows.begin() + (size_t) (st + 1) * s.n_rows - s.n_pad, s.n_pad, -1);
     }
     // entries the kernel must not read
     if (s.n_rows >= 8) {
@@ -269,15 +272,17 @@ int main() {
 
     const spec specs[] = {
         // name                dim head  kv batch stream  rows  q_f16  timed
-        { "one split",         256, 16, 2, 1, 1, 400,    false, false },
-        { "4 rows",            256, 16, 2, 4, 1, 1000,   false, false },
-        { "4 streams",         256, 16, 2, 1, 4, 1000,   false, false },
-        { "2 rows 2 streams",  128, 8,  2, 2, 2, 777,    false, false },
-        { "dim 64, f16 query", 64,  32, 2, 1, 1, 1500,   true,  false },
-        { "rows 1792",         256, 16, 2, 1, 1, 1792,   false, true  },
-        { "rows 8192",         256, 16, 2, 1, 1, 8192,   false, true  },
-        { "rows 32768",        256, 16, 2, 1, 1, 32768,  false, true  },
-        { "rows 131072",       256, 16, 2, 1, 1, 131072, false, true  },
+        { "one split", 256, 16, 2, 1, 1, 400, false, false },
+        { "4 rows", 256, 16, 2, 4, 1, 1000, false, false },
+        { "4 streams", 256, 16, 2, 1, 4, 1000, false, false },
+        { "2 rows 2 streams", 128, 8, 2, 2, 2, 777, false, false },
+        { "dim 64, f16 query", 64, 32, 2, 1, 1, 1500, true, false },
+        { "rows 1792", 256, 16, 2, 1, 1, 1792, false, true },
+        { "rows 8192", 256, 16, 2, 1, 1, 8192, false, true },
+        // a decode step of Qwen4: 512 blocks of 4 cells and a tail of 3, padded to 256
+        { "qsa in 8192", 256, 16, 2, 1, 1, 2304, false, true, 8192, 253 },
+        { "qsa in 32768", 256, 16, 2, 1, 1, 2304, false, true, 32768, 253 },
+        { "qsa in 131072", 256, 16, 2, 1, 1, 2304, false, true, 131072, 253 },
     };
 
     // the bound where no masked run exists to compare with
@@ -289,21 +294,21 @@ int main() {
 
         double                   ms_rows = 0.0;
         const std::vector<float> ref     = run(cpu, s, in, form::CPU_ROWS, 1, nullptr);
-        const std::vector<float> got     = run(sycl, s, in, form::DEVICE_ROWS, s.timed ? 3 : 1, &ms_rows);
+        const std::vector<float> got     = run(sycl, s, in, form::DEVICE_ROWS, s.timed ? 50 : 1, &ms_rows);
         const error              e_rows  = compare(got, ref);
         bool                     ok      = e_rows.max < MAX_ERROR;
 
         printf("%-18s rows max %.3g rms %.3g", s.name, e_rows.max, e_rows.rms);
         double ms_masked = 0.0;
         if (s.n_stream == 1) {
-            const std::vector<float> full     = run(sycl, s, in, form::DEVICE_MASKED, s.timed ? 3 : 1, &ms_masked);
+            const std::vector<float> full     = run(sycl, s, in, form::DEVICE_MASKED, s.timed ? 50 : 1, &ms_masked);
             const error              e_masked = compare(full, ref);
             printf(" | masked max %.3g rms %.3g", e_masked.max, e_masked.rms);
             ok = ok && e_rows.max <= e_masked.max && e_rows.rms <= e_masked.rms;
         }
         printf(" | %s\n", ok ? "ok" : "FAIL");
         if (s.timed) {
-            printf("TIME n_cells=%d rows_ms=%.3f masked_ms=%.3f\n", s.n_rows, ms_rows, ms_masked);
+            printf("TIME n_cells=%d n_kv=%d rows_ms=%.3f masked_ms=%.3f\n", s.n_rows, in.n_kv, ms_rows, ms_masked);
         }
         fflush(stdout);
         failed += ok ? 0 : 1;

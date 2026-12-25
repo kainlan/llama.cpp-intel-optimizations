@@ -3849,7 +3849,6 @@ static void ggml_sycl_flash_attn_ext_dispatch_ncols(ggml_backend_sycl_context & 
 #undef DISPATCH_NCOLS_CTX_ACC_VARIANT
 }
 
-// Main flash attention entry point
 // The staged device copy of a graph input while a command graph records, nullptr otherwise.
 static const char * ggml_sycl_fattn_graph_input_ptr(ggml_backend_sycl_context & ctx,
                                                     const ggml_tensor *         tensor,
@@ -3947,6 +3946,7 @@ static void ggml_sycl_fattn_rows(ggml_backend_sycl_context & ctx, ggml_sycl::syc
     ticket.commit(done);
 }
 
+// Main flash attention entry point
 void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor safe_dst) {
     GGML_SYCL_PROFILE_SCOPE_FA("flash_attn");
     ggml_sycl::e2e_tg_scope e2e_scope(ggml_sycl::e2e_tg_stage::ATTENTION, "flash_attn_ext",
