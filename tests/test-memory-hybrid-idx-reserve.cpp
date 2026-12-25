@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -417,7 +418,75 @@ static void run_room_reserve() {
     fprintf(stderr, "test-memory-hybrid-idx-reserve: the room's graph reserve checked\n");
 }
 
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY: every third one-token step moves the whole room back, and into the room again
+// when the step runs there. The stay goes on. In host form the logits keep every bit of the run without a room.
+static void run_room_forced_moves(bool host_only) {
+    set_env("GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY", "3");
+    set_env("GGML_SYCL_KV_DECODE_ROOM_HOST", host_only ? "1" : nullptr);
+    room_fixture f;
+    const bool   built = f.init();
+    set_env("GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY", nullptr);
+    set_env("GGML_SYCL_KV_DECODE_ROOM_HOST", nullptr);
+    if (!built) {
+        return;
+    }
+
+    // copies of the whole room, by direction, and the tensors of the room
+    int                   full_in  = 0;
+    int                   full_out = 0;
+    std::set<std::string> twins;
+    f.room->set_copy([&](const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
+        const bool to_room = strstr(dst->name, "_room_") != nullptr;
+        if (size == f.room->get_n_cells() * dst->nb[1]) {
+            (to_room ? full_in : full_out)++;
+        }
+        if (to_room) {
+            twins.insert(dst->name);
+        }
+        std::vector<uint8_t> tmp(size);
+        ggml_backend_tensor_get(src, tmp.data(), offset, size);
+        ggml_backend_tensor_set(dst, tmp.data(), offset, size);
+        return true;
+    });
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(f.model.get()));
+
+    f.step(20, 0);
+    for (int i = 1; i <= 9; ++i) {
+        const llama_kv_form form = f.step(1, i);
+        CHECK(form == (host_only ? LLAMA_KV_FORM_HOST : LLAMA_KV_FORM_ROOM), "step %d ran in %s form", i,
+              form == LLAMA_KV_FORM_ROOM ? "room" : "host");
+        if (host_only) {
+            CHECK(memcmp(llama_get_logits_ith(f.host.get(), -1), llama_get_logits_ith(f.dev.get(), -1),
+                         n_vocab * sizeof(float)) == 0,
+                  "step %d: the logits are not equal in every bit", i);
+        }
+    }
+
+    // three forced moves in nine steps. The room is moved in whole once by the first move in, and once more by each
+    // forced move of a step in room form.
+    const int n_twins = twins.size();
+    CHECK(n_twins > 0 && full_out == 3 * n_twins, "%d whole copies back of %d tensors", full_out, n_twins);
+    CHECK(full_in == (host_only ? 1 : 4) * n_twins, "%d whole copies in of %d tensors", full_in, n_twins);
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: forced moves checked, %s form\n", host_only ? "host" : "room");
+}
+
 int main() {
+    run_room_forced_moves(true);
+    run_room_forced_moves(false);
     run_room_reserve();
     run_room_decode();
     run_room_stay();

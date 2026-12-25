@@ -234,6 +234,22 @@ void llama_kv_room_stay::end() {
 // llama_kv_room
 //
 
+// a positive count from the environment; 0 when unset, and with a warning when it is anything else
+static uint32_t llama_kv_room_env_count(const char * name) {
+    const char * text = std::getenv(name);
+    if (text == nullptr) {
+        return 0;
+    }
+    char *     end   = nullptr;
+    const long value = std::strtol(text, &end, 10);
+    if (end == text || *end != '\0' || value <= 0 || value > INT32_MAX) {
+        LLAMA_LOG_WARN("llama_kv_room: %s=%s is not a positive count: ignored\n", name, text);
+        return 0;
+    }
+    LLAMA_LOG_WARN("llama_kv_room: %s=%ld\n", name, value);
+    return value;
+}
+
 llama_kv_room::llama_kv_room(uint32_t n_cells) : n_cells(n_cells), bufs(/* no_alloc */ false) {
     copy = [](const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
         std::vector<uint8_t> bounce(std::min(size, (size_t) 4 * 1024 * 1024));
@@ -268,6 +284,10 @@ llama_kv_room::~llama_kv_room() {
             "replays %s\n",
             value == LLAMA_KV_FORM_ROOM ? "room" : "host", s.n_steps, s.max_splits, s.max_input, s.max_kv, s.max_other,
             replays.c_str());
+    }
+
+    if (move_every > 0) {
+        LLAMA_LOG_WARN("llama_kv_room: forced moves done: %u, one every %u steps\n", n_forced, move_every);
     }
 }
 
@@ -442,6 +462,8 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
                        __func__);
     }
 
+    res->move_every = llama_kv_room_env_count("GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY");
+
     res->reset_host();
 
     return res;
@@ -497,7 +519,7 @@ bool llama_kv_room::sync() {
     return true;
 }
 
-bool llama_kv_room::take_back() {
+bool llama_kv_room::copy_back() {
     // a move back that failed still waits: the copies it queued must not write the host later
     const bool moved  = move(room_marks, /* to_room */ false);
     const bool synced = sync();
@@ -505,7 +527,44 @@ bool llama_kv_room::take_back() {
         return false;
     }
     room_marks.clear();
+    return true;
+}
+
+bool llama_kv_room::take_back() {
+    if (!copy_back()) {
+        return false;
+    }
     stay.end();
+    return true;
+}
+
+bool llama_kv_room::force_move(llama_kv_form side) {
+    if (move_every == 0 || ++n_to_move < move_every) {
+        return true;
+    }
+    n_to_move = 0;
+
+    // the room takes what only the host has, so that each of its cells can go back
+    if (!move_in()) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n_cells; ++i) {
+        mark(LLAMA_KV_FORM_ROOM, i);
+    }
+    if (!copy_back()) {
+        return false;
+    }
+
+    if (side == LLAMA_KV_FORM_ROOM) {
+        for (uint32_t i = 0; i < n_cells; ++i) {
+            mark(LLAMA_KV_FORM_HOST, i);
+        }
+        if (!move_in()) {
+            return false;
+        }
+    }
+
+    n_forced++;
     return true;
 }
 

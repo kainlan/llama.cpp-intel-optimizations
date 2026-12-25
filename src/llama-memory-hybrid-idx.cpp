@@ -765,6 +765,12 @@ bool llama_memory_hybrid_idx_context::room_apply() {
         return false;
     }
 
+    // the test hook, before the cells of this step are marked
+    if (fits && !room->force_move(form)) {
+        LLAMA_LOG_ERROR("%s: a forced move of the decode room failed\n", __func__);
+        return false;
+    }
+
     for (const uint32_t cell : cells) {
         room->mark(form, cell);
     }

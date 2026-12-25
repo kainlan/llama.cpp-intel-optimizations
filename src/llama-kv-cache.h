@@ -200,6 +200,12 @@ public:
     // Waits for the queued copies and room graphs. False: they may not have run.
     bool sync();
 
+    // GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY=k, a test hook read when the room is made: every k-th one-token step that
+    // fits the room first moves every cell of the room back to the host and, for a step in room form, in again. The
+    // copies change no byte, the stay goes on, and the step waits on the host. Call it after the step's form is chosen
+    // and before its cells are marked. False: a copy failed, no graph may run.
+    bool force_move(llama_kv_form side);
+
     // Records a cell the side `side` is about to write. Call it before the write runs.
     void mark(llama_kv_form side, uint32_t cell);
 
@@ -242,12 +248,19 @@ private:
     // copy the cells of `marks` of every twin to the room or back to the host
     bool move(const std::set<uint32_t> & marks, bool to_room);
 
+    // take_back() without the end of the stay
+    bool copy_back();
+
     const uint32_t n_cells;
 
     llama_kv_form      form      = LLAMA_KV_FORM_HOST;
     bool               retired   = false;
     bool               host_only = false;
     llama_kv_room_stay stay;
+
+    uint32_t move_every = 0;  // the period of force_move(), 0 is off
+    uint32_t n_to_move  = 0;  // steps since the last forced move
+    uint32_t n_forced   = 0;  // forced moves done
 
     std::vector<twin> twins;
     llama_memory_bufs bufs;
