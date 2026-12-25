@@ -596,6 +596,8 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:ggml-sycl.cpp:argsort_f32_i32_sycl": (2, kernel("ARGSORT, one launch per sort order")),
     "submit:ggml-sycl.cpp:dispatch_experts_secondary_gpu_impl":
         (1, kernel("the secondary GPU's expert-output reduce (reduce_event)")),
+    "submit:ggml-sycl.cpp:ggml_backend_sycl_test_kv_room_delayed_write": (
+        1, "a host task of a private test hook that sleeps in front of a decode-room write: no kernel, no window path"),
     "submit:ggml-sycl.cpp:ggml_sycl_add_f32": (1, kernel("an in-place f32 add (dst += src), waited on at once")),
     "submit:ggml-sycl.cpp:ggml_sycl_copy_ids_to_host":
         (1, kernel("packs the MUL_MAT_ID ids for their copy to the host")),

@@ -140608,7 +140608,7 @@ bool ggml_backend_sycl_test_kv_room_delayed_write(ggml_tensor * dst,
     if (!queue) {
         return false;
     }
-    queue->submit([&](sycl::handler & cgh) {
+    const sycl::event step = queue->submit([&](sycl::handler & cgh) {
         cgh.host_task([delay_ms, fail]() {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
             if (fail) {
@@ -140616,6 +140616,7 @@ bool ggml_backend_sycl_test_kv_room_delayed_write(ggml_tensor * dst,
             }
         });
     });
+    ggml_sycl::unified_cache_note_host_task(*queue, step);
     (void) ggml_sycl::mem_copy_ptr_async(dst->data, data, size, *queue);
     return true;
 }

@@ -339,7 +339,9 @@ def gate23(files, bad):
 # MAIN 6 -> 7: ggml_sycl_mul_mat_scale_epilogue, the scale_a epilogue of a scaled matmul whose dst is host memory;
 # captures by value the dst, scale and ids pointers and the shape scalars only (the staging blocks it reads are
 # retained until its event by retain_handles_until_event, not captured).
-HOST_TASK_CENSUS = {CPUD: 10, MAIN: 7, DPCT: 2}
+# MAIN 7 -> 8: ggml_backend_sycl_test_kv_room_delayed_write, a private decode-room test's step that sleeps and may
+# throw; captures its delay and its flag by value only.
+HOST_TASK_CENSUS = {CPUD: 10, MAIN: 8, DPCT: 2}
 FORBIDDEN_CAPTURE = ("managed_handle", "tp_handles", "data_handle", "find_tensor_storage_handle")
 
 
