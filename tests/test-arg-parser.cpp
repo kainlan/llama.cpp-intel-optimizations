@@ -517,6 +517,20 @@ static void test(const char * executable) {
                (default_params.n_ubatch_auto ? 0u : (uint32_t) default_params.n_ubatch));
     }
 
+    // -fa reaches the model load as llama_model_params::flash_attn_type_hint, so a load without flash attention plans
+    // room for attention without it.
+    {
+        const auto fa_hint = [&](std::vector<std::string> args) {
+            common_params fa_params;
+            assert(true ==
+                   common_params_parse(args.size(), list_str_to_char(args).data(), fa_params, LLAMA_EXAMPLE_COMMON));
+            return common_model_params_to_llama(fa_params).flash_attn_type_hint;
+        };
+        assert(fa_hint({ "binary_name", "-m", "model_file.gguf" }) == LLAMA_FLASH_ATTN_TYPE_AUTO);
+        assert(fa_hint({ "binary_name", "-m", "model_file.gguf", "-fa", "off" }) == LLAMA_FLASH_ATTN_TYPE_DISABLED);
+        assert(fa_hint({ "binary_name", "-m", "model_file.gguf", "-fa", "on" }) == LLAMA_FLASH_ATTN_TYPE_ENABLED);
+    }
+
 #ifndef _WIN32
     // --help and --version stay metadata-only with -c given: they exit inside the parse, so nothing after it (the
     // model parameters, the load) runs. Exec a fresh parser: fork alone inherits the logger's

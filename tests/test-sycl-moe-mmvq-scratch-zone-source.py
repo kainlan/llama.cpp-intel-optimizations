@@ -240,7 +240,7 @@ ACCEPTED_INIT = "bool scratch_accepted = false;"
 ACCEPTS = "scratch_accepted = zone_arena_scratch_accepts(scratch_shape, scratch_other_tail, scratch_required);"
 BOUND = "const size_t moe_mmvq_bound = unified_cache_get_planned_moe_mmvq_scratch_bytes(dev_id);"
 PLAN_ARGS = ("moe_mmvq_bound, scratch_budget_cap, scratch_room, "
-             "scratch_named ? 0 : k_zone_scratch_unplanned_bytes);")
+             "scratch_named ? 0 : k_zone_scratch_unplanned_bytes, scratch_floor);")
 ZONE_PLAN = ("const zone_scratch_plan scratch_plan = zone_scratch_zone_plan(scratch_zone, scratch_nonfa, "
              + PLAN_ARGS)
 CLAMP_WARN = ("if (scratch_plan.clamp != zone_scratch_clamp::NONE) { scratch_zone_clamp_warn(dev_id, scratch_plan, "
@@ -284,7 +284,7 @@ def test_witness_zone_ignores_the_bound():
 
 def test_witness_zone_plan_reads_no_bound():
     m = mutate_in(UC, ENSURE_SIG, PLAN_ARGS, "0, scratch_budget_cap, scratch_room, "
-                  "scratch_named ? 0 : k_zone_scratch_unplanned_bytes);")
+                  "scratch_named ? 0 : k_zone_scratch_unplanned_bytes, scratch_floor);")
     assert not claim_zone_sized_from_the_bound(m)
 
 

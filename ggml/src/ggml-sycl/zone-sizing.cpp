@@ -694,6 +694,10 @@ size_t zone_nonfa_outside_reserve_bytes(size_t reserve_bytes, size_t scratch_cap
     return reserve_bytes > SIZE_MAX - short_bytes ? SIZE_MAX : reserve_bytes + short_bytes;
 }
 
+size_t zone_scratch_default_bytes(size_t arena_bytes, bool named, bool flash_attn_off) {
+    return named || !flash_attn_off ? arena_bytes : std::max(arena_bytes, k_zone_nonfa_fit_scratch_bytes);
+}
+
 size_t zone_scratch_required_bytes(size_t default_bytes, size_t nonfa_bytes) {
     return std::max(default_bytes, nonfa_bytes);
 }
@@ -703,9 +707,10 @@ zone_scratch_plan zone_scratch_zone_plan(size_t default_bytes,
                                          size_t moe_mmvq_bytes,
                                          size_t budget_cap_bytes,
                                          size_t room_bytes,
-                                         size_t moe_headroom_bytes) {
+                                         size_t moe_headroom_bytes,
+                                         size_t floor_bytes) {
     zone_scratch_plan plan;
-    plan.floor            = default_bytes;
+    plan.floor            = std::min(default_bytes, floor_bytes);
     plan.required         = zone_scratch_required_bytes(default_bytes, nonfa_bytes);
     // The room is on top of what the zone must hold; SIZE_MAX, no limit, saturates.
     const size_t room_cap = room_bytes > SIZE_MAX - plan.required ? SIZE_MAX : plan.required + room_bytes;

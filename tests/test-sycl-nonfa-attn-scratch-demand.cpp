@@ -30,6 +30,7 @@
 // the anchor case below.
 
 #include "ggml-sycl/unified-cache.hpp"
+#include "ggml-sycl/zone-sizing.hpp"
 #include "test-skip.h"
 
 #include <cstdio>
@@ -339,6 +340,16 @@ void test_headroom_predicate() {
     // llama.cpp-ni7y, B50 -c 7168: admitted with the fitted 512 MiB zone, refused with the 128 MiB floor.
     check(!unified_cache_nonfa_attn_scratch_fits_headroom(d_b50_7168, h_b50, 128 * kMiB),
           "B50: n_ctx=7168 is refused with a 128 MiB SCRATCH zone, whose missing 384 MiB come out of the headroom");
+
+    // What the B50 admits with the zone each load plans: the fitted one when the load was told flash attention is off,
+    // the 128 MiB floor otherwise.
+    for (const bool flash_attn_off : { true, false }) {
+        const size_t zone = ggml_sycl::zone_scratch_default_bytes(128 * kMiB, /*named=*/false, flash_attn_off);
+        const size_t cap  = unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(h_b50, zone);
+        check(unified_cache_largest_fitting_n_ctx_for_nonfa_attn_scratch(cap, 32, 512) ==
+                  (flash_attn_off ? 7424u : 3328u),
+              "B50: the largest n_ctx without flash attention is 7424 for a load told so and 3328 for one not told");
+    }
 
     // Both directions agree at every zone size: the capacity fits and one byte more does not. A zone larger than the
     // fitted one earns nothing.

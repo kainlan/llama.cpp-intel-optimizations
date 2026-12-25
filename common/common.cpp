@@ -2216,6 +2216,9 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     // it is never multiplied by n_parallel.
     mparams.n_ctx_hint = common_n_ctx_hint(params.n_ctx);
 
+    // the context is created with this flash-attention setting (common_context_params_to_llama)
+    mparams.flash_attn_type_hint = params.flash_attn_type;
+
     // the micro-batch the caller will create the context with: an n_ubatch of 0 is n_batch, and n_batch is at most -c
     // when -c is set (the default context, n_ctx 0, is the training context and bounds nothing here). The clamp by -c
     // is unconditional, while llama_context clamps n_batch by n_ctx only for a causal context, so a non-causal context

@@ -511,7 +511,7 @@ def stage_order_ok(code: str) -> bool:
         c.count(shape_local) == 2
         and -1 < first_shape < probe
         and c.find(shape_local, first_shape + 1) in range(sync, late)
-        and z("llama_model_sycl_make_placement_envelope().n_ctx, sycl_model_loading_guard.txn") not in c
+        and z("llama_model_sycl_make_placement_envelope(*this).n_ctx, sycl_model_loading_guard.txn") not in c
         and args in c[probe : probe + 300]
         and args in c[admit : admit + 300]
         and args in c[late : late + 300]
@@ -1187,7 +1187,7 @@ def test_stage_order_mutants():
     # a second probe call
     assert not stage_order_ok(code + z("llama_load_probe_bound(*this, 0, sycl_model_loading_guard.txn, w);"))
     # a call given the placement envelope's n_ctx of 0 again
-    envelope = z("llama_model_sycl_make_placement_envelope().n_ctx, sycl_model_loading_guard.txn,")
+    envelope = z("llama_model_sycl_make_placement_envelope(*this).n_ctx, sycl_model_loading_guard.txn,")
     for call in ("llama_load_probe_bound(", "llama_load_admitted_check(", "llama_load_late_check("):
         at = code.find(z(call))
         seg = code[at : at + 300]
@@ -1242,7 +1242,7 @@ def test_mutant_measure_rides_the_envelope_again_fails():
     """A measure fed the envelope's n_ctx (0, the training context) instead of the load's requested context."""
     code = code_of(MODEL_CPP)
     new = z("*this, measure_shape, sycl_model_loading_guard.txn,")
-    old = z("*this, llama_model_sycl_make_placement_envelope().n_ctx, sycl_model_loading_guard.txn,")
+    old = z("*this, llama_model_sycl_make_placement_envelope(*this).n_ctx, sycl_model_loading_guard.txn,")
     assert code.count(new) == 3, "the probe, admitted and late calls must each carry the requested shape"
     at = -1
     for site in ("probe", "admitted", "late"):
@@ -1251,7 +1251,7 @@ def test_mutant_measure_rides_the_envelope_again_fails():
         assert not stage_order_ok(mutant), f"the {site} measure on the envelope's n_ctx slipped through"
     # the shape local itself read from the envelope again
     request = "llama_model_load_measure_shape(*this);"
-    envelope_shape = "llama_load_measure_shape{ llama_model_sycl_make_placement_envelope().n_ctx, 512 };"
+    envelope_shape = "llama_load_measure_shape{ llama_model_sycl_make_placement_envelope(*this).n_ctx, 512 };"
     assert z(request) in code, "the measure shape local is no longer resolved from the model's hints"
     assert not stage_order_ok(
         code.replace(z(request), z(envelope_shape), 1)

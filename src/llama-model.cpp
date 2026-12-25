@@ -277,12 +277,16 @@ static llama_load_measure_shape llama_model_load_measure_shape(const llama_model
                                             model.hparams.n_ctx_train);
 }
 
-static ggml_sycl_placement_envelope llama_model_sycl_make_placement_envelope() {
+// The capacity inputs the placement planner is told ahead of the context. Only the flash attention is known: the
+// caller's hint (llama_model_params::flash_attn_type_hint), or DISABLED where the architecture forces it off. The
+// envelope's flash_attn_type uses llama_flash_attn_type's values.
+static ggml_sycl_placement_envelope llama_model_sycl_make_placement_envelope(const llama_model & model) {
     ggml_sycl_placement_envelope envelope = {};
     envelope.n_ctx                        = 0;
     envelope.n_ubatch                     = 0;
     envelope.n_seq_max                    = 1;
-    envelope.flash_attn_type              = -1;
+    envelope.flash_attn_type =
+        llm_arch_forces_flash_attn_off(model.arch) ? LLAMA_FLASH_ATTN_TYPE_DISABLED : model.get_flash_attn_type_hint();
     return envelope;
 }
 
@@ -878,7 +882,7 @@ static void llama_model_sycl_compute_early_plan(llama_model_loader & ml,
     if (!llama_model_sycl_build_early_inventory(ml, model, use_mlock, early)) {
         return;
     }
-    const ggml_sycl_placement_envelope envelope = llama_model_sycl_make_placement_envelope();
+    const ggml_sycl_placement_envelope envelope = llama_model_sycl_make_placement_envelope(model);
     llama_model_sycl_apply_inventory(early.inventory, envelope, true);
     // From here the bound load has a staged plan, and the loader's buffer-type choices ask it for the fact.
     ml.sycl_load_plan_staged = true;
@@ -944,7 +948,7 @@ static void llama_model_sycl_set_late_inventory(llama_model_loader & ml,
     llama_model_sycl_lazy_tables lazy;
     llama_model_sycl_set_inventory_lazy_tables(inventory, ml, lazy);
 
-    const ggml_sycl_placement_envelope envelope = llama_model_sycl_make_placement_envelope();
+    const ggml_sycl_placement_envelope envelope = llama_model_sycl_make_placement_envelope(model);
     llama_model_sycl_apply_inventory(inventory, envelope, false);
 
     LLAMA_LOG_INFO("%s: SYCL tensor inventory: %zu tensors, %.2f GiB (enables unified placement before allocation)\n",
@@ -1053,7 +1057,7 @@ bool llama_model_sycl_header_inventory(const char *                         fnam
         if (!llama_model_sycl_build_early_inventory(ml, *model, use_mlock, early)) {
             return false;
         }
-        const ggml_sycl_placement_envelope envelope = llama_model_sycl_make_placement_envelope();
+        const ggml_sycl_placement_envelope envelope = llama_model_sycl_make_placement_envelope(*model);
         callback(&early.inventory, &envelope, user_data);
         return true;
     } catch (const std::exception & e) {
@@ -5128,6 +5132,7 @@ llama_model_params llama_model_default_params() {
         /*.load_mtp                    =*/ false,
         /*.n_ctx_hint                  =*/ 0,
         /*.n_ubatch_hint               =*/ 0,
+        /*.flash_attn_type_hint        =*/ LLAMA_FLASH_ATTN_TYPE_AUTO,
     };
     // clang-format on
 

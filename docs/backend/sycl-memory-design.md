@@ -302,8 +302,8 @@ The boundary reclaim is eager today. When lazy reclaim replaces it, this figure 
 
 ### The SCRATCH zone at a graph start, and what each arena zone used (llama.cpp-ni7y)
 
-The zone plan says what the SCRATCH zone must hold: the larger of its default (`k_zone_scratch_unplanned_bytes`,
-128 MiB, or `GGML_SYCL_COMPUTE_ARENA_MB`) and the non-FA attention raise, without the MoE batched MMVQ bound, whose
+The zone plan says what the SCRATCH zone must hold: the larger of its default (`zone_scratch_default_bytes`: 128 MiB,
+512 MiB for a load without flash attention, or `GGML_SYCL_COMPUTE_ARENA_MB`) and the non-FA attention raise, without the MoE batched MMVQ bound, whose
 requests have a miss path. That one figure
 sizes the zone and is what a graph start demands: the ensure stores it on every exit that leaves a zone holding it
 (`zone_scratch_planned_next`: a rebuilt zone takes the plan's figure; a kept one the larger of the two, or its
@@ -337,13 +337,28 @@ Each now takes less of the zone:
 
 - **A MoE bound re-sized for a context's larger micro-batch.** The zone keeps the load's size, and an expert op whose
   scratch does not fit takes the miss path ("The SCRATCH zone and the MoE batched MMVQ scratch bound").
-- **The non-FA attention need of a context.** The load does not know the context or flash attention. The part the zone
-  does not hold is device memory outside the arena. The runtime-context guard counts it: its reserve is `R` plus
-  512 MiB less the zone's capacity ("A non-tensor consumer").
+- **The non-FA attention need of a context.** The load does not know the context. It knows that flash attention is off
+  when the caller says so ("A load without flash attention" below). The part the zone does not hold is device memory
+  outside the arena. The runtime-context guard counts it: its reserve is `R` plus 512 MiB less the zone's capacity
+  ("A non-tensor consumer").
 - **A second model's load, or any later ensure while the arena is in use.** The zone is kept when it holds the
-  default. A MoE bound takes the miss path for what does not fit, and a non-FA estimate above the zone, from the new
+  floor, which is the arena size. A MoE bound takes the miss path for what does not fit, and a non-FA estimate above the zone, from the new
   model or from a context already accepted, does not refuse the load: the graph start then expects the capacity the
-  zone holds, and one WARN names both figures. A zone below the default still refuses.
+  zone holds, and one WARN names both figures. A zone below the floor still refuses.
+
+**A load without flash attention** keeps the 512 MiB default (llama.cpp-ni7y): the guard's outside-arena reserve was
+fitted with that zone, and a context that opened then must still open. On the B50 figures the guard admits 7424 tokens
+with it and 3328 with a 128 MiB zone. `llama_model_params::flash_attn_type_hint` carries the setting to the load
+(`common_model_params_to_llama`, `llama-bench`), the placement envelope carries DISABLED for it and for an architecture
+that forces flash attention off (`llm_arch_forces_flash_attn_off`), and the inventory publishes it for the device ahead
+of the ensure that sizes the zones (`unified_cache_set_planned_flash_attn_off`). It raises the default alone. The floor
+stays the arena size (`ggml_sycl_compute_arena_bytes`, 128 MiB), which is also what the load reserves in the zone and
+what the chunk-cap probe counts, so a second such load beside a live model keeps a 128 MiB zone and is not refused.
+`GGML_SYCL_COMPUTE_ARENA_MB` wins over it.
+
+The limit: AUTO that resolves off is not known at load. Such a context has the 128 MiB zone, and the guard counts what
+the zone lacks, so on a card with no room outside the arena it is refused at a smaller context than an explicit
+`-fa off` load is. A caller that does not set the hint is in the same position.
 
 ## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
 
@@ -3581,7 +3596,8 @@ happens next depends on the expert type:
 
 The rule, `zone_scratch_zone_plan` (test-zone-sizing Cases 47 to 49): what the
 zone must hold (`required`) is the larger of its default
-(`GGML_SYCL_COMPUTE_ARENA_MB`, else 128 MiB) and the non-FA attention raise,
+(`GGML_SYCL_COMPUTE_ARENA_MB`, else 128 MiB, or 512 MiB for a load without flash
+attention) and the non-FA attention raise,
 which has no miss path; the zone is planned at the larger of that and the bound,
 with the headroom for unplanned consumers on top (the default when the variable
 names no size, 0 when it does; nothing for a plan with no bound), held to two

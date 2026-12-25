@@ -6059,6 +6059,41 @@ int main() {
         CHECK(zone_scratch_kept_bytes(plan, 512 * MiB) == plan.wanted, "a zone below a named size was kept");
     }
 
+    // ---- Case 61: the SCRATCH default of a load without flash attention (llama.cpp-ni7y) ----------------------------
+    // Its caller said so at load, so the plan starts from the zone the non-FA guard's reserve was fitted with, and the
+    // floor stays what every zone holds: a zone something live keeps at the floor is kept, not refused.
+    {
+        constexpr size_t MiB = 1024ull * 1024ull;
+        using ggml_sycl::zone_scratch_default_bytes;
+        using ggml_sycl::zone_scratch_kept_bytes;
+        using ggml_sycl::zone_scratch_plan;
+        using ggml_sycl::zone_scratch_planned_next;
+        using ggml_sycl::zone_scratch_zone_plan;
+
+        constexpr size_t floor = ggml_sycl::k_zone_scratch_unplanned_bytes;
+        CHECK(zone_scratch_default_bytes(floor, false, false) == floor, "a load with flash attention got more");
+        CHECK(zone_scratch_default_bytes(floor, false, true) == 512 * MiB,
+              "a load without flash attention did not get the fitted zone");
+        // GGML_SYCL_COMPUTE_ARENA_MB wins over both, whatever it names.
+        for (const size_t named : { size_t{ 0 }, 64 * MiB, 1024 * MiB }) {
+            CHECK(zone_scratch_default_bytes(named, true, false) == named, "a named size was changed");
+            CHECK(zone_scratch_default_bytes(named, true, true) == named, "a named size was raised");
+        }
+
+        const zone_scratch_plan plan =
+            zone_scratch_zone_plan(512 * MiB, 0, 0, SIZE_MAX, SIZE_MAX, floor, /*floor_bytes=*/floor);
+        CHECK(plan.floor == floor && plan.required == 512 * MiB && plan.wanted == 512 * MiB,
+              "the fitted default moved the floor, or did not become what the zone must hold");
+        CHECK(zone_scratch_kept_bytes(plan, floor) == floor,
+              "a second load without flash attention was refused for the fitted zone");
+        CHECK(zone_scratch_kept_bytes(plan, floor - 1) == plan.wanted, "a zone below the floor was kept");
+        CHECK(zone_scratch_planned_next(floor, plan.required, plan.floor, floor, false) == floor,
+              "a graph start demands more than the kept zone holds");
+        // A floor above the default is no floor: a named zone below the floor argument is held to its name.
+        CHECK(zone_scratch_zone_plan(64 * MiB, 0, 0, SIZE_MAX, SIZE_MAX, 0, floor).floor == 64 * MiB,
+              "the floor rose above the default");
+    }
+
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");
     return 0;
 }

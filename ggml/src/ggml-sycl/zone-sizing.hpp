@@ -413,7 +413,7 @@ enum class zone_scratch_clamp {
 };
 
 struct zone_scratch_plan {
-    size_t             floor    = 0;  // the default: what a zone kept under live allocations must hold
+    size_t             floor    = 0;  // what every zone holds: a zone kept under live allocations must hold it
     size_t             required = 0;  // what a rebuilt zone must hold
     size_t             wanted   = 0;
     zone_scratch_clamp clamp    = zone_scratch_clamp::NONE;
@@ -425,12 +425,20 @@ struct zone_scratch_plan {
 // GPT-OSS 20B count gate (B50). The 512 MB reserved before was memory the weights could not use.
 constexpr size_t k_zone_scratch_unplanned_bytes = 128ull * 1024ull * 1024ull;
 
-// The SCRATCH zone the non-FA guard's outside-arena reserve was fitted with (llama.cpp-pvjr).
+// The SCRATCH zone the non-FA guard's outside-arena reserve was fitted with (llama.cpp-pvjr), and the default of a load
+// without flash attention (zone_scratch_default_bytes).
 constexpr size_t k_zone_nonfa_fit_scratch_bytes = 512ull * 1024ull * 1024ull;
 
 // `reserve_bytes`, plus what a SCRATCH zone of `scratch_capacity_bytes` holds less than the zone the reserve was
 // fitted with: that much more staging comes from outside the arena. A larger zone lowers nothing. Saturating. Pure.
 size_t zone_nonfa_outside_reserve_bytes(size_t reserve_bytes, size_t scratch_capacity_bytes);
+
+// The SCRATCH zone's default. `arena_bytes` is what ggml_sycl_compute_arena_bytes() returns: what the model load
+// reserves and every zone holds; `named` says GGML_SYCL_COMPUTE_ARENA_MB set it, which wins. A load whose caller said
+// flash attention is off (llama_model_params::flash_attn_type_hint) plans the zone the non-FA guard's outside-arena
+// reserve was fitted with, so that its guard admits the contexts it admitted before the default shrank
+// (llama.cpp-ni7y). Pure.
+size_t zone_scratch_default_bytes(size_t arena_bytes, bool named, bool flash_attn_off);
 
 // What the SCRATCH zone must hold: the larger of the arena's default and the non-FA attention estimate. Pure.
 size_t zone_scratch_required_bytes(size_t default_bytes, size_t nonfa_bytes);
@@ -440,7 +448,8 @@ zone_scratch_plan zone_scratch_zone_plan(size_t default_bytes,
                                          size_t moe_mmvq_bytes,
                                          size_t budget_cap_bytes,
                                          size_t room_bytes,
-                                         size_t moe_headroom_bytes = 0);
+                                         size_t moe_headroom_bytes = 0,
+                                         size_t floor_bytes        = SIZE_MAX);
 
 // The SCRATCH bytes a rebuild that something live blocks asks of a zone of `capacity_bytes`: `plan.wanted` when the
 // zone holds it (nothing to keep) or when it holds less than `plan.floor` (it is short of the default), and the

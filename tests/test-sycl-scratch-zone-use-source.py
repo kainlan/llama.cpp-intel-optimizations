@@ -291,7 +291,7 @@ ARENA_BYTES_SIG = "size_t ggml_sycl_compute_arena_bytes(int device, bool * named
 DEFAULT_MB = "size_t mb = k_zone_scratch_unplanned_bytes / (1024 * 1024);"
 NAMED = "*named = env != nullptr;"
 ASKED = "size_t scratch_zone = ggml_sycl_compute_arena_bytes(dev_id, &scratch_named);"
-HEADROOM = "scratch_named ? 0 : k_zone_scratch_unplanned_bytes);"
+HEADROOM = "scratch_named ? 0 : k_zone_scratch_unplanned_bytes, scratch_floor);"
 
 
 def chk_floor(uc: str) -> bool:
@@ -313,7 +313,46 @@ def test_witness_the_default_is_a_literal():
 
 
 def test_witness_a_named_size_gets_room_added():
-    assert not chk_floor(mutate_in(UC, ENSURE_SIG, HEADROOM, "k_zone_scratch_unplanned_bytes);"))
+    assert not chk_floor(mutate_in(UC, ENSURE_SIG, HEADROOM, "k_zone_scratch_unplanned_bytes, scratch_floor);"))
+
+
+# ---- a load without flash attention plans the fitted zone ----
+
+POPULATE_SIG = ("static void populate_inventory_globals(ggml_backend_sycl_context * ctx, "
+                "const ggml_sycl_tensor_inventory * inventory)")
+FA_PUBLISH = ("if (g_placement_envelope_set && g_placement_envelope.flash_attn_type == 0) { "
+              "ggml_sycl::unified_cache_set_planned_flash_attn_off(ctx->device, true); }")
+FA_SETTER = "unified_cache_set_planned_flash_attn_off("
+FLOOR_KEPT = "const size_t scratch_floor = scratch_zone;"
+FA_DEFAULT = ("scratch_zone = zone_scratch_default_bytes(scratch_floor, scratch_named, "
+              "unified_cache_get_planned_flash_attn_off(dev_id));")
+
+
+def chk_fa_off(gs: str, uc: str) -> bool:
+    """The envelope's DISABLED is published with the inventory, ahead of the ensure that sizes the zones, and the
+    ensure starts from zone_scratch_default_bytes over it, keeping the arena size as the plan's floor."""
+    c = code(gs)
+    return (FA_PUBLISH in fn_body(c, POPULATE_SIG) and c.count(FA_SETTER) == 1
+            and ordered(fn_body(code(uc), ENSURE_SIG), ASKED, FLOOR_KEPT, FA_DEFAULT, "zone_scratch_required_bytes(",
+                        "zone_scratch_zone_plan(", HEADROOM))
+
+
+def test_a_load_without_flash_attention_plans_the_fitted_zone():
+    assert chk_fa_off(GS, UC), (
+        "populate_inventory_globals must publish the envelope's flash-attention-off, and ensure_planned_arena_zones "
+        "must take its SCRATCH default from zone_scratch_default_bytes with the arena size as the floor")
+
+
+def test_witness_the_envelope_is_not_published():
+    assert not chk_fa_off(mutate_in(GS, POPULATE_SIG, FA_PUBLISH, ""), UC)
+
+
+def test_witness_the_default_ignores_the_envelope():
+    assert not chk_fa_off(GS, mutate_in(UC, ENSURE_SIG, FA_DEFAULT, ""))
+
+
+def test_witness_the_floor_follows_the_default():
+    assert not chk_fa_off(GS, mutate_in(UC, ENSURE_SIG, HEADROOM, "scratch_named ? 0 : k_zone_scratch_unplanned_bytes);"))
 
 
 # ---- the op temp pool gives a GPU op device memory or refuses ----

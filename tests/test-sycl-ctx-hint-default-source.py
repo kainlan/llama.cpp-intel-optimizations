@@ -246,6 +246,16 @@ def claim_draft_asks_for_its_context(spec: str) -> bool:
     return at >= 0 and ordered(n[at:], *SPEC_STEPS) and n.count("mparams.n_ctx_hint =") == 1
 
 
+# The flash-attention hint: common passes -fa to every load it makes, the draft paths among them (they build their
+# model params with common_model_params_to_llama).
+COMMON_FA_CALL = "mparams.flash_attn_type_hint = params.flash_attn_type;"
+
+
+def claim_common_passes_flash_attn(common: str) -> bool:
+    n = norm(common)
+    return COMMON_FA_CALL in body(n, COMMON_SIG) and n.count("mparams.flash_attn_type_hint =") == 1
+
+
 # ---- the resolution -------------------------------------------------------------------------------------------------
 
 
@@ -494,7 +504,54 @@ def claim_bench_tells_the_largest_shared_context(bench: str) -> bool:
     return SHARED_CTX_HINT in loop and loop.index(SHARED_CTX_HINT) < loop.index("if (do_fit) {")
 
 
+SHARED_FA_SIG = ("static llama_flash_attn_type bench_shared_load_flash_attn(const std::vector<cmd_params_instance> & "
+                 "instances, size_t i)")
+SHARED_FA_HINT = "mparams.flash_attn_type_hint = bench_shared_load_flash_attn(params_instances, params_idx - 1);"
+BENCH_FA = "mparams.flash_attn_type_hint = flash_attn;"
+SHARED_FA_ANY = ("for (size_t j = i + 1; j < instances.size() && instances[j].equal_mparams(instances[i]); ++j) { "
+                 "if (instances[j].flash_attn == LLAMA_FLASH_ATTN_TYPE_DISABLED) { "
+                 "return LLAMA_FLASH_ATTN_TYPE_DISABLED; } } return instances[i].flash_attn;")
+
+
+def claim_bench_tells_flash_attn_off(bench: str) -> bool:
+    """A change of -fa does not reload the model, so the load is told DISABLED when any of the consecutive instances
+    that share it runs without flash attention."""
+    n = norm(bench)
+    at = n.find("auto mparams = inst.to_llama_mparams();")
+    if at < 0 or "if (do_fit) {" not in n[at:]:
+        return False
+    loop = n[at:]
+    return (SHARED_FA_ANY in body(n, SHARED_FA_SIG) and BENCH_FA in n and SHARED_FA_HINT in loop
+            and loop.index(SHARED_FA_HINT) < loop.index("if (do_fit) {")
+            and "flash_attn" not in body(n, "bool equal_mparams(const cmd_params_instance & other) const"))
+
+
 # ---- the claims hold on the tree ------------------------------------------------------------------------------------
+
+
+def test_common_passes_flash_attn():
+    assert claim_common_passes_flash_attn(COMMON)
+
+
+def test_mutant_common_drops_flash_attn_fails():
+    assert not claim_common_passes_flash_attn(_once(COMMON, COMMON_FA_CALL, ""))
+
+
+def test_bench_tells_flash_attn_off():
+    assert claim_bench_tells_flash_attn_off(read(BENCH_REL))
+
+
+def test_mutant_bench_tells_the_first_flash_attn_fails():
+    bench = read(BENCH_REL)
+    text = _once(bench, SHARED_FA_HINT, "mparams.flash_attn_type_hint = inst.flash_attn;")
+    assert not claim_bench_tells_flash_attn_off(text)
+
+
+def test_mutant_bench_flash_attn_ignores_the_run_fails():
+    bench = read(BENCH_REL)
+    text = _once(bench, "return LLAMA_FLASH_ATTN_TYPE_DISABLED; } }", "return instances[i].flash_attn; } }")
+    assert not claim_bench_tells_flash_attn_off(text)
+
 
 
 def test_api_defines_the_default():
@@ -715,7 +772,7 @@ def test_mutant_loader_drops_the_provenance_fails():
 
 def test_mutant_loader_resolves_twice_fails():
     """A second call elsewhere in llama-model.cpp, here in the placement envelope."""
-    env_sig = "static ggml_sycl_placement_envelope llama_model_sycl_make_placement_envelope()"
+    env_sig = "static ggml_sycl_placement_envelope llama_model_sycl_make_placement_envelope(const llama_model & model)"
     n = norm(MODEL)
     at = n.find(env_sig)
     assert at >= 0

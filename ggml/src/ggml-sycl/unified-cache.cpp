@@ -1299,6 +1299,7 @@ static std::atomic<uint32_t> g_planned_onednn_graph_scratch_n_ctx[GGML_SYCL_MAX_
 static std::atomic<uint32_t> g_planned_nonfa_attn_scratch_n_head[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<uint32_t> g_planned_nonfa_attn_scratch_n_ubatch[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<uint32_t> g_planned_nonfa_attn_scratch_n_ctx[GGML_SYCL_MAX_DEVICES]{};
+static std::atomic<bool>          g_planned_flash_attn_off[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<size_t>   g_planned_pp_moe_onednn_weight_slot_bytes[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<size_t>   g_planned_pp_moe_onednn_activation_slot_bytes[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<size_t>   g_planned_pp_moe_onednn_output_slot_bytes[GGML_SYCL_MAX_DEVICES]{};
@@ -4443,6 +4444,7 @@ load_published_terms load_published_terms::snapshot(int device) {
     terms.onednn_weights        = g_planned_onednn_pair_weights_bytes[device].load(std::memory_order_acquire);
     terms.onednn_activations    = g_planned_onednn_pair_activations_bytes[device].load(std::memory_order_acquire);
     terms.onednn_stored         = unified_cache_get_planned_onednn_scratchpad_bytes_stored(device);
+    terms.flash_attn_off        = unified_cache_get_planned_flash_attn_off(device);
     terms.onednn_zone_plan      = onednn_zone_plan_load_of_device(device);
     terms.planner               = planner_published_terms::snapshot(device);
     return terms;
@@ -4478,7 +4480,8 @@ uint32_t load_published_terms::differing(const load_published_terms & other) con
            bit(a.scatter != b.scatter, LOAD_PUBLISHED_GROUP_SCATTER) |
            bit(!zone_onednn_plan_same(onednn_zone_plan, other.onednn_zone_plan), LOAD_PUBLISHED_GROUP_ZONE_PLAN) |
            bit(a.moe_mmvq != b.moe_mmvq, LOAD_PUBLISHED_GROUP_MOE_MMVQ) |
-           bit(a.mmid_pool != b.mmid_pool, LOAD_PUBLISHED_GROUP_MOE_MMID);
+           bit(a.mmid_pool != b.mmid_pool, LOAD_PUBLISHED_GROUP_MOE_MMID) |
+           bit(flash_attn_off != other.flash_attn_off, LOAD_PUBLISHED_GROUP_FLASH_ATTN);
 }
 
 void load_published_terms::take_groups(const load_published_terms & from, uint32_t groups) {
@@ -4528,6 +4531,9 @@ void load_published_terms::take_groups(const load_published_terms & from, uint32
     }
     if (groups & LOAD_PUBLISHED_GROUP_MOE_MMID) {
         planner.mmid_pool = from.planner.mmid_pool;
+    }
+    if (groups & LOAD_PUBLISHED_GROUP_FLASH_ATTN) {
+        flash_attn_off = from.flash_attn_off;
     }
 }
 
@@ -4588,6 +4594,9 @@ void load_published_terms::restore(int device, uint32_t groups) const noexcept {
     }
     if (groups & LOAD_PUBLISHED_GROUP_MOE_MMID) {
         unified_cache_set_planned_moe_mmid_device_pool_bytes(device, planner.mmid_pool);
+    }
+    if (groups & LOAD_PUBLISHED_GROUP_FLASH_ATTN) {
+        unified_cache_set_planned_flash_attn_off(device, flash_attn_off);
     }
 }
 
@@ -4800,6 +4809,20 @@ nonfa_attn_scratch_planned_shape unified_cache_get_planned_nonfa_attn_scratch_sh
     shape.n_ubatch = g_planned_nonfa_attn_scratch_n_ubatch[device_id].load(std::memory_order_acquire);
     shape.n_ctx    = g_planned_nonfa_attn_scratch_n_ctx[device_id].load(std::memory_order_acquire);
     return shape;
+}
+
+void unified_cache_set_planned_flash_attn_off(int device_id, bool off) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    g_planned_flash_attn_off[device_id].store(off, std::memory_order_release);
+}
+
+bool unified_cache_get_planned_flash_attn_off(int device_id) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return false;
+    }
+    return g_planned_flash_attn_off[device_id].load(std::memory_order_acquire);
 }
 
 // llama.cpp-oyfl: shared MB-count env-var parser for
@@ -8664,6 +8687,12 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     // reservation and the probe count no SCRATCH, while this zone still holds the non-FA floor and a MoE model's bound.
     bool         scratch_named      = false;  // GGML_SYCL_COMPUTE_ARENA_MB names the zone's size
     size_t       scratch_zone       = ggml_sycl_compute_arena_bytes(dev_id, &scratch_named);
+    // That is what every SCRATCH zone holds, and stays the plan's floor. A load without flash attention raises the
+    // default alone, so a zone something live keeps at the floor is kept rather than refused, and the non-FA guard
+    // counts what it lacks.
+    const size_t scratch_floor      = scratch_zone;
+    scratch_zone =
+        zone_scratch_default_bytes(scratch_floor, scratch_named, unified_cache_get_planned_flash_attn_off(dev_id));
     size_t scratch_nonfa = 0;
     // A quarter of the available budget: the most of it a SCRATCH raise for a consumer with a fallback may claim, so
     // that it cannot starve the WEIGHT zone. The non-FA raise and the MoE bound are both held to this one figure.
@@ -8931,10 +8960,11 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
         scratch_accepted = zone_arena_scratch_accepts(scratch_shape, scratch_other_tail, scratch_required);
     }
     const size_t            moe_mmvq_bound = unified_cache_get_planned_moe_mmvq_scratch_bytes(dev_id);
-    // Beside the MoE bound, room for the consumers no plan sizes; a named size gets nothing added.
+    // Beside the MoE bound, room for the consumers no plan sizes; a named size gets nothing added. The attention of a
+    // context without flash attention is not one of them: the default and the non-FA estimate hold it.
     const zone_scratch_plan scratch_plan =
         zone_scratch_zone_plan(scratch_zone, scratch_nonfa, moe_mmvq_bound, scratch_budget_cap, scratch_room,
-                               scratch_named ? 0 : k_zone_scratch_unplanned_bytes);
+                               scratch_named ? 0 : k_zone_scratch_unplanned_bytes, scratch_floor);
     if (scratch_plan.wanted > scratch_plan.required) {
         GGML_LOG_INFO(
             "[UNIFIED-CACHE] SCRATCH zone planned at %.1f MB for the MoE batched MMVQ scratch bound of %.1f MB "
@@ -39844,8 +39874,8 @@ static void populate_host_zone_sizing(placement_plan &                          
     // Unconditional (not gated behind GGML_SYCL_DNNL, unlike the oneDNN
     // sibling above): the batched-mul_mat path this sizes is the native
     // SYCL/oneMath route, not a oneDNN one. This is a best-effort, plan-time
-    // defense only -- at model load the envelope's flash_attn_type is always
-    // AUTO (llama-model.cpp hardcodes it) and planner_n_ctx here is the
+    // defense only -- at model load the envelope's flash_attn_type is AUTO unless
+    // the caller turned flash attention off, and planner_n_ctx here is the
     // load-time conservative default, not the context a later
     // llama_new_context_with_model() will actually request (llama.cpp-fkpg).
     // The authoritative check, using the REAL runtime n_ctx/n_ubatch and the
@@ -39854,7 +39884,8 @@ static void populate_host_zone_sizing(placement_plan &                          
     // resize this zone after the fact (the arena is a single fixed
     // allocation) but can refuse the update with the size arithmetic instead
     // of letting prompt processing abort later. The planning shape on purpose:
-    // the load cannot know whether the context runs flash attention.
+    // the load knows an explicit off (unified_cache_get_planned_flash_attn_off),
+    // which sizes the SCRATCH default, but not how AUTO resolves.
     if (plan.device_id >= 0) {
         unified_cache_set_planned_nonfa_attn_scratch_shape(plan.device_id, plan.planner_n_head_all_max,
                                                            plan.planner_n_ubatch, plan.planner_n_ctx);

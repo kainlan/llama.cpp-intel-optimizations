@@ -16930,6 +16930,12 @@ static void populate_inventory_globals(ggml_backend_sycl_context * ctx, const gg
             inventory_maxima.dequant_f16_chunked.weight_bytes / (1024.0 * 1024.0),
             dense_planned.dequant_f16 ? "" : unplanned);
     }
+    // llama.cpp-ni7y: the caller told this load its context runs without flash attention (the placement envelope's
+    // DISABLED, llama_flash_attn_type). Published ahead of the ensure that sizes the zones, and only ever set: a model
+    // still loaded on the device may need it.
+    if (g_placement_envelope_set && g_placement_envelope.flash_attn_type == 0) {
+        ggml_sycl::unified_cache_set_planned_flash_attn_off(ctx->device, true);
+    }
     const ggml_sycl_inventory_planner_inputs published =
         ggml_sycl_inventory_publish_planner_inputs(ctx->device, inventory);
     g_tensor_inventory_pp_pipeline_scratch_bytes           = published.pp_pipeline_scratch_bytes;

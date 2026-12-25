@@ -3628,6 +3628,13 @@ void                             unified_cache_set_planned_nonfa_attn_scratch_sh
                                                                                     uint32_t n_ctx);
 nonfa_attn_scratch_planned_shape unified_cache_get_planned_nonfa_attn_scratch_shape(int device_id);
 
+// Whether a load on the device said its context runs without flash attention (the placement envelope's DISABLED): its
+// SCRATCH default is then zone_scratch_default_bytes' fitted zone. A load publishes true with its inventory, ahead of
+// the ensure that sizes the zones, and never false, since a model still loaded may need it; a failed load and the last
+// release put the earlier value back (load_published_terms).
+void unified_cache_set_planned_flash_attn_off(int device_id, bool off);
+bool unified_cache_get_planned_flash_attn_off(int device_id);
+
 // The formula itself, exported (unlike onednn_graph_scratch_zone_floor_bytes()
 // above, which is file-static and reached only through its test wrapper):
 // ggml_backend_sycl_set_runtime_context() (ggml-sycl.cpp) calls this directly
@@ -3980,7 +3987,8 @@ enum load_published_group : uint32_t {
     // the planners' MoE batched MMVQ scratch bound
     LOAD_PUBLISHED_GROUP_MOE_MMVQ    = 1u << 10,
     LOAD_PUBLISHED_GROUP_MOE_MMID    = 1u << 11,  // the planners' MoE MMID workspace device pools
-    LOAD_PUBLISHED_GROUP_ALL         = (1u << 12) - 1,
+    LOAD_PUBLISHED_GROUP_FLASH_ATTN  = 1u << 12,  // whether a load said flash attention is off
+    LOAD_PUBLISHED_GROUP_ALL         = (1u << 13) - 1,
 };
 
 struct load_published_terms {
@@ -4000,6 +4008,7 @@ struct load_published_terms {
     size_t                  onednn_weights        = 0;
     size_t                  onednn_activations    = 0;
     size_t                  onednn_stored         = 0;
+    bool                    flash_attn_off        = false;
     zone_onednn_plan        onednn_zone_plan{};
     planner_published_terms planner{};
 
@@ -11384,7 +11393,8 @@ bool ggml_sycl_device_has_zones(int device);
 // The device's compute-arena size: the one source for what the model load
 // reserves in the SCRATCH zone and for what the load-time probe (stage (a))
 // sizes the compute chunks against.  k_zone_scratch_unplanned_bytes (128 MB), or GGML_SYCL_COMPUTE_ARENA_MB
-// (0 turns the reservation off).  `named`, when given, says whether the variable
+// (0 turns the reservation off).  It is what every SCRATCH zone holds; the zone ensure plans more for a load without
+// flash attention (zone_scratch_default_bytes).  `named`, when given, says whether the variable
 // named the size.  A second reader of that variable is a second source for one
 // fact; gate 36 pins that there is none.  moua's accessor of this
 // name replaces this definition.
