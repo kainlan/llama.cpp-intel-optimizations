@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-sycl.h"
 #include "gguf.h"
 
 #include "build-info.h"
@@ -1243,6 +1244,134 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
     return info;
 }
 
+// The draft model's params and context params, as common_speculative_init_from_params makes them. mparams points into
+// params, so the object stays where it is built.
+struct common_draft_model {
+    common_params        params;
+    llama_model_params   mparams;
+    llama_context_params cparams;  // n_ctx is the caller's: a draft context holds as many tokens as the target's
+
+    common_draft_model(const common_params & params_tgt, bool spec_mtp) :
+        params(common_base_params_to_speculative(params_tgt)),
+        mparams(common_model_params_to_llama(params)),
+        cparams(common_context_params_to_llama(params)) {
+        if (spec_mtp) {
+            cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        }
+        cparams.n_rs_seq = 0;
+    }
+
+    common_draft_model(const common_draft_model &)             = delete;
+    common_draft_model & operator=(const common_draft_model &) = delete;
+
+    // what the draft context and its model take on each device, then the host, without allocating them; throws on
+    // failure
+    common_device_memory_data_vec measure(std::vector<ggml_backend_dev_t> & devs, ggml_log_level log_level) {
+        uint32_t n_gpu_layers = 0;
+        uint32_t n_skip       = 0;
+        uint32_t n_ctx_train  = 0;
+        uint32_t n_expert     = 0;
+        return common_get_device_memory_data(params.model.get_paths(), &mparams, &cparams, devs, n_gpu_layers, n_skip,
+                                             n_ctx_train, n_expert, log_level);
+    }
+};
+
+common_draft_measure common_draft_model_measure(const common_params &        params,
+                                                const llama_model_params &   mparams,
+                                                const llama_context_params & cparams,
+                                                ggml_log_level               log_level) {
+    const bool         spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    common_draft_model dft(params, spec_mtp);
+    // a context size that is not given is the one the target was trained with
+    dft.cparams.n_ctx =
+        cparams.n_ctx != 0 ? cparams.n_ctx : common_model_n_ctx_train(params.model.get_paths(), &mparams, log_level);
+    // The planner that places the draft charges its KV as F16 whatever type it is given (kv_layer_bytes_for_kind in the
+    // SYCL unified cache), so a draft with a quantized KV is announced as large as it is planned.
+    dft.cparams.type_k = GGML_TYPE_F16;
+    dft.cparams.type_v = GGML_TYPE_F16;
+
+    // without a context: a draft that reads its target cannot have one before the target is loaded
+    common_draft_measure draft;
+    draft.bytes = common_measure_model_memory(dft.params.model.get_paths(), &dft.mparams, &dft.cparams, draft.devs,
+                                              log_level, &draft.n_layer, &draft.n_weights, &draft.context);
+    return draft;
+}
+
+// the SYCL backend's draft announcement, or null without that backend or with devices named and none of them its own
+static decltype(&ggml_backend_sycl_announce_draft_model) common_draft_announce_proc(
+    const std::vector<ggml_backend_dev_t> & devices) {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_SYCL_NAME);
+    const bool used = devices.empty() || std::any_of(devices.begin(), devices.end(), [reg](ggml_backend_dev_t dev) {
+                          return dev != nullptr && ggml_backend_dev_backend_reg(dev) == reg;
+                      });
+    if (reg == nullptr || !used) {
+        return nullptr;
+    }
+    return reinterpret_cast<decltype(&ggml_backend_sycl_announce_draft_model)>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_announce_draft_model"));
+}
+
+// A backend that places weights at load (SYCL) plans the target before the draft model is loaded, so it is told what
+// the draft takes on each device: its weights and its context memory, measured without making its context, not its
+// compute buffers, which live outside the zone the plan packs. The announcement holds until this goes out of scope,
+// after the target's first context, so neither the draft's own load nor any later one sees it. cparams and mparams are
+// the target's.
+class common_draft_announcement {
+  public:
+    common_draft_announcement(const common_params &        params,
+                              const llama_model_params &   mparams,
+                              const llama_context_params & cparams,
+                              bool                         model_only);
+
+    ~common_draft_announcement() {
+        if (announce != nullptr) {
+            announce(nullptr, nullptr, 0, 0, 0);
+        }
+    }
+
+    common_draft_announcement(const common_draft_announcement &)             = delete;
+    common_draft_announcement & operator=(const common_draft_announcement &) = delete;
+
+  private:
+    decltype(&ggml_backend_sycl_announce_draft_model) announce = nullptr;
+};
+
+common_draft_announcement::common_draft_announcement(const common_params &        params,
+                                                     const llama_model_params &   mparams,
+                                                     const llama_context_params & cparams,
+                                                     bool                         model_only) {
+    // with no device layers and no device named the target has nothing on SYCL to keep room in
+    if (model_only || !params.speculative.has_dft() || (mparams.n_gpu_layers == 0 && params.devices.empty())) {
+        return;
+    }
+    const auto proc = common_draft_announce_proc(params.devices);
+    if (proc == nullptr) {
+        return;
+    }
+    const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
+
+    try {
+        const common_draft_measure draft = common_draft_model_measure(params, mparams, cparams, log_level);
+
+        // what was measured, so that a wrong figure is seen: the backend adds what the load takes beyond these bytes
+        std::string figures;
+        for (size_t i = 0; i < draft.bytes.size(); ++i) {
+            figures += string_format("%s%s weights %.1f MiB, context %.1f MiB", i == 0 ? "" : "; ",
+                                     i < draft.devs.size() ? ggml_backend_dev_name(draft.devs[i]) : "host",
+                                     (draft.bytes[i] - draft.context[i]) / (1024.0 * 1024.0),
+                                     draft.context[i] / (1024.0 * 1024.0));
+        }
+        LOG_INF("%s: the draft model measures: %s\n", __func__, figures.c_str());
+
+        announce = proc;  // first, so that a throw inside the call still takes the announcement back
+        proc(draft.devs.data(), draft.bytes.data(), draft.devs.size(), draft.n_layer, draft.n_weights);
+    } catch (const std::exception & e) {
+        LOG_WRN("%s: could not measure the draft model, loading the target without room kept for it: %s\n", __func__,
+                e.what());
+    }
+}
+
 void common_moe_cache_fit(common_params & params) {
     if (!params.moe_cache_fit) {
         return;
@@ -1298,19 +1427,11 @@ void common_moe_cache_fit(common_params & params) {
 
             // a draft model or an MTP context uses the same devices
             if (has_draft || spec_mtp) {
-                common_params params_dft = common_base_params_to_speculative(params);
-                auto mparams_dft = common_model_params_to_llama(params_dft);
-                auto cparams_dft = common_context_params_to_llama(params_dft);
-                if (spec_mtp) {
-                    cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
-                }
-                cparams_dft.n_rs_seq = 0;
-                cparams_dft.n_ctx    = cparams.n_ctx != 0 ? cparams.n_ctx : n_ctx_train;
+                common_draft_model dft(params, spec_mtp);
+                dft.cparams.n_ctx = cparams.n_ctx != 0 ? cparams.n_ctx : n_ctx_train;
 
                 std::vector<ggml_backend_dev_t> devs_dft;
-                uint32_t n_expert_dft = 0;
-                const auto mem_dft = common_get_device_memory_data(params_dft.model.get_paths(), &mparams_dft, &cparams_dft, devs_dft,
-                    n_gpu_layers, n_skip, n_ctx_train, n_expert_dft, log_level);
+                const auto                      mem_dft = dft.measure(devs_dft, log_level);
                 // it allocates its graphs in the compute buffers of the main context if the program pairs the two contexts,
                 // unless the cache keeps experts in them
                 const bool shared = params.speculative.draft.ctx_paired && devs_dft == m.devs &&
@@ -1712,19 +1833,12 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     const bool spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
-    common_params params_dft = common_base_params_to_speculative(params);
-
-    auto mparams_dft = common_model_params_to_llama(params_dft);
-    auto cparams_dft = common_context_params_to_llama(params_dft);
-    if (spec_mtp) {
-        cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
-    }
-    cparams_dft.n_rs_seq = 0;
+    common_draft_model dft(params, spec_mtp);
 
     const common_fit_extra_model extra = {
-        /*.paths_model    =*/ params_dft.model.get_paths(),
-        /*.mparams        =*/ &mparams_dft,
-        /*.cparams        =*/ &cparams_dft,
+        /*.paths_model    =*/ dft.params.model.get_paths(),
+        /*.mparams        =*/ &dft.mparams,
+        /*.cparams        =*/ &dft.cparams,
         /*.shares_model   =*/ !has_draft, // an MTP context runs on the weights of the main model
         /*.shares_compute =*/ params.speculative.draft.ctx_paired,
     };
@@ -1759,6 +1873,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto cparams = common_context_params_to_llama(params);
 
     common_fit_apply(params, mparams, cparams);
+
+    // llama.cpp-wr5u: announced after the last no-alloc measurement, and taken back when this scope ends, after the
+    // target's first context
+    const common_draft_announcement draft_announcement(params, mparams, cparams, model_only);
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {

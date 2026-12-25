@@ -106,6 +106,9 @@ int main(int argc, char ** argv) {
     // the MoE cache is only used by the target context
     params.moe_cache_size = 0;
 
+    // this load is of the draft model itself, which has no draft model to leave room for
+    params.speculative.draft.mparams = {};
+
     auto llama_init_dft = common_init_from_params(params);
 
     model_dft = llama_init_dft->model();

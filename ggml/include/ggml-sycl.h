@@ -71,6 +71,19 @@ GGML_BACKEND_API void ggml_backend_sycl_cancel_unload(void);
 // Drain module-owned threads, queues and caches before ggml_backend_unload().
 GGML_BACKEND_API void ggml_backend_sycl_shutdown(void);
 
+// llama.cpp-wr5u: the draft model a program was started with, announced before the target model is loaded so that the
+// target's plan leaves it room. bytes[i] is what the draft's weights and context (not its compute buffers) take on
+// devs[i]; a device that is not SYCL is ignored. n_kv_layers and n_weights are the draft's layers and weight tensors:
+// each device named with bytes also gets the KV fit's slack for the layers and one allocator block a weight. The call
+// replaces any earlier announcement, and n_devs == 0 takes it back. Also reachable through
+// ggml_backend_reg_get_proc_address. The room is kept on the devices named, so with two cards a caller that measures
+// the draft by a no-alloc load can name a card the draft does not load on (llama.cpp-1gu7).
+GGML_BACKEND_API void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
+                                                             const size_t *             bytes,
+                                                             size_t                     n_devs,
+                                                             size_t                     n_kv_layers,
+                                                             size_t                     n_weights);
+
 // KV buffer type for a backend device (falls back to default buffer type if not SYCL)
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_buffer_type_from_dev(ggml_backend_dev_t device);
 
@@ -728,6 +741,12 @@ GGML_BACKEND_API uint64_t ggml_backend_sycl_compute_buffer_host_fallbacks(int de
 GGML_BACKEND_API bool ggml_backend_sycl_planned_hold_spill_fits(ggml_backend_t backend,
                                                                 uint32_t       n_ubatch,
                                                                 uint32_t *     largest_ub);
+
+// llama.cpp-wr5u: whether the KV zone of `backend`'s device still holds the room the published plan keeps for a draft
+// model, once the compute buffers of a micro-batch are placed: a buffer the RUNTIME zone cannot hold spills into the KV
+// zone, where that room is. True when no draft is announced, and for a null or foreign backend. The auto-ubatch trial
+// asks it for a rung above the default, after that rung's sched_reserve() returned; a refusal is logged at INFO.
+GGML_BACKEND_API bool ggml_backend_sycl_planned_draft_room_fits(ggml_backend_t backend);
 
 // llama.cpp-mmi1: the by-name text for a context refused because a scheduler compute buffer fit no tier of a SYCL
 // device. Writes it into `out` (NUL-terminated, truncated to `out_size`) and returns its length. It names the buffer,
