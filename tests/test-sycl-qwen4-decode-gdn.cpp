@@ -776,7 +776,7 @@ int main(int argc, char ** argv) {
     const int rc = run(sycl_backend, cpu_backend, sycl_w, cpu_w, swap);
 
     // The context first: its recording holds leases on the weights.
-    // The weights registered above keep a lease each until the model is unloaded, so freeing their device buffer logs one
+    // Each weight registered above keeps a lease until the model is unloaded, so freeing the device buffer logs one
     // "leaked mem_handle" line per weight. The unload releases all of them ("7 registry rows").
     ggml_backend_free(sycl_backend);
     sycl_w.free();
