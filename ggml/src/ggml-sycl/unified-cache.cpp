@@ -41862,10 +41862,13 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         reject_moe_mmid_workspaces(plan);
     }
     // The context's host-tier KV, which the host side holds beside the pinned plan (llama.cpp-fqis). `remaining` is the
-    // VRAM the plan leaves free with the dense WOQ copies in it, since add_dense_woq_alternates takes it by value; the
-    // MMID device pool was charged to vram_bytes after it, so it comes off here.
+    // VRAM the plan leaves free with the dense WOQ copies in it, since add_dense_woq_alternates takes it by value. The
+    // room kept for a draft model is free to the context's KV too (llama.cpp-wr5u). The MMID device pool was charged to
+    // vram_bytes after it, so it comes off here.
     plan.kv_context_host_bytes = placement_plan_kv_context_host_bytes(
-        plan, kv_info, device_id, host_ledger_sat_sub(remaining, plan.moe_mmid_device_pool_bytes));
+        plan, kv_info, device_id,
+        host_ledger_sat_sub(host_ledger_sat_add(remaining, plan.draft_kept_for(device_id)),
+                            plan.moe_mmid_device_pool_bytes));
     placement_plan_size_host_side(plan, tensor_inventory, n_experts, kv_info, envelope, host_budget, coverage_pin,
                                   host_experts_pinned);
     if (placement_plan_draft_room_refused_by_host(plan)) {

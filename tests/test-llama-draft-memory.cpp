@@ -1,9 +1,13 @@
 // A draft that reads its target (a DFlash or EAGLE-3 draft without its own token embedding or output) cannot have a
 // context before the target is loaded, so the draft announcement measures its weights and context memory without one
 // (common_measure_model_memory, llama.cpp-wr5u). The draft GGUFs are written here (32 wide, one layer), so no model
-// file is needed. Only the CPU is used, and the ctest registration pins ONEAPI_DEVICE_SELECTOR=opencl:cpu, so no GPU
-// is touched. A SYCL device is not covered: the backend registers none under that selector, so what it binds is given to
-// the figure rule (common_measure_memory_figure) as values here.
+// file is needed. Without arguments only the CPU is used, and the ctest registration pins
+// ONEAPI_DEVICE_SELECTOR=opencl:cpu, so no GPU is touched: the backend registers no SYCL device under that selector, so
+// what one binds is given to the figure rule (common_measure_memory_figure) as values here.
+//
+// --sycl measures the same drafts on a real SYCL device, so the figure rule reads the buffer types that device binds. A
+// no_alloc load allocates no weight. Registered apart (test-llama-draft-memory-sycl), pinned to level_zero:0; it exits
+// 77 without a SYCL device.
 
 #include "../src/llama-ext.h"
 #include "common.h"
@@ -12,6 +16,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-cpp.h"
+#include "test-skip.h"
 
 #include <unistd.h>
 
@@ -223,16 +228,134 @@ static bool make_file(char * path) {
     return true;
 }
 
-int main() {
+// the two drafts, one that reads its target and one with its own token embedding and output
+static bool write_drafts(char * path_reading, char * path_own) {
+    if (!make_file(path_reading) || !make_file(path_own) || !write_draft(path_reading, false) ||
+        !write_draft(path_own, true)) {
+        std::fprintf(stderr, "FAIL: could not write the draft GGUFs\n");
+        return false;
+    }
+    return true;
+}
+
+static ggml_backend_dev_t sycl_gpu() {
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        const ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (!dev) {
+            continue;  // a disabled device slot reads back as null
+        }
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+            std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "SYCL") == 0) {
+            return dev;
+        }
+    }
+    return nullptr;
+}
+
+// weights and context memory of one measure with the card `gpu`, as the announcement gets them
+struct card_figures {
+    size_t card_weights = 0;
+    size_t card_context = 0;
+    size_t host_weights = 0;
+    size_t host_context = 0;
+};
+
+static card_figures measure_on_card(const char * path, ggml_backend_dev_t gpu, int n_gpu_layers) {
+    ggml_backend_dev_t devices[] = { gpu, nullptr };
+    llama_model_params mparams   = llama_model_default_params();
+    mparams.devices              = devices;
+    mparams.n_gpu_layers         = n_gpu_layers;
+    mparams.load_mode            = LLAMA_LOAD_MODE_NONE;
+
+    const llama_context_params      cparams = draft_cparams(256, 1, false);
+    std::vector<ggml_backend_dev_t> devs;
+    std::vector<size_t>             context;
+    card_figures                    figures;
+    try {
+        const std::vector<size_t> bytes = common_measure_model_memory({ path }, &mparams, &cparams, devs,
+                                                                      GGML_LOG_LEVEL_ERROR, nullptr, nullptr, &context);
+        CHECK(devs.size() == 1 && devs[0] == gpu && bytes.size() == 2 && context.size() == 2);
+        if (bytes.size() == 2 && context.size() == 2) {
+            figures = { bytes[0] - context[0], context[0], bytes[1] - context[1], context[1] };
+        }
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "measure of %s threw: %s\n", path, e.what());
+        n_failed++;
+    }
+    std::fprintf(stderr, "n_gpu_layers %d: card weights %zu context %zu, host weights %zu context %zu\n", n_gpu_layers,
+                 figures.card_weights, figures.card_context, figures.host_weights, figures.host_context);
+    return figures;
+}
+
+// `bytes` is `raw` bytes of `n_tensors` tensors, each padded to the buffer type's alignment
+static bool is_padded(size_t bytes, size_t raw, size_t n_tensors) {
+    return bytes >= raw && bytes < raw + n_tensors * 512;
+}
+
+static int check_on_sycl_device() {
+    const ggml_backend_dev_t gpu = sycl_gpu();
+    if (gpu == nullptr) {
+        std::fprintf(stderr, "SKIP: no SYCL GPU device\n");
+        return LLAMA_TEST_EXIT_SKIP;
+    }
+
+    char path_reading[] = "/tmp/llama-draft-reading-XXXXXX.gguf";
+    char path_own[]     = "/tmp/llama-draft-own-XXXXXX.gguf";
+    if (!write_drafts(path_reading, path_own)) {
+        return 1;
+    }
+
+    // the raw bytes of write_draft()'s F32 tensors: the block's 2 vectors and 7 matrices, the output layer's fc and 2
+    // norms, and the vocabulary tables
+    const size_t matrix = n_embd * n_embd * sizeof(float);
+    const size_t vector = n_embd * sizeof(float);
+    const size_t block  = 7 * matrix + 2 * vector;
+    const size_t output = matrix + 2 * vector;
+    const size_t vocab  = n_embd * n_vocab * sizeof(float);
+
+    // every layer on the card: all weights and the context's KV count on it
+    const card_figures all = measure_on_card(path_reading, gpu, 99);
+    CHECK(is_padded(all.card_weights, block + output, 12) && all.host_weights == 0);
+    CHECK(all.card_context > 0 && all.host_context == 0);
+
+    // a draft with its own tables: the output table is on the card, the token table on the CPU as the load keeps it
+    const card_figures own = measure_on_card(path_own, gpu, 99);
+    CHECK(is_padded(own.card_weights, block + output + vocab, 13));
+    CHECK(is_padded(own.host_weights, vocab, 1));
+
+    // -ngl 1: the output layer on the card, the block and its KV on the CPU
+    const card_figures cpu_block = measure_on_card(path_reading, gpu, 1);
+    CHECK(is_padded(cpu_block.card_weights, output, 3));
+    CHECK(is_padded(cpu_block.host_weights, block, 9));
+    CHECK(cpu_block.card_context == 0 && cpu_block.host_context > 0);
+
+    unlink(path_reading);
+    unlink(path_own);
+    return 0;
+}
+
+int main(int argc, char ** argv) {
     llama_backend_init();
+
+    if (argc > 1) {
+        if (argc != 2 || std::strcmp(argv[1], "--sycl") != 0) {
+            std::fprintf(stderr, "usage: %s [--sycl]\n", argv[0]);
+            return 1;
+        }
+        const int rc = check_on_sycl_device();
+        llama_backend_free();
+        if (rc != 0) {
+            return rc;
+        }
+        std::fprintf(stderr, "%s (%d failed)\n", n_failed == 0 ? "PASS" : "FAIL", n_failed);
+        return n_failed == 0 ? 0 : 1;
+    }
 
     test_memory_figure();
 
     char path_reading[] = "/tmp/llama-draft-reading-XXXXXX.gguf";
     char path_own[]     = "/tmp/llama-draft-own-XXXXXX.gguf";
-    if (!make_file(path_reading) || !make_file(path_own) || !write_draft(path_reading, false) ||
-        !write_draft(path_own, true)) {
-        std::fprintf(stderr, "FAIL: could not write the draft GGUFs\n");
+    if (!write_drafts(path_reading, path_own)) {
         return 1;
     }
 

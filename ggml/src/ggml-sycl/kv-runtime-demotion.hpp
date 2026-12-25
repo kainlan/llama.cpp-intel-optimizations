@@ -144,6 +144,12 @@ inline size_t kv_draft_room_left(size_t kept, size_t headroom, size_t kv_demand)
     return std::min(kept, headroom > kv_demand ? headroom - kv_demand : 0);
 }
 
+// llama.cpp-wr5u: whether the KV zone, with `free_bytes` left once a micro-batch's compute buffers are placed, still
+// holds the `kept` bytes of the room kept for a draft model.
+inline bool kv_zone_holds_draft_room(size_t kept, size_t free_bytes) {
+    return free_bytes >= kept;
+}
+
 // The bytes one layer of KV asks the zone for: the tiered KV allocator aligns
 // each layer's allocation to 512 bytes.
 inline size_t kv_layer_alloc_bytes(size_t kv_bytes) {

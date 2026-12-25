@@ -19692,10 +19692,12 @@ static uint32_t ggml_sycl_largest_fitting_n_ctx(const ggml_sycl::placement_plan 
 // and the KV fit of a publish read without it (ggml_sycl_kv_takes_draft_room()
 // then records what the KV took), and so does the ring's admission, which is
 // given the kept room beside this figure (pp_moe_onednn_admit_ring_beside_draft).
-// A probe's KV fit reads with it. The micro-batch ladder's probes fit no KV
-// (their context is admitted and its KV shape unchanged,
-// kv_residency_needs_refit()), so the ring's admission is where they leave the
-// room out.
+// A probe's KV fit reads with it, and a probe's ring admission leaves it out.
+// The micro-batch ladder's probes fit no KV (their context is admitted and its
+// KV shape unchanged, kv_residency_needs_refit()), and a dense model admits no
+// ring, while a compute buffer can still spill into the KV zone: the ladder
+// asks about each rung above the default once its buffers are reserved
+// (ggml_backend_sycl_planned_draft_room_fits).
 static size_t ggml_sycl_kv_capacity_live(const ggml_sycl::placement_plan & plan,
                                          int                               device,
                                          const ggml_sycl::placement_plan * admitted,
@@ -20315,6 +20317,27 @@ bool ggml_backend_sycl_planned_hold_spill_fits(ggml_backend_t backend, uint32_t 
     auto * ctx = static_cast<ggml_backend_sycl_context *>(backend->context);
     return ggml_sycl_check_hold_spill_realized(ctx->device, ctx->planned_scratch_owner, /*probe_mode=*/true, n_ubatch,
                                                largest_ub);
+}
+
+bool ggml_backend_sycl_planned_draft_room_fits(ggml_backend_t backend) {
+    if (!backend || !backend->context || !ggml_backend_is_sycl(backend)) {
+        return true;
+    }
+    const int    device = static_cast<ggml_backend_sycl_context *>(backend->context)->device;
+    const auto   plan   = ggml_sycl_global_plan_owner();
+    const size_t kept   = ggml_sycl_draft_room_kept(*plan, device);
+    if (kept == 0) {
+        return true;
+    }
+    const size_t free_bytes = ggml_sycl::unified_cache_kv_vram_available(device, plan->multi_device);
+    if (ggml_sycl::kv_zone_holds_draft_room(kept, free_bytes)) {
+        return true;
+    }
+    GGML_LOG_INFO(
+        "[SYCL-PLAN] device %d: this micro-batch's compute buffers leave %.1f MB free in the KV zone, under the %.1f "
+        "MB kept for the draft model\n",
+        device, free_bytes / (1024.0 * 1024.0), kept / (1024.0 * 1024.0));
+    return false;
 }
 
 // Re-reads the KV room the owner's epoch is judged with, from the zone as it is now with the context's KV in place
@@ -21331,7 +21354,8 @@ static ggml_sycl_ring_replan_result ggml_sycl_replan_pp_moe_onednn_ring(
     if (cache->reserve_pp_moe_onednn_scratch(weight_slot_bytes, new_activation_slot_bytes, new_output_slot_bytes,
                                              ring_depth)) {
         ggml_sycl::unified_cache_set_planned_pp_moe_onednn_n_ubatch(device, n_ubatch);
-        if (draft_left_bytes && kv_zone && decided.draft_kept_bytes < kv_zone->draft_kept_bytes) {
+        // without an arena nothing was admitted, so nothing was taken
+        if (arena && draft_left_bytes && kv_zone && decided.draft_kept_bytes < kv_zone->draft_kept_bytes) {
             *draft_left_bytes = decided.draft_kept_bytes;
         }
         // llama.cpp-tsfl (round 1 F3): this line is unconditionally WARN
@@ -142976,6 +143000,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_planned_hold_spill_fits") == 0) {
         return (void *) ggml_backend_sycl_planned_hold_spill_fits;
+    }
+    if (strcmp(name, "ggml_backend_sycl_planned_draft_room_fits") == 0) {
+        return (void *) ggml_backend_sycl_planned_draft_room_fits;
     }
     if (strcmp(name, "ggml_backend_sycl_compute_refusal_advice") == 0) {
         return (void *) ggml_backend_sycl_compute_refusal_advice;

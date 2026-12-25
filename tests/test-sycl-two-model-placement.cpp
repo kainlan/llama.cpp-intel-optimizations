@@ -916,18 +916,20 @@ placement_kv_info target_kv(uint32_t n_ctx) {
 
 // No gathered-only table: a draft's room could move one, and these cases are about the KV's room. Both planners fit
 // every layer, with more left than the draft of test_draft_room_gives_way_to_kv() and the KV's slack.
-placement_plan plan_target_kv(const mock_arena & m, bool multi) {
+placement_plan plan_target_kv(const mock_arena &        m,
+                              bool                      multi,
+                              const placement_kv_info & kv        = target_kv(KV_N_CTX),
+                              int                       n_experts = 0) {
     auto inventory = target_inventory(m, REST_ROOMY_MB, "attn_q");
     inventory.erase(inventory.begin());  // token_embd.weight
     if (!multi) {
-        return compute_placement_plan(inventory, MOCK_BUDGET, DEVICE, target_kv(KV_N_CTX), nullptr, 0, SIZE_MAX);
+        return compute_placement_plan(inventory, MOCK_BUDGET, DEVICE, kv, nullptr, n_experts, SIZE_MAX);
     }
     const std::vector<device_budget> two = {
         { DEVICE,     MOCK_BUDGET, MOCK_BUDGET, 1.0, true  },
         { DEVICE + 1, 0,           MOCK_BUDGET, 1.0, false },
     };
-    return compute_multi_device_plan(two, inventory, 8, multi_gpu_mode::HYBRID, target_kv(KV_N_CTX), nullptr, 0,
-                                     SIZE_MAX);
+    return compute_multi_device_plan(two, inventory, 8, multi_gpu_mode::HYBRID, kv, nullptr, 0, SIZE_MAX);
 }
 
 // The zone's room once `plan`'s weights are on the device: what the context's KV fit has to read.
@@ -1017,6 +1019,44 @@ void test_draft_room_gives_way_to_kv(mock_arena & m) {
     CHECK(kv_draft_room_left(want, headroom, headroom - 2 * want) == want, "KV beside the room leaves it whole");
     CHECK(kv_draft_room_left(want, headroom, headroom) == 0, "KV in all of the headroom leaves none");
     CHECK(kv_draft_room_left(want, headroom, headroom + 1) == 0, "nor below none");
+
+    // and the auto micro-batch trial's question, once a rung's compute buffers are in place
+    CHECK(kv_zone_holds_draft_room(0, 0), "no room kept: nothing to hold");
+    CHECK(kv_zone_holds_draft_room(want, want), "free bytes the size of the room hold it");
+    CHECK(!kv_zone_holds_draft_room(want, want - 1), "a byte of it taken does not");
+    unified_cache_clear_draft_announcement();
+}
+
+// The plan's forecast of the context's host-tier KV (kv_context_host_bytes) is what the runtime's fit keeps on the
+// host: that context's KV may take the room kept for the draft, so the forecast counts the room as free. A plan that
+// holds a context room leaves the draft only what that room did not take, so the two meet where the room is refused by
+// cost: routed experts and a context expected almost empty, as test-sycl-layout-choice's kv_cost_case prices it.
+void test_draft_room_host_kv_forecast(mock_arena & m) {
+    m.cache->begin_model_load(0);
+    unified_cache_clear_draft_announcement();
+    const size_t   headroom = kv_headroom_of(m, plan_target_kv(m, false));
+    const size_t   want     = m.scaled(300);
+    // the headroom holds 5.5 of this context's 8 layers: 5 with the slack or without, 4 without the kept room too
+    const uint32_t context  = static_cast<uint32_t>(headroom * 16 / 11 / KV_CELL_BYTES);
+
+    placement_kv_info kv = target_kv(KV_N_CTX);
+    kv.n_ctx_context     = context;
+    kv.ctx_fill_pct      = 1.0;
+    kv.host_attn_gbps    = 30.0;
+    kv.host_split_us     = 0.0;
+    kv.cpu_expert_gbps   = 40.0;
+    kv.n_expert_used     = 1;
+
+    unified_cache_announce_draft_model(DEVICE, want);
+    const placement_plan plan = plan_target_kv(m, false, kv, /*n_experts=*/4);
+    CHECK(plan.kv_context_reserve_bytes == 0, "control: the context room is refused by cost");
+    CHECK(plan.draft_kept_for(DEVICE) == want && kv_headroom_of(m, plan) == headroom,
+          "control: the draft is kept whole");
+    const kv_residency_result fit  = fit_target_kv(plan, headroom, context);
+    const kv_residency_result less = fit_target_kv(plan, headroom - want, context);
+    CHECK(fit.fits && fit.host_need_bytes > 0 && less.host_need_bytes > fit.host_need_bytes,
+          "control: the context needs the host, and more of it without the kept room");
+    CHECK(plan.kv_context_host_bytes == fit.host_need_bytes, "the host KV forecast is what the runtime's fit keeps");
     unified_cache_clear_draft_announcement();
 }
 
@@ -1209,6 +1249,7 @@ int run_arena_cases() {
     test_draft_room_picks_tables(m);
     test_draft_room_leaves_the_kv_slack(m);
     test_draft_room_gives_way_to_kv(m);
+    test_draft_room_host_kv_forecast(m);
     test_draft_room_on_a_full_host(m);
     test_draft_room_host_budget(m);
     test_room_with_one_model(m);

@@ -374,21 +374,20 @@ target is therefore told what is coming. `common_init_from_params` measures the 
 to `ggml_backend_sycl_announce_draft_model`. The KV is measured as F16, whatever `-ctkd` and `-ctvd` say, because the
 planner that places the draft charges F16 (`kv_layer_bytes_for_kind`), and each device named also gets what the draft's
 load takes beyond its bytes: the KV fit's slack for its layers and one allocator block a weight. It measures without
-making the draft's context
-(`common_measure_model_memory`, `llama_model_measure_memory_breakdown`): a DFlash or EAGLE-3 draft with no token
-embedding or output of its own reads them from the target, so it has no context before the target is loaded. A weight
-buffer counts on the device its buffer type belongs to, also when the host can see it
+making the draft's context (`common_measure_model_memory`, `llama_model_measure_memory_breakdown`): a DFlash or EAGLE-3
+draft with no token embedding or output of its own reads them from the target, so it has no context before the target is
+loaded. A weight buffer counts on the device its buffer type belongs to, also when the host can see it
 (`common_measure_memory_figure`): SYCL binds a weight the card holds to `SYCL_Host` or `SYCL_Mapped`, and the cache puts
 it on the card, so a rule that read host-visible as host announced the KV alone (measured on the B70: 50 MB of about
 1540). Context memory on such a type stays host memory. The measure loads with `no_host`, so a layer kept on the CPU
 binds a CPU buffer and not the GPU's host type. One INFO line prints the measured weights and context memory per device
-and host. A weight the planner will keep on the host although its layer is on the card (a gathered-only table) counts on
-the card, which is the safe side. The figure
-leaves out the draft's compute buffers, which are not in the zone the plan packs, and a memory that is the target's
-(gemma4-assistant) counts nothing. The announcement is taken back after the target's first context, so the draft's own
-load does not subtract it. A measure that fails is one WARN naming the first error, and the target loads as it would
-alone. Nothing is announced for an MTP draft inside the target's own file (there is no separate draft model) or for a
-target with no device layers and no device named (`-ngl 0`).
+and host. A weight the planner will keep on the host although its layer is on the card counts on the card, which is the
+safe side. A draft's own token table counts as host: it is an input-layer tensor, which the load keeps on the CPU, so
+under `no_host` it binds a CPU buffer. The figure leaves out the draft's compute buffers, which are not in the zone the
+plan packs, and a memory that is the target's (gemma4-assistant) counts nothing. The announcement is taken back after
+the target's first context, so the draft's own load does not subtract it. A measure that fails is one WARN naming the
+first error, and the target loads as it would alone. Nothing is announced for an MTP draft inside the target's own file
+(there is no separate draft model) or for a target with no device layers and no device named (`-ngl 0`).
 
 Where the announced figure can be off:
 
@@ -396,7 +395,11 @@ Where the announced figure can be off:
   best dense device first, so the room can be kept on the card the draft does not load on (llama.cpp-1gu7).
 - Another model already loaded: `ggml_backend_sycl_kv_layer_on_device_from_dev`, which says where a layer's KV goes,
   answers from the last published plan (the call names no model), so a draft layer's KV can be measured on the host and
-  the figure can be low.
+  the figure can be low. The loader also asks that plan where each weight goes, by tensor name
+  (`ggml_backend_sycl_planned_target_device`), so a draft weight whose name that model keeps on the host is measured as
+  host too.
+- `-ngld` and `-otd` change what the measure counts, and the draft's own plan does not read them, so with either one set
+  the room can be too small.
 - `examples/speculative` loads its draft with the target's cache types and micro-batch, not the draft's.
 
 The rule is `placement_plan_keep_draft_room()`, in one place for the single- and multi-device planners:
@@ -415,7 +418,11 @@ The rule is `placement_plan_keep_draft_room()`, in one place for the single- and
   context's host-tier KV, or a lazy table refuses it (before the routed experts' pin is withdrawn for it), the planner
   makes the plan again with no room, and the draft does without.
 - The kept room is recorded on the plan (`placement_plan::draft_kept_for`). While the draft is announced, the pipeline
-  ring decision, the dense second-copy headroom, a probe's KV fit and the prompt ring's admission leave it out.
+  ring decision, the dense second-copy headroom, a probe's KV fit and the prompt ring's admission leave it out. The
+  plan's forecast of the context's host-tier KV (`kv_context_host_bytes`) counts the room as free, because the context's
+  KV may take it.
+- Only the single-card planner holds a context room (`hold_kv_context_room`), so on two cards the context's KV can take
+  the kept room.
 - The draft's room may cost the target speed, never a context. So KV that grows at the context past what the load planned
   (more sequences, an SWA model) is fitted against the whole live room, in a publish and in the dry run, and the `-c`
   hints quote that room. A layer's KV goes to the host only when the whole room does not hold it, as without a draft: a
@@ -423,10 +430,15 @@ The rule is `placement_plan_keep_draft_room()`, in one place for the single- and
 - The same holds for the prompt ring (`pp_moe_onednn_admit_ring_beside_draft`). It is admitted beside the kept room. A
   publish whose ring that refuses is admitted once more with the room free, and takes from it what the ring holds in the
   KV zone and the compute-buffer reserve it was admitted with, so a later read admits the same ring. A ring refused both
-  times gets the refusal it gets without a draft. A probe keeps the room, so the automatic `-ub` still picks a smaller
-  micro-batch before it eats into the draft's room. The ladder's probes run on a context whose KV is admitted, so they
-  fit no KV (`kv_residency_needs_refit`), and the ring's admission is what stops them there. The load's refusal of an
-  explicit `-ub` compares RUNTIME bytes only, so the kept room does not reach it.
+  times gets the refusal it gets without a draft. A probe keeps the room and leaves it out of the ring's admission. The
+  load's refusal of an explicit `-ub` compares RUNTIME bytes only, so the kept room does not reach it.
+- The automatic `-ub` asks about the room after the buffers exist. A probe cannot settle it: the ladder's probes run on
+  a context whose KV is admitted, so they fit no KV (`kv_residency_needs_refit`), a dense model admits no ring, and a
+  compute buffer the RUNTIME zone cannot hold still spills into the KV zone. So once a rung above the default has
+  reserved its buffers, the trial asks `ggml_backend_sycl_planned_draft_room_fits`, and the rung loses with
+  `the draft model's room` when the KV zone no longer holds it. The default rung is not asked, so the room never takes
+  `-ub` below the default and never costs a context. A MoE model can lose the room at the default, on purpose: its
+  publish at 512 may take the room for the ring, as above.
 - What the KV or the ring took is no longer kept (`ggml_sycl_draft_room_record`, one INFO line each), so nothing later
   subtracts it.
 - One WARN names what was kept and which weights are on the host for it; a second one says when the host could not take
@@ -5612,8 +5624,9 @@ REFUSAL, the trial continues DOWNWARD (`llama_auto_ubatch_descend`, `src/llama-a
 skip rungs above the cap, floor 64), settles on the first rung that fits and says so (`auto n_ubatch lowered from %u to
 %u`). A real fit refusal is exactly one of: the probe ran and refused the candidate, the rung's compute buffers did not
 fit, or its hold spill left no headroom (`rung_fit_refused`, set only at those three returns of `try_candidate`). A
-lifecycle failure, a publish that threw or raced, a KV that would be demoted and a compute buffer that fell back to host
-are not fit refusals: they never lower `-ub`, and the walk ends at the first such loss at any of its rungs. The
+lifecycle failure, a publish that threw or raced, a KV that would be demoted, a compute buffer that fell back to host
+and a rung that took the draft model's room (llama.cpp-wr5u) are not fit refusals: they never lower `-ub` below the
+default, and the walk ends at the first such loss at any of its rungs. The
 continuation publishes below the default, so it marks the ring dirty and the settle republishes the rung it keeps. A
 lowered result is not stored for itself (the lookup refuses any value under the ladder's first rung, so it could only be a
 miss), except when a cached rung was just refused: the lowered value then overwrites that entry, so the refused value is

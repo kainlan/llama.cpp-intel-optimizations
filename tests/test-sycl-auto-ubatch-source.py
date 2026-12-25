@@ -971,11 +971,12 @@ def test_pipeline_parallel_is_saved_before_the_in_loop_reserve():
 
 def test_pipeline_parallel_is_restored_on_every_losing_path_after_the_reserve():
     """llama.cpp-pyu4: cparams.pipeline_parallel must be restored to its pre-reserve
-    value on BOTH paths where the candidate goes on to lose after the
-    reserve call succeeds or throws -- the reserve's own catch, and the
-    host-fallback loss right below it -- so a losing candidate never
-    leaves pipeline parallelism disabled for last_good, which may never
-    have needed the fallback."""
+    value on EVERY path where the candidate goes on to lose after the
+    reserve call succeeds or throws -- the reserve's own catch, the
+    host-fallback loss right below it, the hold-spill loss
+    (llama.cpp-kpjw) and the draft-room loss (llama.cpp-wr5u) -- so a
+    losing candidate never leaves pipeline parallelism disabled for
+    last_good, which may never have needed the fallback."""
     body_norm = _normalize_ws(_try_candidate_body())
     reserve_idx = body_norm.find("sched_reserve();")
     assert reserve_idx != -1
@@ -983,9 +984,9 @@ def test_pipeline_parallel_is_restored_on_every_losing_path_after_the_reserve():
         m.start()
         for m in re.finditer(r"cparams\.pipeline_parallel\s*=\s*pipeline_parallel_before_reserve\s*;", body_norm)
     ]
-    assert len(restores) == 3, (
-        f"expected exactly 3 restores of cparams.pipeline_parallel (reserve-throws, host-fallback and "
-        f"hold-spill paths) -- found {len(restores)}"
+    assert len(restores) == 4, (
+        f"expected exactly 4 restores of cparams.pipeline_parallel (reserve-throws, host-fallback, hold-spill "
+        f"and draft-room paths) -- found {len(restores)}"
     )
     assert all(idx > reserve_idx for idx in restores), (
         "all restores must appear after the in-loop sched_reserve() call"
@@ -1000,10 +1001,15 @@ def test_pipeline_parallel_is_restored_on_every_losing_path_after_the_reserve():
     assert restores[1] < restores[2] < hold_spill_return_idx, (
         "the hold-spill loss (llama.cpp-kpjw) must restore cparams.pipeline_parallel before returning its reason"
     )
+    draft_room_return_idx = body_norm.find('return "the draft model\'s room";')
+    assert draft_room_return_idx != -1
+    assert hold_spill_return_idx < restores[3] < draft_room_return_idx, (
+        "the draft-room loss (llama.cpp-wr5u) must restore cparams.pipeline_parallel before returning its reason"
+    )
 
 
 def test_pipeline_parallel_restore_has_a_mutation_witness():
-    """Mutation witness for the two checks above: proves they would
+    """Mutation witness for the checks above: proves they would
     actually catch the host-fallback loss's own restore being deleted
     (leaving pipeline parallelism disabled for last_good after an
     unrelated LATER candidate's host-pinned fallback)."""
@@ -1036,8 +1042,8 @@ def test_pipeline_parallel_restore_has_a_mutation_witness():
     restores = re.findall(
         r"cparams\.pipeline_parallel\s*=\s*pipeline_parallel_before_reserve\s*;", mutated_body_norm
     )
-    assert len(restores) != 3, (
-        "mutation witness is broken: deleting the host-fallback restore should make the restore-count check fail"
+    assert len(restores) == 3, (
+        "mutation witness is broken: deleting the host-fallback restore should leave one restore short of 4"
     )
 
 
@@ -1335,24 +1341,27 @@ def test_exactly_one_sycl_plan_auto_warn_in_the_body():
     )
 
 
-def test_all_ten_stop_reasons_are_present():
-    """The trial's stop-reason vocabulary must be EXACTLY the ten strings
-    the task spec names -- the original seven (llama.cpp-xojq Task 4b),
+def test_all_eleven_stop_reasons_are_present():
+    """The trial's stop-reason vocabulary must be EXACTLY the eleven strings
+    the task specs name -- the original seven (llama.cpp-xojq Task 4b),
     "cached" (llama.cpp-7n6n, Task 5: a persisted-cache hit that
-    revalidates cleanly skips the ladder with this stop reason), and
+    revalidates cleanly skips the ladder with this stop reason),
     "compute buffers did not fit" (llama.cpp-pyu4: the in-loop
-    candidate's own sched_reserve() threw).
+    candidate's own sched_reserve() threw), "hold spill left no headroom"
+    (llama.cpp-kpjw) and "the draft model's room" (llama.cpp-wr5u: a rung
+    above the default whose compute buffers took the room kept for a draft).
 
     llama.cpp-7n6n: three of these are still
     literal `stop = "...";` assignments ("ladder exhausted"'s initial
-    declaration, "MoE GPU routing ceiling", and "cached"); the other six --
-    including this task's new one -- are `return "...";` statements inside
+    declaration, "MoE GPU routing ceiling", and "cached"); the others
+    are `return "...";` statements inside
     try_candidate(), moved there specifically so a losing cache
     revalidation cannot leave its reason behind in `stop`. Both forms are
     drawn from and must match this one set, with none missing and none
     extra."""
     body_norm = _normalize_ws(_trial_body())
-    ten = {
+    eleven = {
+        "the draft model's room",
         "ladder exhausted",
         "MoE GPU routing ceiling",
         "transaction refused",
@@ -1364,10 +1373,10 @@ def test_all_ten_stop_reasons_are_present():
         "compute buffers did not fit",
         "cached",
     }
-    for reason in ten:
+    for reason in eleven:
         assert f'"{reason}"' in body_norm, f"missing stop reason literal: {reason!r}"
 
-    # Presence alone (the loop above) would pass even if a tenth string had
+    # Presence alone (the loop above) would pass even if a further string had
     # silently slipped in as a `stop = "..."` or `return "...";` somewhere --
     # this closes that gap by requiring the extracted SET to match exactly.
     found = set(re.findall(r'stop\s*=\s*"([^"]*)"', body_norm)) | set(
@@ -1377,7 +1386,7 @@ def test_all_ten_stop_reasons_are_present():
     # when llama_auto_ubatch_cap reports it bound, else the ladder running out.
     for pair in re.findall(r'stop\s*=\s*moe_bound\s*\?\s*"([^"]*)"\s*:\s*"([^"]*)"\s*;', body_norm):
         found |= set(pair)
-    assert found == ten, f"stop-reason literal set does not match exactly -- found {found}"
+    assert found == eleven, f"stop-reason literal set does not match exactly -- found {found}"
 
 
 # ---------------------------------------------------------------------------
