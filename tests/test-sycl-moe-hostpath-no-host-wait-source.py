@@ -189,7 +189,12 @@ B1_TIMER = re.compile(r"moe_hostpath_wait_timer\s+\w+\(\s*MOE_WAIT_B1\s*\)\s*;")
 # The ids copies, each bound to the event the job inputs must hold: into the layer's shared staging, which the later
 # ops of the layer reuse (llama.cpp-9lo7), and, when no staging can be had, into the pinned pool's ids slots.
 IDS_DESTINATIONS = ("ids_keepalive", "pool.ids_handle()")
-IDS_COPY = re.compile(r"\bsycl::event\s+(\w+)\s*=\s*ggml_sycl::mem_copy_async\(\s*(ids_keepalive\b|pool\.ids_handle\(\))")
+# Both go through the route's copy_ids, which gathers each token's ids by their row stride: a top-K is a view into the
+# argsort of every expert, so the rows of a check batch are not adjacent.
+IDS_COPY = re.compile(r"\bsycl::event\s+(\w+)\s*=\s*copy_ids\(\s*(ids_keepalive\b|pool\.ids_handle\(\))")
+IDS_GATHER_ROWS = ("src_offsets[static_cast<size_t>(r)] = ids_storage.view_offset + static_cast<size_t>(r) * ids->nb[1];",
+                   "last = ggml_sycl::mem_copy_async(to, run.dst_offset, ids_storage.handle, run.src_offset, run.bytes, "
+                   "*stream); } return last; };")
 IDS_READ = re.compile(r"\bmem_copy_async\([^;]*\bids_storage\.handle\b")
 # The reused copy's event, which an op that issues no copy must wait.
 IDS_SHARED_EVENT = "g_moe_shared_ids.d2h"
@@ -918,12 +923,20 @@ def check_n7(scan: Scan) -> None:
         )
     _, body = route_defs[0]
     copies = list(IDS_COPY.finditer(body))
-    if sorted(m.group(2) for m in copies) != sorted(IDS_DESTINATIONS) or len(IDS_READ.findall(body)) != len(copies):
+    if (sorted(m.group(2) for m in copies) != sorted(IDS_DESTINATIONS) or
+            len(re.findall(r"\bcopy_ids\(", body)) != len(copies) or len(IDS_READ.findall(body)) != 1):
         raise ContractError(
-            f"FAIL [N7]: {ROUTE} needs one `sycl::event x = ggml_sycl::mem_copy_async(<destination>, ...)` ids copy "
+            f"FAIL [N7]: {ROUTE} needs one `sycl::event x = copy_ids(<destination>, ...)` ids copy "
             f"into each of {', '.join(IDS_DESTINATIONS)}, and no other copy of the ids; it has "
             f"{[m.group(2) for m in copies]} and {len(IDS_READ.findall(body))} copies of ids_storage ({TAG_7PVO})"
         )
+    for step in IDS_GATHER_ROWS:
+        if step not in squash(body):
+            raise ContractError(
+                f"FAIL [N7]: {ROUTE}'s copy_ids does not copy every token's ids from its own row and return the last "
+                f"copy's event (wants `{step}`), so a check batch would read other experts' ids or run before they "
+                f"land ({TAG_7PVO})"
+            )
     for copy in copies:
         if not pushed_to_job_inputs(body[copy.end() : enclosing_end(body, copy.end())], copy.group(1)):
             raise ContractError(
@@ -1407,10 +1420,15 @@ def mutants(src: str) -> list[tuple[str, str, str]]:
     sub("N7", "route renamed away", "static bool ggml_sycl_moe_hybrid_decode_event_chained(",
         "static bool ggml_sycl_moe_hybrid_decode_event_chained_v2(")
     # Up to the call's open paren, so the anchor holds wherever clang-format breaks the arguments.
-    ids_copy = "    const sycl::event ids_d2h = ggml_sycl::mem_copy_async("
+    ids_copy = "    const sycl::event ids_d2h = copy_ids("
     sub("N1", "route copies the ids synchronously", ids_copy,
         "    ggml_sycl::mem_copy(pool.ids_handle(), 0, ids_storage.handle, 0, 0, *stream);\n" + ids_copy)
     pool_push = "        job_inputs.events.push_back(ids_d2h);\n    }\n    if (record->has_ready)"
+    sub("N7", "ids gather ignores the row stride",
+        "ids_storage.view_offset + static_cast<size_t>(r) * ids->nb[1];",
+        "ids_storage.view_offset + static_cast<size_t>(r) * id_row_bytes;")
+    sub("N7", "ids gather returns no copy's event", "        return last;\n    };\n",
+        "        return sycl::event{};\n    };\n")
     sub("N7", "staged ids copy's event left out of the job inputs", "    job_inputs.events.push_back(ids_d2h);\n", "")
     sub("N7", "pool ids copy's event left out of the job inputs", pool_push, "    }\n    if (record->has_ready)")
     sub("N7", "reused ids copy's event left out of the job inputs",

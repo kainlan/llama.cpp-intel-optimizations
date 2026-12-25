@@ -96610,10 +96610,10 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         !ctx.stream()->has_property<sycl::property::queue::in_order>()) {
         return false;
     }
-    // Several tokens are copied and placed as one run: contiguous ids, one row stride over all T rows of dst and,
-    // when the slots of a token share its activation row, adjacent activation rows.
-    if (rows > 1 && (ids->nb[1] != static_cast<size_t>(n_ids) * sizeof(int32_t) ||
-                     dst->nb[2] != static_cast<size_t>(n_ids) * dst->nb[1] ||
+    // Several tokens are placed as one run: one row stride over all T rows of dst and, when the slots of a token share
+    // its activation row, adjacent activation rows. The ids of a token need not follow the last token's: a top-K is a
+    // view into the argsort of every expert (ggml_argsort_top_k), and the ids copy below gathers its rows.
+    if (rows > 1 && (dst->nb[2] != static_cast<size_t>(n_ids) * dst->nb[1] ||
                      (ne11 == 1 && src1->nb[2] != static_cast<size_t>(K) * sizeof(float)))) {
         return false;
     }
@@ -96813,6 +96813,23 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     uint64_t              ids_trace_id = 0;
     const int32_t *       ids_stage    = nullptr;
     ggml_sycl::mem_handle ids_keepalive;
+    // Copies the T ids to `to`, packed. One copy per run of adjacent rows; the queue is in order (checked at entry), so
+    // the last copy's event covers them all.
+    const auto            copy_ids = [&](const ggml_sycl::mem_handle & to, size_t to_offset) {
+        const size_t        id_row_bytes = static_cast<size_t>(n_ids) * sizeof(int32_t);
+        std::vector<size_t> src_offsets(static_cast<size_t>(rows));
+        for (int64_t r = 0; r < rows; ++r) {
+            src_offsets[static_cast<size_t>(r)] = ids_storage.view_offset + static_cast<size_t>(r) * ids->nb[1];
+        }
+        std::vector<ggml_sycl::moe_gather_run> runs;
+        ggml_sycl::moe_gather_runs_build(src_offsets, to_offset, id_row_bytes, runs);
+        sycl::event last;
+        for (const ggml_sycl::moe_gather_run & run : runs) {
+            last =
+                ggml_sycl::mem_copy_async(to, run.dst_offset, ids_storage.handle, run.src_offset, run.bytes, *stream);
+        }
+        return last;
+    };
     // An op that copied its activations itself did so after the flush above (gate/up refill, pool copy or gather).
     if (ids_reusable(!(shares_row && reuse))) {
         ids_keepalive = g_moe_shared_ids_staging.as_mem_handle();
@@ -96824,8 +96841,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
                                                ggml_sycl::runtime_category::HOST_COMPUTE, "moe_shared_ids_host")) {
         ids_keepalive             = g_moe_shared_ids_staging.as_mem_handle();
         ids_stage                 = g_moe_shared_ids_staging.as<int32_t>();
-        const sycl::event ids_d2h = ggml_sycl::mem_copy_async(ids_keepalive, 0, ids_storage.handle,
-                                                              ids_storage.view_offset, ids_bytes, *stream);
+        const sycl::event ids_d2h = copy_ids(ids_keepalive, 0);
         moe_decode_census_note_d2h(/*async=*/true);
         ids_trace_id = moe_ids_trace_end(ids_begin_ns, ids, src0, "chain", device, ids_storage.owner);
 
@@ -96845,9 +96861,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         job_inputs.events.push_back(ids_d2h);
     } else {
         g_moe_shared_ids = {};  // the staging may have been released
-        const sycl::event ids_d2h =
-            ggml_sycl::mem_copy_async(pool.ids_handle(), first * sizeof(int32_t), ids_storage.handle,
-                                      ids_storage.view_offset, ids_bytes, *stream);
+        const sycl::event ids_d2h = copy_ids(pool.ids_handle(), first * sizeof(int32_t));
         moe_decode_census_note_d2h(/*async=*/true);
         ids_trace_id = moe_ids_trace_end(ids_begin_ns, ids, src0, "chain", device, ids_storage.owner);
         job_inputs.events.push_back(ids_d2h);

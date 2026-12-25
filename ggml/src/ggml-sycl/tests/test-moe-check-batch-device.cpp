@@ -74,6 +74,7 @@ struct mmid_graph {
     std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer{ nullptr,
                                                                                       &ggml_backend_buffer_free };
     ggml_tensor *                                                             x     = nullptr;
+    ggml_tensor *                                                             order = nullptr;  // `ids` is a view of it
     ggml_tensor *                                                             ids   = nullptr;
     ggml_tensor *                                                             out   = nullptr;
     ggml_cgraph *                                                             graph = nullptr;
@@ -85,11 +86,14 @@ struct mmid_graph {
         require(ctx != nullptr, "graph context");
         ggml_tensor * w = weight ? weight : ggml_new_tensor_3d(ctx.get(), GGML_TYPE_Q8_0, n_hidden, n_out, n_experts);
         x               = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_hidden, 1, tokens);
-        ids             = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_slots, tokens);
+        // As ggml_argsort_top_k gives them: the first n_slots ids of each token's order of every expert.
+        order           = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_experts, tokens);
+        ids             = ggml_view_2d(ctx.get(), order, n_slots, tokens, order->nb[1], 0);
         ggml_set_name(x, "ffn_inp-0");
+        ggml_set_name(order, "ffn_moe_argsort-0");
         ggml_set_name(ids, "ffn_moe_topk-0");
         ggml_set_input(x);
-        ggml_set_input(ids);
+        ggml_set_input(order);
         out = ggml_mul_mat_id(ctx.get(), w, x, ids);
         ggml_set_name(out, "ffn_moe_gate-0");
         ggml_set_output(out);
@@ -101,14 +105,15 @@ struct mmid_graph {
 
     std::vector<float> run(ggml_backend_t backend, int tokens, int iteration) {
         const std::vector<float> in = activations(tokens, iteration);
-        std::vector<int32_t>     selected(size_t(tokens) * n_slots);
+        // The ids past the top n_slots are never read; expert 0 there makes a packed read of the rows go wrong.
+        std::vector<int32_t>     selected(size_t(tokens) * n_experts, 0);
         for (int t = 0; t < tokens; ++t) {
             for (int k = 0; k < n_slots; ++k) {
-                selected[size_t(t) * n_slots + k] = expert_of(t, k, iteration);
+                selected[size_t(t) * n_experts + k] = expert_of(t, k, iteration);
             }
         }
         ggml_backend_tensor_set(x, in.data(), 0, ggml_nbytes(x));
-        ggml_backend_tensor_set(ids, selected.data(), 0, ggml_nbytes(ids));
+        ggml_backend_tensor_set(order, selected.data(), 0, ggml_nbytes(order));
         require(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS, "graph compute failed");
         ggml_backend_synchronize(backend);
         std::vector<float> result(size_t(tokens) * n_slots * n_out);

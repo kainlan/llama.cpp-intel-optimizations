@@ -203,8 +203,8 @@ ROUTE_RESERVE = "const size_t first = pool.reserve(static_cast<size_t>(T));"  # 
 ROUTE_KEEP = "kept = ggml_sycl::moe_sibling_pending_keep(keep);"
 ROUTE_KEEP_OR_FLUSH = "if (kept) { move_pending_cpu_scatter_to_sibling(); } else { flush_pending_cpu_scatter(); }"
 ROUTE_FLUSH = "} else { flush_pending_cpu_scatter(); reuse = reusable();"
-ROUTE_IDS_D2H = ("const sycl::event ids_d2h = ggml_sycl::mem_copy_async(pool.ids_handle(), first * sizeof(int32_t), "
-                 "ids_storage.handle, ids_storage.view_offset, ids_bytes, *stream);")
+# copy_ids gathers the tokens' id rows on the in-order stream; test-sycl-moe-hostpath-no-host-wait-source pins its body.
+ROUTE_IDS_D2H = "const sycl::event ids_d2h = copy_ids(pool.ids_handle(), first * sizeof(int32_t));"
 ROUTE_IDS_WAIT = "job_inputs.events.push_back(ids_d2h);"
 # The layer's ids are copied once, into a shared staging, and gate, up and down read that copy (llama.cpp-9lo7).  Each
 # of the three ways an op gets its ids hands the copy's event to the job: the reuse of the recorded copy, a fresh copy
@@ -222,8 +222,7 @@ ROUTE_IDS_REUSE_STEPS = (
 ROUTE_IDS_STAGE_STEPS = (
     ("ids_keepalive = g_moe_shared_ids_staging.as_mem_handle();", "does not hold the staging it fills"),
     ("ids_stage = g_moe_shared_ids_staging.as<int32_t>();", "does not hand the job the staging"),
-    ("const sycl::event ids_d2h = ggml_sycl::mem_copy_async(ids_keepalive, 0, ids_storage.handle, "
-     "ids_storage.view_offset, ids_bytes, *stream);", "does not copy the ids into the staging on the stream"),
+    ("const sycl::event ids_d2h = copy_ids(ids_keepalive, 0);", "does not copy the ids into the staging on the stream"),
     ("g_moe_shared_ids.d2h = ids_d2h;", "does not record the copy's own event for the layer's later ops"),
     (ROUTE_IDS_WAIT, "does not wait its ids copy"),
 )
