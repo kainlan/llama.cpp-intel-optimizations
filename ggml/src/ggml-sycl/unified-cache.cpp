@@ -35772,6 +35772,20 @@ static ggml_layout_mode planner_demote_coalesced_if_misaligned(ggml_layout_mode 
     return layout;
 }
 
+// llama.cpp-2ca6: a dense weight whose name gives no usage is laid out by the loader's rule (layout_policy), not by a
+// second list of names. The loader's usage registry can still give it a role the name does not show (a shared-expert
+// FFN is FFN_WEIGHT there, an attn_gate ATTENTION_WEIGHT, which layout_policy treats alike). So the plan claims a layout
+// only where the FFN usage gets the same one, and answers AOS otherwise: a missing f16 reservation is found at run
+// time, a surplus one is only room.
+static ggml_layout_mode planner_unnamed_dense_layout(ggml_type type, int64_t ne00, int device_id) {
+    const ggml_layout_mode unnamed = planner_demote_coalesced_if_misaligned(
+        layout_policy::get_with_override(type, tensor_usage::UNKNOWN, device_id), type, ne00);
+    const ggml_layout_mode as_ffn = planner_demote_coalesced_if_misaligned(
+        layout_policy::get_with_override(type, tensor_usage::FFN_WEIGHT, device_id), type, ne00);
+    const bool planned = unnamed == GGML_LAYOUT_SOA || unnamed == GGML_LAYOUT_COALESCED;
+    return planned && unnamed == as_ffn ? unnamed : GGML_LAYOUT_AOS;
+}
+
 // llama.cpp-os8k: same scoping as ggml_sycl_adjust_layout_for_tensor in
 // ggml-sycl.cpp, through the shared ggml_sycl_is_canonical_tied_embedding_name
 // (common.hpp) -- infer_tensor_usage()'s EMBEDDING match is a bare
@@ -35829,6 +35843,9 @@ static ggml_layout_mode planner_default_device_layout(const placement_tensor_inf
             return layout;
         }
     }
+    if (usage == tensor_usage::UNKNOWN) {
+        return planner_unnamed_dense_layout(tensor.type, tensor.ne[0], device_id);
+    }
     return GGML_LAYOUT_AOS;
 }
 
@@ -35859,6 +35876,9 @@ static ggml_layout_mode planner_default_device_layout(const placement_entry & en
         if (layout == GGML_LAYOUT_AOS || layout == GGML_LAYOUT_SOA || layout == GGML_LAYOUT_COALESCED) {
             return layout;
         }
+    }
+    if (usage == tensor_usage::UNKNOWN) {
+        return planner_unnamed_dense_layout(entry.type, entry.ne[0], device_id);
     }
     return GGML_LAYOUT_AOS;
 }

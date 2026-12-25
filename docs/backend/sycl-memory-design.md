@@ -5631,10 +5631,15 @@ primitive after the walk and building it again fails. The f16 fallback then draw
 not size for that op; it grows inside the RUNTIME zone with a `[SCRATCH]` WARN, or aborts naming the plan when the zone
 cannot hold it or a graph is being recorded.
 
-The planner can also plan a copy that is never drawn. It knows a weight's usage from its name, and it answers AOS for a
-name it does not know; the model loader registers usage from the architecture's tensor list. The shared-expert FFN
-(`ffn_*_shexp`) is the known case: the loader registers it as FFN and loads it SOA, the planner does not know the name,
-so its f16 copy is still reserved although the walk counts nothing for it.
+A weight whose name gives the planner no usage takes the loader's layout rule (`planner_unnamed_dense_layout`,
+`llama.cpp-2ca6`). The planner knows a weight's usage from its name, while the loader registers it from the
+architecture's tensor list and can give a role the name does not show: the shared-expert FFN (`ffn_*_shexp`) is an FFN
+there, an `attn_gate` an attention weight. For such a name the planner claims SOA or COALESCED only where
+`layout_policy` gives the unnamed weight and an FFN weight the same layout, and answers AOS otherwise. For Q8_0 they
+differ under `GGML_SYCL_Q8_DENSE_AOS=1`, and under `GGML_SYCL_Q8_DENSE_LAYOUT=coalesced` at a tile-aligned row width;
+there the f16 copy stays planned, and it is a surplus where the loader did load SOA. At the default settings `test-sycl-layout-choice`
+pins that an `attn_gate` and a `ffn_gate_shexp` Q8_0 weight plan no f16 copy, and its ctest
+`sycl-layout-choice-q8-dense-aos` that they keep it under the AOS setting.
 
 The MMQ claim is the one whose router twin can refuse a weight the plan reserved for, so its terms are composed in one
 function, `mmq_dequant_f16_plan_claims`, which both sides call with the same head, expert, 2-D and dequant flags, and
