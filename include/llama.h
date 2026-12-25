@@ -832,9 +832,10 @@ extern "C" {
     // p0 < 0     : [0,  p1]
     // p1 < 0     : [p0, inf)
     // On a sliding-window model, the rows of the last decode of a sequence can be taken back from the end (p1 < 0, p0
-    // after its first position) if that decode had at most 65 rows of the sequence, a token and 64 drafted ones. After
-    // a longer decode, cells of the window before p0 can have been reused. The memory then logs a warning and the
-    // logits from p0 on are wrong, unless the caller processes the sequence again.
+    // after its first position) if that decode had at most 65 rows of the sequence, a token and 64 drafted ones. Only
+    // the last decode counts: rows of earlier decodes are not covered, and no warning is logged for them. After a
+    // longer decode, cells of the window before p0 can have been reused. The memory then logs a warning and the logits
+    // from p0 on are wrong, unless the caller processes the sequence again.
     LLAMA_API bool llama_memory_seq_rm(
             llama_memory_t mem,
               llama_seq_id seq_id,

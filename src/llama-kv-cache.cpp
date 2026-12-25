@@ -708,6 +708,17 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         p1 = std::numeric_limits<llama_pos>::max();
     }
 
+    // the sequences that lose rows at their end, for warn_window_lost()
+    std::bitset<LLAMA_MAX_SEQ> loses_end;
+
+    if (to_end) {
+        for (llama_seq_id s = 0; s < (llama_seq_id) v_rollback.size(); ++s) {
+            if ((seq_id == -1 || seq_id == s) && v_cells[seq_to_stream[s]].seq_pos_max(s) >= p0) {
+                loses_end.set(s);
+            }
+        }
+    }
+
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
         auto & head  = v_heads[seq_to_stream[seq_id]];
@@ -745,11 +756,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
-    if (to_end) {
-        for (llama_seq_id s = 0; s < (llama_seq_id) v_rollback.size(); ++s) {
-            if (seq_id == -1 || seq_id == s) {
-                warn_window_lost(s, p0);
-            }
+    for (llama_seq_id s = 0; s < (llama_seq_id) v_rollback.size(); ++s) {
+        if (loses_end[s]) {
+            warn_window_lost(s, p0);
         }
     }
 
@@ -1063,7 +1072,8 @@ void llama_kv_cache::set_rollback(const std::vector<llama_ubatch> & ubatches) {
 
     for (size_t s = 0; s < v_rollback.size(); ++s) {
         if (n_rows[s] > 0) {
-            v_rollback[s].held = has_tree[s] || (n_rows[s] > 1 && n_rows[s] <= 1 + LLAMA_KV_N_DRAFT_MAX);
+            v_rollback[s].n_rows = n_rows[s];
+            v_rollback[s].held   = has_tree[s] || (n_rows[s] > 1 && n_rows[s] <= 1 + LLAMA_KV_N_DRAFT_MAX);
         }
     }
 }
@@ -1182,6 +1192,11 @@ bool llama_kv_cache::seq_commit_path(llama_seq_id seq_id, llama_pos pos_next, in
     }
 
     tree.clear();
+
+    // a tree of more rows than can be taken back was held for its commit only
+    if (v_rollback[seq_id].n_rows > 1 + LLAMA_KV_N_DRAFT_MAX) {
+        v_rollback[seq_id].held = false;
+    }
 
     return true;
 }

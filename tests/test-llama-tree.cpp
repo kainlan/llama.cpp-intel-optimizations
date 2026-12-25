@@ -923,21 +923,172 @@ static void test_rollback(llama_model * model, bool fa) {
         CHECK(!warned_window(), "rows of a loaded state, a warning about the decode before it: %s", warnings.c_str());
     }
 
-    // more drafted tokens than are kept: the rollback can lose part of the window, and then it says so
-    for (const bool other : { false, true }) {
-        llama_context_ptr ctx = make_context(model, cp);
+    // more drafted tokens than are kept: the rollback can lose part of the window, and then it says so. 65 rows are a
+    // token and the longest draft that is kept, 66 are one row too many
+    for (const size_t n_rows : { 65, 66, 100 }) {
+        for (const bool other : { false, true }) {
+            llama_context_ptr ctx = make_context(model, cp);
 
-        decode_chain(ctx.get(), 0, history, 0, 0);
-        decode_at_once(ctx.get(), chain_entries(0, draft, 100));
-        if (other) {
-            decode_chain(ctx.get(), 1, filler, 0, 0);
+            decode_chain(ctx.get(), 0, history, 0, 0);
+            decode_at_once(ctx.get(), chain_entries(0, first_n(draft, n_rows), 100));
+            if (other) {
+                decode_chain(ctx.get(), 1, filler, 0, 0);
+            }
+
+            warnings.clear();
+            llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 101, -1);
+            CHECK(warned_window() == (n_rows > 65 && other && !swa_full), "a draft of %d rows, other = %d: warned = %d",
+                  (int) n_rows, other, warned_window());
         }
+    }
+
+    // an ordinary long chunk is not held, and there is nothing to say about it while no window is missing
+    {
+        llama_context_ptr ctx = make_context(model, cp);
+        llama_memory_t    mem = llama_get_memory(ctx.get());
+
+        decode_at_once(ctx.get(), chain_entries(0, filler, 0));
 
         warnings.clear();
-        llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 101, -1);
-        CHECK(warned_window() == (other && !swa_full), "a draft of %d rows, other = %d: warned = %d",
-              (int) draft.size(), other, warned_window());
+        llama_memory_seq_rm(mem, 0, 300, -1);  // past the end
+        llama_memory_seq_rm(mem, 0, 297, -1);  // the window before is all there
+        CHECK(!warned_window(), "the end of a long chunk, a warning: %s", warnings.c_str());
+
+        // no row is left to remove
+        llama_memory_seq_rm(mem, 0, -1, -1);
+        llama_memory_seq_rm(mem, 0, 50, -1);
+        llama_memory_seq_rm(mem, -1, 50, -1);
+        CHECK(!warned_window(), "rows removed from an empty sequence, a warning: %s", warnings.c_str());
     }
+}
+
+// Separate streams: a copy to another stream takes the record of what can be taken back with it
+static void test_rollback_streams(llama_model * model, bool fa) {
+    llama_context_params cp = context_params(fa, 2, false);
+    cp.n_batch              = 512;
+
+    std::mt19937 rng(19);
+
+    const std::vector<llama_token> history = random_tokens(rng, 100);
+    const std::vector<llama_token> draft   = random_tokens(rng, 65);
+    const std::vector<llama_token> chunk   = random_tokens(rng, 300);  // more than a stream of the cache holds
+    const llama_token              next    = random_token(rng);
+
+    std::vector<llama_token> accepted = history;
+    accepted.push_back(draft[0]);
+    accepted.push_back(next);
+
+    check_rollback(
+        model, cp, "rollback of a copy in another stream",
+        [&](llama_context * ctx, bool other) {
+            llama_memory_t mem = llama_get_memory(ctx);
+
+            decode_chain(ctx, 0, history, 0, 0);
+            decode_at_once(ctx, chain_entries(0, draft, 100));
+            llama_memory_seq_cp(mem, 0, 1, -1, -1);
+
+            if (other) {
+                decode_chain(ctx, 0, chunk, 165, 0);  // the source goes on
+            }
+
+            llama_memory_seq_rm(mem, 1, 101, -1);
+
+            return one_more(ctx, 1, next, 101);
+        },
+        &accepted);
+
+    // a chunk that is not held, copied: the copy says so
+    llama_context_ptr ctx = make_context(model, cp);
+    llama_memory_t    mem = llama_get_memory(ctx.get());
+
+    decode_at_once(ctx.get(), chain_entries(0, chunk, 0));
+    llama_memory_seq_cp(mem, 0, 1, -1, -1);
+
+    warnings.clear();
+    llama_memory_seq_rm(mem, 1, llama_memory_seq_pos_min(mem, 1) + 1, -1);
+    CHECK(warned_window() == !swa_full, "a copy of a long chunk rolled back past its window: warned = %d",
+          warned_window());
+}
+
+// A tree of more rows than can be taken back is held while it is pending, and its commit releases it
+static void test_rollback_tree_commit(llama_model * model, bool fa) {
+    llama_context_params cp = context_params(fa, 3);
+    cp.n_batch              = 512;
+    cp.n_ubatch             = 128;  // a tree is processed in one micro-batch
+
+    std::mt19937 rng(23);
+
+    const std::vector<llama_token> history = random_tokens(rng, 100);
+    const std::vector<llama_token> draft   = random_tokens(rng, 100);
+    const std::vector<llama_token> filler  = random_tokens(rng, 600);  // more than the sliding-window cache holds
+    const llama_token              next    = random_token(rng);
+
+    std::vector<llama_token> accepted = history;
+    accepted.insert(accepted.end(), { draft[0], draft[1], next });
+
+    llama_context_ptr plain = make_context(model, cp);
+    const logits_t    want  = decode_chain(plain.get(), 0, accepted, 0, 1);
+
+    for (const int32_t n_rows : { 20, 100 }) {
+        llama_context_ptr ctx = make_context(model, cp);
+        llama_memory_t    mem = llama_get_memory(ctx.get());
+
+        decode_chain(ctx.get(), 0, history, 0, 0);
+
+        // the root at position 100, a path of three below it, and more children of the root
+        std::vector<entry> rows = {
+            { 0, draft[0], 100, -1 },
+        };
+        for (int32_t i = 1; i < n_rows; ++i) {
+            rows.push_back({ 0, draft[i], i <= 3 ? 100 + i : 101, i <= 3 ? i - 1 : 0 });
+        }
+        decode_at_once(ctx.get(), rows);
+        CHECK(llama_memory_seq_commit_path(ctx.get(), 0, 104, 3), "cannot commit a tree of %d rows", n_rows);
+
+        decode_chain(ctx.get(), 1, filler, 0, 0);
+
+        warnings.clear();
+        llama_memory_seq_rm(mem, 0, 102, -1);
+
+        if (n_rows <= 65) {
+            CHECK(!warned_window(), "a committed tree of %d rows, a warning: %s", n_rows, warnings.c_str());
+            const std::vector<float> got = one_more(ctx.get(), 0, next, 102);
+            if (want.size() == 1) {
+                check_logits(got, want[0], "rollback in a committed tree", n_rows);
+            }
+        } else {
+            CHECK(warned_window() == !swa_full, "a committed tree of %d rows: warned = %d", n_rows, warned_window());
+        }
+    }
+}
+
+// Micro-batches shorter than the longest draft that is kept: the cache of one sequence still has room for the draft.
+// The model's window is wide enough for the padding to 256 cells not to make that room by itself
+static void test_rollback_small_ubatch(llama_model * model, bool fa) {
+    llama_context_params cp = context_params(fa);
+    cp.n_batch              = 512;
+    cp.n_ubatch             = 8;
+
+    std::mt19937 rng(29);
+
+    const std::vector<llama_token> history = random_tokens(rng, 300);
+    const std::vector<llama_token> draft   = random_tokens(rng, 65);
+    const llama_token              next    = random_token(rng);
+
+    std::vector<llama_token> accepted = history;
+    accepted.push_back(draft[0]);
+    accepted.push_back(next);
+
+    check_rollback(
+        model, cp, "rollback with micro-batches of 8",
+        [&](llama_context * ctx, bool /*other*/) {
+            decode_chain(ctx, 0, history, 0, 0);
+            decode_at_once(ctx, chain_entries(0, draft, 300));
+            llama_memory_seq_rm(llama_get_memory(ctx), 0, 301, -1);
+
+            return one_more(ctx, 0, next, 301);
+        },
+        &accepted);
 }
 
 // every sequence holds the longest draft that is kept, then a full micro-batch is decoded
@@ -1165,10 +1316,10 @@ static void test_refusals(llama_model * model) {
     }
 }
 
-static llama_model_ptr make_model(llm_arch arch) {
+static llama_model_ptr make_model(llm_arch arch, uint32_t n_window = N_WINDOW) {
     gguf_context_ptr gguf = get_gguf_ctx(arch, moe_mandatory(arch));
     if (arch == LLM_ARCH_MUSE_GLIMMER) {
-        gguf_set_val_u32(gguf.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_SLIDING_WINDOW).c_str(), N_WINDOW);
+        gguf_set_val_u32(gguf.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_SLIDING_WINDOW).c_str(), n_window);
     }
 
     llama_model_params mp = llama_model_default_params();
@@ -1242,14 +1393,15 @@ int main(int argc, char ** argv) {
 
     {
         llama_model_ptr model = make_model(LLM_ARCH_MUSE_GLIMMER);
+        llama_model_ptr wide  = make_model(LLM_ARCH_MUSE_GLIMMER, 240);
 
-        const auto run = [&](const char * name, void (*test)(llama_model *, bool)) {
+        const auto run = [&](const char * name, void (*test)(llama_model *, bool), llama_model * other = nullptr) {
             for (const bool full : { false, true }) {
                 for (const bool fa : { false, true }) {
                     const int before = n_fail;
                     swa_full = full;
                     diff_max = 0.0f;
-                    test(model.get(), fa);
+                    test(other ? other : model.get(), fa);
                     printf("%-14s swa_full=%d fa=%d %s, max diff %g\n",
                             name, full, fa, n_fail == before ? "ok" : "FAIL", diff_max);
                     fflush(stdout);
@@ -1271,6 +1423,9 @@ int main(int argc, char ** argv) {
         run("shifted_tree",  test_shifted_tree);
         run("rollback", test_rollback);
         run("rollback_room", test_rollback_room);
+        run("rollback_streams", test_rollback_streams);
+        run("rollback_commit", test_rollback_tree_commit);
+        run("rollback_ubatch", test_rollback_small_ubatch, wide.get());
 
         const int before = n_fail;
         test_refusals(model.get());

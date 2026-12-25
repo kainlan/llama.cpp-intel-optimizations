@@ -462,7 +462,17 @@ inline size_t kv_layer_cells(uint8_t  kind,
             n_stream    = seqs;
             window_seqs = 1;
         }
-        const uint32_t swa_cells_per_stream = pad256(std::min(n_ctx_seq, n_swa * window_seqs + n_ubatch));
+        // llama_kv_cache_iswa_size_swa() (src/llama-kv-cache-iswa.h), which ggml cannot include:
+        // test-kv-size-mirror compares the two. Sequences that share a stream each hold, with their window, the rows
+        // of their last decode that can be taken back; a stream with one sequence only needs room for one decode of
+        // that many rows. KV_DRAFT_ROWS_MAX is llama's LLAMA_KV_N_DRAFT_MAX.
+        constexpr uint32_t KV_DRAFT_ROWS_MAX = 64;
+
+        const bool     shared = kv_unified && seqs > 1;
+        const uint32_t n_live = shared ? (n_swa + KV_DRAFT_ROWS_MAX) * window_seqs : n_swa;
+        const uint32_t n_room = shared ? n_ubatch : std::max(n_ubatch, KV_DRAFT_ROWS_MAX);
+
+        const uint32_t swa_cells_per_stream = pad256(std::min(n_ctx_seq, n_live + n_room));
         const uint32_t swa_cells            = swa_cells_per_stream * n_stream;
         return static_cast<size_t>(swa_cells);
     }

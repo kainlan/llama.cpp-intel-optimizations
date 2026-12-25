@@ -5188,7 +5188,7 @@ static long onednn_graph_zone_mb_override() {
 // -- as of llama.cpp-3aos, that is no longer true of the KV budget itself:
 // placement_kv_info::kv_bytes_per_swa_layer()/kv_bytes_for_layer() (below,
 // and unified-cache.hpp) now scale their SWA cell count by
-// planner_n_seq_max (n_swa * n_seq_max + n_ubatch, matching
+// planner_n_seq_max (kv_layer_cells(), kv-runtime-demotion.hpp, matching
 // llama_kv_cache_iswa exactly), because a stock `llama-server --parallel >
 // 1` under-sized every SWA layer's KV zone against that formula's old
 // n_seq_max=1 assumption -- a real, hit bug, not a theoretical one. THIS

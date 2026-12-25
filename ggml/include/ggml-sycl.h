@@ -1629,8 +1629,8 @@ GGML_BACKEND_API enum ggml_sycl_lifecycle_result ggml_backend_sycl_activate_mode
 // layer's KV cache actually holds: with kv_unified==false (llama-completion/
 // llama-bench's default, and llama-server unless overridden) the cache is
 // split into n_seq_max independent streams of n_ctx/n_seq_max cells each,
-// and EACH stream's SWA window is capped independently (n_swa + n_ubatch,
-// not n_swa * n_seq_max + n_ubatch); with kv_unified==true there is one
+// and EACH stream's SWA window is capped independently (one window and one
+// micro-batch, not n_seq_max windows); with kv_unified==true there is one
 // stream shared by all n_seq_max sequences, and ITS window scales with
 // n_seq_max. See kv_layer_bytes_for_kind() (unified-cache.hpp) for the full
 // derivation against src/llama-context.cpp/llama-kv-cache-iswa.cpp.
