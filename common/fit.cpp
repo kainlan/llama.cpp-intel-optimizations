@@ -312,8 +312,9 @@ std::vector<size_t> common_measure_model_memory(const std::vector<std::string> &
         devs.push_back(llama_model_get_device(model.get(), i));
     }
 
-    // A weight that the backend's planner will keep on the host although its layer is on the device, such as a table
-    // that is only gathered from, counts for the device here: more than the card gets, which is the safe side.
+    // A weight that the backend's planner will keep on the host although its layer is on the device counts for the
+    // device here: more than the card gets, which is the safe side. A draft's own token table counts for the host: it is
+    // an input-layer tensor, which the load keeps on the CPU, so under no_host it binds a CPU buffer.
     std::vector<size_t>      bytes(devs.size() + 1, 0);
     std::vector<size_t>      of_context(devs.size() + 1, 0);
     const ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);

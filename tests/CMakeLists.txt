@@ -4732,6 +4732,17 @@ llama_build_and_test(test-llama-draft-memory.cpp LABEL "model host tensor-placem
 if (GGML_SYCL)
     set_tests_properties(test-llama-draft-memory PROPERTIES
         ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}")
+
+    # The same rule on the buffer types a real SYCL device binds. A no_alloc load names them and allocates no weight, but
+    # it opens a card, so it carries `model`, which the ctest sweep excludes, and is run by hand, pinned to the B70. It
+    # exits 77 with no SYCL device.
+    llama_test(test-llama-draft-memory NAME test-llama-draft-memory-sycl LABEL model ARGS --sycl)
+    set_tests_properties(test-llama-draft-memory-sycl PROPERTIES
+        LABELS "model;sycl;tensor-placement;gpu-serial"
+        RUN_SERIAL TRUE
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}")
 endif()
 
 if (APPLE)

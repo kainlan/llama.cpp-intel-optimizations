@@ -521,6 +521,13 @@ static decltype(&ggml_backend_sycl_planned_hold_spill_fits) llama_context_sycl_h
         llama_context_sycl_proc_addr(dev, "ggml_backend_sycl_planned_hold_spill_fits"));
 }
 
+// llama.cpp-wr5u: the per-rung question about the draft model's room (see ggml_backend_sycl_planned_draft_room_fits in
+// ggml-sycl.h). A SYCL DSO that predates it exports nothing and the trial does not ask.
+static decltype(&ggml_backend_sycl_planned_draft_room_fits) llama_context_sycl_draft_room_proc(ggml_backend_dev_t dev) {
+    return reinterpret_cast<decltype(&ggml_backend_sycl_planned_draft_room_fits)>(
+        llama_context_sycl_proc_addr(dev, "ggml_backend_sycl_planned_draft_room_fits"));
+}
+
 // llama.cpp-mmi1: the by-name text for a refused scheduler compute buffer (see ggml_backend_sycl_compute_refusal_advice
 // in ggml-sycl.h). A SYCL DSO that predates it exports nothing and the refusal carries no extra text.
 static decltype(&ggml_backend_sycl_compute_refusal_advice) llama_context_sycl_compute_refusal_proc(
@@ -2671,11 +2678,13 @@ void llama_context::sycl_auto_ubatch_prepare(ggml_type type_k, ggml_type type_v)
     auto probe_fn      = &ggml_backend_sycl_probe_runtime_context_for_model;
     auto fallback_fn   = &ggml_backend_sycl_compute_buffer_host_fallbacks;
     auto hold_spill_fn = &ggml_backend_sycl_planned_hold_spill_fits;
+    auto draft_room_fn = &ggml_backend_sycl_planned_draft_room_fits;
 #    else
     ggml_backend_dev_t first_dev   = ggml_backend_get_device(sycl_backends.front().backend);
     auto               probe_fn    = llama_context_sycl_probe_proc(first_dev);
     auto               fallback_fn = llama_context_sycl_fallbacks_proc(first_dev);
     auto               hold_spill_fn = llama_context_sycl_hold_spill_proc(first_dev);
+    auto               draft_room_fn = llama_context_sycl_draft_room_proc(first_dev);
     if (!probe_fn || !fallback_fn) {
         // A SYCL DSO too old to export the trial's own entry points --
         // ggml_backend_sycl_auto_ubatch_enabled() should already have kept
@@ -2866,6 +2875,7 @@ void llama_context::sycl_auto_ubatch_prepare(ggml_type type_k, ggml_type type_v)
     prep->probe_fn             = probe_fn;
     prep->fallback_fn          = fallback_fn;
     prep->hold_spill_fn        = hold_spill_fn;
+    prep->draft_room_fn        = draft_room_fn;
     prep->cache_enabled_fn     = cache_enabled_fn;
     prep->cache_store_fn       = cache_store_fn;
     prep->have_cache_accessors = have_cache_accessors;
@@ -2936,7 +2946,7 @@ void llama_context::sycl_auto_ubatch_prepare(ggml_type type_k, ggml_type type_v)
 // A lowered context whose prep is empty (this function then reserves once at
 // its rung, unannounced) is announced by the constructor instead. The fourth
 // (the pre-existing one) is
-// `[SYCL-PLAN] auto n_ubatch=...`, with one of these ten stop reasons:
+// `[SYCL-PLAN] auto n_ubatch=...`, with one of these eleven stop reasons:
 // "ladder exhausted" (no candidate lost -- either the cap stopped the ladder or
 // all four rungs were accepted), "MoE GPU routing ceiling" (the MoE cap bound,
 // whether it narrowed a larger batch/ctx cap or merely matched it),
@@ -2947,6 +2957,8 @@ void llama_context::sycl_auto_ubatch_prepare(ggml_type type_k, ggml_type type_v)
 // compute buffers were kept out of the RUNTIME zone by the planned dense
 // scratch's hold, spilled, and left a card under the driver headroom; checked
 // after sched_reserve() returns, because only then do the buffers exist),
+// "the draft model's room" (a rung above the default whose compute buffers,
+// spilled into the KV zone, took the room kept for a draft model),
 // "compute buffers did not fit" (the in-loop
 // candidate's own sched_reserve() threw -- e.g. its host-pinned retry inside
 // graph_reserve() also failed -- caught like the candidate publish;
@@ -2975,6 +2987,7 @@ void llama_context::sycl_select_auto_ubatch() {
     auto         probe_fn      = prep.probe_fn;
     auto         fallback_fn   = prep.fallback_fn;
     auto         hold_spill_fn = prep.hold_spill_fn;
+    auto         draft_room_fn = prep.draft_room_fn;
 
     const auto &   ladder    = llama_auto_ubatch_ladder;
     const uint32_t cap       = prep.cap;
@@ -3224,6 +3237,19 @@ void llama_context::sycl_select_auto_ubatch() {
                 sched_matches_last_good   = false;
                 rung_fit_refused          = true;
                 return "hold spill left no headroom";
+            }
+        }
+        // llama.cpp-wr5u: a compute buffer the RUNTIME zone cannot hold spills into the KV zone, where the room kept for
+        // a draft model is. A rung above the default loses when that room is gone, so the ladder lands lower; the
+        // default rung is never asked, so this costs no context. No fit refusal: the rung would fit without a draft.
+        if (draft_room_fn && c > fallback_ubatch) {
+            for (auto & sb : sycl_backends) {
+                if (!draft_room_fn(sb.backend)) {
+                    sycl_host_hooks.host_scratch_trial(sycl_dev0, GGML_SYCL_HOST_SCRATCH_TRIAL_RETURN, c);
+                    cparams.pipeline_parallel = pipeline_parallel_before_reserve;
+                    sched_matches_last_good   = false;
+                    return "the draft model's room";
+                }
             }
         }
         // The candidate won: its plans are committed, the host compute size it allocated is re-notified, and its

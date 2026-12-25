@@ -28,7 +28,11 @@ pins the wiring that test cannot see:
   K1  the target's KV comes before the draft: the "-c" hints and a publish's KV fits read the live capacity with the
       kept room in it, a probe's fit without it, and a publish records what the KV took before the ring is admitted;
   K2  the draft's room costs no context at the prompt ring either: the admission gets the capacity with nothing kept and
-      the kept room beside it, only a publish may use the room, and what a reserved ring took of it is recorded;
+      the kept room beside it, only a publish may use the room, and what a reserved ring took of it is recorded,
+      with an arena only;
+  L1  a compute buffer that spills into the KV zone takes no draft's room in silence: after its hold-spill check, the
+      auto -ub trial loses a rung above the default, and only such a rung, when the backend says the zone no longer
+      holds that room;
   S1  the preload does not fill the kept room with a dense WOQ copy;
   E1  the example that loads its draft through common_init_from_params gives that load no draft of its own.
 
@@ -46,7 +50,8 @@ BACKEND = "ggml/src/ggml-sycl/ggml-sycl.cpp"
 CACHE = "ggml/src/ggml-sycl/unified-cache.cpp"
 EXAMPLE = "examples/speculative/speculative.cpp"
 FIT = "common/fit.cpp"
-FILES = (COMMON, BACKEND, CACHE, EXAMPLE, FIT)
+CONTEXT = "src/llama-context.cpp"
+FILES = (COMMON, BACKEND, CACHE, EXAMPLE, FIT, CONTEXT)
 
 SINGLE_PLANNER = "placement_plan compute_placement_plan(const std::vector<placement_tensor_info> & tensor_inventory,"
 MULTI_PLANNER = ("placement_plan compute_multi_device_plan(const std::vector<device_budget> & device_budgets, "
@@ -325,10 +330,33 @@ def check_k2(tree: dict) -> list:
                     "if (arena && !admission.admit) {",
                     "reserve_pp_moe_onednn_scratch(weight_slot_bytes, new_activation_slot_bytes, "
                     "new_output_slot_bytes, ring_depth)) {",
-                    "if (draft_left_bytes && kv_zone && decided.draft_kept_bytes < kv_zone->draft_kept_bytes) { "
+                    "if (arena && draft_left_bytes && kv_zone && "
+                    "decided.draft_kept_bytes < kv_zone->draft_kept_bytes) { "
                     "*draft_left_bytes = decided.draft_kept_bytes; }"):
         problems.append("the ring's answer is not the try that decided, or the room it took is not handed back after "
                         "the reserve")
+    return problems
+
+
+def check_l1(tree: dict) -> list:
+    problems = []
+    trial = body_of(tree[CONTEXT], "auto try_candidate = [&](uint32_t c) -> const char *")
+    if not in_order(trial, "!hold_spill_fn(sb.backend, c, &rung_largest_ub)",
+                    "if (draft_room_fn && c > fallback_ubatch) { for (auto & sb : sycl_backends) { "
+                    "if (!draft_room_fn(sb.backend)) {",
+                    "sycl_host_hooks.host_scratch_trial(sycl_dev0, GGML_SYCL_HOST_SCRATCH_TRIAL_RETURN, c);",
+                    "cparams.pipeline_parallel = pipeline_parallel_before_reserve;",
+                    "sched_matches_last_good = false;", "return \"the draft model's room\";",
+                    "sycl_host_hooks.commit_host_holders(sb.backend);"):
+        problems.append("a rung above the default -ub can win without the draft model's room, or the default rung is "
+                        "asked for it")
+    room = body_of(tree[BACKEND], "bool ggml_backend_sycl_planned_draft_room_fits(ggml_backend_t backend)")
+    if not in_order(room, "const size_t kept = ggml_sycl_draft_room_kept(*plan, device);",
+                    "ggml_sycl::unified_cache_kv_vram_available(device, plan->multi_device);",
+                    "ggml_sycl::kv_zone_holds_draft_room(kept, free_bytes)"):
+        problems.append("the backend does not weigh the KV zone's free bytes against the room the plan keeps")
+    if "return (void *) ggml_backend_sycl_planned_draft_room_fits;" not in flat(tree[BACKEND]):
+        problems.append("the trial's question has no proc address")
     return problems
 
 
@@ -350,7 +378,8 @@ def check_e1(tree: dict) -> list:
 
 
 CLAUSES = {"C1": check_c1, "C2": check_c2, "C3": check_c3, "C4": check_c4, "B1": check_b1, "P1": check_p1, "P2": check_p2,
-           "R1": check_r1, "K1": check_k1, "K2": check_k2, "S1": check_s1, "E1": check_e1}
+           "R1": check_r1, "K1": check_k1, "K2": check_k2, "L1": check_l1, "S1": check_s1,
+           "E1": check_e1}
 
 # (name, clause, file, old, new): `old` must be in the file's text exactly once.
 MUTANTS = [
@@ -437,6 +466,15 @@ MUTANTS = [
      "            *draft_left_bytes = decided.draft_kept_bytes;\n", ""),
     ("ring-take-not-recorded", "K2", BACKEND,
      '    ggml_sycl_draft_room_record(next_plan, ctx->device, "the prompt ring", ring_draft_left);\n', ""),
+    ("ring-takes-room-without-an-arena", "K2", BACKEND,
+     "if (arena && draft_left_bytes && kv_zone", "if (draft_left_bytes && kv_zone"),
+    ("rung-never-asked-for-the-draft-room", "L1", CONTEXT, "if (!draft_room_fn(sb.backend)) {", "if (false) {"),
+    ("default-rung-asked-for-the-draft-room", "L1", CONTEXT,
+     "draft_room_fn && c > fallback_ubatch", "draft_room_fn && c >= fallback_ubatch"),
+    ("draft-room-question-has-no-proc", "L1", BACKEND,
+     "return (void *) ggml_backend_sycl_planned_draft_room_fits;", "return nullptr;"),
+    ("draft-room-weighed-as-nothing", "L1", BACKEND,
+     "ggml_sycl::kv_zone_holds_draft_room(kept, free_bytes)", "ggml_sycl::kv_zone_holds_draft_room(0, free_bytes)"),
     ("ring-ignores-the-kept-room", "R1", BACKEND,
      "plan.multi_device, nullptr,\n                                                       plan.draft_kept_for(device));",
      "plan.multi_device);"),

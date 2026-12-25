@@ -742,6 +742,12 @@ GGML_BACKEND_API bool ggml_backend_sycl_planned_hold_spill_fits(ggml_backend_t b
                                                                 uint32_t       n_ubatch,
                                                                 uint32_t *     largest_ub);
 
+// llama.cpp-wr5u: whether the KV zone of `backend`'s device still holds the room the published plan keeps for a draft
+// model, once the compute buffers of a micro-batch are placed: a buffer the RUNTIME zone cannot hold spills into the KV
+// zone, where that room is. True when no draft is announced, and for a null or foreign backend. The auto-ubatch trial
+// asks it for a rung above the default, after that rung's sched_reserve() returned; a refusal is logged at INFO.
+GGML_BACKEND_API bool ggml_backend_sycl_planned_draft_room_fits(ggml_backend_t backend);
+
 // llama.cpp-mmi1: the by-name text for a context refused because a scheduler compute buffer fit no tier of a SYCL
 // device. Writes it into `out` (NUL-terminated, truncated to `out_size`) and returns its length. It names the buffer,
 // the room each tier had, the largest -ub that fits (the kpjw hold-spill fit's machinery, an estimate) and the

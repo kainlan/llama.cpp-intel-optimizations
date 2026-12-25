@@ -637,6 +637,7 @@ private:
         decltype(&ggml_backend_sycl_probe_runtime_context_for_model) probe_fn      = nullptr;
         decltype(&ggml_backend_sycl_compute_buffer_host_fallbacks)   fallback_fn   = nullptr;
         decltype(&ggml_backend_sycl_planned_hold_spill_fits)         hold_spill_fn = nullptr;
+        decltype(&ggml_backend_sycl_planned_draft_room_fits)         draft_room_fn = nullptr;
 
         // only what the ladder half uses: the lookup and the path are the hoisted block's alone
         decltype(&ggml_backend_sycl_ubatch_cache_enabled)       cache_enabled_fn     = nullptr;
