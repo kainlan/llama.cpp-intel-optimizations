@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -571,9 +572,9 @@ bool zone_q8_0_woq_takes_rows(const zone_q8_0_woq_rows_facts & facts, arm_serves
            arm_serves();
 }
 
-// llama.cpp-612r: the most rows of a product that run on MMVQ_SOA when the Q4_0 weight is stored SOA. MMVQ reads the
-// weight once for each row. The unified arm's ESIMD kernel walks all of K in one thread for each output tile, and a
-// call cost at least 5 ms at 2 to 4 rows (B70, a 30B drafter's weights).
+// llama.cpp-612r: the most rows of a product that run on MMVQ_SOA when the Q4_0 weight is stored SOA. MMVQ takes up to
+// 8 rows in one launch, reading the weight once (llama.cpp-typc). The unified arm's ESIMD kernel walks all of K in one
+// thread for each output tile, and a call cost at least 5 ms at 2 to 4 rows (B70, a 30B drafter's weights).
 constexpr int64_t k_zone_q4_0_mmvq_max_rows = 8;
 
 // The facts of one product that decide whether it runs on MMVQ_SOA ahead of the unified arm.
@@ -591,6 +592,33 @@ struct zone_q4_0_mmvq_rows_facts {
 inline bool zone_q4_0_mmvq_takes_rows(const zone_q4_0_mmvq_rows_facts & facts) {
     return facts.rows > 1 && facts.rows <= facts.max_rows && facts.q4_0_weight && facts.stored_soa && facts.plain_2d &&
            facts.whole_weight && facts.f32_operands && facts.dense_mul_mat;
+}
+
+// The facts about a dense Q4_0 matrix that decide, before there is a tensor, whether it is certain to be stored SOA
+// (ggml_sycl_q4_0_certain_soa fills them in).
+struct zone_q4_0_certain_soa_facts {
+    const char * name             = nullptr;
+    int64_t      row_elements     = 0;      // ne[0]
+    int64_t      tile_elements    = 0;      // a row of a whole number of these tiles, so a COALESCED answer is kept
+    bool         reorder_allowed  = false;
+    bool         override_other   = false;  // a layout override asks for a layout other than SOA
+    bool         output_head      = false;  // the name rule calls it the output weight
+    bool         policy_soa       = false;  // the layout policy's answer for the name rule's usage
+    bool         policy_coalesced = false;
+};
+
+// A row that does not tile is stored SOA whether the load asks for SOA or COALESCED. A row that tiles is certain only
+// where the load asks by the name rule, as the planner does. The loader registers no usage for the LM head
+// (LLM_TENSOR_OUTPUT) or a draft model's fc (LLM_TENSOR_FC; llama-model-loader.cpp, usage_from_tensor), so the rule
+// decides there. Any other name may be registered FFN or attention, which is stored COALESCED, though the rule does not
+// know it (ffn_*_shexp is one).
+inline bool zone_q4_0_certain_soa(const zone_q4_0_certain_soa_facts & facts) {
+    if (!facts.reorder_allowed || facts.override_other || (!facts.policy_soa && !facts.policy_coalesced)) {
+        return false;
+    }
+    const bool tiles        = facts.tile_elements > 0 && facts.row_elements % facts.tile_elements == 0;
+    const bool unregistered = facts.output_head || (facts.name != nullptr && std::strcmp(facts.name, "fc.weight") == 0);
+    return !tiles || (unregistered && facts.policy_soa);
 }
 
 // The four figures the oneDNN PP scratch's verdict on one device is computed from (zone_onednn_pp_scratch_supplies):

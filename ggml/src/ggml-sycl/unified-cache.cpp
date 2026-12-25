@@ -26975,6 +26975,19 @@ bool unified_cache_reserve_onednn_scratch(int device_id, size_t weights_size, si
     return cache->reserve_onednn_scratch(weights_size, activations_size);
 }
 
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+// A device test's stand-in for the planned oneDNN PP pair (ggml_sycl::test_set_chunked_f16_pair): a process that loads
+// no model has none planned.
+static std::atomic<size_t> g_test_chunked_f16_pair_weights{ 0 };
+static std::atomic<size_t> g_test_chunked_f16_pair_activations{ 0 };
+
+void test_set_chunked_f16_pair(size_t weights_bytes, size_t activations_bytes) {
+    // the activations half first: a reader reads the weights half first, so one that sees it sees both
+    g_test_chunked_f16_pair_activations.store(activations_bytes, std::memory_order_release);
+    g_test_chunked_f16_pair_weights.store(weights_bytes, std::memory_order_release);
+}
+#endif
+
 // The most an op's f16 pair may be for the ONEDNN zone to count it as planned, and the planned halves, read once from
 // the cache's admission (unified_cache::onednn_pp_admission): the plan its zone sizing stored when it kept or built the
 // zone (see unified_cache::onednn_zone_plan_ for a zone with none stored) over the zone's capacity, bounded by
@@ -26998,6 +27011,21 @@ bool unified_cache_get_onednn_pp_pair_bound(int      device_id,
     if (!cache || !cache->arena_active()) {
         return false;
     }
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    if (const size_t weights = g_test_chunked_f16_pair_weights.load(std::memory_order_acquire)) {
+        const size_t activations = g_test_chunked_f16_pair_activations.load(std::memory_order_acquire);
+        if (bound) {
+            *bound = weights + activations;
+        }
+        if (planned_weights) {
+            *planned_weights = weights;
+        }
+        if (planned_activations) {
+            *planned_activations = activations;
+        }
+        return true;
+    }
+#endif
     // One read: the bound and the planned halves describe the same stored plan, by the formula the dense scratch plan
     // settles on (unified_cache::onednn_pp_admission).
     const zone_onednn_pp_admission admission = cache->onednn_pp_admission();
@@ -41382,9 +41410,10 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining);
     }
 
-    // llama.cpp-c6g7: a gather-only table (get_rows_only: token_embd, one GET_ROWS per ubatch, one row per token)
-    // costs a few KB copied per token on the host, where a decoder layer there costs its whole compute. It takes the
-    // device only if it fits what the dense layers, their KV and the context's room left.
+    // llama.cpp-c6g7, llama.cpp-76pj: a gather-only table (get_rows_only: an input layer's table, read by GET_ROWS a
+    // row a token, or one of a DFlash-2 selector's two candidate tables, a few rows a drafted token) costs a few rows
+    // copied on the host, where a decoder layer there costs its whole compute. It takes the device only if it fits
+    // what the dense layers, their KV and the context's room left; the selector tables are meant to be among them.
     for (size_t idx : gather_only_indices) {
         place_standalone(idx);
         const placement_entry & entry = plan.entries[idx];

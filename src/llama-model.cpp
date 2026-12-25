@@ -736,7 +736,8 @@ static void llama_model_sycl_add_tensor_info(std::vector<ggml_sycl_tensor_info> 
 // file does not carry is created as TENSOR_DUPLICATED token_embd and treated as LLM_TENSOR_OUTPUT
 // (llama_model_loader::create_tensor). The file's tensor set (weights_map) is the loader's fact for "the file carries
 // the head", and it is known before any tensor is created, so the early plan sees it too. A false answer is the safe
-// direction: it only keeps the tensor in the plan.
+// direction: it only keeps the tensor in the plan. A marked table is also placed after the layers, so a short load
+// puts it on the host before a layer; for the selector tables that is wanted, as for the embedding tables.
 static void llama_model_sycl_mark_get_rows_only(std::vector<ggml_sycl_tensor_info> & tensors,
                                                 const llama_model_loader &           ml) {
     const LLM_TN tn(ml.get_arch());
@@ -3205,6 +3206,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     ml.done_getting_tensors();
+    gather_tables = ml.gather_tables;
 
     if (per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
         LLAMA_LOG_INFO("%s: enabling prefetch for '%s'\n", __func__, per_layer_tok_embd->name);

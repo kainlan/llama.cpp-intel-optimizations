@@ -82219,22 +82219,25 @@ static bool ggml_sycl_q8_0_onednn_soa_serves(const ggml_tensor * dst) {
 }
 
 // Non-static and declared in common.hpp because the planner cannot see this TU's env gates. Whether a dense Q4_0 weight
-// is certain to be stored SOA, asked before there is a tensor to ask ggml_sycl_dense_stored_layout about. The loader
-// takes the weight's usage from the names libllama registered, which the plan does not have, and a usage that answers
-// COALESCED keeps that layout where the row tiles. So only a row that does not tile is certain: COALESCED is then
-// stored SOA too. An override other than SOA leaves nothing certain. A false answer is the safe one: the weight's f16
-// copy stays in the plan.
+// is certain to be stored SOA, asked before there is a tensor to ask ggml_sycl_dense_stored_layout about. The facts of
+// the name and row are filled in here and zone_q4_0_certain_soa (zone-sizing.hpp) decides. A false answer is the safe
+// one: the weight's f16 copy stays in the plan.
 bool ggml_sycl_q4_0_certain_soa(const char * name, int64_t ne0) {
-    if (!ggml_sycl_reorder_allowed_for_type(GGML_TYPE_Q4_0)) {
-        return false;
-    }
-    layout_mode override_layout = GGML_LAYOUT_AOS;
-    if (ggml_sycl_layout_override_active(override_layout) && override_layout != GGML_LAYOUT_SOA) {
-        return false;
-    }
-    const layout_mode layout = layout_policy::get_with_override(GGML_TYPE_Q4_0, infer_tensor_usage(name), -1);
-    const bool        tiles  = ne0 % QK4_0 == 0 && (ne0 / QK4_0) % MMVQ_COALESCED_TILE_BLOCKS == 0;
-    return !tiles && (layout == GGML_LAYOUT_SOA || layout == GGML_LAYOUT_COALESCED);
+    const tensor_usage usage           = infer_tensor_usage(name);
+    layout_mode        override_layout = GGML_LAYOUT_AOS;
+    const bool         overridden      = ggml_sycl_layout_override_active(override_layout);
+    const layout_mode  policy          = layout_policy::get_with_override(GGML_TYPE_Q4_0, usage, -1);
+
+    ggml_sycl::zone_q4_0_certain_soa_facts facts;
+    facts.name             = name;
+    facts.row_elements     = ne0;
+    facts.tile_elements    = int64_t{ QK4_0 } * MMVQ_COALESCED_TILE_BLOCKS;
+    facts.reorder_allowed  = ggml_sycl_reorder_allowed_for_type(GGML_TYPE_Q4_0);
+    facts.override_other   = overridden && override_layout != GGML_LAYOUT_SOA;
+    facts.output_head      = usage == tensor_usage::OUTPUT_WEIGHT;
+    facts.policy_soa       = policy == GGML_LAYOUT_SOA;
+    facts.policy_coalesced = policy == GGML_LAYOUT_COALESCED;
+    return ggml_sycl::zone_q4_0_certain_soa(facts);
 }
 
 // Non-static and declared in common.hpp because the planner cannot see this TU's env gates.
@@ -82390,18 +82393,10 @@ static bool ggml_sycl_q4_0_mmvq_takes_rows(const ggml_tensor * src0,
 
 #if GGML_SYCL_DEQUANT_F16_ARM
 #    if defined(GGML_SYCL_PRIVATE_TESTING)
-// A device test's stand-in for the planned oneDNN PP pair (ggml_sycl::test_set_chunked_f16_pair).
-static std::atomic<size_t> g_test_chunked_f16_pair_weights{ 0 };
-static std::atomic<size_t> g_test_chunked_f16_pair_activations{ 0 };
 // The chunk a device test makes the route decline at (ggml_sycl::test_set_chunked_f16_decline_at_chunk); -1: none.
 static std::atomic<int64_t> g_test_chunked_f16_decline_at_chunk{ -1 };
 
 namespace ggml_sycl {
-void test_set_chunked_f16_pair(size_t weights_bytes, size_t activations_bytes) {
-    g_test_chunked_f16_pair_weights.store(weights_bytes, std::memory_order_release);
-    g_test_chunked_f16_pair_activations.store(activations_bytes, std::memory_order_release);
-}
-
 void test_set_chunked_f16_decline_at_chunk(int64_t chunk) {
     g_test_chunked_f16_decline_at_chunk.store(chunk, std::memory_order_release);
 }
@@ -82422,12 +82417,6 @@ static ggml_sycl::zone_onednn_pp_chunks ggml_sycl_q4_0_chunked_f16_weight(const 
     ggml_sycl::zone_onednn_pp_admission admission;
     admission.arena_active = ggml_sycl::unified_cache_get_onednn_pp_pair_bound(
         device, &admission.pair_bound_bytes, &admission.planned_weights_bytes, &admission.planned_activations_bytes);
-#    if defined(GGML_SYCL_PRIVATE_TESTING)
-    if (const size_t weights = g_test_chunked_f16_pair_weights.load(std::memory_order_acquire)) {
-        const size_t activations = g_test_chunked_f16_pair_activations.load(std::memory_order_acquire);
-        admission                = { true, weights + activations, weights, activations };
-    }
-#    endif
     const ggml_sycl::zone_onednn_pp_chunks plan =
         ggml_sycl::zone_onednn_pp_chunk_plan(admission, src0->ne[1], src0->ne[0]);
     // A weight that fits the pair stops here, before any question with a trace of its own.

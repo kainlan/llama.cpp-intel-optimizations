@@ -2138,11 +2138,18 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     ggml_context * ctx = ctx_for_buft(buft);
 
+    // llama.cpp-lx7v: the kind resolved above, not the name, says whether this is a gathered table: a tied or reused
+    // weight takes the kind of its use, and one file name is different kinds under different architectures
+    const bool gathered = llm_tensor_info_for(selected_tn_tensor).op == GGML_OP_GET_ROWS;
+
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
     if (flags & TENSOR_DUPLICATED) {
         ggml_tensor * t = ggml_get_tensor(ctx, tn.str().c_str());
         if (t) {
             register_sycl_tensor_metadata(t);
+            if (gathered) {
+                gather_tables.push_back(t);
+            }
             return t;
         }
     }
@@ -2159,6 +2166,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     register_sycl_tensor_metadata(tensor);
+    if (gathered) {
+        gather_tables.push_back(tensor);
+    }
     return tensor;
 }
 
