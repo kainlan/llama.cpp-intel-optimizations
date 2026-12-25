@@ -15,6 +15,84 @@ static void print_usage(int, char ** argv) {
     LOG("\n");
 }
 
+// The cost of one decode pass by its width, with the logits of every row asked for: one prompt, then rounds of one pass
+// of each width in turn, the added rows removed from the memory after each pass. The first two rounds are not counted:
+// the first pass of a graph runs direct and the second records it (SYCL graph replay).
+static bool run_pass_widths(llama_context * ctx, const std::vector<int> & widths, int n_prompt) {
+    const int n_skip    = 2;
+    const int n_counted = 10;
+
+    const int n_vocab   = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    const int width_max = *std::max_element(widths.begin(), widths.end());
+    const int width_min = *std::min_element(widths.begin(), widths.end());
+
+    // a pass wider than a micro-batch would be two passes
+    if (width_min < 1 || n_prompt < 1 || width_max > (int) llama_n_ubatch(ctx) ||
+        n_prompt + width_max > (int) llama_n_ctx_seq(ctx)) {
+        LOG_ERR("%s: need 1 <= width <= n_ubatch (%u) and prompt %d + widest pass %d <= n_ctx (%u)\n", __func__,
+                llama_n_ubatch(ctx), n_prompt, width_max, llama_n_ctx_seq(ctx));
+        return false;
+    }
+
+    auto * mem = llama_get_memory(ctx);
+    llama_memory_clear(mem, false);
+
+    common_batch batch(ctx);
+
+    for (int i = 0; i < n_prompt; ++i) {
+        batch.add(std::rand() % n_vocab, i, 0, i == n_prompt - 1);
+    }
+    for (int i = 0; i < batch.size(); i += llama_n_batch(ctx)) {
+        const int n = std::min<int>(llama_n_batch(ctx), batch.size() - i);
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(i, n)) != 0) {
+            LOG_ERR("%s: failed to decode the prompt\n", __func__);
+            return false;
+        }
+    }
+    llama_synchronize(ctx);
+
+    std::vector<std::vector<double>> t_ms(widths.size());
+
+    for (int round = 0; round < n_skip + n_counted; ++round) {
+        for (size_t w = 0; w < widths.size(); ++w) {
+            batch.clear();
+            for (int i = 0; i < widths[w]; ++i) {
+                batch.add(std::rand() % n_vocab, n_prompt + i, 0, true);
+            }
+
+            const int64_t t_start = ggml_time_us();
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                LOG_ERR("%s: failed to decode a pass of %d rows\n", __func__, widths[w]);
+                return false;
+            }
+            llama_synchronize(ctx);
+            const int64_t t_end = ggml_time_us();
+
+            if (round >= n_skip) {
+                t_ms[w].push_back((t_end - t_start) / 1000.0);
+            }
+
+            if (!llama_memory_seq_rm(mem, 0, n_prompt, -1)) {
+                LOG_ERR("%s: this memory cannot remove the rows of a pass\n", __func__);
+                return false;
+            }
+        }
+    }
+
+    LOG("\n%s: prompt of %d tokens, n_ubatch = %u, %d counted passes of each width in turn, after %d that are not\n\n",
+        __func__, n_prompt, llama_n_ubatch(ctx), n_counted, n_skip);
+    LOG("|%6s | %9s | %9s | %9s |\n", "rows", "median ms", "min ms", "max ms");
+    LOG("|%6s-|-%9s-|-%9s-|-%9s-|\n", "------", "---------", "---------", "---------");
+    for (size_t w = 0; w < widths.size(); ++w) {
+        std::vector<double> & t = t_ms[w];
+        std::sort(t.begin(), t.end());
+        const double median = (t[(t.size() - 1) / 2] + t[t.size() / 2]) / 2.0;
+        LOG("|%6d | %9.2f | %9.2f | %9.2f |\n", widths[w], median, t.front(), t.back());
+    }
+
+    return true;
+}
+
 // satisfies -Wmissing-declarations
 int llama_batched_bench(int argc, char ** argv);
 
@@ -56,6 +134,12 @@ int llama_batched_bench(int argc, char ** argv) {
 
     // ensure enough sequences are available
     ctx_params.n_seq_max = n_pl.empty() ? 1 : *std::max_element(n_pl.begin(), n_pl.end());
+
+    // room for the logits of the widest pass, not of a whole batch: what a drafting loop reserves, and what leaves the
+    // weights their place on the card
+    if (!params.n_pw.empty()) {
+        ctx_params.n_outputs_max = std::max(1, *std::max_element(params.n_pw.begin(), params.n_pw.end()));
+    }
 
     llama_context * ctx = llama_init_from_model(model, ctx_params);
 
@@ -109,6 +193,16 @@ int llama_batched_bench(int argc, char ** argv) {
             llama_model_free(model);
             return 1;
         }
+    }
+
+    if (!params.n_pw.empty()) {
+        const bool ok = run_pass_widths(ctx, params.n_pw, n_pp.empty() ? 512 : n_pp[0]);
+
+        llama_free(ctx);
+        llama_model_free(model);
+        llama_backend_free();
+
+        return ok ? 0 : 1;
     }
 
     if (!params.batched_bench_output_jsonl) {

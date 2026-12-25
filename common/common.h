@@ -778,6 +778,7 @@ struct common_params {
     std::vector<int32_t> n_pp;
     std::vector<int32_t> n_tg;
     std::vector<int32_t> n_pl;
+    std::vector<int32_t> n_pw;  // rows per decode pass: not empty selects the pass width sweep
 
     // retrieval params
     std::vector<std::string> context_files; // context files to embed

@@ -22,6 +22,17 @@ There are 2 modes of operation:
 ./llama-batched-bench -m ./models/llama-7b/ggml-model-q8_0.gguf -c 2048 -b 512 -ub 512 -ngl 999 -npp 128,256,512 -ntg 128,256 -npl 1,2,4,8,16,32
 ```
 
+### Cost of a pass by its width
+
+`-npw` times single decode passes of each given row count with the logits of all rows asked for, after one prompt of
+`-npp` tokens (default 512), in one model load. It takes the widths in turn, removes each pass from the memory again,
+leaves out the first two passes of each width (with SYCL graph replay the first runs direct and the second records) and
+prints the median, minimum and maximum of the next ten. `-ub` must be at least the widest pass.
+
+```bash
+./llama-batched-bench -m model.gguf -c 4096 -b 512 -ub 512 -npw 1,2,4,8,12,16,24,32,48,64,96
+```
+
 ## Sample results
 
 - `PP` - prompt tokens per batch
