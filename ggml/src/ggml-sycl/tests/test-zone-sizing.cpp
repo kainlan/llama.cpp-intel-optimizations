@@ -5593,6 +5593,71 @@ int main() {
               "a buffer that already holds max(plan, demand) is not grown");
     }
 
+    // ---- Case 55: which products of few rows leave MMVQ for the WoQ int8 arm (llama.cpp-jn7l) ----------------------
+    // MMVQ reads every weight once per row of the product and the arm reads each once, so 2 rows and up go to the arm
+    // whenever it serves the product. One row stays with the decode kernels and never asks: asking builds a primitive.
+    {
+        using ggml_sycl::zone_q8_0_woq_rows_facts;
+        using ggml_sycl::zone_q8_0_woq_takes_rows;
+        int        asked  = 0;
+        const auto serves = [&asked] {
+            ++asked;
+            return true;
+        };
+        const auto declines = [&asked] {
+            ++asked;
+            return false;
+        };
+
+        zone_q8_0_woq_rows_facts op;
+        op.q8_0_weight       = true;
+        op.contiguous_weight = true;
+        op.whole_weight      = true;
+        op.f32_activations   = true;
+        op.default_precision = true;
+        op.dense_mul_mat     = true;
+
+        op.rows = 1;
+        CHECK(!zone_q8_0_woq_takes_rows(op, serves), "1 row, served: stays with the decode kernels");
+        CHECK(!zone_q8_0_woq_takes_rows(op, declines), "1 row, not served: stays with the decode kernels");
+        CHECK(asked == 0, "1 row never asks the arm");
+        op.rows = 2;
+        CHECK(zone_q8_0_woq_takes_rows(op, serves), "2 rows, served: the arm");
+        CHECK(!zone_q8_0_woq_takes_rows(op, declines), "2 rows, not served: MMVQ");
+        op.rows = 8;
+        CHECK(zone_q8_0_woq_takes_rows(op, serves), "8 rows, served: the arm");
+        CHECK(!zone_q8_0_woq_takes_rows(op, declines), "8 rows, not served: MMVQ");
+        op.rows = 9;
+        CHECK(zone_q8_0_woq_takes_rows(op, serves), "9 rows, served: the arm");
+        CHECK(!zone_q8_0_woq_takes_rows(op, declines), "9 rows, not served: the arm does not take them");
+
+        // Each op fact alone keeps the product off the arm, without asking it.
+        op.rows            = 4;
+        asked              = 0;
+        const auto refused = [&](bool zone_q8_0_woq_rows_facts::* fact) {
+            zone_q8_0_woq_rows_facts m = op;
+            m.*fact                    = false;
+            return !zone_q8_0_woq_takes_rows(m, serves);
+        };
+        CHECK(refused(&zone_q8_0_woq_rows_facts::q8_0_weight), "only a Q8_0 weight has the arm");
+        CHECK(refused(&zone_q8_0_woq_rows_facts::contiguous_weight), "a strided view of a weight");
+        CHECK(refused(&zone_q8_0_woq_rows_facts::whole_weight), "a row-split or tensor-parallel weight");
+        CHECK(refused(&zone_q8_0_woq_rows_facts::f32_activations), "activations that are not F32");
+        CHECK(refused(&zone_q8_0_woq_rows_facts::default_precision), "an op that sets an accumulator precision");
+        CHECK(refused(&zone_q8_0_woq_rows_facts::dense_mul_mat), "a MoE op's expert rows");
+        CHECK(asked == 0, "an op the arm cannot take never asks it");
+
+        // A graph that may be recorded keeps few rows on MMVQ whatever order its products come in: the arm's oneDNN
+        // execute would go into the command graph.
+        zone_q8_0_woq_rows_facts rec = op;
+        rec.recordable_graph         = true;
+        rec.rows                     = 2;
+        CHECK(!zone_q8_0_woq_takes_rows(rec, serves), "2 rows in a graph that may be recorded: MMVQ");
+        rec.rows = 8;
+        CHECK(!zone_q8_0_woq_takes_rows(rec, serves), "8 rows in a graph that may be recorded: MMVQ");
+        CHECK(asked == 0, "a graph that may be recorded never asks the arm");
+    }
+
     // ---- Case 54: which dense Q8_0 weights the oneDNN WoQ int8 arm serves (llama.cpp-ipk5) -------------------------
     // The planner, the graph-entry walk and the dispatch arm ask this one question. A served weight's int8 plane is
     // bound as stored, so it gets no f16 weight copy; its activations are still converted to f16. Each row below takes

@@ -920,7 +920,9 @@ INTERNAL_WRAPPER_SITES = {
         "const auto plan_owner = ggml_sycl_context_plan_owner(&ctx);": 2,
     }),
     "ggml_sycl_has_global_plan": Counter({
-        "((ggml_sycl_has_global_plan() || ggml_sycl_planner_authoritative_residency_active(sycl_ctx->device)) &&": 1,
+        # llama.cpp-jn7l: the planned MoE prompt condition moved from the compute entry into
+        # ggml_sycl_moe_prompt_runs_direct, which the entry and ggml_sycl_split_may_be_recorded both ask.
+        "return (ggml_sycl_has_global_plan() || ggml_sycl_planner_authoritative_residency_active(device)) &&": 1,
         "const bool has_host_inputs = ggml_sycl_has_global_plan() && ggml_sycl_graph_has_host_inputs(cgraph);": 1,
         "const bool plan_known = ggml_sycl_has_global_plan();": 1,
         "gpu_prefix_end < 0 && !(ggml_sycl_has_global_plan() && ggml_sycl_graph_has_host_inputs(cgraph)) &&": 1,

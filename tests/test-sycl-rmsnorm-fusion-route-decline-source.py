@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "ggml/src/ggml-sycl/ggml-sycl.cpp"
 
 PREDICATE_FN = "static bool ggml_sycl_can_fuse_rmsnorm_mulmat(const ggml_tensor * rms_norm,"
-CALL_SITE = "ggml_sycl_can_fuse_rmsnorm_mulmat(node, mul_node, mulmat_node, sycl_ctx->device)"
+CALL_SITE = "ggml_sycl_can_fuse_rmsnorm_mulmat(node, mul_node, mulmat_node, sycl_ctx->device, sycl_ctx)"
 ROUTE_DECLINE = "if (ggml_sycl_onednn_pp_candidate(mulmat->src[0], mulmat->src[1], mulmat, device)) {"
 
 

@@ -58,6 +58,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -65,6 +66,7 @@
 #include <string>
 #include <sycl/sycl.hpp>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -7332,6 +7334,14 @@ struct ggml_backend_sycl_context {
     // Phase of the last split this context classified. A split with no matmul has no batch evidence and keeps it
     // (graph-phase.hpp). Atomic because the classification runs before graph_mutex is taken.
     std::atomic<bool> graph_phase_is_decode{ false };
+
+    // Set per graph_compute call under graph_mutex, before the graph-entry walks: this split may go into a command
+    // graph (ggml_sycl_split_may_be_recorded). A product of few Q8_0 rows then keeps MMVQ (llama.cpp-jn7l).
+    bool graph_may_be_recorded = false;
+
+    // Under graph_mutex: what ggml_sycl_q8_0_woq_serves_node answered in this graph_compute call, by weight, product
+    // rows, device and output stride (llama.cpp-jn7l).
+    std::map<std::tuple<const ggml_tensor *, int64_t, int, int64_t>, bool> woq_served_this_graph;
 
     // The decode graph_compute calls this context has run, and that count when its graph boundary last ran the expert
     // refill: the refill runs only once the first has moved past the second, so one decode graph re-admits at most

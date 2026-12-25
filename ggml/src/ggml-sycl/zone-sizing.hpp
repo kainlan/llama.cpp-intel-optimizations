@@ -542,6 +542,25 @@ struct zone_q8_0_woq_facts {
 // Null when the arm serves the weight, else the name of the fact that stops it.
 const char * zone_q8_0_woq_decline(const zone_q8_0_woq_facts & facts);
 
+// The facts of one product that decide whether it asks for the arm above in place of the MMVQ kernels.
+struct zone_q8_0_woq_rows_facts {
+    int64_t rows              = 0;  // ne[1] of the activations
+    bool    q8_0_weight       = false;
+    bool    contiguous_weight = false;
+    bool    whole_weight      = false;  // not in a row-split or tensor-parallel buffer: the arm takes every row
+    bool    f32_activations   = false;
+    bool    default_precision = false;  // an accumulator precision keeps the op out of the arm's f16 branch
+    bool    dense_mul_mat     = false;  // a MUL_MAT of this weight: a MoE op's expert rows are not
+    bool    recordable_graph  = false;  // the graph holding the product may go into a command graph
+};
+
+template <typename arm_serves_t>
+bool zone_q8_0_woq_takes_rows(const zone_q8_0_woq_rows_facts & facts, arm_serves_t arm_serves) {
+    return facts.rows > 1 && facts.q8_0_weight && facts.contiguous_weight && facts.whole_weight &&
+           facts.f32_activations && facts.default_precision && facts.dense_mul_mat && !facts.recordable_graph &&
+           arm_serves();
+}
+
 // The four figures the oneDNN PP scratch's verdict on one device is computed from (zone_onednn_pp_scratch_supplies):
 // whether the device has an arena, the pair bound, and the planned pair's two halves, as
 // unified_cache_get_onednn_pp_pair_bound reads them from the zone the arena was built with. The planner reads them
