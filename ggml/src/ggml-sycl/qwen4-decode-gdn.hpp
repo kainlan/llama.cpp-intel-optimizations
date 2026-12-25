@@ -56,7 +56,7 @@ enum class decline : int {
     OPERANDS,   // an input or output is not a finished dense device buffer
     ESCAPE,     // a tensor the kernels do not write is read, or must be written out, outside them
     GROUP,      // the card cannot hold the work-group the kernels need
-    SCRATCH,    // the SCRATCH zone has no room for the block the launches share
+    SCRATCH,    // the cache has no room for the block the launches share
 };
 
 inline const char * decline_name(const decline d) {
