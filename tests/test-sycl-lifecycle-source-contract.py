@@ -650,8 +650,11 @@ OWNING_READER_SITES = {
         "const auto plan = ggml_sycl::weight_placement_plan_owner(src0);": 1,
         "const auto plan_owner = ggml_sycl::weight_placement_plan_owner(src0);": 1,
         "const auto plan_owner = ggml_sycl::weight_placement_plan_owner(tensor);": 1,
-        "if (!ggml_sycl::weight_placement_plan_owner(tensor)->entries.empty()) {": 1,
-        "return plan_says_host(*ggml_sycl::weight_placement_plan_owner(op->src[s]));": 1,
+        # ggml_sycl_weight_executes_on_host leaves residency unread off the storage once a plan is published, the
+        # current one or the weight's own; op_layer_planned_on_host asks the weight operand's plan after its buffer
+        # (llama.cpp-7hcy).
+        "if (ggml_sycl_has_global_plan() || !ggml_sycl::weight_placement_plan_owner(tensor)->entries.empty()) {": 1,
+        "plan_says_host(*ggml_sycl::weight_placement_plan_owner(op->src[s]));": 1,
         "std::shared_ptr<const placement_plan> coherent_placement_plan_owner(const unified_cache * cache) noexcept {": 1,
         "return ggml_sycl::coherent_placement_plan_owner(cache);": 1,
         "std::shared_ptr<const placement_plan> coherent_cache_placement_plan_owner(const unified_cache * cache) noexcept {": 1,
@@ -922,6 +925,8 @@ INTERNAL_WRAPPER_SITES = {
         "const bool plan_known = ggml_sycl_has_global_plan();": 1,
         "gpu_prefix_end < 0 && !(ggml_sycl_has_global_plan() && ggml_sycl_graph_has_host_inputs(cgraph)) &&": 1,
         "if (!ggml_sycl_has_global_plan() || !plan_owner->has_dense_entry(tensor_name)) {": 1,
+        # Asks only whether any plan is published, before residency would be read off the storage (llama.cpp-7hcy).
+        "if (ggml_sycl_has_global_plan() || !ggml_sycl::weight_placement_plan_owner(tensor)->entries.empty()) {": 1,
         "if (ggml_sycl_has_global_plan() && ggml_sycl_graph_has_host_inputs(cgraph) &&": 1,
         "if (ggml_sycl_has_global_plan() || has_runtime_plan() || g_moe_multi_gpu_active.load(std::memory_order_acquire)) {": 1,
         "if (ggml_sycl_has_global_plan()) {": 2,

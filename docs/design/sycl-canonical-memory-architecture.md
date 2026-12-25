@@ -615,7 +615,9 @@ published, replaced or erased, so an unloaded model's plan leaves with it. The
 model id comes from the weight's wrapper, or from the context's execution owner.
 A tensor with no model id is answered by the bound load candidate, or by no
 plan. That is a hand-built graph, or a host weight in a ggml-cpu buffer, whose
-buffer says it is on the host. An op with no weight operand (ROPE, a view, a
+buffer says it is on the host. The executability check also reads the
+publication, only to learn whether any plan exists before it would read
+residency off the storage. An op with no weight operand (ROPE, a view, a
 residual add) names no model, so it is declined for the host only when every
 published plan that has its layer puts that layer on the host: that can cost a
 copy to the device, and it never moves an op off the device because of another
