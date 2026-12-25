@@ -154,6 +154,26 @@ inline sycl::event ggml_sycl_profile_submit(sycl::queue &                   q,
                                          ggml_sycl::sycl_timeline_callsite{ file, line, function });
 }
 
+int ggml_sycl_get_device_id_from_queue(sycl::queue & queue);  // common.hpp
+
+// Labels the one device command `fn` submits. `name` must be a string literal: it is kept by pointer.
+template <typename Fn>
+inline sycl::event ggml_sycl_profile_op(sycl::queue & q,
+                                        const char *  name,
+                                        Fn &&         fn,
+                                        const char *  file     = __builtin_FILE(),
+                                        int           line     = __builtin_LINE(),
+                                        const char *  function = __builtin_FUNCTION()) {
+    ggml_sycl_profile_label label{};
+    label.name       = name;
+    label.category   = "op";
+    label.queue_kind = "compute";
+    if (ggml_sycl_kernel_profile_enabled()) {
+        label.device = ggml_sycl_get_device_id_from_queue(q);
+    }
+    return ggml_sycl_profile_submit(q, label, [&](sycl::queue &) { return fn(); }, file, line, function);
+}
+
 #if defined(GGML_SYCL_PRIVATE_TESTING)
 // Test-only helper used by `tests/test-sycl-kernel-profiler.cpp` to verify wrapper semantics without
 // requiring a live SYCL queue or event profiling timestamps.

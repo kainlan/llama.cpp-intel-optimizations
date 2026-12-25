@@ -83,6 +83,17 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual((row["busy_us"], row["gap_us"], row["launches"], row["small_us"]), (110.0, 50.0, 2.0, 10.0))
         self.assertEqual(build(capture())["classes"][HYBRID]["gap_us"], 30.0)
 
+    def test_the_recurrence_kernel_is_not_a_small_op(self):
+        extra = [event(s, "linear_attn_state-0", "gdn.delta_net", 100, 130) for s in (10, 11, 12)]
+        self.assertEqual(build(capture(extra))["classes"][GDN]["small_us"], 10.0)
+
+    def test_a_record_without_a_submit_time_does_not_move_the_step_window(self):
+        untimed = [dict(event(s, "ffn_out-0", "sycl.memcpy.graph_safe", 0, 1), host_submit_begin_us=0,
+                        host_submit_end_us=0) for s in (10, 11, 12)]
+        loose = [event(s, None, "sycl.memcpy.mem_ops", 110, 130) for s in (10, 11, 12)]
+        with_untimed, without = (build(capture(e))["classes"] for e in (untimed + loose, loose))
+        self.assertEqual(with_untimed["no node context"]["gap_us"], without["no node context"]["gap_us"])
+
     def test_planted_overlap_is_counted_once(self):
         # Two more copy launches inside layer 0's heavy kernel, one of them also a second class's time.
         extra = [event(s, "ffn_out-0", "sycl.binbcast.mul", 20, 60) for s in (10, 11, 12)]

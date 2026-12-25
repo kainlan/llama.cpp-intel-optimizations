@@ -360,12 +360,15 @@ static void launch_gated_delta_net(const float *   q_d,
         constexpr int C  = decltype(c_c)::value;
         dpct::dim3 grid_dims(H, n_seqs, sv / (C * gdn_warps));
         dpct::dim3 block_dims(warp_size <= sv ? warp_size : sv, gdn_warps, 1);
-        stream->parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
-                             [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                                 gated_delta_net_sycl<sv, C, KDA, keep_rs_t, replay>(
-                                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, H, n_tokens, n_seqs, sq1, sq2, sq3, sk1, sk2,
-                                     sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic, rk3_magic, scale, K, rep);
-                             });
+        ggml_sycl_profile_op(*stream, "gdn.delta_net", [&] {
+            return stream->parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                                        [=](sycl::nd_item<3> /*item_ct1*/) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                            gated_delta_net_sycl<sv, C, KDA, keep_rs_t, replay>(
+                                                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, H, n_tokens, n_seqs, sq1, sq2, sq3,
+                                                sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1_magic, rq3_magic,
+                                                rk3_magic, scale, K, rep);
+                                        });
+        });
     };
     // gdn_cols_wide columns per warp cut the q/k loads but launch fewer warps, so with few heads 1 column is faster.
     // The 1024-warp switch point is measured on Arc Pro B70.

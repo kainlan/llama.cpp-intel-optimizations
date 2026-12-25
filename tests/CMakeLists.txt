@@ -2160,6 +2160,19 @@ if (GGML_SYCL AND Python3_Interpreter_FOUND)
         TIMEOUT 60
     )
 endif()
+
+# Every device command of the SYCL op files carries a kernel profiler label, and the decode ledger that reads those
+# names. Text and canned captures only: no device, no model.
+if (Python3_Interpreter_FOUND)
+    add_test(NAME test-sycl-kernel-labels
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-kernel-labels.py)
+    add_test(NAME test-qwen4-decode-ledger
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-qwen4-decode-ledger.py)
+    set_tests_properties(test-sycl-kernel-labels test-qwen4-decode-ledger PROPERTIES
+        LABELS "sycl;hostonly;python"
+        TIMEOUT 30
+    )
+endif()
 if (GGML_SYCL AND NOT WIN32 AND CMAKE_GENERATOR MATCHES "Ninja" AND Python3_Interpreter_FOUND)
     add_test(NAME test-sycl-device-link-routing
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-device-link-routing.py ${CMAKE_BINARY_DIR})

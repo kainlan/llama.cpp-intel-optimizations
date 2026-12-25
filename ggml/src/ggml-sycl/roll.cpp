@@ -75,25 +75,27 @@ static void kernel_roll_fused_i0_i1(queue &       q,
 
     const range<3> global{ g0, g1, g2 };
 
-    q.submit([&](handler & h) {
-        h.parallel_for(global, [=](id<3> idx) {
-            const int i3 = (int) idx[0];
-            const int i2 = (int) idx[1];
+    ggml_sycl_profile_op(q, "sycl.roll", [&] {
+        return q.submit([&](handler & h) {
+            h.parallel_for(global, [=](id<3> idx) {
+                const int i3 = (int) idx[0];
+                const int i2 = (int) idx[1];
 
-            const int fused = (int) idx[2];
-            const int i1    = fused / ne0;
-            const int i0    = fused - i1 * ne0;  // fused % ne0
+                const int fused = (int) idx[2];
+                const int i1    = fused / ne0;
+                const int i0    = fused - i1 * ne0;  // fused % ne0
 
-            const size_t idx_dst = i0 + i1 * s1 + i2 * s2 + i3 * s3;
+                const size_t idx_dst = i0 + i1 * s1 + i2 * s2 + i3 * s3;
 
-            const int s0w = wrap_add(i0, shNe0, ne0);
-            const int s1w = wrap_add(i1, shNe1, ne1);
-            const int s2w = wrap_add(i2, shNe2, ne2);
-            const int s3w = wrap_add(i3, shNe3, ne3);
+                const int s0w = wrap_add(i0, shNe0, ne0);
+                const int s1w = wrap_add(i1, shNe1, ne1);
+                const int s2w = wrap_add(i2, shNe2, ne2);
+                const int s3w = wrap_add(i3, shNe3, ne3);
 
-            const size_t idx_src = s0w + s1w * s01 + s2w * s02 + s3w * s03;
+                const size_t idx_src = s0w + s1w * s01 + s2w * s02 + s3w * s03;
 
-            dst_d[idx_dst] = src_d[idx_src];
+                dst_d[idx_dst] = src_d[idx_src];
+            });
         });
     });
 }

@@ -15,7 +15,7 @@ from collections import Counter, defaultdict
 GDN, QSA, HYBRID, REST, NO_NODE = "resident GDN", "resident QSA", "hybrid", "rest", "no node context"
 CLASSES = (GDN, QSA, HYBRID, REST, NO_NODE)
 # Kernel families the fused kernels keep as inner loops; every other timed launch is a "small op".
-HEAVY_PREFIXES = ("mulmat.", "moe.", "mxfp4.", "fattn")
+HEAVY_PREFIXES = ("mulmat.", "moe.", "mxfp4.", "fattn", "gdn.")
 GDN_MARKS, QSA_MARKS = ("linear_attn", "beta_alpha"), ("indexer", "Kcur")
 EXPERT = re.compile(r"\[SYCL-Q4R-PLAN\] expert layer=(\d+) role=(\w+) index=(\d+) resident=([01])")
 
@@ -96,7 +96,8 @@ def classify(ids, computes, resident, n_layers):
 def step_records(ids, computes, events):
     """Per step, (class-less) records: the labelled ones plus the unlabelled ones submitted inside the step."""
     loose = sorted((e for e in events if "node_tensor" not in e), key=lambda e: e["host_submit_begin_us"])
-    starts = [min(e["host_submit_begin_us"] for e in computes[i]) for i in ids]
+    # a record taken from a returned event has no submit time (0) and must not open the window at zero
+    starts = [min(e["host_submit_begin_us"] for e in computes[i] if e["host_submit_begin_us"]) for i in ids]
     ends = starts[1:] + [max(e["host_submit_end_us"] for e in computes[ids[-1]]) + 1]
     for i, lo, hi in zip(ids, starts, ends):
         yield computes[i] + [e for e in loose if lo <= e["host_submit_begin_us"] < hi]

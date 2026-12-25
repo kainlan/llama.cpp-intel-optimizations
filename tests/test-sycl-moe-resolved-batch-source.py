@@ -943,9 +943,11 @@ def direct_precondition(code: str) -> str:
 # prompt's ne12 tokens alike, in one submit. Each failure message starts with its claim.
 DIRECT_ROUTE_KERNEL_CALL = "mmvq_submit_q1_nvfp4_aos_id_admitted("
 DIRECT_ROUTE_PIECE_LOOP = "for (int64_t piece = 1; piece < activation_pieces; ++piece) {"
-DIRECT_ROUTE_PIECE_COPY = ("dependency = ggml_sycl::mem_copy_ptr_async(activation + first_row * ne10, src1_device_base "
+DIRECT_ROUTE_COPY_LABEL = 'ggml_sycl_profile_op(*exact_queue, "sycl.copy.mul_mat_id", [&] { return '
+DIRECT_ROUTE_PIECE_COPY = ("dependency = " + DIRECT_ROUTE_COPY_LABEL +
+                           "ggml_sycl::mem_copy_ptr_async(activation + first_row * ne10, src1_device_base "
                            "+ (first_row / ne11) * nb12 + (first_row % ne11) * nb11, activation_piece_bytes, "
-                           "*exact_queue, std::vector<sycl::event>{ dependency });")
+                           "*exact_queue, std::vector<sycl::event>{ dependency }); });")
 
 
 def direct_route_input_shape_violations(direct: str) -> list[str]:
@@ -1015,7 +1017,8 @@ def direct_route_input_shape_violations(direct: str) -> list[str]:
         body = tokens(function_definition(post_mark, "try {"))
     except ValueError:
         return failures + ["try: the submit try body was not found"]
-    if not contains_tokens(body, "sycl::event dependency = ggml_sycl::mem_copy_ptr_async(activation, src1_device_base, "
+    if not contains_tokens(body, "sycl::event dependency = " + DIRECT_ROUTE_COPY_LABEL +
+                                 "ggml_sycl::mem_copy_ptr_async(activation, src1_device_base, "
                                  "activation_piece_bytes, *exact_queue,"):
         failures.append("first-copy: the first activation copy is not the first piece")
     if not contains_tokens(body, DIRECT_ROUTE_PIECE_LOOP) or not contains_tokens(body, DIRECT_ROUTE_PIECE_COPY) or \
@@ -1082,7 +1085,7 @@ def test_direct_route_input_shape_mutants_each_fail_their_claim() -> None:
          "piece-copies"),
         ("piece-copies-unchained", "std::vector<sycl::event>{ dependency }", "std::vector<sycl::event>{}",
          "piece-copies"),
-        ("piece-copies-discarded", "dependency = ggml_sycl::mem_copy_ptr_async(activation + first_row",
+        ("piece-copies-discarded", "return ggml_sycl::mem_copy_ptr_async(activation + first_row",
          "(void) ggml_sycl::mem_copy_ptr_async(activation + first_row", "piece-copies"),
         ("extra-flat-copy", DIRECT_ROUTE_PIECE_LOOP,
          "(void) ggml_sycl::mem_copy_ptr_async(activation, src1_device_base, activation_bytes, *exact_queue); "

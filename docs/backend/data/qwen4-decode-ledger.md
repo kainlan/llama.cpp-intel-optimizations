@@ -24,7 +24,7 @@ kernel that 5 and 10 need. A no-go goes to the owner before any package is dropp
 - Classes: resident GDN, resident QSA, hybrid, rest (a node with no layer in its name), no node context. Unknown time
   is reported, never spread over the classes.
 - Busy is the union of device spans in a class. A gap is idle device time before a launch, charged to that launch's
-  class. A small op is a timed launch whose kernel name does not start with `mulmat.`, `moe.`, `mxfp4.` or `fattn`
+  class. A small op is a timed launch whose kernel name does not start with `mulmat.`, `moe.`, `mxfp4.`, `fattn` or `gdn.`
   (the plan does not define "small op"; this is the script's definition).
 - Packages 2 and 3 are decided on a bracket. Lower bound: resident small-op time. Upper bound: lower bound plus the
   smaller of the resident gaps and the step time no timed kernel explains. `GO` if the lower bound reaches 10%,
@@ -33,9 +33,12 @@ kernel that 5 and 10 need. A no-go goes to the owner before any package is dropp
 
 ## What this cannot tell
 
-- **The GDN kernels have no profiler label** (`ggml/src/ggml-sycl/gated_delta_net.cpp` has none), so their device
-  time appears as gaps and unexplained time, not as GDN busy time. `L2_NORM`, `UNARY`, `CONCAT` and `CONT` are also
-  unlabelled. This widens the bracket and can force `NOT DECIDED`.
+- **A name says which call site launched the command, not which kernel ran.** The op files and `ggml-sycl.cpp` label
+  their launches by family (`sycl.cpy`, `sycl.concat`, `gdn.delta_net`); `tests/test-sycl-kernel-labels.py` keeps
+  them labelled and lists the exemptions. It does not read the other kernel files, and it does not see the blocking
+  `mem_copy` and `mem_fill`, so time from those still shows as gaps.
+- Copies recorded through `ggml_sycl_profile_record_returned_event` (`sycl.memcpy.graph_safe`) carry no host submit
+  time: they add no host submit time, and one with no node context falls outside every step window.
 - Graph off and profiling on change the launch set and the fusion, so launch counts and gaps are not production's.
   That gaps with the graph off are at least the replayed gaps is an assumption, not measured.
 - Host wait per class is not measured. The table has host submit time only.

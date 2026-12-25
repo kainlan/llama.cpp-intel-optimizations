@@ -130,15 +130,15 @@ inline void ggml_sycl_op_cumsum(ggml_backend_sycl_context & ctx, ggml_tensor * d
     const sycl::range<3> grid(ne03, ne02, ne01);
     const sycl::range<3> block(1, 1, block_size);
 
-    stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> smem_acc(sycl::range<1>(smem_size), cgh);
-        cgh.parallel_for(
-            sycl::nd_range<3>(grid * block, block),
-            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                cumsum_f32_kernel(src_d, dst_d, ne00, ne01, ne02, ne03,
-                                  s01, s02, s03, d1, d2, d3,
-                                  item, get_pointer(smem_acc));
-            });
+    ggml_sycl_profile_op(*stream, "sycl.cumsum", [&] {
+        return stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> smem_acc(sycl::range<1>(smem_size), cgh);
+            cgh.parallel_for(sycl::nd_range<3>(grid * block, block),
+                             [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                 cumsum_f32_kernel(src_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, d1, d2, d3,
+                                                   item, get_pointer(smem_acc));
+                             });
+        });
     });
 }
 
