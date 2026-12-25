@@ -650,10 +650,6 @@ int main(int argc, char ** argv) {
         }
         time = true;
     }
-    // the CPU path as a model runs it, as test-sycl-fattn-cpu-gpu-parity sets it
-    if (!std::getenv("GGML_CPU_FA_F16_ROWS")) {
-        setenv("GGML_CPU_FA_F16_ROWS", "1", 1);
-    }
     if (ggml_backend_sycl_get_device_count() == 0) {
         printf("SKIP: no SYCL device\n");
         return 77;

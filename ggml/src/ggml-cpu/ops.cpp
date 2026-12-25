@@ -9053,7 +9053,7 @@ static inline int64_t ggml_fa_rel_bucket(int32_t q_pos, int32_t kv_pos, int64_t 
 static bool ggml_flash_attn_f16_rows_enabled() {
     static const bool enabled = [] {
         const char * value = std::getenv("GGML_CPU_FA_F16_ROWS");
-        return value && strcmp(value, "1") == 0;
+        return !value || strcmp(value, "0") != 0;
     }();
     return enabled;
 }
