@@ -105,10 +105,11 @@ WEIGHT_ROOM_CALL = "ggml_sycl_ring_plan_weight_room("
 NO_ROOM_STRUCT = "struct ggml_sycl_ring_no_weight_room {"
 NO_ROOM_STRUCT_BODY = "{ const char * reason = nullptr; bool load_reads_none = false; }"
 NO_ROOM_FN = ("static ggml_sycl_ring_no_weight_room ggml_sycl_ring_no_weight_room_reason("
-              "const ggml_sycl::placement_plan & plan, size_t weight_room) {")
+              "const ggml_sycl::placement_plan & plan, int device, size_t weight_room) {")
 NO_ROOM_BODY = ('{ if (weight_room > 0) { return {}; } if (!ggml_sycl_ring_planner_reads_zone(plan)) { return { "its '
                 'multi-device plan in GLOBAL cache mode packs every device to its budget and reads no WEIGHT zone", '
-                'true }; } if (plan.other_models_held_bytes != 0) { return { "other live models hold all of the '
+                'true }; } if (ggml_sycl::placement_plan_other_models_held_on(plan, device) != 0) { '
+                'return { "other live models hold all of the '
                 'shared zone its plan could read", false }; } return { "its plan reads no WEIGHT room on the '
                 'device, which has no active arena or no budget in the plan", false }; }')
 NO_ROOM_CALL = "ggml_sycl_ring_no_weight_room_reason("
@@ -191,7 +192,7 @@ KEEP_ORDER = (
     "the ring displaces %\" PRId64 \" experts' worth of room from the weights\\n\",",
     "device, ring_bytes / mb, check.host_experts, check.n_weights, runtime_room / mb, "
     "ggml_sycl::moe_pp_ring_experts_worth(weights.data(), weights.size(), runtime_room)); } else {",
-    "const ggml_sycl_ring_no_weight_room no_room = ggml_sycl_ring_no_weight_room_reason(plan, zone.weight_with_ring); "
+    "const ggml_sycl_ring_no_weight_room no_room = ggml_sycl_ring_no_weight_room_reason(plan, device, zone.weight_with_ring); "
     "if (no_room.reason != nullptr) {",
     'GGML_LOG_INFO("[SYCL-PLAN] device %d keeps its PP MoE oneDNN scratch ring (%.1f MB): a drop would give the "',
     '"weights no room, as %s\\n", device, ring_bytes / mb, no_room.reason); } else {',
@@ -290,7 +291,7 @@ DRY_ORDER = (
     "const bool can_return = ggml_sycl::moe_pp_ring_drop_can_return_room(weight_room, runtime_room);",
     "if (ggml_sycl::moe_pp_ring_decide(ggml_sycl::moe_pp_ring_dry_run_answer(can_return, runtime_room)) != "
     "ggml_sycl::moe_pp_ring_decision::DROP) { ggml_sycl_put_back_ring_terms(device, with_ring);",
-    "const ggml_sycl_ring_no_weight_room no_room = ggml_sycl_ring_no_weight_room_reason(plan, weight_room); "
+    "const ggml_sycl_ring_no_weight_room no_room = ggml_sycl_ring_no_weight_room_reason(plan, device, weight_room); "
     "if (no_room.reason != nullptr) {",
     'GGML_LOG_INFO("[PLAN-DRY-RUN] device=%d keeps its PP MoE oneDNN scratch ring (%.1f MB): a drop returns no room '
     'it "',
@@ -781,26 +782,26 @@ def self_test(raws: dict[str, str]) -> int:
                   "either\" :\n")])
     expect_fail("dry-run-own-no-room-branch", "D1", B,
                 [("        const ggml_sycl_ring_no_weight_room no_room = ggml_sycl_ring_no_weight_room_reason(plan, "
-                  "weight_room);\n",
+                  "device, weight_room);\n",
                   "        const ggml_sycl_ring_no_weight_room no_room = { weight_room == 0 ? \"no WEIGHT room\" : "
                   "nullptr, false };\n")])
     # K1: the stage's no-room keep line.
     expect_fail("stage-no-room-prints-figures", "K1", B,
-                [("ggml_sycl_ring_no_weight_room_reason(plan, zone.weight_with_ring);\n"
+                [("ggml_sycl_ring_no_weight_room_reason(plan, device, zone.weight_with_ring);\n"
                   "            if (no_room.reason != nullptr) {\n",
-                  "ggml_sycl_ring_no_weight_room_reason(plan, zone.weight_with_ring);\n"
+                  "ggml_sycl_ring_no_weight_room_reason(plan, device, zone.weight_with_ring);\n"
                   "            if (false) {\n")])
     expect_fail("stage-no-room-reads-the-room-without-the-ring", "K1", B,
-                [("ggml_sycl_ring_no_weight_room_reason(plan, zone.weight_with_ring);",
-                  "ggml_sycl_ring_no_weight_room_reason(plan, zone.weight_without_ring);")])
+                [("ggml_sycl_ring_no_weight_room_reason(plan, device, zone.weight_with_ring);",
+                  "ggml_sycl_ring_no_weight_room_reason(plan, device, zone.weight_without_ring);")])
     expect_fail("stage-no-room-line-drops-the-reason", "K1", B,
                 [("\"weights no room, as %s\\n\",\n                    device, ring_bytes / mb, no_room.reason);\n",
                   "\"weights no room\\n\",\n                    device, ring_bytes / mb);\n")])
     # Y1: the dry run's no-room keep line.
     expect_fail("dry-run-no-room-prints-the-runtime-line", "Y1", B,
-                [("ggml_sycl_ring_no_weight_room_reason(plan, weight_room);\n"
+                [("ggml_sycl_ring_no_weight_room_reason(plan, device, weight_room);\n"
                   "        if (no_room.reason != nullptr) {\n",
-                  "ggml_sycl_ring_no_weight_room_reason(plan, weight_room);\n"
+                  "ggml_sycl_ring_no_weight_room_reason(plan, device, weight_room);\n"
                   "        if (false) {\n")])
     expect_fail("dry-run-no-arena-says-a-load-reads-none", "Y1", B,
                 [("                no_room.load_reads_none ? \"; a load reads none there either\" :\n",

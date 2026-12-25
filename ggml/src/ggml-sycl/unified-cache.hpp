@@ -1356,6 +1356,8 @@ struct placement_plan {
     // left for it (unified_cache_kv_weight_capacity), summed over the plan's devices. Both 0 with one model loaded.
     size_t                                     other_models_held_bytes         = 0;
     size_t                                     other_models_room_bytes         = 0;
+    // A multi-device plan's parts of other_models_held_bytes, parallel to `devices`; empty for a single-device plan.
+    std::vector<size_t>                        per_device_other_models_held;
     // The explicit micro-batch's PP MoE oneDNN scratch ring decision (single-device plans; see the struct).
     placement_explicit_ubatch                  explicit_ubatch;
     // Device room the load plan held in the WEIGHT zone, after the KV room and before the routed experts, for the
@@ -2906,11 +2908,26 @@ inline std::string placement_plan_loader_pool_refusal(const placement_plan & pla
            " loader_device=" + std::to_string(plan.loader_device);
 }
 
+// What other live models held of `device`'s shared zone when `plan` was packed (llama.cpp-3f0i).
+inline size_t placement_plan_other_models_held_on(const placement_plan & plan, int device) {
+    if (!plan.multi_device) {
+        return plan.other_models_held_bytes;
+    }
+    for (size_t i = 0; i < plan.devices.size() && i < plan.per_device_other_models_held.size(); ++i) {
+        if (plan.devices[i] == device) {
+            return plan.per_device_other_models_held[i];
+        }
+    }
+    return 0;
+}
+
 // The refusal of a plan that neither side can hold (llama.cpp-3f0i): other live models hold part of the shared zone,
-// so weights overflow to the host, and the host budget cannot take them. Empty for any other plan: with one model
-// loaded an over-budget host plan stays the host ledger's warning.
+// so weights overflow to the host, and the host budget cannot take what the plan charges there (host_bytes: its host
+// weights and host KV). host_planned_bytes is not that figure: it is what a fresh pinned pool would commit, several
+// GiB with no weight on the host. Empty for any other plan: with one model loaded an over-budget host plan stays the
+// host ledger's warning.
 inline std::string placement_plan_other_models_refusal(const placement_plan & plan) {
-    if (plan.other_models_held_bytes == 0 || !(plan.host_planned_bytes > plan.host_budget)) {
+    if (plan.other_models_held_bytes == 0 || !(plan.host_bytes > plan.host_budget)) {
         return {};
     }
     constexpr double MB = 1024.0 * 1024.0;
@@ -2919,7 +2936,7 @@ inline std::string placement_plan_other_models_refusal(const placement_plan & pl
                   "this model needs %.1f MB for its weights and KV, the device has %.1f MB free for it and %.1f MB "
                   "is held by other models; the %.1f MB planned on the host exceed the host budget of %.1f MB",
                   (plan.vram_bytes + plan.host_bytes) / MB, plan.other_models_room_bytes / MB,
-                  plan.other_models_held_bytes / MB, plan.host_planned_bytes / MB, plan.host_budget / MB);
+                  plan.other_models_held_bytes / MB, plan.host_bytes / MB, plan.host_budget / MB);
     return text;
 }
 
@@ -6165,8 +6182,12 @@ class unified_cache {
     // which this load's planners leave to them. Called before the load allocates anything.
     void begin_model_load(uint32_t live_mask);
 
-    // The shared-zone bytes the live models held when the load in progress began, 0 with no other model live. The
-    // load's own allocations are never in it, so every re-plan of the load reads the same figure.
+    // The end of that load, committed or not: the figure below was its own, so it is cleared.
+    void end_model_load();
+
+    // The shared-zone bytes the live models held when the load in progress began; 0 with no other model live and
+    // outside a load. The load's own allocations are never in it, so every re-plan of the load reads the same figure.
+    // The lifecycle registry refuses a model teardown while a load is active (Registry::prepare_teardown).
     size_t   other_models_held_bytes() const;
     size_t   owner_tagged_entry_count() const;
 
@@ -7287,7 +7308,7 @@ class unified_cache {
     // Guarded by rw_mutex_ like entries_, so a reclaim decision and the liveness
     // it is based on cannot disagree.
     uint32_t live_model_mask_ = 0;
-    // begin_model_load()'s figure, under rw_mutex_ (llama.cpp-3f0i).
+    // begin_model_load()'s figure until end_model_load(), under rw_mutex_ (llama.cpp-3f0i).
     size_t   other_models_held_bytes_ = 0;
 
     // Live SYCL backend buffers, by tagged owner id. Guarded by rw_mutex_ for
