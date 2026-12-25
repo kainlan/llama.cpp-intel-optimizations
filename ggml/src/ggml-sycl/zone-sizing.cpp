@@ -1423,36 +1423,81 @@ static std::string zone_arena_teardown_text(zone_arena_teardown_refusal cause, i
     return text + closed;
 }
 
-void zone_scratch_use_note_alloc(zone_scratch_use & use, size_t request_bytes, size_t used_bytes, size_t live) {
+// Writes who asked into `out`: the purpose, else the request's source line, the file named without its directory.
+static void zone_request_name(char * out, size_t size, const zone_request_origin & origin) {
+    if (origin.purpose != nullptr && origin.purpose[0] != '\0') {
+        std::snprintf(out, size, "%s", origin.purpose);
+        return;
+    }
+    if (origin.file == nullptr) {
+        std::snprintf(out, size, "unnamed");
+        return;
+    }
+    const char * slash = std::strrchr(origin.file, '/');
+    std::snprintf(out, size, "%s:%d", slash != nullptr ? slash + 1 : origin.file, origin.line);
+}
+
+void zone_use_note_alloc(zone_use &                  use,
+                         size_t                      request_bytes,
+                         size_t                      used_bytes,
+                         size_t                      live,
+                         const zone_request_origin & origin) {
     use.requests += use.requests < SIZE_MAX ? 1 : 0;
-    use.largest_request_bytes = std::max(use.largest_request_bytes, request_bytes);
+    if (request_bytes > use.largest_request_bytes) {
+        use.largest_request_bytes = request_bytes;
+        zone_request_name(use.largest_request_name, sizeof(use.largest_request_name), origin);
+    }
     if (used_bytes > use.high_water_bytes) {
         use.high_water_bytes   = used_bytes;
         use.live_at_high_water = live;
     }
 }
 
-void zone_scratch_use_note_miss(zone_scratch_use & use, size_t request_bytes) {
+void zone_use_note_miss(zone_use & use, size_t request_bytes, const zone_request_origin & origin) {
     use.misses += use.misses < SIZE_MAX ? 1 : 0;
-    use.miss_bytes         = request_bytes > SIZE_MAX - use.miss_bytes ? SIZE_MAX : use.miss_bytes + request_bytes;
-    use.largest_miss_bytes = std::max(use.largest_miss_bytes, request_bytes);
+    use.miss_bytes = request_bytes > SIZE_MAX - use.miss_bytes ? SIZE_MAX : use.miss_bytes + request_bytes;
+    if (request_bytes > use.largest_miss_bytes) {
+        use.largest_miss_bytes = request_bytes;
+        zone_request_name(use.largest_miss_name, sizeof(use.largest_miss_name), origin);
+    }
 }
 
-std::string zone_scratch_use_text(const zone_scratch_use & use, int device, size_t capacity_bytes) {
+std::string zone_use_text(const zone_use & use, const char * zone, int device, size_t capacity_bytes) {
     if (use.requests == 0 && use.misses == 0) {
         return {};
     }
     constexpr double mib = 1024.0 * 1024.0;
-    char             line[512];
-    std::snprintf(line, sizeof(line),
-                  "[UNIFIED-CACHE] SCRATCH zone use: device=%d high-water=%.2f MB of %.2f MB with %zu allocations "
-                  "live, largest request=%.2f MB, requests placed=%zu; zone misses (placements the zone refused, "
-                  "each spilled to raw device memory or refused by its caller): requests=%zu bytes=%.2f MB "
-                  "largest=%.2f MB",
-                  device, use.high_water_bytes / mib, capacity_bytes / mib, use.live_at_high_water,
-                  use.largest_request_bytes / mib, use.requests, use.misses, use.miss_bytes / mib,
-                  use.largest_miss_bytes / mib);
-    return line;
+    // " (name)" after a figure whose request there is, nothing otherwise
+    const auto       who = [](const char * name) {
+        return name[0] != '\0' ? " (" + std::string(name) + ")" : std::string();
+    };
+    char part[256];
+    std::snprintf(part, sizeof(part),
+                  "[UNIFIED-CACHE] %s zone use: device=%d high-water=%.2f MB of %.2f MB with %zu allocations live, "
+                  "largest request=%.2f MB",
+                  zone, device, use.high_water_bytes / mib, capacity_bytes / mib, use.live_at_high_water,
+                  use.largest_request_bytes / mib);
+    std::string line = part + who(use.largest_request_name);
+    std::snprintf(part, sizeof(part),
+                  ", requests placed=%zu; zone misses (placements the zone refused, each placed elsewhere or refused "
+                  "by its caller): requests=%zu bytes=%.2f MB largest=%.2f MB",
+                  use.requests, use.misses, use.miss_bytes / mib, use.largest_miss_bytes / mib);
+    line += part;
+    return line + who(use.largest_miss_name);
+}
+
+size_t zone_scratch_planned_next(size_t held_bytes, size_t required_bytes, size_t capacity_bytes, bool rebuilt) {
+    if (rebuilt) {
+        return required_bytes;
+    }
+    return required_bytes <= capacity_bytes ? std::max(held_bytes, required_bytes) : held_bytes;
+}
+
+zone_scratch_start zone_scratch_graph_start(size_t planned_bytes, size_t capacity_bytes, size_t available_bytes) {
+    if (capacity_bytes < planned_bytes) {
+        return zone_scratch_start::UNDER_PLANNED;
+    }
+    return available_bytes < planned_bytes ? zone_scratch_start::NOT_RELEASED : zone_scratch_start::OK;
 }
 
 std::string zone_arena_refusal_text(const zone_arena_refusal & refusal) {

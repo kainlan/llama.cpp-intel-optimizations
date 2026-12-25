@@ -62058,7 +62058,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
             if (cache && cache->arena_active()) {
                 const size_t                 aligned    = (rounded_size + 255) & ~size_t(255);
                 ggml_sycl::allocation_result allocation = ggml_sycl::unified_cache_zone_allocate_owner(
-                    device, ggml_sycl::vram_zone_id::SCRATCH, aligned, 256);
+                    device, ggml_sycl::vram_zone_id::SCRATCH, aligned, 256, "op_temp_pool");
                 if (allocation) {
                     ggml_sycl::mem_handle owner =
                         ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
@@ -119288,7 +119288,6 @@ static void ggml_sycl_trace_queue_wait(queue_ptr           q,
 static void ggml_sycl_check_graph_scratch_headroom(int device) {
     constexpr size_t non_arena_min_external_headroom = 512ull * 1024ull * 1024ull;
     constexpr size_t arena_min_external_headroom     = kSyclArenaMinExternalHeadroomBytes;
-    constexpr size_t arena_min_scratch_capacity      = 512ull * 1024ull * 1024ull;
 
     size_t free_vram  = 0;
     size_t total_vram = 0;
@@ -119296,26 +119295,35 @@ static void ggml_sycl_check_graph_scratch_headroom(int device) {
 
     auto * cache = ggml_sycl::get_unified_cache_for_device(device);
     if (cache && cache->arena_active()) {
+        // The SCRATCH zone is held to the figure the plan says it must hold, which is what sized it
+        // (scratch_zone_planned_bytes); a zone the MoE batched MMVQ bound raised above it may hold the excess.
+        const size_t scratch_planned   = cache->scratch_zone_planned_bytes();
         const size_t scratch_capacity  = cache->compute_arena_capacity();
         const size_t scratch_available = cache->zone_available(ggml_sycl::vram_zone_id::SCRATCH);
-        GGML_SYCL_DEBUG("[GRAPH-COMPUTE] device %d arena scratch=%.1f/%.1f MB external_free=%.1f MB / total=%.1f MB\n",
-                        device, scratch_available / (1024.0 * 1024.0), scratch_capacity / (1024.0 * 1024.0),
-                        free_vram / (1024.0 * 1024.0), total_vram / (1024.0 * 1024.0));
-        if (scratch_capacity < arena_min_scratch_capacity) {
-            GGML_LOG_WARN(
-                "[GRAPH-COMPUTE] device %d arena scratch zone under-planned: capacity=%.1f MB target=%.1f MB. "
-                "Aborting before graph launch; planner/runtime reservation must be corrected.\n",
-                device, scratch_capacity / (1024.0 * 1024.0), arena_min_scratch_capacity / (1024.0 * 1024.0));
-            GGML_ABORT("[GRAPH-COMPUTE] insufficient arena scratch capacity before graph launch");
-        }
-        if (scratch_available < arena_min_scratch_capacity) {
-            GGML_LOG_WARN(
-                "[GRAPH-COMPUTE] device %d arena scratch zone not reset: available=%.1f MB target=%.1f MB. "
-                "Aborting before graph launch; scratch ownership must be released before reset.\n",
-                device, scratch_available / (1024.0 * 1024.0), arena_min_scratch_capacity / (1024.0 * 1024.0));
-            ggml_sycl::unified_cache_dump_live_zone_allocations(device, ggml_sycl::vram_zone_id::SCRATCH,
-                                                                "graph-scratch-headroom");
-            GGML_ABORT("[GRAPH-COMPUTE] arena scratch unavailable before graph launch");
+        GGML_SYCL_DEBUG(
+            "[GRAPH-COMPUTE] device %d arena scratch=%.1f/%.1f MB (planned %.1f MB) external_free=%.1f MB "
+            "/ total=%.1f MB\n",
+            device, scratch_available / (1024.0 * 1024.0), scratch_capacity / (1024.0 * 1024.0),
+            scratch_planned / (1024.0 * 1024.0), free_vram / (1024.0 * 1024.0), total_vram / (1024.0 * 1024.0));
+        switch (ggml_sycl::zone_scratch_graph_start(scratch_planned, scratch_capacity, scratch_available)) {
+            case ggml_sycl::zone_scratch_start::UNDER_PLANNED:
+                GGML_LOG_WARN(
+                    "[GRAPH-COMPUTE] device %d arena scratch zone under-planned: capacity=%.1f MB target=%.1f MB. "
+                    "Aborting before graph launch; planner/runtime reservation must be corrected.\n",
+                    device, scratch_capacity / (1024.0 * 1024.0), scratch_planned / (1024.0 * 1024.0));
+                GGML_ABORT("[GRAPH-COMPUTE] insufficient arena scratch capacity before graph launch");
+                break;
+            case ggml_sycl::zone_scratch_start::NOT_RELEASED:
+                GGML_LOG_WARN(
+                    "[GRAPH-COMPUTE] device %d arena scratch zone not reset: available=%.1f MB target=%.1f MB. "
+                    "Aborting before graph launch; scratch ownership must be released before reset.\n",
+                    device, scratch_available / (1024.0 * 1024.0), scratch_planned / (1024.0 * 1024.0));
+                ggml_sycl::unified_cache_dump_live_zone_allocations(device, ggml_sycl::vram_zone_id::SCRATCH,
+                                                                    "graph-scratch-headroom");
+                GGML_ABORT("[GRAPH-COMPUTE] arena scratch unavailable before graph launch");
+                break;
+            case ggml_sycl::zone_scratch_start::OK:
+                break;
         }
         if (free_vram < arena_min_external_headroom) {
             GGML_LOG_WARN(

@@ -300,6 +300,21 @@ loaded.
 
 The boundary reclaim is eager today. When lazy reclaim replaces it, this figure must leave out the reclaimable room.
 
+### The SCRATCH zone at a graph start, and what each arena zone used (llama.cpp-ni7y)
+
+The zone plan says what the SCRATCH zone must hold: the larger of its default (`GGML_SYCL_COMPUTE_ARENA_MB`, 512 MiB)
+and the non-FA attention raise, without the MoE batched MMVQ bound, whose requests have a miss path. That one figure
+sizes the zone and is what a graph start demands: the ensure stores it on every exit that leaves a zone holding it
+(`zone_scratch_planned_next`: a rebuilt zone takes the plan's figure, a kept one the larger of the two), and
+`ggml_sycl_check_graph_scratch_headroom` aborts when the zone is built short of it or does not have it free
+(`zone_scratch_graph_start`). Until 2026-12-25 the check demanded a constant 512 MB, so any smaller zone aborted the
+first graph.
+
+SCRATCH, RUNTIME and ONEDNN each keep a `zone_use` record under their allocator group's mutex: the used bytes at their
+highest, the largest request placed and the largest missed, each with the purpose that asked (the request's
+`zone_purpose`, else its cohort, else its call site). The cache logs one `[UNIFIED-CACHE] <ZONE> zone use:` WARN per
+used zone at teardown. `llama-cli` drops WARN, so read it from a run with `-v` or from another tool.
+
 ## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
 
 The division of labour between the planner and the dispatcher is fixed, and it

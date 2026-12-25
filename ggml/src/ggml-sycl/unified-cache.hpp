@@ -6595,6 +6595,10 @@ class unified_cache {
     size_t compute_arena_capacity() const;
     size_t compute_arena_used() const;
 
+    // The bytes the zone plan says the SCRATCH zone must hold, which every graph start demands free
+    // (zone_scratch_planned_next); 0 until an arena was planned.
+    size_t scratch_zone_planned_bytes() const { return scratch_zone_planned_bytes_.load(std::memory_order_acquire); }
+
     // === Inference Scratch Pool (epoch-refcounted, llama.cpp-2757 / iiff Option C) ===
     // Pre-allocated VRAM pool for per-op temporaries (Q8_1, FP16 dequant, etc.),
     // split into a small ring of equal-sized regions. Call reserve_scratch_pool()
@@ -6848,13 +6852,16 @@ class unified_cache {
     // allocation, exact authority registration, and token identity share the
     // same allocator-group transaction. A request the zone has no block for
     // reclaims kept rooms (reclaim_retired_room()) and is tried again.
-    void * zone_alloc(vram_zone_id                         zone,
-                      size_t                               size,
-                      size_t                               align = 256,
-                      uint64_t                             allocation_id = 0,
-                      arena_authority::allocation_record * exact = nullptr,
-                      bool (*registry_commit)(void *, const arena_authority::allocation_record &, void *) noexcept = nullptr,
-                      void *                               registry_context = nullptr);
+    void * zone_alloc(
+        vram_zone_id                         zone,
+        size_t                               size,
+        size_t                               align                                                   = 256,
+        uint64_t                             allocation_id                                           = 0,
+        arena_authority::allocation_record * exact                                                   = nullptr,
+        bool (*registry_commit)(void *, const arena_authority::allocation_record &, void *) noexcept = nullptr,
+        void *                      registry_context                                                 = nullptr,
+        // who asked, for the zone's use line: by default the line of the call
+        const zone_request_origin & origin = zone_request_origin{ nullptr, __builtin_FILE(), __builtin_LINE() });
 
     // A zone miss's reclaim for a request of `size` bytes: releases listed rooms whose record holds their owner alone
     // and whose last write reads done with no wait, oldest first, until the request's shortfall went back (the whole
@@ -7512,9 +7519,13 @@ class unified_cache {
     static constexpr size_t ARENA_ALLOCATOR_GROUP_COUNT = 4;
     std::array<allocator_group, ARENA_ALLOCATOR_GROUP_COUNT> arena_allocator_groups_{};
 
-    // How the SCRATCH zone was used over this cache's life, logged at teardown. Written by zone_alloc under the
-    // SCRATCH group's mutex, which that allocation already holds, and read under it at teardown.
-    zone_scratch_use scratch_zone_use_{};
+    // How the SCRATCH, RUNTIME and ONEDNN zones were used over this cache's life, indexed by vram_zone_id, logged at
+    // teardown. Written by zone_alloc under the zone's group mutex, which that allocation already holds, and read under
+    // it at teardown. The KV and WEIGHT entries stay empty.
+    zone_use arena_zone_use_[static_cast<int>(vram_zone_id::COUNT)]{};
+
+    // What the zone plan says the SCRATCH zone must hold (scratch_zone_planned_bytes()).
+    std::atomic<size_t> scratch_zone_planned_bytes_{ 0 };
 
     std::mutex arena_destroy_mutex_;  // serializes retryable explicit destroy transactions
     static size_t arena_allocator_group_index(vram_zone_id zone) noexcept;
@@ -7551,7 +7562,7 @@ class unified_cache {
     // refusal a reclaim can turn into a placement; NONE for every other one (a closed zone, a failed registration).
     enum class zone_alloc_miss { NONE, NO_ROOM };
     // One placement attempt, zone_alloc()'s body, with the identity already minted. It writes only NO_ROOM to `*miss`,
-    // and of a refusal records only its time, the zone's smallest largest-free block and the SCRATCH zone's miss note:
+    // and of a refusal records only its time, the zone's smallest largest-free block and the zone's miss note:
     // the refusal itself is zone_alloc()'s to record. `after_reclaim` marks the retry after a reclaim gave room back,
     // which the zone audit times as part of the call the first attempt counted.
     void * zone_alloc_once(vram_zone_id                         zone,
@@ -7561,6 +7572,7 @@ class unified_cache {
                            arena_authority::allocation_record * exact,
                            zone_registry_commit_fn              registry_commit,
                            void *                               registry_context,
+                           const zone_request_origin &          origin,
                            zone_alloc_miss *                    miss,
                            bool                                 after_reclaim);
     bool arena_register_exact(vram_zone_id zone, uint64_t allocation_id, size_t offset, size_t extent) noexcept;
@@ -9079,6 +9091,8 @@ struct alloc_request {
     // but the loader-thread sites that hold no lock; load_txn_id is that load's transaction, which a yield skips.
     bool                   may_yield      = false;
     uint64_t               load_txn_id    = 0;
+    // Names the request on its zone's use line when the cohort does not say who asked. Read by nothing else.
+    const char *           zone_purpose   = nullptr;
 };
 
 // Copyable, non-owning exact allocation identity and geometry. Registry rows,
@@ -10847,8 +10861,12 @@ bool unified_cache_zone_allocate(int device_id, vram_zone_id zone, size_t size, 
                                  size_t align = 256);
 // Intrusive counterpart for owner-first callers. The control and exact
 // registry identity exist before the zone pointer can escape.
-allocation_result unified_cache_zone_allocate_owner(int device_id, vram_zone_id zone, size_t size,
-                                                     size_t align = 256) noexcept;
+// `purpose` names the request on the zone's use line (alloc_request::zone_purpose).
+allocation_result unified_cache_zone_allocate_owner(int          device_id,
+                                                    vram_zone_id zone,
+                                                    size_t       size,
+                                                    size_t       align   = 256,
+                                                    const char * purpose = nullptr) noexcept;
 
 // Free a sub-allocation from a VRAM zone (TLSF reclaim). Returns false when
 // exact allocation authority still has an independently admitted lease.

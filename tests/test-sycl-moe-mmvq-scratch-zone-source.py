@@ -576,7 +576,8 @@ def test_witness_scratch_tail_sums_inline():
 # ---- a blocked rebuild keeps the zone and says so ----
 
 KEEP_BINDS = "{ compute_arena_bind(); } #if GGML_SYCL_DNNL onednn_graph_direct_cap_snapshot_keep(); #endif };"
-KEEP_DEF = ("const auto keep_arena_as_built = [&]() { if (!compute_arena_ptr_ || !vram_owns(compute_arena_ptr_)) "
+KEEP_DEF = ("const auto keep_arena_as_built = [&]() { store_scratch_planned(false); "
+            "if (!compute_arena_ptr_ || !vram_owns(compute_arena_ptr_)) "
             + KEEP_BINDS)
 KEPT = "const size_t scratch_kept = zone_scratch_kept_bytes(scratch_plan, arena_zones.scratch);"
 BLOCKED = "if (scratch_kept < scratch_zone && !zone_arena_rebuild_allowed(holders)) {"
