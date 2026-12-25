@@ -900,15 +900,17 @@ def gate31_owner(files, bad):
 # --------------------------------------------------------------------------------------
 # gate 36: the override, the latch, the measure backend
 # --------------------------------------------------------------------------------------
+# model_placement_plan_owner (llama.cpp-7hcy) answers for one model: a model with no published plan is answered with
+# this thread's bound load candidate, never with another model's publication.
 ACCESSORS = ("ggml_sycl_global_plan_snapshot", "ggml_sycl_identity_plan_snapshot", "global_placement_plan_owner",
-             "cache_placement_coherence")
+             "cache_placement_coherence", "model_placement_plan_owner")
 LATCH_READERS = ("ggml_backend_sycl_device_supports_op", "ggml_sycl_op_is_host_gate_activation_chain",
                  "ggml_sycl_op_is_planned_on_host", "ggml_backend_sycl_device_offload_op")
 
 
 def gate36(files, bad):
     c = code(files, MAIN)
-    # The four accessors consult the override first.
+    # The five accessors consult the override first.
     for fn in ACCESSORS:
         bodies = func_bodies(c, fn)
         if len(bodies) != 1:
@@ -929,7 +931,7 @@ def gate36(files, bad):
             continue
         if re.match(r"\s*\)?\s*,\s*snapshot", c[m.end():m.end() + 40]) and "atomic_store" in c[max(0, m.start() - 40):m.start()]:
             continue
-        bad("gate 36: g_placement_publication is read in %s, which is not one of the four accessors" % fn)
+        bad("gate 36: g_placement_publication is read in %s, which is not one of the accessors" % fn)
     # bound_load_candidate has the named list. The two host-backing readers (design 5efe §4.3) are on it
     # because they answer for the bound load's staged plan only: a plan another load published must never bind
     # SYCL_Mapped buffers for this one, so they cannot fall back to the publication as the accessors do.
@@ -1311,9 +1313,12 @@ def mutants(files):
                 "static const ggml_sycl::lifecycle::ModelToken * ggml_sycl_dispatch_owner() {\n    return g_dispatch_owner_bound ? &g_dispatch_owner : nullptr;\n}\n"
                 "static bool ggml_sycl_stray_owner_read() { return ggml_sycl_dispatch_owner() != nullptr; }", "o1"),
            "is read in ggml_sycl_stray_owner_read")
+    # anchored on the scope's constructor: ggml_sycl_context_plan_owner asks the same question the same way
+    scope_owner = ("explicit ggml_sycl_dispatch_owner_scope(const ggml_backend_sycl_context * ctx) {\n"
+                   "        ggml_sycl::lifecycle::ModelToken owner{};\n")
     yield ("a scope built from the registry instead of the context",
-           edit(files, M, "        const bool                       bound = ggml_sycl_execution_current_owner(ctx, owner);",
-                "        owner = ggml_sycl::lifecycle::global_registry().current_active_token();\n"
+           edit(files, M, scope_owner + "        const bool                       bound = ggml_sycl_execution_current_owner(ctx, owner);",
+                scope_owner + "        owner = ggml_sycl::lifecycle::global_registry().current_active_token();\n"
                 "        const bool                       bound = true;", "o2"),
            "does not come from ggml_sycl_execution_current_owner")
     yield ("a second scope construction",
@@ -1424,7 +1429,7 @@ def mutants(files):
     yield ("a stray read of the publication",
            edit(files, M, "static size_t ggml_sycl_host_chunk_cap_constant() {",
                 "static bool ggml_sycl_stray_pub() { return std::atomic_load_explicit(&g_placement_publication, std::memory_order_acquire) != nullptr; }\nstatic size_t ggml_sycl_host_chunk_cap_constant() {", "g36b"),
-           "is not one of the four accessors")
+           "is not one of the accessors")
     yield ("a latch read going direct",
            edit(files, M, "static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {",
                 "static bool ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {\n    (void) g_moe_multi_gpu_active.load();", "g36c"),

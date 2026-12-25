@@ -603,6 +603,11 @@ load-bearing part) and clearing the three vectors (defense in depth; every
 read site bounds-checks, so an empty vector between reset and the next
 lazy rebuild reads as the correct cold-start "not yet classified").
 
+Since `llama.cpp-7hcy` those globals are gone. Each backend context has its own
+`ggml_sycl_layer_map`, seeded from the plan of the model it executes, and a load
+boundary (`g_layer_map_generation`) makes the next use seed it again. Resetting
+at the load boundary did not help two models that stay loaded together.
+
 ### 3. `g_moe_phase_tiled_demoted` / `g_moe_phase_i8_demoted` — real bug, found via the systematic sweep, low severity
 
 Both are `unordered_set<const ggml_tensor *>`, insert-only, keyed by raw
