@@ -180,6 +180,17 @@ int main() {
                                         fx.finder(), LLAMA_LAZY_MODE_ON, LLAMA_LAZY_MODE_ON, false, true);
         CHECK(!g3n.has("per_layer_token_embd.weight"), "gemma3n got a row for the same-named, unflagged tensor");
         CHECK(g3n.rows().empty(), "gemma3n declares nothing, yet %zu rows", g3n.rows().size());
+
+        // every arch whose model creates the table with TENSOR_READ_LAZY passes the check create_tensor() makes
+        for (const llm_arch a : { LLM_ARCH_QWEN4EXP, LLM_ARCH_GEMMA4, LLM_ARCH_DEEPSEEK41, LLM_ARCH_HY_V4_FLASH }) {
+            llama_lazy_range_record rec;
+            llama_lazy_range_record_prefill(rec, a, hp, llama_model_lazy_tensor_names(a), fx.finder(),
+                                            LLAMA_LAZY_MODE_AUTO, LLAMA_LAZY_MODE_AUTO, true, true);
+            CHECK(rec.has("per_layer_token_embd.weight"), "%s creates the table lazy and got no row", llm_arch_name(a));
+            if (rec.has("per_layer_token_embd.weight")) {
+                llama_lazy_range_check_create(rec, a, "per_layer_token_embd.weight", true);
+            }
+        }
     }
 
     // ---- the eligibility matrix ----

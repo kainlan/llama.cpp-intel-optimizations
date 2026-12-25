@@ -963,15 +963,26 @@ static std::vector<llama_measure_dummy_entry> llama_model_measure_weights(const 
 #endif  // GGML_USE_SYCL || GGML_BACKEND_DL
 
 const std::vector<std::string> & llama_model_lazy_tensor_names(llm_arch arch) {
-    // the two architectures that create a table with TENSOR_READ_LAZY: qwen4exp
-    // (src/models/qwen4exp.cpp) and gemma4 (src/models/gemma4.cpp)
+    // the four architectures that create a table with TENSOR_READ_LAZY: qwen4exp
+    // (src/models/qwen4exp.cpp), gemma4 (src/models/gemma4.cpp), deepseek41
+    // (src/models/deepseek41.cpp) and hy-v4-flash (src/models/hy-v4-flash.cpp)
     static const std::vector<std::string> qwen4exp = { LLM_TN(LLM_ARCH_QWEN4EXP)(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str() };
     static const std::vector<std::string> gemma4   = { LLM_TN(LLM_ARCH_GEMMA4)(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str() };
+    static const std::vector<std::string> deepseek41 = {
+        LLM_TN(LLM_ARCH_DEEPSEEK41)(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str()
+    };
+    static const std::vector<std::string> hy_v4_flash = {
+        LLM_TN(LLM_ARCH_HY_V4_FLASH)(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight").str()
+    };
     static const std::vector<std::string> none;
 
     switch (arch) {
         case LLM_ARCH_QWEN4EXP: return qwen4exp;
         case LLM_ARCH_GEMMA4:   return gemma4;
+        case LLM_ARCH_DEEPSEEK41:
+            return deepseek41;
+        case LLM_ARCH_HY_V4_FLASH:
+            return hy_v4_flash;
         default:                return none;
     }
 }
@@ -1076,6 +1087,9 @@ llama_lazy_tensor_attrs llama_model_lazy_tensor_attrs(llm_arch arch, const llama
                 return { 1, 0, false };
             }
             return unknown;
+        // neither graph reads its table from the storage tier, so no attribute is consulted
+        case LLM_ARCH_DEEPSEEK41:
+        case LLM_ARCH_HY_V4_FLASH:
         default:
             return unknown;
     }
