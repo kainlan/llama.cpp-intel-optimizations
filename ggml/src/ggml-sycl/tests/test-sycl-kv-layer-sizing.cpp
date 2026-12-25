@@ -36,6 +36,9 @@
 //   llama_kv_cache_iswa::llama_kv_cache_iswa()'s size_swa; see that
 //   function's own comment for the full derivation and the
 //   GPU-run numbers it was checked against.
+//   (Since llama.cpp-t2kv a stream also has room for the drafted rows a
+//   sequence can take back; kv_layer_cells(), kv-runtime-demotion.hpp, has
+//   the formula.)
 //
 // This test exercises the REAL ggml_sycl::placement_kv_info and
 // ggml_sycl::placement_plan -- no mock reimplementation. Both structs are

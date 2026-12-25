@@ -473,8 +473,9 @@ private:
     // What the last decode of a sequence lets the caller take back. If that llama_decode() had a tree, or more than one
     // row and at most 1 + LLAMA_KV_N_DRAFT_MAX of them, the rows after the first one can be removed again, so the
     // window of the row that follows the first one is kept until the sequence is decoded again. A longer decode is not
-    // held, and seq_rm() warns if rows are removed from it and the window before them is gone. A tree is held whatever
-    // its size while it is pending; seq_commit_path() releases one of more than 1 + LLAMA_KV_N_DRAFT_MAX rows.
+    // held, and seq_rm() warns if rows are removed from it and the window before them is gone.
+    // A tree is held whatever its size. seq_commit_path() releases one of more than 1 + LLAMA_KV_N_DRAFT_MAX rows; if
+    // its rows are taken back with seq_rm() instead, it is held until the sequence is decoded again.
     struct seq_rollback {
         llama_pos first  = -1;  // the lowest position of that decode, -1 if there is none
         uint32_t  n_rows = 0;   // the rows of the sequence in that decode
