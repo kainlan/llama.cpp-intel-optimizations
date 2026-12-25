@@ -448,6 +448,8 @@ static void room_set_env(const char * name, const char * value) {
 static void test_decode_room() {
     // a room reads its hooks when it is made: a caller's environment must not change what is tested here
     room_set_env("GGML_SYCL_KV_DECODE_ROOM_HOST", nullptr);
+    room_set_env("GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY", nullptr);
+    room_set_env("GGML_SYCL_KV_DECODE_ROOM_SHADOW", nullptr);
 
     std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
     init_model(*model, ROOM_N_LAYER);

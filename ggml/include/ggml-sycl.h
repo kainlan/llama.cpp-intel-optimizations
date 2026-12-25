@@ -2606,6 +2606,16 @@ GGML_BACKEND_API size_t                     ggml_backend_sycl_plan_caps_freeze_c
 GGML_BACKEND_API size_t ggml_backend_sycl_test_park_tenant_staging(ggml_backend_t backend, size_t nbytes);
 GGML_BACKEND_API size_t ggml_backend_sycl_test_tenant_staging_count(ggml_backend_t backend);
 GGML_BACKEND_API bool   ggml_backend_sycl_test_graph_exit(ggml_backend_t backend, bool recorded, bool replayed);
+// The decode KV room on a real device without a model: open holds a room of one slot of `slot_bytes` on the backend's
+// device and close drops it.  delayed_write queues on the graphs' queue a host task that sleeps `delay_ms` (and then
+// throws, with `fail`) and after it a write of `size` bytes at `data` into the room tensor `dst`.
+GGML_BACKEND_API bool   ggml_backend_sycl_test_kv_room_open(ggml_backend_t backend, size_t slot_bytes);
+GGML_BACKEND_API void   ggml_backend_sycl_test_kv_room_close(ggml_backend_t backend);
+GGML_BACKEND_API bool   ggml_backend_sycl_test_kv_room_delayed_write(ggml_tensor * dst,
+                                                                     const void *  data,
+                                                                     size_t        size,
+                                                                     int           delay_ms,
+                                                                     bool          fail);
 GGML_BACKEND_API uint32_t                   ggml_backend_sycl_plan_caps_freeze_count(ggml_backend_sycl_plan_caps_t caps,
                                                                                      ggml_backend_buffer_type_t    buft);
 GGML_BACKEND_API int                        ggml_backend_sycl_plan_caps_live(void);

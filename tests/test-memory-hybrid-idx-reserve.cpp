@@ -168,7 +168,9 @@ struct room_fixture {
     uint64_t    n_submits    = 0;
     bool        fail_move_in = false;
     llama_token token        = 1;
-    std::string dev_log;  // the lines of `dev`'s decodes
+    std::string dev_log;         // the lines of `dev`'s decodes
+    bool        mtp    = false;  // both contexts run the draft graph of the model's MTP block
+    llama_pos   n_past = 0;
 
     llama_model_ptr   model;
     llama_context_ptr host;
@@ -176,8 +178,13 @@ struct room_fixture {
     llama_kv_room *   room = nullptr;  // of `dev`
 
     // dense: the GGUF names no compress ratio, so the model has no k-pool and no k-pool graph input
-    bool init(uint32_t n_ctx = 512, uint32_t n_room = 256, bool dense = false) {
-        gguf_context_ptr gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, moe_mandatory(LLM_ARCH_QWEN4EXP));
+    bool init(uint32_t n_ctx = 512, uint32_t n_room = 256, bool dense = false, bool with_mtp = false) {
+        mtp                   = with_mtp;
+        // with MTP, one layer more: a linear and an attention layer stay in the trunk
+        gguf_context_ptr gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, moe_mandatory(LLM_ARCH_QWEN4EXP), mtp ? 3 : 0);
+        if (mtp) {
+            gguf_set_val_u32(gguf.get(), "qwen4exp.nextn_predict_layers", 1);
+        }
         if (dense) {
             gguf_remove_key(gguf.get(), "qwen4exp.attention.compress_ratios");
         }
@@ -189,6 +196,7 @@ struct room_fixture {
         mp.n_gpu_layers                         = 0;
         mp.load_mode                            = LLAMA_LOAD_MODE_NONE;
         mp.use_extra_bufts                      = false;
+        mp.load_mtp                             = mtp;
 
         tensor_data_params tp = { 1234, 0.1f };
         model.reset(llama_model_init_from_user(gguf.get(), set_tensor_data, &tp, mp));
@@ -204,6 +212,7 @@ struct room_fixture {
         cp.n_ubatch             = 64;
         cp.n_threads            = 1;
         cp.n_threads_batch      = 1;
+        cp.ctx_type             = mtp ? LLAMA_CONTEXT_TYPE_MTP : LLAMA_CONTEXT_TYPE_DEFAULT;
 
         host.reset(llama_init_from_model(model.get(), cp));
 
@@ -239,6 +248,30 @@ struct room_fixture {
         return true;
     }
 
+    // Decodes the next tokens of the sequence. A draft context takes the target's hidden state with each token.
+    int decode(llama_context * ctx, std::vector<llama_token> & tokens) const {
+        if (!mtp) {
+            return llama_decode(ctx, llama_batch_get_one(tokens.data(), tokens.size()));
+        }
+
+        std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(llama_batch_ext_init(ctx),
+                                                                                llama_batch_ext_free);
+        std::vector<float>                                                state(llama_model_n_embd(model.get()) * 4);
+        for (size_t t = 0; t < tokens.size(); ++t) {
+            const llama_pos pos = n_past + t;
+            const int32_t   idx = llama_batch_ext_add_token(batch.get(), 0, tokens[t]);
+            for (size_t j = 0; j < state.size(); ++j) {
+                state[j] = 0.01f * ((int) ((tokens[t] + j) % 13) - 6);
+            }
+            if (idx < 0 || !llama_batch_ext_set_pos(batch.get(), idx, &pos) ||
+                !llama_batch_ext_set_embd_state(batch.get(), idx, { state.data(), 1, state.size() })) {
+                return -1;
+            }
+            llama_batch_ext_set_output_logits(batch.get(), idx, t + 1 == tokens.size());
+        }
+        return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    }
+
     // Decodes the same n_tokens in both contexts and compares the logits. The form of dev's graph: the names of its
     // K and V, which are all of one form.
     llama_kv_form step(int32_t n_tokens, int i) {
@@ -249,14 +282,15 @@ struct room_fixture {
             tokens.push_back(1 + (token++ % (n_vocab - 1)));
         }
         refs = {};
-        CHECK(llama_decode(host.get(), llama_batch_get_one(tokens.data(), n_tokens)) == 0, "step %d, host", i);
+        CHECK(decode(host.get(), tokens) == 0, "step %d, host", i);
         ggml_log_callback log_callback  = nullptr;
         void *            log_user_data = nullptr;
         llama_log_get(&log_callback, &log_user_data);
         llama_log_set(collect_log, &dev_log);
-        const int ret = llama_decode(dev.get(), llama_batch_get_one(tokens.data(), n_tokens));
+        const int ret = decode(dev.get(), tokens);
         llama_log_set(log_callback, log_user_data);
         CHECK(ret == 0, "step %d, room", i);
+        n_past += n_tokens;
         CHECK((refs.host > 0) != (refs.room > 0), "step %d names %u host and %u room tensors", i, refs.host, refs.room);
 
         const llama_kv_form form = refs.room > 0 ? LLAMA_KV_FORM_ROOM : LLAMA_KV_FORM_HOST;
@@ -422,6 +456,34 @@ static void run_room_reserve() {
     fprintf(stderr, "test-memory-hybrid-idx-reserve: the room's graph reserve checked\n");
 }
 
+// The draft graph of an MTP block is keyed on the form as well: a host-form step between room steps of the same shape
+// names the host tensors.
+static void run_room_mtp() {
+    room_fixture f;
+    // without the k-pool, whose row-list group differs between the forms and would refuse the reuse by itself
+    if (!f.init(512, 256, true, true)) {
+        return;
+    }
+
+    f.step(20, 0);
+    // a stay long enough for the next step after the fallback to move in at once
+    constexpr int LONG_STAY = llama_kv_room_stay::MIN_STAY + 1;
+    for (int i = 1; i <= LONG_STAY + 2; ++i) {
+        const bool to_host = i == LONG_STAY + 1;
+        if (to_host) {
+            CHECK(f.room->take_back(), "step %d: no take back", i);
+            f.room->mark(LLAMA_KV_FORM_HOST, 0);
+        }
+        f.fail_move_in           = to_host;
+        const llama_kv_form form = f.step(1, i);
+        f.fail_move_in           = false;
+        CHECK(form == (to_host ? LLAMA_KV_FORM_HOST : LLAMA_KV_FORM_ROOM), "draft step %d ran in %s form", i,
+              form == LLAMA_KV_FORM_ROOM ? "room" : "host");
+    }
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: the draft graph's form checked\n");
+}
+
 static void set_env(const char * name, const char * value) {
 #ifdef _WIN32
     _putenv_s(name, value != nullptr ? value : "");
@@ -537,6 +599,7 @@ int main() {
     run_room_forced_moves(true);
     run_room_forced_moves(false);
     run_room_reserve();
+    run_room_mtp();
     run_room_decode(false);
     run_room_decode(true);
     run_room_stay();
