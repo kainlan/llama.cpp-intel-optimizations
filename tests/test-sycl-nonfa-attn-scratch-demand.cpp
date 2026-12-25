@@ -308,7 +308,7 @@ void test_headroom_predicate() {
     check(unified_cache_nonfa_attn_scratch_fits_headroom(0, reserve, fit_zone),
           "free_bytes exactly equal to the reserve fits a zero demand");
 
-    // unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(, fit_zone): the
+    // unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(free, fit_zone): the
     // inverse of fits_headroom()'s own comparison (free - reserve, clamped
     // to 0). Boundary rows first, independent of any hardware figure.
     check(unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(reserve, fit_zone) == 0,

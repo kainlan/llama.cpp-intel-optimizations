@@ -119,6 +119,7 @@ int main(int argc, char ** argv) {
     model_params.devices            = params.devices.data();
     model_params.load_mode          = params.load_mode;
     model_params.check_tensors      = params.check_tensors;
+    model_params.flash_attn_type_hint = params.flash_attn_type;
 
     llama_model * model = llama_model_load_from_file(params.model.path.c_str(), model_params);
     if (!model) {

@@ -352,9 +352,11 @@ Each now takes less of the zone:
 **A load without flash attention** keeps the 512 MiB default (llama.cpp-ni7y): the guard's outside-arena reserve was
 fitted with that zone, and a context that opened then must still open. On the B50 figures the guard admits 7424 tokens
 with it and 3328 with a 128 MiB zone. `llama_model_params::flash_attn_type_hint` carries the setting to the load
-(`common_model_params_to_llama`, `llama-bench`), the placement envelope carries DISABLED for it and for an architecture
-that forces flash attention off (`llm_arch_forces_flash_attn_off`), and the inventory publishes it for the device ahead
-of the ensure that sizes the zones (`unified_cache_set_planned_flash_attn_off`). It raises the default alone. The floor
+(`common_model_params_to_llama`, `llama-bench`, the diffusion CLI, libmtmd's own layer loads;
+`test-sycl-ctx-hint-default-source` checks every hand-built load), the placement envelope carries DISABLED for it and
+for an architecture that forces flash attention off (`llm_arch_forces_flash_attn_off`), and the inventory publishes it
+for the device ahead of the ensure that sizes the zones (`unified_cache_set_planned_flash_attn_off`). It raises the
+default alone. The floor
 stays the arena size (`ggml_sycl_compute_arena_bytes`, 128 MiB), which is also what the load reserves in the zone and
 what the chunk-cap probe counts, so a second such load beside a live model keeps a 128 MiB zone and is not refused.
 `GGML_SYCL_COMPUTE_ARENA_MB` wins over it.

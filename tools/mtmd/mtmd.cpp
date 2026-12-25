@@ -664,7 +664,12 @@ static void mtmd_owned_llama_set_tensor_data(ggml_tensor * t, void * user_data) 
 }
 
 // the layers are the tensors "<prefix>blk.*" and "<prefix>output_norm.*" of the mmproj, n_tensors receives their count
-static llama_model * mtmd_owned_llama_load(const char * fname, ggml_backend_dev_t device, gguf_context * gdst, const std::string & prefix, size_t & n_tensors) {
+static llama_model * mtmd_owned_llama_load(const char *          fname,
+                                           ggml_backend_dev_t    device,
+                                           gguf_context *        gdst,
+                                           const std::string &   prefix,
+                                           llama_flash_attn_type flash_attn_type,
+                                           size_t &              n_tensors) {
     ggml_context * meta = nullptr;
     gguf_init_params gparams = { /*no_alloc =*/ true, /*ctx =*/ &meta };
     gguf_context_ptr gsrc(gguf_init_from_file(fname, gparams));
@@ -692,6 +697,7 @@ static llama_model * mtmd_owned_llama_load(const char * fname, ggml_backend_dev_
     }
 
     llama_model_params mparams = llama_model_default_params();
+    mparams.flash_attn_type_hint = flash_attn_type;  // of the context these layers run in
     std::vector<ggml_backend_dev_t> devs;
     if (device && ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_CPU) {
         devs = { device, nullptr };
@@ -708,7 +714,10 @@ static llama_model * mtmd_owned_llama_load(const char * fname, ggml_backend_dev_
 }
 
 // yue2: the NAR layers are a qwen3 text model
-static llama_model * mtmd_yue2_nar_load(const char * fname, ggml_backend_dev_t device, const mtmd_hparams & hparams) {
+static llama_model * mtmd_yue2_nar_load(const char *          fname,
+                                        ggml_backend_dev_t    device,
+                                        const mtmd_hparams &  hparams,
+                                        llama_flash_attn_type flash_attn_type) {
     const llm_arch arch = LLM_ARCH_QWEN3;
     gguf_context_ptr gdst(gguf_init_empty());
     auto key = [&](llm_kv kv) { return llama_arch_kv_name(arch, kv); };
@@ -725,7 +734,7 @@ static llama_model * mtmd_yue2_nar_load(const char * fname, ggml_backend_dev_t d
     gguf_set_val_f32(gdst.get(), key(LLM_KV_ROPE_FREQ_BASE).c_str(),                mtmd_graph_yue2_gen::rope_theta);
 
     size_t n_tensors = 0;
-    llama_model * model = mtmd_owned_llama_load(fname, device, gdst.get(), "a.gen.nar.", n_tensors);
+    llama_model * model = mtmd_owned_llama_load(fname, device, gdst.get(), "a.gen.nar.", flash_attn_type, n_tensors);
     if (n_tensors != (size_t) hparams.n_layer * 11 + 1) {
         llama_model_free(model);
         throw std::runtime_error("yue2: unexpected NAR tensors in the mmproj");
@@ -734,7 +743,12 @@ static llama_model * mtmd_yue2_nar_load(const char * fname, ggml_backend_dev_t d
 }
 
 // tiny-voca: the prosody and acoustic stacks, same arch as the text model
-static llama_model * mtmd_tiny_voca_stack_load(const char * fname, ggml_backend_dev_t device, const mtmd_hparams & hparams, const char * prefix, int n_layer) {
+static llama_model * mtmd_tiny_voca_stack_load(const char *          fname,
+                                               ggml_backend_dev_t    device,
+                                               const mtmd_hparams &  hparams,
+                                               const char *          prefix,
+                                               int                   n_layer,
+                                               llama_flash_attn_type flash_attn_type) {
     const llm_arch arch = LLM_ARCH_TINY_VOCA;
     gguf_context_ptr gdst(gguf_init_empty());
     auto key = [&](llm_kv kv) { return llama_arch_kv_name(arch, kv); };
@@ -752,7 +766,7 @@ static llama_model * mtmd_tiny_voca_stack_load(const char * fname, ggml_backend_
     gguf_set_val_bool(gdst.get(), key(LLM_KV_ATTENTION_CAUSAL).c_str(),             false);
 
     size_t n_tensors = 0;
-    llama_model * model = mtmd_owned_llama_load(fname, device, gdst.get(), prefix, n_tensors);
+    llama_model * model     = mtmd_owned_llama_load(fname, device, gdst.get(), prefix, flash_attn_type, n_tensors);
     if (n_tensors != (size_t) n_layer * 18 + 2) {
         llama_model_free(model);
         throw std::runtime_error(mtmd_format("tiny_voca: unexpected tensors under %s in the mmproj", prefix));
@@ -761,7 +775,10 @@ static llama_model * mtmd_tiny_voca_stack_load(const char * fname, ggml_backend_
 }
 
 // voxcpm2: the residual LM is a granite text model with RoPE off, its sizes come from the tensor shapes
-static llama_model * mtmd_voxcpm2_res_load(const char * fname, ggml_backend_dev_t device, const mtmd_hparams & hparams) {
+static llama_model * mtmd_voxcpm2_res_load(const char *          fname,
+                                           ggml_backend_dev_t    device,
+                                           const mtmd_hparams &  hparams,
+                                           llama_flash_attn_type flash_attn_type) {
     using g = mtmd_graph_voxcpm2_gen;
     ggml_context * meta = nullptr;
     gguf_init_params gparams = { /*no_alloc =*/ true, /*ctx =*/ &meta };
@@ -808,7 +825,7 @@ static llama_model * mtmd_voxcpm2_res_load(const char * fname, ggml_backend_dev_
     gguf_set_val_bool(dst, key(LLM_KV_ROPE_SCALING_FINETUNED).c_str(),        false);
 
     size_t n_tensors = 0;
-    llama_model * model = mtmd_owned_llama_load(fname, device, dst, "a.gen.res.", n_tensors);
+    llama_model * model     = mtmd_owned_llama_load(fname, device, dst, "a.gen.res.", flash_attn_type, n_tensors);
     if (n_tensors != (size_t) n_layer * 9 + 1) {
         llama_model_free(model);
         throw std::runtime_error("voxcpm2: unexpected residual LM tensors in the mmproj");
@@ -978,18 +995,21 @@ struct mtmd_context {
             ctx_gen_a = std::make_unique<mtmd_subcontext>(*models.gen_a, *backends, sctx_params);
         }
         if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_YUE2_GEN && !no_alloc) {
-            yue2_nar.reset(mtmd_yue2_nar_load(mmproj_fname, device, models.gen_a->hparams));
+            yue2_nar.reset(mtmd_yue2_nar_load(mmproj_fname, device, models.gen_a->hparams, ctx_params.flash_attn_type));
             yue2_flash_attn = ctx_params.flash_attn_type;
         }
         if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_VOXCPM2_GEN && !no_alloc) {
-            voxcpm2_res.reset(mtmd_voxcpm2_res_load(mmproj_fname, device, models.gen_a->hparams));
+            voxcpm2_res.reset(
+                mtmd_voxcpm2_res_load(mmproj_fname, device, models.gen_a->hparams, ctx_params.flash_attn_type));
             voxcpm2_flash_attn = ctx_params.flash_attn_type;
         }
         if (models.gen_a && models.gen_a->proj_type == PROJECTOR_TYPE_TINY_VOCA && !no_alloc) {
             using g = mtmd_graph_tiny_voca;
             const auto & hp = models.gen_a->hparams;
-            tiny_voca_prosody .reset(mtmd_tiny_voca_stack_load(mmproj_fname, device, hp, "a.gen.prosody.",  g::n_prosody_layer));
-            tiny_voca_acoustic.reset(mtmd_tiny_voca_stack_load(mmproj_fname, device, hp, "a.gen.acoustic.", g::n_acoustic_layer));
+            tiny_voca_prosody.reset(mtmd_tiny_voca_stack_load(mmproj_fname, device, hp, "a.gen.prosody.",
+                                                              g::n_prosody_layer, ctx_params.flash_attn_type));
+            tiny_voca_acoustic.reset(mtmd_tiny_voca_stack_load(mmproj_fname, device, hp, "a.gen.acoustic.",
+                                                               g::n_acoustic_layer, ctx_params.flash_attn_type));
             tiny_voca_flash_attn = ctx_params.flash_attn_type;
         }
         for (size_t i = 0; i < backends->ptrs.size(); ++i) {
