@@ -3,11 +3,21 @@
 // Copyright (C) 2024-2026 Intel Corporation
 // SPDX-License-Identifier: MIT
 //
-// The row-list flash attention of fattn-qsa-rows.cpp on a device, against the CPU backend on the same graph. Every cell
-// the list does not name holds NaN, so one wrong read shows in the result. Where there is one stream, the same op is
-// also run as the masked kernel over all cells (on clean K and V), and the row list must be no less exact than that.
+// The row-list flash attention of fattn-qsa-rows.cpp on a device, against today's CPU: the CPU backend on the graph the
+// model builds today, the masked form with a dense mask. Every cell the list does not name holds NaN in the row-list
+// form, so one wrong read shows in the result. K and V are stored as the KV cache stores
+// them, [dim, n_head_kv, n_kv], and read through a permuted view.
+//
+// A case passes when its distance from today's CPU is not above the distance between the two CPU paths (the normal one
+// and the reference one) on that graph, or not above the device's masked kernel on it (the ruling of 2026-12-23 in
+// docs/design/sycl-kv-commits-with-fill.md, section 6, and the masked kernel as the second bound).
+//
+// --variants runs every device kernel of fattn-qsa-rows.hpp through qsa_rows::launch on a queue of its own: the same
+// accuracy rule for each on every case, and on the timed cases the median device time (event profiling).
+//
 // Needs a SYCL device and no model. Exits 77 without a device.
 
+#include "fattn-qsa-rows-kernel.hpp"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -20,9 +30,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -37,8 +49,9 @@ struct spec {
     int          n_rows;  // row list length
     bool         q_f16;
     bool         timed;
-    int          n_kv  = 0;  // cells of K and V, 0: twice the list
-    int          n_pad = 0;  // entries at the end of the list that are padding (-1)
+    int          n_kv    = 0;  // cells of K and V, 0: twice the list
+    int          n_pad   = 0;  // entries at the end of the list that are padding (-1)
+    int          n_block = 0;  // > 0: blocks of this many cells, ascending, then the last cells of K and V; one stream
 };
 
 // Host contents of one case. K and V are [head_dim, n_kv, n_head_kv], rows [n_rows, n_stream], mask
@@ -59,8 +72,30 @@ struct inputs {
 constexpr float NEG   = -std::numeric_limits<float>::infinity();
 constexpr float SCALE = 0.125f;
 
-// The listed cells are drawn at random over the whole K and V. The last query row of the last stream has no live cell when there
-// is more than one query row.
+// What a decode step of QSA lists: whole blocks in ascending order, then the cells of the incomplete last block.
+void fill_block_list(const spec & s, int n_kv, std::mt19937 & rng, std::vector<int32_t> & rows) {
+    const int            live = s.n_rows - s.n_pad;
+    const int            tail = live % s.n_block;
+    std::vector<int32_t> blocks(n_kv / s.n_block - 1);
+    std::iota(blocks.begin(), blocks.end(), 0);
+    std::shuffle(blocks.begin(), blocks.end(), rng);
+    blocks.resize(live / s.n_block);
+    std::sort(blocks.begin(), blocks.end());
+
+    size_t e = 0;
+    for (int32_t b : blocks) {
+        for (int i = 0; i < s.n_block; ++i) {
+            rows[e++] = b * s.n_block + i;
+        }
+    }
+    for (int i = 0; i < tail; ++i) {
+        rows[e++] = n_kv - tail + i;
+    }
+    std::fill(rows.begin() + e, rows.end(), -1);
+}
+
+// Without n_block the listed cells are drawn at random over the whole K and V. The last query row of the last stream has
+// no live cell when there is more than one query row.
 inputs make_inputs(const spec & s) {
     std::mt19937                          rng(1234 + s.n_rows + s.head_dim);
     std::uniform_real_distribution<float> val(-1.0f, 1.0f);
@@ -91,8 +126,11 @@ inputs make_inputs(const spec & s) {
         std::copy(cells.begin(), cells.begin() + s.n_rows, in.rows.begin() + (size_t) st * s.n_rows);
         std::fill_n(in.rows.begin() + (size_t) (st + 1) * s.n_rows - s.n_pad, s.n_pad, -1);
     }
-    // entries the kernel must not read
-    if (s.n_rows >= 8) {
+    if (s.n_block > 0) {
+        GGML_ASSERT(s.n_stream == 1);
+        fill_block_list(s, in.n_kv, rng, in.rows);
+    } else if (s.n_rows >= 8) {
+        // entries the kernel must not read
         in.rows[1] = -1;
         in.rows[5] = in.n_kv + 3;
     }
@@ -143,7 +181,7 @@ inputs make_inputs(const spec & s) {
     return in;
 }
 
-// The mask of the masked kernel: [n_kv, n_batch], -inf in every cell the list does not name. One stream only.
+// The mask of the masked form: [n_kv, n_batch], -inf in every cell the list does not name. One stream (stream_of).
 std::vector<float> dense_mask(const spec & s, const inputs & in) {
     std::vector<float> m((size_t) in.n_kv * s.n_batch, NEG);
     for (int b = 0; b < s.n_batch; ++b) {
@@ -167,7 +205,56 @@ void set_f32(ggml_tensor * t, const std::vector<float> & x) {
     ggml_backend_tensor_set(t, h.data(), 0, ggml_nbytes(t));
 }
 
+// [dim, n_kv, n_head_kv] to [dim, n_head_kv, n_kv], the storage of the KV cache.
+std::vector<float> to_cache_layout(const std::vector<float> & x, int dim, int n_kv, int n_head_kv) {
+    std::vector<float> out(x.size());
+    for (int h = 0; h < n_head_kv; ++h) {
+        for (int c = 0; c < n_kv; ++c) {
+            std::copy_n(x.begin() + ((size_t) h * n_kv + c) * dim, dim,
+                        out.begin() + ((size_t) c * n_head_kv + h) * dim);
+        }
+    }
+    return out;
+}
+
 enum class form { CPU_ROWS, DEVICE_ROWS, DEVICE_MASKED };
+
+// The tensors of the one-node graph of a form. kc and vc hold the data, k and v are the views the op reads.
+struct op_tensors {
+    ggml_tensor * q;
+    ggml_tensor * kc;
+    ggml_tensor * vc;
+    ggml_tensor * mask;
+    ggml_tensor * rows;  // null for the masked form
+    ggml_tensor * out;
+};
+
+op_tensors build(ggml_context * ctx, const spec & s, const inputs & in, bool masked) {
+    op_tensors t;
+    t.q = ggml_new_tensor_4d(ctx, s.q_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, s.head_dim, s.n_batch, s.n_head, s.n_stream);
+    t.kc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, s.head_dim, s.n_head_kv, in.n_kv);
+    t.vc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, s.head_dim, s.n_head_kv, in.n_kv);
+    t.mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, masked ? in.n_kv : s.n_rows, s.n_batch, 1, s.n_stream);
+    t.rows = masked ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, s.n_rows, s.n_stream);
+
+    ggml_set_input(t.q);
+    ggml_set_input(t.kc);
+    ggml_set_input(t.vc);
+    ggml_set_input(t.mask);
+    ggml_set_name(t.mask, "attn_mask");
+
+    ggml_tensor * k = ggml_permute(ctx, t.kc, 0, 2, 1, 3);
+    ggml_tensor * v = ggml_permute(ctx, t.vc, 0, 2, 1, 3);
+    if (masked) {
+        t.out = ggml_flash_attn_ext(ctx, t.q, k, v, t.mask, SCALE, 0.0f, 0.0f);
+    } else {
+        ggml_set_input(t.rows);
+        ggml_set_name(t.rows, "kv_rows");
+        t.out = ggml_flash_attn_ext_rows(ctx, t.q, k, v, t.mask, t.rows, SCALE, 0.0f, 0.0f);
+    }
+    ggml_set_output(t.out);
+    return t;
+}
 
 // Builds the one-node graph of the form, runs it `repeat` times and returns the result and the fastest run.
 std::vector<float> run(ggml_backend_t backend, const spec & s, const inputs & in, form f, int repeat, double * ms) {
@@ -175,42 +262,22 @@ std::vector<float> run(ggml_backend_t backend, const spec & s, const inputs & in
     ggml_context *   ctx = ggml_init(ip);
     GGML_ASSERT(ctx);
 
-    const bool masked = f == form::DEVICE_MASKED;
-    const bool cpu    = f == form::CPU_ROWS;
-
-    ggml_tensor * q =
-        ggml_new_tensor_4d(ctx, s.q_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, s.head_dim, s.n_batch, s.n_head, s.n_stream);
-    ggml_tensor * k    = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, s.head_dim, in.n_kv, s.n_head_kv);
-    ggml_tensor * v    = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, s.head_dim, in.n_kv, s.n_head_kv);
-    ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, masked ? in.n_kv : s.n_rows, s.n_batch, 1, s.n_stream);
-    ggml_tensor * rows = masked ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, s.n_rows, s.n_stream);
-
-    ggml_set_input(q);
-    ggml_set_input(mask);
-    ggml_set_name(mask, "attn_mask");
-
-    ggml_tensor * out;
-    if (masked) {
-        out = ggml_flash_attn_ext(ctx, q, k, v, mask, SCALE, 0.0f, 0.0f);
-    } else {
-        ggml_set_input(rows);
-        ggml_set_name(rows, "kv_rows");
-        out = ggml_flash_attn_ext_rows(ctx, q, k, v, mask, rows, SCALE, 0.0f, 0.0f);
-    }
-    ggml_set_output(out);
+    const bool       masked = f == form::DEVICE_MASKED;
+    const bool       cpu    = f == form::CPU_ROWS;
+    const op_tensors t      = build(ctx, s, in, masked);
 
     ggml_cgraph * graph = ggml_new_graph(ctx);
-    ggml_build_forward_expand(graph, out);
+    ggml_build_forward_expand(graph, t.out);
     ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
     GGML_ASSERT(buffer);
 
-    set_f32(q, in.q);
-    set_f32(k, masked ? in.k_clean : in.k);
-    set_f32(v, masked ? in.v_clean : in.v);
-    set_f32(mask, masked ? dense_mask(s, in) : cpu ? in.mask_ref : in.mask);
-    if (rows) {
+    set_f32(t.q, in.q);
+    set_f32(t.kc, to_cache_layout(masked ? in.k_clean : in.k, s.head_dim, in.n_kv, s.n_head_kv));
+    set_f32(t.vc, to_cache_layout(masked ? in.v_clean : in.v, s.head_dim, in.n_kv, s.n_head_kv));
+    set_f32(t.mask, masked ? dense_mask(s, in) : cpu ? in.mask_ref : in.mask);
+    if (t.rows) {
         const std::vector<int32_t> & r = cpu ? in.rows_ref : in.rows;
-        ggml_backend_tensor_set(rows, r.data(), 0, ggml_nbytes(rows));
+        ggml_backend_tensor_set(t.rows, r.data(), 0, ggml_nbytes(t.rows));
     }
 
     double best = 0.0;
@@ -228,8 +295,8 @@ std::vector<float> run(ggml_backend_t backend, const spec & s, const inputs & in
         *ms = best;
     }
 
-    std::vector<float> result(ggml_nelements(out));
-    ggml_backend_tensor_get(out, result.data(), 0, ggml_nbytes(out));
+    std::vector<float> result(ggml_nelements(t.out));
+    ggml_backend_tensor_get(t.out, result.data(), 0, ggml_nbytes(t.out));
 
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
@@ -258,17 +325,228 @@ error compare(const std::vector<float> & got, const std::vector<float> & ref) {
     return e;
 }
 
+// One stream of a case as a case of its own. K and V have no stream axis, so every stream reads all of them.
+inputs stream_of(const spec & s, const inputs & in, int st) {
+    const auto part = [&](const auto & x) {
+        const size_t len = x.size() / s.n_stream;
+        return std::decay_t<decltype(x)>(x.begin() + st * len, x.begin() + (st + 1) * len);
+    };
+    inputs one   = in;
+    one.q        = part(in.q);
+    one.rows     = part(in.rows);
+    one.mask     = part(in.mask);
+    one.rows_ref = part(in.rows_ref);
+    one.mask_ref = part(in.mask_ref);
+    return one;
+}
+
+// The graph the model builds today for the case: the masked form over every cell. ggml_flash_attn_ext takes one stream
+// of K and V per stream of Q, so the streams run one at a time and their outputs are joined.
+std::vector<float> run_masked(ggml_backend_t backend, const spec & s, const inputs & in, int repeat, double * ms) {
+    spec one     = s;
+    one.n_stream = 1;
+    std::vector<float> out;
+    for (int st = 0; st < s.n_stream; ++st) {
+        const std::vector<float> part = run(backend, one, stream_of(s, in, st), form::DEVICE_MASKED, repeat, ms);
+        out.insert(out.end(), part.begin(), part.end());
+    }
+    return out;
+}
+
+// What a case is judged against: today's CPU result, the distance between the two CPU paths on the same graph, and
+// the masked kernel's error. cpu_rows, the CPU with the row list, is printed and judges nothing.
+struct bounds {
+    std::vector<float> ref;
+    error              spread;
+    error              masked;
+    error              cpu_rows;
+};
+
+bool within(const error & e, const error & bound) {
+    return e.max <= bound.max && e.rms <= bound.rms;
+}
+
+bool passes(const error & e, const bounds & b) {
+    return within(e, b.spread) || within(e, b.masked);
+}
+
+bounds make_bounds(ggml_backend_t cpu,
+                   ggml_backend_t cpu_ref,
+                   ggml_backend_t sycl,
+                   const spec &   s,
+                   const inputs & in,
+                   int            repeat,
+                   double *       masked_ms) {
+    bounds b;
+    b.ref      = run_masked(cpu, s, in, 1, nullptr);
+    b.spread   = compare(run_masked(cpu_ref, s, in, 1, nullptr), b.ref);
+    b.masked   = compare(run_masked(sycl, s, in, repeat, masked_ms), b.ref);
+    b.cpu_rows = compare(run(cpu, s, in, form::CPU_ROWS, 1, nullptr), b.ref);
+    return b;
+}
+
+void print_bounds(const bounds & b) {
+    printf(" | spread max %.3g rms %.3g | masked max %.3g rms %.3g | cpu rows max %.3g rms %.3g", b.spread.max,
+           b.spread.rms, b.masked.max, b.masked.rms, b.cpu_rows.max, b.cpu_rows.rms);
+}
+
+// Device memory of the test's own queue, freed with it.
+template <typename T> struct device_array {
+    sycl::queue & queue;
+    T *           ptr;
+    size_t        n;
+
+    device_array(sycl::queue & queue, size_t n) : queue(queue), ptr(sycl::malloc_device<T>(n ? n : 1, queue)), n(n) {
+        GGML_ASSERT(ptr);
+    }
+
+    device_array(sycl::queue & queue, const std::vector<T> & x) : device_array(queue, x.size()) {
+        queue.memcpy(ptr, x.data(), x.size() * sizeof(T)).wait_and_throw();
+    }
+
+    ~device_array() { sycl::free(ptr, queue); }
+
+    device_array(const device_array &)             = delete;
+    device_array & operator=(const device_array &) = delete;
+};
+
+std::vector<sycl::half> to_half(const std::vector<float> & x) {
+    std::vector<sycl::half> h(x.size());
+    ggml_fp32_to_fp16_row(x.data(), (ggml_fp16_t *) h.data(), (int64_t) x.size());
+    return h;
+}
+
+constexpr int VARIANT_WARMUPS = 5;
+constexpr int VARIANT_RUNS    = 50;
+
+// Every variant on one case: its error, and on a timed case the median device time from the start of its first kernel to
+// the end of its last. Returns the number of variants that failed the accuracy rule.
+int run_variants(sycl::queue & queue, const spec & s, const inputs & in, const bounds & b) {
+    namespace qsa = ggml_sycl::qsa_rows;
+
+    ggml_init_params ip  = { 16 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context *   ctx = ggml_init(ip);
+    GGML_ASSERT(ctx);
+    const op_tensors t    = build(ctx, s, in, false);
+    const qsa::plan  plan = qsa::make_plan(t.out);
+    GGML_ASSERT(plan.accepted);
+
+    device_array<sycl::half> q16(queue, s.q_f16 ? to_half(in.q) : std::vector<sycl::half>());
+    device_array<float>      q32(queue, s.q_f16 ? std::vector<float>() : in.q);
+    device_array<sycl::half> k(queue, to_half(to_cache_layout(in.k, s.head_dim, in.n_kv, s.n_head_kv)));
+    device_array<sycl::half> v(queue, to_half(to_cache_layout(in.v, s.head_dim, in.n_kv, s.n_head_kv)));
+    device_array<sycl::half> mask(queue, to_half(in.mask));
+    device_array<int32_t>    rows(queue, in.rows);
+    device_array<float>      dst(queue, b.ref.size());
+
+    // byte strides as the dispatcher reads them from the tensors
+    const ggml_tensor * q      = t.out->src[0];
+    const ggml_tensor * kview  = t.out->src[1];
+    const ggml_tensor * vview  = t.out->src[2];
+    const ggml_tensor * mview  = t.out->src[3];
+    const ggml_tensor * kvrows = t.out->src[5];
+
+    int failed = 0;
+    for (int i = 0; i < qsa::VARIANT_COUNT; ++i) {
+        const qsa::variant  var = (qsa::variant) i;
+        device_array<float> partial(queue, qsa::variant_partial_floats(plan, var));
+
+        qsa::args a;
+        a.q       = s.q_f16 ? (const char *) q16.ptr : (const char *) q32.ptr;
+        a.qnb1    = q->nb[1];
+        a.qnb2    = q->nb[2];
+        a.qnb3    = q->nb[3];
+        a.q_f16   = s.q_f16;
+        a.k       = (const char *) k.ptr;
+        a.knb1    = kview->nb[1];
+        a.knb2    = kview->nb[2];
+        a.v       = (const char *) v.ptr;
+        a.vnb1    = vview->nb[1];
+        a.vnb2    = vview->nb[2];
+        a.mask    = (const char *) mask.ptr;
+        a.mnb1    = mview->nb[1];
+        a.mnb2    = mview->nb[2];
+        a.mnb3    = mview->nb[3];
+        a.mne2    = mview->ne[2];
+        a.mne3    = mview->ne[3];
+        a.rows    = (const char *) rows.ptr;
+        a.rnb1    = kvrows->nb[1];
+        a.n_kv    = in.n_kv;
+        a.scale   = SCALE;
+        a.dst     = dst.ptr;
+        a.partial = partial.ptr;
+
+        queue.fill(dst.ptr, std::numeric_limits<float>::quiet_NaN(), dst.n).wait_and_throw();
+
+        std::vector<double> us;
+        const int           launches = s.timed ? VARIANT_WARMUPS + VARIANT_RUNS : 1;
+        // a kernel is compiled at its first launch: one the card rejects must not end the run of the others
+        try {
+            for (int l = 0; l < launches; ++l) {
+                sycl::event first;
+                sycl::event last = qsa::launch(queue, plan, a, var, &first);
+                last.wait_and_throw();
+                if (s.timed && l >= VARIANT_WARMUPS) {
+                    const uint64_t t0 = first.get_profiling_info<sycl::info::event_profiling::command_start>();
+                    const uint64_t t1 = last.get_profiling_info<sycl::info::event_profiling::command_end>();
+                    us.push_back((t1 - t0) / 1000.0);
+                }
+            }
+        } catch (const sycl::exception & err) {
+            printf("VARIANT %-9s %-18s n_kv=%d NOT RUN: %s\n", qsa::variant_name(var), s.name, in.n_kv, err.what());
+            fflush(stdout);
+            ++failed;
+            continue;
+        }
+
+        std::vector<float> got(b.ref.size());
+        queue.memcpy(got.data(), dst.ptr, got.size() * sizeof(float)).wait_and_throw();
+        const error e  = compare(got, b.ref);
+        const bool  ok = passes(e, b);
+        failed += ok ? 0 : 1;
+
+        // the time goes first: a reader of a cut line still has it
+        printf("VARIANT %-9s %-18s n_kv=%d", qsa::variant_name(var), s.name, in.n_kv);
+        if (s.timed) {
+            std::sort(us.begin(), us.end());
+            printf(" | device us median %.1f min %.1f", 0.5 * (us[(us.size() - 1) / 2] + us[us.size() / 2]), us[0]);
+        }
+        printf(" | %s | max %.3g rms %.3g", ok ? "ok" : "FAIL", e.max, e.rms);
+        print_bounds(b);
+        printf("%s\n", ok ? " ok" : " FAIL");
+        fflush(stdout);
+    }
+
+    ggml_free(ctx);
+    return failed;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    bool variants = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--variants") != 0) {
+            fprintf(stderr, "usage: %s [--variants]\n", argv[0]);
+            return 1;
+        }
+        variants = true;
+    }
+    // the CPU path as a model runs it, as test-sycl-fattn-cpu-gpu-parity sets it
+    if (!std::getenv("GGML_CPU_FA_F16_ROWS")) {
+        setenv("GGML_CPU_FA_F16_ROWS", "1", 1);
+    }
     if (ggml_backend_sycl_get_device_count() == 0) {
         printf("SKIP: no SYCL device\n");
         return 77;
     }
-    ggml_backend_t sycl = ggml_backend_sycl_init(0);
-    ggml_backend_t cpu  = ggml_backend_cpu_init();
-    GGML_ASSERT(sycl && cpu);
+    ggml_backend_t sycl    = ggml_backend_sycl_init(0);
+    ggml_backend_t cpu     = ggml_backend_cpu_init();
+    ggml_backend_t cpu_ref = ggml_backend_cpu_init();
+    GGML_ASSERT(sycl && cpu && cpu_ref);
     ggml_backend_cpu_set_n_threads(cpu, 8);
+    ggml_backend_cpu_set_n_threads(cpu_ref, 8);
+    ggml_backend_cpu_set_use_ref(cpu_ref, true);
 
     const spec specs[] = {
         // name                dim head  kv batch stream  rows  q_f16  timed
@@ -280,40 +558,48 @@ int main() {
         { "rows 1792", 256, 16, 2, 1, 1, 1792, false, true },
         { "rows 8192", 256, 16, 2, 1, 1, 8192, false, true },
         // a decode step of Qwen4: 512 blocks of 4 cells and a tail of 3, padded to 256
-        { "qsa in 8192", 256, 16, 2, 1, 1, 2304, false, true, 8192, 253 },
-        { "qsa in 32768", 256, 16, 2, 1, 1, 2304, false, true, 32768, 253 },
-        { "qsa in 131072", 256, 16, 2, 1, 1, 2304, false, true, 131072, 253 },
+        { "qsa in 8192", 256, 16, 2, 1, 1, 2304, false, true, 8192, 253, 4 },
+        { "qsa in 32768", 256, 16, 2, 1, 1, 2304, false, true, 32768, 253, 4 },
+        { "qsa in 131072", 256, 16, 2, 1, 1, 2304, false, true, 131072, 253, 4 },
+        // the same counts in random cells
+        { "random in 32768", 256, 16, 2, 1, 1, 2304, false, true, 32768, 253 },
     };
 
-    // the bound where no masked run exists to compare with
-    constexpr double MAX_ERROR = 1e-2;
-
     int failed = 0;
-    for (const spec & s : specs) {
-        const inputs in = make_inputs(s);
-
-        double                   ms_rows = 0.0;
-        const std::vector<float> ref     = run(cpu, s, in, form::CPU_ROWS, 1, nullptr);
-        const std::vector<float> got     = run(sycl, s, in, form::DEVICE_ROWS, s.timed ? 50 : 1, &ms_rows);
-        const error              e_rows  = compare(got, ref);
-        bool                     ok      = e_rows.max < MAX_ERROR;
-
-        printf("%-18s rows max %.3g rms %.3g", s.name, e_rows.max, e_rows.rms);
-        double ms_masked = 0.0;
-        if (s.n_stream == 1) {
-            const std::vector<float> full     = run(sycl, s, in, form::DEVICE_MASKED, s.timed ? 50 : 1, &ms_masked);
-            const error              e_masked = compare(full, ref);
-            printf(" | masked max %.3g rms %.3g", e_masked.max, e_masked.rms);
-            ok = ok && e_rows.max <= e_masked.max && e_rows.rms <= e_masked.rms;
+    if (variants) {
+        sycl::queue queue{
+            sycl::gpu_selector_v,
+            sycl::property_list{ sycl::property::queue::in_order(), sycl::property::queue::enable_profiling() }
+        };
+        printf("device %s, default variant %s\n", queue.get_device().get_info<sycl::info::device::name>().c_str(),
+               ggml_sycl::qsa_rows::variant_name(ggml_sycl::qsa_rows::DEFAULT_VARIANT));
+        for (const spec & s : specs) {
+            const inputs in = make_inputs(s);
+            const bounds b  = make_bounds(cpu, cpu_ref, sycl, s, in, 1, nullptr);
+            failed += run_variants(queue, s, in, b);
         }
-        printf(" | %s\n", ok ? "ok" : "FAIL");
-        if (s.timed) {
-            printf("TIME n_cells=%d n_kv=%d rows_ms=%.3f masked_ms=%.3f\n", s.n_rows, in.n_kv, ms_rows, ms_masked);
+    } else {
+        for (const spec & s : specs) {
+            const inputs in = make_inputs(s);
+
+            double       ms_rows   = 0.0;
+            double       ms_masked = 0.0;
+            const bounds b         = make_bounds(cpu, cpu_ref, sycl, s, in, s.timed ? 50 : 1, &ms_masked);
+            const error  e_rows    = compare(run(sycl, s, in, form::DEVICE_ROWS, s.timed ? 50 : 1, &ms_rows), b.ref);
+            const bool   ok        = passes(e_rows, b);
+
+            printf("%-18s rows max %.3g rms %.3g", s.name, e_rows.max, e_rows.rms);
+            print_bounds(b);
+            printf(" | %s\n", ok ? "ok" : "FAIL");
+            if (s.timed) {
+                printf("TIME n_cells=%d n_kv=%d rows_ms=%.3f masked_ms=%.3f\n", s.n_rows, in.n_kv, ms_rows, ms_masked);
+            }
+            fflush(stdout);
+            failed += ok ? 0 : 1;
         }
-        fflush(stdout);
-        failed += ok ? 0 : 1;
     }
 
+    ggml_backend_free(cpu_ref);
     ggml_backend_free(cpu);
     ggml_backend_free(sycl);
     printf("%s\n", failed ? "FAILED" : "all checks passed");

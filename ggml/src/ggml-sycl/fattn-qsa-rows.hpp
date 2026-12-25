@@ -88,6 +88,51 @@ inline plan decline(reason why) {
     return p;
 }
 
+// The device kernels that run an accepted plan. SG16 is the control. The others are ESIMD: a thread runs the online
+// softmax of its own part of the list and a work-group merges its parts in SLM.
+enum class variant {
+    SG16,      // a work-group per (query row, K/V head, split), a subgroup per query head, K and V staged in SLM
+    P32,       // 32 threads per (query row, head)
+    P32_PF,    // P32 that also prefetches K and V PREFETCH_CELLS entries ahead
+    P64_PF,    // 64 threads per (query row, head)
+    H2_PF,     // P32_PF with two query heads of one K/V head per thread, which share K and V
+    L1_SHARE,  // a work-group per (query row, K/V head, split): the query heads of one part read the same cells
+};
+constexpr int     VARIANT_COUNT   = 6;
+constexpr variant DEFAULT_VARIANT = variant::P32_PF;  // the one the dispatcher launches
+
+constexpr int PREFETCH_CELLS = 8;                     // list entries
+constexpr int SHARE_THREADS  = 32;  // threads of an L1_SHARE work-group, rounded down to a multiple of the group
+constexpr int SHARE_SPLITS   = 8;   // parts of the list of an L1_SHARE work-group each
+
+inline const char * variant_name(variant v) {
+    // clang-format off
+    switch (v) {
+        case variant::SG16:     return "sg16";
+        case variant::P32:      return "p32";
+        case variant::P32_PF:   return "p32-pf8";
+        case variant::P64_PF:   return "p64-pf8";
+        case variant::H2_PF:    return "h2-pf8";
+        case variant::L1_SHARE: return "l1-share";
+    }
+    // clang-format on
+    return "?";
+}
+
+// Parts of the list whose results the merge kernel combines; 1 means no merge kernel.
+inline int variant_splits(const plan & p, variant v) {
+    if (v == variant::SG16) {
+        return p.n_splits;
+    }
+    return v == variant::L1_SHARE ? SHARE_SPLITS : 1;
+}
+
+// Floats of scratch the launch of a variant needs: per (query row, head, split), head_dim weighted sums, max and sum.
+inline size_t variant_partial_floats(const plan & p, variant v) {
+    const int splits = variant_splits(p, v);
+    return splits > 1 ? (size_t) p.n_query_rows * p.n_head * splits * (p.head_dim + 2) : 0;
+}
+
 // Reads tensor headers only, never data.
 inline plan make_plan(const ggml_tensor * dst) {
     const ggml_tensor * q       = dst->src[0];

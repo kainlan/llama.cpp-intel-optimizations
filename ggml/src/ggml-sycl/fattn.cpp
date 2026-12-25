@@ -3929,9 +3929,10 @@ static void ggml_sycl_fattn_rows(ggml_backend_sycl_context & ctx, ggml_sycl::syc
     GGML_ASSERT(args.q && args.k && args.v && args.dst && (plan.n_cells == 0 || (args.mask && args.rows)));
 
     std::vector<ggml_sycl::mem_handle> owners;
-    if (plan.partial_floats > 0) {
+    const size_t                       partial_floats = qsa::variant_partial_floats(plan, qsa::DEFAULT_VARIANT);
+    if (partial_floats > 0) {
         ggml_sycl::mem_handle owner;
-        if (!ggml_sycl_fattn_alloc_device_owner_t(plan.partial_floats, stream, ggml_sycl::alloc_role::GRAPH_TMP,
+        if (!ggml_sycl_fattn_alloc_device_owner_t(partial_floats, stream, ggml_sycl::alloc_role::GRAPH_TMP,
                                                   ggml_sycl::runtime_category::GRAPH, "fattn_qsa_partial", args.partial,
                                                   owner)) {
             throw ggml_sycl_fallback_error("flash attention over K/V rows: no room for the partial sums");
