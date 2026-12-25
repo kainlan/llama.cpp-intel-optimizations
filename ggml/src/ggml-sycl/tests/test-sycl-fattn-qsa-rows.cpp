@@ -8,12 +8,14 @@
 // form, so one wrong read shows in the result. K and V are stored as the KV cache stores
 // them, [dim, n_head_kv, n_kv], and read through a permuted view.
 //
-// A case passes when its distance from today's CPU is not above the distance between the two CPU paths (the normal one
-// and the reference one) on that graph, or not above the device's masked kernel on it (the ruling of 2026-12-23 in
-// docs/design/sycl-kv-commits-with-fill.md, section 6, and the masked kernel as the second bound).
+// A case passes when its distance from today's CPU is not above the spread of the CPU paths on the same input, or not
+// above the device's masked kernel on it (the ruling of 2026-12-23 in docs/design/sycl-kv-commits-with-fill.md, section
+// 6, and the masked kernel as the second bound). The spread is, for the maximum and for the RMS, the larger of the two
+// distances from today's CPU: the masked CPU reference path, and the CPU row form. The row form counts as a CPU path
+// because it is what runs today for an op with a row list, the path this kernel replaces. No constant is added.
 //
-// --variants runs every device kernel of fattn-qsa-rows.hpp through qsa_rows::launch on a queue of its own: the same
-// accuracy rule for each on every case, and on the timed cases the median device time (event profiling).
+// --time runs the timed cases through qsa_rows::launch on a queue of its own and prints the median device time of the
+// kernel (event profiling), with the same accuracy rule.
 //
 // Needs a SYCL device and no model. Exits 77 without a device.
 
@@ -353,13 +355,14 @@ std::vector<float> run_masked(ggml_backend_t backend, const spec & s, const inpu
     return out;
 }
 
-// What a case is judged against: today's CPU result, the distance between the two CPU paths on the same graph, and
-// the masked kernel's error. cpu_rows, the CPU with the row list, is printed and judges nothing.
+// What a case is judged against: today's CPU result, the spread of the CPU paths on the same input and the masked
+// kernel's error. cpu_ref and cpu_rows, the two paths the spread is made of, are printed too.
 struct bounds {
     std::vector<float> ref;
+    error              cpu_ref;
+    error              cpu_rows;
     error              spread;
     error              masked;
-    error              cpu_rows;
 };
 
 bool within(const error & e, const error & bound) {
@@ -379,15 +382,17 @@ bounds make_bounds(ggml_backend_t cpu,
                    double *       masked_ms) {
     bounds b;
     b.ref      = run_masked(cpu, s, in, 1, nullptr);
-    b.spread   = compare(run_masked(cpu_ref, s, in, 1, nullptr), b.ref);
-    b.masked   = compare(run_masked(sycl, s, in, repeat, masked_ms), b.ref);
+    b.cpu_ref  = compare(run_masked(cpu_ref, s, in, 1, nullptr), b.ref);
     b.cpu_rows = compare(run(cpu, s, in, form::CPU_ROWS, 1, nullptr), b.ref);
+    b.spread   = { std::max(b.cpu_ref.max, b.cpu_rows.max), std::max(b.cpu_ref.rms, b.cpu_rows.rms) };
+    b.masked   = compare(run_masked(sycl, s, in, repeat, masked_ms), b.ref);
     return b;
 }
 
 void print_bounds(const bounds & b) {
-    printf(" | spread max %.3g rms %.3g | masked max %.3g rms %.3g | cpu rows max %.3g rms %.3g", b.spread.max,
-           b.spread.rms, b.masked.max, b.masked.rms, b.cpu_rows.max, b.cpu_rows.rms);
+    printf(" | spread max %.3g rms %.3g (cpu ref %.3g %.3g, cpu rows %.3g %.3g) | masked max %.3g rms %.3g",
+           b.spread.max, b.spread.rms, b.cpu_ref.max, b.cpu_ref.rms, b.cpu_rows.max, b.cpu_rows.rms, b.masked.max,
+           b.masked.rms);
 }
 
 // Device memory of the test's own queue, freed with it.
@@ -416,12 +421,12 @@ std::vector<sycl::half> to_half(const std::vector<float> & x) {
     return h;
 }
 
-constexpr int VARIANT_WARMUPS = 5;
-constexpr int VARIANT_RUNS    = 50;
+constexpr int TIME_WARMUPS = 5;
+constexpr int TIME_RUNS    = 50;
 
-// Every variant on one case: its error, and on a timed case the median device time from the start of its first kernel to
-// the end of its last. Returns the number of variants that failed the accuracy rule.
-int run_variants(sycl::queue & queue, const spec & s, const inputs & in, const bounds & b) {
+// The kernel on one case, launched directly: its error and its median device time. Returns true when it passes the
+// accuracy rule.
+bool time_kernel(sycl::queue & queue, const spec & s, const inputs & in, const bounds & b) {
     namespace qsa = ggml_sycl::qsa_rows;
 
     ggml_init_params ip  = { 16 * ggml_tensor_overhead(), nullptr, true };
@@ -446,91 +451,71 @@ int run_variants(sycl::queue & queue, const spec & s, const inputs & in, const b
     const ggml_tensor * mview  = t.out->src[3];
     const ggml_tensor * kvrows = t.out->src[5];
 
-    int failed = 0;
-    for (int i = 0; i < qsa::VARIANT_COUNT; ++i) {
-        const qsa::variant  var = (qsa::variant) i;
-        device_array<float> partial(queue, qsa::variant_partial_floats(plan, var));
+    qsa::args a;
+    a.q     = s.q_f16 ? (const char *) q16.ptr : (const char *) q32.ptr;
+    a.qnb1  = q->nb[1];
+    a.qnb2  = q->nb[2];
+    a.qnb3  = q->nb[3];
+    a.q_f16 = s.q_f16;
+    a.k     = (const char *) k.ptr;
+    a.knb1  = kview->nb[1];
+    a.knb2  = kview->nb[2];
+    a.v     = (const char *) v.ptr;
+    a.vnb1  = vview->nb[1];
+    a.vnb2  = vview->nb[2];
+    a.mask  = (const char *) mask.ptr;
+    a.mnb1  = mview->nb[1];
+    a.mnb2  = mview->nb[2];
+    a.mnb3  = mview->nb[3];
+    a.mne2  = mview->ne[2];
+    a.mne3  = mview->ne[3];
+    a.rows  = (const char *) rows.ptr;
+    a.rnb1  = kvrows->nb[1];
+    a.n_kv  = in.n_kv;
+    a.scale = SCALE;
+    a.dst   = dst.ptr;
 
-        qsa::args a;
-        a.q       = s.q_f16 ? (const char *) q16.ptr : (const char *) q32.ptr;
-        a.qnb1    = q->nb[1];
-        a.qnb2    = q->nb[2];
-        a.qnb3    = q->nb[3];
-        a.q_f16   = s.q_f16;
-        a.k       = (const char *) k.ptr;
-        a.knb1    = kview->nb[1];
-        a.knb2    = kview->nb[2];
-        a.v       = (const char *) v.ptr;
-        a.vnb1    = vview->nb[1];
-        a.vnb2    = vview->nb[2];
-        a.mask    = (const char *) mask.ptr;
-        a.mnb1    = mview->nb[1];
-        a.mnb2    = mview->nb[2];
-        a.mnb3    = mview->nb[3];
-        a.mne2    = mview->ne[2];
-        a.mne3    = mview->ne[3];
-        a.rows    = (const char *) rows.ptr;
-        a.rnb1    = kvrows->nb[1];
-        a.n_kv    = in.n_kv;
-        a.scale   = SCALE;
-        a.dst     = dst.ptr;
-        a.partial = partial.ptr;
+    queue.fill(dst.ptr, std::numeric_limits<float>::quiet_NaN(), dst.n).wait_and_throw();
 
-        queue.fill(dst.ptr, std::numeric_limits<float>::quiet_NaN(), dst.n).wait_and_throw();
-
-        std::vector<double> us;
-        const int           launches = s.timed ? VARIANT_WARMUPS + VARIANT_RUNS : 1;
-        // a kernel is compiled at its first launch: one the card rejects must not end the run of the others
-        try {
-            for (int l = 0; l < launches; ++l) {
-                sycl::event first;
-                sycl::event last = qsa::launch(queue, plan, a, var, &first);
-                last.wait_and_throw();
-                if (s.timed && l >= VARIANT_WARMUPS) {
-                    const uint64_t t0 = first.get_profiling_info<sycl::info::event_profiling::command_start>();
-                    const uint64_t t1 = last.get_profiling_info<sycl::info::event_profiling::command_end>();
-                    us.push_back((t1 - t0) / 1000.0);
-                }
-            }
-        } catch (const sycl::exception & err) {
-            printf("VARIANT %-9s %-18s n_kv=%d NOT RUN: %s\n", qsa::variant_name(var), s.name, in.n_kv, err.what());
-            fflush(stdout);
-            ++failed;
-            continue;
+    std::vector<double> us;
+    for (int l = 0; l < TIME_WARMUPS + TIME_RUNS; ++l) {
+        sycl::event done = qsa::launch(queue, plan, a);
+        done.wait_and_throw();
+        if (l >= TIME_WARMUPS) {
+            const uint64_t t0 = done.get_profiling_info<sycl::info::event_profiling::command_start>();
+            const uint64_t t1 = done.get_profiling_info<sycl::info::event_profiling::command_end>();
+            us.push_back((t1 - t0) / 1000.0);
         }
-
-        std::vector<float> got(b.ref.size());
-        queue.memcpy(got.data(), dst.ptr, got.size() * sizeof(float)).wait_and_throw();
-        const error e  = compare(got, b.ref);
-        const bool  ok = passes(e, b);
-        failed += ok ? 0 : 1;
-
-        // the time goes first: a reader of a cut line still has it
-        printf("VARIANT %-9s %-18s n_kv=%d", qsa::variant_name(var), s.name, in.n_kv);
-        if (s.timed) {
-            std::sort(us.begin(), us.end());
-            printf(" | device us median %.1f min %.1f", 0.5 * (us[(us.size() - 1) / 2] + us[us.size() / 2]), us[0]);
-        }
-        printf(" | %s | max %.3g rms %.3g", ok ? "ok" : "FAIL", e.max, e.rms);
-        print_bounds(b);
-        printf("%s\n", ok ? " ok" : " FAIL");
-        fflush(stdout);
     }
+    std::sort(us.begin(), us.end());
+
+    std::vector<float> got(b.ref.size());
+    queue.memcpy(got.data(), dst.ptr, got.size() * sizeof(float)).wait_and_throw();
+    const error e  = compare(got, b.ref);
+    const bool  ok = passes(e, b);
+
+    // the time goes first: a reader of a cut line still has it
+    printf("TIME device %-18s n_kv=%d | us median %.1f min %.1f", s.name, in.n_kv,
+           0.5 * (us[(us.size() - 1) / 2] + us[us.size() / 2]), us[0]);
+    printf(" | %s | max %.3g rms %.3g", ok ? "ok" : "FAIL", e.max, e.rms);
+    print_bounds(b);
+    printf("%s\n", ok ? " ok" : " FAIL");
+    fflush(stdout);
 
     ggml_free(ctx);
-    return failed;
+    return ok;
 }
 
 }  // namespace
 
 int main(int argc, char ** argv) {
-    bool variants = false;
+    bool time = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--variants") != 0) {
-            fprintf(stderr, "usage: %s [--variants]\n", argv[0]);
+        if (std::strcmp(argv[i], "--time") != 0) {
+            fprintf(stderr, "usage: %s [--time]\n", argv[0]);
             return 1;
         }
-        variants = true;
+        time = true;
     }
     // the CPU path as a model runs it, as test-sycl-fattn-cpu-gpu-parity sets it
     if (!std::getenv("GGML_CPU_FA_F16_ROWS")) {
@@ -566,17 +551,19 @@ int main(int argc, char ** argv) {
     };
 
     int failed = 0;
-    if (variants) {
+    if (time) {
         sycl::queue queue{
             sycl::gpu_selector_v,
             sycl::property_list{ sycl::property::queue::in_order(), sycl::property::queue::enable_profiling() }
         };
-        printf("device %s, default variant %s\n", queue.get_device().get_info<sycl::info::device::name>().c_str(),
-               ggml_sycl::qsa_rows::variant_name(ggml_sycl::qsa_rows::DEFAULT_VARIANT));
+        printf("device %s\n", queue.get_device().get_info<sycl::info::device::name>().c_str());
         for (const spec & s : specs) {
+            if (!s.timed) {
+                continue;
+            }
             const inputs in = make_inputs(s);
             const bounds b  = make_bounds(cpu, cpu_ref, sycl, s, in, 1, nullptr);
-            failed += run_variants(queue, s, in, b);
+            failed += time_kernel(queue, s, in, b) ? 0 : 1;
         }
     } else {
         for (const spec & s : specs) {

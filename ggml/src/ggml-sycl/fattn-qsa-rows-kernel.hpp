@@ -31,16 +31,10 @@ struct args {
     int64_t      n_kv;  // cells of K and V: a list entry outside [0, n_kv) is not read
     float        scale;
     float *      dst;
-    float *      partial;  // variant_partial_floats floats, unused when that is 0
 };
 
-// Submits the kernels of an accepted plan and returns the event of the last one. Does not wait. `first`, when not null,
-// receives the event of the first one (the same event when there is one kernel).
-sycl::event launch(sycl::queue & queue,
-                   const plan &  p,
-                   const args &  a,
-                   variant       v     = DEFAULT_VARIANT,
-                   sycl::event * first = nullptr);
+// Submits the kernel of an accepted plan and returns its event. Does not wait.
+sycl::event launch(sycl::queue & queue, const plan & p, const args & a);
 
 }  // namespace qsa_rows
 }  // namespace ggml_sycl

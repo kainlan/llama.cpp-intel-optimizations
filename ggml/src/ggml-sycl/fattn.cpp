@@ -3928,23 +3928,7 @@ static void ggml_sycl_fattn_rows(ggml_backend_sycl_context & ctx, ggml_sycl::syc
     memcpy(&args.scale, (const float *) dst->op_params + 0, sizeof(float));
     GGML_ASSERT(args.q && args.k && args.v && args.dst && (plan.n_cells == 0 || (args.mask && args.rows)));
 
-    std::vector<ggml_sycl::mem_handle> owners;
-    const size_t                       partial_floats = qsa::variant_partial_floats(plan, qsa::DEFAULT_VARIANT);
-    if (partial_floats > 0) {
-        ggml_sycl::mem_handle owner;
-        if (!ggml_sycl_fattn_alloc_device_owner_t(partial_floats, stream, ggml_sycl::alloc_role::GRAPH_TMP,
-                                                  ggml_sycl::runtime_category::GRAPH, "fattn_qsa_partial", args.partial,
-                                                  owner)) {
-            throw ggml_sycl_fallback_error("flash attention over K/V rows: no room for the partial sums");
-        }
-        owners.push_back(std::move(owner));
-    }
-
-    // the ticket holds the scratch until the last kernel has completed
-    auto        ticket = ggml_sycl::terminal_retention_ticket::prepare({}, std::move(owners));
-    sycl::event done   = qsa::launch(*stream, plan, args);
-    ticket.mark_submitted(*stream);
-    ticket.commit(done);
+    qsa::launch(*stream, plan, args);
 }
 
 // Main flash attention entry point

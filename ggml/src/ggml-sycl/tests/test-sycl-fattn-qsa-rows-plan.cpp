@@ -61,49 +61,17 @@ struct graph {
     qsa::reason why() const { return plan().why; }
 };
 
+// A work-group per (query row, head) at any list length: nothing is merged between work-groups, so the plan asks for no
+// scratch.
 static void test_sizes() {
-    {
-        const qsa::plan p = graph(0).plan();
-        CHECK(p.accepted && p.why == qsa::reason::ACCEPT);
-        CHECK(p.n_tiles == 0 && p.n_splits == 1 && p.partial_floats == 0 && p.n_work_groups == 2);
-    }
-    {
-        const qsa::plan p = graph(1).plan();
-        CHECK(p.accepted && p.n_tiles == 1 && p.n_splits == 1 && p.tiles_per_split == 1 && p.partial_floats == 0);
-        CHECK(p.group == 8 && p.head_dim == 256);
-    }
-    // 512 cells fit one split: no merge
-    CHECK(graph(512).plan().n_splits == 1);
-    CHECK(graph(513).plan().n_splits == 2);
-    for (const int64_t n : { 2048, 2051 }) {
+    for (const int64_t n : { 0, 1, 512, 513, 2048, 2051, 1 << 20 }) {
         const qsa::plan p = graph(n).plan();
-        CHECK(p.accepted && p.n_tiles == (n + 15) / 16);
-        // the splits cover every tile and none is empty
-        CHECK(p.tiles_per_split * p.n_splits >= p.n_tiles);
-        CHECK(p.tiles_per_split * (p.n_splits - 1) < p.n_tiles);
-        CHECK(p.n_splits > 1 && p.n_work_groups == 2 * p.n_splits);
-        CHECK(p.partial_floats == (size_t) 16 * p.n_splits * 258);
+        CHECK(p.accepted && p.why == qsa::reason::ACCEPT);
+        CHECK(p.n_cells == n && p.head_dim == 256 && p.n_head == 16 && p.group == 8);
+        CHECK(p.n_work_groups == 16);
     }
-    CHECK(graph(1 << 20).plan().n_splits == qsa::MAX_SPLITS);
-    CHECK(graph(1792).plan().slm_bytes <= 64 * 1024);
-}
-
-// The scratch a launch writes depends on the variant: the dispatcher and the device test size it with this.
-static void test_variant_scratch() {
-    const qsa::plan short_list = graph(100, 2, 1).plan();
-    const qsa::plan long_list  = graph(2304, 2, 1).plan();
-    CHECK(qsa::variant_partial_floats(short_list, qsa::variant::SG16) == short_list.partial_floats);
-    CHECK(qsa::variant_partial_floats(long_list, qsa::variant::SG16) == long_list.partial_floats);
-    // a thread per part and a merge in SLM: no scratch at any length
-    for (const qsa::variant v :
-         { qsa::variant::P32, qsa::variant::P32_PF, qsa::variant::P64_PF, qsa::variant::H2_PF }) {
-        CHECK(qsa::variant_splits(long_list, v) == 1);
-        CHECK(qsa::variant_partial_floats(long_list, v) == 0);
-    }
-    // eight work-groups per (query row, head) at any length, one record of 258 floats each
-    CHECK(qsa::variant_splits(short_list, qsa::variant::L1_SHARE) == 8);
-    CHECK(qsa::variant_partial_floats(short_list, qsa::variant::L1_SHARE) == (size_t) 2 * 16 * 8 * 258);
-    CHECK(qsa::variant_partial_floats(long_list, qsa::variant::L1_SHARE) == (size_t) 2 * 16 * 8 * 258);
+    CHECK(graph(100, 3, 1).plan().n_work_groups == 3 * 16);
+    CHECK(graph(100, 2, 2).plan().n_work_groups == 4 * 16);
 }
 
 static void test_query_rows() {
@@ -213,7 +181,6 @@ static void test_declines() {
 
 int main() {
     test_sizes();
-    test_variant_scratch();
     test_query_rows();
     test_declines();
     if (g_fail) {

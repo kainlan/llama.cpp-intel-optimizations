@@ -3087,9 +3087,9 @@ set_tests_properties(sycl-fattn-qsa-rows-plan PROPERTIES
     TIMEOUT 60
 )
 
-# llama.cpp-pdlw: the row-list flash attention on a card, against the CPU backend and the masked kernel. With --variants
-# it times each device kernel of fattn-qsa-rows.hpp. No model; it allocates about 1 GB of device buffers, so it is serial
-# and outside the default sweep (mem-handle).
+# llama.cpp-pdlw: the row-list flash attention on a card, against the CPU backend and the masked kernel. With --time it
+# prints the kernel's median device time on the timed cases. No model; it allocates about 1 GB of device buffers, so it is
+# serial and outside the default sweep (mem-handle).
 if (NOT GGML_BACKEND_DL)
     add_executable(test-sycl-fattn-qsa-rows
         tests/test-sycl-fattn-qsa-rows.cpp

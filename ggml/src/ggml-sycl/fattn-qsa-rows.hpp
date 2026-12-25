@@ -18,13 +18,9 @@
 namespace ggml_sycl {
 namespace qsa_rows {
 
-constexpr int     SUBGROUP            = 16;
-constexpr int     TILE                = SUBGROUP;  // listed cells scored at once, one per lane
-constexpr int     K_PAD               = 8;         // elements padding each K row in SLM
-constexpr int     MAX_QUERY_ROWS      = 4;
-constexpr int     MAX_GROUP           = 16;        // query heads per KV head: one subgroup each
-constexpr int64_t MIN_TILES_PER_SPLIT = 32;        // shorter lists are not split, so need no merge
-constexpr int64_t MAX_SPLITS          = 64;
+constexpr int MAX_QUERY_ROWS = 4;
+constexpr int MAX_GROUP      = 16;  // query heads per KV head, the widest group the device test runs
+constexpr int THREADS        = 32;  // threads of a work-group, each over its own part of the list
 
 enum class reason {
     ACCEPT,
@@ -64,73 +60,23 @@ inline const char * reason_name(reason r) {
 }
 
 struct plan {
-    reason  why             = reason::NO_ROW_LIST;
-    bool    accepted        = false;
-    int     head_dim        = 0;
-    int     n_head          = 0;
-    int     n_head_kv       = 0;
-    int     group           = 0;  // query heads per KV head
-    int     n_batch         = 0;  // query rows of one stream
-    int     n_stream        = 0;
-    int     n_query_rows    = 0;  // n_batch * n_stream
-    int64_t n_cells         = 0;  // row list length
-    int64_t n_tiles         = 0;
-    int64_t tiles_per_split = 0;
-    int     n_splits        = 1;
-    int64_t n_work_groups   = 0;
-    size_t  slm_bytes       = 0;
-    size_t  partial_floats  = 0;  // scratch for the merge, 0 when n_splits == 1
+    reason  why           = reason::NO_ROW_LIST;
+    bool    accepted      = false;
+    int     head_dim      = 0;
+    int     n_head        = 0;
+    int     n_head_kv     = 0;
+    int     group         = 0;  // query heads per KV head
+    int     n_batch       = 0;  // query rows of one stream
+    int     n_stream      = 0;
+    int     n_query_rows  = 0;  // n_batch * n_stream
+    int64_t n_cells       = 0;  // row list length
+    int64_t n_work_groups = 0;  // one per (query row, head)
 };
 
 inline plan decline(reason why) {
     plan p;
     p.why = why;
     return p;
-}
-
-// The device kernels that run an accepted plan. SG16 is the control. The others are ESIMD: a thread runs the online
-// softmax of its own part of the list and a work-group merges its parts in SLM.
-enum class variant {
-    SG16,      // a work-group per (query row, K/V head, split), a subgroup per query head, K and V staged in SLM
-    P32,       // 32 threads per (query row, head)
-    P32_PF,    // P32 that also prefetches K and V PREFETCH_CELLS entries ahead
-    P64_PF,    // 64 threads per (query row, head)
-    H2_PF,     // P32_PF with two query heads of one K/V head per thread, which share K and V
-    L1_SHARE,  // a work-group per (query row, K/V head, split): the query heads of one part read the same cells
-};
-constexpr int     VARIANT_COUNT   = 6;
-constexpr variant DEFAULT_VARIANT = variant::P32_PF;  // the one the dispatcher launches
-
-constexpr int PREFETCH_CELLS = 8;                     // list entries
-constexpr int SHARE_THREADS  = 32;  // threads of an L1_SHARE work-group, rounded down to a multiple of the group
-constexpr int SHARE_SPLITS   = 8;   // parts of the list of an L1_SHARE work-group each
-
-inline const char * variant_name(variant v) {
-    // clang-format off
-    switch (v) {
-        case variant::SG16:     return "sg16";
-        case variant::P32:      return "p32";
-        case variant::P32_PF:   return "p32-pf8";
-        case variant::P64_PF:   return "p64-pf8";
-        case variant::H2_PF:    return "h2-pf8";
-        case variant::L1_SHARE: return "l1-share";
-    }
-    // clang-format on
-    return "?";
-}
-
-// Parts of the list whose results the merge kernel combines; 1 means no merge kernel.
-inline int variant_splits(const plan & p, variant v) {
-    if (v == variant::SG16) {
-        return p.n_splits;
-    }
-    return v == variant::L1_SHARE ? SHARE_SPLITS : 1;
-}
-
-// Floats of scratch the launch of a variant needs: per (query row, head, split), head_dim weighted sums, max and sum.
-inline size_t variant_partial_floats(const plan & p, variant v) {
-    const int splits = variant_splits(p, v);
-    return splits > 1 ? (size_t) p.n_query_rows * p.n_head * splits * (p.head_dim + 2) : 0;
 }
 
 // Reads tensor headers only, never data.
@@ -203,32 +149,17 @@ inline plan make_plan(const ggml_tensor * dst) {
     }
 
     plan p;
-    p.why          = reason::ACCEPT;
-    p.accepted     = true;
-    p.head_dim     = (int) dim;
-    p.n_head       = (int) n_head;
-    p.n_head_kv    = (int) n_head_kv;
-    p.group        = (int) (n_head / n_head_kv);
-    p.n_batch      = (int) n_batch;
-    p.n_stream     = (int) n_stream;
-    p.n_query_rows = (int) (n_batch * n_stream);
-    p.n_cells      = n_cells;
-    p.n_tiles      = (n_cells + TILE - 1) / TILE;
-
-    int64_t splits    = (p.n_tiles + MIN_TILES_PER_SPLIT - 1) / MIN_TILES_PER_SPLIT;
-    splits            = splits < 1 ? 1 : (splits > MAX_SPLITS ? MAX_SPLITS : splits);
-    p.tiles_per_split = (p.n_tiles + splits - 1) / splits;
-    if (p.tiles_per_split > 0) {
-        splits = (p.n_tiles + p.tiles_per_split - 1) / p.tiles_per_split;
-    }
-    p.n_splits      = (int) splits;
-    p.n_work_groups = (int64_t) p.n_query_rows * n_head_kv * splits;
-
-    // queries as float, one tile of K (padded) and V, and the tile's cell numbers
-    p.slm_bytes = p.group * dim * sizeof(float) + TILE * (dim + K_PAD) * sizeof(ggml_fp16_t) +
-                  TILE * dim * sizeof(ggml_fp16_t) + TILE * sizeof(int32_t);
-    // per (query row, head, split): head_dim weighted sums, then max and weight sum
-    p.partial_floats = splits > 1 ? (size_t) p.n_query_rows * n_head * splits * (dim + 2) : 0;
+    p.why           = reason::ACCEPT;
+    p.accepted      = true;
+    p.head_dim      = (int) dim;
+    p.n_head        = (int) n_head;
+    p.n_head_kv     = (int) n_head_kv;
+    p.group         = (int) (n_head / n_head_kv);
+    p.n_batch       = (int) n_batch;
+    p.n_stream      = (int) n_stream;
+    p.n_query_rows  = (int) (n_batch * n_stream);
+    p.n_cells       = n_cells;
+    p.n_work_groups = (int64_t) p.n_query_rows * n_head;
     return p;
 }
 
