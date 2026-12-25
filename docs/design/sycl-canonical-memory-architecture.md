@@ -1566,11 +1566,15 @@ untracked.
 
 Who opens a scope:
 - `ggml_backend_sycl_graph_compute_impl`;
-- each path that dispatches nodes without it: `moe_graph_record_segment_slot`,
-  `moe_graph_replay_segment_slot`, `moe_graph_record_segments`,
-  `moe_graph_replay_segments` and `moe_graph_try_block_graphlets`.
+- each of the two whole-graph records in `graph_compute_unchecked`, before the
+  stream starts recording (the rule below);
+- each path that dispatches nodes without `compute_impl`:
+  `moe_graph_record_segment_slot`, `moe_graph_replay_segment_slot`,
+  `moe_graph_record_segments`, `moe_graph_replay_segments` and
+  `moe_graph_try_block_graphlets`.
 
-Scopes nest when such a path falls back to `compute_impl`.
+Scopes nest when such a path falls back to `compute_impl`, and at a
+whole-graph record, whose `compute_impl()` call joins the record's scope.
 `ctx->execution_dispatch_depth` counts the open scopes under
 `ctx->execution_state_mutex`. Only the scope that brings the count to zero ends
 the graph: it seals on a normal exit and quarantines
@@ -1595,6 +1599,15 @@ in its outermost block, before its first dispatch, with only named statements
 before it. `tests/test-sycl-execution-abort-source.py` holds that census: its
 `PRE_SCOPE_CALLS` lists the named statements and its `DISPATCH_EXEMPT` lists the
 exemptions, each with a reason.
+
+The rule for a command-graph recording: a stream starts recording only with a
+scope already open (llama.cpp-7fcb). Opening one can drain another context's
+terminal, which waits on the stream the contexts of a device share, and a queue
+that is recording cannot be waited on: the wait throws, the async-failure latch
+records it, and every later graph_compute and synchronize refuses. A scope
+opened inside the recording therefore only joins. The same census holds it for
+every `begin_recording` in `ggml-sycl.cpp`: the recording function, or every
+caller of it, has a scope open at that point.
 
 ### 12.4 Owner-targeted reset, graph invalidation, and teardown
 
@@ -1843,10 +1856,11 @@ All five are known non-conformances, not exemptions.
   final destructors run under a listed lock.
 - `recover_quarantined(wait=true)` waits on a queue-quiescence proof under the
   registry and pool mutexes.
-- **A bypass dispatch path that is refused DEVICE_BUSY drains another
-  context's terminal events under L2 and L3.** The keyed and whole-split
-  segment record and replay and the block graphlets
-  (`moe_graph_record_segment_slot`, `moe_graph_replay_segment_slot`,
+- **A bypass dispatch path or a whole-graph record that is refused DEVICE_BUSY
+  drains another context's terminal events under L2 and L3.** The two
+  whole-graph records keep L2 and open their scope before the stream records
+  (§12.3). The keyed and whole-split segment record and replay and the block
+  graphlets (`moe_graph_record_segment_slot`, `moe_graph_replay_segment_slot`,
   `moe_graph_record_segments`, `moe_graph_replay_segments`,
   `moe_graph_try_block_graphlets`) dispatch nodes without
   `ggml_backend_sycl_graph_compute_impl`, so each opens its own
@@ -1855,10 +1869,10 @@ All five are known non-conformances, not exemptions.
   whole of these paths. It drops L2 from the first `compute_impl_unlocked`
   call on and does not take it back, so `compute_impl`'s own scope usually
   begins under L3 alone; the two direct `compute_impl()` calls keep L2. When
-  a bypass path's begin is refused DEVICE_BUSY,
-  `ggml_sycl_execution_begin_dispatch_graph`
-  drains the owning context's terminal events and retries once, and that wait
-  runs under both locks.
+  the begin of a bypass path or of a whole-graph record is refused
+  DEVICE_BUSY, `ggml_sycl_execution_begin_dispatch_graph` drains the owning
+  context's terminal events and retries once, and that wait runs under both
+  locks.
   - The wait is on device events that were already submitted, and nothing it
     waits for needs L2.
   - This context's own terminal is not part of the exception:
@@ -1867,7 +1881,7 @@ All five are known non-conformances, not exemptions.
     finds nothing of its own to wait for.
     `tests/test-sycl-execution-abort-source.py` pins that order.
   - What would remove it: open the outermost dispatch scope in
-    `graph_compute_unchecked` before L2 is taken, with the six scopes below
+    `graph_compute_unchecked` before L2 is taken, with every other scope
     nesting under it. A nested scope joins the graph that is already open and
     never reaches the retry.
   - A bypass decode now claims the device in the lifecycle registry

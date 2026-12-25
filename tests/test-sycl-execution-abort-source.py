@@ -816,6 +816,204 @@ checks.update({
 if scope_end_found:
     print("outermost-scope contract: " + "; ".join(scope_end_found), file=sys.stderr)
 
+# --- A command graph starts recording only with the tracked invocation already open (llama.cpp-7fcb) ---
+#
+# Opening the tracked invocation can drain another context's finished one, and that drain waits on the stream the two
+# contexts share. A stream that is recording a command graph cannot be waited on, so a dispatch scope that first opens
+# inside a recording fails the drain and latches the device's async failure. Every recording in ggml-sycl.cpp therefore
+# starts under a live scope, opened by the recording function or by every caller of it, and a scope opened inside the
+# recording (compute_impl's) only joins.
+RECORD_START = re.compile(r"(?:\.|->)\s*begin_recording\s*\(")
+SCOPE_DECL_ANY = re.compile(r"\bggml_sycl_execution_dispatch_scope\s+\w+\s*\(\s*\w+\s*\)\s*;")
+SCOPE_OPTIONAL = re.compile(r"\bstd::optional\s*<\s*ggml_sycl_execution_dispatch_scope\s*>\s+(\w+)\s*;")
+RECORDING_UNITS = {
+    "ggml_backend_sycl_graph_compute_unchecked",
+    "ggml_backend_sycl_graph_compute_impl",
+    "ggml_sycl_block_exec_dense_run",
+    "moe_graph_record_moe_dispatch_graph",
+    "moe_graph_record_segment_slot",
+    "moe_graph_record_segments",
+    "moe_graph_record_block_graphs",
+}
+
+
+def code_units(blank):
+    """(name, open, close, is_class) of every column-0 static function definition and class or struct definition."""
+    units = []
+    for m in re.finditer(r"^static\b[^;{}()]*?\b(\w+)\s*\(", blank, re.M):
+        params_close = matching_close(blank, m.end() - 1, "(", ")")
+        if params_close < 0:
+            continue
+        tail = re.match(r"\s*(?:const\s*)?(?:noexcept\s*)?(?:try\s*)?\{", blank[params_close + 1:])
+        if tail:
+            open_at = params_close + 1 + tail.end() - 1
+            units.append((m.group(1), open_at, matching_close(blank, open_at), False))
+    for m in re.finditer(r"^(?:class|struct)\s+(\w+)\b[^;{}()]*\{", blank, re.M):
+        open_at = m.end() - 1
+        units.append((m.group(1), open_at, matching_close(blank, open_at), True))
+    return units
+
+
+def depth_change(text):
+    """(lowest, final) brace depth reached walking text, relative to where it starts."""
+    depth = lowest = 0
+    for c in text:
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            lowest = min(lowest, depth)
+    return lowest, depth
+
+
+def unconditional_at(text, at):
+    """True when the statement at `at` starts right after another one, so it hangs off no unbraced if, else or loop."""
+    before = re.sub(r"^[ \t]*#.*$", "", text[:at], flags=re.M).rstrip()
+    return before[-1:] in ("", ";", "{", "}")
+
+
+def scope_live_at(blank, unit_open, at):
+    """True when a dispatch scope opened in this unit is still open at `at`."""
+    before = blank[unit_open:at]
+    for decl in SCOPE_DECL_ANY.finditer(before):
+        if unconditional_at(before, decl.start()) and depth_change(before[decl.end():])[0] >= 0:
+            return True
+    for decl in SCOPE_OPTIONAL.finditer(before):
+        rest = before[decl.end():]
+        name = r"\b" + decl.group(1)
+        opened = re.search(name + r"\s*\.\s*emplace\s*\(", rest)
+        # The emplace is unconditional (a statement of the declaration's own block), and nothing releases or reassigns
+        # the scope before `at`.
+        if (opened and unconditional_at(rest, opened.start()) and depth_change(rest[:opened.start()]) == (0, 0)
+                and depth_change(rest)[0] >= 0
+                and not re.search(name + r"\s*(?:\.\s*(?:reset|swap)\s*\(|=(?!=))", rest[opened.end():])):
+            return True
+    return False
+
+
+def record_scope_violations(source):
+    """Each recording that can start with no dispatch scope live, as `unit: reason`."""
+    blank = blank_comments_and_literals(source)
+    units = code_units(blank)
+
+    def unit_of(at):
+        inside = [u for u in units if u[1] < at < u[2]]
+        return min(inside, key=lambda u: u[2] - u[1]) if inside else None
+
+    def covered(unit, at, seen):
+        name, open_at, close_at, is_class = unit
+        if scope_live_at(blank, open_at, at):
+            return True
+        if name in seen:
+            return False
+        # A class records from its methods, so its callers are the places that construct one.
+        use = re.compile(r"\b" + name + (r"\s+\w+\s*\(" if is_class else r"\s*\("))
+        callers = []
+        for m in use.finditer(blank):
+            caller = unit_of(m.start())
+            if caller and not open_at <= m.start() <= close_at:
+                callers.append((caller, m.start()))
+        return bool(callers) and all(covered(c, p, seen | {name}) for c, p in callers)
+
+    found = set()
+    for site in RECORD_START.finditer(blank):
+        unit = unit_of(site.start())
+        if not unit:
+            found.add("a recording outside every parsed function and class")
+        elif not covered(unit, site.start(), frozenset()):
+            found.add(unit[0] + ": records with no dispatch scope open")
+    return sorted(found)
+
+
+def recording_units(source):
+    """The functions and classes the census finds a recording in, so it cannot pass by finding none."""
+    blank = blank_comments_and_literals(source)
+    units = code_units(blank)
+    names = set()
+    for site in RECORD_START.finditer(blank):
+        inside = [u for u in units if u[1] < site.start() < u[2]]
+        if inside:
+            names.add(min(inside, key=lambda u: u[2] - u[1])[0])
+    return names
+
+
+def whole_graph_record_violations(source):
+    """The two whole-graph records open their own scope before the recorder turns the recording state on, so the drain
+    runs with no retention sink attached, and release it as soon as compute_impl() returns, which seals the invocation
+    where compute_impl's scope sealed it: ahead of end_recording, finalize and the submission."""
+    root = function_bodies(blank_comments_and_literals(source)).get(DISPATCH_ROOT, "")
+    sites = [m.start() for m in re.finditer(r"model_sycl_graph\.begin_recording\(", root)]
+    if len(sites) != 2:
+        return ["graph_compute_unchecked has its two whole-graph record sites"]
+    found = []
+    for name, start, at in (("re-record", 0, sites[0]), ("first record", sites[0], sites[1])):
+        before = root[start:at]
+        after = root[at:root.find("model_sycl_graph.end_recording();", at)]
+        if not ordered(before, "record_scope.emplace(sycl_ctx);", "ggml_sycl_graph_recorder recorder("):
+            found.append(name + ": the scope opens before the recorder turns recording on")
+        if not re.search(r"\bcompute_impl\(\);\s*record_scope\.reset\(\);", after):
+            found.append(name + ": the scope is released right after compute_impl()")
+    return found
+
+
+def replace_first_in(source, function, statement, replacement):
+    """The source with the first `statement` at or after the definition of the static `function` replaced."""
+    at = re.search(r"^static [^;\n]*\b" + function + r"\s*\([^;{]*\{", source, re.M)
+    if not at:
+        return source
+    head, tail = source[:at.start()], source[at.start():]
+    return head + tail.replace(statement, replacement, 1)
+
+
+record_scope_found = record_scope_violations(backend)
+EMPLACE = "record_scope.emplace(sycl_ctx);"
+BEGIN = "model_sycl_graph.begin_recording(*(sycl_ctx->stream()));"
+record_scope_mutants = {
+    "re-record-without-scope": backend.replace(EMPLACE, "", 1),
+    "scope-released-before-recording": backend.replace(BEGIN, "record_scope.reset(); " + BEGIN, 1),
+    "segment-slot-without-scope": replace_first_in(backend, "moe_graph_record_segment_slot", SCOPE_DECL, ""),
+    "segment-record-without-scope": replace_first_in(backend, "moe_graph_record_segments", SCOPE_DECL, ""),
+    "block-graphlets-without-scope": replace_first_in(backend, "moe_graph_try_block_graphlets", SCOPE_DECL, ""),
+    # compute_impl's scope covers its own pause and resume, the direct MMID graphs and the dense range graphs.
+    "compute-impl-without-scope": replace_first_in(backend, "ggml_backend_sycl_graph_compute_impl", SCOPE_DECL, ""),
+    # A scope that closes with its block is not open at a recording after it.
+    "segment-slot-scope-in-a-block": replace_first_in(backend, "moe_graph_record_segment_slot", SCOPE_DECL, "").replace(
+        "    g_graph_diag_counters.seg_record_attempts.fetch_add(1, std::memory_order_relaxed);\n",
+        "    { ggml_sycl_execution_dispatch_scope execution_scope(sycl_ctx); }\n"
+        "    g_graph_diag_counters.seg_record_attempts.fetch_add(1, std::memory_order_relaxed);\n", 1),
+    # A scope opened under an unbraced if or else is open on one branch only.
+    "emplace-under-an-unbraced-if": backend.replace(EMPLACE, "if (x) " + EMPLACE, 1),
+    "emplace-under-an-unbraced-else": backend.replace(EMPLACE, "if (x) {} else " + EMPLACE, 1),
+    "segment-slot-scope-under-an-unbraced-if": replace_first_in(
+        backend, "moe_graph_record_segment_slot", SCOPE_DECL, "    if (x) " + SCOPE_DECL.lstrip()),
+    # Assigning over the optional releases the scope as reset() does.
+    "scope-assigned-nullopt-before-recording": backend.replace(BEGIN, "record_scope = std::nullopt; " + BEGIN, 1),
+    "scope-assigned-braces-before-recording": backend.replace(BEGIN, "record_scope = {}; " + BEGIN, 1),
+}
+whole_graph_found = whole_graph_record_violations(backend)
+whole_graph_mutants = {
+    "scope-after-recorder": backend.replace(EMPLACE, "", 1).replace(BEGIN, EMPLACE + " " + BEGIN, 1),
+    "scope-held-past-the-nodes": backend.replace("record_scope.reset();", "", 1),
+}
+checks.update({
+    "no command graph starts recording without the tracked invocation open": not record_scope_found,
+    "the recording census reaches every known recorder": RECORDING_UNITS <= recording_units(backend),
+    **{
+        f"recording census witnesses mutation {name}": mutated != backend and bool(record_scope_violations(mutated))
+        for name, mutated in record_scope_mutants.items()
+    },
+    "each whole-graph record opens its scope ahead of the recorder and seals after the nodes": not whole_graph_found,
+    **{
+        f"whole-graph record contract witnesses mutation {name}": mutated != backend
+        and bool(whole_graph_record_violations(mutated))
+        for name, mutated in whole_graph_mutants.items()
+    },
+})
+if record_scope_found:
+    print("recording without an open tracked invocation: " + "; ".join(record_scope_found), file=sys.stderr)
+if whole_graph_found:
+    print("whole-graph record contract: " + "; ".join(whole_graph_found), file=sys.stderr)
+
 failed = [name for name, ok in checks.items() if not ok]
 if failed:
     print("execution abort source contract failed: " + ", ".join(failed), file=sys.stderr)

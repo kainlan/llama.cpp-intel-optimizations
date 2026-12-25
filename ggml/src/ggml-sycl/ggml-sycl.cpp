@@ -15843,9 +15843,9 @@ static void ggml_sycl_execution_drain_own_terminal(ggml_backend_sycl_context * c
 // "failed to begin tracked SYCL execution graph". Left untouched (OK) when
 // `ctx` is null or the context isn't armed for tracked execution at all --
 // see the only caller, ggml_sycl_execution_begin_dispatch_graph(), which every
-// ggml_sycl_execution_dispatch_scope runs (compute_impl's and each bypass
-// path's) and which only treats a `false` return as a refusal once it has
-// independently confirmed the context *was* armed
+// ggml_sycl_execution_dispatch_scope runs (compute_impl's, the whole-graph
+// records' and each bypass path's) and which only treats a `false` return as
+// a refusal once it has independently confirmed the context *was* armed
 // (execution_context_id/execution_root_model_id set), so those two early-outs
 // never reach the caller's throw.
 static bool ggml_sycl_execution_begin_graph(ggml_backend_sycl_context *   ctx,
@@ -15857,7 +15857,7 @@ static bool ggml_sycl_execution_begin_graph(ggml_backend_sycl_context *   ctx,
     // waits on a queue, and a queue wait held under either of those mutexes is a
     // stall hazard (the teardown drain keeps its waits outside all ranked locks
     // for the same reason). Every begin runs under graph_compute's L3, and under
-    // L2 as well on the bypass paths and the two direct compute_impl() calls
+    // L2 as well on the bypass paths and the two whole-graph records
     // (compute_impl_unlocked drops L2 first), so graph_compute_unchecked drains
     // this backend's terminal before it takes either, and the drain here finds
     // nothing unless a caller computed on one backend from two threads at once.
@@ -119670,7 +119670,8 @@ static bool ggml_sycl_execution_begin_dispatch_graph(ggml_backend_sycl_context *
 }
 
 // The tracked invocation of one stretch of graph_compute's node dispatch, open from construction to destruction:
-// sealed when the stretch returns, quarantined when an exception leaves it. compute_impl opens one, and so does every
+// sealed when the stretch returns, quarantined when an exception leaves it. compute_impl opens one. Each whole-graph
+// record opens one ahead of its recording, because opening can wait on the stream (llama.cpp-7fcb). So does every
 // path that dispatches nodes without compute_impl -- the keyed and whole-split segment record and replay and the block
 // graphlets -- so an op that takes the invocation's authority (the Q1_0/NVFP4 direct route) finds it open whichever
 // path ran it. Without it, such an op sees no graph (a synchronize at the previous split boundary released it) and
@@ -136522,7 +136523,7 @@ static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t back
         static_cast<ggml_backend_sycl_context *>(backend->context)->device, nullptr, nullptr);
     // A compute with no synchronize after it (a back-to-back caller) leaves this backend's invocation submitted and
     // unreleased, and the next begin has to drain it: a wait on the device. Every path below that begins a graph runs
-    // under graph_mutex (L3), and the bypass paths and the two direct compute_impl() calls also under
+    // under graph_mutex (L3), and the bypass paths and the two whole-graph records also under
     // g_sycl_graph_compute_mutex (L2); compute_impl_unlocked drops L2 first. No wait may sit under a listed lock
     // (canonical contract section 12.5), so the drain runs here, before either. It needs neither lock: synchronize
     // and the teardown drain run the same wait, release and retire under none, and synchronize reads and clears
@@ -136801,8 +136802,9 @@ static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t back
 
     // llama.cpp-u7vj: every path that dispatches nodes opens a tracked invocation
     // through ggml_sycl_execution_dispatch_scope -- compute_impl's at its entry,
-    // and the segment record/replay and block graphlets that dispatch without
-    // compute_impl their own -- but the matching submit lives only on this
+    // the two whole-graph records' ahead of their recording, and the segment
+    // record/replay and block graphlets that dispatch without compute_impl their
+    // own -- but the matching submit lives only on this
     // function's normal exit. Thirteen bypass paths run
     // the compute and then return early, so the graph ended SEALED -- never
     // COMPLETE -- and release_invocation() correctly refuses a non-terminal graph.
@@ -138781,6 +138783,13 @@ normal_dispatch:
                 // Clear stale eviction guard (same reason as first-time recording path)
                 ggml_sycl::unified_cache_set_graph_compute_active(false);
 
+                // llama.cpp-7fcb: the tracked invocation opens before the stream records. Opening it may drain another
+                // context's finished invocation (a draft model's), which waits on the stream the two share, and a
+                // recording stream cannot be waited on. compute_impl()'s scope joins this one. It opens ahead of the
+                // recorder, so the drain runs with no retention sink attached, and reset() seals it after the nodes.
+                std::optional<ggml_sycl_execution_dispatch_scope> record_scope;
+                record_scope.emplace(sycl_ctx);
+
                 // Re-recording does not re-capture FA pointers: the first
                 // recording's snapshot stays.
                 ggml_sycl_graph_recorder recorder(ggml_sycl_graph_recorder_slots(*sycl_ctx), &model_sycl_graph,
@@ -138790,6 +138799,7 @@ normal_dispatch:
                 end_guard.open = true;
                 g_graph_memcpy_count_during_recording.store(0, std::memory_order_relaxed);
                 compute_impl();
+                record_scope.reset();
                 end_guard.open = false;
                 model_sycl_graph.end_recording();
                 {
@@ -138937,6 +138947,9 @@ normal_dispatch:
                 g_sycl_barrier_count_during_recording.store(0);
                 g_sycl_submit_count_during_recording.store(0);
                 g_sycl_extra_submit_count_during_recording.store(0);
+                // Open before the stream records, as at the re-record (llama.cpp-7fcb).
+                std::optional<ggml_sycl_execution_dispatch_scope> record_scope;
+                record_scope.emplace(sycl_ctx);
                 ggml_sycl_graph_recorder recorder(ggml_sycl_graph_recorder_slots(*sycl_ctx), &model_sycl_graph,
                                                   sycl_ctx->stream(), &sycl_ctx->graph_retained_handles, true);
                 recording_end_guard      end_guard{ model_sycl_graph };
@@ -138945,6 +138958,7 @@ normal_dispatch:
                 end_guard.open = true;
                 GGML_SYCL_DEBUG("[SYCL-GRAPH-DEBUG] calling compute_impl...\n");
                 compute_impl();
+                record_scope.reset();
                 GGML_SYCL_DEBUG("[SYCL-GRAPH-DEBUG] end_recording...\n");
                 end_guard.open = false;
                 model_sycl_graph.end_recording();
