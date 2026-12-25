@@ -1546,6 +1546,11 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
     }
 }
 
+bool llm_arch_forces_flash_attn_off(const llm_arch & arch) {
+    // Grok is not compatible with flash attention
+    return arch == LLM_ARCH_GROK;
+}
+
 bool llm_arch_is_diffusion(const llm_arch & arch) {
     switch (arch) {
         case LLM_ARCH_DREAM:

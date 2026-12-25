@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -129,6 +130,10 @@ struct zone_tensor_desc {
     // f16_dot4_untiled_rows rows, where the kernel takes every channel at once. Its row above that count is
     // dequant_f16_src1_bytes_per_token. Zero means "not such a weight".
     size_t dequant_f16_src1_head_bytes_per_token = 0;
+
+    // llama.cpp-wr5u: a dense Q4_0 matrix that is stored SOA, so the chunked f16 route can read it a range of output
+    // rows at a time (zone_onednn_pp_chunk_plan). Supplied by the adapter beside the if_unsupplied figures.
+    bool dequant_f16_chunkable = false;
 };
 
 // One pair the oneDNN PP scratch is planned to supply, as the dense f16 dequant plan keeps it: an activation row's
@@ -199,6 +204,12 @@ struct path_scoped_maxima {
     // bound, where its weights draw the dequant buffers after all. So each counts only at a micro-batch where its pair
     // is not supplied (zone_dequant_f16_planned_at), never at the planning micro-batch itself.
     zone_dequant_f16_pairs dequant_f16_pairs;
+
+    // llama.cpp-wr5u: the heaviest marked weight that can run in chunks (zone_tensor_desc::dequant_f16_chunkable) and
+    // that the oneDNN PP pair was not sized for, with its activation row. It counts at every micro-batch unless the
+    // chunked route takes it on the device (zone_onednn_pp_chunk_plan). Every other such weight counts in the two
+    // maxima above, as a weight with no chunked route does.
+    zone_dequant_f16_pair dequant_f16_chunked;
 
     // Widest f16 activation row (bytes per token) the oneDNN PP scratch is asked for: the maximum of the adapter's
     // marks (zone_tensor_desc::onednn_pp_src1_bytes_per_token) over the oneDNN reorder eligible set onednn_reorder is
@@ -396,6 +407,9 @@ bool zone_moe_mmvq_scratch_bytes(const std::vector<zone_moe_mmvq_operand> & ops,
 // the arena costs anything: the dispatch refuses the buffer late and by name, a refusal that never aborts and that
 // for a type with no fallback is a failed compute. The route an op of another type falls to then makes its own
 // allocations.
+// `moe_headroom_bytes` is planned on top of a non-zero bound, for the consumers no plan sizes: they allocate from the
+// zone while the expert ops hold their buffers. It is room and not the bound, so a limit that holds the bound but not
+// the headroom drops headroom without a clamp.
 // SIZE_MAX for either limit is no limit, for a caller with no budget or no reserve to answer to. `clamp` names the
 // limit that held the zone below the bound. A zone that live allocations keep below the bound misses the same way, so
 // it is kept rather than refused. Pure.
@@ -406,10 +420,32 @@ enum class zone_scratch_clamp {
 };
 
 struct zone_scratch_plan {
-    size_t             required = 0;
+    size_t             floor    = 0;  // what every zone holds: a zone kept under live allocations must hold it
+    size_t             required = 0;  // what a rebuilt zone must hold
     size_t             wanted   = 0;
     zone_scratch_clamp clamp    = zone_scratch_clamp::NONE;
 };
+
+// What the SCRATCH zone holds for the consumers no plan sizes: the arena's default, and the room a plan keeps beside
+// the MoE batched MMVQ bound. Measured on 4cb7a52fce (2026-12-25, llama.cpp-ni7y): the zone's high-water was 0.01 MB or
+// less, with no zone miss, on Muse Glimmer 30B Q8_0 with and without its DFlash drafter (B70), Mistral 7B Q4_0 and the
+// GPT-OSS 20B count gate (B50). The 512 MB reserved before was memory the weights could not use.
+constexpr size_t k_zone_scratch_unplanned_bytes = 128ull * 1024ull * 1024ull;
+
+// The SCRATCH zone the non-FA guard's outside-arena reserve was fitted with (llama.cpp-pvjr), and the default of a load
+// without flash attention (zone_scratch_default_bytes).
+constexpr size_t k_zone_nonfa_fit_scratch_bytes = 512ull * 1024ull * 1024ull;
+
+// `reserve_bytes`, plus what a SCRATCH zone of `scratch_capacity_bytes` holds less than the zone the reserve was
+// fitted with: that much more staging comes from outside the arena. A larger zone lowers nothing. Saturating. Pure.
+size_t zone_nonfa_outside_reserve_bytes(size_t reserve_bytes, size_t scratch_capacity_bytes);
+
+// The SCRATCH zone's default. `arena_bytes` is what ggml_sycl_compute_arena_bytes() returns: what the model load
+// reserves and every zone holds; `named` says GGML_SYCL_COMPUTE_ARENA_MB set it, which wins. A load whose caller said
+// flash attention is off (llama_model_params::flash_attn_type_hint) plans the zone the non-FA guard's outside-arena
+// reserve was fitted with, so that its guard admits the contexts it admitted before the default shrank
+// (llama.cpp-ni7y). Pure.
+size_t zone_scratch_default_bytes(size_t arena_bytes, bool named, bool flash_attn_off);
 
 // What the SCRATCH zone must hold: the larger of the arena's default and the non-FA attention estimate. Pure.
 size_t zone_scratch_required_bytes(size_t default_bytes, size_t nonfa_bytes);
@@ -418,11 +454,15 @@ zone_scratch_plan zone_scratch_zone_plan(size_t default_bytes,
                                          size_t nonfa_bytes,
                                          size_t moe_mmvq_bytes,
                                          size_t budget_cap_bytes,
-                                         size_t room_bytes);
+                                         size_t room_bytes,
+                                         size_t moe_headroom_bytes = 0,
+                                         size_t floor_bytes        = SIZE_MAX);
 
 // The SCRATCH bytes a rebuild that something live blocks asks of a zone of `capacity_bytes`: `plan.wanted` when the
-// zone holds it (nothing to keep) or when it holds less than `plan.required` (it is short of what it must hold), and
-// the capacity itself between the two, where only the MoE batched MMVQ bound is short and the zone is kept as it is.
+// zone holds it (nothing to keep) or when it holds less than `plan.floor` (it is short of the default), and the
+// capacity itself between the two. There the non-FA estimate or the MoE batched MMVQ bound is what is short, and both
+// consumers take device memory outside the arena for what the zone does not hold, so the zone is kept rather than
+// refused: the non-FA estimate of an earlier context stays recorded, and a later load must not be refused for it.
 // Pure.
 size_t zone_scratch_kept_bytes(const zone_scratch_plan & plan, size_t capacity_bytes);
 
@@ -570,9 +610,9 @@ bool zone_q8_0_woq_takes_rows(const zone_q8_0_woq_rows_facts & facts, arm_serves
            arm_serves();
 }
 
-// llama.cpp-612r: the most rows of a product that run on MMVQ_SOA when the Q4_0 weight is stored SOA. MMVQ reads the
-// weight once for each row. The unified arm's ESIMD kernel walks all of K in one thread for each output tile, and a
-// call cost at least 5 ms at 2 to 4 rows (B70, a 30B drafter's weights).
+// llama.cpp-612r: the most rows of a product that run on MMVQ_SOA when the Q4_0 weight is stored SOA. MMVQ takes up to
+// 8 rows in one launch, reading the weight once (llama.cpp-typc). The unified arm's ESIMD kernel walks all of K in one
+// thread for each output tile, and a call cost at least 5 ms at 2 to 4 rows (B70, a 30B drafter's weights).
 constexpr int64_t k_zone_q4_0_mmvq_max_rows = 8;
 
 // The facts of one product that decide whether it runs on MMVQ_SOA ahead of the unified arm.
@@ -590,6 +630,33 @@ struct zone_q4_0_mmvq_rows_facts {
 inline bool zone_q4_0_mmvq_takes_rows(const zone_q4_0_mmvq_rows_facts & facts) {
     return facts.rows > 1 && facts.rows <= facts.max_rows && facts.q4_0_weight && facts.stored_soa && facts.plain_2d &&
            facts.whole_weight && facts.f32_operands && facts.dense_mul_mat;
+}
+
+// The facts about a dense Q4_0 matrix that decide, before there is a tensor, whether it is certain to be stored SOA
+// (ggml_sycl_q4_0_certain_soa fills them in).
+struct zone_q4_0_certain_soa_facts {
+    const char * name             = nullptr;
+    int64_t      row_elements     = 0;      // ne[0]
+    int64_t      tile_elements    = 0;      // a row of a whole number of these tiles, so a COALESCED answer is kept
+    bool         reorder_allowed  = false;
+    bool         override_other   = false;  // a layout override asks for a layout other than SOA
+    bool         output_head      = false;  // the name rule calls it the output weight
+    bool         policy_soa       = false;  // the layout policy's answer for the name rule's usage
+    bool         policy_coalesced = false;
+};
+
+// A row that does not tile is stored SOA whether the load asks for SOA or COALESCED. A row that tiles is certain only
+// where the load asks by the name rule, as the planner does. The loader registers no usage for the LM head
+// (LLM_TENSOR_OUTPUT) or a draft model's fc (LLM_TENSOR_FC; llama-model-loader.cpp, usage_from_tensor), so the rule
+// decides there. Any other name may be registered FFN or attention, which is stored COALESCED, though the rule does not
+// know it (ffn_*_shexp is one).
+inline bool zone_q4_0_certain_soa(const zone_q4_0_certain_soa_facts & facts) {
+    if (!facts.reorder_allowed || facts.override_other || (!facts.policy_soa && !facts.policy_coalesced)) {
+        return false;
+    }
+    const bool tiles        = facts.tile_elements > 0 && facts.row_elements % facts.tile_elements == 0;
+    const bool unregistered = facts.output_head || (facts.name != nullptr && std::strcmp(facts.name, "fc.weight") == 0);
+    return !tiles || (unregistered && facts.policy_soa);
 }
 
 // The four figures the oneDNN PP scratch's verdict on one device is computed from (zone_onednn_pp_scratch_supplies):
@@ -615,7 +682,27 @@ struct zone_dequant_f16_inputs {
     // The wider row of an op that tiles its activations above f16_dot4_untiled_rows rows: it applies to that many rows
     // at most (zone_dequant_f16_plan_bytes), and counts at every micro-batch.
     size_t                 src1_head_bytes_per_token = 0;
+    zone_dequant_f16_pair  chunked;  // path_scoped_maxima::dequant_f16_chunked
 };
+
+// llama.cpp-wr5u: a dense weight whose f16 copy does not fit the oneDNN PP pair planned for the device runs in chunks
+// of its output rows, each chunk through that pair. Dispatch, the legacy f16 arm, the graph-entry walk and the f16
+// plan all ask zone_onednn_pp_chunk_plan, so none of them reserves a copy another does not draw.
+struct zone_onednn_pp_chunks {
+    int64_t rows_per_chunk = 0;  // output rows (ne[1] of the weight) of one chunk; 0: not run in chunks
+    int64_t act_rows       = 0;  // activation rows of one GEMM
+};
+
+// A chunk's height is a multiple of this where the planned weights half holds that many rows, so the chunk's offset
+// into the destination is 64-byte aligned.
+constexpr int64_t k_zone_onednn_pp_chunk_row_align = 16;
+
+// How the f16 product of an `n_rows` x `k` weight runs through the pair planned for the device. Not in chunks
+// (rows_per_chunk 0) with no arena, or when the whole weight and one activation row pass the scratch's verdict
+// (zone_onednn_pp_scratch_planned): that product keeps the route it had. Otherwise the chunks are even, as few as the
+// planned weights half allows, and the activations half caps the rows of one GEMM, so neither half of the held pair
+// ever grows. Also 0 when a planned half cannot hold one row, or the chunk's pair is itself refused. Pure.
+zone_onednn_pp_chunks zone_onednn_pp_chunk_plan(const zone_onednn_pp_admission & admission, int64_t n_rows, int64_t k);
 
 // Whether the oneDNN PP scratch refuses, at `n_ubatch`, one pair the plan keeps (zone_dequant_f16_pairs): its weight
 // and `n_ubatch` rows of its activation row, asked of the runtime's own verdict (zone_onednn_pp_scratch_supplies, as a
@@ -629,8 +716,9 @@ bool zone_dequant_f16_pair_unsupplied(const zone_onednn_pp_admission & admission
 
 // The dense f16 dequant plan's weight copy and activation row at `n_ubatch`: the inputs that count at every
 // micro-batch, each raised to the weight and the row of every pair the scratch refuses at `n_ubatch`
-// (zone_dequant_f16_pair_unsupplied), and to no other pair's. The result feeds zone_dequant_f16_plan_bytes at the same
-// `n_ubatch`. A null out is ignored. Pure.
+// (zone_dequant_f16_pair_unsupplied), and to no other pair's, and to the chunkable weight's unless the chunked route
+// takes it (zone_onednn_pp_chunk_plan). The result feeds zone_dequant_f16_plan_bytes at the same `n_ubatch`. A null out
+// is ignored. Pure.
 void zone_dequant_f16_planned_at(const zone_dequant_f16_inputs &  inputs,
                                  const zone_onednn_pp_admission & admission,
                                  uint32_t                         n_ubatch,
@@ -1402,13 +1490,21 @@ bool zone_kept_onednn_warn_due(uint64_t latched_txn, uint64_t load_txn);
 // bound alone is kept rather than refused.
 std::string zone_arena_refusal_text(const zone_arena_refusal & refusal);
 
-// How a cache's SCRATCH zone was used over its life, for the line the cache logs at teardown. The zone is shared by
-// per-op scratch and is sized for the MoE batched MMVQ bound (zone_scratch_zone_plan), so this is what says how much
-// of it was in use at once against that size and how many allocations made that up. A miss is a placement the zone
-// refused: its caller either spilled it to raw device memory outside the arena (the MoE batched MMVQ scratch among
-// them) or refused it (reserve_persistent_scratch and unified_cache::arena_alloc do).
-// The cache updates it under the SCRATCH allocator group's mutex, which every allocation in the zone already holds.
-struct zone_scratch_use {
+// Who asked a zone for a request: a purpose name, or, for a request that has none, the line that made it.
+struct zone_request_origin {
+    const char * purpose = nullptr;
+    const char * file    = nullptr;
+    int          line    = 0;
+};
+
+// How one arena zone (SCRATCH, RUNTIME or ONEDNN) was used over its cache's life, for the line the cache logs at
+// teardown. The SCRATCH zone is shared by per-op scratch and is sized by zone_scratch_zone_plan, so this is what says
+// how much of a zone was in use at once against its size, how many allocations made that up, and who asked for the
+// largest block. A miss is a placement the zone refused: its caller either placed it elsewhere (raw device memory
+// outside the arena, or for a compute buffer the KV zone) or refused it (reserve_persistent_scratch and
+// unified_cache::arena_alloc do). The cache updates it under the zone's allocator group mutex, which every allocation
+// in the zone already holds.
+struct zone_use {
     size_t requests              = 0;  // requests the zone placed
     size_t largest_request_bytes = 0;  // the largest of them
     size_t high_water_bytes      = 0;  // the zone's used bytes at their highest, allocator rounding included
@@ -1416,17 +1512,44 @@ struct zone_scratch_use {
     size_t misses                = 0;  // requests the zone could not place
     size_t miss_bytes            = 0;  // their bytes, summed (saturating)
     size_t largest_miss_bytes    = 0;  // the largest of them
+    char   largest_request_name[64]{};  // who asked for the largest placed request, cut to the field
+    char   largest_miss_name[64]{};     // who asked for the largest miss, cut to the field
 };
 
-// A request of `request_bytes` the zone placed, leaving `used_bytes` in use in `live` allocations. Pure.
-void zone_scratch_use_note_alloc(zone_scratch_use & use, size_t request_bytes, size_t used_bytes, size_t live);
+// A request of `request_bytes` the zone placed for `origin`, leaving `used_bytes` in use in `live` allocations. Pure.
+void zone_use_note_alloc(zone_use &                  use,
+                         size_t                      request_bytes,
+                         size_t                      used_bytes,
+                         size_t                      live,
+                         const zone_request_origin & origin);
 
-// A request of `request_bytes` the zone could not place. Pure.
-void zone_scratch_use_note_miss(zone_scratch_use & use, size_t request_bytes);
+// A request of `request_bytes` for `origin` that the zone could not place. Pure.
+void zone_use_note_miss(zone_use & use, size_t request_bytes, const zone_request_origin & origin);
 
-// The teardown line, without a newline, for the zone of `capacity_bytes` on `device`. Empty when the zone placed
-// nothing and missed nothing. Pure.
-std::string zone_scratch_use_text(const zone_scratch_use & use, int device, size_t capacity_bytes);
+// The teardown line, without a newline, for the zone named `zone` of `capacity_bytes` on `device`. Empty when the zone
+// placed nothing and missed nothing. Pure.
+std::string zone_use_text(const zone_use & use, const char * zone, int device, size_t capacity_bytes);
+
+// The figure a graph start holds the SCRATCH zone to, after an ensure that left a zone of `capacity_bytes` for a plan
+// that needs `required_bytes` and no less than `floor_bytes` (zone_scratch_plan), when `held_bytes` was held before it.
+// A rebuilt (or first) zone takes this plan's figure; a kept one the larger of the two, since an earlier, larger plan
+// still describes it. A kept zone that holds the floor and not this plan is held to all of itself: the graph start
+// cannot ask it for more, and everything in it is the plan's. A zone below the floor keeps the larger figure, which it
+// cannot hold, so that the graph start refuses it. Pure.
+size_t zone_scratch_planned_next(size_t held_bytes,
+                                 size_t required_bytes,
+                                 size_t floor_bytes,
+                                 size_t capacity_bytes,
+                                 bool   rebuilt);
+
+// What a graph start finds in a SCRATCH zone planned for `planned_bytes`: a zone built short of the plan, or one that
+// does not have the planned bytes free, which something still holds. Pure.
+enum class zone_scratch_start {
+    OK,
+    UNDER_PLANNED,
+    NOT_RELEASED,
+};
+zone_scratch_start zone_scratch_graph_start(size_t planned_bytes, size_t capacity_bytes, size_t available_bytes);
 
 // The worst-case bytes the hold can push outside the arena at candidate rung `n_ubatch`: the plan (the most the
 // hold can be) plus the largest spill-capable RUNTIME request, because a held-back request spills whole. The

@@ -581,6 +581,13 @@ static decltype(&ggml_backend_sycl_planned_hold_spill_fits) llama_context_sycl_h
         llama_context_sycl_proc_addr(dev, "ggml_backend_sycl_planned_hold_spill_fits"));
 }
 
+// llama.cpp-wr5u: the per-rung question about the draft model's room (see ggml_backend_sycl_planned_draft_room_fits in
+// ggml-sycl.h). A SYCL DSO that predates it exports nothing and the trial does not ask.
+static decltype(&ggml_backend_sycl_planned_draft_room_fits) llama_context_sycl_draft_room_proc(ggml_backend_dev_t dev) {
+    return reinterpret_cast<decltype(&ggml_backend_sycl_planned_draft_room_fits)>(
+        llama_context_sycl_proc_addr(dev, "ggml_backend_sycl_planned_draft_room_fits"));
+}
+
 // llama.cpp-mmi1: the by-name text for a refused scheduler compute buffer (see ggml_backend_sycl_compute_refusal_advice
 // in ggml-sycl.h). A SYCL DSO that predates it exports nothing and the refusal carries no extra text.
 static decltype(&ggml_backend_sycl_compute_refusal_advice) llama_context_sycl_compute_refusal_proc(
@@ -854,47 +861,61 @@ static bool llama_context_sycl_plan_has_cpu_work(ggml_backend_dev_t dev) {
 #endif
 }
 
-// llama.cpp-c6g7: whether the CPU backend runs the GET_ROWS that reads the token embedding table: the scheduler's own
-// rule, the first device that supports both the table's buffer and the op. The table is this model's, or `ctx_other`'s
-// when this model has none (a DFlash or Eagle3 draft reads its target's) or never reads its own (the Gemma 4
-// assistant gathers its input rows from its target's). The last published plan does not answer
-// this: a load that maps no file leaves a host table out of the final plan, and a draft's plan never names its
-// target's table.
-static bool llama_context_token_table_read_on_cpu(const llama_model & model, const llama_context * ctx_other) {
-    ggml_tensor * table = model.tok_embd;
-    if ((table == nullptr || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && ctx_other != nullptr) {
-        table = ctx_other->get_model().tok_embd;
-    }
-    if (table == nullptr || table->buffer == nullptr) {
-        return false;
-    }
-
-    ggml_init_params params = {
-        /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
-        /*.mem_buffer =*/ nullptr,
-        /*.no_alloc   =*/ true,
-    };
-    ggml_context_ptr ctx(ggml_init(params));
-    if (!ctx) {
-        throw std::runtime_error("failed to create the ggml context of the token table probe");
-    }
-    ggml_tensor * ids  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
-    ggml_tensor * rows = ggml_get_rows(ctx.get(), table, ids);
-
-    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(table->buffer);
-    for (const auto & dev : model.devices) {
-        if (ggml_backend_dev_supports_buft(dev.dev, buft) && ggml_backend_dev_supports_op(dev.dev, rows)) {
-            return false;
+// llama.cpp-c6g7, llama.cpp-lx7v: whether the CPU backend runs the GET_ROWS of any table this context's graph gathers
+// rows from: the scheduler's own rule, the first device that supports both the table's buffer and the op, over every
+// device the scheduler is given (this model's and `ctx_other`'s). The tables are this model's, and `ctx_other`'s token
+// table where the graph reads that one: this model has none (a DFlash or Eagle3 draft reads its target's) or never
+// reads its own (the Gemma 4 assistant gathers its input rows from its target's). The last published plan does not
+// answer this: a load that maps no file leaves a host table out of the final plan, and a draft's plan never names its
+// target's table. Gather-only tables are meant to go to the host before a layer does, a DFlash-2 selector's candidate
+// tables among them (llama.cpp-76pj), so a short load meets this case first.
+static bool llama_context_gather_table_read_on_cpu(const llama_model & model, const llama_context * ctx_other) {
+    std::vector<ggml_tensor *> tables  = model.gather_tables;
+    std::vector<llama_device>  devices = model.devices;
+    if (ctx_other != nullptr) {
+        const llama_model & model_other = ctx_other->get_model();
+        devices.insert(devices.end(), model_other.devices.begin(), model_other.devices.end());
+        if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            tables.erase(std::remove(tables.begin(), tables.end(), model.tok_embd), tables.end());
+        }
+        if (model.tok_embd == nullptr || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            tables.push_back(model_other.tok_embd);
         }
     }
-    return true;
+
+    for (ggml_tensor * table : tables) {
+        if (table == nullptr || table->buffer == nullptr) {
+            continue;
+        }
+
+        ggml_init_params params = {
+            /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            throw std::runtime_error("failed to create the ggml context of the gather table probe");
+        }
+        ggml_tensor * ids  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, table->ne[2]);
+        ggml_tensor * rows = ggml_get_rows(ctx.get(), table, ids);
+
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(table->buffer);
+        const bool on_device            = std::any_of(devices.begin(), devices.end(), [&](const llama_device & dev) {
+            return ggml_backend_dev_supports_buft(dev.dev, buft) && ggml_backend_dev_supports_op(dev.dev, rows);
+        });
+        if (!on_device) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // llama.cpp-38af: the compute-buffer buft for the CPU backend. `buft` is the
 // backend's default. The first device's host buft is used for faster transfer of
 // the intermediate state; when the CPU will actually produce activations a SYCL
-// op consumes -- the backend's plan has CPU work, the token embedding table is
-// read on the CPU, or this is a partial offload
+// op consumes -- the backend's plan has CPU work, a table the graph gathers from
+// is read on the CPU, or this is a partial offload
 // (n_gpu_layers does not cover every layer and the output) -- it gets the
 // dedicated activation buft instead, so the scheduler copies those activations to
 // the device. With no CPU work the host buft stays: the dedicated identity would
@@ -927,8 +948,8 @@ static ggml_backend_buffer_type_t llama_context_cpu_compute_buft(const llama_mod
     }
     const bool plan_cpu_work   = llama_context_sycl_plan_has_cpu_work(dev.dev);
     const bool partial_offload = model.n_gpu_layers() <= model.hparams.n_layer_all;
-    const bool token_table_cpu = llama_context_token_table_read_on_cpu(model, ctx_other);
-    if (plan_cpu_work || partial_offload || token_table_cpu) {
+    const bool gather_table_cpu = llama_context_gather_table_read_on_cpu(model, ctx_other);
+    if (plan_cpu_work || partial_offload || gather_table_cpu) {
         if (auto * activation_buft = llama_context_sycl_cpu_activation_buft(dev.dev)) {
             buft = activation_buft;
         }
@@ -937,8 +958,8 @@ static ggml_backend_buffer_type_t llama_context_cpu_compute_buft(const llama_mod
     if (!log) {
         return buft;
     }
-    LLAMA_LOG_DEBUG("[SYCL-CPU-ACT] CPU compute buft '%s': plan_cpu_work=%d partial_offload=%d token_table_cpu=%d\n",
-                    ggml_backend_buft_name(buft), plan_cpu_work, partial_offload, token_table_cpu);
+    LLAMA_LOG_DEBUG("[SYCL-CPU-ACT] CPU compute buft '%s': plan_cpu_work=%d partial_offload=%d gather_table_cpu=%d\n",
+                    ggml_backend_buft_name(buft), plan_cpu_work, partial_offload, gather_table_cpu);
     return buft;
 }
 
@@ -1345,6 +1366,38 @@ static bool llama_model_reads_target_features(const llama_model & model) {
     return model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH;
 }
 
+// A context's n_ctx before it is padded and split: 0 asks for the model's training context.
+static void llama_cparams_set_n_ctx(llama_cparams &              cparams,
+                                    const llama_context_params & params,
+                                    const llama_hparams &        hparams) {
+    cparams.n_ctx = params.n_ctx == 0 ? hparams.n_ctx_train : params.n_ctx;
+}
+
+// The sequence layout of a context from its n_ctx, n_seq_max and kv_unified: n_ctx padded to 256, and n_ctx_seq, the
+// share of it one sequence gets. Returns false if n_ctx was rounded to a multiple of n_seq_max.
+static bool llama_cparams_set_sequence_layout(llama_cparams & cparams) {
+    // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
+    cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
+
+    if (cparams.kv_unified) {
+        cparams.n_ctx_seq = cparams.n_ctx;
+        return true;
+    }
+
+    cparams.n_ctx_seq = cparams.n_ctx / cparams.n_seq_max;
+    cparams.n_ctx_seq = GGML_PAD(cparams.n_ctx_seq, 256);
+
+    if (cparams.n_ctx_seq == 0) {
+        throw std::runtime_error("n_ctx_seq == 0");
+    }
+
+    if (cparams.n_ctx != cparams.n_ctx_seq * cparams.n_seq_max) {
+        cparams.n_ctx = cparams.n_ctx_seq * cparams.n_seq_max;
+        return false;
+    }
+    return true;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params,
@@ -1427,7 +1480,7 @@ llama_context::llama_context(
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.pooling_type      = params.pooling_type;
 
-    cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
+    llama_cparams_set_n_ctx(cparams, params, hparams);
     cparams.rope_freq_base   = params.rope_freq_base  == 0.0f ? hparams.rope_freq_base_train  : params.rope_freq_base;
     cparams.rope_freq_scale  = params.rope_freq_scale == 0.0f ? hparams.rope_freq_scale_train : params.rope_freq_scale;
 
@@ -1663,25 +1716,8 @@ llama_context::llama_context(
         }
     }
 
-    // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
-    cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
-
-    if (cparams.kv_unified) {
-        cparams.n_ctx_seq = cparams.n_ctx;
-    } else {
-        cparams.n_ctx_seq = cparams.n_ctx / cparams.n_seq_max;
-        cparams.n_ctx_seq = GGML_PAD(cparams.n_ctx_seq, 256);
-
-        if (cparams.n_ctx_seq == 0) {
-            throw std::runtime_error("n_ctx_seq == 0");
-        }
-
-        if (cparams.n_ctx != cparams.n_ctx_seq * cparams.n_seq_max) {
-            cparams.n_ctx =  cparams.n_ctx_seq * cparams.n_seq_max;
-            if (!measure_only) {
-                LLAMA_LOG_WARN("%s: n_ctx is not divisible by n_seq_max - rounding down to %u\n", __func__, cparams.n_ctx);
-            }
-        }
+    if (!llama_cparams_set_sequence_layout(cparams) && !measure_only) {
+        LLAMA_LOG_WARN("%s: n_ctx is not divisible by n_seq_max - rounding down to %u\n", __func__, cparams.n_ctx);
     }
 
     if (!measure_only) {
@@ -2726,11 +2762,13 @@ void llama_context::sycl_auto_ubatch_prepare(ggml_type type_k, ggml_type type_v)
     auto probe_fn      = &ggml_backend_sycl_probe_runtime_context_for_model;
     auto fallback_fn   = &ggml_backend_sycl_compute_buffer_host_fallbacks;
     auto hold_spill_fn = &ggml_backend_sycl_planned_hold_spill_fits;
+    auto draft_room_fn = &ggml_backend_sycl_planned_draft_room_fits;
 #    else
     ggml_backend_dev_t first_dev   = ggml_backend_get_device(sycl_backends.front().backend);
     auto               probe_fn    = llama_context_sycl_probe_proc(first_dev);
     auto               fallback_fn = llama_context_sycl_fallbacks_proc(first_dev);
     auto               hold_spill_fn = llama_context_sycl_hold_spill_proc(first_dev);
+    auto               draft_room_fn = llama_context_sycl_draft_room_proc(first_dev);
     if (!probe_fn || !fallback_fn) {
         // A SYCL DSO too old to export the trial's own entry points --
         // ggml_backend_sycl_auto_ubatch_enabled() should already have kept
@@ -2921,6 +2959,7 @@ void llama_context::sycl_auto_ubatch_prepare(ggml_type type_k, ggml_type type_v)
     prep->probe_fn             = probe_fn;
     prep->fallback_fn          = fallback_fn;
     prep->hold_spill_fn        = hold_spill_fn;
+    prep->draft_room_fn        = draft_room_fn;
     prep->cache_enabled_fn     = cache_enabled_fn;
     prep->cache_store_fn       = cache_store_fn;
     prep->have_cache_accessors = have_cache_accessors;
@@ -2991,7 +3030,7 @@ void llama_context::sycl_auto_ubatch_prepare(ggml_type type_k, ggml_type type_v)
 // A lowered context whose prep is empty (this function then reserves once at
 // its rung, unannounced) is announced by the constructor instead. The fourth
 // (the pre-existing one) is
-// `[SYCL-PLAN] auto n_ubatch=...`, with one of these ten stop reasons:
+// `[SYCL-PLAN] auto n_ubatch=...`, with one of these eleven stop reasons:
 // "ladder exhausted" (no candidate lost -- either the cap stopped the ladder or
 // all four rungs were accepted), "MoE GPU routing ceiling" (the MoE cap bound,
 // whether it narrowed a larger batch/ctx cap or merely matched it),
@@ -3002,6 +3041,8 @@ void llama_context::sycl_auto_ubatch_prepare(ggml_type type_k, ggml_type type_v)
 // compute buffers were kept out of the RUNTIME zone by the planned dense
 // scratch's hold, spilled, and left a card under the driver headroom; checked
 // after sched_reserve() returns, because only then do the buffers exist),
+// "the draft model's room" (a rung above the default whose compute buffers,
+// spilled into the KV zone, took the room kept for a draft model),
 // "compute buffers did not fit" (the in-loop
 // candidate's own sched_reserve() threw -- e.g. its host-pinned retry inside
 // graph_reserve() also failed -- caught like the candidate publish;
@@ -3030,6 +3071,7 @@ void llama_context::sycl_select_auto_ubatch() {
     auto         probe_fn      = prep.probe_fn;
     auto         fallback_fn   = prep.fallback_fn;
     auto         hold_spill_fn = prep.hold_spill_fn;
+    auto         draft_room_fn = prep.draft_room_fn;
 
     const auto &   ladder    = llama_auto_ubatch_ladder;
     const uint32_t cap       = prep.cap;
@@ -3279,6 +3321,19 @@ void llama_context::sycl_select_auto_ubatch() {
                 sched_matches_last_good   = false;
                 rung_fit_refused          = true;
                 return "hold spill left no headroom";
+            }
+        }
+        // llama.cpp-wr5u: a compute buffer the RUNTIME zone cannot hold spills into the KV zone, where the room kept for
+        // a draft model is. A rung above the default loses when that room is gone, so the ladder lands lower; the
+        // default rung is never asked, so this costs no context. No fit refusal: the rung would fit without a draft.
+        if (draft_room_fn && c > fallback_ubatch) {
+            for (auto & sb : sycl_backends) {
+                if (!draft_room_fn(sb.backend)) {
+                    sycl_host_hooks.host_scratch_trial(sycl_dev0, GGML_SYCL_HOST_SCRATCH_TRIAL_RETURN, c);
+                    cparams.pipeline_parallel = pipeline_parallel_before_reserve;
+                    sched_matches_last_good   = false;
+                    return "the draft model's room";
+                }
             }
         }
         // The candidate won: its plans are committed, the host compute size it allocated is re-notified, and its
@@ -9303,7 +9358,7 @@ llama_context * llama_init_from_model(
         return nullptr;
     }
 
-    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && model->arch == LLM_ARCH_GROK) {
+    if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && llm_arch_forces_flash_attn_off(model->arch)) {
         LLAMA_LOG_WARN("%s: flash_attn is not compatible with Grok - forcing off\n", __func__);
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     }
@@ -10024,6 +10079,58 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
 
 llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx) {
     return ctx->memory_breakdown();
+}
+
+size_t llama_model_n_tensors(const struct llama_model * model) {
+    return model->n_tensors();
+}
+
+llama_memory_breakdown llama_model_measure_memory_breakdown(const struct llama_model *          model,
+                                                            const struct llama_context_params & params) {
+    if (!model->no_alloc()) {
+        throw std::runtime_error("only a model loaded with no_alloc is measured without a context");
+    }
+    const llama_hparams & hparams = model->hparams;
+
+    // what the llama_context constructor sets of the fields a model's memory reads. n_rs_seq stays 0: a draft context,
+    // the one this is for, keeps no partial rollback.
+    llama_cparams cparams = {};
+    cparams.ctx_type      = params.ctx_type;
+    cparams.n_seq_max     = std::max(1u, params.n_seq_max);
+    cparams.offload_kqv   = params.offload_kqv;
+    cparams.flash_attn    = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    cparams.causal_attn   = params.attention_type == LLAMA_ATTENTION_TYPE_UNSPECIFIED ?
+                                hparams.causal_attn :
+                                params.attention_type == LLAMA_ATTENTION_TYPE_CAUSAL;
+    llama_cparams_set_n_ctx(cparams, params, hparams);
+    cparams.n_batch    = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
+    cparams.n_ubatch   = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+    cparams.kv_unified = params.kv_unified || (model->arch == LLM_ARCH_HY_V4_FLASH && cparams.n_seq_max > 1);
+    llama_cparams_set_sequence_layout(cparams);
+
+    const llama_memory_params params_mem = {
+        /*.type_k    =*/ params.type_k,
+        /*.type_v    =*/ params.type_v,
+        /*.swa_full  =*/ params.swa_full,
+        /*.ctx_type  =*/ cparams.ctx_type,
+        /*.mem_other =*/ nullptr,
+        /*.no_alloc  =*/ true,
+    };
+
+    llama_memory_breakdown ret;
+    for (const auto & [buft, size] : model->memory_breakdown()) {
+        ret[buft].model = size;
+    }
+    // a memory that is the other context's cache (gemma4-assistant) takes its room there
+    if (!model->memory_policy(params_mem, cparams).share) {
+        const llama_memory_ptr memory(model->create_memory(params_mem, cparams));
+        if (memory) {
+            for (const auto & [buft, size] : memory->memory_breakdown()) {
+                ret[buft].context += size;
+            }
+        }
+    }
+    return ret;
 }
 
 llama_test_moe_cache_borrow_info llama_test_get_moe_cache_borrow_info(const struct llama_context * ctx, ggml_backend_dev_t dev) {

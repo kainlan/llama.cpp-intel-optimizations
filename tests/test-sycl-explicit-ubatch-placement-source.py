@@ -136,7 +136,7 @@ REFUSE_LITERAL = ('"[SYCL-PLAN] runtime context update rejected: PP MoE oneDNN s
                   '%.1f MB, more than the RUNTIME zone can hold with every device-resident expert re-placed to the '
                   'host tier (%.1f MB)%s (device=%d)\\n", xub.n_ubatch, xub.ring_bytes / mb, '
                   'xub.max_ring_runtime_bytes / mb, fits, ctx->device);')
-RING_REPLAN = "ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, ring_n_ubatch, probe_mode, &ring_kv_zone);"
+RING_REPLAN = "ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, ring_n_ubatch, probe_mode, &ring_kv_zone, &ring_draft_left);"
 # The ring a context re-plans for: the one the load sized the ring for when the context's own is no larger. The load's
 # record of it is written by the load's two ring publishes only, so no context's re-plan moves it.
 RING_N_UBATCH = ("const uint32_t ring_n_ubatch = ggml_sycl::pp_moe_onednn_context_ring_n_ubatch("
@@ -376,11 +376,11 @@ PRE_GATE = ("if (" + PRE_DECIDE + " && !ggml_sycl_publish_load_ubatch_scratch(ct
             "(void) ggml_sycl_publish_load_ubatch_scratch(ctx->device, g_placement_kv_info.n_ubatch); }")
 
 # The transport.
-PARAM_FIELD = "uint32_t n_ctx_hint; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; uint32_t kv_hint; };"
+PARAM_FIELD = "uint32_t n_ctx_hint; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; uint32_t kv_hint; enum llama_flash_attn_type flash_attn_type_hint; };"
 # The default is the last positional initializer, labelled by a comment, so it is matched on the raw text.
 MODEL_DEFAULT_RE = re.compile(r"/\*\.n_ctx_hint\s*=\*/\s*0,\s*/\*\.n_ubatch_hint\s*=\*/\s*0,\s*"
                               r"/\*\.n_rs_seq_hint\s*=\*/\s*0,\s*/\*\.n_batch_hint\s*=\*/\s*0,\s*"
-                              r"/\*\.n_seq_max_hint\s*=\*/\s*0,\s*/\*\.kv_hint\s*=\*/\s*0,\s*\};")
+                              r"/\*\.n_seq_max_hint\s*=\*/\s*0,\s*/\*\.kv_hint\s*=\*/\s*0,\s*/\*\.flash_attn_type_hint\s*=\*/\s*LLAMA_FLASH_ATTN_TYPE_AUTO,\s*\};")
 INVENTORY_SET = "inventory.n_ubatch_context = n_ubatch_hint;"
 CALLER_PASSES = "hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint(), model.get_kv_hint());"
 # The backend copies the inventory into its KV inputs through the one KV intake the plan dry run also uses

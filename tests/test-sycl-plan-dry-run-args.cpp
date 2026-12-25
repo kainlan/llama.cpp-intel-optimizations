@@ -77,14 +77,15 @@ struct header_seen {
     size_t      count = 0;
     std::string first_name;
     size_t      first_size = 0;
+    int32_t     flash_attn = -2;  // the envelope's flash_attn_type; -2 when no envelope came
 };
 
 void record_inventory(const ggml_sycl_tensor_inventory *   inventory,
                       const ggml_sycl_placement_envelope * envelope,
                       void *                               user_data) {
-    (void) envelope;
     header_seen & seen = *static_cast<header_seen *>(user_data);
     ++seen.calls;
+    seen.flash_attn = envelope != nullptr ? envelope->flash_attn_type : -2;
     seen.count = inventory != nullptr ? inventory->count : 0;
     if (seen.count > 0 && inventory->tensors != nullptr) {
         seen.first_name = inventory->tensors[0].name != nullptr ? inventory->tensors[0].name : "";
@@ -95,10 +96,10 @@ void record_inventory(const ggml_sycl_tensor_inventory *   inventory,
 constexpr int64_t TENSOR_ELEMENTS = 16;
 
 // Writes `path`: a GGUF whose general.architecture is `arch`, with one zeroed F32 tensor of TENSOR_ELEMENTS. An unknown
-// `arch` makes the loader read a complete header and stop at the architecture alone. With `llama_hparams`, it also
-// carries the keys the llama loader requires (context length, embedding length, block count, RMS epsilon) and a head
-// count, so the header read reaches the inventory builder.
-bool write_gguf(const std::string & path, const char * arch, bool llama_hparams) {
+// `arch` makes the loader read a complete header and stop at the architecture alone. With `hparams`, it also carries,
+// under `arch`, the keys the llama and grok loaders require (context length, embedding length, block count, RMS
+// epsilon) and a head count, so the header read reaches the inventory builder.
+bool write_gguf(const std::string & path, const char * arch, bool hparams) {
     ggml_init_params params = { /*.mem_size =*/1024 * 1024, /*.mem_buffer =*/nullptr, /*.no_alloc =*/false };
     ggml_context *   ctx    = ggml_init(params);
     if (ctx == nullptr) {
@@ -109,13 +110,14 @@ bool write_gguf(const std::string & path, const char * arch, bool llama_hparams)
     std::memset(tensor->data, 0, ggml_nbytes(tensor));
     gguf_context * gguf = gguf_init_empty();
     gguf_set_val_str(gguf, "general.architecture", arch);
-    if (llama_hparams) {
-        gguf_set_val_u32(gguf, "llama.context_length", 64);
-        gguf_set_val_u32(gguf, "llama.embedding_length", static_cast<uint32_t>(TENSOR_ELEMENTS));
-        gguf_set_val_u32(gguf, "llama.block_count", 1);
-        gguf_set_val_u32(gguf, "llama.feed_forward_length", 32);
-        gguf_set_val_u32(gguf, "llama.attention.head_count", 1);
-        gguf_set_val_f32(gguf, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    if (hparams) {
+        const std::string key = arch;
+        gguf_set_val_u32(gguf, (key + ".context_length").c_str(), 64);
+        gguf_set_val_u32(gguf, (key + ".embedding_length").c_str(), static_cast<uint32_t>(TENSOR_ELEMENTS));
+        gguf_set_val_u32(gguf, (key + ".block_count").c_str(), 1);
+        gguf_set_val_u32(gguf, (key + ".feed_forward_length").c_str(), 32);
+        gguf_set_val_u32(gguf, (key + ".attention.head_count").c_str(), 1);
+        gguf_set_val_f32(gguf, (key + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
     }
     gguf_add_tensor(gguf, tensor);
     const bool ok = gguf_write_to_file(gguf, path.c_str(), /*only_meta =*/false);
@@ -126,7 +128,12 @@ bool write_gguf(const std::string & path, const char * arch, bool llama_hparams)
 
 // Runs the header read on a GGUF `write_gguf` makes for `arch`, in a scratch directory of the test's own that is
 // removed after, capturing libllama's log. Returns false when the file could not be made; `read` is the call's result.
-bool header_read(const char * arch, bool llama_hparams, bool & read, header_seen & seen, std::string & log) {
+bool header_read(const char *          arch,
+                 bool                  llama_hparams,
+                 bool &                read,
+                 header_seen &         seen,
+                 std::string &         log,
+                 llama_flash_attn_type flash_attn = LLAMA_FLASH_ATTN_TYPE_AUTO) {
     std::string tmpl = (std::filesystem::temp_directory_path() / "test-sycl-plan-dry-run-args-XXXXXX").string();
     if (mkdtemp(&tmpl[0]) == nullptr) {
         check(false, "the scratch directory could not be made under " + tmpl);
@@ -143,7 +150,9 @@ bool header_read(const char * arch, bool llama_hparams, bool & read, header_seen
             g_log.clear();
         }
         llama_log_set(capture_log, nullptr);
-        read = llama_model_sycl_header_inventory(path.c_str(), llama_model_default_params(), record_inventory, &seen);
+        llama_model_params mparams   = llama_model_default_params();
+        mparams.flash_attn_type_hint = flash_attn;
+        read = llama_model_sycl_header_inventory(path.c_str(), mparams, record_inventory, &seen);
         llama_log_set(nullptr, nullptr);
         std::lock_guard<std::mutex> lock(g_log_mutex);
         log = g_log;
@@ -188,6 +197,36 @@ void header_read_builds_the_inventory_of_a_known_architecture() {
     const size_t want_size = static_cast<size_t>(TENSOR_ELEMENTS) * sizeof(float);
     check(seen.first_size == want_size,
           "the inventory's tensor is " + std::to_string(seen.first_size) + " bytes, want " + std::to_string(want_size));
+}
+
+// The envelope tells the planner whether the context runs without flash attention: the caller's hint
+// (llama_model_params::flash_attn_type_hint), and DISABLED for an architecture that llama_init_from_model forces off.
+void header_read_envelope_carries_the_flash_attention_hint() {
+    struct envelope_case {
+        const char *          arch;
+        llama_flash_attn_type hint;
+        int32_t               want;
+    };
+
+    const envelope_case cases[] = {
+        { "llama", LLAMA_FLASH_ATTN_TYPE_AUTO,     -1 },
+        { "llama", LLAMA_FLASH_ATTN_TYPE_DISABLED, 0  },
+        { "llama", LLAMA_FLASH_ATTN_TYPE_ENABLED,  1  },
+        { "grok",  LLAMA_FLASH_ATTN_TYPE_AUTO,     0  },
+        { "grok",  LLAMA_FLASH_ATTN_TYPE_ENABLED,  0  },
+    };
+    for (const envelope_case & c : cases) {
+        bool        read = false;
+        header_seen seen;
+        std::string log;
+        if (!header_read(c.arch, /*llama_hparams =*/true, read, seen, log, c.hint)) {
+            return;
+        }
+        check(read && seen.flash_attn == c.want, std::string(c.arch) + " with hint " + std::to_string((int) c.hint) +
+                                                     ": the envelope's flash_attn_type is " +
+                                                     std::to_string(seen.flash_attn) + ", want " +
+                                                     std::to_string(c.want));
+    }
 }
 
 }  // namespace
@@ -274,6 +313,7 @@ int main() {
 
     header_read_refuses_an_unknown_architecture();
     header_read_builds_the_inventory_of_a_known_architecture();
+    header_read_envelope_carries_the_flash_attention_hint();
 
     std::printf("%s: %d failures\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

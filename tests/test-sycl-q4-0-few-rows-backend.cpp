@@ -1,17 +1,25 @@
-// Backend test of which kernel runs a MUL_MAT of a few rows over a Q4_0 weight (llama.cpp-612r). A weight stored SOA
-// runs 2 rows up to the bound on MMVQ_SOA, one kernel for each row, ahead of the unified arm. The bound is 8, or
-// GGML_SYCL_Q4_0_MMVQ_MAX_ROWS. A weight stored COALESCED does not take that route.
+// Backend test of which kernel runs a MUL_MAT of a few rows over a Q4_0 weight (llama.cpp-612r, llama.cpp-typc). A
+// weight stored SOA runs 2 rows up to the bound on MMVQ_SOA, ahead of the unified arm. The bound is 8, or
+// GGML_SYCL_Q4_0_MMVQ_MAX_ROWS. A weight stored COALESCED does not take that route. Both MMVQ layouts take up to 8
+// activation rows in one launch of a multi-row kernel, and each product is computed a second time with one launch for
+// each row (test_set_mmvq_q4_0_per_row): the two results must be the same bits.
 //
-// The layout decides, not the row width, so four weights are multiplied:
+// The layout decides, not the row width, so five weights are multiplied:
 //   K=6656  attn_q.weight   not a multiple of 1024, so it cannot be coalesced and is stored SOA
 //   K=11008 attn_q.weight   stored SOA, and not a multiple of 512 either
 //   K=4096  attn_q.weight   the control, stored coalesced
+//   K=4096  attn_q.weight   stored coalesced with a row count that does not fill the last work-group
 //   K=4096  output.weight   the same width stored SOA, which takes the SOA route
+//
+// The activation rows each have values and a magnitude of their own, so a kernel that reads another row's values or
+// scale fails. Besides plain 2-D activations the cases take activation rows that are not contiguous (a view with a row
+// stride longer than the row) and 3-D activations of two planes.
 //
 // Each product is compared with a host reference built from ggml's own Q4_0 dequantisation of the bytes that were
 // set, with the activations as the kernel that ran reads them (F16, or reference_mul_mat_q8). The kernel that ran is
 // read from the backend's route trace: its dispatched-* stage is printed after the kernel ran, and its resolved=
-// field is the layout the weight is in.
+// field is the layout the weight is in. The number of MMVQ launches, of one row and of several, is read from the
+// backend (test_get_mmvq_q4_0_launch_counts). Command-graph replay is off, so that every compute submits its launches.
 //
 // GPU work runs only from the lead session, one binary at a time:
 //
@@ -37,6 +45,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -53,6 +62,19 @@ std::vector<float> make_values(size_t n, uint32_t seed) {
     std::vector<float>                    out(n);
     for (float & v : out) {
         v = dist(rng);
+    }
+    return out;
+}
+
+// `rows` activation rows of `ncols` values, row r scaled by 0.5, 1, 1.5 or 2 (r mod 4) on values of its own, so that
+// neighbouring rows differ in their values and in their Q8_1 scales.
+std::vector<float> make_activations(int64_t ncols, int64_t rows, uint32_t seed) {
+    std::vector<float> out = make_values(static_cast<size_t>(ncols * rows), seed);
+    for (int64_t r = 0; r < rows; ++r) {
+        const float magnitude = 0.5f * static_cast<float>(1 + r % 4);
+        for (int64_t k = 0; k < ncols; ++k) {
+            out[static_cast<size_t>(r * ncols + k)] *= magnitude;
+        }
     }
     return out;
 }
@@ -231,9 +253,64 @@ struct fixture {
     fixture & operator=(const fixture &) = delete;
 };
 
-void run_case(ggml_backend_t backend, const weight_case & w, int64_t batch, int64_t bound) {
+// The activations of one case: `batch` rows in each of `planes` planes, contiguous or a view whose row stride is longer
+// than a row.
+struct shape_case {
+    int64_t batch;
+    int64_t planes;
+    bool    padded;
+};
+
+// What one compute of a case's graph gave.
+struct computed {
+    bool                                    ok = false;
+    std::string                             line;  // the dispatched-* route line
+    std::vector<float>                      out;
+    ggml_sycl::test_mmvq_q4_0_launch_counts launches = { 0, 0 };
+};
+
+// Makes Q4_0 MMVQ take one launch for each activation row for as long as it lives.
+struct per_row_scope {
+    explicit per_row_scope(bool per_row) { ggml_sycl::test_set_mmvq_q4_0_per_row(per_row); }
+
+    ~per_row_scope() { ggml_sycl::test_set_mmvq_q4_0_per_row(false); }
+
+    per_row_scope(const per_row_scope &)             = delete;
+    per_row_scope & operator=(const per_row_scope &) = delete;
+};
+
+computed compute_once(ggml_backend_t backend, ggml_cgraph * graph, ggml_tensor * out, bool per_row) {
+    computed result;
+    // Outputs no launch writes stay NaN, and fail both the reference check and the comparison of the two forms.
+    result.out.assign(static_cast<size_t>(ggml_nelements(out)), std::numeric_limits<float>::quiet_NaN());
+    ggml_backend_tensor_set(out, result.out.data(), 0, result.out.size() * sizeof(float));
+    ggml_backend_synchronize(backend);
+
+    stderr_capture capture;
+    if (!capture.capturing()) {
+        return result;
+    }
+    const per_row_scope                           scope(per_row);
+    const ggml_sycl::test_mmvq_q4_0_launch_counts before = ggml_sycl::test_get_mmvq_q4_0_launch_counts();
+    const ggml_status                             status = ggml_backend_graph_compute(backend, graph);
+    ggml_backend_synchronize(backend);
+    const ggml_sycl::test_mmvq_q4_0_launch_counts after = ggml_sycl::test_get_mmvq_q4_0_launch_counts();
+    result.line                                         = dispatched_line(capture.finish());
+    result.launches = { after.one_row - before.one_row, after.multi_row - before.multi_row };
+    ggml_backend_tensor_get(out, result.out.data(), 0, result.out.size() * sizeof(float));
+    result.ok = status == GGML_STATUS_SUCCESS;
+    return result;
+}
+
+std::string launches_text(const ggml_sycl::test_mmvq_q4_0_launch_counts & c) {
+    return std::to_string(c.one_row) + " of one row and " + std::to_string(c.multi_row) + " of several";
+}
+
+void run_case(ggml_backend_t backend, const weight_case & w, const shape_case & shape, int64_t bound) {
+    const int64_t     batch = shape.batch;
     const std::string label = std::string(w.name) + " k=" + std::to_string(w.ncols) + " n=" + std::to_string(w.rows) +
-                              " rows=" + std::to_string(batch);
+                              " rows=" + std::to_string(batch) + " planes=" + std::to_string(shape.planes) +
+                              (shape.padded ? " padded" : "");
     const auto fail = [&label](const std::string & what) {
         std::printf("FAIL [%s]: %s\n", label.c_str(), what.c_str());
         ++g_failures;
@@ -246,8 +323,17 @@ void run_case(ggml_backend_t backend, const weight_case & w, int64_t batch, int6
     }
     ggml_tensor * weight = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_Q4_0, w.ncols, w.rows);
     ggml_set_name(weight, w.name);
-    ggml_tensor * input = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, w.ncols, batch);
-    ggml_set_name(input, "q4_input");
+    // A padded input is a view of the first K values of each longer row of `input_store`.
+    constexpr int64_t PAD = 48;
+    ggml_tensor *     input_store =
+        ggml_new_tensor_3d(fx.ctx, GGML_TYPE_F32, shape.padded ? w.ncols + PAD : w.ncols, batch, shape.planes);
+    ggml_set_name(input_store, "q4_input_store");
+    ggml_tensor * input = input_store;
+    if (shape.padded) {
+        input =
+            ggml_view_3d(fx.ctx, input_store, w.ncols, batch, shape.planes, input_store->nb[1], input_store->nb[2], 0);
+        ggml_set_name(input, "q4_input");
+    }
     ggml_tensor * out = ggml_mul_mat(fx.ctx, weight, input);
     ggml_set_name(out, "q4_out");
 
@@ -280,52 +366,114 @@ void run_case(ggml_backend_t backend, const weight_case & w, int64_t batch, int6
         return;
     }
 
-    const std::vector<float> act = make_values(static_cast<size_t>(w.ncols * batch), 32);
-    ggml_backend_tensor_set(input, act.data(), 0, act.size() * sizeof(float));
+    // The rows of all planes, one after another: what the reference multiplies.
+    const int64_t            act_rows = batch * shape.planes;
+    const std::vector<float> act      = make_activations(w.ncols, act_rows, 32);
+    if (shape.padded) {
+        // The values between the rows are large, so that a row read at the wrong stride shows.
+        const int64_t      stride = w.ncols + PAD;
+        std::vector<float> store(static_cast<size_t>(stride * act_rows), 1000.0f);
+        for (int64_t r = 0; r < act_rows; ++r) {
+            std::memcpy(store.data() + r * stride, act.data() + r * w.ncols,
+                        static_cast<size_t>(w.ncols) * sizeof(float));
+        }
+        ggml_backend_tensor_set(input_store, store.data(), 0, store.size() * sizeof(float));
+    } else {
+        ggml_backend_tensor_set(input_store, act.data(), 0, act.size() * sizeof(float));
+    }
     ggml_cgraph * graph = ggml_new_graph(fx.ctx);
     ggml_build_forward_expand(graph, out);
-    stderr_capture capture;
-    if (!capture.capturing()) {
-        fail("stderr capture failed (tmpfile or dup), so the route check has no trace");
+
+    const computed multi = compute_once(backend, graph, out, false);
+    if (!multi.ok) {
+        fail("graph compute failed (or stderr could not be captured)");
         return;
     }
-    const ggml_status status = ggml_backend_graph_compute(backend, graph);
-    ggml_backend_synchronize(backend);
-    const std::string line = dispatched_line(capture.finish());
-    if (status != GGML_STATUS_SUCCESS) {
-        fail("graph compute failed");
-        return;
-    }
-    if (line.empty()) {
+    if (multi.line.empty()) {
         fail("no dispatched-* route line names the kernel that ran");
         return;
     }
 
-    const bool unified  = line.find("] dispatched-unified ") != std::string::npos;
-    const bool mmvq_soa = !unified && line.find(" kernel=MMVQ_SOA ") != std::string::npos;
-    const bool want_soa = w.stored == GGML_LAYOUT_SOA && batch <= bound;
-    if (mmvq_soa != want_soa) {
-        fail(std::string(want_soa ? "MMVQ_SOA did not run: " : "MMVQ_SOA ran: ") + line);
-        return;
+    const bool unified        = multi.line.find("] dispatched-unified ") != std::string::npos;
+    const bool mmvq_soa       = !unified && multi.line.find(" kernel=MMVQ_SOA ") != std::string::npos;
+    const bool mmvq_coalesced = !unified && multi.line.find(" kernel=MMVQ_COALESCED ") != std::string::npos;
+    // The route is pinned except for contiguous 3-D activations over an SOA weight, which the router may give to any
+    // kernel. A coalesced weight runs MMVQ_COALESCED up to 8 rows. An SOA weight runs MMVQ_SOA up to the bound for one
+    // plane, and, for rows that are not contiguous, up to 8 rows.
+    if (w.stored == GGML_LAYOUT_SOA && (shape.planes == 1 || shape.padded)) {
+        const bool want_soa = shape.planes == 1 ? batch <= bound : batch <= 8;
+        if (mmvq_soa != want_soa) {
+            fail(std::string(want_soa ? "MMVQ_SOA did not run: " : "MMVQ_SOA ran: ") + multi.line);
+            return;
+        }
     }
     const std::string resolved = std::string(" resolved=") + ggml_sycl::test_layout_name(w.stored);
-    if (line.find(resolved) == std::string::npos) {
-        fail("the route line does not report" + resolved + ": " + line);
+    if (multi.line.find(resolved) == std::string::npos) {
+        fail("the route line does not report" + resolved + ": " + multi.line);
         return;
     }
-    if (w.stored == GGML_LAYOUT_COALESCED && batch <= 8 && line.find(" kernel=MMVQ_COALESCED ") == std::string::npos) {
-        fail("MMVQ_COALESCED did not run: " + line);
+    if (w.stored == GGML_LAYOUT_COALESCED && batch <= 8 && !mmvq_coalesced) {
+        fail("MMVQ_COALESCED did not run: " + multi.line);
+        return;
+    }
+
+    // On MMVQ each plane is read in launches of up to 8 rows: the multi-row kernels, and the one-row kernel for a last
+    // row left alone. Every row has a launch of its own in the second compute.
+    const bool                                    mmvq       = mmvq_soa || mmvq_coalesced;
+    const uint64_t                                planes     = static_cast<uint64_t>(shape.planes);
+    const uint64_t                                rows       = static_cast<uint64_t>(batch);
+    const ggml_sycl::test_mmvq_q4_0_launch_counts want_multi = {
+        mmvq ? planes * (rows % 8 == 1 ? 1 : 0) : 0,
+        mmvq ? planes * (rows / 8 + (rows % 8 >= 2 ? 1 : 0)) : 0,
+    };
+    const ggml_sycl::test_mmvq_q4_0_launch_counts want_single = { mmvq ? planes * rows : 0, 0 };
+    if (multi.launches.one_row != want_multi.one_row || multi.launches.multi_row != want_multi.multi_row) {
+        fail("launches: " + launches_text(multi.launches) + ", expected " + launches_text(want_multi) + ": " +
+             multi.line);
+        return;
+    }
+
+    const computed single = compute_once(backend, graph, out, true);
+    if (!single.ok) {
+        fail("graph compute with one launch for each row failed");
+        return;
+    }
+    if (single.launches.one_row != want_single.one_row || single.launches.multi_row != want_single.multi_row) {
+        fail("launches with one for each row: " + launches_text(single.launches) + ", expected " +
+             launches_text(want_single));
+        return;
+    }
+    size_t differing = 0;
+    size_t first     = 0;
+    for (size_t i = 0; i < multi.out.size(); ++i) {
+        if (std::memcmp(&multi.out[i], &single.out[i], sizeof(float)) != 0) {
+            if (differing == 0) {
+                first = i;
+            }
+            ++differing;
+        }
+    }
+    if (differing != 0) {
+        char text[96];
+        std::snprintf(text, sizeof(text), "multi-row %.9g, one row %.9g", multi.out[first], single.out[first]);
+        fail(std::to_string(differing) + " of " + std::to_string(multi.out.size()) +
+             " outputs differ in bits from one launch for each row, the first at output " +
+             std::to_string(first % static_cast<size_t>(w.rows)) + " of activation row " +
+             std::to_string(first / static_cast<size_t>(w.rows)) + ": " + text);
         return;
     }
 
     // The unified arm reads the activations in F16, within its looser tolerance of the F32 product. Every other kernel
     // these products meet reads them in 8 bits.
-    const float              rel  = unified ? 1e-2f : 1e-3f;
-    const float              abs_ = unified ? 5e-2f : 1e-2f;
-    const std::vector<float> ref  = unified ? reference_mul_mat(dense, act, w.ncols, w.rows, batch) :
-                                              reference_mul_mat_q8(dense, blocks, act, w.ncols, w.rows, batch);
-    std::vector<float>       got(ref.size());
-    ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+    const float                rel  = unified ? 1e-2f : 1e-3f;
+    const float                abs_ = unified ? 5e-2f : 1e-2f;
+    const std::vector<float>   ref  = unified ? reference_mul_mat(dense, act, w.ncols, w.rows, act_rows) :
+                                                reference_mul_mat_q8(dense, blocks, act, w.ncols, w.rows, act_rows);
+    const std::vector<float> & got  = multi.out;
+    if (got.size() != ref.size()) {
+        fail("the output and the reference differ in size");
+        return;
+    }
     size_t violations = 0;
     float  max_diff   = 0.0f;
     for (size_t i = 0; i < got.size(); ++i) {
@@ -342,11 +490,12 @@ void run_case(ggml_backend_t backend, const weight_case & w, int64_t batch, int6
              " outputs do not match the reference, max_diff=" + std::to_string(max_diff));
         return;
     }
-    std::printf("OK   [%s] %s max_diff=%.3e\n", label.c_str(),
-                mmvq_soa ? "mmvq_soa" :
-                unified  ? "unified" :
-                           "other",
-                max_diff);
+    std::printf("OK   [%s] %s multi_row_launches=%llu same_bits max_diff=%.3e\n", label.c_str(),
+                mmvq_soa       ? "mmvq_soa" :
+                mmvq_coalesced ? "mmvq_coalesced" :
+                unified        ? "unified" :
+                                 "other",
+                static_cast<unsigned long long>(multi.launches.multi_row), max_diff);
 }
 
 }  // namespace
@@ -357,6 +506,7 @@ int main(int, char ** argv) {
 
     setenv("GGML_SYCL_MUL_MAT_ROUTE_TRACE", "1", 1);
     setenv("GGML_SYCL_MUL_MAT_ROUTE_TRACE_LIMIT", "100000", 1);
+    setenv("GGML_SYCL_DISABLE_GRAPH", "1", 1);
 
     int64_t      bound = 8;
     const char * env   = std::getenv("GGML_SYCL_Q4_0_MMVQ_MAX_ROWS");
@@ -375,12 +525,28 @@ int main(int, char ** argv) {
         { "blk.0.attn_q.weight", 6656,  133, GGML_LAYOUT_SOA       },
         { "blk.0.attn_q.weight", 11008, 128, GGML_LAYOUT_SOA       },
         { "blk.0.attn_q.weight", 4096,  128, GGML_LAYOUT_COALESCED },
+        { "blk.0.attn_q.weight", 4096,  133, GGML_LAYOUT_COALESCED },
         { "output.weight",       4096,  128, GGML_LAYOUT_SOA       },
     };
-    const int64_t batches[] = { 2, 3, 4, 8, 9, 15, 16 };
+    const shape_case shapes[] = {
+        { 2,  1, false },
+        { 3,  1, false },
+        { 4,  1, false },
+        { 5,  1, false },
+        { 6,  1, false },
+        { 7,  1, false },
+        { 8,  1, false },
+        { 9,  1, false },
+        { 15, 1, false },
+        { 16, 1, false },
+        { 5,  1, true  },
+        { 7,  1, true  },
+        { 5,  2, false },
+        { 5,  2, true  },
+    };
     for (const weight_case & w : weights) {
-        for (const int64_t batch : batches) {
-            run_case(backend, w, batch, bound);
+        for (const shape_case & shape : shapes) {
+            run_case(backend, w, shape, bound);
         }
     }
 
@@ -390,6 +556,7 @@ int main(int, char ** argv) {
         std::printf("FAILED: %d check(s)\n", g_failures);
         return 1;
     }
-    std::printf("PASS: few-row Q4_0 products by stored layout\n");
+    std::printf(
+        "PASS: few-row Q4_0 products by stored layout, several rows a launch in the bits of one row a launch\n");
     return 0;
 }

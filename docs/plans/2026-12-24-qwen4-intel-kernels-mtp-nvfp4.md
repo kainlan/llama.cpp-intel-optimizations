@@ -66,7 +66,9 @@ R13. Reused Intel code keeps its Apache-2.0 notice and names its source commit.
 - Untested: whether the Unbound v1.2 finetune kept its tolerance for NVFP4 KV. How the gains combine. What the draft
   context costs in card memory.
 
-**Critical sources:** [PR 755](https://github.com/vllm-project/vllm-xpu-kernels/pull/755) at `af275eb899` (open),
+**Critical sources:** the Intel article that started this plan,
+[GPU D270 and frontier AI models](https://www.intel.com/content/www/us/en/newsroom/news/artificial-intelligence/gpu-d270-frontier-ai-models.html);
+[PR 755](https://github.com/vllm-project/vllm-xpu-kernels/pull/755) at `af275eb899` (open),
 [PR 752](https://github.com/vllm-project/vllm-xpu-kernels/pull/752) and
 [PR 753](https://github.com/vllm-project/vllm-xpu-kernels/pull/753) (closed, not merged),
 [PR 716](https://github.com/vllm-project/vllm-xpu-kernels/pull/716) (merged),

@@ -264,6 +264,21 @@ struct pp_moe_onednn_ring_admission {
 // slot size overflows size_t.
 pp_moe_onednn_ring_admission pp_moe_onednn_admit_ring(const pp_moe_onednn_ring_admission_inputs & in);
 
+// llama.cpp-wr5u: the room kept of the KV zone for a draft model that is not loaded yet may cost the target speed, never
+// a context. Here `in.kv_zone_available_bytes` is the capacity with nothing kept, and `draft_kept_bytes` what the plan
+// keeps of it. The ring is admitted beside the kept room. A ring refused that way, where the caller may use the room (a
+// publish, not a probe), is admitted once more with the room free. It then takes from the room what it holds in the KV
+// zone and the reserve it was admitted with, so that a later read of what is still kept admits the same ring.
+struct pp_moe_onednn_ring_beside_draft {
+    pp_moe_onednn_ring_admission ring;                         // the try that decided: a refusal's figures are its own
+    size_t                       kv_zone_available_bytes = 0;  // the KV capacity that try read
+    size_t                       draft_kept_bytes        = 0;  // the room still kept for the draft
+};
+
+pp_moe_onednn_ring_beside_draft pp_moe_onednn_admit_ring_beside_draft(pp_moe_onednn_ring_admission_inputs in,
+                                                                      size_t draft_kept_bytes,
+                                                                      bool   may_use_draft_room);
+
 // The micro-batch a runtime context transaction re-plans the ring for: `load_n_ubatch`, the micro-batch the load sized
 // the ring and its RUNTIME zone for, when the context's own `n_ubatch` is no larger, else the context's own. The load
 // decided the ring's size, and a smaller ring derived from a context would be a second source for that fact. The

@@ -1023,6 +1023,9 @@ struct llama_model {
     // for quantize-stats only
     std::vector<std::pair<std::string, struct ggml_tensor *>> tensors_by_name;
 
+    // the tables the graphs read with ggml_get_rows(), recorded by the loader as it creates them
+    std::vector<struct ggml_tensor *> gather_tables;
+
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
 
@@ -1170,6 +1173,9 @@ struct llama_model {
 
     // llama_model_params::load_mtp: a draft context will run beside the target.
     bool get_load_mtp() const { return params.load_mtp; }
+
+    // llama_model_params::flash_attn_type_hint, for the SYCL placement envelope.
+    llama_flash_attn_type get_flash_attn_type_hint() const { return params.flash_attn_type_hint; }
 
 protected:
     llama_memory_i::layer_filter_cb memory_attn_filter(const llama_memory_params & params, const memory_layers & layers) const;

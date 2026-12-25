@@ -73,6 +73,35 @@ inline bool mmvq_launch_covers_rows(const int padded_rows, const int rows) {
 }
 
 // ---------------------------------------------------------------------------
+// Multi-row form of the Q4_0 matvec (SOA and coalesced layouts), llama.cpp-typc.
+//
+// The row form above takes one activation row per launch, and each launch reads the whole weight again: a few-row
+// product costs rows x (weight bytes / memory bandwidth). The multi-row form takes several activation rows in one
+// launch of the same geometry (one sub-group per weight row); a sub-group loads each block of its weight row once
+// and takes its dot with every activation row's block, one fp32 accumulator per activation row.
+//
+// Why at most 8 rows in one launch: the accumulators are live for the whole walk, and at sub-group size 32 each is
+// 2 of the 128 registers that a Battlemage thread has (B50 and B70 alike; these kernels do not ask for the
+// 256-register mode). Built for bmg-g31, the SOA kernel of 8 rows does not spill; the coalesced one spills 320 bytes
+// and reads 128 of them back once for each block (2026-12-25). 8 is also the routing's default bound
+// (k_zone_q4_0_mmvq_max_rows) and MMVQ_MAX_BATCH_SIZE, so no route needs more unless the bound is raised.
+//
+// Every row count from 2 to the maximum has a kernel of its own (a template on the count), so a product of 5 or 7
+// rows reads its weight once. A fixed set such as 2, 4 and 8 would take 5 rows in two launches and 7 in three.
+
+// The most activation rows one launch takes.
+constexpr int MMVQ_Q4_0_ROWS_PER_LAUNCH_MAX = 8;
+
+// The activation rows the next launch takes when `remaining` are left: as many as one launch holds, so `rows` are
+// read in as few launches as fit. A launch of 1 row is the one-row kernel, not the multi-row form.
+inline int mmvq_q4_0_rows_next_launch(const int remaining) {
+    if (remaining <= 0) {
+        return 0;
+    }
+    return remaining < MMVQ_Q4_0_ROWS_PER_LAUNCH_MAX ? remaining : MMVQ_Q4_0_ROWS_PER_LAUNCH_MAX;
+}
+
+// ---------------------------------------------------------------------------
 // Column-split form of the Q8_0 matvec (SOA and coalesced layouts).
 //
 // The row form above is parallel over rows only: one sub-group per output row,
