@@ -48,6 +48,9 @@ void test_set_dequant_f16_walk_limit(size_t bytes);
 // The chunked f16 route sizes its chunks from these planned halves of a oneDNN PP pair, which a process that loads no
 // model has none of; 0, 0 (the default) reads the device's plan.
 void test_set_chunked_f16_pair(size_t weights_bytes, size_t activations_bytes);
+// The chunked f16 route declines before it dequantizes chunk `chunk`, with the earlier chunks' columns written; -1 (the
+// default): it does not.
+void test_set_chunked_f16_decline_at_chunk(int64_t chunk);
 #endif
 void               test_clear_host_weight_registry();
 bool               test_backend_supports_graphs(ggml_backend_t backend);

@@ -41,6 +41,11 @@ exists passes with any of them deleted. The SOA plane's lease is released by a b
 With GGML_SYCL_ONEDNN_PP_TRACE=1 the arm prints one WARN line per conversion
 ("[ONEDNN-PP-TRACE] f16-dequant-arm served"), the witness that a weight took the arm.
 
+llama.cpp-wr5u: a Q4_0 weight whose f16 copy does not fit the planned pair runs in chunks, and the plan holds no
+dense copy of it. A chunked product that ran marks the op dispatched (without that, MMQ_SOA rewrote dst from 8-bit
+activations); one that declined skips the whole-weight f16 route; and the legacy f16 arm refuses the weight before it
+draws a buffer.
+
 Run with --self-test to prove every check fires against a mutant of the thing it requires.
 """
 import argparse
@@ -85,6 +90,13 @@ SPLIT = "the router helper refuses a weight in a row-split or a tensor-parallel 
 NODE_REQUIRED = "the selector's node parameter has no default, so a call that forgets it does not compile"
 TYPE_FIRST = ("the router helper asks the type list first, so a type the list does not name pays for no name "
               "scan")
+CHUNKED_DONE = "a chunked f16 product that ran is dispatched: the op returns before another kernel writes dst"
+CHUNKED_DONE_EXPR = "bool used_onednn_fp16 = chunked == ggml_sycl_chunked_f16::DONE;"
+CHUNKED_DECLINED = "the whole-weight f16 route runs only for a weight that is not chunked"
+CHUNKED_ROUTE_A = "if (chunked == ggml_sycl_chunked_f16::NOT_CHUNKED && onednn_pp_candidate) {"
+CHUNKED_LEGACY = "the legacy f16 arm refuses a chunked weight before it draws a buffer"
+CHUNKED_THROW = ('throw ggml_sycl_fallback_error("mul_mat\'s f16 arm has no planned dense copy of a chunked Q4_0 '
+                 'weight");')
 ADMISSION = ("the router helper admits through the planner's one admission function and takes the batch from the one "
              "PP admission, once each, and compares no batch itself")
 # The loaded-layout helper's refusals, each with the conversion it must precede: a refusal deleted or moved past its
@@ -375,6 +387,15 @@ def check(srcs):
         and nows("bool ggml_sycl_onednn_pp_mmq_types_admitted(ggml_type type);") in nows(common_code))
     results["GGML_SYCL_ONEDNN_PP_MMQ_TYPES has a catalog row"] = (
         re.search(r"^\| `GGML_SYCL_ONEDNN_PP_MMQ_TYPES=0` \| ON \|", srcs["catalog"], re.M) is not None)
+    results[CHUNKED_DONE] = (
+        nows(CHUNKED_DONE_EXPR + " if (used_onednn_fp16) { unified_dispatched = true; }") in nows(backend_code)
+        and nows('if (unified_dispatched) { trace_decision("dispatched-unified", decision); return; }')
+        in nows(backend_code))
+    results[CHUNKED_DECLINED] = nows(CHUNKED_ROUTE_A) in nows(backend_code)
+    refuses_at = op_body.find(
+        nows("if (ggml_sycl_q4_0_chunked_f16_weight(src0, ctx.device).rows_per_chunk != 0) { "
+             "throw ggml_sycl_fallback_error("))
+    results[CHUNKED_LEGACY] = 0 <= refuses_at < op_body.find(nows("sycl::half * src0_pp_scratch = nullptr;"))
     return results
 
 
@@ -612,6 +633,10 @@ if args.self_test:
          "return ggml_sycl_onednn_pp_mmq_types_enabled();"),
         ("GGML_SYCL_ONEDNN_PP_MMQ_TYPES has a catalog row", "catalog",
          "| `GGML_SYCL_ONEDNN_PP_MMQ_TYPES=0` |", "| `GGML_SYCL_ONEDNN_PP_MMQ_TYPES_RENAMED=0` |"),
+        (CHUNKED_DONE, "backend",
+         CHUNKED_DONE_EXPR + " if (used_onednn_fp16) { unified_dispatched = true; }", CHUNKED_DONE_EXPR),
+        (CHUNKED_DECLINED, "backend", CHUNKED_ROUTE_A, "if (onednn_pp_candidate) {"),
+        (CHUNKED_LEGACY, "backend", CHUNKED_THROW, ""),
     ]
     covered = {name for name, *_ in mutants}
     dead = [name for name in results if name not in covered]

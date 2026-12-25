@@ -4,9 +4,18 @@
 // two chunks of 3328 rows, 307 activation rows a GEMM. It loads no model, so the planned halves are given by
 // ggml_sycl::test_set_chunked_f16_pair; the figures a load plans are covered by the host test-zone-sizing.
 //
-// 9, 180 and 512 rows: below oneDNN's batch floor, inside one activation group, and two groups. Each activation row has
-// 256 nonzeros at its own places, so the host reference, built from ggml's own Q4_0 dequantisation of the bytes that
-// were set, costs no more than that many multiplies an output. The route is read from the backend's route trace.
+// 9, 180 and 512 rows: below oneDNN's batch floor, inside one activation group, and two groups.
+//
+// The activations are exact in f16 and about the worst an 8-bit quantization can be given: in every block of 32 one
+// spike of 127 sets the block's scale to 1, and the other 31 values are halfway between two 8-bit steps. The host
+// computes each output twice, with the activations as they are and with ggml's Q8_0 round trip of them, and checks
+// that the tolerance fails the second, so a product computed from 8-bit activations cannot pass. Rows are PATTERNS
+// patterns times a scale, so the reference costs PATTERNS rows, whatever the row count. The weight is read back through
+// ggml's own Q4_0 dequantisation.
+//
+// The route is read from the backend's route trace: a product run in chunks has one line after the chunked-f16 line,
+// its own "dispatched-unified". Two cases decline the route (a forced decline at the second chunk, and 3-D
+// activations): a kernel that needs no dense copy of the weight computes all of dst.
 //
 // GPU work runs only from the lead session, one binary at a time:
 //
@@ -42,7 +51,12 @@ int g_failures = 0;
 constexpr int64_t K        = 33280;
 constexpr int64_t N        = 6656;
 constexpr int64_t MAX_ROWS = 512;
-constexpr int     NONZEROS = 256;
+constexpr int     PATTERNS = 8;
+constexpr int     BLOCK    = 32;
+
+// The largest error of an output of an activation row of scale 1. The f16 route's own error, mostly the rounding of the
+// weight to f16, is below half of this; the 8-bit error of one output is about 50.
+constexpr float TOLERANCE = 8.0f;
 
 constexpr size_t PAIR_WEIGHTS_BYTES     = 265814016;  // 253.5 MiB
 constexpr size_t PAIR_ACTIVATIONS_BYTES = size_t{ 39936 } * 512;
@@ -96,39 +110,71 @@ struct stderr_capture {
     stderr_capture & operator=(const stderr_capture &) = delete;
 };
 
-// The activation rows, and the places of each row's nonzeros.
-struct activations {
-    std::vector<float>   dense;  // MAX_ROWS x K
-    std::vector<int32_t> at;     // MAX_ROWS x NONZEROS
-};
-
-activations make_activations() {
-    activations act;
-    act.dense.assign(static_cast<size_t>(MAX_ROWS * K), 0.0f);
-    act.at.resize(static_cast<size_t>(MAX_ROWS * NONZEROS));
-    std::mt19937                           rng(32);
-    std::uniform_real_distribution<float>  value(-1.0f, 1.0f);
-    std::uniform_int_distribution<int64_t> place(0, K / NONZEROS - 1);
-    for (int64_t m = 0; m < MAX_ROWS; ++m) {
-        for (int i = 0; i < NONZEROS; ++i) {
-            // one in each stretch of K / NONZEROS elements, so the places are distinct and cover the row
-            const int64_t k                               = i * (K / NONZEROS) + place(rng);
-            act.at[static_cast<size_t>(m * NONZEROS + i)] = static_cast<int32_t>(k);
-            act.dense[static_cast<size_t>(m * K + k)]     = value(rng);
-        }
-    }
-    return act;
+// Row m of activation plane p is pattern (m % PATTERNS) times row_scale(m, p).
+float row_scale(int64_t m, int64_t plane) {
+    constexpr float scales[] = { 1.0f, -1.0f, 2.0f };
+    return scales[(m + plane) % 3];
 }
 
-// Quantizes the weight row by row into `blocks`, and leaves in ref[m][n] the product of weight row n with activation
-// row m, the weight read back through ggml's own dequantisation.
-void build_weight(const activations & act, std::vector<uint8_t> & blocks, std::vector<float> & ref) {
+std::vector<float> make_patterns() {
+    std::vector<float>                 patterns(static_cast<size_t>(PATTERNS * K));
+    std::mt19937                       rng(32);
+    std::uniform_int_distribution<int> half(-4, 3);
+    std::uniform_int_distribution<int> spike(0, BLOCK - 1);
+    for (size_t b = 0; b < patterns.size(); b += BLOCK) {
+        for (int i = 0; i < BLOCK; ++i) {
+            patterns[b + i] = static_cast<float>(half(rng)) + 0.5f;
+        }
+        patterns[b + spike(rng)] = 127.0f;
+    }
+    return patterns;
+}
+
+std::vector<float> make_activations(const std::vector<float> & patterns, int64_t rows, int64_t planes) {
+    std::vector<float> dense(static_cast<size_t>(rows * planes * K));
+    for (int64_t p = 0; p < planes; ++p) {
+        for (int64_t m = 0; m < rows; ++m) {
+            const float * from = patterns.data() + (m % PATTERNS) * K;
+            float *       to   = dense.data() + (p * rows + m) * K;
+            const float   s    = row_scale(m, p);
+            for (int64_t k = 0; k < K; ++k) {
+                to[k] = s * from[k];
+            }
+        }
+    }
+    return dense;
+}
+
+// PATTERNS x N, row major: the outputs of each pattern, and of its Q8_0 round trip.
+struct references {
+    std::vector<double> exact;
+    std::vector<double> q8;
+};
+
+// Quantizes the weight row by row into `blocks`, and builds the references.
+references build_weight(const std::vector<float> & patterns, std::vector<uint8_t> & blocks) {
+    constexpr int        LANES = 2 * PATTERNS;
+    std::vector<float>   x(static_cast<size_t>(LANES * K));
+    std::vector<float>   back(static_cast<size_t>(K));
+    std::vector<uint8_t> q8_row(ggml_row_size(GGML_TYPE_Q8_0, K));
+    for (int p = 0; p < PATTERNS; ++p) {
+        const float * pattern = patterns.data() + p * K;
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, pattern, q8_row.data(), 0, 1, K, nullptr);
+        ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(q8_row.data(), back.data(), K);
+        for (int64_t k = 0; k < K; ++k) {
+            x[static_cast<size_t>(k * LANES + p)]            = pattern[k];
+            x[static_cast<size_t>(k * LANES + PATTERNS + p)] = back[static_cast<size_t>(k)];
+        }
+    }
+
     const size_t                          row_bytes = ggml_row_size(GGML_TYPE_Q4_0, K);
     std::mt19937                          rng(31);
     std::uniform_real_distribution<float> value(-1.0f, 1.0f);
     std::vector<float>                    row(static_cast<size_t>(K));
+    references                            ref;
     blocks.resize(row_bytes * static_cast<size_t>(N));
-    ref.assign(static_cast<size_t>(MAX_ROWS * N), 0.0f);
+    ref.exact.resize(static_cast<size_t>(PATTERNS * N));
+    ref.q8.resize(static_cast<size_t>(PATTERNS * N));
     for (int64_t n = 0; n < N; ++n) {
         for (float & v : row) {
             v = value(rng);
@@ -136,24 +182,104 @@ void build_weight(const activations & act, std::vector<uint8_t> & blocks, std::v
         uint8_t * dst = blocks.data() + static_cast<size_t>(n) * row_bytes;
         ggml_quantize_chunk(GGML_TYPE_Q4_0, row.data(), dst, 0, 1, K, nullptr);
         ggml_get_type_traits(GGML_TYPE_Q4_0)->to_float(dst, row.data(), K);
-        for (int64_t m = 0; m < MAX_ROWS; ++m) {
-            double sum = 0.0;
-            for (int i = 0; i < NONZEROS; ++i) {
-                const size_t k = static_cast<size_t>(act.at[static_cast<size_t>(m * NONZEROS + i)]);
-                sum += static_cast<double>(row[k]) * static_cast<double>(act.dense[static_cast<size_t>(m * K) + k]);
+        double sum[LANES] = {};
+        for (int64_t k = 0; k < K; ++k) {
+            const double  w  = row[static_cast<size_t>(k)];
+            const float * xk = x.data() + k * LANES;
+            for (int lane = 0; lane < LANES; ++lane) {
+                sum[lane] += w * xk[lane];
             }
-            ref[static_cast<size_t>(m * N + n)] = static_cast<float>(sum);
+        }
+        for (int p = 0; p < PATTERNS; ++p) {
+            ref.exact[static_cast<size_t>(p * N + n)] = sum[p];
+            ref.q8[static_cast<size_t>(p * N + n)]    = sum[PATTERNS + p];
         }
     }
+    return ref;
+}
+
+enum class expect {
+    CHUNKED,         // runs in chunks through the pair, and nothing else touches dst
+    FORCED_DECLINE,  // declines at the second chunk
+    REFUSED,         // declines before the first
+};
+
+struct test_case {
+    int64_t rows;
+    int64_t planes;
+    expect  route;
+    bool    warns;  // the first decline of the process
+};
+
+// The lines of `trace` from `from` on that report a decision about fc.weight.
+std::vector<std::string> route_lines(const std::string & trace, size_t from) {
+    std::vector<std::string> lines;
+    while (from < trace.size()) {
+        size_t end = trace.find('\n', from);
+        if (end == std::string::npos) {
+            end = trace.size();
+        }
+        const std::string line = trace.substr(from, end - from);
+        if (line.find("[MUL-MAT-ROUTE]") != std::string::npos && line.find("src0=fc.weight") != std::string::npos) {
+            lines.push_back(line);
+        }
+        from = end + 1;
+    }
+    return lines;
+}
+
+// Empty when the trace is the one the case expects.
+std::string check_route(const std::string & trace, const test_case & c) {
+    const std::string chunked = "[MUL-MAT-ROUTE] chunked-f16 src0=fc.weight";
+    const size_t      at      = trace.find(chunked);
+    if (c.route == expect::CHUNKED) {
+        const std::string want =
+            chunked + " M=" + std::to_string(c.rows) +
+            " K=33280 N=6656 chunks=2 rows_per_chunk=3328 act_rows=" + std::to_string(std::min<int64_t>(c.rows, 307)) +
+            " layout=soa";
+        const size_t line = trace.find(want);
+        if (line == std::string::npos) {
+            return "no route line \"" + want + "\"";
+        }
+        // the chunked-f16 line itself is the first of these
+        const std::vector<std::string> after = route_lines(trace, line);
+        if (after.size() != 2 || after[1].find("[MUL-MAT-ROUTE] dispatched-unified ") == std::string::npos) {
+            std::string got = "expected one dispatched-unified line after the chunked-f16 line, got:";
+            for (size_t i = 1; i < after.size(); ++i) {
+                got += "\n  " + after[i];
+            }
+            return got;
+        }
+        return "";
+    }
+    if ((c.route == expect::FORCED_DECLINE) != (at != std::string::npos)) {
+        return c.route == expect::FORCED_DECLINE ? "the chunked route was not reached" :
+                                                   "3-D activations ran in chunks";
+    }
+    // "unified idx=" is the line of the f16 route that draws a dense copy of the whole weight
+    if (trace.find("[MUL-MAT-ROUTE] unified idx=") != std::string::npos) {
+        return "a dense f16 copy of the weight was drawn";
+    }
+    if (trace.find("[MUL-MAT-ROUTE] dispatched-unified ") == std::string::npos) {
+        return "no dispatched-unified line";
+    }
+    if (c.warns &&
+        trace.find("the chunked f16 product of fc.weight declined (forced by a test)") == std::string::npos) {
+        return "no warning that names the op and the reason";
+    }
+    return "";
 }
 
 void run_case(ggml_backend_t             backend,
               ggml_tensor *              weight,
-              const activations &        act,
-              const std::vector<float> & ref,
-              int64_t                    rows) {
-    const std::string label = "rows=" + std::to_string(rows);
-    const auto        fail  = [&label](const std::string & what) {
+              const std::vector<float> & patterns,
+              const references &         ref,
+              const test_case &          c) {
+    const std::string label = "rows=" + std::to_string(c.rows) + " planes=" + std::to_string(c.planes) +
+                              (c.route == expect::CHUNKED        ? " chunked" :
+                               c.route == expect::FORCED_DECLINE ? " forced-decline" :
+                                                                   " refused");
+    const auto fail = [&label](const std::string & what) {
         std::printf("FAIL [%s]: %s\n", label.c_str(), what.c_str());
         ++g_failures;
     };
@@ -168,7 +294,7 @@ void run_case(ggml_backend_t             backend,
         fail("ggml_init failed");
         return;
     }
-    ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, rows);
+    ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, c.rows, c.planes);
     ggml_set_name(input, "q4_input");
     ggml_tensor * out = ggml_mul_mat(ctx, weight, input);
     ggml_set_name(out, "q4_out");
@@ -183,9 +309,14 @@ void run_case(ggml_backend_t             backend,
         ggml_free(ctx);
     };
 
-    ggml_backend_tensor_set(input, act.dense.data(), 0, static_cast<size_t>(rows * K) * sizeof(float));
+    const std::vector<float> dense = make_activations(patterns, c.rows, c.planes);
+    ggml_backend_tensor_set(input, dense.data(), 0, dense.size() * sizeof(float));
+    // The buffer can be the one an earlier case's outputs were in: columns nothing writes must not pass on those.
+    std::vector<float> got(static_cast<size_t>(c.rows * c.planes * N), NAN);
+    ggml_backend_tensor_set(out, got.data(), 0, got.size() * sizeof(float));
     ggml_cgraph * graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, out);
+    ggml_sycl::test_set_chunked_f16_decline_at_chunk(c.route == expect::FORCED_DECLINE ? 1 : -1);
     stderr_capture capture;
     if (!capture.capturing()) {
         fail("stderr capture failed (tmpfile or dup), so the route check has no trace");
@@ -195,29 +326,38 @@ void run_case(ggml_backend_t             backend,
     const ggml_status status = ggml_backend_graph_compute(backend, graph);
     ggml_backend_synchronize(backend);
     const std::string trace = capture.finish();
+    ggml_sycl::test_set_chunked_f16_decline_at_chunk(-1);
     if (status != GGML_STATUS_SUCCESS) {
         fail("graph compute failed");
         done();
         return;
     }
-    const std::string want =
-        "[MUL-MAT-ROUTE] chunked-f16 src0=fc.weight M=" + std::to_string(rows) +
-        " K=33280 N=6656 chunks=2 rows_per_chunk=3328 act_rows=" + std::to_string(std::min<int64_t>(rows, 307)) +
-        " layout=soa";
-    if (trace.find(want) == std::string::npos) {
-        fail("no route line \"" + want + "\"");
-        done();
-        return;
+    const std::string route_error = check_route(trace, c);
+    if (!route_error.empty()) {
+        fail(route_error);
     }
 
-    std::vector<float> got(static_cast<size_t>(rows * N));
     ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
-    size_t violations = 0;
-    size_t first      = 0;
-    float  max_diff   = 0.0f;
+    // A declined product is computed by a kernel that may round the activations to 8 bits, as the CPU backend does.
+    double decline_bound = 0.0;
+    for (size_t i = 0; i < ref.exact.size(); ++i) {
+        // twice the largest 8-bit error of any output (the second 2 is the largest row scale)
+        decline_bound = std::max(decline_bound, 2.0 * 2.0 * std::fabs(ref.q8[i] - ref.exact[i]));
+    }
+    size_t violations    = 0;
+    size_t first         = 0;
+    size_t q8_would_fail = 0;
+    double max_diff      = 0.0;
     for (size_t i = 0; i < got.size(); ++i) {
-        const float diff = std::fabs(got[i] - ref[i]);
-        if (!(diff <= 5e-2f + 1e-2f * std::fabs(ref[i]))) {
+        const int64_t n     = static_cast<int64_t>(i) % N;
+        const int64_t m     = static_cast<int64_t>(i) / N % c.rows;
+        const int64_t plane = static_cast<int64_t>(i) / N / c.rows;
+        const size_t  at    = static_cast<size_t>((m % PATTERNS) * N + n);
+        const double  s     = row_scale(m, plane);
+        const double  tol   = TOLERANCE * std::fabs(s);
+        const double  diff  = std::fabs(got[i] - s * ref.exact[at]);
+        q8_would_fail += std::fabs(s * (ref.q8[at] - ref.exact[at])) > tol;
+        if (!(diff <= (c.route == expect::CHUNKED ? tol : decline_bound))) {
             if (violations++ == 0) {
                 first = i;
             }
@@ -226,12 +366,17 @@ void run_case(ggml_backend_t             backend,
             max_diff = std::max(max_diff, diff);
         }
     }
+    if (q8_would_fail <= got.size() / 2) {
+        fail("the tolerance cannot tell 8-bit activations from exact ones: only " + std::to_string(q8_would_fail) +
+             " of " + std::to_string(got.size()) + " 8-bit references are outside it");
+    }
     if (violations != 0) {
         fail(std::to_string(violations) + " of " + std::to_string(got.size()) +
              " outputs do not match the reference, the first at row " + std::to_string(first / N) + " column " +
              std::to_string(first % N) + ", max_diff=" + std::to_string(max_diff));
-    } else {
-        std::printf("OK   [%s] max_diff=%.3e\n", label.c_str(), max_diff);
+    } else if (route_error.empty()) {
+        std::printf("OK   [%s] max_diff=%.3e, 8-bit activations would miss %zu of %zu\n", label.c_str(), max_diff,
+                    q8_would_fail, got.size());
     }
     done();
 }
@@ -269,10 +414,9 @@ int main(int, char ** argv) {
     ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_tensor_alloc(buf, weight, ggml_backend_buffer_get_base(buf));
 
-    const activations    act = make_activations();
-    std::vector<uint8_t> blocks;
-    std::vector<float>   ref;
-    build_weight(act, blocks, ref);
+    const std::vector<float> patterns = make_patterns();
+    std::vector<uint8_t>     blocks;
+    const references         ref = build_weight(patterns, blocks);
     ggml_backend_tensor_set(weight, blocks.data(), 0, blocks.size());
     ggml_backend_synchronize(backend);
 
@@ -282,8 +426,17 @@ int main(int, char ** argv) {
                     ggml_sycl::test_layout_name(rec.own_range_layout));
         ++g_failures;
     } else {
-        for (const int64_t rows : { int64_t{ 9 }, int64_t{ 180 }, MAX_ROWS }) {
-            run_case(backend, weight, act, ref, rows);
+        const test_case cases[] = {
+            { 9,        1, expect::CHUNKED,        false },
+            { 180,      1, expect::CHUNKED,        false },
+            { MAX_ROWS, 1, expect::CHUNKED,        false },
+            // the process's first decline, so the one that warns
+            { 180,      1, expect::FORCED_DECLINE, true  },
+            { MAX_ROWS, 1, expect::FORCED_DECLINE, false },
+            { 180,      2, expect::REFUSED,        false },
+        };
+        for (const test_case & c : cases) {
+            run_case(backend, weight, patterns, ref, c);
         }
     }
 

@@ -85,9 +85,10 @@ inline bool onednn_pp_executable(onednn_pp_placement p, bool weight_resident_on_
 //     every non-decode batch (M >= 2) since they were written, so that floor
 //     is kept here rather than moved to 16 without a measurement.
 //   CHUNKED_F16    -- a dense Q4_0 weight too large for the planned pair, run
-//     in chunks of output rows (zone_onednn_pp_chunk_plan). Its other routes
-//     need a copy of the whole weight that the plan no longer holds, so it
-//     takes every non-decode batch.
+//     in chunks of output rows (zone_onednn_pp_chunk_plan). The other f16
+//     route would draw a copy of the whole weight, which the plan no longer
+//     holds (the ESIMD and MMQ kernels need none), so it takes every
+//     non-decode batch.
 enum class onednn_pp_route {
     DENSE_DISPATCH,
     MXFP4_DIRECT,

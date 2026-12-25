@@ -37776,6 +37776,8 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
         // The head's copy is reserved UNCONDITIONALLY otherwise (owner decision) until llama.cpp-fkpg delivers
         // n_outputs to the planner: whether the head runs on many rows (perplexity, embeddings) or on the last row
         // only (chat, llama-bench) is not known here, and an unused plan is bounded by that one weight's f16 copy.
+        // One head is the exception (llama.cpp-wr5u): a Q4_0 head certain to be stored SOA whose copy does not fit the
+        // oneDNN PP pair runs in chunks through the pair, so its copy leaves the plan (dequant_f16_chunkable below).
         //
         // llama.cpp-gldu: a quantized type no MMQ, coalesced or unified kernel serves takes the same fields, from the
         // router's own type lists (aos_dequant_f16_plan_claims in unified-types.hpp composes them: !coalesced && !MMQ,
@@ -37825,9 +37827,10 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
                 desc.pp_scratch_type_enabled =
                     onednn_pp_unified_scratch_enabled(item.type) && ggml_sycl_onednn_pp_type_admitted(item.type);
                 // llama.cpp-wr5u: the chunked f16 route reads a Q4_0 matrix stored SOA a range of rows at a time, so
-                // its copy leaves the plan where it does not fit the oneDNN PP pair.
+                // its copy leaves the plan where it does not fit the oneDNN PP pair. Only a weight certain to be
+                // stored SOA is marked: any other keeps its copy counted.
                 desc.dequant_f16_chunkable = item.type == GGML_TYPE_Q4_0 && is_matrix &&
-                                             ggml_sycl_q4_0_planned_soa(item.name.c_str(), item.ne[0]);
+                                             ggml_sycl_q4_0_certain_soa(item.name.c_str(), item.ne[0]);
             }
         }
         // The f16 activation row the oneDNN PP scratch is asked for when it supplies this weight's op (both callers of
