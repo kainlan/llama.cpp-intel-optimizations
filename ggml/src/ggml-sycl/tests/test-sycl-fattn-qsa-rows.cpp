@@ -435,8 +435,9 @@ inputs next_step(const spec & s, const inputs & first) {
     return in;
 }
 
-// The one-node graph in a scheduler over {device, cpu}, K and V in a buffer of kv_backend. Returns true when the
-// scheduler places the op on want and, for the device, both computes are within the bounds.
+// The op in a scheduler over {device, cpu}, K and V in a buffer of kv_backend. The query comes from an op on the card, as
+// in a decode graph: with no neighbour there the scheduler counts inputs, and the mask, the list and a host query outvote
+// K and V. Returns true when the scheduler places the op on want and, for the device, both computes are within the bounds.
 bool run_sched(ggml_backend_t cpu,
                ggml_backend_t cpu_ref,
                ggml_backend_t sycl,
@@ -452,7 +453,7 @@ bool run_sched(ggml_backend_t cpu,
 
     ggml_init_params kv_ip  = { 2 * ggml_tensor_overhead(), nullptr, true };
     ggml_context *   kv_ctx = ggml_init(kv_ip);
-    ggml_init_params ip     = { 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_init_params ip     = { 9 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context *   ctx    = ggml_init(ip);
     GGML_ASSERT(kv_ctx && ctx);
 
@@ -473,7 +474,8 @@ bool run_sched(ggml_backend_t cpu,
     ggml_set_name(rows, "kv_rows");
     ggml_tensor * k   = ggml_permute(ctx, kc, 0, 2, 1, 3);
     ggml_tensor * v   = ggml_permute(ctx, vc, 0, 2, 1, 3);
-    ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, mask, rows, SCALE, 0.0f, 0.0f);
+    ggml_tensor * qc  = ggml_scale(ctx, q, 1.0f);
+    ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, qc, k, v, mask, rows, SCALE, 0.0f, 0.0f);
     ggml_set_output(out);
     ggml_cgraph * graph = ggml_new_graph(ctx);
     ggml_build_forward_expand(graph, out);
@@ -481,13 +483,15 @@ bool run_sched(ggml_backend_t cpu,
     ggml_backend_t       backends[2] = { sycl, cpu };
     ggml_backend_sched_t sched       = ggml_backend_sched_new(backends, nullptr, 2, 64, false, false);
     GGML_ASSERT(sched);
+    // supports_op is the plan: with K and V on the card it accepts exactly what make_plan() does. Asked before the
+    // scheduler runs, which replaces the sources of an op it moves by copies.
+    const bool supported = ggml_backend_dev_supports_op(ggml_backend_get_device(sycl), out);
+    ggml_backend_sched_set_tensor_backend(sched, qc, sycl);
     GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, graph));
 
-    // supports_op is the plan: with K and V on the card it accepts exactly what make_plan() does
-    const bool supported = ggml_backend_dev_supports_op(ggml_backend_get_device(sycl), out);
-    const bool placed    = ggml_backend_sched_get_tensor_backend(sched, out) == want;
-    const bool plan_ok   = ggml_sycl::qsa_rows::make_plan(out).accepted;
-    bool       ok        = placed && plan_ok && supported == on_card;
+    const bool placed  = ggml_backend_sched_get_tensor_backend(sched, out) == want;
+    const bool plan_ok = ggml_sycl::qsa_rows::make_plan(out).accepted;
+    bool       ok      = placed && plan_ok && supported == on_card;
     printf("%-18s supports_op %d plan %d placed %s | %s\n", label, supported, plan_ok,
            ggml_backend_name(ggml_backend_sched_get_tensor_backend(sched, out)), ok ? "ok" : "FAIL");
 
@@ -547,8 +551,9 @@ std::vector<sycl::half> to_half(const std::vector<float> & x) {
     return h;
 }
 
-constexpr int TIME_WARMUPS = 5;
-constexpr int TIME_RUNS    = 50;
+// An idle card runs its first launches at a low clock, so the warm-up is a time and not a count of launches.
+constexpr auto TIME_WARMUP = std::chrono::milliseconds(200);
+constexpr int  TIME_RUNS   = 50;
 
 // The kernel on one case, launched directly: its error and its median device time. Returns true when it passes the
 // accuracy rule.
@@ -604,14 +609,16 @@ bool time_kernel(sycl::queue & queue, const spec & s, const inputs & in, const b
     queue.fill(dst.ptr, std::numeric_limits<float>::quiet_NaN(), dst.n).wait_and_throw();
 
     std::vector<double> us;
-    for (int l = 0; l < TIME_WARMUPS + TIME_RUNS; ++l) {
+    const auto          warm = std::chrono::steady_clock::now() + TIME_WARMUP;
+    while (std::chrono::steady_clock::now() < warm) {
+        qsa::launch(queue, plan, a).wait_and_throw();
+    }
+    for (int l = 0; l < TIME_RUNS; ++l) {
         sycl::event done = qsa::launch(queue, plan, a);
         done.wait_and_throw();
-        if (l >= TIME_WARMUPS) {
-            const uint64_t t0 = done.get_profiling_info<sycl::info::event_profiling::command_start>();
-            const uint64_t t1 = done.get_profiling_info<sycl::info::event_profiling::command_end>();
-            us.push_back((t1 - t0) / 1000.0);
-        }
+        const uint64_t t0 = done.get_profiling_info<sycl::info::event_profiling::command_start>();
+        const uint64_t t1 = done.get_profiling_info<sycl::info::event_profiling::command_end>();
+        us.push_back((t1 - t0) / 1000.0);
     }
     std::sort(us.begin(), us.end());
 
