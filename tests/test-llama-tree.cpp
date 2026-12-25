@@ -618,6 +618,21 @@ static void test_shifted_tree(llama_model * model, bool fa) {
     errors.clear();
     CHECK(decode(ctx.get(), { { 0, 1, 28, -1 } }) < 0, "accepted: a decode after a shifted tree");
     check_refused_by("a decode after a shifted tree", "holds an uncommitted token tree");
+
+    // a copy onto a pending tree that was moved down removes it as well
+    llama_context_ptr ctx2 = make_context(model, fa, 2, true);
+    llama_memory_t    mem2 = llama_get_memory(ctx2.get());
+
+    decode_chain(ctx2.get(), 0, random_tokens(rng, 20), 0, 0);
+    decode_chain(ctx2.get(), 1, random_tokens(rng, 5), 0, 0);
+    CHECK(decode(ctx2.get(), tree_entries(t, 0, 20)) == 0, "tree decode failed");
+
+    llama_memory_seq_rm (mem2, 0, 0, 10);
+    llama_memory_seq_add(mem2, 0, 10, -1, -10);
+    llama_memory_seq_cp (mem2, 1, 0, -1, -1);
+
+    CHECK(llama_memory_seq_pos_max(mem2, 0) == 10, "rows of the moved tree are left, pos_max = %d",
+          llama_memory_seq_pos_max(mem2, 0));
 }
 
 // the parent links are input data: a chain and trees of the same width run on one graph

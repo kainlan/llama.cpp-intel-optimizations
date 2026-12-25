@@ -774,8 +774,17 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
         }
 
         // the record of the destination is replaced below, so a tree of its own could no longer be committed
+        // by cell: a position shift can have moved the tree away from the positions of the record
         if (seq_tree_pending(seq_id_dst)) {
-            seq_rm(seq_id_dst, v_trees[seq_id_dst].front().pos + 1, -1);
+            const auto & tree = v_trees[seq_id_dst];
+            auto       & head = v_heads[s1];
+
+            for (size_t i = 1; i < tree.size(); ++i) {
+                const uint32_t cell = tree[i].cell;
+                if (cells.seq_has(cell, seq_id_dst) && cells.seq_rm(cell, seq_id_dst) && cell < head) {
+                    head = cell;
+                }
+            }
         }
 
         for (uint32_t i = 0; i < cells.size(); ++i) {
