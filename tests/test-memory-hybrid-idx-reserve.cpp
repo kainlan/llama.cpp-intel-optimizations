@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -218,8 +219,8 @@ struct room_fixture {
         }
         room = mem->get_room();
 
-        // one graph per reading: each step counted is one replay
-        room->set_replay_count([this]() { return ++n_submits; });
+        // one graph per reading: each step counted is one submission
+        room->set_submit_count([this]() { return ++n_submits; });
 
         room->set_copy([this](const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
             if (fail_move_in && strstr(dst->name, "_room_")) {
@@ -311,8 +312,8 @@ static void run_room_decode() {
         CHECK(s.max_splits == 1, "max splits %d", s.max_splits);
         CHECK(s.max_input == 0 && s.max_kv == 0 && s.max_other == 0, "copies input %zu kv %zu other %zu", s.max_input,
               s.max_kv, s.max_other);
-        CHECK(s.n_replays == s.n_steps && s.max_replays == 1, "%llu replays in %u steps, max %llu",
-              (unsigned long long) s.n_replays, s.n_steps, (unsigned long long) s.max_replays);
+        CHECK(s.n_submits == s.n_steps && s.max_submits == 1, "%llu submissions in %u steps, max %llu",
+              (unsigned long long) s.n_submits, s.n_steps, (unsigned long long) s.max_submits);
     }
 
     fprintf(stderr, "test-memory-hybrid-idx-reserve: decode in the room checked\n");
@@ -417,7 +418,120 @@ static void run_room_reserve() {
     fprintf(stderr, "test-memory-hybrid-idx-reserve: the room's graph reserve checked\n");
 }
 
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY: every third one-token step moves the whole room back, and into the room again
+// when the step runs there. The stay goes on. In host form the logits keep every bit of the run without a room.
+static void run_room_forced_moves(bool host_only) {
+    set_env("GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY", "3");
+    set_env("GGML_SYCL_KV_DECODE_ROOM_HOST", host_only ? "1" : nullptr);
+    room_fixture f;
+    const bool   built = f.init();
+    set_env("GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY", nullptr);
+    set_env("GGML_SYCL_KV_DECODE_ROOM_HOST", nullptr);
+    if (!built) {
+        return;
+    }
+
+    // copies of the whole room, by direction, and the tensors of the room
+    int                   full_in  = 0;
+    int                   full_out = 0;
+    std::set<std::string> twins;
+    f.room->set_copy([&](const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
+        const bool to_room = strstr(dst->name, "_room_") != nullptr;
+        if (size == f.room->get_n_cells() * dst->nb[1]) {
+            (to_room ? full_in : full_out)++;
+        }
+        if (to_room) {
+            twins.insert(dst->name);
+        }
+        std::vector<uint8_t> tmp(size);
+        ggml_backend_tensor_get(src, tmp.data(), offset, size);
+        ggml_backend_tensor_set(dst, tmp.data(), offset, size);
+        return true;
+    });
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(f.model.get()));
+
+    f.step(20, 0);
+    for (int i = 1; i <= 9; ++i) {
+        const llama_kv_form form = f.step(1, i);
+        CHECK(form == (host_only ? LLAMA_KV_FORM_HOST : LLAMA_KV_FORM_ROOM), "step %d ran in %s form", i,
+              form == LLAMA_KV_FORM_ROOM ? "room" : "host");
+        if (host_only) {
+            CHECK(memcmp(llama_get_logits_ith(f.host.get(), -1), llama_get_logits_ith(f.dev.get(), -1),
+                         n_vocab * sizeof(float)) == 0,
+                  "step %d: the logits are not equal in every bit", i);
+        }
+    }
+
+    // three forced moves in nine steps. The room is moved in whole once by the first move in, and once more by each
+    // forced move of a step in room form.
+    const int n_twins = twins.size();
+    CHECK(n_twins > 0 && full_out == 3 * n_twins, "%d whole copies back of %d tensors", full_out, n_twins);
+    CHECK(full_in == (host_only ? 1 : 4) * n_twins, "%d whole copies in of %d tensors", full_in, n_twins);
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: forced moves checked, %s form\n", host_only ? "host" : "room");
+}
+
+// GGML_SYCL_KV_DECODE_ROOM_SHADOW: one step also runs its graph in both forms. On one backend every input of the two
+// attentions is equal, and the step and what follows it keep every bit of a run without the shadow.
+static void run_room_shadow() {
+    set_env("GGML_SYCL_KV_DECODE_ROOM_SHADOW", "3");
+    room_fixture f;
+    const bool   built = f.init();
+    set_env("GGML_SYCL_KV_DECODE_ROOM_SHADOW", nullptr);
+    room_fixture plain;
+    if (!built || !plain.init()) {
+        return;
+    }
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(f.model.get()));
+
+    for (int i = 0; i <= 6; ++i) {
+        const int32_t n_tokens = i == 0 ? 20 : 1;
+        f.step(n_tokens, i);
+        plain.step(n_tokens, i);
+        CHECK(memcmp(llama_get_logits_ith(f.dev.get(), -1), llama_get_logits_ith(plain.dev.get(), -1),
+                     n_vocab * sizeof(float)) == 0,
+              "step %d: the shadow changed the logits", i);
+    }
+
+    auto state_of = [](llama_context * ctx) {
+        std::vector<uint8_t> res(llama_state_seq_get_size(ctx, 0));
+        CHECK(llama_state_seq_get_data(ctx, res.data(), res.size(), 0) == res.size(), "no state");
+        return res;
+    };
+    CHECK(state_of(f.dev.get()) == state_of(plain.dev.get()), "the shadow changed the state");
+
+    const std::string & log      = f.dev_log;
+    const int           n_layers = count_of(log, "llama_kv_room: shadow layer ");
+    CHECK(n_layers > 0, "no layer line:\n%s", log.c_str());
+    CHECK(count_of(log, "DIFFERS") == 0, "an input or a write differs:\n%s", log.c_str());
+    CHECK(count_of(log, "Q equal, K equal, V equal") == n_layers, "not every layer compared:\n%s", log.c_str());
+    CHECK(count_of(log, "llama_kv_room: shadow: step 3 in room form") == 1, "no step line:\n%s", log.c_str());
+    CHECK(count_of(log, "room 0,") + count_of(log, "host 0;") == 0, "a pass wrote no row:\n%s", log.c_str());
+    CHECK(count_of(log, "room pass repeated equal") == 1, "the state was not put back:\n%s", log.c_str());
+    CHECK(count_of(log, "with the room's attention equal") == 1, "the passes went apart:\n%s", log.c_str());
+    CHECK(count_of(plain.dev_log, "shadow") == 0, "a room without the switch ran a shadow");
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: the shadow checked\n%s", log.c_str());
+}
+
 int main() {
+    run_room_shadow();
+    run_room_forced_moves(true);
+    run_room_forced_moves(false);
     run_room_reserve();
     run_room_decode();
     run_room_stay();

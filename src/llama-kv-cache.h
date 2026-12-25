@@ -127,8 +127,8 @@ struct llama_kv_room_steps {
     size_t   max_input   = 0;  // copies of one step, by kind (llama_sched_copies)
     size_t   max_kv      = 0;
     size_t   max_other   = 0;
-    uint64_t n_replays   = 0;
-    uint64_t max_replays = 0;
+    uint64_t n_submits   = 0;  // command graphs submitted, one for each replayed segment of a split
+    uint64_t max_submits = 0;
 };
 
 // The stay rule (docs/design/sycl-kv-commits-with-fill.md 8.6). A stay is the time the room has the authority, from its
@@ -200,6 +200,25 @@ public:
     // Waits for the queued copies and room graphs. False: they may not have run.
     bool sync();
 
+    // GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY=k, a test hook read when the room is made: every k-th one-token step that
+    // fits the room first moves every cell of the room back to the host and, for a step in room form, in again. The
+    // copies change no byte, the stay goes on, and the step waits on the host. Call it after the step's form is chosen
+    // and before its cells are marked. False: a copy failed, no graph may run.
+    bool force_move(llama_kv_form side);
+
+    // GGML_SYCL_KV_DECODE_ROOM_SHADOW=n, a diagnostic read when the room is made: true once, at the n-th step in room
+    // form. shadow_step() then runs before the graph of that step.
+    bool shadow_due();
+
+    // builds and runs one graph of the ubatch in `form` with the eval callback and waits for it; false if it failed
+    using shadow_pass_t = std::function<bool(llama_kv_form form, ggml_backend_sched_eval_callback eval, void * data)>;
+
+    // Check 3 of docs/design/sycl-kv-commits-with-fill.md 8.4: the step's graph in room form, then in host form, then
+    // in room form again, and one WARN line for each layer and one for the step. The host pass goes on with the room
+    // pass's gated attention output, so each layer of both gets the same inputs. `state` is what a graph updates in
+    // place besides the KV; it is put back after every pass. Afterwards the KV and its records are as before.
+    void shadow_step(const std::vector<ggml_tensor *> & state, const shadow_pass_t & pass);
+
     // Records a cell the side `side` is about to write. Call it before the write runs.
     void mark(llama_kv_form side, uint32_t cell);
 
@@ -217,14 +236,15 @@ public:
     // `value` drops the graph recordings that name the room's tensors
     void set_drop_recordings(std::function<void()> value) { drop = std::move(value); }
 
-    // `value` counts the command graphs submitted so far. Unset, the replays of a step are not counted.
-    void set_replay_count(std::function<uint64_t()> value) { replay_count = std::move(value); }
+    // `value` counts the command graphs submitted so far: a split replayed in segments submits one for each. That is not
+    // the number of graphs served by replay. Unset, the submissions of a step are not counted.
+    void set_submit_count(std::function<uint64_t()> value) { submit_count = std::move(value); }
 
-    uint64_t count_replays() const { return replay_count ? replay_count() : 0; }
+    uint64_t count_submits() const { return submit_count ? submit_count() : 0; }
 
     // Counts a one-token step of the current form. Says so at the first step in the room, and at the first one there
     // that copied KV.
-    void note_step(int n_splits, const llama_sched_copies & copies, uint64_t replays);
+    void note_step(int n_splits, const llama_sched_copies & copies, uint64_t submits);
 
     const llama_kv_room_steps & get_steps(llama_kv_form value) const { return steps[value]; }
 
@@ -242,12 +262,22 @@ private:
     // copy the cells of `marks` of every twin to the room or back to the host
     bool move(const std::set<uint32_t> & marks, bool to_room);
 
+    // take_back() without the end of the stay
+    bool copy_back();
+
     const uint32_t n_cells;
 
     llama_kv_form      form      = LLAMA_KV_FORM_HOST;
     bool               retired   = false;
     bool               host_only = false;
     llama_kv_room_stay stay;
+
+    uint32_t move_every = 0;  // the period of force_move(), 0 is off
+    uint32_t n_to_move  = 0;  // steps since the last forced move
+    uint32_t n_forced   = 0;  // forced moves done
+
+    uint32_t shadow_at = 0;   // the step in room form that shadow_due() names, 0 is off
+    uint32_t n_in_room = 0;   // steps in room form, counted up to shadow_at
 
     std::vector<twin> twins;
     llama_memory_bufs bufs;
@@ -261,7 +291,7 @@ private:
 
     std::function<void()> drop;
 
-    std::function<uint64_t()> replay_count;
+    std::function<uint64_t()> submit_count;
     llama_kv_room_steps       steps[2];  // indexed by llama_kv_form
 };
 
