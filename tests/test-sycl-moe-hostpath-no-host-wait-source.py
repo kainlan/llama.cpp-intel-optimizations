@@ -74,8 +74,9 @@ of either list that matches nothing fails the gate, so the lists cannot outlive 
       split between the device and the host (llama.cpp-7pvo).  ggml_sycl_mul_mat_id calls
       ggml_sycl_moe_hybrid_decode_event_chained, and returns when it takes the op, before the B1
       readback.  That route is a scanned region, so N1 covers it and everything it calls.  It copies
-      the ids into the pinned pool's ids slots with mem_copy_async, and that copy's event is one of the
-      CPU job's inputs, so the pool worker waits it, not this thread.  The job, not the host, then
+      the ids with mem_copy_async, into the layer's shared staging or the pinned pool's ids slots, and each
+      copy's event is one of the CPU job's inputs, as is the recorded event when an op reuses the staged
+      copy, so the pool worker waits it, not this thread.  The job, not the host, then
       decides which slots are the host's and flags them, and flush_pending_cpu_scatter_slot places
       the flagged rows through moe_host_scatter_submit_flagged, whose copies N5 checks like the
       compact form's.  ROUTE_BOUNDARY is N7's own exception list: each entry must be defined and
@@ -185,8 +186,13 @@ ROUTE_CENSUS_MARK = "moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_HYBRID_
 ROUTE_CALL = re.compile(r"if \(" + ROUTE + r"\(ctx, src0, src1, dst\)\) \{ " + re.escape(ROUTE_CENSUS_MARK) +
                         r" return; \}")
 B1_TIMER = re.compile(r"moe_hostpath_wait_timer\s+\w+\(\s*MOE_WAIT_B1\s*\)\s*;")
-# The ids copy into the pinned pool's ids slots, bound to the event the job inputs must hold.
-IDS_COPY = re.compile(r"\bsycl::event\s+(\w+)\s*=\s*ggml_sycl::mem_copy_async\(\s*pool\.ids_handle\(\)")
+# The ids copies, each bound to the event the job inputs must hold: into the layer's shared staging, which the later
+# ops of the layer reuse (llama.cpp-9lo7), and, when no staging can be had, into the pinned pool's ids slots.
+IDS_DESTINATIONS = ("ids_keepalive", "pool.ids_handle()")
+IDS_COPY = re.compile(r"\bsycl::event\s+(\w+)\s*=\s*ggml_sycl::mem_copy_async\(\s*(ids_keepalive\b|pool\.ids_handle\(\))")
+IDS_READ = re.compile(r"\bmem_copy_async\([^;]*\bids_storage\.handle\b")
+# The reused copy's event, which an op that issues no copy must wait.
+IDS_SHARED_EVENT = "g_moe_shared_ids.d2h"
 FLAGGED_FN = "moe_host_scatter_submit_flagged("
 # N8: the route's refusals, the modes that are always on, its CPU job's resolve step, and the token tracker the
 # route shares with the retained CPU-TG block.
@@ -866,6 +872,23 @@ def squash(text: str) -> str:
     return " ".join(text.split())
 
 
+def enclosing_end(body: str, at: int) -> int:
+    """Where the brace block holding offset `at` closes."""
+    depth = 0
+    for i in range(at, len(body)):
+        if body[i] == "{":
+            depth += 1
+        elif body[i] == "}":
+            if depth == 0:
+                return i
+            depth -= 1
+    return len(body)
+
+
+def pushed_to_job_inputs(text: str, event: str) -> bool:
+    return re.search(r"\bjob_inputs\.events\.push_back\(\s*" + re.escape(event) + r"\s*\)", text) is not None
+
+
 def check_n7(scan: Scan) -> None:
     """A decode op whose experts split between the device and the host does not read its expert ids on the
     submitting thread (llama.cpp-7pvo): the event-chained route runs ahead of the B1 readback and returns when
@@ -894,16 +917,25 @@ def check_n7(scan: Scan) -> None:
             f"({len(b1)} B1 timer(s)), so an op it takes would still read its ids back first ({TAG_7PVO})"
         )
     _, body = route_defs[0]
-    ids_events = IDS_COPY.findall(body)
-    if len(ids_events) != 1:
+    copies = list(IDS_COPY.finditer(body))
+    if sorted(m.group(2) for m in copies) != sorted(IDS_DESTINATIONS) or len(IDS_READ.findall(body)) != len(copies):
         raise ContractError(
-            f"FAIL [N7]: {ROUTE} has {len(ids_events)} `sycl::event x = ggml_sycl::mem_copy_async(pool.ids_handle(), "
-            f"...)` copies; it needs one, the asynchronous ids copy into the pool's ids slots ({TAG_7PVO})"
+            f"FAIL [N7]: {ROUTE} needs one `sycl::event x = ggml_sycl::mem_copy_async(<destination>, ...)` ids copy "
+            f"into each of {', '.join(IDS_DESTINATIONS)}, and no other copy of the ids; it has "
+            f"{[m.group(2) for m in copies]} and {len(IDS_READ.findall(body))} copies of ids_storage ({TAG_7PVO})"
         )
-    if not re.search(r"\bjob_inputs\.events\.push_back\(\s*" + re.escape(ids_events[0]) + r"\s*\)", body):
+    for copy in copies:
+        if not pushed_to_job_inputs(body[copy.end() : enclosing_end(body, copy.end())], copy.group(1)):
+            raise ContractError(
+                f"FAIL [N7]: the ids copy into `{copy.group(2)}` does not put its event `{copy.group(1)}` into the "
+                f"CPU job's inputs, so the job could read the ids before they land ({TAG_7PVO})"
+            )
+    staged = next(m for m in copies if m.group(2) == "ids_keepalive")
+    record = re.compile(re.escape(IDS_SHARED_EVENT) + r"\s*=\s*" + re.escape(staged.group(1)) + r"\s*;")
+    if not record.search(body) or not pushed_to_job_inputs(body, IDS_SHARED_EVENT):
         raise ContractError(
-            f"FAIL [N7]: the ids copy's event `{ids_events[0]}` is not one of the CPU job's inputs, so the job could "
-            f"read the ids before they land ({TAG_7PVO})"
+            f"FAIL [N7]: an op that reuses the layer's ids copy does not have that copy's event "
+            f"`{IDS_SHARED_EVENT}` among its CPU job's inputs ({TAG_7PVO})"
         )
     for name in ROUTE_BOUNDARY:
         if name not in scan.defs:
@@ -1378,7 +1410,13 @@ def mutants(src: str) -> list[tuple[str, str, str]]:
     ids_copy = "    const sycl::event ids_d2h = ggml_sycl::mem_copy_async("
     sub("N1", "route copies the ids synchronously", ids_copy,
         "    ggml_sycl::mem_copy(pool.ids_handle(), 0, ids_storage.handle, 0, 0, *stream);\n" + ids_copy)
-    sub("N7", "ids copy's event left out of the job inputs", "    job_inputs.events.push_back(ids_d2h);\n", "")
+    pool_push = "        job_inputs.events.push_back(ids_d2h);\n    }\n    if (record->has_ready)"
+    sub("N7", "staged ids copy's event left out of the job inputs", "    job_inputs.events.push_back(ids_d2h);\n", "")
+    sub("N7", "pool ids copy's event left out of the job inputs", pool_push, "    }\n    if (record->has_ready)")
+    sub("N7", "reused ids copy's event left out of the job inputs",
+        "job_inputs.events.push_back(g_moe_shared_ids.d2h);", "")
+    sub("N7", "ids record holds another event", "g_moe_shared_ids.d2h      = ids_d2h;",
+        "g_moe_shared_ids.d2h      = sycl::event{};")
     sub("N1", "route waits for the ids copy", "    job_inputs.events.push_back(ids_d2h);\n",
         "    job_inputs.events.push_back(ids_d2h);\n    ids_d2h.wait();\n")
     sub("N1", "route reads the ids back through the retained readback", "    job_inputs.events.push_back(ids_d2h);\n",
