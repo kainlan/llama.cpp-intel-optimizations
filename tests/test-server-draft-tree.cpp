@@ -651,6 +651,41 @@ static void test_preemption() {
     CHECK(n_dropped > 0, "no room for the trees: none was dropped");
 }
 
+// a slot stops at the training context (256) while the draft still has cells, so the last drafts reach the limit
+static void test_context_limit() {
+    std::vector<request> requests;
+    for (int32_t i = 0; i < 40; ++i) {
+        request req;
+        req.n_predict = -1;
+        for (int32_t j = 0; j < 200 + i; ++j) {
+            const llama_token t = (j * (3 + i % 4) + j / 5 + i) % 7;
+            req.prompt.push_back(t == TOK_EOS ? 1 : t);
+        }
+        requests.push_back(req);
+    }
+
+    server_config cfg;
+    cfg.draft      = false;
+    cfg.n_parallel = 2;
+    cfg.n_ctx      = 512;
+    std::vector<response> none;
+    {
+        test_server server(cfg);
+        for (const request & req : requests) {
+            none.push_back(run_one(server, req));
+        }
+    }
+    cfg.draft = true;
+    for (const int32_t n_nodes : { 0, 15 }) {
+        cfg.tree = n_nodes;
+        test_server server(cfg);
+        for (size_t i = 0; i < requests.size(); ++i) {
+            check_same(("context limit, tree of " + std::to_string(n_nodes)).c_str(), run_one(server, requests[i]),
+                       none[i]);
+        }
+    }
+}
+
 // where libllama would refuse a tree, or the server cannot verify one, the round drafts a chain: an answer and no error
 static void test_refusals() {
     request a;
@@ -757,6 +792,7 @@ int main(int argc, char ** argv) {
         { "end of generation", test_end_of_generation },
         { "limits",            test_limits            },
         { "preemption",        test_preemption        },
+        { "context limit",     test_context_limit     },
         { "refusals",          test_refusals          },
     };
     for (const auto & test : tests) {

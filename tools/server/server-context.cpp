@@ -2496,7 +2496,9 @@ private:
         return true;
     }
 
-    bool process_token(completion_token_output & result, server_slot & slot) {
+    // n_after: tokens of the same round that come after this one. The speculative path puts all but the last token of a
+    // round into slot.prompt before it processes them, the context limit must not count the ones still to come
+    bool process_token(completion_token_output & result, server_slot & slot, int32_t n_after = 0) {
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
@@ -2547,7 +2549,7 @@ private:
         }
 
         // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        if (!params_base.ctx_shift && slot.prompt.n_tokens() - n_after + 1 >= slot.n_ctx) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
@@ -5656,7 +5658,7 @@ private:
 
                 slot.stats.n_gen += 1;
 
-                if (!process_token(result, slot)) {
+                if (!process_token(result, slot, (int32_t) (ids.size() - 1 - i))) {
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
