@@ -104,7 +104,7 @@ _REFUSAL = (
 _PARAMS = "inline llama_context_params llama_load_measure_context_params(const llama_load_measure_shape & shape)"
 _SHAPE = (
     "inline llama_load_measure_shape llama_load_measure_shape_resolve(uint32_t n_ctx_hint, uint32_t n_ubatch_hint, "
-    "uint32_t n_ctx_train)"
+    "uint32_t n_ctx_train, uint32_t n_rs_seq_hint = 0)"
 )
 _SHAPE_FALLBACK = "const uint32_t n_ubatch = n_ubatch_hint != 0 ? n_ubatch_hint : llama_auto_ubatch_ladder[0];"
 _SHAPE_N_CTX = "const uint32_t n_ctx = llama_load_measure_n_ctx(named ? n_ctx_hint : 0, n_ctx_train);"
@@ -229,6 +229,8 @@ def params_ok(code: str) -> bool:
         z("params.n_ubatch = shape.n_ubatch;") in b
         and z("params.n_ctx = shape.n_ctx;") in b
         and z("params.n_batch = std::max(params.n_batch, params.n_ubatch);") in b
+        and z("params.n_rs_seq = shape.n_rs_seq;") in b
+        and z("shape.n_rs_seq = n_rs_seq_hint;") in s
         and "512" not in b
         and z(_SHAPE_FALLBACK) in s
         and "512" not in s
@@ -720,6 +722,9 @@ def test_the_measure_shape_comes_from_the_ladder():
     # the caller's micro-batch dropped for the fixed rung the measure ran at before the shape reached it
     assert not params_ok(code.replace(b, mutate(b, "params.n_ubatch = shape.n_ubatch;",
                                                 "params.n_ubatch = llama_auto_ubatch_ladder[0];"), 1))
+    # the caller's rollback sequences dropped on the way to the measure context
+    assert not params_ok(code.replace(b, mutate(b, "params.n_rs_seq = shape.n_rs_seq;", ""), 1))
+    assert not params_ok(code.replace(s, mutate(s, "shape.n_rs_seq = n_rs_seq_hint;", ""), 1))
 
 
 def test_one_per_chunk_peak():
@@ -1224,7 +1229,7 @@ def inventory_shape_ok(model_code: str) -> bool:
           "hparams.n_ctx_train).n_ubatch;") in model_code
         and model_code.count(z("inventory.n_ubatch_measure =")) == 1
         and helper.endswith(z("{ return llama_load_measure_shape_resolve(model.get_n_ctx_hint(), "
-                              "model.get_n_ubatch_hint(), model.hparams.n_ctx_train); }"))
+                              "model.get_n_ubatch_hint(), model.hparams.n_ctx_train, model.get_n_rs_seq_hint()); }"))
     )
 
 
@@ -1240,6 +1245,7 @@ def test_the_inventory_carries_the_measured_micro_batch():
         assert not inventory_shape_ok(mutate(code, sent, new)), f"mutant {name!r} slipped through"
     helper = function_body(code, _MODEL_SHAPE)
     assert not inventory_shape_ok(code.replace(helper, mutate(helper, "model.get_n_ubatch_hint()", "0"), 1))
+    assert not inventory_shape_ok(code.replace(helper, mutate(helper, "model.get_n_rs_seq_hint()", "0"), 1))
 
 
 def test_mutant_measure_rides_the_envelope_again_fails():

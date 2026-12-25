@@ -4119,6 +4119,50 @@ int main() {
         CHECK(!zone_runtime_requirement(probe, nullptr), "a requirement with nowhere to write it was answered");
     }
 
+    // ---- Case 37b: the scratch each context claims is planned once for each context --------------------------------
+    // A load with a draft context on the device runs two backend contexts, and each claims its own host scatter,
+    // Q8_1 src1 and f16 dequant scratch. The figures hold for any dequant figure, zero included.
+    {
+        constexpr size_t MiB = 1024ull * 1024ull;
+        using ggml_sycl::zone_planned_shares_drawn;
+        using ggml_sycl::zone_runtime_requirement;
+        using ggml_sycl::zone_runtime_terms;
+
+        zone_runtime_terms load;
+        load.base                 = 100 * MiB;
+        load.moe_mmid_device_pool = 7 * MiB;
+        load.compute              = 3 * MiB;
+        load.state                = 5 * MiB;
+        load.moe_host_scatter     = 62 * 1024;
+        load.mmq_src1             = 4718592;
+        for (const size_t dequant : { size_t(0), 8 * MiB, 40 * MiB }) {
+            load.dequant_f16 = dequant;
+            load.contexts    = 1;
+            size_t one       = 0;
+            size_t two       = 0;
+            size_t none      = 0;
+            CHECK(zone_runtime_requirement(load, &one), "a one-context requirement is unanswerable");
+            load.contexts = 2;
+            CHECK(zone_runtime_requirement(load, &two) &&
+                      two - one == load.moe_host_scatter + load.mmq_src1 + load.dequant_f16,
+                  "a second context does not add exactly one share of the per-context scratch");
+            load.contexts = 0;
+            CHECK(zone_runtime_requirement(load, &none) && none == one, "no context count does not mean one context");
+        }
+        load.contexts  = 2;
+        load.mmq_src1  = SIZE_MAX / 2 + 1;
+        size_t wrapped = 0;
+        CHECK(!zone_runtime_requirement(load, &wrapped), "a RUNTIME requirement two shares wrap was answered");
+
+        // A holder at or above the plan drew one share; a shorter one still owes its whole plan.
+        const size_t caps[] = { 100, 99, 200 };
+        CHECK(zone_planned_shares_drawn(100, caps, 1, 2) == 1, "a full buffer did not draw its share");
+        CHECK(zone_planned_shares_drawn(100, caps + 1, 1, 2) == 0, "a short buffer drew a share");
+        CHECK(zone_planned_shares_drawn(100, caps, 3, 2) == 2, "two full buffers did not draw two shares");
+        CHECK(zone_planned_shares_drawn(100, caps, 3, 1) == 1, "more shares were drawn than were planned");
+        CHECK(zone_planned_shares_drawn(100, nullptr, 0, 2) == 0, "no holder drew a share");
+    }
+
     // ---- Case 37a: the MoE MMID workspace's device pool is a RUNTIME term -----------------------------------------
     // A context allocates the pool from the RUNTIME zone and holds it from its creation to its teardown, so the
     // requirement counts it. The figures are Inkling-2-Mini's on the B50 at -c 8192, from the tenant replay of a

@@ -535,6 +535,55 @@ static void check_run_paths() {
     }
 }
 
+// the bytes a context's memory holds, over every buffer type it uses
+static size_t memory_bytes_of(const llama_context & ctx) {
+    size_t total = 0;
+    if (ctx.get_memory() != nullptr) {
+        for (const auto & [buft, size] : ctx.get_memory()->memory_breakdown()) {
+            total += size;
+        }
+    }
+    return total;
+}
+
+// A context that rolls recurrent state back (n_rs_seq, an MTP or other draft) holds more state than one that does not.
+// The load plans that memory from a measure context, so the measure at the caller's n_rs_seq_hint must report the
+// bytes the real context then allocates.
+static void check_rs_seq_state(llm_arch arch) {
+    const char * name = llm_arch_name(arch);
+
+    fixture fx;
+    if (!build_model(fx, arch)) {
+        CHECK(false, "%s: the model did not build", name);
+        return;
+    }
+    const llama_model & model = *fx.model;
+
+    llama_context_params cp = make_params(true);
+    cp.n_rs_seq             = 3;
+    llama_context_ptr real(llama_init_from_model(fx.model.get(), cp));
+    CHECK(real != nullptr, "%s: no real context", name);
+    if (!real) {
+        return;
+    }
+
+    const auto measured_state = [&](uint32_t n_rs_seq_hint) -> size_t {
+        const llama_load_measure_shape shape =
+            llama_load_measure_shape_resolve(cp.n_ctx, cp.n_ubatch, model.hparams.n_ctx_train, n_rs_seq_hint);
+        llama_measure_context_args args = cpu_args();
+        llama_context              measure(model, llama_load_measure_context_params(shape), &args);
+        return memory_bytes_of(measure);
+    };
+
+    const size_t real_state = memory_bytes_of(*real);
+    const size_t hinted     = measured_state(cp.n_rs_seq);
+    const size_t unhinted   = measured_state(0);
+    CHECK(unhinted < real_state, "%s: VOID, n_rs_seq does not grow the state: %zu against %zu", name, unhinted,
+          real_state);
+    CHECK(hinted == real_state, "%s: the load plans %zu bytes of context state, the context holds %zu", name, hinted,
+          real_state);
+}
+
 int main() {
     // qwen4exp: llama_memory_hybrid_idx, whose indexer cache the measure builds on dummies like the others
     static const llm_arch archs[] = { LLM_ARCH_LLAMA, LLM_ARCH_GEMMA3, LLM_ARCH_MAMBA, LLM_ARCH_QWEN35,
@@ -551,6 +600,7 @@ int main() {
         }
     }
     check_run_paths();
+    check_rs_seq_state(LLM_ARCH_QWEN4EXP);
 
     // every memory kind without a no_alloc form: the architectures that reach one. A kind no fixture
     // reaches is covered by test-layer-shapes' by-kind table; this arm shows the measure's own mapping.

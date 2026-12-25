@@ -237,11 +237,14 @@ struct llama_load_measure_shape {
     uint32_t                n_ctx    = 0;
     uint32_t                n_ubatch = 0;
     enum llama_context_type ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;  // MTP: the draft context beside the target
+    // the caller's rollback sequences; a recurrent or hybrid state holds a copy per sequence for each
+    uint32_t                n_rs_seq = 0;
 };
 
 inline llama_load_measure_shape llama_load_measure_shape_resolve(uint32_t n_ctx_hint,
                                                                  uint32_t n_ubatch_hint,
-                                                                 uint32_t n_ctx_train) {
+                                                                 uint32_t n_ctx_train,
+                                                                 uint32_t n_rs_seq_hint = 0) {
     const llama_n_ctx_hint_resolution resolved = llama_n_ctx_hint_resolve(n_ctx_hint, n_ctx_train);
     const bool                        named    = resolved.n_ctx_context != 0 && !resolved.is_default;
     const uint32_t                    n_ctx    = llama_load_measure_n_ctx(named ? n_ctx_hint : 0, n_ctx_train);
@@ -250,6 +253,7 @@ inline llama_load_measure_shape llama_load_measure_shape_resolve(uint32_t n_ctx_
     llama_load_measure_shape shape;
     shape.n_ctx    = GGML_PAD(n_ctx, 256);
     shape.n_ubatch = n_ctx != 0 ? std::min(n_ubatch, n_ctx) : n_ubatch;
+    shape.n_rs_seq = n_rs_seq_hint;
     return shape;
 }
 
@@ -264,6 +268,7 @@ inline llama_context_params llama_load_measure_context_params(const llama_load_m
     params.n_ubatch             = shape.n_ubatch;
     params.n_batch              = std::max(params.n_batch, params.n_ubatch);
     params.ctx_type             = shape.ctx_type;
+    params.n_rs_seq             = shape.n_rs_seq;
     return params;
 }
 
@@ -278,6 +283,9 @@ struct llama_load_measure_device {
     // A device only: the context memory the measure placed on this device's plain buffer type (a hybrid or recurrent
     // model's state). The real context allocates it in the RUNTIME zone before the compute buffer (llama.cpp-p6i0).
     size_t              state_bytes = 0;
+    // The contexts whose chunks are in this term: the target, and the draft of an MTP head when it is counted. Each
+    // draws its own dense scratch from the RUNTIME zone, so the reservation plans one share for each.
+    uint32_t            contexts    = 1;
 };
 
 // The reservation's door for one measured device (llama.cpp-p6i0): its per-chunk peaks, at the n_ctx it was
@@ -286,7 +294,7 @@ inline bool llama_sycl_l4_reserve_compute_term(const llama_sycl_l4_procs &      
                                                struct ggml_sycl_load_txn         txn,
                                                const llama_load_measure_device & d,
                                                uint32_t                          n_ctx) {
-    return llama_sycl_l4_reserve_compute_term(procs, txn, d.device, d.chunk_bytes, n_ctx);
+    return llama_sycl_l4_reserve_compute_term(procs, txn, d.device, d.chunk_bytes, n_ctx, d.contexts);
 }
 
 struct llama_load_measure_result {
@@ -320,6 +328,7 @@ inline void llama_load_measure_count_draft(llama_load_measure_result & measured,
         return;
     }
     shape.ctx_type                        = LLAMA_CONTEXT_TYPE_MTP;
+    shape.n_rs_seq                        = 0;  // as the draft context is created (common_speculative_init)
     const llama_load_measure_result draft = measure(shape);
     if (!draft.ok) {
         measured.draft_uncounted = draft.refusal;
@@ -339,6 +348,7 @@ inline void llama_load_measure_count_draft(llama_load_measure_result & measured,
         mine->chunk_bytes.insert(mine->chunk_bytes.end(), d.chunk_bytes.begin(), d.chunk_bytes.end());
         mine->total += d.total;
         mine->state_bytes += d.state_bytes;
+        mine->contexts += 1;
         mine->cap = d.cap > mine->cap ? d.cap : mine->cap;
     }
     measured.n_splits = draft.n_splits > measured.n_splits ? draft.n_splits : measured.n_splits;

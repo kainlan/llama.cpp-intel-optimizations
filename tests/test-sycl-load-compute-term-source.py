@@ -153,7 +153,8 @@ RESERVE_SIG = "bool ggml_backend_sycl_load_reserve_compute_term(ggml_sycl_load_t
 OPEN_EFFECT = "const auto effect = ggml_sycl::lifecycle::global_registry().acquire_load_effect({ txn.id });"
 SIZE_SIG = "static bool ggml_sycl_load_compute_term_size(const uint64_t * chunk_bytes, uint32_t n_chunks, size_t * out)"
 UNITS_SIG = "bool ggml_backend_sycl_load_compute_term_bytes(const uint64_t * chunk_bytes, uint32_t n_chunks, uint64_t * out)"
-SETTER_SIG = "bool unified_cache_set_planned_compute_term(int device_id, lifecycle::SlotToken owner, size_t bytes)"
+SETTER_SIG = ("bool unified_cache_set_planned_compute_term(int device_id, lifecycle::SlotToken owner, size_t bytes, "
+              "uint32_t contexts)")
 SET_TERM_SIG = "static bool unified_cache_set_planned_load_term(int device_id, lifecycle::SlotToken owner,"
 PUBLISH_SIG = "static void planned_load_terms_publish_locked()"
 NAME_REPLACED_SIG = "static void planned_load_terms_name_replaced(lifecycle::SlotToken owner, int device_id,"
@@ -217,7 +218,7 @@ def claim_reserve_sizes_at_the_grain_and_writes_only_the_term(sycl: str) -> bool
         "else if (device < 0 || device >= ggml_sycl_info().total_gpu_count || device >= GGML_SYCL_MAX_DEVICES)",
         "if (cache == nullptr || !cache->arena_active())",
         "else if (!ggml_sycl_load_compute_term_size(chunk_bytes, n_chunks, &bytes))",
-        "else if (!ggml_sycl::unified_cache_set_planned_compute_term(device, effect.owner.owner, bytes))",
+        "else if (!ggml_sycl::unified_cache_set_planned_compute_term(device, effect.owner.owner, bytes, n_contexts))",
         "if (why != nullptr)", "return false;", "return true;")
         and b.count("unified_cache_set_planned_compute_term(") == 1 and b.count("acquire_load_effect(") == 1
         and "ggml_sycl_load_txn_is_open" not in b and "live_mask" not in b
@@ -284,10 +285,17 @@ def claim_publish_is_the_merge_with_release(cache: str) -> bool:
             and len(MERGE_WRITE_RE.findall(t)) == 2 and len(MERGE_WRITE_RE.findall(b)) == 2)
 
 
+_SETTER_BODY = ("{ const planned_load_term_value values[] = { "
+                "{ planned_load_term::COMPUTE, bytes }, "
+                "{ planned_load_term::DENSE_SCRATCH_CONTEXTS, contexts }, }; "
+                "return planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) { "
+                "return g_planned_load_terms.owners.set(device_id, owner, values, 2, replaced); }); }")
+
+
 def claim_setter_stores_the_owners_term(cache: str) -> bool:
-    """The compute setter is the owner store for the compute term, and carries the owner instead of a live flag."""
-    return (body(norm(cache), SETTER_SIG)
-            == "{ return unified_cache_set_planned_load_term(device_id, owner, planned_load_term::COMPUTE, bytes); }"
+    """The compute setter is the owner store for the compute term and the number of contexts it covers, both in one
+    locked step so no reader sees one without the other, and carries the owner instead of a live flag."""
+    return (body(norm(cache), SETTER_SIG) == _SETTER_BODY
             and claim_owner_store_republishes_under_the_lock(cache) and claim_publish_is_the_merge_with_release(cache))
 
 
@@ -302,8 +310,8 @@ def claim_requirement_folds_in_the_term(cache: str, zone: str = ZONE) -> bool:
     return (bool(req) and bool(pure)
             and ordered(req, "const size_t compute = unified_cache_get_planned_compute_term_bytes(device_id);",
                         "terms.compute = compute;", "return zone_runtime_requirement(terms, out);")
-            and ordered(pure, "terms.dequant_f16, terms.compute", "if (term > SIZE_MAX - total) { return false; }",
-                        "total += term;"))
+            and ordered(pure, "added[] = { terms.compute,", "for (const size_t term : added)",
+                        "if (term > SIZE_MAX - total) { return false; }", "total += term;"))
 
 
 def claim_ring_leaves_the_term_room(sycl: str) -> bool:
@@ -479,12 +487,14 @@ def _once(raw: str, old: str, new: str, within: str = "") -> str:
     return text.replace(scope, scope.replace(o, n, 1), 1) if within else text.replace(o, n, 1)
 
 
-_TERM_SET = "} else if (!ggml_sycl::unified_cache_set_planned_compute_term(device, effect.owner.owner, bytes)) {"
+_TERM_SET = ("} else if (!ggml_sycl::unified_cache_set_planned_compute_term(device, effect.owner.owner, bytes, "
+             "n_contexts)) {")
 
 
 def test_mutant_reserve_with_headroom_fails():
     assert not claim_reserve_sizes_at_the_grain_and_writes_only_the_term(
-        _once(SYCL, _TERM_SET, _TERM_SET.replace("effect.owner.owner, bytes)", "effect.owner.owner, bytes + bytes / 8)")))
+        _once(SYCL, _TERM_SET,
+              _TERM_SET.replace("effect.owner.owner, bytes,", "effect.owner.owner, bytes + bytes / 8,")))
 
 
 _SIZE_CALL = "return ggml_sycl::zone_compute_term_bytes(chunk_bytes, n_chunks, GGML_SYCL_BUFFER_BASE_ALIGNMENT, out);"
@@ -605,14 +615,21 @@ def test_mutant_setter_never_naming_the_sweep_fails():
 
 def test_mutant_compute_setter_storing_the_state_term_fails():
     assert not claim_setter_stores_the_owners_term(
-        _once(CACHE, "return unified_cache_set_planned_load_term(device_id, owner, planned_load_term::COMPUTE, bytes);",
-              "return unified_cache_set_planned_load_term(device_id, owner, planned_load_term::STATE, bytes);"))
+        _once(CACHE, "{ planned_load_term::COMPUTE, bytes }", "{ planned_load_term::STATE, bytes }",
+              within=SETTER_SIG))
+
+
+def test_mutant_compute_setter_dropping_the_contexts_fails():
+    assert not claim_setter_stores_the_owners_term(
+        _once(CACHE, "owners.set(device_id, owner, values, 2, replaced)",
+              "owners.set(device_id, owner, values, 1, replaced)",
+              within=SETTER_SIG))
 
 
 def test_mutant_setter_carrying_the_live_flag_fails():
     assert not claim_setter_stores_the_owners_term(
         _once(CACHE, SETTER_SIG, "bool unified_cache_set_planned_compute_term(int device_id, lifecycle::SlotToken owner, "
-                                 "size_t bytes, bool other_model_live)"))
+                                 "size_t bytes, uint32_t contexts, bool other_model_live)"))
 
 
 def test_mutant_publish_relaxed_fails():
@@ -653,7 +670,7 @@ def test_mutant_publish_for_one_device_only_fails():
 
 def test_mutant_requirement_without_the_term_fails():
     assert not claim_requirement_folds_in_the_term(
-        CACHE, _once(ZONE, "terms.dequant_f16, terms.compute, terms.state", "terms.dequant_f16, terms.state"))
+        CACHE, _once(ZONE, "{ terms.compute, terms.state,", "{ terms.state,"))
 
 
 def test_mutant_requirement_never_hands_over_the_term_fails():

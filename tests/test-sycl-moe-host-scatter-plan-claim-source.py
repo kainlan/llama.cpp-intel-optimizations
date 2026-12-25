@@ -172,17 +172,17 @@ def claim_term_counts_only_host_experts(cache: str, hdr: str = HDR) -> bool:
 
 
 def claim_zone_requirement_folds_in_the_term(cache: str, zone: str = ZONE) -> bool:
-    """The RUNTIME zone requirement reads the term and hands it to the pure sum, which adds it (checked) before the
-    dense plans, and the zone sizing reads the requirement."""
+    """The RUNTIME zone requirement reads the term and hands it to the pure sum, which adds it (checked) once for
+    every context, as each holds its own scratch, and the zone sizing reads the requirement."""
     t = norm(cache)
     req = body(t, REQ_SIG)
     pure = body(norm(zone), ZONE_REQ_SIG)
     read_at = req.find("const size_t moe_host_scatter = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device_id);")
     field_at = req.find("terms.moe_host_scatter = moe_host_scatter;", read_at)
     out_at = req.find("return zone_runtime_requirement(terms, out);", field_at)
-    added_at = pure.find("const size_t added[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16")
-    check_at = pure.find("if (term > SIZE_MAX - total) { return false; }", added_at)
-    add_at = pure.find("total += term;", check_at)
+    added_at = pure.find("const size_t per_context[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16")
+    check_at = pure.find("if (term > (SIZE_MAX - total) / contexts) { return false; }", added_at)
+    add_at = pure.find("total += term * contexts;", check_at)
     return (min(read_at, field_at, out_at, added_at, check_at, add_at) >= 0
             and re.search(r"unified_cache_get_planned_runtime_zone_requirement\(dev_id, &planned_runtime_scratch\).*?"
                           r"zone_runtime_reserved_bytes\(runtime_floor, planned_runtime_scratch, "
@@ -190,13 +190,15 @@ def claim_zone_requirement_folds_in_the_term(cache: str, zone: str = ZONE) -> bo
 
 
 def claim_fit_counts_the_term(cache: str) -> bool:
-    """The dense-scratch fit check counts the term among the RUNTIME consumers that do not follow n_ubatch, so a
-    rung is not admitted into room the scratch already owns."""
+    """The dense-scratch fit check counts the term, once for every context, among the RUNTIME consumers that do not
+    follow n_ubatch, so a rung is not admitted into room the scratch already owns."""
     fit = body(norm(cache), FIT_SIG)
     read_at = fit.find("const size_t moe_host_scatter = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device_id);")
-    add_at = fit.find("other = moe_host_scatter > SIZE_MAX - other ? SIZE_MAX : other + moe_host_scatter;", read_at)
+    shares_at = fit.find("moe_host_scatter > SIZE_MAX / snapshot.contexts ? SIZE_MAX : "
+                         "moe_host_scatter * snapshot.contexts;", read_at)
+    add_at = fit.find("other = scatter_shares > SIZE_MAX - other ? SIZE_MAX : other + scatter_shares;", shares_at)
     fits_at = fit.find("const bool fits = other <= zone_bytes && need <= zone_bytes - other;", add_at)
-    return min(read_at, add_at, fits_at) >= 0
+    return min(read_at, shares_at, add_at, fits_at) >= 0
 
 
 # ---- (b) the claim at publish -------------------------------------------------------------------------------------
@@ -629,11 +631,21 @@ def test_mutant_zone_requirement_never_hands_over_the_term_fails():
 
 def test_mutant_zone_requirement_unchecked_add_fails():
     assert not claim_zone_requirement_folds_in_the_term(
-        CACHE, _once(ZONE, "if (term > SIZE_MAX - total) { return false; }", ""))
+        CACHE, _once(ZONE, "if (term > (SIZE_MAX - total) / contexts) { return false; }", ""))
 
 
 def test_mutant_fit_without_the_term_fails():
-    assert not claim_fit_counts_the_term(_once(CACHE, "other + moe_host_scatter;", "other;"))
+    assert not claim_fit_counts_the_term(_once(CACHE, "other + scatter_shares;", "other;"))
+
+
+def test_mutant_fit_counting_one_context_fails():
+    assert not claim_fit_counts_the_term(
+        _once(CACHE, "moe_host_scatter * snapshot.contexts;", "moe_host_scatter;"))
+
+
+def test_mutant_zone_requirement_counting_one_context_fails():
+    assert not claim_zone_requirement_folds_in_the_term(
+        CACHE, _once(ZONE, "total += term * contexts;", "total += term;"))
 
 
 def test_mutant_no_claim_fails():

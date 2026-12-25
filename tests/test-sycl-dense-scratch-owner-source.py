@@ -265,7 +265,14 @@ SNAPSHOT_F16 = ("owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner
 READERS_PLAN_EACH_OWNER = ("zone_dequant_f16_planned_at_merged(snapshot.f16, snapshot.n_f16, snapshot.admission, "
                            "n_ubatch, &f16_weights, &f16_per_tok);")
 FIT_SEARCHES_EACH_OWNER = ("zone_dense_scratch_largest_ubatch(snapshot.q8_per_token, snapshot.f16, snapshot.n_f16, "
-                           "snapshot.admission, other, zone_bytes, n_ubatch)")
+                           "snapshot.admission, other, one_context, n_ubatch)")
+# Every context that draws the dense scratch draws all of it: a rung's bytes are one context's times the contexts, and
+# the fit's search for one context's n_ubatch gets one context's share of the room.
+ONE_CONTEXT_SIZED = ("if (!zone_dense_scratch_total_bytes(snapshot.q8_per_token, f16_weights, f16_per_tok, n_ubatch, "
+                     "&one) || one > SIZE_MAX / snapshot.contexts) { return false; }")
+EVERY_CONTEXT_COUNTED = "*out = one * snapshot.contexts;"
+ONE_CONTEXT_SHARE = ("const size_t one_context = other < zone_bytes ? other + (zone_bytes - other) / snapshot.contexts "
+                     ": zone_bytes;")
 
 # The dense f16 dequant pairs' terms, slot by slot (zone_dequant_f16_pairs).
 F16_PAIR_TERMS = tuple(f"DEQUANT_F16_PAIR_{i}_{half}" for i in range(4) for half in ("WEIGHT_BYTES",
@@ -275,7 +282,7 @@ F16_INPUT_TERMS = ("DEQUANT_F16_ALWAYS_WEIGHT_BYTES", "DEQUANT_F16_ALWAYS_SRC1_B
 
 DENSE_TERMS = ("MMQ_SRC1_BYTES_PER_TOKEN", "DEQUANT_F16_WEIGHT_BYTES", "DEQUANT_F16_SRC1_BYTES_PER_TOKEN",
                "DENSE_SCRATCH_N_UBATCH", "DENSE_SCRATCH_LOAD_N_UBATCH", "MMQ_SRC1_REJECTED",
-               "DEQUANT_F16_REJECTED") + F16_INPUT_TERMS
+               "DEQUANT_F16_REJECTED", "DENSE_SCRATCH_CONTEXTS") + F16_INPUT_TERMS
 
 # The published dense values: each one's only writer is planned_dense_scratch_publish_locked.
 DENSE_ATOMICS = ("g_planned_mmq_src1_scratch_bytes", "g_planned_dequant_f16_src0_bytes",
@@ -317,7 +324,7 @@ def claim_table_carries_the_dense_terms_all_or_nothing(table: str) -> bool:
             and "constexpr int planned_load_term_dequant_f16_pair_count = 4;" in t
             and all(a in t for a in pair_arrays)
             and "size_t values[planned_load_term_count] = {};" in t
-            and re.search(r"\bDEQUANT_F16_REJECTED, COUNT, \}", enum) is not None
+            and re.search(r"\bDENSE_SCRATCH_CONTEXTS, COUNT, \}", enum) is not None
             and "constexpr int planned_load_term_count = static_cast<int>(planned_load_term::COUNT);" in t
             and ordered(s, "for (int i = 0; i < n_values; ++i) { "
                            "if (!term_in_range(values[i].term)) { return false; } }",
@@ -483,9 +490,10 @@ def claim_readers_take_one_snapshot_under_the_leaf(cache: str) -> bool:
     """The plan-at-n_ubatch readers (the explicit micro-batch's room and the runtime fit) take the inputs (the Q8_1
     row merged over the accepted owners, each accepted owner's f16 inputs apart) and the table's admission for the
     device in one snapshot under the leaf mutex, so the inputs and the admission are of one table state, and size each
-    half at their n_ubatch from it, the f16 half planned owner by owner and then merged. The fit takes the snapshot,
-    and releases the leaf mutex, before it looks up the device's cache, for both the rung asked and the largest rung
-    that fits."""
+    half at their n_ubatch from it, the f16 half planned owner by owner and then merged, and count it once for each
+    context that draws it. The fit takes the snapshot, and releases the leaf mutex, before it looks up the device's
+    cache, for both the rung asked and the largest rung that fits, the latter searched in one context's share of the
+    room."""
     t = norm(cache)
     snap = body(t, SNAPSHOT_SIG)
     at_for = body(t, BYTES_AT_FOR_SIG)
@@ -498,20 +506,20 @@ def claim_readers_take_one_snapshot_under_the_leaf(cache: str) -> bool:
                         "const planned_load_term f16_flag = planned_load_term::DEQUANT_F16_REJECTED;", LOCK,
                         "snapshot.invalid = g_planned_dense_scratch_invalid[device_id][0].load(", *reads,
                         *SNAPSHOT_F16, "snapshot.admission = g_planned_load_terms.admission[device_id];",
+                        "snapshot.contexts = unified_cache_get_planned_dense_scratch_contexts(device_id);",
                         "return snapshot;")
             and "merged_accepted(device_id, planned_load_term::DEQUANT_F16" not in snap
             and "zone_dequant_f16_pairs_add(" not in snap
             and "g_planned_load_terms.moves" not in snap and not any(s in snap for s in CACHE_READS)
             and ordered(at_for, "if (snapshot.invalid) { return false; }", READERS_PLAN_EACH_OWNER,
-                        "return zone_dense_scratch_total_bytes(snapshot.q8_per_token, f16_weights, f16_per_tok, "
-                        "n_ubatch, out);")
+                        ONE_CONTEXT_SIZED, EVERY_CONTEXT_COUNTED)
             and "return planned_dense_scratch_bytes_at_for(planned_dense_scratch_snapshot_of(device_id), n_ubatch, "
                 "out);" in at
             and ordered(fit, "const planned_dense_scratch_snapshot snapshot = planned_dense_scratch_snapshot_of("
                              "device_id);",
                         "if (!planned_dense_scratch_bytes_at_for(snapshot, n_ubatch, &need)) {",
                         "unified_cache * cache = get_unified_cache_for_device(device_id);",
-                        FIT_SEARCHES_EACH_OWNER)
+                        ONE_CONTEXT_SHARE, FIT_SEARCHES_EACH_OWNER)
             and fit.count("planned_dense_scratch_snapshot_of(") == 1 and LOCK not in fit
             and fit.count("planned_dense_scratch_bytes_at_for(snapshot,")
             == fit.count("planned_dense_scratch_bytes_at_for(")
@@ -1397,6 +1405,23 @@ def test_mutant_f16_figures_planning_every_owner_as_live_fails():
 def test_mutant_replan_looking_up_the_cache_under_the_leaf_mutex_fails():
     assert not claim_replan_rederives_the_owners_own_inputs(
         _once(CACHE, LOCK, LOCK + " (void) get_unified_cache_for_device(device_id);", within=REPLAN_SIG))
+
+
+def test_mutant_snapshot_without_the_context_count_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "snapshot.contexts = unified_cache_get_planned_dense_scratch_contexts(device_id);", "",
+              within=SNAPSHOT_SIG))
+
+
+def test_mutant_readers_counting_one_context_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, EVERY_CONTEXT_COUNTED, "*out = one;", within=BYTES_AT_FOR_SIG))
+
+
+def test_mutant_fit_search_giving_one_context_the_whole_room_fails():
+    assert not claim_readers_take_one_snapshot_under_the_leaf(
+        _once(CACHE, "snapshot.admission, other, one_context, n_ubatch",
+              "snapshot.admission, other, zone_bytes, n_ubatch", within=FIT_SIG))
 
 
 def test_mutant_snapshot_dropping_the_f16_inputs_fails():

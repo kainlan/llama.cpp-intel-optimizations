@@ -3372,8 +3372,15 @@ bool     unified_cache_planned_dense_scratch_bytes_at(int device_id, uint32_t n_
 // term of the owners on the device. False, storing nothing, for a device out of range, an owner that is not a model
 // slot (buffer_owner_slot, no_model_slot), generation 0, or an owner older than the slot's current one
 // (planned_load_terms::set).
-bool             unified_cache_set_planned_compute_term(int device_id, lifecycle::SlotToken owner, size_t bytes);
-size_t           unified_cache_get_planned_compute_term_bytes(int device_id);
+// `contexts` is how many contexts the load measured the term over (the target, and an MTP head's draft when counted).
+// Each draws its own dense scratch, so the requirement, the hold and the rung readers hold one share of it for each.
+// The getter answers the largest over the owners on the device, 1 with none.
+bool     unified_cache_set_planned_compute_term(int                  device_id,
+                                                lifecycle::SlotToken owner,
+                                                size_t               bytes,
+                                                uint32_t             contexts = 1);
+size_t   unified_cache_get_planned_compute_term_bytes(int device_id);
+uint32_t unified_cache_get_planned_dense_scratch_contexts(int device_id);
 // The micro-batch the planned compute term was measured at on the device, for the hold-spill fit to credit the term
 // at that rung and below (placement_plan_compute_room), and to bound the credit of a rung without a record of its own
 // under a placed micro-batch (zone_hold_fit_inputs::compute_room_measured_n_ubatch). Each load records the micro-batch
