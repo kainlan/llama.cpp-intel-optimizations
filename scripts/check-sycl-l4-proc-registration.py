@@ -179,6 +179,8 @@ SCHED_RESERVE_SIG = r"\bbool\s+ggml_backend_sched_reserve\s*\(ggml_backend_sched
 SCHED_RESERVE_SIZE_SIG = r"\bvoid\s+ggml_backend_sched_reserve_size\s*\(ggml_backend_sched_t sched,"
 SCHED_ALLOC_SPLITS_SIG = r"\bstatic\s+bool\s+ggml_backend_sched_alloc_splits\s*\(ggml_backend_sched_t sched\)"
 SCHED_SYNC_SIG = r"\bvoid\s+ggml_backend_sched_synchronize\s*\(ggml_backend_sched_t sched\)"
+SCHED_FIT_GRAPH_SIG = r"\bstatic\s+void\s+ggml_backend_sched_fit_graph\s*\(ggml_backend_sched_t sched,"
+SCHED_SYNC_AT_SIG = r"\bstatic\s+void\s+ggml_backend_sync_at\s*\(ggml_backend_t backend,"
 GALLOC_ALLOC_GRAPH_SIG = r"\bbool\s+ggml_gallocr_alloc_graph\s*\(ggml_gallocr_t galloc, struct ggml_cgraph \* graph\)"
 CENTRY_SIG = r"\bvoid\s+ggml_backend_sycl_set_runtime_context\s*\("
 
@@ -566,6 +568,8 @@ def free_path_pins(source, freeb, fails):
     # that the injected device loss ahead of it, first in the same try block, did not throw. The injection is an empty
     # inline outside a GGML_SYCL_PRIVATE_TESTING build, so there the drain still always runs; a test build skips the
     # drain only after an injected loss, which stands for a loss whose drain would fail, and the catch keeps its error.
+    # After the drain, the gate probe's observer delivers its queue's asynchronous errors; a private testing build's
+    # catch also marks its capture and probe failed. Each is admitted as exactly those statements.
     sync = function_body(source, SYNC_SIG)
     pin(fails, sync,
         r"const queue_ptr stream = sycl_ctx->stream\(sycl_ctx->device, 0\);\s*"
@@ -576,8 +580,11 @@ def free_path_pins(source, freeb, fails):
         r"std::string drain_error;\s*"
         r'try \{\s*ggml_sycl_test_inject_device_lost\("sync"\);\s*'
         r"if \(use_deferred_decode_event\) \{\s*sycl_ctx->last_graph_event->wait_and_throw\(\);\s*\}\s*"
-        r"else \{\s*stream->wait_and_throw\(\);\s*\}\s*\}\s*"
-        r"catch \(const std::exception & e\) \{\s*drain_error = e\.what\(\);\s*\}\s*"
+        r"else \{\s*stream->wait_and_throw\(\);\s*\}\s*"
+        r"(?:if \(sycl_ctx->gate_probe\) \{\s*sycl_ctx->gate_probe->observer\.throw_asynchronous\(\);\s*\}\s*)?\}\s*"
+        r"catch \(const std::exception & e\) \{\s*"
+        r"(?:#if defined\(GGML_SYCL_PRIVATE_TESTING\)\s*if \(q4r::capture\.enabled\(\)\) \{\s*q4r::capture\.fail\(\);\s*"
+        r"\}\s*q4r::probe\.fail\(\);\s*#endif\s*)?drain_error = e\.what\(\);\s*\}\s*"
         r"catch \(\.\.\.\) \{\s*drain_error = \"unknown exception\";\s*\}\s*"
         r"(?:ggml_sycl_cpu_job_gates_clear\(gate_sleep\);\s*)?"
         r"if \(!drain_error\.empty\(\)\)",
@@ -600,22 +607,34 @@ def free_path_pins(source, freeb, fails):
         "L4 free path: the device's execution queue is no longer the TP queue or the unified cache's own queue")
     # the upstream premises the synchronize-before-free argument rests on.  They are vendored files: a rebase that
     # changes one is the event this catches.
+    # The scheduler drains through ggml_backend_sync_at, which only adds a trace around the synchronize.
+    pin(fails, function_body(source, SCHED_SYNC_AT_SIG),
+        r"^[^{]*\{\s*const bool trace = ggml_backend_trace_edges\(\);\s*"
+        r"const long long begin = trace \? ggml_backend_trace_ns\(\) : 0;\s*ggml_backend_synchronize\(backend\);",
+        "L4 free path: ggml_backend_sync_at no longer synchronizes the backend unconditionally")
     pin(fails, function_body(source, SCHED_SYNC_SIG),
-        r"GGML_ASSERT\(sched\);\s*for \(int i = 0; i < sched->n_backends; i\+\+\) \{\s*ggml_backend_synchronize\(sched->backends\[i\]\);\s*\}",
+        r"GGML_ASSERT\(sched\);\s*for \(int i = 0; i < sched->n_backends; i\+\+\) \{\s*"
+        r"ggml_backend_sync_at\(sched->backends\[i\], \"[a-z_]+\", sched\);\s*\}",
         "L4 free path: ggml_backend_sched_synchronize no longer synchronizes every backend of the scheduler")
+    # growing the scheduler's graph frees the context buffer that the previous graph's split inputs live in
+    pin(fails, function_body(source, SCHED_FIT_GRAPH_SIG),
+        r"if \(sched->hash_set\.size >= n\) \{\s*return;\s*\}\s*for \(int i = 0; i < sched->n_backends; i\+\+\) \{\s*"
+        r"ggml_backend_synchronize\(sched->backends\[i\]\);\s*\}\s*ggml_backend_sched_set_graph_size\(sched, 2\*n\);",
+        "L4 free path: ggml_backend_sched_fit_graph no longer synchronizes every backend before it grows the scheduler")
     pin(fails, function_body(source, SCHED_RESERVE_SIG),
-        r"GGML_ASSERT\(\(int\)sched->hash_set\.size >= measure_graph->n_nodes \+ measure_graph->n_leafs\);\s*"
-        r"ggml_backend_sched_synchronize\(sched\);\s*ggml_backend_sched_split_graph\(sched, measure_graph\);\s*"
-        r"if \(!ggml_gallocr_reserve_n\(sched->galloc,",
+        r"ggml_backend_sched_fit_graph\(sched, measure_graph\);\s*ggml_backend_sched_synchronize\(sched\);\s*"
+        r"ggml_backend_sched_split_graph\(sched, measure_graph\);\s*if \(!ggml_gallocr_reserve_n\(sched->galloc,",
         "L4 free path: ggml_backend_sched_reserve no longer synchronizes the scheduler before ggml_gallocr_reserve_n frees "
         "the old buffers")
     pin(fails, function_body(source, SCHED_RESERVE_SIZE_SIG),
-        r"ggml_backend_sched_reset\(sched\);\s*ggml_backend_sched_synchronize\(sched\);\s*"
+        r"ggml_backend_sched_synchronize\(sched\);\s*"
         r"ggml_backend_sched_split_graph\(sched, measure_graph\);\s*ggml_gallocr_reserve_n_size\(",
         "L4 free path: ggml_backend_sched_reserve_size no longer synchronizes the scheduler before it reserves")
     splits = function_body(source, SCHED_ALLOC_SPLITS_SIG)
     pin(fails, splits,
-        r"\}\s*for \(int i = 0; i < sched->n_backends; i\+\+\) \{\s*ggml_backend_synchronize\(sched->backends\[i\]\);\s*\}\s*"
+        r"\}\s*for \(int i = 0; i < sched->n_backends; i\+\+\) \{\s*"
+        r"ggml_backend_sync_at\(sched->backends\[i\], \"[a-z_]+\", sched\);\s*\}\s*"
+        r"(?:const size_t size_prev = shared \? ggml_backend_sched_get_buffers_size\(sched\) : 0;\s*)?"
         r"if \(!ggml_gallocr_reserve_n\(sched->galloc,",
         "L4 free path: the reallocation in ggml_backend_sched_alloc_splits no longer synchronizes every backend before "
         "ggml_gallocr_reserve_n")
@@ -650,9 +669,20 @@ def free_path_pins(source, freeb, fails):
     over_all = len(re.findall(
         r"state\.sched\.reset\(ggml_backend_sched_new\(backend_ptrs\.data\(\), backend_buft\.data\(\), backend_ptrs\.size\(\),\s*params\.max_nodes,",
         sched_new_body or ""))
-    if built != 1 or built != over_all:
+    children = len(re.findall(r"ggml_backend_sched_new_child\(", sched_new_body or ""))
+    children_over_all = len(re.findall(
+        r"state\.sched\.reset\(ggml_backend_sched_new_child\(parent->sched\.get\(\), backend_ptrs\.data\(\), "
+        r"backend_buft\.data\(\),\s*backend_ptrs\.size\(\), params\.max_nodes,", sched_new_body or ""))
+    if built != 1 or built != over_all or children != children_over_all:
         fails.append("L4 free path: a scheduler sched_reserve_impl builds is no longer built over every backend of the "
                      "context (backend_ptrs)")
+    # A child scheduler reallocates its parent's compute buffers, and a SYCL synchronize may wait only its own
+    # context's deferred decode event: a SYCL context must never be given a parent.
+    if children and not re.search(
+            r"const bool reusable = !state\.measure && !llama_context_has_sycl_backend\(backends\);[^}]*\}\s*"
+            r"llama_context \* parent = reusable && !state\.sched \? sched_shared_parent\(\) : nullptr;",
+            sched_new_body or ""):
+        fails.append("L4 free path: a SYCL context's scheduler may share another context's compute buffers")
     for sig, what in ((SET_ASYNC_SIG, "set_tensor_async"), (GET_ASYNC_SIG, "get_tensor_async")):
         body = function_body(source, sig)
         pin(fails, body, r"GGML_ASSERT\(\(buf->buft == ggml_backend_sycl_buffer_type\(sycl_ctx->device\) \|\|\s*"
@@ -878,7 +908,7 @@ def check(header_raw, source):
             opened = len(re.findall(r"^\s*#\s*if", before, re.M)) - len(re.findall(r"^\s*#\s*endif", before, re.M))
             if opened != 0:
                 fails.append("L4 proc: the arm of %s sits under a build switch" % name)
-        if not re.search(r"\n[A-Za-z_ *]*\b" + re.escape(name) + r"\s*\([^;{]*\)\s*\{", source):
+        if not re.search(r"\n[A-Za-z0-9_ *]*\b" + re.escape(name) + r"\s*\([^;{]*\)\s*\{", source):
             fails.append("L4 proc: %s is declared in the header and defined nowhere in %s" % (name, SOURCE))
 
     # one writer
@@ -1459,6 +1489,11 @@ def mutations(header_raw, source):
          "stream->wait_and_throw();", "(void) 0;"),
         ("the backend synchronize skips the stream's wait under a ternary", SYNC_DRAIN_MSG, SYNC_SIG,
          "stream->wait_and_throw();", "false ? (void) 0 : stream->wait_and_throw();"),
+        ("the backend synchronize's observer throw moves ahead of the wait", SYNC_DRAIN_MSG, SYNC_SIG,
+         re.compile(r"(\n +if \(use_deferred_decode_event\) \{[^}]*\} else \{[^}]*\})(\n +if \(sycl_ctx->gate_probe\) \{[^}]*\})"), r"\2\1"),
+        ("the backend synchronize waits only without a gate probe", SYNC_DRAIN_MSG, SYNC_SIG,
+         "            if (use_deferred_decode_event) {",
+         "            if (sycl_ctx->gate_probe) {\n                sycl_ctx->gate_probe->observer.throw_asynchronous();\n            } else if (use_deferred_decode_event) {"),
         ("the backend synchronize skips the CPU-expert flush", SYNC_DRAIN_MSG, SYNC_SIG,
          "            ggml_sycl_cpu_tg_flush_pending();\n", ""),
         ("the backend synchronize's CPU-expert flush under if (false)", SYNC_DRAIN_MSG, SYNC_SIG,
@@ -1530,7 +1565,22 @@ def mutations(header_raw, source):
          "        return tp_queue;\n", "        return nullptr;\n"),
         # ---- the upstream premises: scheduler and allocator synchronize before they free
         ("the scheduler is built over one backend fewer", "no longer built over every backend of the context", SCHED_NEW_SIG,
-         re.compile(r"backend_ptrs\.size\(\),\s*params\.max_nodes,"), "backend_ptrs.size() - 1, params.max_nodes,"),
+         re.compile(r"(ggml_backend_sched_new\(backend_ptrs\.data\(\), backend_buft\.data\(\), )backend_ptrs\.size\(\),"),
+         r"\1backend_ptrs.size() - 1,"),
+        ("the child scheduler is built over one backend fewer", "no longer built over every backend of the context", SCHED_NEW_SIG,
+         re.compile(r"(parent->sched\.get\(\), backend_ptrs\.data\(\), backend_buft\.data\(\),\s*)backend_ptrs\.size\(\),"),
+         r"\1backend_ptrs.size() - 1,"),
+        ("a SYCL context may take a parent scheduler", "may share another context's compute buffers", SCHED_NEW_SIG,
+         "const bool reusable = !state.measure && !llama_context_has_sycl_backend(backends);",
+         "const bool reusable = !state.measure;"),
+        ("ggml_backend_sync_at does not synchronize", "no longer synchronizes the backend unconditionally", SCHED_SYNC_AT_SIG,
+         "    ggml_backend_synchronize(backend);\n", ""),
+        ("ggml_backend_sync_at synchronizes only under the trace", "no longer synchronizes the backend unconditionally", SCHED_SYNC_AT_SIG,
+         "    ggml_backend_synchronize(backend);\n", "    if (trace) ggml_backend_synchronize(backend);\n"),
+        ("ggml_backend_sched_fit_graph does not synchronize", "no longer synchronizes every backend before it grows", SCHED_FIT_GRAPH_SIG,
+         "        ggml_backend_synchronize(sched->backends[i]);\n", ""),
+        ("ggml_backend_sched_fit_graph synchronizes only the first backend", "no longer synchronizes every backend before it grows", SCHED_FIT_GRAPH_SIG,
+         "for (int i = 0; i < sched->n_backends; i++) {", "for (int i = 0; i < 1; i++) {"),
         ("ggml_backend_sched_reserve does not synchronize", "ggml_backend_sched_reserve no longer synchronizes", SCHED_RESERVE_SIG,
          "    ggml_backend_sched_synchronize(sched);\n", ""),
         ("ggml_backend_sched_reserve synchronizes under if (false)", "ggml_backend_sched_reserve no longer synchronizes", SCHED_RESERVE_SIG,
@@ -1538,15 +1588,15 @@ def mutations(header_raw, source):
         ("ggml_backend_sched_reserve_size does not synchronize", "ggml_backend_sched_reserve_size no longer synchronizes", SCHED_RESERVE_SIZE_SIG,
          "    ggml_backend_sched_synchronize(sched);\n", ""),
         ("the realloc in alloc_splits does not synchronize", "the reallocation in ggml_backend_sched_alloc_splits no longer synchronizes", SCHED_ALLOC_SPLITS_SIG,
-         "            ggml_backend_synchronize(sched->backends[i]);\n", ""),
+         "            ggml_backend_sync_at(sched->backends[i], \"realloc\", sched);\n", ""),
         ("the realloc in alloc_splits synchronizes only the first backend", "the reallocation in ggml_backend_sched_alloc_splits no longer synchronizes", SCHED_ALLOC_SPLITS_SIG,
-         "for (int i = 0; i < sched->n_backends; i++) {\n            ggml_backend_synchronize",
-         "for (int i = 0; i < 1; i++) {\n            ggml_backend_synchronize"),
+         "for (int i = 0; i < sched->n_backends; i++) {\n            ggml_backend_sync_at",
+         "for (int i = 0; i < 1; i++) {\n            ggml_backend_sync_at"),
         ("alloc_splits reserves a second time", "reserves in more than one place", SCHED_ALLOC_SPLITS_SIG,
          "        if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {\n            GGML_LOG_ERROR(\"%s: failed to allocate graph\\n\", __func__);",
          "        (void) ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids);\n        if (!ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {\n            GGML_LOG_ERROR(\"%s: failed to allocate graph\\n\", __func__);"),
         ("ggml_backend_sched_synchronize skips a backend", "no longer synchronizes every backend", SCHED_SYNC_SIG,
-         "        ggml_backend_synchronize(sched->backends[i]);\n", ""),
+         "        ggml_backend_sync_at(sched->backends[i], \"sched\", sched);\n", ""),
         ("ggml_backend_sched_synchronize stops at the first backend", "no longer synchronizes every backend", SCHED_SYNC_SIG,
          "for (int i = 0; i < sched->n_backends; i++) {", "for (int i = 0; i < 1; i++) {"),
         ("the allocator reallocates multi-buffer graphs automatically", "no longer single-buffer only", GALLOC_ALLOC_GRAPH_SIG,
@@ -1874,6 +1924,8 @@ def mutations(header_raw, source):
     pairs.append(("the llama table resolves the probe by a string literal", "does not resolve the probe through the reg by its macro",
                   "llama_context_sycl_proc_addr(dev, GGML_SYCL_PROC_PROBE_RESIDENCY)",
                   "llama_context_sycl_proc_addr(dev, \"ggml_backend_sycl_probe_residency\")"))
+    pairs.append(("a proc the header names loses its definition", "is declared in the header and defined nowhere",
+                  "ggml_backend_sycl_probe_residency(ggml_backend_t ", "h_probe_residency_gone(ggml_backend_t "))
     pairs.append(("the door calls the proc twice", "the proc pointer is called 2 times",
                   "    const ggml_sycl_residency_probe_status r = procs.probe_residency(",
                   "    (void) procs.probe_residency(nullptr, ggml_sycl_model_token{}, 0, 0, 0, false, false, false, nullptr, nullptr);\n"
