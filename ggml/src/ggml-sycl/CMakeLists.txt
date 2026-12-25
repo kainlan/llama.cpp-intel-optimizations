@@ -5088,13 +5088,18 @@ set_tests_properties(test-sycl-two-model-placement PROPERTIES
 )
 # The same binary's --arena cases: the room a second load plans in (llama.cpp-3f0i), on a real unified_cache on the
 # OpenCL CPU device.
-add_test(NAME test-sycl-two-model-placement-arena COMMAND test-sycl-two-model-placement --arena)
-set_tests_properties(test-sycl-two-model-placement-arena PROPERTIES
-    LABELS "sycl;tensor-placement;cross-model;hostonly;tdd"
-    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
-    TIMEOUT 120
-    SKIP_RETURN_CODE 77
-)
+# And its --zones-* cases: the zones a target builds for the draft model loaded after it (llama.cpp-5ozz), each on its
+# own arena on the OpenCL CPU device.
+foreach(two_model_case arena zones-q4 zones-row)
+    add_test(NAME test-sycl-two-model-placement-${two_model_case}
+        COMMAND test-sycl-two-model-placement --${two_model_case})
+    set_tests_properties(test-sycl-two-model-placement-${two_model_case} PROPERTIES
+        LABELS "sycl;tensor-placement;cross-model;hostonly;tdd"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+    )
+endforeach()
 endif()
 
 # Test: the chunk-cap core, the plan_caps copy and the plan scopes (llama.cpp-zhcn;

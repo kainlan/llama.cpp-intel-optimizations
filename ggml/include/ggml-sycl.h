@@ -78,11 +78,22 @@ GGML_BACKEND_API void ggml_backend_sycl_shutdown(void);
 // replaces any earlier announcement, and n_devs == 0 takes it back. Also reachable through
 // ggml_backend_reg_get_proc_address. The room is kept on the devices named, so with two cards a caller that measures
 // the draft by a no-alloc load can name a card the draft does not load on (llama.cpp-1gu7).
+//
+// llama.cpp-5ozz: the target's zones cannot be rebuilt once it is live, so they are also sized for what the draft's
+// own load will ask of them (the oneDNN pair and Graph floor, the dense scratch in RUNTIME). Those come from the
+// draft's inventory: a caller opens a draft measure, measures the draft by a no-alloc load (libllama reports its
+// inventory with ggml_backend_sycl_record_draft_measure while one is open), and announces. The announcement applies
+// what was recorded to each device it gives bytes, and taking it back (or a new open) forgets it. A measure that
+// records nothing leaves the zones sized for the target alone.
 GGML_BACKEND_API void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
                                                              const size_t *             bytes,
                                                              size_t                     n_devs,
                                                              size_t                     n_kv_layers,
                                                              size_t                     n_weights);
+GGML_BACKEND_API void ggml_backend_sycl_open_draft_measure(void);
+GGML_BACKEND_API bool ggml_backend_sycl_draft_measure_open(void);
+GGML_BACKEND_API void ggml_backend_sycl_record_draft_measure(const struct ggml_sycl_tensor_inventory *   inventory,
+                                                             const struct ggml_sycl_placement_envelope * envelope);
 
 // KV buffer type for a backend device (falls back to default buffer type if not SYCL)
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_buffer_type_from_dev(ggml_backend_dev_t device);
@@ -301,6 +312,12 @@ struct ggml_sycl_tensor_info {
     // the byte has always implied. Kept in the 4 bytes of padding after `type` so the array stride libllama and
     // libggml-sycl both index by does not move; rebuild both together all the same.
     bool           get_rows_only;
+    // llama.cpp-5ozz: how many weights of this type and shape the whole model holds. The planner sizes its zones
+    // from per-layer families, counted by shape, and the late inventory carries the GPU's tensors alone: blocks on
+    // the CPU would otherwise shrink a family under the threshold and turn its weights into standing RUNTIME
+    // copies. 0 (a producer that never writes it) leaves the planner counting the inventory. It takes the other two
+    // bytes of the same padding, so the stride stays.
+    uint16_t       model_shape_count;
     int64_t        ne[GGML_MAX_DIMS];
 };
 

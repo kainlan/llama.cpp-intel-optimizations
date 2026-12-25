@@ -14,6 +14,8 @@
 // Usage:
 //   ./build/bin/test-sycl-two-model-placement
 //   ONEAPI_DEVICE_SELECTOR=opencl:cpu ./build/bin/test-sycl-two-model-placement --arena
+//   ONEAPI_DEVICE_SELECTOR=opencl:cpu ./build/bin/test-sycl-two-model-placement --zones-q4
+//   ONEAPI_DEVICE_SELECTOR=opencl:cpu ./build/bin/test-sycl-two-model-placement --zones-row
 
 #include "common.hpp"
 #include "ggml-backend-impl.h"
@@ -1229,6 +1231,172 @@ void test_draft_room_host_budget(mock_arena & m) {
     }
 }
 
+// --zones-q4, --zones-row: the zones a target builds and the draft model loaded after it then finds (llama.cpp-5ozz),
+// on a real unified_cache on the OpenCL CPU device, with the planned terms published as the two loads publish them.
+constexpr size_t MIB          = 1024 * 1024;
+constexpr size_t ZONES_BUDGET = 2048 * MIB;
+
+// The Q4 Glimmer pair on the B70 (llama.cpp-lgwc, c104/pr35740.log): dense Q8_1 rows, f16 copies and compute buffers.
+constexpr size_t F16_WEIGHT = 265814016;  // a 19968 x 6656 weight as f16, both models' widest
+constexpr size_t COMPUTE    = 4076 * MIB / 10;
+
+struct dense_terms {
+    size_t q8_per_token;
+    size_t f16_bytes;
+    size_t f16_per_token;
+};
+
+constexpr dense_terms TARGET_DENSE = { 22464, F16_WEIGHT, 39936 };
+constexpr dense_terms DRAFT_DENSE  = { 37440, 32 * MIB / 10, 13312 };
+
+const lifecycle::SlotToken TARGET_OWNER = { 0, 1 };
+const lifecycle::SlotToken DRAFT_OWNER  = { 1, 1 };
+
+void publish_dense(lifecycle::SlotToken owner, const dense_terms & t, uint32_t n_ubatch) {
+    zone_dequant_f16_inputs f16;
+    f16.weight_bytes         = t.f16_bytes;
+    f16.src1_bytes_per_token = t.f16_per_token;
+    CHECK(unified_cache_set_planned_mmq_src1_scratch(DEVICE, owner, t.q8_per_token, n_ubatch), "the Q8_1 row plans");
+    CHECK(unified_cache_set_planned_dequant_f16_scratch(DEVICE, owner, f16, n_ubatch), "the f16 copies plan");
+}
+
+zone_onednn_pp_pair onednn_pair(size_t activation_row, uint32_t n_ubatch) {
+    zone_onednn_pp_pair pair;
+    pair.weights_bytes        = F16_WEIGHT;
+    pair.activations_bytes    = activation_row * n_ubatch;
+    pair.src1_bytes_per_token = activation_row;
+    pair.n_ubatch             = n_ubatch;
+    pair.sized                = true;
+    return pair;
+}
+
+const onednn_graph_scratch_planned_shape GRAPH = { 32, 32, 2048, 512, 2048 };
+
+void publish_onednn(const zone_onednn_pp_pair & pair) {
+    unified_cache_set_planned_onednn_scratchpad_pair(DEVICE, pair.weights_bytes, pair.activations_bytes);
+    unified_cache_set_planned_onednn_graph_scratch_shape(DEVICE, GRAPH.n_head_ctx_max, GRAPH.n_head_swa_max,
+                                                         GRAPH.n_swa, GRAPH.n_ubatch, GRAPH.n_ctx);
+}
+
+struct zone_sizes {
+    size_t onednn;
+    size_t runtime;
+};
+
+zone_sizes sizes_of(const unified_cache & cache) {
+    return { cache.zone_capacity(vram_zone_id::ONEDNN), cache.zone_capacity(vram_zone_id::RUNTIME) };
+}
+
+// The target's load: its own terms, and the announced draft's. Returns the cache, its zones built.
+unified_cache * load_target(sycl::queue &               q,
+                            const dense_terms &         target,
+                            size_t                      compute,
+                            const zone_onednn_pp_pair & pair,
+                            const zone_onednn_pp_pair & draft_pair) {
+    set_mock_environment();
+    set_unified_cache_budget(ZONES_BUDGET);
+    unified_cache * cache = unified_cache_register_for_queue(DEVICE, q);
+    if (cache == nullptr || !cache->arena_active()) {
+        return nullptr;
+    }
+    publish_onednn(pair);
+    publish_dense(TARGET_OWNER, target, 512);
+    CHECK(unified_cache_set_planned_compute_term(DEVICE, TARGET_OWNER, compute), "the compute term plans");
+    publish_dense(unified_cache_draft_terms_owner(), DRAFT_DENSE, 512);
+    unified_cache_announce_draft_onednn(DEVICE, draft_pair, GRAPH);
+    CHECK(unified_cache_ensure_planned_arena_zones(DEVICE), "the target's zones build");
+    // the announcement holds until the target's first context is open, so the draft's own load does not see it
+    unified_cache_clear_draft_announcement();
+    return cache;
+}
+
+// Bytes of the shared zone in use, so no zone can be rebuilt: what the live target's weights and KV are.
+alloc_owner hold_arena() {
+    allocation_result got = unified_cache_zone_allocate_owner(DEVICE, vram_zone_id::WEIGHT, 64 * MIB, GRAIN);
+    CHECK(bool(got), "the arena holds a live model's bytes");
+    return std::move(got.owner);
+}
+
+// The Q4 target at -c 2048: its zones are built at n_ubatch 512 with the announced draft's terms in them (ONEDNN 465.0
+// MiB, RUNTIME 698.9 MiB). Its context opens at 2048, and the draft's load then asks for a RUNTIME zone of 812.3 MiB,
+// its compute term among it, that the built zone does not hold.
+void test_zones_of_the_q4_pair(sycl::queue & q) {
+    const zone_onednn_pp_pair target_pair = onednn_pair(0, 512);
+    const zone_onednn_pp_pair draft_pair  = onednn_pair(39936, 512);
+    unified_cache *           cache       = load_target(q, TARGET_DENSE, COMPUTE, target_pair, draft_pair);
+    CHECK(cache != nullptr, "the mock cache has an arena");
+    if (cache == nullptr) {
+        return;
+    }
+    const zone_sizes built = sizes_of(*cache);
+
+    // The announcement: what the draft's load asks at the micro-batch the zones were built for is already in them.
+    // Without it the draft still loads, on less Graph room than it plans, so the load below does not show this.
+    publish_onednn(draft_pair);
+    publish_dense(DRAFT_OWNER, DRAFT_DENSE, 512);
+    size_t need = 0;
+    CHECK(unified_cache_get_planned_onednn_scratchpad_bytes(DEVICE) <= built.onednn,
+          "the target's ONEDNN zone holds the draft's pair beside the oneDNN Graph floor");
+    CHECK(unified_cache_get_planned_runtime_zone_requirement(DEVICE, &need) && need <= built.runtime,
+          "the target's RUNTIME zone holds the draft's Q8_1 row");
+
+    publish_dense(TARGET_OWNER, TARGET_DENSE, 2048);  // the target's context re-plans at its micro-batch
+    alloc_owner live = hold_arena();
+
+    publish_onednn(draft_pair);
+    publish_dense(DRAFT_OWNER, DRAFT_DENSE, 512);
+    CHECK(unified_cache_set_planned_compute_term(DEVICE, DRAFT_OWNER, 40 * MIB), "the draft's compute term plans");
+    CHECK(unified_cache_ensure_planned_arena_zones(DEVICE), "the draft loads beside the live target");
+    const zone_sizes after = sizes_of(*cache);
+    CHECK(after.onednn == built.onednn && after.runtime == built.runtime, "no zone moved under the live target");
+    CHECK(unified_cache_get_planned_runtime_zone_requirement(DEVICE, &need) && need > after.runtime,
+          "the case does ask for more RUNTIME than the zone holds");
+
+    // Only the compute term gives way: a draft whose dense scratch alone does not fit is still refused.
+    publish_dense(DRAFT_OWNER, { 600000, DRAFT_DENSE.f16_bytes, DRAFT_DENSE.f16_per_token }, 512);
+    CHECK(!unified_cache_ensure_planned_arena_zones(DEVICE), "a zone short of the dense scratch still refuses");
+    unified_cache_drop_planned_load_terms(DRAFT_OWNER);
+    unified_cache_drop_planned_load_terms(TARGET_OWNER);
+}
+
+// A RUNTIME zone sized exactly, with no compute term to give way, and a draft whose Q8_1 row is wider than the
+// target's: the room for it has to be in the zone the target builds.
+void test_zones_hold_the_drafts_wider_row(sycl::queue & q) {
+    const dense_terms         target = { TARGET_DENSE.q8_per_token, 800 * MIB, TARGET_DENSE.f16_per_token };
+    const zone_onednn_pp_pair pair   = onednn_pair(0, 512);
+    unified_cache *           cache  = load_target(q, target, 0, pair, pair);
+    CHECK(cache != nullptr, "the mock cache has an arena");
+    if (cache == nullptr) {
+        return;
+    }
+    const zone_sizes built = sizes_of(*cache);
+
+    alloc_owner live = hold_arena();
+    publish_dense(DRAFT_OWNER, DRAFT_DENSE, 512);
+    CHECK(unified_cache_ensure_planned_arena_zones(DEVICE), "the draft loads into the zone the target built");
+    size_t need = 0;
+    CHECK(unified_cache_get_planned_runtime_zone_requirement(DEVICE, &need) && need <= built.runtime &&
+              need > built.runtime - 256,
+          "and it needs all of that zone");
+    unified_cache_drop_planned_load_terms(DRAFT_OWNER);
+    unified_cache_drop_planned_load_terms(TARGET_OWNER);
+}
+
+int run_zone_cases(void (*cases)(sycl::queue &)) {
+    sycl::queue q(sycl::cpu_selector_v, sycl::property::queue::in_order{});
+    if (q.get_device().get_info<sycl::info::device::max_mem_alloc_size>() / 100 * 95 < ZONES_BUDGET) {
+        std::fprintf(stderr, "VOID: the device cannot hold the mock arena in one chunk\n");
+        return LLAMA_TEST_EXIT_SKIP;
+    }
+    cases(q);
+    if (g_failures != 0) {
+        std::fprintf(stderr, "test-sycl-two-model-placement: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test-sycl-two-model-placement zones: all ok\n");
+    return 0;
+}
+
 int run_arena_cases() {
     set_mock_environment();
     mock_arena m;
@@ -1271,6 +1439,12 @@ int run_arena_cases() {
 int main(int argc, char ** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--arena") == 0) {
         return run_arena_cases();
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--zones-q4") == 0) {
+        return run_zone_cases(test_zones_of_the_q4_pair);
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--zones-row") == 0) {
+        return run_zone_cases(test_zones_hold_the_drafts_wider_row);
     }
     setenv("GGML_SYCL_STRICT_LEASES", "0", 1);
     test_small_draft_loaded_after_the_target();

@@ -450,6 +450,26 @@ The rule is `placement_plan_keep_draft_room()`, in one place for the single- and
 
 With no announcement every figure is the one a lone model gets.
 
+### The zones are built for the draft too (llama.cpp-5ozz)
+
+A zone is rebuilt only while nothing points into the arena, so the draft's load gets the zones the target left. The
+announcement therefore also carries what that load will ask of them. While the draft is measured
+(`ggml_backend_sycl_open_draft_measure`), the no-alloc load reports its tensor inventory to the backend
+(`ggml_backend_sycl_record_draft_measure`), which derives the draft's dense scratch inputs, its oneDNN scratchpad pair
+and its Graph-scratch shape. The dense inputs are stored in the planned-term table under an owner of their own
+(`unified_cache_draft_terms_owner`, one slot beyond the model slots) and the pair and shape beside the announced bytes.
+All of it goes with the announcement, so the draft's own load reads only its own figures.
+
+- ONEDNN holds the larger of the two whole pairs and the larger Graph floor (`zone_onednn_plan_keep`).
+- RUNTIME takes each dense input's maximum over the models, so the widest Q8_1 row of either is paired with the largest
+  micro-batch of either. That asks more than any graph does, never less.
+- The micro-batch can still rise after the zones are built: the automatic `-ub` of the target's context is picked
+  against them. The compute term then decides nothing. It is the one RUNTIME term with a second place (the arena's KV
+  zone, `alloc_constraints::spill_to_kv_zone_before_raw`), and the context-time fit already leaves it out, so a zone
+  that cannot be rebuilt is kept when it holds everything else (`zone_arena_kept_runtime_need`), with a WARN. Dense
+  scratch that does not fit still refuses the load.
+- The draft's compute buffers are not announced. They follow the same rule: RUNTIME, else the KV zone.
+
 ## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
 
 The division of labour between the planner and the dispatcher is fixed, and it
@@ -3588,6 +3608,12 @@ in `zone-sizing.hpp`; read it there rather than restating it here.
 | `onednn_pp_src1_bytes_per_token` | widest f16 src1 row (bytes/token) of the eligible weights the PP scratch takes |
 | `cpu_quant_eligible` | largest tensor the CPU quantization slots can hold |
 | `dma_streamed` | largest tensor the host→device weight stream carries |
+
+A shape's count is taken over the whole model (`ggml_sycl_tensor_info::model_shape_count`,
+`zone_tensor_desc::model_group_cardinality`), not over the tensors in hand. A late inventory holds only what stayed on
+the device, and a draft with two of its five blocks on the CPU had three `ffn_down` weights left: under the per-layer
+threshold, so their f16 copy was planned as a standing RUNTIME buffer of 273.0 MiB and the draft was refused
+(llama.cpp-5ozz).
 
 `onednn_pp_src1_bytes_per_token` counts only the rows the inventory adapter marks:
 a quantized weight that is not an expert stack, of a type the oneDNN PP scratch is

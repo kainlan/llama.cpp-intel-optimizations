@@ -3736,12 +3736,12 @@ static void planned_dense_scratch_admission_settle(int                          
         size_t               after  = 0;
     };
 
-    raised_owner raised[lifecycle::model_slot_count];
+    raised_owner raised[planned_load_terms::slot_count];
     size_t       n_raised = 0;
     {
         std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
         const planned_load_terms &  owners                              = g_planned_load_terms.owners;
-        size_t                      before[lifecycle::model_slot_count] = {};
+        size_t                      before[planned_load_terms::slot_count] = {};
         owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {
             before[owner.slot] = planned_dequant_f16_owner_bytes_locked(device_id, owner);
         });
@@ -3872,7 +3872,7 @@ bool unified_cache_planned_dense_scratch_owner_rejected(int                  dev
 struct planned_dense_scratch_snapshot {
     bool                     invalid      = false;
     size_t                   q8_per_token = 0;
-    zone_dequant_f16_inputs  f16[lifecycle::model_slot_count];
+    zone_dequant_f16_inputs  f16[planned_load_terms::slot_count];
     size_t                   n_f16 = 0;
     zone_onednn_pp_admission admission;
 };
@@ -3891,11 +3891,11 @@ static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of(int devi
     snapshot.q8_per_token = owners.merged_accepted(device_id, planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN, q8_flag);
     // Each accepted owner's f16 inputs apart. A slot's maximum over the owners would pair one model's weight with
     // another model's row, and so would adding one model's pairs to another's on a device with more row widths than
-    // one model's slots. There is at most one owner per model slot.
+    // one model's slots. There is at most one owner per slot of the table: the model slots and the announced draft's.
     owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {
         size_t                  rejected = 0;
         zone_dequant_f16_inputs inputs;
-        if (snapshot.n_f16 < lifecycle::model_slot_count && owners.get(device_id, owner, f16_flag, &rejected) &&
+        if (snapshot.n_f16 < planned_load_terms::slot_count && owners.get(device_id, owner, f16_flag, &rejected) &&
             rejected == 0 && planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {
             snapshot.f16[snapshot.n_f16++] = inputs;
         }
@@ -5329,12 +5329,16 @@ size_t unified_cache_get_planned_onednn_scratchpad_bytes_stored(int device_id) {
     return g_planned_onednn_scratchpad_bytes[device_id].load(std::memory_order_acquire);
 }
 
+// The announced draft's own pair and floor, defined with the announcement.
+static zone_onednn_plan draft_onednn_plan(int device_id, size_t direct_cap);
+
 // The pair's own planned requirement and the Graph SDPA floor that shares its zone, read ONCE so the two describe
 // the same plan: the planner may overwrite the stored figure between two separate reads. `direct_cap` is the DIRECT
 // Graph-scratch cap of the cache whose zone the floor sizes, and it is a parameter because this function must not look
 // a cache up: cache creation calls it (the constructor sizes its zones) with the cache registry, g_cache_rw_mutex,
 // locked exclusively, and every by-device lookup takes that lock shared. A cache sizing its own zones passes its own
-// cap; the by-device getter below looks the cache up itself.
+// cap; the by-device getter below looks the cache up itself. An announced draft's pair and floor are merged in
+// (llama.cpp-5ozz), so the zone holds them before the draft is loaded.
 static zone_onednn_plan onednn_planned_pair_and_floor(int device_id, size_t direct_cap) {
     zone_onednn_plan plan;
     if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
@@ -5353,7 +5357,7 @@ static zone_onednn_plan onednn_planned_pair_and_floor(int device_id, size_t dire
 #else
     GGML_UNUSED(direct_cap);
 #endif
-    return plan;
+    return zone_onednn_plan_keep(plan, draft_onednn_plan(device_id, direct_cap));
 }
 
 size_t unified_cache_get_planned_onednn_scratchpad_bytes(int device_id) {
@@ -9093,6 +9097,29 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
             onednn_zone                  = sizes.onednn;
             runtime_zone                 = sizes.runtime;
             giving_back                  = true;
+        }
+        // llama.cpp-5ozz: an arena something live holds is not refused for the compute term alone, which the compute
+        // buffer's KV-zone fallback covers (zone_arena_kept_runtime_need). A draft model meets this beside a target
+        // whose context raised the micro-batch after the zones were built. Not where the ring alone holds the arena
+        // and the caller can release it: that rebuild sizes the zone whole.
+        const bool ring_can_go = options.ring_release_first && zone_arena_only_ring_holds(true, holders);
+        if (!zone_arena_rebuild_allowed(holders) && !ring_can_go) {
+            const size_t compute = unified_cache_get_planned_compute_term_bytes(dev_id);
+            const size_t kept =
+                zone_arena_kept_runtime_need(arena_zones.runtime, runtime_zone, planned_runtime_scratch, compute);
+            if (kept != runtime_zone) {
+                GGML_LOG_WARN(
+                    "[VRAM-ARENA] device %d keeps its RUNTIME zone of %.1f MB where the plan asks %.1f MB: live "
+                    "allocations block the rebuild, and what is short is room for the compute buffer (%.1f MB "
+                    "planned), which the arena's KV zone takes when RUNTIME does not\n",
+                    dev_id, kept / (1024.0 * 1024.0), runtime_zone / (1024.0 * 1024.0), compute / (1024.0 * 1024.0));
+                runtime_zone = kept;
+                if (arena_zones.scratch >= scratch_zone && arena_zones.onednn >= onednn_zone) {
+                    keep_arena_as_built();
+                    onednn_zone_plan_keep_and_store(live_plan);
+                    return true;
+                }
+            }
         }
         // A rebuild that something live blocks keeps a SCRATCH zone that holds the default, although it is short of the
         // non-FA estimate or of the MoE batched MMVQ bound (zone_scratch_kept_bytes), so the zones are asked for no
@@ -30757,9 +30784,16 @@ namespace {
 // The announced draft model (unified_cache_announce_draft_model), and the lines each device's plans logged about it,
 // so the plans of one load that keep the same room say it once.
 struct draft_announcement {
+    struct onednn_needs {
+        zone_onednn_pp_pair                pair;
+        onednn_graph_scratch_planned_shape graph;
+    };
+
     std::mutex                           mutex;
     std::map<int, size_t>                bytes;
     std::map<int, std::set<std::string>> logged;
+    std::map<int, onednn_needs>          onednn;
+    uint64_t                             terms_generation = 1;  // of unified_cache_draft_terms_owner()
 };
 
 draft_announcement & the_draft_announcement() {
@@ -30776,10 +30810,58 @@ void unified_cache_announce_draft_model(int device_id, size_t bytes) {
 }
 
 void unified_cache_clear_draft_announcement() {
+    const lifecycle::SlotToken owner = unified_cache_draft_terms_owner();
+    // The terms first, with the announcement's lock free: the table has its own.
+    (void) unified_cache_drop_planned_load_terms(owner);
     draft_announcement &        announcement = the_draft_announcement();
     std::lock_guard<std::mutex> lock(announcement.mutex);
     announcement.bytes.clear();
     announcement.logged.clear();
+    announcement.onednn.clear();
+    ++announcement.terms_generation;
+}
+
+lifecycle::SlotToken unified_cache_draft_terms_owner() {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    return lifecycle::SlotToken{ planned_load_terms::announced_slot, announcement.terms_generation };
+}
+
+void unified_cache_announce_draft_onednn(int                                        device_id,
+                                         const zone_onednn_pp_pair &                pair,
+                                         const onednn_graph_scratch_planned_shape & graph) {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    announcement.onednn[device_id] = { pair, graph };
+}
+
+// The pair and Graph floor the announced draft asks of `device_id`'s ONEDNN zone, a zero plan with none. `direct_cap`
+// as for onednn_planned_pair_and_floor.
+static zone_onednn_plan draft_onednn_plan(int device_id, size_t direct_cap) {
+    zone_onednn_plan                 plan;
+    draft_announcement::onednn_needs needs;
+    {
+        draft_announcement &        announcement = the_draft_announcement();
+        std::lock_guard<std::mutex> lock(announcement.mutex);
+        const auto                  it = announcement.onednn.find(device_id);
+        if (it == announcement.onednn.end()) {
+            return plan;
+        }
+        needs = it->second;
+    }
+    plan.weights_bytes     = needs.pair.weights_bytes;
+    plan.activations_bytes = needs.pair.activations_bytes;
+    plan.bare_bytes        = needs.pair.weights_bytes + needs.pair.activations_bytes;
+#if GGML_SYCL_DNNL
+    if (ggml_sycl::onednn_graph_allocator_enabled()) {
+        plan.graph_floor_bytes = onednn_graph_scratch_zone_floor_bytes_swa(
+            needs.graph.n_head_ctx_max, needs.graph.n_head_swa_max, needs.graph.n_swa, needs.graph.n_ubatch,
+            needs.graph.n_ctx, direct_cap);
+    }
+#else
+    GGML_UNUSED(direct_cap);
+#endif
+    return plan;
 }
 
 size_t unified_cache_draft_model_bytes(int device_id) {
@@ -37896,7 +37978,8 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
         // llama.cpp-8ony: the marks below describe a MUL_MAT operand. The loader's role says whether this tensor is one
         // (a token embedding looked up by GET_ROWS is not, unless it is also the tied output head); the pure classifier
         // honours it for all of them at once.
-        desc.get_rows_only = item.get_rows_only;
+        desc.get_rows_only           = item.get_rows_only;
+        desc.model_group_cardinality = item.model_shape_count;
         // llama.cpp-479i: Q8_1 bytes a dense quantized MUL_MAT quantizes its activations into, per
         // token. Operand-ness is decided HERE, where the traits and the name are, not in the pure
         // classifier: a quantized weight that is not an expert stack (MUL_MAT_ID quantizes into
@@ -40585,6 +40668,12 @@ static void placement_plan_keep_draft_room(placement_plan & plan,
     std::string line = text + (moved.empty() ? std::string("nothing") : moved);
     if (host_full && kept < wanted) {
         line += "; the host budget cannot take more";
+    }
+    // llama.cpp-5ozz: a draft that does not get its room still loads. What the card holds then is what is free when it
+    // loads, which the context's KV can change, so the line promises only where the rest goes.
+    if (kept < wanted) {
+        line +=
+            "; what does not fit when the draft model loads runs on the CPU (a smaller context leaves it more room)";
     }
     log_draft_room_once(device_id, line);
 }

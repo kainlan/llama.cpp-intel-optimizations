@@ -253,11 +253,11 @@ DENSE_READS = (("MMQ_SRC1_BYTES_PER_TOKEN", "q8_flag"), ("DENSE_SCRATCH_N_UBATCH
 # The plan-at-n_ubatch readers' snapshot: the Q8_1 row a figure is derived from at an n_ubatch, merged over the
 # accepted owners (D13).
 SNAPSHOT_READS = (("q8_per_token", "MMQ_SRC1_BYTES_PER_TOKEN", "q8_flag"),)
-# The snapshot's f16 inputs: each owner's whose f16 figure was accepted, kept apart, at most one per model slot. Never a
-# per-slot maximum, and never one model's pairs added to another's: either pairs one model's weight with another
-# model's row.
+# The snapshot's f16 inputs: each owner's whose f16 figure was accepted, kept apart, at most one per slot of the table
+# (the model slots and the announced draft's). Never a per-slot maximum, and never one model's pairs added to another's:
+# either pairs one model's weight with another model's row.
 SNAPSHOT_F16 = ("owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {",
-                "if (snapshot.n_f16 < lifecycle::model_slot_count && owners.get(device_id, owner, f16_flag, &rejected) "
+                "if (snapshot.n_f16 < planned_load_terms::slot_count && owners.get(device_id, owner, f16_flag, &rejected) "
                 "&& rejected == 0 && planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {",
                 "snapshot.f16[snapshot.n_f16++] = inputs;")
 # The readers plan each owner's f16 inputs at their n_ubatch and merge the figures, for the rung asked and every rung
@@ -1416,7 +1416,7 @@ def test_mutant_snapshot_inputs_from_a_rejected_owner_fails():
 
 def test_mutant_snapshot_past_the_model_slots_fails():
     assert not claim_readers_take_one_snapshot_under_the_leaf(
-        _once(CACHE, "snapshot.n_f16 < lifecycle::model_slot_count &&", "", within=SNAPSHOT_SIG))
+        _once(CACHE, "snapshot.n_f16 < planned_load_terms::slot_count &&", "", within=SNAPSHOT_SIG))
 
 
 def test_mutant_snapshot_merging_the_pairs_slot_by_slot_fails():

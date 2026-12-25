@@ -130,12 +130,18 @@ struct planned_load_terms_replaced {
 
 class planned_load_terms {
   public:
+    // llama.cpp-5ozz: the one slot no model is given, past the registry's: the terms of an announced draft model,
+    // which the target's zones are sized for before the draft is loaded. It merges like any owner.
+    static constexpr uint32_t announced_slot = lifecycle::model_slot_count;
+    static constexpr uint32_t slot_count     = announced_slot + 1;
+
     // Store `values[0..n_values)` as `owner`'s terms on `device`, each replacing the value that owner stored for it
     // before: a re-measure within one owner replaces, it does not merge with itself. All or nothing: false, storing
-    // nothing, for a device out of range, a slot that is not a model slot (lifecycle::buffer_owner_slot and
-    // lifecycle::no_model_slot among them), generation 0, an owner older than a contribution the slot holds on any
-    // device, a null or empty value list, or a term out of range. A newer owner of the slot removes every older
-    // contribution of the slot, on every device, whole; the generation removed on each device is written to `replaced`.
+    // nothing, for a device out of range, a slot that is neither a model slot nor announced_slot
+    // (lifecycle::buffer_owner_slot and lifecycle::no_model_slot among them), generation 0, an owner older than a
+    // contribution the slot holds on any device, a null or empty value list, or a term out of range. A newer owner of
+    // the slot removes every older contribution of the slot, on every device, whole; the generation removed on each
+    // device is written to `replaced`.
     bool set(int                             device,
              lifecycle::SlotToken            owner,
              const planned_load_term_value * values,
@@ -249,7 +255,7 @@ class planned_load_terms {
         if (!device_in_range(device) || context == 0) {
             return false;
         }
-        for (uint32_t slot = 0; slot < lifecycle::model_slot_count; ++slot) {
+        for (uint32_t slot = 0; slot < slot_count; ++slot) {
             planned_load_term_contribution & c = contributions_[device][slot];
             const int                        i = c.generation != 0 ? context_index(c, context) : -1;
             if (i < 0) {
@@ -303,7 +309,7 @@ class planned_load_terms {
         if (!device_in_range(device)) {
             return;
         }
-        for (uint32_t slot = 0; slot < lifecycle::model_slot_count; ++slot) {
+        for (uint32_t slot = 0; slot < slot_count; ++slot) {
             const uint64_t generation = contributions_[device][slot].generation;
             if (generation != 0) {
                 f(lifecycle::SlotToken{ slot, generation });
@@ -341,9 +347,7 @@ class planned_load_terms {
         return static_cast<int>(term) >= 0 && static_cast<int>(term) < planned_load_term_count;
     }
 
-    static bool is_model_owner(lifecycle::SlotToken owner) {
-        return owner.slot < lifecycle::model_slot_count && owner.generation != 0;
-    }
+    static bool is_model_owner(lifecycle::SlotToken owner) { return owner.slot < slot_count && owner.generation != 0; }
 
     // `owner`'s contribution on `device`, or null when another generation of its slot (or none) holds it or the
     // arguments are out of range.
@@ -400,7 +404,7 @@ class planned_load_terms {
             return 0;
         }
         size_t out = 0;
-        for (uint32_t slot = 0; slot < lifecycle::model_slot_count; ++slot) {
+        for (uint32_t slot = 0; slot < slot_count; ++slot) {
             const planned_load_term_contribution & c = contributions_[device][slot];
             if (slot == skipped || c.generation == 0 || (filter != no_filter && c.values[filter] != 0)) {
                 continue;
@@ -413,7 +417,7 @@ class planned_load_terms {
         return out;
     }
 
-    planned_load_term_contribution contributions_[GGML_SYCL_MAX_DEVICES][lifecycle::model_slot_count]{};
+    planned_load_term_contribution contributions_[GGML_SYCL_MAX_DEVICES][slot_count]{};
 };
 
 }  // namespace ggml_sycl

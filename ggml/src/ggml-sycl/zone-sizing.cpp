@@ -96,7 +96,9 @@ size_t group_cardinality_of(const std::map<zone_group_key, size_t> & freq, const
         return 0;
     }
     const std::map<zone_group_key, size_t>::const_iterator it = freq.find(group_key(tensor));
-    return it == freq.end() ? 0 : it->second;
+    const size_t                                           counted = it == freq.end() ? 0 : it->second;
+    // A family is a property of the model, not of the inventory handed in: see zone_tensor_desc.
+    return std::max(counted, tensor.model_group_cardinality);
 }
 
 }  // namespace
@@ -1231,6 +1233,13 @@ bool zone_arena_shortfall_is_reservation_only(const zone_arena_sizes & have,
     // has no DIRECT path of its own.
     return have.scratch >= need.scratch && have.runtime >= need.runtime && have.onednn < need.onednn &&
            have.onednn >= onednn_pair_bytes;
+}
+
+size_t zone_arena_kept_runtime_need(size_t built_bytes, size_t runtime_zone, size_t requirement, size_t compute_term) {
+    if (built_bytes >= runtime_zone || compute_term > requirement || requirement - compute_term > built_bytes) {
+        return runtime_zone;
+    }
+    return built_bytes;
 }
 
 bool zone_arena_runtime_surplus(const zone_arena_sizes & have, const zone_arena_sizes & need) {

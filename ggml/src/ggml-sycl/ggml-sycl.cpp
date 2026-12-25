@@ -16544,7 +16544,8 @@ static std::vector<ggml_sycl::placement_tensor_info> ggml_sycl_inventory_planner
                 info.ne[d] = t.ne[d];
             }
         }
-        info.get_rows_only = t.get_rows_only;
+        info.get_rows_only     = t.get_rows_only;
+        info.model_shape_count = t.model_shape_count;
         detail.push_back(std::move(info));
     }
     return detail;
@@ -139810,6 +139811,74 @@ static ggml_backend_buffer_type_t ggml_backend_sycl_device_get_host_buffer_type(
     return ggml_backend_sycl_host_buffer_type();
 }
 
+// llama.cpp-5ozz: what the announced draft's load will ask of the zones, from the inventory libllama reports while the
+// draft is measured. Device-independent: the announcement applies it to each device it gives bytes.
+namespace {
+struct ggml_sycl_draft_measure {
+    std::mutex                                    mutex;
+    bool                                          open     = false;
+    bool                                          recorded = false;
+    ggml_sycl::path_scoped_maxima                 maxima;
+    ggml_sycl::zone_onednn_pp_pair                pair;
+    ggml_sycl::onednn_graph_scratch_planned_shape graph;
+    uint32_t                                      n_ubatch = 0;
+};
+
+ggml_sycl_draft_measure & ggml_sycl_the_draft_measure() {
+    static ggml_sycl_draft_measure measure;
+    return measure;
+}
+}  // namespace
+
+void ggml_backend_sycl_open_draft_measure() {
+    ggml_sycl_draft_measure &   measure = ggml_sycl_the_draft_measure();
+    std::lock_guard<std::mutex> lock(measure.mutex);
+    measure.open     = true;
+    measure.recorded = false;
+}
+
+bool ggml_backend_sycl_draft_measure_open() {
+    ggml_sycl_draft_measure &   measure = ggml_sycl_the_draft_measure();
+    std::lock_guard<std::mutex> lock(measure.mutex);
+    return measure.open;
+}
+
+void ggml_backend_sycl_record_draft_measure(const ggml_sycl_tensor_inventory *   inventory,
+                                            const ggml_sycl_placement_envelope * envelope) {
+    sycl_module_mutation_guard module_guard;
+    if (!module_guard || inventory == nullptr || inventory->tensors == nullptr) {
+        return;
+    }
+    ggml_sycl_draft_measure &   measure = ggml_sycl_the_draft_measure();
+    std::lock_guard<std::mutex> lock(measure.mutex);
+    if (!measure.open) {
+        return;
+    }
+    measure.maxima = ggml_sycl::zone_scoped_maxima(
+        ggml_sycl::unified_cache_adapt_zone_inventory(ggml_sycl_inventory_planner_detail(inventory)));
+    ggml_sycl::placement_kv_info kv_info;
+    ggml_sycl_inventory_fill_kv_info(kv_info, inventory);
+    measure.pair     = ggml_sycl::unified_cache_plan_onednn_pp_pair(measure.maxima, kv_info, envelope);
+    measure.graph    = ggml_sycl::unified_cache_plan_onednn_graph_scratch_shape(kv_info, envelope);
+    measure.n_ubatch = ggml_sycl::placement_load_n_ubatch(inventory->n_ubatch);
+    measure.recorded = true;
+}
+
+// Stores `measure`'s zone needs for `device`, beside the announced bytes: the sizing of the next model on the device
+// holds them beside its own. Called with `measure.mutex` held.
+static void ggml_sycl_announce_draft_zone_needs(int device, const ggml_sycl_draft_measure & measure) {
+    const ggml_sycl::lifecycle::SlotToken owner = ggml_sycl::unified_cache_draft_terms_owner();
+    (void) ggml_sycl_plan_load_dense_scratch(device, owner, measure.maxima, measure.n_ubatch);
+    ggml_sycl::unified_cache_announce_draft_onednn(device, measure.pair, measure.graph);
+    size_t mmq_src1 = 0;
+    (void) ggml_sycl::zone_mmq_src1_scratch_bytes(measure.maxima.mmq_src1_bytes_per_token, measure.n_ubatch, &mmq_src1);
+    GGML_LOG_INFO(
+        "[SYCL-PLAN] draft model on device %d: its load will ask a oneDNN pair of %.1f MB and a dense MMQ src1 scratch "
+        "of %.1f MB, which the target's zones are sized to hold too\n",
+        device, (measure.pair.weights_bytes + measure.pair.activations_bytes) / (1024.0 * 1024.0),
+        mmq_src1 / (1024.0 * 1024.0));
+}
+
 void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
                                             const size_t *             bytes,
                                             size_t                     n_devs,
@@ -139820,6 +139889,12 @@ void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
         return;
     }
     ggml_sycl::unified_cache_clear_draft_announcement();
+    ggml_sycl_draft_measure &   measure = ggml_sycl_the_draft_measure();
+    std::lock_guard<std::mutex> measure_lock(measure.mutex);
+    measure.open = false;
+    if (n_devs == 0) {
+        measure.recorded = false;
+    }
     // what the draft's load takes beyond its bytes: the KV fit's slack for each layer and up to a block a weight
     const size_t rounding =
         n_kv_layers * ggml_sycl::kv_alloc_slack_per_layer + n_weights * ggml_sycl::tlsf_allocator::block_grain;
@@ -139827,6 +139902,9 @@ void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
         if (devs[i] != nullptr && bytes[i] > 0 && ggml_backend_dev_backend_reg(devs[i]) == ggml_backend_sycl_reg()) {
             const ggml_backend_sycl_device_context * ctx = (const ggml_backend_sycl_device_context *) devs[i]->context;
             ggml_sycl::unified_cache_announce_draft_model(ctx->device, bytes[i] + rounding);
+            if (measure.recorded) {
+                ggml_sycl_announce_draft_zone_needs(ctx->device, measure);
+            }
         }
     }
 }
@@ -142650,6 +142728,15 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_announce_draft_model") == 0) {
         return (void *) ggml_backend_sycl_announce_draft_model;
+    }
+    if (strcmp(name, "ggml_backend_sycl_open_draft_measure") == 0) {
+        return (void *) ggml_backend_sycl_open_draft_measure;
+    }
+    if (strcmp(name, "ggml_backend_sycl_draft_measure_open") == 0) {
+        return (void *) ggml_backend_sycl_draft_measure_open;
+    }
+    if (strcmp(name, "ggml_backend_sycl_record_draft_measure") == 0) {
+        return (void *) ggml_backend_sycl_record_draft_measure;
     }
     if (strcmp(name, "ggml_backend_sycl_push_kv_layer_mask_from_dev") == 0) {
         return (void *) ggml_backend_sycl_push_kv_layer_mask_from_dev;
