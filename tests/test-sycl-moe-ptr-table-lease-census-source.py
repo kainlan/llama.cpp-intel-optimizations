@@ -1341,10 +1341,10 @@ R13_CHAIN = [
 ]
 # `return` and `throw` statements from the first repack to the success return, nested lambdas' included. 5 leave
 # try_pp_onednn_f16_batched: the deferred-expert decline's `return false`, the GEMM stage's two
-# `return gemm_stage_failed(...)` and gemm_stage_failed's two `throw`s. The other 20 return from nested lambdas:
-# gemm_stage_failed 1, resolve_deferred_expert 4, dequant_expert_f16 4, dequant_phase_batched 7 (its layout lambda's
+# `return gemm_stage_failed(...)` and gemm_stage_failed's two `throw`s. The other 21 return from nested lambdas:
+# gemm_stage_failed 1, resolve_deferred_expert 4, dequant_expert_f16 4, dequant_phase_batched 8 (its layout lambda's
 # one included), the activation-copy and scatter submit lambdas 1 each, and the two compare-switch readers 1 each.
-R13_EXITS = 25
+R13_EXITS = 26
 # Word counts in the lambda: its catch clauses are the GEMM stage's, the compare readback's and the lease hold's
 # destructor's; retain_expert_leases_until is defined once and called by the two success branches; the by-value
 # publication is gone; the hold publishes once with _or_keep and keeps once; drain_submitted_phases is defined once and
