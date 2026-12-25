@@ -299,6 +299,9 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 # llama_context pads it. Header-only (src/llama-n-ctx-hint.h), so it needs no internal export. No model, no device.
 llama_build_and_test(test-n-ctx-hint-resolve.cpp)
 
+# llama.cpp-d9ds: the tree of drafted candidates and the walk over it (common/draft-tree.h). No model, no device.
+llama_build_and_test(test-draft-tree.cpp LABEL behavior)
+
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama  ARGS ${PROJECT_SOURCE_DIR}/tests/pre-tokenizer)
