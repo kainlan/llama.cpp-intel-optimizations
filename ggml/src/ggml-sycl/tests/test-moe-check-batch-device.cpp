@@ -178,6 +178,25 @@ void require_split(const moe_planned_fixture::planned_model & model) {
     }
 }
 
+// Commit the host holder plan of a graph with the largest check batch, as llama does when it reserves its graphs. It
+// sizes the host expert pools; with none committed every hybrid decode op declines the event-chained route.
+void commit_host_pools(ggml_backend_t backend, ggml_backend_t cpu, ggml_tensor * weight) {
+    ggml_backend_t                                                          backends[] = { backend, cpu };
+    std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched(
+        ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false), &ggml_backend_sched_free);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init({ 1024 * 1024, nullptr, true }), &ggml_free);
+    require(sched && ctx, "host pool planning context");
+    ggml_backend_sycl_begin_host_holders(sched.get());
+    ggml_cgraph * graph = ggml_new_graph(ctx.get());
+    ggml_tensor * act   = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_hidden, 1, n_tokens_max);
+    ggml_tensor * ids   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, n_slots, n_tokens_max);
+    ggml_tensor * op    = ggml_mul_mat_id(ctx.get(), weight, act, ids);
+    ggml_build_forward_expand(graph, op);
+    ggml_backend_sched_set_tensor_backend(sched.get(), op, backend);
+    require(ggml_backend_sycl_plan_host_holders(sched.get(), graph) && ggml_backend_sycl_commit_host_holders(backend),
+            "the host pool plan was refused");
+}
+
 int run(bool plant) {
     // The route lines are the evidence of which path ran.
 #if defined(_WIN32)
@@ -208,6 +227,7 @@ int run(bool plant) {
 
     std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cpu(ggml_backend_cpu_init(), &ggml_backend_free);
     require(cpu != nullptr, "CPU backend");
+    commit_host_pools(model.backend, cpu.get(), model.gate);
 
     for (int tokens = 1; tokens <= n_tokens_max; ++tokens) {
         mmid_graph    reference(cpu.get(), nullptr, tokens);
