@@ -211,7 +211,7 @@ sycl::event launch_norm(const launch_args & a) {
                                  const char * mine  = scratch + row * CONV_ROW_BYTES;
 
                                  if (index < 2 * KQ_HEADS) {
-                                     const bool    is_q = index < KQ_HEADS;
+                                     const bool    is_q  = index < KQ_HEADS;
                                      const float * qk    = reinterpret_cast<const float *>(mine + OFF_QK);
                                      const float   sum   = head_sum_of_squares(qk + index * HEAD_DIM, sg);
                                      const float   scale = kernel::rms_scale<device_math>(sum, is_q ? eps_q : eps_k);
@@ -262,7 +262,7 @@ sycl::event launch_out_norm(const launch_args & a) {
                                  int8_t *      out_q = reinterpret_cast<int8_t *>(scratch + row * OUT_ROW_BYTES);
 
                                  for (int n = 0; n < HEAD_SGS; n++) {
-                                     const int   c = lane + n * SG;
+                                     const int   c     = lane + n * SG;
                                      const float value = kernel::out_value<device_math>(head, gate, norm_w, scale, c);
                                      quantize_block(value, out_q, OUT_IN, hd * HEAD_SGS + n, sg);
                                  }
@@ -486,10 +486,10 @@ void bind_stage(ggml_backend_sycl_context &       ctx,
             refused.note(b.silu, "the convolution's outputs overlap an operand");
             f.operands_ready = false;
         }
-        args.conv_w     = aos(W_CONV);
-        args.ba_w       = soa(W_BA);
-        args.dt         = aos(W_DT);
-        args.a          = aos(W_A);
+        args.conv_w = aos(W_CONV);
+        args.ba_w   = soa(W_BA);
+        args.dt     = aos(W_DT);
+        args.a      = aos(W_A);
     } else {
         args.gdn_out = operand(b.gdn_out);
         args.z       = operand(b.z);

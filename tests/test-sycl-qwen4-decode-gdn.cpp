@@ -48,7 +48,7 @@ constexpr int N_SLOTS    = 4;
 constexpr int N_STEPS    = 64;
 
 constexpr int N_ONE_ROW_STEPS = 32;
-constexpr int LAYER      = 3;
+constexpr int LAYER           = 3;
 
 constexpr size_t CONV_STATE = static_cast<size_t>(CONV_K - 1) * N_CHANNELS;
 constexpr size_t HEAD_STATE = static_cast<size_t>(HEAD_DIM) * HEAD_DIM;
@@ -489,9 +489,9 @@ int run(ggml_backend_t     sycl_backend,
         slots.resize(S);
         const std::vector<float> input = random_normal(rng, static_cast<size_t>(N_EMBD) * S * T, 0.0f, 1.0f);
 
-        step_result r_cpu;
-        step_result r_today;
-        step_result r_fused;
+        step_result    r_cpu;
+        step_result    r_today;
+        step_result    r_fused;
         bool           computed  = run_step(cpu, slots, T, input, r_cpu);
         const uint64_t submits_a = ggml_backend_sycl_graph_exec_submits();
         computed                 = computed && run_step(today, slots, T, input, r_today);
