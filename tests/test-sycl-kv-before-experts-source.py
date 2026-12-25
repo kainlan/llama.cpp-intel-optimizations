@@ -285,7 +285,7 @@ HINT_RESOLVE = "const llama_n_ctx_hint_resolution ctx_room = llama_n_ctx_hint_re
 # inputs (test-sycl-mapped-loader-source pins those), with the measured micro-batch in the lazy tables' padding.
 # Growing the struct moves none of the pinned offsets.
 HINT_PASS = ("max_pp_pipeline_weight_bytes, hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint(), "
-             "model.get_kv_hint());")
+             "llama_model_sycl_kv_hints(model));")
 INV_TAIL = ("uint32_t kv_layer_count; uint32_t n_ctx_context; const uint32_t * kv_idx_k_width_per_layer; "
             "bool n_ctx_context_is_default; bool use_mmap_resolved; bool use_mlock_resolved; "
             "uint8_t host_weight_layout; uint32_t n_ubatch_context; "
@@ -632,7 +632,7 @@ def test_mutant_late_builder_drops_the_hint_fails():
     at = n.find("static void llama_model_sycl_set_late_inventory(")
     assert at >= 0 and n.find(HINT_PASS, at) >= 0
     k = n.find(HINT_PASS, at)
-    mutant = n[:k] + "max_pp_pipeline_weight_bytes, hparams, 0, model.get_n_ubatch_hint(), model.get_kv_hint());" + n[k + len(HINT_PASS):]
+    mutant = n[:k] + "max_pp_pipeline_weight_bytes, hparams, 0, model.get_n_ubatch_hint(), llama_model_sycl_kv_hints(model));" + n[k + len(HINT_PASS):]
     assert not claim_loader_hands_the_requested_context(mutant, MODEL_H, SYCL, SYCL_H, RESOLVER)
 
 

@@ -333,9 +333,8 @@ extern "C" {
         ggml_backend_buffer_type_t buft;
     };
 
-    // llama_model_params::kv_hint
+    // llama_model_params::kv_hint. Bit 2 is not used: flash attention has a hint of its own (flash_attn_type_hint).
 #define LLAMA_KV_HINT_SPLIT_STREAMS 1  // the context will have more than one KV stream (not kv_unified)
-#define LLAMA_KV_HINT_NO_FLASH_ATTN 2  // flash attention is off, so the V cache is transposed
 #define LLAMA_KV_HINT_NOT_F16       4  // the K or the V cache type is not F16
 
     struct llama_model_params {
@@ -409,7 +408,7 @@ extern "C" {
 
         // the flash_attn_type the caller is about to create its context with (llama_context_params::flash_attn_type).
         // A placement hint, read only when it is DISABLED: a backend that places weights at load (SYCL) then plans a
-        // larger per-op scratch zone, for attention without flash attention. AUTO can still turn out off when the
+        // larger per-op scratch zone, for attention without flash attention, and no decode KV room. AUTO can still turn out off when the
         // context resolves it; the load cannot know that, and the context's own memory check covers what the zone
         // lacks. The context may still be created with either.
         enum llama_flash_attn_type flash_attn_type_hint;

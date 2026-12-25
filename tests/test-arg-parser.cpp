@@ -543,7 +543,7 @@ static void test(const char * executable) {
         kv_params.kv_unified = true;
         assert(common_model_params_to_llama(kv_params).kv_hint == 0);
         kv_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-        assert(common_model_params_to_llama(kv_params).kv_hint == LLAMA_KV_HINT_NO_FLASH_ATTN);
+        assert(common_model_params_to_llama(kv_params).kv_hint == 0);  // flash attention has its own hint
         kv_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
         kv_params.cache_type_v    = GGML_TYPE_Q8_0;
         assert(common_model_params_to_llama(kv_params).kv_hint == LLAMA_KV_HINT_NOT_F16);

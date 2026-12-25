@@ -753,7 +753,7 @@ larger room waits for the prompt price, which is **not known** (condition 2).
 
 Only `qwen4exp` asks for a room, and a plan with more than one KV stream gets none. The plan also gets none when the
 load says that the context will split its streams, run without flash attention or use a K or V type other than F16
-(`llama_model_params::kv_hint`; a clear bit means "not known"). The slots not yet held are placed in the KV zone model
+(`llama_model_params::kv_hint`, where a clear bit means "not known", and `flash_attn_type_hint`). The slots not yet held are placed in the KV zone model
 before the layers, in the runtime-context transaction's count of the layers that fit. From the plan to the context that
 allocates the slots, the room is not free KV room. `ggml_sycl_kv_capacity_live()` takes its bytes off the live KV
 headroom, and the runtime-context transaction counts them as pending KV. Once the device holds the slots, the live
