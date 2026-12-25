@@ -41083,6 +41083,8 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
 
     // Planner contract:
     //   - dense non-layer tensors (embeddings/output/etc.) may pack individually
+    //   - a gather-only table (get_rows_only) packs after the dense weights and the KV phase, so it is the first
+    //     weight to go to the host
     //   - dense per-layer tensors move as a single execution unit
     //   - device residency goes dense weights, then KV, then routed experts: the dense pass charges weights only;
     //     the KV phase (plan_single_device_layer_kv) then puts a layer's KV on the device only when its dense layer
@@ -41149,6 +41151,7 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
     log_moe_device_policy("MOE-POLICY", device_id, vram_budget, remaining, arena_total, scratch_reserve,
                           runtime_reserve, onednn_reserve, n_experts);
     std::vector<size_t>                standalone_dense_indices;
+    std::vector<size_t>                gather_only_indices;
     std::map<int, std::vector<size_t>> dense_layer_indices;
     std::vector<size_t>                moe_indices;
     for (size_t i = 0; i < plan.entries.size(); ++i) {
@@ -41160,12 +41163,15 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         }
         if (entry.layer_id >= 0) {
             dense_layer_indices[entry.layer_id].push_back(i);
+        } else if (entry.get_rows_only) {
+            gather_only_indices.push_back(i);
         } else {
             standalone_dense_indices.push_back(i);
         }
     }
 
-    for (size_t idx : standalone_dense_indices) {
+    // A non-layer weight takes the device if it fits what is left, else the host.
+    const auto place_standalone = [&](size_t idx) {
         auto &       entry = plan.entries[idx];
         const size_t charge =
             entry.vram_charge_size != 0 ? entry.vram_charge_size : placement_vram_charge_bytes(entry.dst_size);
@@ -41180,6 +41186,9 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
             entry.target_device = -1;
             plan.charge_host_weight(entry.host_backing, entry.dst_size);
         }
+    };
+    for (size_t idx : standalone_dense_indices) {
+        place_standalone(idx);
     }
 
     for (const auto & [layer_id, indices] : dense_layer_indices) {
@@ -41308,6 +41317,20 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
     if (!planner_kv_pin_device_enabled()) {
         plan_single_device_layer_kv(plan, kv_info, layer_has_attention, device_id, remaining);
         room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining);
+    }
+
+    // llama.cpp-c6g7: a gather-only table (get_rows_only: token_embd, one GET_ROWS per ubatch, one row per token)
+    // costs a few KB copied per token on the host, where a decoder layer there costs its whole compute. It takes the
+    // device only if it fits what the dense layers, their KV and the context's room left.
+    for (size_t idx : gather_only_indices) {
+        place_standalone(idx);
+        const placement_entry & entry = plan.entries[idx];
+        if (!entry.on_device) {
+            GGML_LOG_INFO(
+                "[PLACEMENT] device %d: gather-only %s (%.1f MB) on the host, %.1f MB left after the dense layers "
+                "and their KV; ggml-cpu runs its GET_ROWS\n",
+                device_id, entry.name.c_str(), entry.dst_size / (1024.0 * 1024.0), remaining / (1024.0 * 1024.0));
+        }
     }
 
     // MoE expert entries: budget-aware placement at (layer, expert) triplet
