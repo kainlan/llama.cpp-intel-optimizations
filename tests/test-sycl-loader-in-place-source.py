@@ -105,8 +105,9 @@ test-sycl-two-model-placement --arena)
       branches with no GGML_ABORT and in no try block; the refusal drains, logs one ERROR and throws, and the preload's
       call is in no try block; a failed wait in the drain leaves no later copy unwaited, and the final drain of a load
       still fails on it.
-  M3. The held figure ends with its load: the outer load exit holds a scope object that clears it on every way out, a
-      load that fails to begin clears it too, and unified_cache::end_model_load zeroes it.
+  M3. The held figure ends with its load: the call that ends an outer load holds a scope object that clears it on every
+      return and throw from there, the finisher effect's included, and so does the recovery arm that ends one; a load
+      that fails to begin clears it too, and unified_cache::end_model_load zeroes it.
 
 Run: python3 -I tests/test-sycl-loader-in-place-source.py [--self-test]
 """
@@ -615,6 +616,8 @@ OTHER_EARLY = (r"if\s*\(\s*early_candidate\s*&&\s*ggml_sycl_stage_refuse_other_m
                r"\.get\s*\(\s*\)\s*,\s*early\s*\)\s*\)\s*\{\s*return\s+GGML_SYCL_LIFECYCLE_PLAN_REJECTED\s*;")
 PRELOAD_SIG = r"\bstatic\s+void\s+ggml_sycl_preload_model_weights\s*\(\s*\)\s*\{"
 BEGIN_SIG = r"\bggml_sycl_lifecycle_result\s+ggml_backend_sycl_model_load_begin\s*\(\s*ggml_sycl_load_txn\s*\*\s*txn\s*\)\s*\{"
+END_SIG = (r"\bggml_sycl_lifecycle_result\s+ggml_backend_sycl_model_load_end\s*\(\s*ggml_sycl_load_txn\s+txn\s*,[^)]*\)"
+           r"\s*\{")
 NO_ROOM_THROW = 'throw std::runtime_error("S1 preload could not place a planned weight on its device");'
 
 
@@ -701,14 +704,26 @@ def clause_m2_preload_refuses(t: dict) -> list:
 
 def clause_m3_figure_ends_with_its_load(t: dict) -> list:
     problems = []
-    effects = fn(t, GS, "ggml_sycl_model_loading_effects")
-    guard = re.search(r"\bggml_sycl_model_load_room_end\s+room_end\s*;", effects)
-    abort = effects.find("if (g_sycl_abort_load_exit)")
-    if not guard or abort < 0 or guard.start() > abort:
-        problems.append("a way out of the load's exit keeps the held figure")
+    finish = body_of(t[GS], END_SIG)
+    guard = re.search(r"\bggml_sycl_model_load_room_end\s+room_end\s*\{\s*ticket\.outer\s*\}\s*;", finish)
+    prepared = finish.find("registry->prepare_end(")
+    acquire = finish.find("registry->acquire_finisher_effect(ticket)")
+    # Above the acquire, and in a block the acquire is inside: an object in a block of its own would clear at once.
+    held = guard is not None and 0 <= prepared < guard.start() < acquire
+    if held:
+        outer = enclosing_blocks(finish, guard.start())
+        held = enclosing_blocks(finish, acquire)[: len(outer)] == outer
+    if not held:
+        problems.append("a way out of the call that ends the load keeps the held figure")
+    recovery = re.search(r"\bggml_sycl_model_load_room_end\s+room_end\s*\{\s*recovery\.finisher\s*&&\s*recovery\.outer"
+                         r"\s*\}\s*;", finish)
+    abort = finish.find("ggml_sycl_finalize_binding_failure_abort(")
+    if not recovery or abort < 0 or recovery.start() > abort:
+        problems.append("a recovery that ends the load keeps the held figure")
     scope = body_of(t[GS], r"\bstruct\s+ggml_sycl_model_load_room_end\s*\{")
-    if not re.search(r"~ggml_sycl_model_load_room_end\s*\(\s*\)\s*\{\s*ggml_sycl_end_model_load_room\s*\(\s*\)\s*;", scope):
-        problems.append("the load exit's scope object does not clear the figure")
+    if not re.search(r"~ggml_sycl_model_load_room_end\s*\(\s*\)\s*\{\s*if\s*\(\s*armed\s*\)\s*\{\s*"
+                     r"ggml_sycl_end_model_load_room\s*\(\s*\)\s*;", scope):
+        problems.append("the load's scope object does not clear the figure")
     if "cache->end_model_load();" not in fn(t, GS, "ggml_sycl_end_model_load_room"):
         problems.append("ggml_sycl_end_model_load_room does not end the load on the caches")
     begin = body_of(t[GS], BEGIN_SIG)
@@ -885,12 +900,18 @@ MUTANTS = [
     ("preload-final-drain-swallows", "M2", mutate(GS, "std::rethrow_exception(failed);", "(void) failed;")),
     ("preload-call-in-a-try", "M2", mutate(GS, "        ggml_sycl_preload_model_weights();\n",
                                            "        try { ggml_sycl_preload_model_weights(); } catch (...) {}\n")),
-    ("figure-kept-at-load-end", "M3", mutate(GS, "ggml_sycl_model_load_room_end room_end;", "")),
-    ("figure-kept-on-abort", "M3", mutate_re(
-        GS, r"ggml_sycl_model_load_room_end room_end;(.*?if \(g_sycl_abort_load_exit\)\s*\{\s*return;\s*\})",
-        r"\1 ggml_sycl_model_load_room_end room_end;")),
+    ("figure-kept-at-load-end", "M3", mutate_re(
+        GS, r"ggml_sycl_model_load_room_end\s+room_end\{ ticket\.outer \};", "")),
+    ("figure-kept-when-the-finisher-effect-fails", "M3", mutate_re(
+        GS, r"ggml_sycl_model_load_room_end\s+room_end\{ ticket\.outer \};(.*?throw std::bad_alloc\(\);\s*\}\s*\})",
+        r"\1 ggml_sycl_model_load_room_end room_end{ ticket.outer };")),
+    ("figure-cleared-before-the-load-ran", "M3", mutate_re(
+        GS, r"ggml_sycl_model_load_room_end\s+room_end\{ ticket\.outer \};",
+        "{ ggml_sycl_model_load_room_end room_end{ ticket.outer }; }")),
+    ("figure-kept-by-the-recovery", "M3", mutate_re(
+        GS, r"ggml_sycl_model_load_room_end\s+room_end\{ recovery\.finisher && recovery\.outer \};", "")),
     ("figure-scope-does-nothing", "M3", mutate_re(
-        GS, r"(~ggml_sycl_model_load_room_end\(\) \{) ggml_sycl_end_model_load_room\(\);", r"\1")),
+        GS, r"(~ggml_sycl_model_load_room_end\(\) \{\s*if \(armed\) \{)\s*ggml_sycl_end_model_load_room\(\);", r"\1")),
     ("figure-kept-by-the-helper", "M3", mutate(GS, "cache->end_model_load();", "(void) cache;")),
     ("figure-kept-on-failed-begin", "M3", mutate_re(
         GS, r"(ggml_backend_sycl_model_load_begin\(ggml_sycl_load_txn \* txn\) \{.*?)ggml_sycl_end_model_load_room\(\);",

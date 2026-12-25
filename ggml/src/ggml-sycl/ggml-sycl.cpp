@@ -11707,18 +11707,33 @@ static ggml_sycl::mem_handle   ggml_sycl_host_expert_alloc(int device, size_t si
 static thread_local bool g_sycl_abort_load_exit = false;
 
 // Clears what begin_model_load() recorded on every device that has a cache: the figure was the ending load's own
-// (llama.cpp-3f0i).
-static void ggml_sycl_end_model_load_room() {
-    const int total_gpus = ggml_sycl_info().total_gpu_count;
-    for (int d = 0; d < total_gpus && d < GGML_SYCL_MAX_DEVICES; d++) {
-        if (auto * cache = ggml_sycl::get_existing_unified_cache_for_device(d)) {
-            cache->end_model_load();
+// (llama.cpp-3f0i). Nothing may leave it: it runs in a destructor, and in load_begin's failed path ahead of the
+// call that ends the transaction.
+static void ggml_sycl_end_model_load_room() noexcept {
+    try {
+        const int total_gpus = ggml_sycl_info().total_gpu_count;
+        for (int d = 0; d < total_gpus && d < GGML_SYCL_MAX_DEVICES; d++) {
+            if (auto * cache = ggml_sycl::get_existing_unified_cache_for_device(d)) {
+                cache->end_model_load();
+            }
         }
+    } catch (const ggml_sycl_fallback_error &) {
+        throw;
+    } catch (const std::exception & e) {
+        GGML_LOG_ERROR("[SYCL] could not clear the ending load's held figure: %s\n", e.what());
+    } catch (...) {
+        GGML_LOG_ERROR("[SYCL] could not clear the ending load's held figure\n");
     }
 }
 
 struct ggml_sycl_model_load_room_end {
-    ~ggml_sycl_model_load_room_end() { ggml_sycl_end_model_load_room(); }
+    bool armed;
+
+    ~ggml_sycl_model_load_room_end() {
+        if (armed) {
+            ggml_sycl_end_model_load_room();
+        }
+    }
 };
 
 static void ggml_sycl_model_loading_effects(bool loading, bool outer) {
@@ -11756,9 +11771,6 @@ static void ggml_sycl_model_loading_effects(bool loading, bool outer) {
     if (outer) {
         g_sycl_in_model_load.store(false, std::memory_order_release);
         ggml_sycl::offload_stats_set_phase(ggml_sycl::offload_phase::UNKNOWN);
-        // Every way out from here ends the load (committed, aborted, a throwing preload, which has read the figure for
-        // its refusal by then), so the figure begin_model_load() took goes with this object (llama.cpp-3f0i).
-        ggml_sycl_model_load_room_end room_end;
         if (g_sycl_abort_load_exit) {
             return;
         }
@@ -13139,6 +13151,8 @@ ggml_sycl_lifecycle_result ggml_backend_sycl_model_load_end(ggml_sycl_load_txn  
         // This call finishes the outer load that load_begin opened, so the load's span closes on every return and
         // throw from here (§5.3 "Gates").
         ggml_sycl_file_mapped_load_span_close file_mapped_load_span{ ticket.outer };
+        // So does the figure begin_model_load() took; the preload has read it for its refusal by then (llama.cpp-3f0i).
+        ggml_sycl_model_load_room_end         room_end{ ticket.outer };
 
         // This call finishes the load: when it ends normally from here, the load's early terms are done and the
         // guard clears them after the registry ended the transaction.  The handler clears them after its own end
@@ -13317,8 +13331,10 @@ ggml_sycl_lifecycle_result ggml_backend_sycl_model_load_end(ggml_sycl_load_txn  
             const auto recovery = registry->recover_binding_failure({ txn.id });
             // A throw before the finisher ticket (probe_end, the candidate scope, prepare_end) left the span open.
             // A recovery that becomes the finisher rolls back the whole outer load, so the span closes at the end
-            // of this arm, after the abort. A replay is not the finisher, so it does not close the span.
+            // of this arm, after the abort. A replay is not the finisher, so it does not close the span. The load's
+            // held figure goes on the same terms.
             ggml_sycl_file_mapped_load_span_close file_mapped_load_span{ recovery.finisher && recovery.outer };
+            ggml_sycl_model_load_room_end         room_end{ recovery.finisher && recovery.outer };
             if (!recovery.finisher) {
                 return ggml_sycl_load_end_replay_result(recovery, model);
             }
@@ -49996,8 +50012,9 @@ static void ggml_sycl_preload_model_weights() {
                 }
             };
             // Waits for every copy this preload submitted: the window first, then the queues, for any submission the
-            // window does not track. A failed wait is logged and the rest are still waited for; the first one is returned,
-            // for a caller that would otherwise go on with a copy that never arrived.
+            // window does not track. A wait that throws is logged and the rest are still waited for; the first
+            // exception is returned for the caller to rethrow. An error that only reaches ggml_sycl_async_handler
+            // does not throw here.
             auto s1_drain_all = [&](const char * reason) {
                 std::exception_ptr failed;
                 for (auto & pending : s1_in_flight) {
