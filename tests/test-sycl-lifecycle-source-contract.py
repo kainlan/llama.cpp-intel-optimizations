@@ -964,6 +964,27 @@ def kv_room_copies_ok(source):
     )
 
 
+def kv_room_recordings_wired(source):
+    wire_body = _definition_body(source, "static void llama_context_wire_kv_room(")
+    hook_body = _definition_body(wire_body, "room->set_drop_recordings(")
+    return (
+        '"ggml_backend_sycl_graph_invalidate"' in wire_body
+        and "recorders.emplace_back(backend.get(), invalidate);" in wire_body
+        and "room->set_drop_recordings([recorders]()" in wire_body
+        and re.search(
+            r"for \(const auto & \[backend, invalidate\] : recorders\) \{\s*"
+            r'invalidate\(backend, "kv-decode-room-release"\);',
+            hook_body,
+        )
+        is not None
+    )
+
+
+def kv_room_reserved_in_room_form(source):
+    body = _definition_body(source, "void llama_context::reserve_kv_room(")
+    return re.search(r"room->set_form\(LLAMA_KV_FORM_ROOM\);\s*reserved = graph_reserve\(", body) is not None
+
+
 context_class_body = _definition_body((root / "src/llama-context.h").read_text(), "struct llama_context {")
 context_cpp = _strip_cpp_comments((root / "src/llama-context.cpp").read_text())
 context_memory_creates = list(re.finditer(r"(?<![A-Za-z0-9_])memory\.reset\(model\.create_memory\([^;]*;", context_cpp))
@@ -1930,6 +1951,10 @@ checks = {
         and "room->drop_recordings()" in _definition_body(context_cpp, "llama_context::kv_room_release::~kv_room_release()")
         and len(context_memory_creates) > 0
         and all(context_memory_wire.match(context_cpp, m.end()) for m in context_memory_creates),
+    # Only a SYCL backend records graphs, so no test without a device reaches this hook.
+    "the decode KV room's release drops the graph recordings of the backends": kv_room_recordings_wired(context_cpp),
+    # On a CPU buffer both forms reserve the same graph, so no test without a device tells them apart.
+    "the decode KV room's graph is reserved in room form": kv_room_reserved_in_room_form(context_cpp),
 }
 failed = [name for name, ok in checks.items() if not ok]
 
@@ -2054,6 +2079,27 @@ for name, anchor, replacement in kv_room_mutants:
         continue
     if kv_room_copies_ok(backend.replace(anchor, replacement, 1)):
         mutant_failures.append(name + ": bypass was not detected")
+
+# The same for the room's release hook: without the invalidation, or without a backend to call, a recording would
+# keep naming the released tensors.
+kv_room_wire_mutants = (
+    ("the room release hook invalidates nothing",
+     '            invalidate(backend, "kv-decode-room-release");\n', ""),
+    ("the room release hook has no backend to invalidate",
+     "            recorders.emplace_back(backend.get(), invalidate);\n", ""),
+)
+for name, anchor, replacement in kv_room_wire_mutants:
+    if anchor not in context_cpp:
+        mutant_failures.append(name + ": anchor missing")
+        continue
+    if kv_room_recordings_wired(context_cpp.replace(anchor, replacement, 1)):
+        mutant_failures.append(name + ": bypass was not detected")
+
+anchor = "        room->set_form(LLAMA_KV_FORM_ROOM);\n        reserved = graph_reserve("
+if anchor not in context_cpp:
+    mutant_failures.append("the room's graph is reserved in host form: anchor missing")
+elif kv_room_reserved_in_room_form(context_cpp.replace(anchor, anchor.replace("_ROOM", "_HOST"), 1)):
+    mutant_failures.append("the room's graph is reserved in host form: bypass was not detected")
 
 # Negative controls for "cache exit path makes no device lookup": each restores one lookup on the exit path in an
 # in-memory copy of the cache and asserts the claim names the function it went into.
