@@ -7052,7 +7052,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // marked for this ubatch's graph, unmarked again once it has been computed or has failed
         const bool check_batch = llama_is_check_batch(n_tokens_all, n_outputs_all, ubatch.n_tokens, ubatch.n_seqs_unq,
                                                       cparams.causal_attn, cparams.embeddings);
-        set_check_batch(check_batch);
+        const bool draft_step  = llama_is_draft_step(cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP, n_tokens_all);
+        set_check_batch(check_batch || draft_step);
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 

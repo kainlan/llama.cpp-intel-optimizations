@@ -252,6 +252,17 @@ int test_check_batch_rule() {
     return 0;
 }
 
+// The first split of a qwen4exp draft step projects 4 rows for its one token.
+int test_draft_step_rule() {
+    graph_fixture g;
+    g.add_dense(4);
+    CHECK(!g.is_decode(true, false), "4 rows of one draft token read as a prompt without the mark");
+    CHECK(g.is_decode(true, llama_is_draft_step(true, 1)), "a one-token draft step is decode");
+    CHECK(!llama_is_draft_step(true, 4), "a draft context catching up on several tokens is not a draft step");
+    CHECK(!llama_is_draft_step(false, 1), "a target context's token is classified by its graph");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -265,6 +276,7 @@ int main() {
     rc |= test_marked_check_batch_is_decode();
     rc |= test_signature_separates_row_counts();
     rc |= test_check_batch_rule();
+    rc |= test_draft_step_rule();
     if (rc == 0) {
         std::printf("test-sycl-graph-phase: all checks passed\n");
     }
