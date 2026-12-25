@@ -97,6 +97,11 @@ struct ple_conv_setting {
     bool            unknown = false;  // another value: the default applies and the caller warns
 };
 
+// LLAMA_QWEN4_PLE_OVERLAP: on unless the value is exactly "0".
+inline bool ple_overlap_enabled(const char * value) {
+    return !(value != nullptr && std::string(value) == "0");
+}
+
 inline ple_conv_setting ple_conv_parse(const char * value) {
     ple_conv_setting s;
     if (value == nullptr || value[0] == '\0') {

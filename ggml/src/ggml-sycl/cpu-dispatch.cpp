@@ -28,6 +28,7 @@
 #include "common.hpp"
 #include "cpu-row-workers.hpp"
 #include "cpu-traits-support.hpp"
+#include "env-default-on.hpp"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-cpu/q8-dot4.h"
@@ -1359,7 +1360,7 @@ static void cpu_expert_mul_mat_batched_run(const cpu_expert_task *    tasks,
     if (row_workers && n_tasks > 1 && tasks[0].type == GGML_TYPE_Q8_0) {
         static const bool enabled = [] {
             const char * env = std::getenv("GGML_SYCL_CPU_Q8_ROW_GROUPS");
-            return !(env && std::strcmp(env, "0") == 0);
+            return ggml_sycl::env_default_on(env);
         }();
         group_q8 = enabled;
     }

@@ -2,10 +2,11 @@
 
 #include "common.hpp"
 #include "convert-esimd.hpp"
-#include "dequant-q8-soa-plan.hpp"
 #include "dense-f16-profile.hpp"
+#include "dequant-q8-soa-plan.hpp"
 #include "dequantize.hpp"
 #include "dmmv-coalesced-q4-0-layout.hpp"
+#include "env-default-on.hpp"
 #include "gpu-arch.hpp"
 #include "mem-handle.hpp"
 #include "mem-ops.hpp"
@@ -16,10 +17,9 @@
 #include "sycl-kernel-profiler.hpp"
 #include "zone-sizing.hpp"
 
-#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
-
 #include <limits>
 #include <string>
+#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -3841,7 +3841,7 @@ bool ggml_sycl_dequant_batch_supports_layout(ggml_type type, layout_mode layout)
     if (type == GGML_TYPE_Q8_0 && layout == GGML_LAYOUT_SOA) {
         static const bool enabled = [] {
             const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED");
-            return !(value && value[0] == '0' && value[1] == '\0');
+            return ggml_sycl::env_default_on(value);
         }();
         return enabled;
     }

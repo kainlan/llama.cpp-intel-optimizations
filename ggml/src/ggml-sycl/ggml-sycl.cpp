@@ -114,6 +114,7 @@
 #include "ggml-sycl/dispatch-tuning.hpp"
 #include "ggml-sycl/dsv4-hc.hpp"
 #include "ggml-sycl/element_wise.hpp"
+#include "ggml-sycl/env-default-on.hpp"
 #include "ggml-sycl/exit-settle.hpp"
 #include "ggml-sycl/expert-slot.hpp"
 #include "ggml-sycl/f16-dot4.hpp"
@@ -41745,7 +41746,7 @@ static bool ggml_sycl_moe_stream_prepare(ggml_backend_sycl_context & ctx,
     }();
     static const bool hybrid = [] {
         const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_HYBRID");
-        return !(value && std::strcmp(value, "0") == 0);
+        return ggml_sycl::env_default_on(value);
     }();
     call.op.q8_hybrid = hybrid && call.op.policy == ggml_sycl::moe_exec_policy::AUTO && !call.plan->multi_device &&
                         src0->type == GGML_TYPE_Q8_0 && call.op.n_expert == 256 && call.op.n_expert_used == 8 &&

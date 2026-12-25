@@ -67,7 +67,7 @@ HEARTBEAT_BODY = "g_watchdog_last_tick_ns.store(ggml_sycl_watchdog_now_ns(), std
 BANNER_FIRST = "[SYCL-WATCHDOG] No GPU progress for %lld ms (timeout %lld ms, %d devices known).\\n"
 BANNER_OLD = "Most likely a SYCL submit is hung"
 ROW_GROUPS_READ = ('static const bool enabled = [] { const char * env = std::getenv("GGML_SYCL_CPU_Q8_ROW_GROUPS"); '
-                   'return !(env && std::strcmp(env, "0") == 0); }();')
+                   'return ggml_sycl::env_default_on(env); }();')
 
 
 class ContractError(Exception):

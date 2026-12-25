@@ -1104,7 +1104,7 @@ def test_graph_claim_coverage_is_diagnostic_only():
 def test_late_ring_claim_is_opt_in_and_gated_before_reserve():
     prepare = body(norm(SYCL), "static bool ggml_sycl_moe_stream_prepare(")
     assert ordered(prepare, 'std::getenv("GGML_SYCL_MOE_EXEC_LATE_CLAIM")', 'std::strcmp(value, "1") == 0',
-                   'std::getenv("GGML_SYCL_MOE_PP_Q8_0_HYBRID")', 'std::strcmp(value, "0") == 0',
+                   'std::getenv("GGML_SYCL_MOE_PP_Q8_0_HYBRID")', 'ggml_sycl::env_default_on(value)',
                    "call.op.q8_hybrid = hybrid && call.op.policy == ggml_sycl::moe_exec_policy::AUTO &&",
                    "if (late_claim || call.op.q8_hybrid) { call.op.late_plan = call.plan; }")
     phase = norm(PHASE)

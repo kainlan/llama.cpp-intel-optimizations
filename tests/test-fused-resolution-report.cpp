@@ -301,6 +301,9 @@ static void case_8_gap_and_ple_choice() {
               lines[1].text == "f: direct depthwise conv not supported, set to disabled",
           "the gap line names the device and the layer");
 
+    CHECK(ple_overlap_enabled(nullptr) && ple_overlap_enabled("") && ple_overlap_enabled("1"), "overlap on");
+    CHECK(!ple_overlap_enabled("0"), "overlap off");
+
     CHECK(ple_conv_parse(nullptr).choice == ple_conv_choice::by_support, "unset");
     CHECK(ple_conv_parse("").choice == ple_conv_choice::by_support, "empty");
     CHECK(ple_conv_parse("1").choice == ple_conv_choice::im2col, "1");
