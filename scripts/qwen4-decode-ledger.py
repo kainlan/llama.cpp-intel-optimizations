@@ -103,6 +103,39 @@ def step_records(ids, computes, events):
         yield computes[i] + [e for e in loose if lo <= e["host_submit_begin_us"] < hi]
 
 
+def between(records, position, known):
+    """{id(record): layer} of the records whose nearest known neighbours on both sides are of one layer."""
+    found, layer, waiting = {}, None, []
+    for e in sorted(records, key=position):
+        at = known(e)
+        if at is None:
+            waiting.append(e)
+            continue
+        if at == layer:
+            found.update((id(w), layer) for w in waiting)
+        layer, waiting = at, []
+    return found
+
+
+def layers_of(records):
+    """{id(record): layer} for one step. A name gives the layer. A launch with none in its name belongs to a layer when
+    the nearest named launches before and after it, in graph order, are both of that layer; a launch with no node does
+    by submit order. At the border of two layers it belongs to neither."""
+    nodes = [e for e in records if "node_tensor" in e]
+    layers = {id(e): layer for e in nodes if (layer := layer_of(e["node_tensor"])) is not None}
+    if all("node_idx" in e for e in nodes):
+        named = [layers[id(e)] for e in sorted(nodes, key=lambda e: e["node_idx"]) if id(e) in layers]
+        if named != sorted(named):
+            raise LedgerError("the layers interleave in the graph: a launch's neighbours do not tell its layer")
+        layers.update(between(nodes, lambda e: e["node_idx"], lambda e: layers.get(id(e))))
+        # -1: a node of no layer, which is a neighbour too
+        beside = {id(e): layers.get(id(e), -1) for e in nodes}
+        submitted = [e for e in records if e["host_submit_begin_us"]]
+        found = between(submitted, lambda e: e["host_submit_begin_us"], lambda e: beside.get(id(e)))
+        layers.update((k, v) for k, v in found.items() if v != -1)
+    return layers
+
+
 def build_ledger(events, log, elapsed_us, n_layers=40):
     steps_us = [b - a for a, b in zip(elapsed_us, elapsed_us[1:])]
     if not steps_us:
@@ -117,15 +150,12 @@ def build_ledger(events, log, elapsed_us, n_layers=40):
     busy_all = overlap = 0.0
     for records in step_records(ids, computes, events):
         spans, heavy, timed = defaultdict(list), defaultdict(list), []
+        layers = layers_of(records)
         for e in records:
             status, start, end = e["timestamp_status"], e["device_start_ns"], e["device_end_ns"]
             if status == "host_span_only" and end == start:
                 continue  # a route marker, not a launch
-            if "node_tensor" not in e:
-                cls = NO_NODE
-            else:
-                layer = layer_of(e["node_tensor"])
-                cls = layer_class.get(layer, REST)
+            cls = layer_class.get(layers.get(id(e)), REST if "node_tensor" in e else NO_NODE)
             row = sums[cls]
             row["launches"] += 1
             row["host_submit_us"] += e["host_submit_end_us"] - e["host_submit_begin_us"]

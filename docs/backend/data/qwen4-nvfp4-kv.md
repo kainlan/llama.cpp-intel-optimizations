@@ -65,11 +65,14 @@ That is 12 model loads. 2K is 24 windows (24,552 scored tokens), 32K is 2 window
 
 Cost: a raw logits file is about 0.5 MB per scored token (vocabulary 248,320): about 12 GB per arm at 2K and
 16 GB at 32K. The script keeps at most two at a time (about 33 GB) and requires 40 GiB free. A 32K arm holds
-about 16 GB of logits in memory beside the 60 GB model. Run time per arm has not been measured.
+about 16 GB of logits in memory beside the 60 GB model. With 16 threads at low
+priority an arm took 12 to 58 minutes at 2K and 32 to 80 at 32K, pauses for other measurements included.
 
 ## Results
 
-Not measured yet.
+**PASS at 2K and at 32K: package 10 may start.** Measured on 2026-12-24 and 2026-12-25 on the CPU backend, one load an
+arm, archive `measurements/q4i-cuo6-kvq` (binaries in `bins.sha256`). The repeated F16 arm equals the first in every
+scored token, so the floor of the comparison is zero.
 
 | context | arm | NLL increase (nats/token) | upper 95% | mean KL | recall (arm / F16 / items) | verdict |
 |---|---|---|---|---|---|---|
@@ -80,4 +83,9 @@ Not measured yet.
 | 32K | f16-repeat | 0.0000 | 0.0000 | 0.0000 | 64 / 64 / 65 | PASS |
 | 32K | q8_0 | 0.0009 | 0.0031 | 0.0118 | 64 / 64 / 65 | PASS |
 | 32K | nvfp4 | 0.0029 | 0.0058 | 0.0213 | 64 / 64 / 65 | PASS |
-| 32K | nvfp4-mask | not measured | | | | |
+| 32K | nvfp4-mask | 0.0023 | 0.0047 | 0.0216 | 64 / 64 / 65 | PASS |
+
+The `mask` rows are compared with `f16-mask`, the others with `f16`. The storage error alone is the `mask` row: 0.0023
+nats a token at 32K, under a quarter of the bar. NVFP4 loses more than Q8_0 at 32K (0.0029 against 0.0009). The scored
+text is this repository's own English markdown and nothing longer than 32K was scored: other text and deeper contexts
+are not measured.
