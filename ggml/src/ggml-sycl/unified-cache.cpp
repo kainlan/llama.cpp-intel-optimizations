@@ -40570,11 +40570,11 @@ static kv_context_room_cost weigh_kv_context_room(const placement_kv_info &   kv
 // or gate a hold), and the entries do not change between here and the pack. So the same functions the pack calls, run
 // on a copy of the plan, give each charge exactly: the final primary layouts (gate/up promoted to SOA), the slot
 // recharges, each group's charge and its PP alternate charge. The explicit micro-batch's hold is bounded by its room
-// (hold_explicit_ubatch_room deducts at most room_bytes). The MMID device pool is charged after the pack, and a plan it
-// does not fit loses the MMID route, so the bound counts the pool that every expert on the device would need
-// (llama.cpp-c9vv). The window ring's hold is 0 when every expert fits, which is the only case the bound is used for
-// (kv_room_credit_certified): with no host expert the ring has no slot. Unknown (no credit) with no routed expert, or
-// when a sum overflows.
+// (hold_explicit_ubatch_room deducts at most room_bytes). Two charges outside the pack count too (llama.cpp-c9vv): a
+// gather-only table, which takes the device before the experts, and the MMID device pool that every expert on the
+// device would need, which is charged after them and closes the MMID route when it does not fit. The window ring's hold
+// is 0 when every expert fits, which is the only case the bound is used for (kv_room_credit_certified): with no host
+// expert the ring has no slot. Unknown (no credit) with no routed expert, or when a sum overflows.
 static kv_room_pack_bound planner_kv_room_pack_bound(const placement_plan &                     plan,
                                                      const std::vector<size_t> &                moe_indices,
                                                      int                                        device_id,
@@ -40597,6 +40597,15 @@ static kv_room_pack_bound planner_kv_room_pack_bound(const placement_plan &     
             planner_moe_group_pp_soa_alternate_charge(dry, group, device_id, kv_info, envelope, nullptr);
         if (!kv_room_checked_add(total, group.charge_bytes, &total) || !kv_room_checked_add(total, alternate, &total)) {
             return bound;
+        }
+    }
+    for (const placement_entry & entry : std::as_const(plan.entries)) {
+        if (entry.get_rows_only && entry.layer_id < 0) {
+            const size_t charge =
+                entry.vram_charge_size != 0 ? entry.vram_charge_size : placement_vram_charge_bytes(entry.dst_size);
+            if (!kv_room_checked_add(total, charge, &total)) {
+                return bound;
+            }
         }
     }
     for (size_t idx : moe_indices) {

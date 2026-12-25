@@ -1564,6 +1564,24 @@ static bool run_kv_context_host_bytes_device_room_test() {
     expect_host("a refused KV context room leaves the context the VRAM the plan leaves free", refused,
                 refused.kv_context_reserve_bytes == 0 && device_triplets(refused) == 8, kv_at_4096 + slack);
 
+    // The same refusal with room for both rooms, and a gather-only table of one room's size that is placed after them
+    // and before the experts (llama.cpp-c6g7). One room is held for free. The second would send the experts whose
+    // bytes the table then takes to the host.
+    std::vector<ggml_sycl::placement_tensor_info> with_table;
+    for (const auto & [name, bytes] : inventory()) {
+        with_table.push_back(ggml_sycl::placement_tensor_info(name, bytes));
+    }
+    with_table.push_back(ggml_sycl::placement_tensor_info("token_embd.weight", full_room));
+    with_table.back().get_rows_only = true;
+    const size_t two_rooms          = 2 * dense_bytes + 2 * kv_at_512 + 8 * triplet_bytes + 2 * full_room;
+    const auto   table       = ggml_sycl::compute_placement_plan(with_table, two_rooms, 0, moe(4096, 1.0, 1), nullptr,
+                                                                 n_experts, ggml_sycl::host_ledger_budget());
+    const auto * table_entry = table.find_dense_entry("token_embd.weight");
+    expect_host("a KV context room held for free leaves a gather-only table and every expert the device", table,
+                table.kv_context_reserve_bytes == full_room && device_triplets(table) == 8 && table_entry != nullptr &&
+                    table_entry->on_device,
+                kv_at_4096 + slack);
+
     // SWA layers are demoted after the full-attention ones: (f)'s plan refuses both rooms and its five triplets fill
     // the budget. The context's 2 MiB + 768 KiB does not fit the 512 KiB at n_ctx 512, so layer 1 (FULL) goes first
     // and then layer 0 (SWA), which a fit that keeps SWA layers would leave on the device.
