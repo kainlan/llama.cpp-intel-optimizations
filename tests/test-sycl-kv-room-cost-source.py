@@ -165,7 +165,7 @@ FILL_SIG = ("static void ggml_sycl_inventory_fill_kv_info(ggml_sycl::placement_k
 INTAKE_CALL = "ggml_sycl_inventory_fill_kv_info(g_placement_kv_info, inventory);"
 PARAM_SIG = "static double ggml_sycl_plan_cost_param(const char * name, double def, double max, bool * set = nullptr)"
 
-ROOM_CALL = "room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining, [&]() { return planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope); });"
+ROOM_CALL = "room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining, [&]() { return planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope, tensor_inventory); });"
 COPY_CTX = "kv.n_ctx_context = inventory->n_ctx_context;"
 NO_DOUBLE_MAX = "std::numeric_limits<double>::max()"
 

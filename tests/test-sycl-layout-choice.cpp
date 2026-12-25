@@ -1555,13 +1555,14 @@ static bool run_kv_context_host_bytes_device_room_test() {
                 no_hint.get_kv_device(0) == 0 && no_hint.get_kv_device(1) == -1, kv_at_512 + slack);
 
     // A room refused by cost with VRAM left over: (b)'s 1% fill refuses both rooms, and the budget holds all eight
-    // triplets and 3.5 MiB more. The context's 4 MiB fits the 512 KiB at n_ctx 512 and that 3.5 MiB, so none goes to
-    // the host; counted against the KV and the room alone (512 KiB), both layers would.
-    const size_t left_over = 2 * dense_bytes + 2 * kv_at_512 + 8 * triplet_bytes + 2 * full_room;
+    // triplets and 1.5 MiB more, which is less than one 1.75 MiB room, so no room is held for free either
+    // (llama.cpp-idar). Layer 1 goes to the host, and layer 0's 2 MiB fits the 512 KiB at n_ctx 512 and that 1.5 MiB;
+    // counted against the KV and the room alone (512 KiB), both layers would go.
+    const size_t left_over = 2 * dense_bytes + 2 * kv_at_512 + 8 * triplet_bytes + kv_at_4096 - 2 * kv_at_512;
     const auto   refused   = ggml_sycl::compute_placement_plan(inventory(), left_over, 0, moe(4096, 1.0, 1), nullptr,
                                                                n_experts, ggml_sycl::host_ledger_budget());
     expect_host("a refused KV context room leaves the context the VRAM the plan leaves free", refused,
-                refused.kv_context_reserve_bytes == 0 && device_triplets(refused) == 8, 0);
+                refused.kv_context_reserve_bytes == 0 && device_triplets(refused) == 8, kv_at_4096 + slack);
 
     // SWA layers are demoted after the full-attention ones: (f)'s plan refuses both rooms and its five triplets fill
     // the budget. The context's 2 MiB + 768 KiB does not fit the 512 KiB at n_ctx 512, so layer 1 (FULL) goes first
@@ -5389,9 +5390,10 @@ static bool run_single_device_moe_mmid_pool_charge_test() {
 
 // The context's host-tier KV leaves the MMID device pool its VRAM (llama.cpp-fqis): the pool is charged to the plan
 // after the planner's running remainder was last cut, so the estimate takes it off the VRAM the plan leaves free. One
-// NVFP4 layer with the route open carries a pool, and its one FULL layer's room is refused by a 1% fill, so the
-// context's KV past the 256 KiB at n_ctx 512 has that free VRAM alone. A context that fills it exactly stays on the
-// device; one that also takes the pool's bytes goes to the host, which a fit that counted the pool as free would miss.
+// NVFP4 layer with the route open carries a pool, and a 1% fill refuses its one FULL layer's room by price. A context
+// that fills the free VRAM exactly takes nothing from an expert or the pool, so its room is held for free
+// (llama.cpp-idar) and it stays on the device. One that also takes the pool's bytes must be refused, keep the pool and
+// go to the host; a certificate that left the pool out would hold that room and lose the pool (llama.cpp-c9vv).
 static bool run_kv_context_host_bytes_mmid_pool_test() {
     constexpr size_t mib    = 1024u * 1024u;
     constexpr size_t cell   = 512;  // 128 K and 128 V f16 elements a cell
@@ -5426,7 +5428,7 @@ static bool run_kv_context_host_bytes_mmid_pool_test() {
                                                  ggml_sycl::host_ledger_budget());
     };
 
-    const auto   probe     = plan_at(4096);
+    const auto   probe     = plan_at(512);
     const size_t pool      = probe.moe_mmid_device_pool_bytes;
     const size_t free_vram = budget > probe.vram_bytes ? budget - probe.vram_bytes : 0;
     if (pool < cell || free_vram == 0 || probe.kv_context_reserve_bytes != 0 || probe.get_kv_device(0) != 0) {
@@ -5441,14 +5443,15 @@ static bool run_kv_context_host_bytes_mmid_pool_test() {
         const uint32_t n_ctx = static_cast<uint32_t>(512 + (over ? free_vram + pool : free_vram) / cell);
         const auto     plan  = plan_at(n_ctx);
         const size_t   want  = over ? n_ctx * cell + slack : 0;
-        if (plan.vram_bytes != probe.vram_bytes || plan.moe_mmid_device_pool_bytes != pool ||
-            plan.kv_context_reserve_bytes != 0 || plan.kv_context_host_bytes != want) {
+        const size_t   room  = over ? 0 : (n_ctx - 512) * cell;
+        if (plan.vram_bytes != probe.vram_bytes + room || plan.moe_mmid_device_pool_bytes != pool ||
+            plan.kv_context_reserve_bytes != room || plan.kv_context_host_bytes != want) {
             printf(
                 "FAIL: the MMID pool's context host-tier KV at n_ctx %u (%s): host-tier KV %zu (want %zu); vram %zu "
-                "(probe %zu), pool %zu (probe %zu), held room %zu\n",
+                "(probe %zu), pool %zu (probe %zu), held room %zu (want %zu)\n",
                 n_ctx, over ? "the free VRAM and the pool" : "the free VRAM", plan.kv_context_host_bytes, want,
-                plan.vram_bytes, probe.vram_bytes, plan.moe_mmid_device_pool_bytes, pool,
-                plan.kv_context_reserve_bytes);
+                plan.vram_bytes, probe.vram_bytes, plan.moe_mmid_device_pool_bytes, pool, plan.kv_context_reserve_bytes,
+                room);
             ok = false;
         }
     }

@@ -40570,14 +40570,17 @@ static kv_context_room_cost weigh_kv_context_room(const placement_kv_info &   kv
 // or gate a hold), and the entries do not change between here and the pack. So the same functions the pack calls, run
 // on a copy of the plan, give each charge exactly: the final primary layouts (gate/up promoted to SOA), the slot
 // recharges, each group's charge and its PP alternate charge. The explicit micro-batch's hold is bounded by its room
-// (hold_explicit_ubatch_room deducts at most room_bytes). The window ring's hold is 0 when every expert fits, which
-// is the only case the bound is used for (kv_room_credit_certified): with no host expert the ring has no slot.
-// Unknown (no credit) with no routed expert, or when a sum overflows.
-static kv_room_pack_bound planner_kv_room_pack_bound(const placement_plan &               plan,
-                                                     const std::vector<size_t> &          moe_indices,
-                                                     int                                  device_id,
-                                                     const placement_kv_info &            kv_info,
-                                                     const ggml_sycl_placement_envelope * envelope) {
+// (hold_explicit_ubatch_room deducts at most room_bytes). The MMID device pool is charged after the pack, and a plan it
+// does not fit loses the MMID route, so the bound counts the pool that every expert on the device would need
+// (llama.cpp-c9vv). The window ring's hold is 0 when every expert fits, which is the only case the bound is used for
+// (kv_room_credit_certified): with no host expert the ring has no slot. Unknown (no credit) with no routed expert, or
+// when a sum overflows.
+static kv_room_pack_bound planner_kv_room_pack_bound(const placement_plan &                     plan,
+                                                     const std::vector<size_t> &                moe_indices,
+                                                     int                                        device_id,
+                                                     const placement_kv_info &                  kv_info,
+                                                     const ggml_sycl_placement_envelope *       envelope,
+                                                     const std::vector<placement_tensor_info> & tensor_inventory) {
     kv_room_pack_bound bound;
     if (moe_indices.empty()) {
         return bound;
@@ -40596,6 +40599,15 @@ static kv_room_pack_bound planner_kv_room_pack_bound(const placement_plan &     
             return bound;
         }
     }
+    for (size_t idx : moe_indices) {
+        placement_entry & entry = dry.entries[idx];
+        entry.on_device         = true;
+        entry.target_device     = device_id;
+    }
+    plan_moe_mmid_workspaces(dry, tensor_inventory, kv_info.n_expert_used);
+    if (!kv_room_checked_add(total, dry.moe_mmid_device_pool_bytes, &total)) {
+        return bound;
+    }
     bound.known = true;
     bound.bytes = total;
     return bound;
@@ -40603,16 +40615,18 @@ static kv_room_pack_bound planner_kv_room_pack_bound(const placement_plan &     
 
 // Takes the device room of the decode KV out of `remaining`, once, in the ledger the experts are packed against. A
 // room that is refused takes nothing, and the context opens as it does with no room asked for.
-static void hold_kv_decode_room(placement_plan &                     plan,
-                                const placement_kv_info &            kv_info,
-                                int                                  device_id,
-                                const std::vector<size_t> &          moe_indices,
-                                const ggml_sycl_placement_envelope * envelope,
-                                size_t &                             remaining) {
+static void hold_kv_decode_room(placement_plan &                           plan,
+                                const placement_kv_info &                  kv_info,
+                                int                                        device_id,
+                                const std::vector<size_t> &                moe_indices,
+                                const ggml_sycl_placement_envelope *       envelope,
+                                const std::vector<placement_tensor_info> & tensor_inventory,
+                                size_t &                                   remaining) {
     size_t pack_bound = 0;  // no routed expert takes nothing
     if (!moe_indices.empty()) {
-        const kv_room_pack_bound bound = planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope);
-        pack_bound                     = bound.known ? bound.bytes : SIZE_MAX;
+        const kv_room_pack_bound bound =
+            planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope, tensor_inventory);
+        pack_bound = bound.known ? bound.bytes : SIZE_MAX;
     }
     plan.decode_room =
         kv_decode_room_plan(placement_kv_decode_room_input(plan, kv_info, device_id, remaining, pack_bound));
@@ -41520,7 +41534,7 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
     if (!planner_kv_pin_device_enabled()) {
         plan_single_device_layer_kv(plan, kv_info, layer_has_attention, device_id, remaining);
         room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining, [&]() {
-            return planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope);
+            return planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope, tensor_inventory);
         });
     }
     // The device room of the decode KV (kv-decode-room.hpp), after the context room and before the routed experts.
@@ -41528,7 +41542,7 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         if (planner_kv_pin_device_enabled()) {
             plan.decode_room.refusal = kv_decode_room_refusal::KV_ON_DEVICE;
         } else {
-            hold_kv_decode_room(plan, kv_info, device_id, moe_indices, envelope, remaining);
+            hold_kv_decode_room(plan, kv_info, device_id, moe_indices, envelope, tensor_inventory, remaining);
         }
     }
 
