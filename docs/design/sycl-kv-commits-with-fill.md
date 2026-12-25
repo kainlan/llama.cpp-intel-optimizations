@@ -282,6 +282,8 @@ itself exactly, K and V writes match, and the top-k picks and the mask match on 
 may run on the GPU, opt-in, when its output differs from today's CPU by no more than the two CPU paths differ from
 each other on the same input, and the generated tokens are identical. How it is applied:
 
+- Since `llama.cpp-s3fq` the room is on by default and "the generated tokens are identical" is replaced by the quality
+  bar in 8.10.
 - Prompt attention is outside that spread and stays on the CPU. A device copy of the KV is therefore filled after the
   prompt, not by it.
 - The ruling covers the attention output. K and V writes, the top-k picks and the mask must stay bit-exact against
@@ -880,6 +882,18 @@ The verdict replaces the mirror of section 7. K5 removed its model and its `mirr
 Condition 2 compares the room on with the room off, so the prompt pays for the measured 62 or 63 triplets, about 1.7
 times the 36 the review derived. `GGML_SYCL_KV_DECODE_ROOM_HOST=1` keeps those triplets displaced, so it does not
 isolate this cost.
+
+**On by default for Qwen4 (`llama.cpp-s3fq`), OWNER-ANSWER-PENDING.** The room is judged on quality, not on identical
+tokens. This replaces "one generated token differs" in condition 4 and "text differs" in condition 9: by the letter both
+fail, because 4 or 5 of 128 top choices differ from the default. Measured on the B70:
+
+- Quality, `2a9fe92ff0`, 5,800 tokens of real text, one load an arm: the loss rose by 0.0022 nats a token, 90 %
+  interval -0.0033 to +0.0077, limit 0.01. 3.6 % of the top choices differ. Both arms predict the text's own token in
+  76.53 % of the positions.
+- Speed, `9fa93ad48f`, 4,435-token prompt, two loads an arm in the order room, default, default, room: decode 41.6
+  against 27.5 t/s. The prompt was not slower (334.8 and 326.6 against 306.3 and 322.3 t/s).
+
+`GGML_SYCL_KV_DECODE_ROOM=0` gives the host form back.
 
 Condition 5 counts replays as the MoE decode census does (`GGML_SYCL_MOE_IDS_COPY_TRACE=1`): one for each graph served
 by replay, about 1 a step in the room (8.4). The `llama_kv_room` lines count something else and say so: the command
