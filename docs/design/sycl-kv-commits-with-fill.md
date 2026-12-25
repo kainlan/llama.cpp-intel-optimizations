@@ -672,9 +672,10 @@ that is the host (`ggml-sycl.cpp:56493`). K5 needs its own allocation.
 **Attention form.** The default host form uses row lists. Device form must set `n_group` to 0 in `sel_group`
 (`models/qwen4exp.cpp:891`) and use the mask, as the measured arms did.
 
-**Reuse.** `can_reuse` of the pool input compares sizes and `n_group` (`models/qwen4exp.cpp:865-873`), not the side.
-With row lists disabled both forms have equal sizes, so a graph of the other form would be reused. K5b adds the form
-there.
+**Reuse.** With row lists disabled the two forms can give equal sizes, so a size check does not tell them apart. Both
+`qwen4exp` graph builders add `llm_graph_input_kv_form` (`models/qwen4exp.cpp`), whose `can_reuse` compares the form.
+It is an input of its own because a graph with dense attention on every layer has no pool input
+(`test-memory-hybrid-idx-reserve` decodes such a model).
 
 **Replay.** Decode splits replay from keyed slots. The key holds every tensor name and the identity and offset of its
 buffer (`ggml-sycl.cpp:124588`), so a slot of one form cannot match the other. The room never moves, so a slot stays

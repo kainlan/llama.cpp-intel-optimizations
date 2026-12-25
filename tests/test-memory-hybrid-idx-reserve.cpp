@@ -175,8 +175,12 @@ struct room_fixture {
     llama_context_ptr dev;
     llama_kv_room *   room = nullptr;  // of `dev`
 
-    bool init(uint32_t n_ctx = 512, uint32_t n_room = 256) {
+    // dense: the GGUF names no compress ratio, so the model has no k-pool and no k-pool graph input
+    bool init(uint32_t n_ctx = 512, uint32_t n_room = 256, bool dense = false) {
         gguf_context_ptr gguf = get_gguf_ctx(LLM_ARCH_QWEN4EXP, moe_mandatory(LLM_ARCH_QWEN4EXP));
+        if (dense) {
+            gguf_remove_key(gguf.get(), "qwen4exp.attention.compress_ratios");
+        }
 
         llama_model_params mp                   = llama_model_default_params();
         mp.progress_callback                    = silent_model_load_progress;
@@ -278,9 +282,9 @@ struct room_fixture {
 // One-token steps in the room give the logits of the host tensors, and each step's graph names the K and V of its own
 // form. A step falls back to the host tensors between two room steps of the same shape, so a graph reused across the
 // forms would name the wrong ones. Each stay before a fallback is long enough for the next step to move in at once.
-static void run_room_decode() {
+static void run_room_decode(bool dense) {
     room_fixture f;
-    if (!f.init()) {
+    if (!f.init(512, 256, dense)) {
         return;
     }
 
@@ -533,7 +537,8 @@ int main() {
     run_room_forced_moves(true);
     run_room_forced_moves(false);
     run_room_reserve();
-    run_room_decode();
+    run_room_decode(false);
+    run_room_decode(true);
     run_room_stay();
     run(true, 1);
     run(false, 3);
