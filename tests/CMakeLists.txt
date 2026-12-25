@@ -4445,6 +4445,29 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
         )
     endforeach()
 
+    # llama.cpp-612r: which kernel runs a few rows of a Q4_0 weight, by the layout the weight is stored in, with each
+    # result against ggml's own Q4_0 dequantisation. It loads no model. The backend reads
+    # GGML_SYCL_Q4_0_MMVQ_MAX_ROWS once per process, so the binary is registered once per bound.
+    add_executable(test-sycl-q4-0-few-rows-backend test-sycl-q4-0-few-rows-backend.cpp)
+    target_link_libraries(test-sycl-q4-0-few-rows-backend PRIVATE ggml-sycl-private-fixtures)
+    target_include_directories(test-sycl-q4-0-few-rows-backend PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_definitions(test-sycl-q4-0-few-rows-backend PRIVATE
+        GGML_SYCL_WARP_SIZE=32
+        GGML_SYCL_PRIVATE_TESTING=1)
+    target_compile_options(test-sycl-q4-0-few-rows-backend PRIVATE "-fsycl" "-Wno-narrowing")
+    target_link_options(test-sycl-q4-0-few-rows-backend PRIVATE "-fsycl")
+    foreach(rows 8 15)
+        add_test(NAME test-sycl-q4-0-few-rows-backend-max${rows} COMMAND $<TARGET_FILE:test-sycl-q4-0-few-rows-backend>)
+        set_tests_properties(test-sycl-q4-0-few-rows-backend-max${rows} PROPERTIES
+            LABELS "sycl;mmvq;quant;soa;device;gpu-serial"
+            ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_Q4_0_MMVQ_MAX_ROWS=${rows};LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+            RUN_SERIAL TRUE
+            SKIP_RETURN_CODE 77
+            TIMEOUT 300
+        )
+    endforeach()
+
     # Column-split form of the Q8_0 matvec against its row form and a CPU reference, SOA and coalesced. The cases are
     # in test-sycl-mmvq-q8-0-column-split-cases.h: the decode-profile shapes with and without a fused addend, SOA row
     # slices, and row counts that leave padded rows in the last work-group of each layout. It runs the production
