@@ -95,11 +95,12 @@ and on ordinary text. If ordinary text loses speed, add the gate.
 
 ## Open questions
 
-1. Do we lose accepted tokens to rounding? By reading, our DFlash-2 path matches the authors' code, vLLM, SGLang and
-   B-Line in every step (llama.cpp-lgwc), so a fault is unlikely. The 5.66 on HumanEval that an earlier version of this
-   page compared with belongs to another pair: Glimmer 1.0 with incoai's drafter, at block 16. We found no published
-   figure for ours, Glimmer 1.5 with Meta's drafter, on that benchmark. What is left is numeric: the Q4_0 drafter and its
-   8-bit activations. Test: the run published in upstream pull request 35740 (2.58 tokens a round at `n-max` 3), then
-   f16 activations against the default, then a Q8_0 or BF16 drafter.
+1. Answered (llama.cpp-lgwc): we lose no accepted tokens by running on the card. By reading, our DFlash-2 path matches the
+   authors' code, vLLM, SGLang and B-Line in every step. Measured on the B70 along the text of a CPU run (upstream pull
+   request 35740's prompt, `n-max` 3), at the 91 positions where the CPU run drafted, the CPU accepts 1.48 tokens and the
+   card 1.49. Whole runs differ (2.79 tokens a round on the CPU, 2.30 on the card) because the two texts part early. The
+   drafter's 8-bit activations cost nothing measurable, and neither does reuse of the prompt cache (llama.cpp-lj5z). The
+   5.66 on HumanEval that an earlier version of this page compared with belongs to another pair: Glimmer 1.0 with
+   incoai's drafter, at block 16. Not measured: a Q8_0 or BF16 drafter (llama.cpp-ls16).
 2. How much of the last 5 ms of the target pass is launch gaps, logits readback or primitive creation?
 3. Does a replaced oneDNN primitive cost microseconds or milliseconds (e0mp)?
