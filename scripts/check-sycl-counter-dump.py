@@ -38,6 +38,7 @@ gate to fail with that RED's message, so a check that can no longer fail is caug
 """
 
 import argparse
+import functools
 import os
 import re
 import sys
@@ -232,6 +233,12 @@ PRINTER = "unified_cache_test_counter_dump"
 SRC_EXT = (".cpp", ".hpp", ".h", ".c", ".inc")
 
 
+COMMENT_OR_QUOTE = re.compile(r"[/\"']")
+
+
+# check() runs once per mutant and a mutant changes one file, so what is derived from a text alone is cached. The sizes
+# hold every file of the tree (about 480) and the last few mutants.
+@functools.lru_cache(maxsize=512)
 def strip_comments(text):
     """Blank out comments, keeping every newline (so line numbers survive) and string/char literals."""
     out = []
@@ -271,8 +278,10 @@ def strip_comments(text):
                 out.append(quote)
                 i += 1
         else:
-            out.append(c)
-            i += 1
+            special = COMMENT_OR_QUOTE.search(text, i + 1)
+            end = special.start() if special else n
+            out.append(text[i:end])
+            i = end
     return "".join(out)
 
 
@@ -297,6 +306,7 @@ def macro_polarity(expr):
     return -1 if negative else 0
 
 
+@functools.lru_cache(maxsize=512)
 def compiled_lines(text):
     """For each line, (compiled, cause) with the macro undefined. cause names why a line is gated."""
     lines = text.split("\n")
@@ -367,6 +377,18 @@ def read_tree(root):
     return files, cmake
 
 
+def naming(texts, literal):
+    """The (file, text) pairs that hold `literal`: `in` is many times faster than a pattern that starts with \\b, so a
+    scan of the tree for a name reads only these."""
+    return [(rel, text) for rel, text in texts.items() if literal in text]
+
+
+def counter_uses(text):
+    """Every `dump_counter::<name>` of `text` as (name, offset), in one pass; not one inside a longer name."""
+    return [(m.group(1), m.start()) for m in re.finditer(r"dump_counter::(\w+)", text)
+            if m.start() == 0 or not re.match(r"\w", text[m.start() - 1])]
+
+
 def macro_list(text, define):
     """(text, first line) of a continued `#define NAME(X)` list, or (None, None)."""
     lines = text.split("\n")
@@ -407,6 +429,7 @@ def function_body_range(text, name):
 DEFINITION_TAIL = re.compile(r"\s*(?:\{|const\b|noexcept\b|override\b|final\b|try\b|->|:(?!:))")
 
 
+@functools.lru_cache(maxsize=256)
 def function_text(text, qualified_name):
     """The text of the function definition `qualified_name(...) ... { ... }`, or None.
 
@@ -536,7 +559,7 @@ def check(files, cmake):
 
     # The printer: defined once, registered with atexit once.
     defs = []
-    for rel, text in stripped.items():
+    for rel, text in naming(stripped, PRINTER):
         for m in re.finditer(r"\bvoid\s+" + PRINTER + r"\s*\(\s*\)\s*\{", text):
             defs.append((rel, m))
     if len(defs) != 1:
@@ -561,7 +584,7 @@ def check(files, cmake):
                 fails.append(f"H13 M74: format string missing from the printer: {fmt}")
 
     registrations = []
-    for rel, text in stripped.items():
+    for rel, text in naming(stripped, PRINTER):
         for m in re.finditer(r"std::atexit\s*\(\s*" + PRINTER + r"\s*\)", text):
             registrations.append((rel, line_of(text, m.start())))
     if len(registrations) != 1:
@@ -576,7 +599,7 @@ def check(files, cmake):
 
     # Which landing steps are on this tree.
     b2_landed = bool(B2_SENTINEL.search(cache_text))
-    b1_landed = any(B1_SENTINEL.search(t) for t in stripped.values())
+    b1_landed = any(B1_SENTINEL.search(t) for _, t in naming(stripped, "ggml_sycl_fattn_onednn_dispatch_routed"))
 
     # The table: the counter and snapshot macros.
     where = None
@@ -657,22 +680,18 @@ def check(files, cmake):
 
     # Every occurrence of a registered counter (an increment, a definition, a _for_testing accessor
     # that reads one) lies in a compiled region.
+    counter_files = naming(stripped, "dump_counter::")
+    uses = {}
+    for rel, text in counter_files:
+        for name, at in counter_uses(text):
+            uses.setdefault(name, []).append((rel, line_of(text, at)))
     for name, _, _ in FIELDS:
-        tok = re.compile(r"\bdump_counter::" + re.escape(name) + r"\b")
-        for rel, text in stripped.items():
-            for m in tok.finditer(text):
-                ln = line_of(text, m.start())
-                ok, cause = comp[rel][ln - 1]
-                if not ok:
-                    fails.append(f"H13 M74: counter {name} gated ({rel}:{ln})")
+        for rel, ln in uses.get(name, []):
+            ok, cause = comp[rel][ln - 1]
+            if not ok:
+                fails.append(f"H13 M74: counter {name} gated ({rel}:{ln})")
     for name in REQUIRED_PRODUCERS:
-        tok = re.compile(r"\bdump_counter::" + re.escape(name) + r"\b")
-        live = 0
-        for rel, text in stripped.items():
-            for m in tok.finditer(text):
-                if comp[rel][line_of(text, m.start()) - 1][0]:
-                    live += 1
-        if live == 0:
+        if not any(comp[rel][ln - 1][0] for rel, ln in uses.get(name, [])):
             fails.append(f"H13 M74: counter {name} gated: no compiled use on this tree")
 
     # Every step-0 snapshot entry has a compiled producer, in the function that owns its capture point.
@@ -765,7 +784,7 @@ def check(files, cmake):
     for name in NOT_CAPTURED_FIELDS:
         if pred is None or not re.search(r"\bdump_counter::" + name + r"\b", pred):
             fails.append(f"H13 G0: {name} is not named by dump_counter_captured, so the printer would print a zero")
-        for rel, text in stripped.items():
+        for rel, text in counter_files:
             for m in re.finditer(r"dump_counter_add(?:_key)?\s*\(\s*(?:ggml_sycl::)?dump_counter::" + name + r"\b", text):
                 fails.append(f"H13 G0: {name} has an increment ({rel}:{line_of(text, m.start())}) "
                              f"but is declared not captured")
@@ -786,7 +805,7 @@ def check(files, cmake):
     if armed_fn is not None and not re.search(r"\bstatic\s+const\s+bool\b", armed_fn):
         fails.append("H13 I-2: ggml_sycl_dump_report_armed is not a function-local static const bool, so every "
                      "call reads the environment")
-    for rel, text in stripped.items():
+    for rel, text in naming(stripped, "unified_cache_dump_report_enabled"):
         if rel in ("unified-cache.cpp", "unified-cache.hpp"):
             continue
         scan = text.replace(armed_fn, "") if (rel == "ggml-sycl.cpp" and armed_fn) else text
@@ -885,7 +904,7 @@ def check(files, cmake):
                 fails.append(f"H13 M74(c): the chokepoint reads cache->{m.group(1)} before the trace gate")
         if re.search(r"\ballocator\b|\blargest_free", choke):
             fails.append("H13 M74(c): the chokepoint reaches a zone allocator")
-    for rel, text in stripped.items():
+    for rel, text in naming(stripped, "unified_cache_zone_refusal"):
         for m in re.finditer(r"\bunified_cache_zone_refusal\s*\(([^;]*)\)\s*;", text):
             for fig in ZONE_ALLOCATOR_FIGURES:
                 if re.search(r"\b" + fig + r"\b", m.group(1)):
@@ -1161,11 +1180,15 @@ def mutation_matrix(files, cmake):
                  with_cache(cache_raw.replace(arena_read, "if (!ext_alloc_trace_enabled()) {\n        return;\n    }\n    " + arena_read, 1)),
                  cmake))
 
-    # The chokepoint reads an allocator figure, in its body and at a call.
+    # The chokepoint reads an allocator figure, in its body and at a call. Other functions read zone_used too,
+    # so the planted read goes into the chokepoint's own definition.
+    choke_at = cache_raw.index("void unified_cache_zone_refusal(const alloc_request & req,")
+    def in_choke(new_read):
+        return cache_raw[:choke_at] + cache_raw[choke_at:].replace("cache->zone_used(zone)", new_read, 1)
     muts.append(("chokepoint reads zone_largest_free", "H13 M74(c): the chokepoint reads cache->zone_largest_free",
-                 with_cache(cache_raw.replace("cache->zone_used(zone)", "cache->zone_largest_free(zone)", 1)), cmake))
+                 with_cache(in_choke("cache->zone_largest_free(zone)")), cmake))
     muts.append(("chokepoint reads an unnamed figure", "H13 M74(c): the chokepoint reads cache->zone_free_bytes",
-                 with_cache(cache_raw.replace("cache->zone_used(zone)", "cache->zone_free_bytes(zone)", 1)), cmake))
+                 with_cache(in_choke("cache->zone_free_bytes(zone)")), cmake))
     anchor = "    const alloc_constraints & constraints = req.intent.constraints;\n    if (constraints.cascade_step) {"
     muts.append(("chokepoint reads the cache before the trace gate",
                  "H13 M74(c): the chokepoint reads cache->zone_used before the trace gate",

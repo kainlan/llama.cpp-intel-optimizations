@@ -2256,6 +2256,9 @@ cached bundles also hold.
    windowed WOQ arm, whose phase repacks the window's slots before its read gate; MXFP4's WOQ arm never takes them
    (Inkling Task 29f2 (llama.cpp-8rmg)). Once drained, a decline of a node the direct MMID route deferred re-enters
    that route instead of throwing (`pp_batched_drained`); the GEMM stage's failure still throws.
+   The `Q8_0` staged-dot arm (`staged_dot`, added after those lines were read) has one more reader: `pp_q8_dot` takes a
+   deferred expert's pointer by value into a plain kernel on the same stream, so `done` and the drain's barrier cover it
+   too. On that arm `dequant_phase_batched` returns before any launch and leaves every expert to the per-expert loop.
 6. The exception exit. Any other exception after the first submission unwinds through `lease_hold`'s destructor (gs
    102372-102391), which drains as step 5 does on any exit that has not held the leases. The calls that can throw there
    are many; among them a later launch of a repack or a dequant, the profile markers and the kernel profiler's record,
