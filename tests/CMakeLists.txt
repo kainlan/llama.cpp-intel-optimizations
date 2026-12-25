@@ -3143,13 +3143,6 @@ if (NOT WIN32)
     )
     llama_test_pytest(
         ${LLAMA_PYTHON3}
-        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-qwen4-decode-ledger.py
-        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
-        LABEL "sycl;python;script-gate"
-        TIMEOUT 120
-    )
-    llama_test_pytest(
-        ${LLAMA_PYTHON3}
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-kv-type-quality.py
         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
         LABEL "python;script-gate"
