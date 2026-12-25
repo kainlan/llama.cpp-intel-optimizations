@@ -8,7 +8,7 @@
 //   K=4096  output.weight   the same width stored SOA, which takes the SOA route
 //
 // Each product is compared with a host reference built from ggml's own Q4_0 dequantisation of the bytes that were
-// set. The kernel that ran is read from the backend's route trace: its dispatched-* stage is printed after the kernel
+// set, with the activations as the kernel that ran reads them (F16, or reference_mul_mat_q8). The kernel that ran is read from the backend's route trace: its dispatched-* stage is printed after the kernel
 // ran, and its resolved= field is the layout the weight is in.
 //
 // GPU work runs only from the lead session, one binary at a time:
@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -54,25 +55,6 @@ std::vector<float> make_values(size_t n, uint32_t seed) {
     return out;
 }
 
-// The activations as the decode and MMQ kernels read them: 8 bits against one scale for each block.
-std::vector<float> round_to_q8(const std::vector<float> & x) {
-    std::vector<float> out(x.size(), 0.0f);
-    for (size_t at = 0; at + QK <= x.size(); at += QK) {
-        float amax = 0.0f;
-        for (int64_t j = 0; j < QK; ++j) {
-            amax = std::max(amax, std::fabs(x[at + j]));
-        }
-        if (amax == 0.0f) {
-            continue;
-        }
-        const float d = amax / 127.0f;
-        for (int64_t j = 0; j < QK; ++j) {
-            out[at + j] = std::nearbyint(x[at + j] / d) * d;
-        }
-    }
-    return out;
-}
-
 // out[m][n] = sum_k(w[n][k] * x[m][k])
 std::vector<float> reference_mul_mat(const std::vector<float> & w,
                                      const std::vector<float> & x,
@@ -88,6 +70,58 @@ std::vector<float> reference_mul_mat(const std::vector<float> & w,
                        static_cast<double>(x[static_cast<size_t>(m * ncols + k)]);
             }
             out[static_cast<size_t>(m * rows + n)] = static_cast<float>(sum);
+        }
+    }
+    return out;
+}
+
+// The reference of the kernels that read the activations in 8 bits (MMVQ and MMQ). Each block of 32 activations is
+// stored as 8-bit values x8, a scale d8 = amax / 127 and the sum s of the EXACT activations, d8 and s in fp16. For
+// each weight block a kernel computes d4 * (d8 * sum(q * x8) - 8 * s), q being the stored quants 0..15. With
+// w = d4 * (q - 8) that is the product of w and d8 * x8, plus 8 * d4 * (d8 * sum(x8) - s) for each block: the rounding
+// of the activations enters the first term, and s, which was not rounded to 8 bits, brings it in once more.
+std::vector<float> reference_mul_mat_q8(const std::vector<float> &   w,
+                                        const std::vector<uint8_t> & blocks,
+                                        const std::vector<float> &   x,
+                                        int64_t                      ncols,
+                                        int64_t                      rows,
+                                        int64_t                      batch) {
+    const int64_t      blocks_per_row = ncols / QK;
+    std::vector<float> xq(x.size(), 0.0f);                                            // d8 * x8
+    std::vector<float> sum_error(static_cast<size_t>(batch * blocks_per_row), 0.0f);  // d8 * sum(x8) - s
+    for (size_t at = 0; at + QK <= x.size(); at += QK) {
+        float amax = 0.0f;
+        float sum  = 0.0f;
+        for (int64_t j = 0; j < QK; ++j) {
+            amax = std::max(amax, std::fabs(x[at + j]));
+            sum += x[at + j];
+        }
+        if (amax == 0.0f) {
+            continue;
+        }
+        const float d       = amax / 127.0f;
+        const float d8      = ggml_fp16_to_fp32(ggml_fp32_to_fp16(d));
+        int         sum_of8 = 0;
+        for (int64_t j = 0; j < QK; ++j) {
+            const float x8 = std::round(x[at + j] / d);
+            xq[at + j]     = x8 * d8;
+            sum_of8 += static_cast<int>(x8);
+        }
+        sum_error[at / QK] = d8 * static_cast<float>(sum_of8) - ggml_fp16_to_fp32(ggml_fp32_to_fp16(sum));
+    }
+
+    std::vector<float> out        = reference_mul_mat(w, xq, ncols, rows, batch);
+    const size_t       block_size = ggml_type_size(GGML_TYPE_Q4_0);
+    for (int64_t n = 0; n < rows; ++n) {
+        for (int64_t b = 0; b < blocks_per_row; ++b) {
+            ggml_fp16_t stored;  // a Q4_0 block starts with its scale
+            std::memcpy(&stored, blocks.data() + static_cast<size_t>(n * blocks_per_row + b) * block_size,
+                        sizeof(stored));
+            const float d4 = ggml_fp16_to_fp32(stored);
+            for (int64_t m = 0; m < batch; ++m) {
+                out[static_cast<size_t>(m * rows + n)] +=
+                    8.0f * d4 * sum_error[static_cast<size_t>(m * blocks_per_row + b)];
+            }
         }
     }
     return out;
@@ -282,10 +316,12 @@ void run_case(ggml_backend_t backend, const weight_case & w, int64_t batch, int6
         return;
     }
 
-    // The unified arm reads the activations in F16. Every other kernel these products meet reads them in 8 bits.
+    // The unified arm reads the activations in F16, within its looser tolerance of the F32 product. Every other kernel
+    // these products meet reads them in 8 bits.
     const float              rel  = unified ? 1e-2f : 1e-3f;
     const float              abs_ = unified ? 5e-2f : 1e-2f;
-    const std::vector<float> ref  = reference_mul_mat(dense, unified ? act : round_to_q8(act), w.ncols, w.rows, batch);
+    const std::vector<float> ref  = unified ? reference_mul_mat(dense, act, w.ncols, w.rows, batch) :
+                                              reference_mul_mat_q8(dense, blocks, act, w.ncols, w.rows, batch);
     std::vector<float>       got(ref.size());
     ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
     size_t violations = 0;
