@@ -134,6 +134,9 @@ FILES = [
     "fattn.cpp",
     "fattn-onednn.cpp",  # ggml_sycl_flash_attn_ext_onednn, the default prompt route
     "fattn-dpas.cpp",
+    # flash attention over a K/V row list: ggml_sycl_fattn_rows (fattn.cpp) -> qsa_rows::launch, for the qwen4exp
+    # graph's ggml_flash_attn_ext_rows of up to 4 query rows (the plan declines more)
+    "fattn-qsa-rows.cpp",
     "fattn-tile.cpp",
     "fattn-esimd-f16.hpp",
     "fattn-mma.hpp",

@@ -8653,6 +8653,10 @@ struct ggml_backend_sycl_context {
         const void * rel_kv_pos                   = nullptr;
         int64_t      rel_table_ne[GGML_MAX_DIMS]  = { 0, 0, 0, 0 };
         int64_t      rel_kv_pos_ne[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
+
+        // the K/V row list (src[5]): a replay reads the list it recorded, not the one the op has now
+        const void * rows                   = nullptr;
+        int64_t      rows_ne[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
     };
 
     std::vector<fa_graph_ptr_snapshot> fa_graph_ptrs;
