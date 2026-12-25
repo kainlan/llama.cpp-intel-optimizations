@@ -164,6 +164,7 @@
 #include "ggml-sycl/q4-prompt.hpp"
 #include "ggml-sycl/quantize.hpp"
 #include "ggml-sycl/queue-profiling.hpp"
+#include "ggml-sycl/qwen4-decode-gdn.hpp"
 #include "ggml-sycl/qwen4-decode-moe.hpp"
 #include "ggml-sycl/repeat_back.hpp"
 #include "ggml-sycl/residency-probe.hpp"
@@ -121606,16 +121607,22 @@ static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                
     return chain + g.count;
 }
 
-// What makes every block of this context keep its nodes: a recorded graph, a split, an offload, a probe or a trace.
-static bool ggml_sycl_qwen4_decode_moe_observed(ggml_backend_sycl_context & ctx) {
-    return ggml_sycl_fusion_env_disabled() || ctx.graph_recording_dispatch || ggml_sycl_graph_recording_this_thread() ||
-           g_sycl_tp_config.enabled || g_sycl_tp_config.is_multiprocess || ggml_sycl_info().total_gpu_count != 1 ||
+// What keeps the nodes of both fused Qwen4 decode stages on the ordinary path: a split, an offload, a probe or a trace.
+static bool ggml_sycl_qwen4_decode_observed(ggml_backend_sycl_context & ctx) {
+    return ggml_sycl_fusion_env_disabled() || g_sycl_tp_config.enabled || g_sycl_tp_config.is_multiprocess ||
+           ggml_sycl_info().total_gpu_count != 1 ||
            ggml_sycl_cpu_offload_active_for_compute(ggml_sycl_cpu_offload_enabled(), ggml_sycl_info().has_cpu_device,
                                                     &ctx) ||
            ggml_sycl_nan_check_enabled() || ggml_sycl::sycl_timeline_records_spans() ||
            ggml_sycl_kernel_profile_enabled() || ggml_sycl_op_timing_mode() ||
            ggml_sycl_mul_mat_route_trace_enabled() || ggml_sycl_tensor_trace_pattern() ||
            ggml_sycl_debug_sync_any_enabled() || routing_index_capture_enabled();
+}
+
+// A recorded graph keeps the MoE block's nodes too.
+static bool ggml_sycl_qwen4_decode_moe_observed(ggml_backend_sycl_context & ctx) {
+    return ctx.graph_recording_dispatch || ggml_sycl_graph_recording_this_thread() ||
+           ggml_sycl_qwen4_decode_observed(ctx);
 }
 
 static ggml_sycl_qwen4_moe_hooks ggml_sycl_qwen4_decode_moe_hooks(ggml_backend_sycl_context & ctx,
@@ -121705,6 +121712,41 @@ static int ggml_sycl_qwen4_decode_moe_dispatch(ggml_backend_sycl_context &      
 
     ggml_sycl_q4_bindings bindings{ ctx.device, {} };
     return ggml_sycl_qwen4_decode_moe_try(ctx, cgraph, i, end, ggml_sycl_qwen4_decode_moe_hooks(ctx, bindings));
+}
+
+// One end of a resident Qwen4 recurrent layer (qwen4-decode-gdn.hpp, GGML_SYCL_QWEN4_FUSED_DECODE=2) at node i,
+// ending before `end`; asked wherever the MoE block is. Unlike that block it also records into a command graph.
+// Returns the nodes consumed, or 0.
+static int ggml_sycl_qwen4_decode_gdn_dispatch(ggml_backend_sycl_context &                     ctx,
+                                               ggml_cgraph *                                   cgraph,
+                                               const int                                       i,
+                                               const int                                       end,
+                                               const std::unordered_set<const ggml_tensor *> * fused_nodes) {
+    const ggml_op op = cgraph->nodes[i]->op;
+    if (!ggml_sycl_qwen4_decode_gdn_enabled() || (op != GGML_OP_SSM_CONV && op != GGML_OP_RMS_NORM)) {
+        return 0;
+    }
+    ggml_sycl::qwen4_gdn::block b;
+    if (ggml_sycl_qwen4_decode_observed(ctx) || !ggml_sycl::qwen4_gdn::walk(cgraph, i, b) || b.last >= end) {
+        return 0;
+    }
+    for (ggml_tensor * node : b.nodes) {
+        if ((fused_nodes && fused_nodes->count(node)) ||
+            ggml_sycl_moe_precomputed_skip_contains(g_moe_precomputed_mmid_skip, node, ctx.device)) {
+            return 0;
+        }
+    }
+    for (int n = i; n <= b.last; n++) {
+        const ggml_tensor * node = cgraph->nodes[n];
+        if (!ggml_sycl_is_noop(node)) {
+            flush_pending_cpu_scatter_if_consumed(node, ctx.device);
+            flush_pending_secondary_scatter_if_consumed(node, ctx.device);
+            flush_pending_attn_if_consumed(node, ctx.device);
+        }
+    }
+
+    ggml_sycl_q4_bindings bindings{ ctx.device, {} };
+    return ggml_sycl_qwen4_decode_gdn_try(ctx, cgraph, i, end, ggml_sycl_qwen4_decode_moe_hooks(ctx, bindings));
 }
 #endif
 
@@ -122818,6 +122860,17 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 !dense_run.ranges_active() && !do_nan_check && !timeline_spans_enabled) {
                 const int consumed =
                     ggml_sycl_qwen4_decode_moe_dispatch(*sycl_ctx, cgraph, i, cgraph->n_nodes, &fused_nodes);
+                if (consumed) {
+                    gpu_queue_dirty = true;
+                    i += consumed - 1;
+                    continue;
+                }
+            }
+            if ((node->op == GGML_OP_SSM_CONV || node->op == GGML_OP_RMS_NORM) && !disable_fusion &&
+                !cpu_offload_active && !host_compute_enabled && !dense_run.ranges_active() && !do_nan_check &&
+                !timeline_spans_enabled) {
+                const int consumed =
+                    ggml_sycl_qwen4_decode_gdn_dispatch(*sycl_ctx, cgraph, i, cgraph->n_nodes, &fused_nodes);
                 if (consumed) {
                     gpu_queue_dirty = true;
                     i += consumed - 1;
@@ -127512,12 +127565,15 @@ static bool moe_graph_dispatch_direct_node(ggml_backend_sycl_context * sycl_ctx,
     return true;
 }
 
-// The fused Qwen4 block at node i of a keyed split's direct run [.., end). True leaves i at the block's last node.
+// A fused Qwen4 stage at node i of a keyed split's run [.., end). True leaves i at the stage's last node.
 static bool moe_graph_dispatch_qwen4_block(ggml_backend_sycl_context * sycl_ctx,
                                            ggml_cgraph *               cgraph,
                                            int &                       i,
                                            const int                   end) {
-    const int consumed = ggml_sycl_qwen4_decode_moe_dispatch(*sycl_ctx, cgraph, i, end, nullptr);
+    int consumed = ggml_sycl_qwen4_decode_moe_dispatch(*sycl_ctx, cgraph, i, end, nullptr);
+    if (consumed == 0) {
+        consumed = ggml_sycl_qwen4_decode_gdn_dispatch(*sycl_ctx, cgraph, i, end, nullptr);
+    }
     if (consumed == 0) {
         return false;
     }
@@ -127597,7 +127653,9 @@ static void moe_graph_record_segment_slot(ggml_backend_sycl_context *           
             for (int i = item.start; i < item.end; i++) {
                 recording_node_index = i;
                 recording_node       = cgraph->nodes[i];
-                moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+                if (!moe_graph_dispatch_qwen4_block(sycl_ctx, cgraph, i, item.end)) {
+                    moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+                }
             }
             end_guard.open = false;
             seg_graph.end_recording();

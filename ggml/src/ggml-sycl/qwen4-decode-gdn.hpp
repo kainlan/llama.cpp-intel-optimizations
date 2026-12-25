@@ -10,8 +10,9 @@
 // The gated delta net between them, and every recurrent and convolution state tensor, stay with the ordinary walk. The
 // plan part here needs no SYCL, so a host test checks the decline table; the kernels are in qwen4-decode-gdn.cpp.
 //
-// Env GGML_SYCL_QWEN4_FUSED_DECODE=2 turns it on (with the fused MoE block); unset, or 1, leaves it off.
-// ggml_sycl_qwen4_decode_gdn_enabled() is the one place that reads it for this stage.
+// Env GGML_SYCL_QWEN4_FUSED_DECODE=2 turns it on; unset, or any other value, leaves it off. The fused MoE block reads
+// the same variable and is on unless it is 0. ggml_sycl_qwen4_decode_gdn_enabled() is the one place that reads it for
+// this stage.
 #pragma once
 
 #include "qwen4-decode-moe.hpp"
@@ -38,13 +39,13 @@ constexpr int BA_OUT     = 2 * V_HEADS;  // beta rows, then alpha rows
 constexpr int OUT_IN     = HEAD_DIM * V_HEADS;
 constexpr int MAX_ROWS   = 4;
 
-constexpr int64_t REQUIRED_WORK_GROUP = 8 * 32;
+constexpr int64_t REQUIRED_WORK_GROUP = 16 * 32;  // of the output MUL_MAT, the widest launch
 
 enum class stage : uint8_t { CONV_TO_GDN, GDN_TO_OUT };
 
 enum class decline : int {
     NONE = 0,
-    OBSERVERS,  // something watches or rewrites a node: a probe, a trace, offload, a split, a recorded graph
+    OBSERVERS,  // no in-order queue; the dispatcher keeps a probe, a trace, an offload or a split from asking
     TOPOLOGY,   // the nodes are not the Qwen4 recurrent layer
     PLE_LAYER,  // the layer also runs the per-layer-embedding convolution, or its number cannot be told
     ROWS,       // not 1 to MAX_ROWS
@@ -648,7 +649,8 @@ bool ggml_sycl_qwen4_decode_gdn_enabled();
 
 // Runs the stage that starts at node i of cgraph and ends before `end`, if the env turns it on and every fact allows.
 // Returns the number of nodes consumed, or 0 with nothing submitted and nothing marked. The caller has checked the
-// observers (a probe, a trace, a split, a recorded graph) before it calls. The hooks are the MoE block's.
+// observers (a probe, a trace, an offload, a split) before it calls; a recording command graph is allowed. The hooks
+// are the MoE block's.
 int ggml_sycl_qwen4_decode_gdn_try(ggml_backend_sycl_context &       ctx,
                                    ggml_cgraph *                     cgraph,
                                    int                               i,
