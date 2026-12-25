@@ -1317,6 +1317,15 @@ struct placement_plan {
         return available > dense_hold_room_bytes ? available - dense_hold_room_bytes : 0;
     }
 
+    // llama.cpp-wr5u: per device, the room of the shared zone this plan left free for the draft model the process was
+    // started with (placement_plan_keep_draft_room). No entry and no KV is charged to it. Empty with none announced.
+    std::map<int, size_t> draft_kept_bytes;
+
+    size_t draft_kept_for(int device) const {
+        const auto it = draft_kept_bytes.find(device);
+        return it == draft_kept_bytes.end() ? 0 : it->second;
+    }
+
     // The device bytes of routed experts that room cost: the stored bytes a first-fit pack with the room added back
     // puts on the device, minus those the real pack put there (net). A load fact, for the log and the planner tests;
     // the runtime never promotes the experts back (fkpg).
@@ -10541,8 +10550,9 @@ size_t unified_cache_kv_arena_used(int device_id);
 // load in progress can put on the device -- kv_weight_capacity() of its budget
 // and the zone, less what other live models hold in the zone
 // (unified_cache::other_models_held_bytes(), also written to
-// *other_models_held). It is a before-materialization question, so the
-// planners pack weights against it.
+// *other_models_held), less `kept_for_draft`, the room a plan already made
+// left free for a draft model (placement_plan::draft_kept_for). It is a
+// before-materialization question, so the planners pack weights against it.
 // `multi_device` mirrors the multi-device planner, which does not read a
 // per-device zone out of the single GLOBAL cache.
 //
@@ -10559,7 +10569,15 @@ size_t unified_cache_kv_arena_used(int device_id);
 size_t unified_cache_kv_weight_capacity(int      device_id,
                                         size_t   vram_budget,
                                         bool     multi_device,
-                                        size_t * other_models_held = nullptr);
+                                        size_t * other_models_held = nullptr,
+                                        size_t   kept_for_draft    = 0);
+// llama.cpp-wr5u: the bytes of the shared zone the draft model the process was started with needs on `device_id` (its
+// weights and its context), announced before the target model is loaded and taken back after its first context
+// (ggml_backend_sycl_announce_draft_model). A plan made while it stands leaves that room as
+// placement_plan_keep_draft_room says. Reading it consumes nothing, so every plan of the load sees the same figure.
+void   unified_cache_announce_draft_model(int device_id, size_t bytes);
+void   unified_cache_clear_draft_announcement();
+size_t unified_cache_draft_model_bytes(int device_id);
 size_t unified_cache_kv_vram_available(int device_id, bool multi_device);
 // Whether the effective cache mode (AUTO resolved) is GLOBAL, so the runtime-
 // context transaction can warn that a multi-device plan is unsupported there.

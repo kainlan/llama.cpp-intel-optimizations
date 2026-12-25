@@ -245,6 +245,21 @@ common_memory_reports common_measure_memory(common_params & params) {
     return res;
 }
 
+uint32_t common_model_n_ctx_train(const std::vector<std::string> & paths_model,
+                                  const llama_model_params *       mparams,
+                                  ggml_log_level                   log_level) {
+    common_fit_log_scope log_scope(log_level);
+
+    llama_model_params mparams_copy = *mparams;
+    mparams_copy.vocab_only         = true;
+
+    llama_model_ptr model(common_model_load(paths_model, mparams_copy));
+    if (!model) {
+        throw std::runtime_error("failed to load model");
+    }
+    return llama_model_n_ctx_train(model.get());
+}
+
 common_device_memory_data_vec common_get_device_memory_data(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,

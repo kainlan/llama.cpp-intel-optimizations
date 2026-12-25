@@ -104,6 +104,11 @@ struct common_device_memory_data {
 
 using common_device_memory_data_vec = std::vector<common_device_memory_data>;
 
+// The context the model was trained with, read by a vocabulary-only load; throws on failure.
+uint32_t common_model_n_ctx_train(const std::vector<std::string> & paths_model,
+                                  const llama_model_params *       mparams,
+                                  ggml_log_level                   log_level);
+
 // Load a model + context with no_alloc and return the per-device memory breakdown.
 common_device_memory_data_vec common_get_device_memory_data(
      const std::vector<std::string> & paths_model,

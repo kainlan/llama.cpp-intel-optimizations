@@ -14904,7 +14904,8 @@ static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_measu
             const size_t kv   = load_plan.device_kv_vram_bytes(device);
             non_kv            = used > kv ? used - kv : 0;
         }
-        const size_t capacity = ggml_sycl::unified_cache_kv_weight_capacity(device, budget, load_plan.multi_device);
+        const size_t capacity = ggml_sycl::unified_cache_kv_weight_capacity(device, budget, load_plan.multi_device,
+                                                                            nullptr, load_plan.draft_kept_for(device));
         headroom.push_back(load_plan.kv_capacity_after_dense_hold(capacity > non_kv ? capacity - non_kv : 0));
     }
 
@@ -16602,7 +16603,8 @@ static size_t ggml_sycl_ring_plan_weight_room(int device, const ggml_sycl::place
             }
         }
     }
-    return ggml_sycl::unified_cache_kv_weight_capacity(device, budget, plan.multi_device);
+    return ggml_sycl::unified_cache_kv_weight_capacity(device, budget, plan.multi_device, nullptr,
+                                                       plan.draft_kept_for(device));
 }
 
 // Why a ring decision read no WEIGHT room under the planner that made `plan`, from the figure
@@ -51157,10 +51159,12 @@ static void ggml_sycl_preload_model_weights() {
                             // when the cache-local one is not -- that would reserve against a
                             // plan the allocator is not honouring.
                             const auto   plan_owner   = ggml_sycl::coherent_cache_placement_plan_owner(cache);
+                            // The room the plan left free for a draft model is owed to it too (llama.cpp-wr5u).
                             const size_t woq_headroom = plan_owner ?
                                                             (plan_owner->vram_bytes > dense_primary_staged_bytes ?
                                                                  plan_owner->vram_bytes - dense_primary_staged_bytes :
-                                                                 0) :
+                                                                 0) +
+                                                                plan_owner->draft_kept_for(device) :
                                                             512ull * 1024ull * 1024ull;
                             // Same authority as the guard: did the plan promise this copy?
                             const bool   woq_planned =
@@ -139660,6 +139664,20 @@ static ggml_backend_buffer_type_t ggml_backend_sycl_device_get_host_buffer_type(
     return ggml_backend_sycl_host_buffer_type();
 }
 
+void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs, const size_t * bytes, size_t n_devs) {
+    sycl_module_mutation_guard module_guard;
+    if (!module_guard) {
+        return;
+    }
+    ggml_sycl::unified_cache_clear_draft_announcement();
+    for (size_t i = 0; i < n_devs; ++i) {
+        if (devs[i] != nullptr && ggml_backend_dev_backend_reg(devs[i]) == ggml_backend_sycl_reg()) {
+            const ggml_backend_sycl_device_context * ctx = (const ggml_backend_sycl_device_context *) devs[i]->context;
+            ggml_sycl::unified_cache_announce_draft_model(ctx->device, bytes[i]);
+        }
+    }
+}
+
 ggml_backend_buffer_type_t ggml_backend_sycl_kv_buffer_type_from_dev(ggml_backend_dev_t dev) {
     sycl_module_mutation_guard module_guard;
     if (!module_guard) return nullptr;
@@ -142476,6 +142494,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_kv_buffer_type_from_dev") == 0) {
         return (void *) ggml_backend_sycl_kv_buffer_type_from_dev;
+    }
+    if (strcmp(name, "ggml_backend_sycl_announce_draft_model") == 0) {
+        return (void *) ggml_backend_sycl_announce_draft_model;
     }
     if (strcmp(name, "ggml_backend_sycl_push_kv_layer_mask_from_dev") == 0) {
         return (void *) ggml_backend_sycl_push_kv_layer_mask_from_dev;

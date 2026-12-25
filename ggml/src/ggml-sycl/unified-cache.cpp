@@ -30682,15 +30682,64 @@ size_t unified_cache_kv_arena_capacity(int device_id) {
     return cache->zone_available(vram_zone_id::KV);
 }
 
+namespace {
+
+// The announced draft model (unified_cache_announce_draft_model), and the line each device's plans last logged about
+// it, so the plans of one load that keep the same room say it once.
+struct draft_announcement {
+    std::mutex                 mutex;
+    std::map<int, size_t>      bytes;
+    std::map<int, std::string> logged;
+};
+
+draft_announcement & the_draft_announcement() {
+    static draft_announcement announcement;
+    return announcement;
+}
+
+}  // namespace
+
+void unified_cache_announce_draft_model(int device_id, size_t bytes) {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    announcement.bytes[device_id] = bytes;
+}
+
+void unified_cache_clear_draft_announcement() {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    announcement.bytes.clear();
+    announcement.logged.clear();
+}
+
+size_t unified_cache_draft_model_bytes(int device_id) {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    const auto                  it = announcement.bytes.find(device_id);
+    return it == announcement.bytes.end() ? 0 : it->second;
+}
+
+// WARN: the line says why a weight is on the host, and INFO is dropped at default verbosity.
+static void log_draft_room_once(int device_id, const std::string & line) {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    std::string &               last = announcement.logged[device_id];
+    if (last != line) {
+        last = line;
+        GGML_LOG_WARN("%s\n", line.c_str());
+    }
+}
+
 size_t unified_cache_kv_weight_capacity(int      device_id,
                                         size_t   vram_budget,
                                         bool     multi_device,
-                                        size_t * other_models_held) {
+                                        size_t * other_models_held,
+                                        size_t   kept_for_draft) {
     if (other_models_held != nullptr) {
         *other_models_held = 0;
     }
     if (!vram_arena_enabled()) {
-        return vram_budget;
+        return vram_budget > kept_for_draft ? vram_budget - kept_for_draft : 0;
     }
     auto *       cache       = kv_reads_device_arena(multi_device, get_effective_mode() == unified_cache_mode::GLOBAL) ?
                                    get_existing_cache_for_device(device_id) :
@@ -30702,7 +30751,8 @@ size_t unified_cache_kv_weight_capacity(int      device_id,
     if (other_models_held != nullptr) {
         *other_models_held = held;
     }
-    return capacity > held ? capacity - held : 0;
+    const size_t taken = held + kept_for_draft;
+    return capacity > taken ? capacity - taken : 0;
 }
 
 size_t unified_cache_kv_vram_available(int device_id, bool multi_device) {
@@ -40352,6 +40402,55 @@ static size_t add_dense_woq_alternates(placement_plan & plan, size_t remaining, 
     return charged_bytes;
 }
 
+// llama.cpp-wr5u: the one rule for the room a draft model gets. The target's plan stays the plan it makes without a
+// draft, except that weights only gathered from (get_rows_only) move to the host, the last one first, until the shared
+// zone has the announced room free on `device_id`. Nothing else moves: a draft that costs the target a layer, a layer's
+// KV or an expert is worse than none, so what the tables cannot free the draft does without. A table on the host costs a
+// few rows copied a token. `remaining` comes in as what every weight and KV slot of the plan left on the device, and
+// goes out without the draft's room, so nothing planned after uses it. `per_device_vram` is the device's total in a
+// multi-device plan.
+static void placement_plan_keep_draft_room(placement_plan & plan,
+                                           int              device_id,
+                                           size_t &         remaining,
+                                           size_t *         per_device_vram = nullptr) {
+    const size_t wanted = unified_cache_draft_model_bytes(device_id);
+    if (wanted == 0) {
+        return;
+    }
+    const double mb = 1024.0 * 1024.0;
+    std::string  moved;
+    char         text[256];
+    for (size_t i = plan.entries.size(); i-- > 0 && remaining < wanted;) {
+        const placement_entry & seen = std::as_const(plan.entries)[i];
+        if (!seen.get_rows_only || !seen.on_device || seen.target_device != device_id) {
+            continue;
+        }
+        placement_entry & entry = plan.entries[i];
+        const size_t      charge =
+            entry.vram_charge_size != 0 ? entry.vram_charge_size : placement_vram_charge_bytes(entry.dst_size);
+        entry.on_device     = false;
+        entry.target_device = -1;
+        plan.charge_host_weight(entry.host_backing, entry.dst_size);
+        plan.weight_vram_bytes -= charge;
+        plan.vram_bytes -= charge;
+        if (per_device_vram != nullptr) {
+            *per_device_vram -= charge;
+        }
+        remaining += charge;
+        std::snprintf(text, sizeof(text), "%s%s (%.1f MB)", moved.empty() ? "" : ", ", entry.name.c_str(),
+                      entry.dst_size / mb);
+        moved += text;
+    }
+    const size_t kept = std::min(wanted, remaining);
+    remaining -= kept;
+    plan.draft_kept_bytes[device_id] = kept;
+    std::snprintf(text, sizeof(text),
+                  "[PLACEMENT] device %d: kept %.1f MB of the shared zone free for the draft model, which needs %.1f "
+                  "MB; moved to the host for it: ",
+                  device_id, kept / mb, wanted / mb);
+    log_draft_room_once(device_id, text + (moved.empty() ? std::string("nothing") : moved));
+}
+
 placement_plan compute_placement_plan(const std::vector<std::pair<std::string, size_t>> & tensor_inventory,
                                       size_t                                              vram_budget,
                                       int                                                 device_id,
@@ -41600,6 +41699,9 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
     plan.kv_context_room_displaced_bytes = room.displaced_bytes();
     log_kv_context_room(room, kv_info, device_id);
     log_explicit_ubatch_decision(plan.explicit_ubatch, device_id);
+
+    // llama.cpp-wr5u: the draft model's room, out of what every weight and KV slot left.
+    placement_plan_keep_draft_room(plan, device_id, remaining);
 
     // llama.cpp-21jd: dense WOQ extra copies for this single-device plan
     // (compute_multi_device_plan makes the same per-device call).
@@ -43688,6 +43790,11 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
                                          "the multi-device pack puts each expert on its layer's card first");
             reorder_plan_entries_for_moe_materialization(plan, moe_groups);
         }
+    }
+
+    // llama.cpp-wr5u: each device's room for the draft model, out of what every weight and KV slot left.
+    for (size_t d = 0; d < n_devs; d++) {
+        placement_plan_keep_draft_room(plan, device_budgets[d].device_id, remaining[d], &plan.per_device_vram[d]);
     }
 
     plan.per_device_non_kv_mmid_vram = plan.per_device_vram;

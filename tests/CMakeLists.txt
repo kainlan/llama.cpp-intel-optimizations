@@ -1469,6 +1469,13 @@ if (Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-ring-drop-source.py --self-test)
     set_tests_properties(test-sycl-moe-ring-drop-source PROPERTIES
         LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 120)
+    # A target's plan leaves room for the draft model the process was started with (llama.cpp-wr5u): the announcement
+    # common/ makes, the one rule in the planner, and every later figure that leaves the kept room out. Run WITH
+    # --self-test so each mutant is caught by the pin it names. Text only: no device, no model.
+    add_test(NAME test-sycl-draft-room-source
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-draft-room-source.py --self-test)
+    set_tests_properties(test-sycl-draft-room-source PROPERTIES
+        LABELS "sycl;tensor-placement;source;source-contract;hostonly;python" TIMEOUT 120)
     # The swap policy header is plain host code: standard includes only, and no mutable state outside the struct the
     # caller owns. Run WITH --self-test so each pin is shown to catch its mutant.
     add_test(NAME test-sycl-moe-swap-policy-source

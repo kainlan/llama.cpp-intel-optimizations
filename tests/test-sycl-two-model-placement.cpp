@@ -8,7 +8,8 @@
 // ownership record, over storage no device backs.  No queue or cache is touched.
 //
 // The --arena cases are about the room a second load plans in (llama.cpp-3f0i): the shared KV+weight zone less what
-// the other live models hold.  They run on a real unified_cache on the OpenCL CPU device, so nothing touches a GPU.
+// the other live models hold; and about the room a target's plan keeps for a draft model loaded after it
+// (llama.cpp-wr5u).  They run on a real unified_cache on the OpenCL CPU device, so nothing touches a GPU.
 //
 // Usage:
 //   ./build/bin/test-sycl-two-model-placement
@@ -674,6 +675,190 @@ void test_freed_models_weight_is_room(mock_arena & m) {
     sycl::free(src, m.q);
 }
 
+// ---------------------------------------------------------------------------
+// --arena: the room a target's plan keeps for a draft model that is loaded after it (llama.cpp-wr5u).
+// ---------------------------------------------------------------------------
+
+// The pair's figures on the same scale: the target's token table, and what the draft's plan wants of the shared zone.
+constexpr size_t TABLE_MB      = 1363;
+constexpr size_t DRAFT_WANT_MB = 1456;
+// The target without its table, and the same on a shared zone 348 MB larger, where the table fits beside it.
+constexpr size_t REST_MB       = TARGET_MB;
+constexpr size_t REST_ROOMY_MB = TARGET_MB - 348;
+
+// A target model: its token table (only gathered from), its output matrix and eight layers, `rest_mb` without the table.
+std::vector<placement_tensor_info> target_inventory(const mock_arena & m, size_t rest_mb) {
+    const size_t          part = m.scaled(rest_mb) / 9 / GRAIN * GRAIN;
+    placement_tensor_info table("token_embd.weight", m.scaled(TABLE_MB));
+    table.get_rows_only                          = true;
+    std::vector<placement_tensor_info> inventory = {
+        table, { "output.weight", part }
+    };
+    for (int layer = 0; layer < 8; ++layer) {
+        inventory.emplace_back("blk." + std::to_string(layer) + ".ffn_up.weight", part);
+    }
+    return inventory;
+}
+
+placement_plan plan_target(const mock_arena & m, size_t rest_mb) {
+    return compute_placement_plan(target_inventory(m, rest_mb), MOCK_BUDGET, DEVICE, placement_kv_info{}, nullptr, 0,
+                                  SIZE_MAX);
+}
+
+placement_plan plan_target_multi(const mock_arena & m, size_t rest_mb) {
+    // The second device holds nothing and runs no dense weight, so everything is the first device's to place.
+    const std::vector<device_budget> two = {
+        { DEVICE,     MOCK_BUDGET, MOCK_BUDGET, 1.0, true  },
+        { DEVICE + 1, 0,           MOCK_BUDGET, 1.0, false },
+    };
+    return compute_multi_device_plan(two, target_inventory(m, rest_mb), 8, multi_gpu_mode::HYBRID, placement_kv_info{},
+                                     nullptr, 0, SIZE_MAX);
+}
+
+const placement_entry * entry_of(const placement_plan & plan, const char * name) {
+    for (const placement_entry & e : plan.entries) {
+        if (e.name == name) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+bool table_on_device(const placement_plan & plan) {
+    const placement_entry * table = entry_of(plan, "token_embd.weight");
+    return table != nullptr && table->on_device;
+}
+
+// Every weight but the table is where `reference` put it.
+bool only_the_table_differs(const placement_plan & plan, const placement_plan & reference) {
+    for (const placement_entry & e : reference.entries) {
+        const placement_entry * other = entry_of(plan, e.name.c_str());
+        if (other == nullptr || (!e.get_rows_only && other->on_device != e.on_device)) {
+            return false;
+        }
+    }
+    return plan.entries.size() == reference.entries.size();
+}
+
+std::vector<std::string> g_draft_lines;
+
+void capture_draft_lines(enum ggml_log_level level, const char * text, void *) {
+    if (std::strstr(text, "for the draft model") != nullptr) {
+        g_draft_lines.push_back((level == GGML_LOG_LEVEL_WARN ? "WARN " : "other ") + std::string(text));
+    }
+}
+
+void test_draft_room(mock_arena & m) {
+    m.cache->begin_model_load(0);
+    const size_t draft = m.scaled(DRAFT_WANT_MB);
+
+    const placement_plan tight = plan_target(m, REST_MB);
+    const placement_plan roomy = plan_target(m, REST_ROOMY_MB);
+    CHECK(!table_on_device(tight) && table_on_device(roomy), "the table is on the card only where it fits");
+    CHECK(tight.draft_kept_bytes.empty() && roomy.draft_kept_bytes.empty(), "no draft announced: nothing is kept");
+    size_t table_charge = roomy.vram_bytes;
+    for (const placement_entry & e : roomy.entries) {
+        table_charge -= e.on_device && !e.get_rows_only ? placement_vram_charge_bytes(e.dst_size) : 0;
+    }
+
+    // A draft gets only what the tables free: the table moves to the host, and every other weight stays.
+    g_draft_lines.clear();
+    ggml_log_set(capture_draft_lines, nullptr);
+    unified_cache_announce_draft_model(DEVICE, draft);
+    const placement_plan kept  = plan_target(m, REST_ROOMY_MB);
+    const placement_plan again = plan_target(m, REST_ROOMY_MB);
+    ggml_log_set(nullptr, nullptr);
+    CHECK(!table_on_device(kept), "the table goes to the host for the draft");
+    CHECK(only_the_table_differs(kept, roomy), "nothing but the table moves");
+    CHECK(kept.draft_kept_for(DEVICE) == draft, "the announced room is kept");
+    CHECK(kept.vram_bytes == roomy.vram_bytes - table_charge, "the table's bytes are no longer the card's");
+    CHECK(kept.weight_vram_bytes == roomy.weight_vram_bytes - table_charge, "nor the card's weight bytes");
+    CHECK(kept.host_bytes == roomy.host_bytes + entry_of(kept, "token_embd.weight")->dst_size,
+          "the host is charged for it");
+    CHECK(residencies(again) == residencies(kept) && unified_cache_draft_model_bytes(DEVICE) == draft,
+          "a plan reads the announcement without consuming it");
+    CHECK(g_draft_lines.size() == 1, "the plans that keep the same room say it once");
+    CHECK(g_draft_lines.size() == 1 && g_draft_lines[0].rfind("WARN ", 0) == 0 &&
+              g_draft_lines[0].find("token_embd.weight") != std::string::npos,
+          "the line is a warning and names the table that left the card");
+
+    // The room a refit and the ring decision read leaves the kept room out.
+    const size_t room = m.room();
+    CHECK(unified_cache_kv_weight_capacity(DEVICE, MOCK_BUDGET, false, nullptr, draft) == room - draft,
+          "the kept room is not capacity");
+    CHECK(unified_cache_kv_weight_capacity(DEVICE, MOCK_BUDGET, false, nullptr, room + GRAIN) == 0, "nor below zero");
+
+    // A draft that fits in what is already free moves nothing.
+    unified_cache_announce_draft_model(DEVICE, m.scaled(100));
+    const placement_plan little = plan_target(m, REST_ROOMY_MB);
+    CHECK(table_on_device(little) && residencies(little) == residencies(roomy), "the free room is enough");
+    CHECK(little.draft_kept_for(DEVICE) == m.scaled(100), "and it is kept");
+
+    // More than the tables can free: the table goes, no layer follows it, and the draft has what is free.
+    unified_cache_announce_draft_model(DEVICE, m.scaled(5000));
+    const placement_plan greedy = plan_target(m, REST_ROOMY_MB);
+    CHECK(!table_on_device(greedy) && only_the_table_differs(greedy, roomy), "no layer moves for a draft");
+    CHECK(greedy.draft_kept_for(DEVICE) == m.room() - greedy.vram_bytes, "the draft has what the tables freed");
+
+    // The measured pair: the table is on the host already, and the draft changes no weight's place.
+    unified_cache_announce_draft_model(DEVICE, draft);
+    const placement_plan same = plan_target(m, REST_MB);
+    CHECK(residencies(same) == residencies(tight) && same.vram_bytes == tight.vram_bytes, "nothing more to move");
+    CHECK(same.draft_kept_for(DEVICE) == m.room() - tight.vram_bytes && same.draft_kept_for(DEVICE) < draft,
+          "the draft is told what is free");
+
+    // A target whose layers do not all fit keeps every one it had: the draft gets the table's room and no other.
+    unified_cache_clear_draft_announcement();
+    const placement_plan over = plan_target(m, ZONE_MB + 1400);
+    CHECK(table_on_device(over) && entries_on_host(over) > 0, "without a draft a layer is on the host, the table not");
+    unified_cache_announce_draft_model(DEVICE, draft);
+    const placement_plan over_kept = plan_target(m, ZONE_MB + 1400);
+    CHECK(!table_on_device(over_kept) && only_the_table_differs(over_kept, over), "and no layer moves for the draft");
+    CHECK(entries_on_host(over_kept) == entries_on_host(over) + 1, "one more weight is on the host: the table");
+
+    // Another device's draft changes nothing here.
+    unified_cache_clear_draft_announcement();
+    unified_cache_announce_draft_model(DEVICE + 1, draft);
+    const placement_plan elsewhere = plan_target(m, REST_ROOMY_MB);
+    CHECK(residencies(elsewhere) == residencies(roomy) && elsewhere.draft_kept_bytes.empty(), "another card's draft");
+
+    // Taken back: the plan is the one-model plan again.
+    unified_cache_clear_draft_announcement();
+    const placement_plan after = plan_target(m, REST_ROOMY_MB);
+    CHECK(unified_cache_draft_model_bytes(DEVICE) == 0, "nothing is announced");
+    CHECK(residencies(after) == residencies(roomy) && after.vram_bytes == roomy.vram_bytes &&
+              after.host_bytes == roomy.host_bytes && after.draft_kept_bytes.empty(),
+          "a load with no draft plans as before");
+
+    // The pair end to end: the draft's own load, after the announcement is taken back, fits where the target left room,
+    // and does not where the target was planned without it.
+    for (bool announced : { true, false }) {
+        if (announced) {
+            unified_cache_announce_draft_model(DEVICE, draft);
+        }
+        const placement_plan target = plan_target(m, REST_ROOMY_MB);
+        unified_cache_clear_draft_announcement();
+        alloc_owner loaded = m.occupy(target.vram_bytes);
+        m.cache->begin_model_load(1u << 0);
+        CHECK((entries_on_host(plan_draft(draft)) == 0) == announced,
+              "the draft fits only beside a plan that kept room");
+        m.cache->set_live_model_mask(0);
+        m.cache->begin_model_load(0);
+    }
+
+    // The multi-device planner keeps the same room on the device the draft is on.
+    const placement_plan multi_roomy = plan_target_multi(m, REST_ROOMY_MB);
+    CHECK(table_on_device(multi_roomy), "the table is on the first device");
+    unified_cache_announce_draft_model(DEVICE, draft);
+    const placement_plan multi_kept = plan_target_multi(m, REST_ROOMY_MB);
+    CHECK(!table_on_device(multi_kept) && only_the_table_differs(multi_kept, multi_roomy), "only the table moves");
+    CHECK(multi_kept.draft_kept_for(DEVICE) == draft && multi_kept.draft_kept_for(DEVICE + 1) == 0,
+          "the room is kept on the draft's device");
+    CHECK(multi_kept.per_device_vram.at(0) == multi_roomy.per_device_vram.at(0) - table_charge,
+          "the device's total drops by the table");
+    unified_cache_clear_draft_announcement();
+}
+
 int run_arena_cases() {
     set_mock_environment();
     mock_arena m;
@@ -690,6 +875,7 @@ int run_arena_cases() {
     m.zone = m.cache->zone_capacity(vram_zone_id::WEIGHT);
     CHECK(m.zone <= MOCK_BUDGET, "the budget covers the zone");
 
+    test_draft_room(m);
     test_room_with_one_model(m);
     test_room_beside_a_live_model(m);
     test_room_returns_when_the_other_is_freed(m);

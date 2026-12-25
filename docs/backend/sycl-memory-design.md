@@ -300,6 +300,28 @@ loaded.
 
 The boundary reclaim is eager today. When lazy reclaim replaces it, this figure must leave out the reclaimable room.
 
+### A target's plan leaves room for the draft it starts with (llama.cpp-wr5u)
+
+A draft model is loaded after its target, so a target planned alone can fill the zone and leave the draft on the host
+(Glimmer 30B Q8_0 with DFlash-2 on the B70: 18.7 tokens a second against about 37 with the draft on the card). The
+target is therefore told what is coming. `common_init_from_params` measures the draft without allocating it
+(`common_draft_announcement`; the same measure `--fit` makes) and passes its weights and context bytes per device to
+`ggml_backend_sycl_announce_draft_model`. The figure leaves out the draft's compute buffers, which are not in the zone
+the plan packs. The announcement is taken back after the target's first context, so the draft's own load does not
+subtract it. A measure that fails is a warning, and the target loads as it would alone.
+
+The rule is `placement_plan_keep_draft_room()`, in one place for the single- and multi-device planners:
+
+- The plan is first the one the target gets alone. Then weights that are only gathered from (`get_rows_only`, the token
+  table) move to the host, the last one first, until the zone has the announced room free.
+- Nothing else moves. A draft that costs the target a layer, a layer's KV or an expert is worse than one without room,
+  so what the tables cannot free the draft does without.
+- The kept room is recorded on the plan (`placement_plan::draft_kept_for`). Every later figure for this load leaves it
+  out: the pipeline ring decision, the context-time re-plan, and the dense second-copy headroom.
+- One WARN names what was kept and which weights are on the host for it.
+
+With no announcement every figure is the one a lone model gets.
+
 ## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
 
 The division of labour between the planner and the dispatcher is fixed, and it

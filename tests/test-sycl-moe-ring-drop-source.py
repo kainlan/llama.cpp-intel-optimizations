@@ -99,7 +99,8 @@ WEIGHT_ROOM_BODY = ("{ ggml_sycl::unified_cache * const cache = "
                     "= "
                     "0; i < plan.devices.size() && i < plan.per_device_vram_budgets.size(); ++i) { if (plan.devices[i] "
                     "== device) { budget = plan.per_device_vram_budgets[i]; } } } return "
-                    "ggml_sycl::unified_cache_kv_weight_capacity(device, budget, plan.multi_device); }")
+                    "ggml_sycl::unified_cache_kv_weight_capacity(device, budget, plan.multi_device, nullptr, "
+                    "plan.draft_kept_for(device)); }")
 WEIGHT_ROOM_CALL = "ggml_sycl_ring_plan_weight_room("
 NO_ROOM_STRUCT = "struct ggml_sycl_ring_no_weight_room {"
 NO_ROOM_STRUCT_BODY = "{ const char * reason = nullptr; bool load_reads_none = false; }"
@@ -754,7 +755,8 @@ def self_test(raws: dict[str, str]) -> int:
                 [("                budget = plan.per_device_vram_budgets[i];\n",
                   "                budget = plan.vram_budget;\n")])
     expect_fail("weight-room-uncapped-by-the-budget", "D1", B,
-                [("    return ggml_sycl::unified_cache_kv_weight_capacity(device, budget, plan.multi_device);\n",
+                [("    return ggml_sycl::unified_cache_kv_weight_capacity(device, budget, plan.multi_device, nullptr,\n"
+                  "                                                       plan.draft_kept_for(device));\n",
                   "    return cache->zone_capacity(ggml_sycl::vram_zone_id::WEIGHT);\n")])
     expect_fail("dry-run-own-predicate", "D1", B,
                 [("ggml_sycl::moe_pp_ring_drop_can_return_room(weight_room, runtime_room);",
