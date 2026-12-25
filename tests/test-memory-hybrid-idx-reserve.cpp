@@ -594,8 +594,46 @@ static void run_room_shadow() {
     fprintf(stderr, "test-memory-hybrid-idx-reserve: the shadow checked\n%s", log.c_str());
 }
 
+// The load plans a room slot for each of the model's own layers. The target context, which holds them, names the device
+// of a room; the draft context, which holds the MTP block alone, names none and so asks for no slot.
+static void run_room_device() {
+    room_fixture f;
+    if (!f.init(512, 256, false, true)) {
+        return;
+    }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx                = 512;
+    cp.n_batch              = 64;
+    cp.n_ubatch             = 64;
+    cp.n_threads            = 1;
+    cp.n_threads_batch      = 1;
+    llama_context_ptr target(llama_init_from_model(f.model.get(), cp));
+    CHECK(target != nullptr, "the target context did not build");
+    if (!target) {
+        return;
+    }
+
+    const auto room_device = [](llama_context * ctx, bool idx) -> ggml_backend_dev_t {
+        auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(ctx));
+        CHECK(mem != nullptr && mem->get_mem_idx() != nullptr, "no indexer memory");
+        if (!mem || !mem->get_mem_idx()) {
+            return nullptr;
+        }
+        return idx ? mem->get_mem_idx()->get_room_device() : mem->get_mem_attn()->get_room_device();
+    };
+    for (const bool idx : { false, true }) {
+        const char * name = idx ? "indexer" : "attention";
+        CHECK(room_device(target.get(), idx) != nullptr, "the target's %s KV names no room device", name);
+        CHECK(room_device(f.host.get(), idx) == nullptr, "the draft's %s KV names a room device", name);
+    }
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: the room's device checked\n");
+}
+
 int main() {
     run_room_shadow();
+    run_room_device();
     run_room_forced_moves(true);
     run_room_forced_moves(false);
     run_room_reserve();

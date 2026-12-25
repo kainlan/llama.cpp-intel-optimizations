@@ -2029,6 +2029,12 @@ ggml_backend_dev_t llama_kv_cache::get_room_device() const {
             continue;
         }
 
+        // The load plans one slot for each of the model's own layers. The MTP draft context holds the layers after
+        // them, so it asks for no room: it would take a slot that the target context's room needs.
+        if (layer.il >= model.hparams.n_layer()) {
+            return nullptr;
+        }
+
         ggml_backend_dev_t layer_dev = model.dev_layer(layer.il);
         if (dev && dev != layer_dev) {
             return nullptr;

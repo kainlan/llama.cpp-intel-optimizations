@@ -2362,13 +2362,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     }
     mparams.n_seq_max_hint = params.n_parallel > 0 ? (uint32_t) params.n_parallel : 0;
 
-    // what makes the context's KV cache refuse a decode KV room; AUTO flash attention is not known before the context
+    // what makes the context's KV cache refuse a decode KV room, beside flash attention off (flash_attn_type_hint)
     mparams.kv_hint = 0;
     if (!params.kv_unified && params.n_parallel > 1) {
         mparams.kv_hint |= LLAMA_KV_HINT_SPLIT_STREAMS;
-    }
-    if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) {
-        mparams.kv_hint |= LLAMA_KV_HINT_NO_FLASH_ATTN;
     }
     if (params.cache_type_k != GGML_TYPE_F16 || params.cache_type_v != GGML_TYPE_F16) {
         mparams.kv_hint |= LLAMA_KV_HINT_NOT_F16;

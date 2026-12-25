@@ -560,9 +560,9 @@ struct ggml_sycl_tensor_inventory {
     // and nothing at run time tells an older libllama apart: libllama and libggml-sycl must be rebuilt together. false
     // asks for no room.
     bool                                     kv_decode_room_arch;
-    // GGML_SYCL_KV_HINT_* bits of the context the model opens with (llama_model_params::kv_hint): each names why that
-    // context builds no KV room, so the planner holds none. In the padding too, under the same rebuild rule. A clear
-    // bit is "not known".
+    // GGML_SYCL_KV_HINT_* bits of the context the model opens with (llama_model_params::kv_hint, and flash attention off
+    // from flash_attn_type_hint): each names why that context builds no KV room, so the planner holds none. In the
+    // padding too, under the same rebuild rule. A clear bit is "not known".
     uint8_t                                  kv_decode_room_hints;
 };
 

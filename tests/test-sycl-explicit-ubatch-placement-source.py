@@ -382,7 +382,7 @@ MODEL_DEFAULT_RE = re.compile(r"/\*\.n_ctx_hint\s*=\*/\s*0,\s*/\*\.n_ubatch_hint
                               r"/\*\.n_rs_seq_hint\s*=\*/\s*0,\s*/\*\.n_batch_hint\s*=\*/\s*0,\s*"
                               r"/\*\.n_seq_max_hint\s*=\*/\s*0,\s*/\*\.kv_hint\s*=\*/\s*0,\s*/\*\.flash_attn_type_hint\s*=\*/\s*LLAMA_FLASH_ATTN_TYPE_AUTO,\s*\};")
 INVENTORY_SET = "inventory.n_ubatch_context = n_ubatch_hint;"
-CALLER_PASSES = "hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint(), model.get_kv_hint());"
+CALLER_PASSES = "hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint(), llama_model_sycl_kv_hints(model));"
 # The backend copies the inventory into its KV inputs through the one KV intake the plan dry run also uses
 # (llama.cpp-4zup), written over the KV inputs it is handed; the stage hands it g_placement_kv_info.
 STAGE_SIG = ("static void populate_inventory_globals(ggml_backend_sycl_context * ctx, "
@@ -1528,10 +1528,10 @@ def test_mutant_default_hint_dropped_fails():
 def test_mutant_one_loader_stage_drops_the_hint_fails():
     """Mutated on the raw text: the default's initializer labels are comments, which normalizing strips, so a mutant
     built from normalized text fails the claim whether or not the caller passes the hint."""
-    anchor = "model.get_n_ubatch_hint(), model.get_kv_hint());"
-    assert MODEL_CPP.count(anchor) == 2
+    anchor = r"model\.get_n_ubatch_hint\(\),(\s*llama_model_sycl_kv_hints\(model\)\);)"
+    assert len(re.findall(anchor, MODEL_CPP)) == 2
     assert claim_transport_names_no_micro_batch_for_auto(LLAMA_H, MODEL_CPP, SYCL_CPP, COMMON_CPP, BENCH_CPP)
-    dropped = MODEL_CPP.replace(anchor, "0, model.get_kv_hint());", 1)
+    dropped = re.sub(anchor, r"0,\1", MODEL_CPP, count=1)
     assert not claim_transport_names_no_micro_batch_for_auto(LLAMA_H, dropped, SYCL_CPP, COMMON_CPP, BENCH_CPP)
 
 
