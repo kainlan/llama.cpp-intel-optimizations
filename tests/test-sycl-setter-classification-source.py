@@ -7,11 +7,11 @@ classified one cannot drift out of its row:
 
 - RESERVING: the setter changes graph shape and sets `sched_need_reserve`, so the
   next decode re-measures (a candidate that fits the published slots is reused in
-  place). Three of them (`set_embeddings_layer_inp_dev`, `set_embeddings_nextn_dev`,
-  `set_ctx_state_src`, from upstream) reserve only on a change: the comparison with
-  the old value guards the flag and precedes the write. Until the 19bc41dbb merge
-  the fork-local `set_warmup` carried that on-change pin; upstream removed warmup
-  (llama_set_warmup and cparams.warmup), so the pin moved to these three.
+  place). Four of them (`set_embeddings_layer_inp_attn`, `set_embeddings_layer_inp_dev`,
+  `set_embeddings_nextn_dev`, `set_ctx_state_src`, from upstream) reserve only on a
+  change: the comparison with the old value guards the flag and precedes the write.
+  Until the 19bc41dbb merge the fork-local `set_warmup` carried that on-change pin;
+  upstream removed warmup (llama_set_warmup and cparams.warmup).
 - MEASURED: the setter changes graph shape but both of its values are in the
   measured set, so a planned context never reserves for it (reserving per toggle
   would republish per batch). Since the 19bc41dbb merge an unplanned context does:
@@ -52,6 +52,7 @@ CLASSIFICATION = {
     "set_adapters_lora": RESERVING,
     "set_adapter_cvec": RESERVING,
     "set_embeddings_layer_inp": RESERVING,
+    "set_embeddings_layer_inp_attn": RESERVING,
     "set_embeddings_layer_inp_dev": RESERVING,
     "set_embeddings_nextn_dev": RESERVING,
     "set_ctx_state_src": RESERVING,
@@ -65,6 +66,7 @@ CLASSIFICATION = {
 
 # the RESERVING setters that flag only on a change: setter -> the cparams field it compares and writes
 ON_CHANGE = {
+    "set_embeddings_layer_inp_attn": ("embeddings_layer_inp_attn", "value"),
     "set_embeddings_layer_inp_dev": ("embeddings_layer_inp_dev", "value"),
     "set_embeddings_nextn_dev": ("embeddings_nextn_dev", "value"),
     "set_ctx_state_src": ("ctx_state_src", "ctx_src"),
@@ -174,8 +176,8 @@ def test_every_setter_is_classified():
     )
 
 
-def test_classification_has_fourteen_setters():
-    assert len(CLASSIFICATION) == 14
+def test_classification_has_fifteen_setters():
+    assert len(CLASSIFICATION) == 15
 
 
 def test_each_row_holds_its_contract():

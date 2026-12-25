@@ -771,7 +771,11 @@ int main(int argc, char ** argv) {
         bool found = false;
         std::string names;
         for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-            const char * name = ggml_backend_dev_name(ggml_backend_dev_get(i));
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (!dev) {
+                continue;
+            }
+            const char * name = ggml_backend_dev_name(dev);
             found = found || strcmp(backend_filter, name) == 0;
             if (!names.empty()) { names += ", "; }
             names += name;
@@ -800,6 +804,9 @@ int main(int argc, char ** argv) {
 
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (!dev) {
+            continue;
+        }
 
         if (backend_filter != NULL && strcmp(backend_filter, ggml_backend_dev_name(dev)) != 0) {
             output_printer->print_backend_init(
