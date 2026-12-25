@@ -121601,6 +121601,56 @@ static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                
     return chain + g.count;
 }
 
+// What makes every block of this context keep its nodes: a recorded graph, a split, an offload, a probe or a trace.
+static bool ggml_sycl_qwen4_decode_moe_observed(ggml_backend_sycl_context & ctx) {
+    return ggml_sycl_fusion_env_disabled() || ctx.graph_recording_dispatch || ggml_sycl_graph_recording_this_thread() ||
+           g_sycl_tp_config.enabled || g_sycl_tp_config.is_multiprocess || ggml_sycl_info().total_gpu_count != 1 ||
+           ggml_sycl_cpu_offload_active_for_compute(ggml_sycl_cpu_offload_enabled(), ggml_sycl_info().has_cpu_device,
+                                                    &ctx) ||
+           ggml_sycl_nan_check_enabled() || ggml_sycl::sycl_timeline_records_spans() ||
+           ggml_sycl_kernel_profile_enabled() || ggml_sycl_op_timing_mode() ||
+           ggml_sycl_mul_mat_route_trace_enabled() || ggml_sycl_tensor_trace_pattern() ||
+           ggml_sycl_debug_sync_any_enabled() || routing_index_capture_enabled();
+}
+
+static ggml_sycl_qwen4_moe_hooks ggml_sycl_qwen4_decode_moe_hooks(ggml_backend_sycl_context & ctx,
+                                                                  ggml_sycl_q4_bindings &     bindings) {
+    if (ctx.stream()) {
+        bindings.use_queue_order(*ctx.stream());
+    }
+    ggml_sycl_qwen4_moe_hooks hooks;
+    hooks.self    = &bindings;
+    hooks.compute = [](void * self, const ggml_tensor * t) {
+        return static_cast<ggml_sycl_q4_bindings *>(self)->bind_compute(t);
+    };
+    hooks.weight_aos = [](void * self, const ggml_tensor * w) {
+        return static_cast<ggml_sycl_q4_bindings *>(self)->bind_weight(w);
+    };
+    hooks.expert_table = ggml_sycl_moe_decode_direct_table;
+    hooks.owners       = &bindings.owners;
+    return hooks;
+}
+
+// Whether the block at the router softmax node i goes to the fused kernels, asked when the keyed segments are planned.
+// A yes takes the whole block out of the recorded runs, so a block that would decline at dispatch must say no here:
+// its nodes would all run one by one, the ones a segment records today included. Fills b on yes.
+static bool ggml_sycl_qwen4_decode_moe_planned(ggml_backend_sycl_context &   ctx,
+                                               const ggml_cgraph *           cgraph,
+                                               const int                     i,
+                                               ggml_sycl::qwen4_moe::block & b) {
+    if (!ggml_sycl_qwen4_decode_moe_enabled() || cgraph->nodes[i]->op != GGML_OP_SOFT_MAX ||
+        ggml_sycl_qwen4_decode_moe_observed(ctx) || !ggml_sycl::qwen4_moe::walk(cgraph, i, b)) {
+        return false;
+    }
+    ggml_sycl_q4_bindings bindings{ ctx.device, {} };
+    return ggml_sycl_qwen4_decode_moe_resident(ctx, cgraph, b, ggml_sycl_qwen4_decode_moe_hooks(ctx, bindings));
+}
+
+// The replan epoch a segment slot's plan holds for, or 0 while no plan depends on where the experts are.
+static uint64_t moe_segment_slot_plan_epoch() {
+    return ggml_sycl_qwen4_decode_moe_enabled() ? ggml_sycl::moe_route_table_current_replan_epoch() : 0;
+}
+
 // The fused Qwen4 MoE decode block (qwen4-decode-moe.hpp, GGML_SYCL_QWEN4_FUSED_DECODE) at node i, ending before
 // `end`. Every dispatcher that walks graph nodes asks here: the compute_impl walk and the keyed segment record and
 // replay. Only unobserved single-device eager dispatch takes it; a recorded graph, an offload, a probe or a trace
@@ -121614,14 +121664,7 @@ static int ggml_sycl_qwen4_decode_moe_dispatch(ggml_backend_sycl_context &      
         return 0;
     }
     ggml_sycl::qwen4_moe::block b;
-    if (ggml_sycl_fusion_env_disabled() || ctx.graph_recording_dispatch || ggml_sycl_graph_recording_this_thread() ||
-        g_sycl_tp_config.enabled || g_sycl_tp_config.is_multiprocess || ggml_sycl_info().total_gpu_count != 1 ||
-        !g_moe_precomputed_down_sum_final.empty() ||
-        ggml_sycl_cpu_offload_active_for_compute(ggml_sycl_cpu_offload_enabled(), ggml_sycl_info().has_cpu_device,
-                                                 &ctx) ||
-        ggml_sycl_nan_check_enabled() || ggml_sycl::sycl_timeline_records_spans() ||
-        ggml_sycl_kernel_profile_enabled() || ggml_sycl_op_timing_mode() || ggml_sycl_mul_mat_route_trace_enabled() ||
-        ggml_sycl_tensor_trace_pattern() || ggml_sycl_debug_sync_any_enabled() || routing_index_capture_enabled() ||
+    if (ggml_sycl_qwen4_decode_moe_observed(ctx) || !g_moe_precomputed_down_sum_final.empty() ||
         !ggml_sycl::qwen4_moe::walk(cgraph, i, b) || b.last >= end) {
         return 0;
     }
@@ -121642,20 +121685,7 @@ static int ggml_sycl_qwen4_decode_moe_dispatch(ggml_backend_sycl_context &      
     }
 
     ggml_sycl_q4_bindings bindings{ ctx.device, {} };
-    if (ctx.stream()) {
-        bindings.use_queue_order(*ctx.stream());
-    }
-    ggml_sycl_qwen4_moe_hooks hooks;
-    hooks.self    = &bindings;
-    hooks.compute = [](void * self, const ggml_tensor * t) {
-        return static_cast<ggml_sycl_q4_bindings *>(self)->bind_compute(t);
-    };
-    hooks.weight_aos = [](void * self, const ggml_tensor * w) {
-        return static_cast<ggml_sycl_q4_bindings *>(self)->bind_weight(w);
-    };
-    hooks.expert_table = ggml_sycl_moe_decode_direct_table;
-    hooks.owners       = &bindings.owners;
-    return ggml_sycl_qwen4_decode_moe_try(ctx, cgraph, i, end, hooks);
+    return ggml_sycl_qwen4_decode_moe_try(ctx, cgraph, i, end, ggml_sycl_qwen4_decode_moe_hooks(ctx, bindings));
 }
 #endif
 
@@ -127145,7 +127175,8 @@ struct moe_graph_keyed_item {
 // (an `ffn_moe_*` node from the first MUL_MAT_ID until a node that is not one: the fused MoE executor may compute
 // them itself and mark them skipped, and that decision must be taken per call), FLASH_ATTN_EXT unless FA graph
 // capture is allowed, and the host-dispatched attention nodes of a demoted layer.
-static std::vector<moe_graph_keyed_item> moe_graph_keyed_plan(const ggml_cgraph * cgraph) {
+static std::vector<moe_graph_keyed_item> moe_graph_keyed_plan(ggml_backend_sycl_context * sycl_ctx,
+                                                              const ggml_cgraph *         cgraph) {
     std::vector<moe_graph_keyed_item> plan;
     const bool                        fa_graph       = ggml_sycl_flash_attn_graph_allow_enabled();
     const bool                        host_attn      = ggml_sycl_attn_host_dispatch_enabled();
@@ -127161,12 +127192,10 @@ static std::vector<moe_graph_keyed_item> moe_graph_keyed_plan(const ggml_cgraph 
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node     = cgraph->nodes[i];
         bool                boundary = false;
-        // A decode-shaped Qwen4 block that the fused kernels may take is one direct run, so its MUL_MAT_IDs are
-        // not boundaries and its range reaches ggml_sycl_qwen4_decode_moe_dispatch() whole.
+        // A Qwen4 block that the fused kernels take is one direct run, so its MUL_MAT_IDs are not boundaries and its
+        // range reaches ggml_sycl_qwen4_decode_moe_dispatch() whole. A block with host experts is planned as ever.
         ggml_sycl::qwen4_moe::block qwen4_block;
-        if (node && node->op == GGML_OP_SOFT_MAX && ggml_sycl_qwen4_decode_moe_enabled() &&
-            ggml_sycl::qwen4_moe::walk(cgraph, i, qwen4_block) &&
-            qwen4_block.x->ne[1] <= ggml_sycl::qwen4_moe::MAX_ROWS) {
+        if (node && ggml_sycl_qwen4_decode_moe_planned(*sycl_ctx, cgraph, i, qwen4_block)) {
             close_run(i);
             plan.push_back({ i, qwen4_block.last + 1, false, false });
             i              = qwen4_block.last;
@@ -127205,8 +127234,8 @@ static std::vector<moe_graph_keyed_item> moe_graph_keyed_plan(const ggml_cgraph 
 // Per-split profitability (llama.cpp-7pm2): a split is worth a slot when at least one run between its
 // boundaries is large enough to record. Boundaries and small runs cost the same direct or not, so they do not
 // count against it. Decided once per key, at its warmup.
-static bool moe_graph_keyed_plan_profitable(const ggml_cgraph * cgraph) {
-    const std::vector<moe_graph_keyed_item> plan           = moe_graph_keyed_plan(cgraph);
+static bool moe_graph_keyed_plan_profitable(ggml_backend_sycl_context * sycl_ctx, const ggml_cgraph * cgraph) {
+    const std::vector<moe_graph_keyed_item> plan           = moe_graph_keyed_plan(sycl_ctx, cgraph);
     int                                     graph_segments = 0, graph_nodes = 0, direct_segments = 0, boundaries = 0;
     for (const auto & item : plan) {
         if (item.boundary) {
@@ -127486,7 +127515,8 @@ static void moe_graph_record_segment_slot(ggml_backend_sycl_context *           
     ggml_sycl_moe_precomputed_skip_new_graph();
     moe_segmented_dispatch_scope segmented_scope;
 
-    const std::vector<moe_graph_keyed_item> plan            = moe_graph_keyed_plan(cgraph);
+    slot.plan_epoch                                         = moe_segment_slot_plan_epoch();
+    const std::vector<moe_graph_keyed_item> plan            = moe_graph_keyed_plan(sycl_ctx, cgraph);
     queue_ptr                               stream          = sycl_ctx->stream();
     const int                               device          = sycl_ctx->device;
     int                                     direct_segments = 0;
@@ -137383,7 +137413,7 @@ static void q4r_split_enter(ggml_backend_sycl_context * ctx, ggml_cgraph * cgrap
     g_q4r_split_previous_decode = plan.decode;
     // A split under the graph minimum never reached a slot in the plain run, whatever its runs are worth.
     plan.profitable =
-        plan.decode && full.n_nodes >= ggml_sycl_graph_min_nodes() && moe_graph_keyed_plan_profitable(&full);
+        plan.decode && full.n_nodes >= ggml_sycl_graph_min_nodes() && moe_graph_keyed_plan_profitable(ctx, &full);
     if (plan.profitable) {
         plan.key = moe_segment_slot_key(ctx, &full, ggml_sycl_graph_signature(&full), true);
     }
@@ -139619,7 +139649,7 @@ normal_dispatch:
                         compute_impl_unlocked();
                     } else if (slot_action == gsc::action::WARMUP) {
                         // A split with no run worth a graph stays direct for good, decided once per key.
-                        if (!moe_graph_keyed_plan_profitable(cgraph)) {
+                        if (!moe_graph_keyed_plan_profitable(sycl_ctx, cgraph)) {
                             sycl_ctx->moe_segment_slots.mark_unprofitable(slot_key);
                         }
                         compute_impl_unlocked();
@@ -139638,6 +139668,11 @@ normal_dispatch:
                         const auto * slot = sycl_ctx->moe_segment_slots.payload(slot_key);
                         if (!slot) {
                             // The gateway swapped an input's staging buffer and retired every slot after begin().
+                            compute_impl_unlocked();
+                        } else if (slot->plan_epoch != moe_segment_slot_plan_epoch()) {
+                            // Experts may have moved, and the plan chose the fused blocks by where they were.
+                            GGML_SYCL_DEBUG("[SYCL-SEG-SLOT] replan under a slot; re-recording\n");
+                            sycl_ctx->moe_segment_slots.forget(slot_key);
                             compute_impl_unlocked();
                         } else if (!moe_segment_slot_staging_matches(sycl_ctx, cgraph, *slot)) {
                             // An input stages to another buffer than the one the graphs read: drop this slot (the

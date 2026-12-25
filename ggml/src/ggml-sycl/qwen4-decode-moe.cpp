@@ -400,9 +400,66 @@ const void * bind_dense_soa(const ggml_tensor *                  w,
     return found.ptr;
 }
 
+// Resolves the weights the launches read into `args` and states what it found in `f`. A weight that does not
+// resolve stays off the card in `f`.
+void bind_weights(ggml_backend_sycl_context &       ctx,
+                  const block &                     b,
+                  const ggml_sycl_qwen4_moe_hooks & hooks,
+                  facts &                           f,
+                  launch_args &                     args) {
+    const auto as_layout = [](const ggml_layout_mode layout) {
+        return layout == GGML_LAYOUT_SOA ? weight_layout::SOA :
+               layout == GGML_LAYOUT_AOS ? weight_layout::AOS :
+                                           weight_layout::OTHER;
+    };
+    const auto dense = [&](const int role, const void *& ptr) {
+        ptr = bind_dense_soa(b.weights[role], ctx.device, *hooks.owners, args.depends);
+        if (ptr != nullptr) {
+            f.weights[role].layout  = weight_layout::SOA;
+            f.weights[role].on_card = true;
+        }
+    };
+    const auto expert = [&](const int role, const void * const *& table) {
+        ggml_layout_mode layout = GGML_LAYOUT_AOS;
+        table                   = hooks.expert_table(ctx, b.weights[role], f.rows * TOP_K, &layout);
+        if (table != nullptr) {
+            f.weights[role].layout          = as_layout(layout);
+            f.weights[role].on_card         = true;
+            f.weights[role].experts_on_card = N_EXPERTS;
+        }
+    };
+
+    args.gate_inp_sh = static_cast<const float *>(hooks.weight_aos(hooks.self, b.weights[W_GATE_INP_SH]));
+    if (args.gate_inp_sh != nullptr) {
+        f.weights[W_GATE_INP_SH].layout  = weight_layout::AOS;
+        f.weights[W_GATE_INP_SH].on_card = true;
+    }
+    dense(W_GATE_SH, args.gate_sh);
+    dense(W_UP_SH, args.up_sh);
+    dense(W_DOWN_SH, args.down_sh);
+    expert(W_GATE_EXPS, args.gate_table);
+    expert(W_UP_EXPS, args.up_table);
+    expert(W_DOWN_EXPS, args.down_table);
+}
+
 }  // namespace
 
 }  // namespace ggml_sycl::qwen4_moe
+
+bool ggml_sycl_qwen4_decode_moe_resident(ggml_backend_sycl_context &         ctx,
+                                         const ggml_cgraph *                 cgraph,
+                                         const ggml_sycl::qwen4_moe::block & b,
+                                         const ggml_sycl_qwen4_moe_hooks &   hooks) {
+    using namespace ggml_sycl::qwen4_moe;
+
+    facts f = facts_of(cgraph, b);
+    if (f.rows < 1 || f.rows > MAX_ROWS) {
+        return false;
+    }
+    launch_args args;
+    bind_weights(ctx, b, hooks, f, args);
+    return decide_weights(f) == decline::NONE;
+}
 
 int ggml_sycl_qwen4_decode_moe_try(ggml_backend_sycl_context &       ctx,
                                    ggml_cgraph *                     cgraph,
@@ -435,39 +492,7 @@ int ggml_sycl_qwen4_decode_moe_try(ggml_backend_sycl_context &       ctx,
         args.out         = hooks.compute(hooks.self, b.out);
         f.operands_ready = args.x != nullptr && args.logits != nullptr && args.out != nullptr;
 
-        const auto as_layout = [](const ggml_layout_mode layout) {
-            return layout == GGML_LAYOUT_SOA ? weight_layout::SOA :
-                   layout == GGML_LAYOUT_AOS ? weight_layout::AOS :
-                                               weight_layout::OTHER;
-        };
-        const auto dense = [&](const int role, const void *& ptr) {
-            ptr = bind_dense_soa(b.weights[role], device, owners, args.depends);
-            if (ptr != nullptr) {
-                f.weights[role].layout  = weight_layout::SOA;
-                f.weights[role].on_card = true;
-            }
-        };
-        const auto expert = [&](const int role, const void * const *& table) {
-            ggml_layout_mode layout = GGML_LAYOUT_AOS;
-            table                   = hooks.expert_table(ctx, b.weights[role], f.rows * TOP_K, &layout);
-            if (table != nullptr) {
-                f.weights[role].layout          = as_layout(layout);
-                f.weights[role].on_card         = true;
-                f.weights[role].experts_on_card = N_EXPERTS;
-            }
-        };
-
-        args.gate_inp_sh = static_cast<const float *>(hooks.weight_aos(hooks.self, b.weights[W_GATE_INP_SH]));
-        if (args.gate_inp_sh != nullptr) {
-            f.weights[W_GATE_INP_SH].layout  = weight_layout::AOS;
-            f.weights[W_GATE_INP_SH].on_card = true;
-        }
-        dense(W_GATE_SH, args.gate_sh);
-        dense(W_UP_SH, args.up_sh);
-        dense(W_DOWN_SH, args.down_sh);
-        expert(W_GATE_EXPS, args.gate_table);
-        expert(W_UP_EXPS, args.up_table);
-        expert(W_DOWN_EXPS, args.down_table);
+        bind_weights(ctx, b, hooks, f, args);
     }
 
     const decline why = decide(f);

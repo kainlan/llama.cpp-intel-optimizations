@@ -223,6 +223,14 @@ static void walk_refuses_a_block_that_is_not_qwen4() {
     CHECK(!walk(g.gf, -1, b));
 }
 
+// The fact of a weight the backend found no copy of on the card.
+static weight_fact off_card(weight_fact w) {
+    w.layout          = weight_layout::OTHER;
+    w.on_card         = false;
+    w.experts_on_card = 0;
+    return w;
+}
+
 // One change to the facts of an accepted block, and the reason it declines for.
 #define CHECK_CHANGE_DECLINES(want, change) \
     do {                                    \
@@ -255,6 +263,9 @@ static void each_fact_has_its_own_decline() {
     CHECK_CHANGE_DECLINES(decline::RESIDENCY, f.weights[W_GATE_INP_SH].evicting = true);
     CHECK_CHANGE_DECLINES(decline::RESIDENCY, f.weights[W_UP_EXPS].experts_on_card = N_EXPERTS - 1);
     CHECK_CHANGE_DECLINES(decline::RESIDENCY, f.weights[W_GATE_EXPS].experts_evicting = 1);
+    // What a weight with no copy on the card looks like: it has no layout either, and residency is the reason.
+    CHECK_CHANGE_DECLINES(decline::RESIDENCY, f.weights[W_UP_EXPS] = off_card(f.weights[W_UP_EXPS]));
+    CHECK_CHANGE_DECLINES(decline::RESIDENCY, f.weights[W_GATE_SH] = off_card(f.weights[W_GATE_SH]));
     CHECK_CHANGE_DECLINES(decline::OPERANDS, f.operands_ready = false);
     CHECK_CHANGE_DECLINES(decline::ESCAPE, f.nodes.front().uses++);
     CHECK_CHANGE_DECLINES(decline::ESCAPE, f.nodes.back().graph_output = true);

@@ -121,18 +121,9 @@ struct facts {
     int64_t               max_work_group = 0;                // of the device
 };
 
-// The one decision. It reads nothing but `f`, so every reason it returns has a host test.
-inline decline decide(const facts & f) {
-    if (f.observers) {
-        return decline::OBSERVERS;
-    }
-    if (!f.topology) {
-        return decline::TOPOLOGY;
-    }
-    if (f.rows < 1 || f.rows > MAX_ROWS) {
-        return decline::ROWS;
-    }
-
+// The part of the decision that types, shapes and weights settle. The planner of the recorded segments asks it
+// before the block's operands exist; decide() asks it again at dispatch.
+inline decline decide_weights(const facts & f) {
     const auto is_expert = [](int r) {
         return r == W_GATE_EXPS || r == W_UP_EXPS || r == W_DOWN_EXPS;
     };
@@ -171,16 +162,7 @@ inline decline decide(const facts & f) {
         return decline::SHAPES;
     }
 
-    for (int r = 0; r < W_COUNT; r++) {
-        // The router MUL_MAT reads gate_inp through the backend's own kernel, so its layout is not this plan's.
-        if (r == W_GATE_INP) {
-            continue;
-        }
-        if (f.weights[r].layout != (is_f32(r) ? weight_layout::AOS : weight_layout::SOA)) {
-            return decline::LAYOUTS;
-        }
-    }
-
+    // Residency before layout: a weight that is off the card has no layout here to judge.
     for (int r = 0; r < W_COUNT; r++) {
         const weight_fact & w = f.weights[r];
         if (r == W_GATE_INP) {
@@ -192,6 +174,35 @@ inline decline decide(const facts & f) {
         if (is_expert(r) && (w.experts_on_card != N_EXPERTS || w.experts_evicting != 0)) {
             return decline::RESIDENCY;
         }
+    }
+
+    for (int r = 0; r < W_COUNT; r++) {
+        // The router MUL_MAT reads gate_inp through the backend's own kernel, so its layout is not this plan's.
+        if (r == W_GATE_INP) {
+            continue;
+        }
+        if (f.weights[r].layout != (is_f32(r) ? weight_layout::AOS : weight_layout::SOA)) {
+            return decline::LAYOUTS;
+        }
+    }
+    return decline::NONE;
+}
+
+// The one decision. It reads nothing but `f`, so every reason it returns has a host test.
+inline decline decide(const facts & f) {
+    if (f.observers) {
+        return decline::OBSERVERS;
+    }
+    if (!f.topology) {
+        return decline::TOPOLOGY;
+    }
+    if (f.rows < 1 || f.rows > MAX_ROWS) {
+        return decline::ROWS;
+    }
+
+    const decline weights = decide_weights(f);
+    if (weights != decline::NONE) {
+        return weights;
     }
 
     if (!f.operands_ready) {
@@ -570,6 +581,14 @@ struct ggml_sycl_qwen4_moe_hooks {
 };
 
 bool ggml_sycl_qwen4_decode_moe_enabled();
+
+// Whether the block's shapes, types and weights let the kernels take it now: every expert and the shared expert on the
+// card in the layout they read. The planner of the recorded segments asks this, so that a block with host experts
+// keeps its recorded segments. Submits no launch; the leases it takes go to hooks.owners.
+bool ggml_sycl_qwen4_decode_moe_resident(ggml_backend_sycl_context &         ctx,
+                                         const ggml_cgraph *                 cgraph,
+                                         const ggml_sycl::qwen4_moe::block & b,
+                                         const ggml_sycl_qwen4_moe_hooks &   hooks);
 
 // Runs the block that starts at node i of cgraph and ends before `end`, if it is a fully resident Qwen4 block and the
 // env turns the kernels on. Returns the number of nodes consumed, or 0 with nothing submitted and nothing marked. The
