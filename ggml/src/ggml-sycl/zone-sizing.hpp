@@ -124,6 +124,11 @@ struct zone_tensor_desc {
     // multiplied as it is placed, so there is no weight figure. Supplied by the adapter for a BF16 matrix that is not
     // an expert stack, when the oneDNN PP admission serves BF16 (the route's own gate). Zero means "not such a weight".
     size_t bf16_onednn_src1_bytes_per_token = 0;
+
+    // For an f16 weight the dot4 kernel multiplies (GGML_SYCL_F16_DOT4): the activation row at or below
+    // f16_dot4_untiled_rows rows, where the kernel takes every channel at once. Its row above that count is
+    // dequant_f16_src1_bytes_per_token. Zero means "not such a weight".
+    size_t dequant_f16_src1_head_bytes_per_token = 0;
 };
 
 // One pair the oneDNN PP scratch is planned to supply, as the dense f16 dequant plan keeps it: an activation row's
@@ -185,6 +190,8 @@ struct path_scoped_maxima {
     // candidates. Both are plain maxima over marked tensors, like mmq_src1_bytes_per_token.
     size_t dequant_f16_weight_bytes         = 0;
     size_t dequant_f16_src1_bytes_per_token = 0;
+    // The maximum of zone_tensor_desc::dequant_f16_src1_head_bytes_per_token.
+    size_t dequant_f16_src1_head_bytes_per_token = 0;
 
     // The marked weights the oneDNN PP scratch is planned to supply, by activation row width: the per-layer weights of
     // a type the scratch is enabled for (zone_dequant_f16_planned_when_unsupplied is false for them). The scratch
@@ -486,12 +493,14 @@ bool zone_dequant_f16_region_bytes(int64_t elems, size_t * out);
 // The plan figure, one number PER BUFFER (they are separate buffers): the largest weight copy, and n_ubatch
 // activation rows at the widest K, each aligned to 256. Zero when there is no candidate. Separate numbers
 // because the graph walk ensures each buffer at max(plan, demand), so a later graph never regrows (and
-// retires) a buffer that a recorded graph baked.
+// retires) a buffer that a recorded graph baked. `src1_head_bytes_per_token` is the wider row an op takes at or below
+// f16_dot4_untiled_rows rows: the activation buffer also holds that row times min(n_ubatch, f16_dot4_untiled_rows).
 bool zone_dequant_f16_plan_bytes(size_t   max_weight_bytes,
                                  size_t   src1_bytes_per_token,
                                  uint32_t n_ubatch,
                                  size_t * src0_bytes,
-                                 size_t * src1_bytes);
+                                 size_t * src1_bytes,
+                                 size_t   src1_head_bytes_per_token = 0);
 
 // The activation row (bytes per token) the dense dequant src1 buffer is planned for. The buffer holds 16-bit
 // activations of either type: the f16 copy of the dequant arm (f16_bytes_per_token, the widest marked f16 row) and the
@@ -603,6 +612,9 @@ struct zone_dequant_f16_inputs {
     size_t                 weight_bytes         = 0;
     size_t                 src1_bytes_per_token = 0;
     zone_dequant_f16_pairs pairs;
+    // The wider row of an op that tiles its activations above f16_dot4_untiled_rows rows: it applies to that many rows
+    // at most (zone_dequant_f16_plan_bytes), and counts at every micro-batch.
+    size_t                 src1_head_bytes_per_token = 0;
 };
 
 // Whether the oneDNN PP scratch refuses, at `n_ubatch`, one pair the plan keeps (zone_dequant_f16_pairs): its weight
@@ -1010,7 +1022,8 @@ bool zone_dense_scratch_total_bytes(size_t   mmq_bytes_per_token,
                                     size_t   f16_weight_bytes,
                                     size_t   f16_src1_bytes_per_token,
                                     uint32_t n_ubatch,
-                                    size_t * out);
+                                    size_t * out,
+                                    size_t   f16_src1_head_bytes_per_token = 0);
 
 // Largest n_ubatch, a multiple of 32 no larger than `search_max`, whose planned dense scratch plus
 // `other_runtime_bytes` fits `capacity_bytes`. The f16 half is the `f16_count` models' plan at each candidate

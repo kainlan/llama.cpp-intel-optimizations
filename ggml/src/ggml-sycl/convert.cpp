@@ -3841,7 +3841,7 @@ bool ggml_sycl_dequant_batch_supports_layout(ggml_type type, layout_mode layout)
     if (type == GGML_TYPE_Q8_0 && layout == GGML_LAYOUT_SOA) {
         static const bool enabled = [] {
             const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED");
-            return value && value[0] == '1' && value[1] == '\0';
+            return !(value && value[0] == '0' && value[1] == '\0');
         }();
         return enabled;
     }

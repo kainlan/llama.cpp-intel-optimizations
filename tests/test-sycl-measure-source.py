@@ -563,15 +563,13 @@ def test_qwen4_ple_im2col_disables_both_flags_before_measurement():
     # Runtime-only selection would let the planner reserve a different graph.
     code = code_of(CONTEXT_CPP)
     selection = z('''
-        cparams.fused_conv_2d_dw = true;
-        cparams.auto_fcdw = hparams.ple_conv_kernel > 0;
-        if (model.arch == LLM_ARCH_QWEN4EXP && cparams.auto_fcdw) {
-            const char * im2col = getenv("LLAMA_QWEN4_PLE_IM2COL");
-            if (im2col && strcmp(im2col, "1") == 0) {
-                cparams.fused_conv_2d_dw = false;
-                cparams.auto_fcdw = false;
+        if (conv.choice == ple_conv_choice::im2col) {
+            cparams.fused_conv_2d_dw = false;
+            cparams.auto_fcdw = false;
     ''')
     assert code.count(selection) == 1
+    choice = z('const ple_conv_setting conv = ple_conv_parse(getenv("LLAMA_QWEN4_PLE_IM2COL"));')
+    assert code.count(choice) == 1 and code.index(choice) < code.index(selection)
     for flag in ('fused_conv_2d_dw', 'auto_fcdw'):
         changed = mutate(selection, f'cparams.{flag} = false;', '')
         assert selection not in code.replace(selection, changed, 1)

@@ -142,6 +142,7 @@ struct llm_fused_op_probe {
     llm_fused_op op;
     const char * name;
     uint32_t n_tokens_per_seq;
+    bool         off_on_cpu_gap = false;  // the op has a decomposed graph: take it rather than run on the CPU for a gap
 };
 
 static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
@@ -1335,9 +1336,10 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
 };
 
 static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
-    /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
-    /*.name             =*/ "direct depthwise conv",
-    /*.n_tokens_per_seq =*/ 1,
+    /*.op               =*/LLM_FUSED_OP_CONV_2D_DW,
+    /*.name             =*/"direct depthwise conv",
+    /*.n_tokens_per_seq =*/1,
+    /*.off_on_cpu_gap   =*/true,
 };
 
 static bool llama_model_reads_target_features(const llama_model & model) {
@@ -1560,10 +1562,15 @@ llama_context::llama_context(
     // only the PLE conv uses it, skip the probe for the other models
     cparams.fused_conv_2d_dw = true;
     cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
+    cparams.fcdw_keep_on_gap = false;
     // Select the pre-fusion PLE graph before both placement measurement and runtime reservation.
     if (model.arch == LLM_ARCH_QWEN4EXP && cparams.auto_fcdw) {
-        const char * im2col = getenv("LLAMA_QWEN4_PLE_IM2COL");
-        if (im2col && strcmp(im2col, "1") == 0) {
+        const ple_conv_setting conv = ple_conv_parse(getenv("LLAMA_QWEN4_PLE_IM2COL"));
+        cparams.fcdw_keep_on_gap    = conv.choice == ple_conv_choice::direct;
+        if (conv.unknown && !measure_only) {
+            LLAMA_LOG_WARN("%s: LLAMA_QWEN4_PLE_IM2COL takes 0 or 1; choosing by device support\n", __func__);
+        }
+        if (conv.choice == ple_conv_choice::im2col) {
             cparams.fused_conv_2d_dw = false;
             cparams.auto_fcdw        = false;
             if (!measure_only) {
@@ -2614,7 +2621,7 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
             }
         }
 
-        entry.enabled         = !entry.mismatch;
+        entry.enabled = fused_resolution_keeps_op(entry, probe.off_on_cpu_gap && !state.cparams.fcdw_keep_on_gap);
         entry.cpu_landing_dev = cpu_landing_dev ? ggml_backend_dev_name(cpu_landing_dev) : "CPU";
         entry.cpu_gap_dev     = cpu_gap_dev ? ggml_backend_dev_name(cpu_gap_dev) : "none";
         enabled               = entry.enabled;

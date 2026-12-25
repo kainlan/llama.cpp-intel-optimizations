@@ -670,7 +670,7 @@ bool env_runs_nvfp4_woq() {
 
 bool env_batches_q8_soa() {
     const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED");
-    return value && std::strcmp(value, "1") == 0;
+    return !(value && std::strcmp(value, "0") == 0);
 }
 
 // Runs one case and prints its CASE line. Returns true when it passed. Every count is of the lines that appeared
@@ -738,7 +738,7 @@ bool run_case(moe_planned_fixture::planned_model & life,
     if ((want_woq ? exec_woq : exec_f16) != 1 || (want_woq ? exec_f16 : exec_woq) != 0) {
         why += want_woq && old_onednn != 0 ? " arm-onednn-older-than-3.13" : " arm";
     }
-    // The per-expert fallback has identical output. Require the trace to show that the opt-in actually ran.
+    // The per-expert fallback has identical output. Require the trace to show that the batched route actually ran.
     if (c.type == GGML_TYPE_Q8_0 && env_batches_q8_soa() &&
         (g_log.count_since(from, { success, " layout=soa " }) != 1 ||
          g_log.min_field_since(from, "[MOE-EXEC-TRACE] executor device", "batched_dequant=") != active)) {
@@ -1555,7 +1555,7 @@ bool run_dequant_parity_checks(const std::string & types_filter,
             require(ggml_sycl::moe_pp_phase_uniform_layout(soa_phase, 1, 3, &detected) && detected == GGML_LAYOUT_SOA,
                     "moe_pp_phase_uniform_layout failed on a uniform SOA subrange");
             require(ggml_sycl_dequant_batch_supports_layout(GGML_TYPE_Q8_0, GGML_LAYOUT_SOA) == env_batches_q8_soa(),
-                    "Q8_0 SOA batched dequant did not honor the opt-in");
+                    "Q8_0 SOA batched dequant did not honor its switch");
             require(!ggml_sycl_dequant_batch_supports_layout(GGML_TYPE_Q8_0, GGML_LAYOUT_COALESCED) &&
                         !ggml_sycl_dequant_batch_supports_layout(GGML_TYPE_Q8_0, GGML_LAYOUT_XMX_TILED) &&
                         !ggml_sycl_dequant_batch_supports_layout(GGML_TYPE_Q6_K, GGML_LAYOUT_SOA),
@@ -1637,7 +1637,7 @@ bool run_dequant_parity_checks(const std::string & types_filter,
                 require(rejected(cap, dst, elems, k, rows), "Q8_0 SOA accepted a null source");
                 ptrs[cap - 1] = last;
                 if (!env_batches_q8_soa()) {
-                    require(rejected(1, dst, elems, k, rows), "Q8_0 SOA launched without opt-in");
+                    require(rejected(1, dst, elems, k, rows), "Q8_0 SOA launched with its switch off");
                     return;
                 }
                 // The single-expert path against the same reference, guards included.

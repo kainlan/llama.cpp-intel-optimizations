@@ -343,15 +343,19 @@ def evaluate(ctx, hdr, be, sh, res, hzp):
         re.search(r"std::to_string\s*\(\s*e\.n_cpu_landings\s*\)", place_call) and
         re.search(r"std::to_string\s*\(\s*e\.cpu_landing_layer\s*\)", place_call) and "n_cpu_gaps" not in place_call)
     checks["the two warnings do not share a counter"] = "n_cpu_gaps" not in place_call and "n_cpu_landings" not in gap_call
+    keeps_op = (r"entry\.enabled\s*=\s*fused_resolution_keeps_op\s*\(\s*entry\s*,\s*probe\.off_on_cpu_gap\s*&&\s*"
+                r"!\s*state\.cparams\.fcdw_keep_on_gap\s*\)\s*;")
+    mismatch_only = (r"return\s+!\s*e\.mismatch\s*&&\s*!\s*\(\s*off_on_cpu_gap\s*&&\s*"
+                     r"e\.n_cpu_gaps\s*>\s*0\s*\)\s*;")
     disabled_at = re.search(r"if\s*\(\s*!\s*e\.enabled\s*\)\s*\{", flat_render)
     disabled_end = matching(flat_render, disabled_at.end() - 1, "{", "}") if disabled_at else -1
     disabled = flat_render[disabled_at.end():disabled_end] if disabled_end > 0 else ""
     checks["a non-CPU mismatch still disables the op"] = bool(
         re.search(r"entry\.mismatch\s*=\s*true", flat_resolve) and
-        re.search(r"entry\.enabled\s*=\s*!\s*entry\.mismatch\s*;", flat_resolve) and
+        re.search(keeps_op, flat_resolve) and
         "FUSED_RESOLUTION_LEVEL_WARN" in disabled and re.search(r"return\s+lines\s*;", disabled))
     checks["a CPU landing still leaves the op enabled"] = bool(
-        re.search(r"entry\.enabled\s*=\s*!\s*entry\.mismatch\s*;", flat_resolve) and
+        re.search(keeps_op, flat_resolve) and re.search(mismatch_only, squash(res)) and
         gap_warn and place_warn and "return" not in gap_warn.group(0) + place_warn.group(0))
     return checks
 
@@ -458,7 +462,7 @@ if args.self_test:
         ("capability warning loses the device", "capability warning counts the gaps, names the layer and the device",
          with_(res=mutate(sources["res"], "e.cpu_gap_dev + \" does not support it\"", "\" does not support it\""))),
         ("capability warning counts placement landings", "capability warning counts the gaps, names the layer and the device",
-         with_(res=mutate(sources["res"], "std::to_string(e.n_cpu_gaps)", "std::to_string(e.n_cpu_landings)"))),
+         with_(res=mutate(sources["res"], "std::to_string(e.n_cpu_gaps) + \" layer(s) (e.g.", "std::to_string(e.n_cpu_landings) + \" layer(s) (e.g."))),
         ("capability line demoted", "capability warning counts the gaps, names the layer and the device",
          with_(res=mutate(sources["res"], "if (e.n_cpu_gaps > 0) {\n        lines.push_back({ FUSED_RESOLUTION_LEVEL_WARN,", "if (e.n_cpu_gaps > 0) {\n        lines.push_back({ FUSED_RESOLUTION_LEVEL_INFO,"))),
         ("a gap counted as a placement landing", "capability warning counts the gaps, names the layer and the device",
@@ -470,9 +474,9 @@ if args.self_test:
         ("placement warning counts the gaps", "the two warnings do not share a counter",
          with_(res=mutate(sources["res"], "std::to_string(e.n_cpu_landings)", "std::to_string(e.n_cpu_gaps)"))),
         ("mismatch no longer disables", "a non-CPU mismatch still disables the op",
-         with_(ctx=mutate(sources["ctx"], "entry.enabled         = !entry.mismatch;", "entry.enabled         = true;"))),
+         with_(ctx=mutate(sources["ctx"], "fused_resolution_keeps_op(entry,", "true_keeps_op(entry,"))),
         ("CPU landing disables the op", "a CPU landing still leaves the op enabled",
-         with_(ctx=mutate(sources["ctx"], "entry.enabled         = !entry.mismatch;", "entry.enabled         = !entry.mismatch && entry.n_cpu_gaps == 0;"))),
+         with_(ctx=mutate(sources["res"], "off_on_cpu_gap && e.n_cpu_gaps > 0", "e.n_cpu_gaps > 0"))),
         ("a gap ends the rendering before enabled", "a CPU landing still leaves the op enabled",
          with_(res=mutate(sources["res"], "e.cpu_gap_dev + \" does not support it\" });\n    }", "e.cpu_gap_dev + \" does not support it\" });\n        return lines;\n    }"))),
     ]

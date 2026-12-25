@@ -58,7 +58,7 @@ void bench_stage_profile(ggml_backend_sycl_context & ctx,
     require(q == *ctx.stream() && q.is_in_order(), "expected the ordered compute queue");
     require(group_experts >= 1 && group_experts <= GGML_SYCL_DEQUANT_BATCH_MAX_EXPERTS, "bad --group-experts");
     require(ggml_sycl_dequant_batch_supports_layout(GGML_TYPE_Q8_0, GGML_LAYOUT_SOA),
-            "the batched Q8_0 SOA dequant is off (GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED=1 turns it on)");
+            "the batched Q8_0 SOA dequant is off (GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED=0 turns it off)");
     const auto failures = ggml_sycl_async_failure_snapshot(device);
 
     std::vector<int32_t> routes(n_tokens * n_layers * n_ids);

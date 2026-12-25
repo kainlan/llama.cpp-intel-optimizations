@@ -59,6 +59,10 @@ enum class planned_load_term {
     // width (zone_dequant_f16_pairs), each counted only where the scratch refuses it.
     DEQUANT_F16_ALWAYS_WEIGHT_BYTES,
     DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN,
+    // The wider activation row of the f16 dot4 weight at or below f16_dot4_untiled_rows rows
+    // (zone_dequant_f16_inputs::src1_head_bytes_per_token): the input, then the accepted plan figure.
+    DEQUANT_F16_ALWAYS_SRC1_HEAD_BYTES_PER_TOKEN,
+    DEQUANT_F16_SRC1_HEAD_BYTES_PER_TOKEN,
     DEQUANT_F16_PAIR_0_WEIGHT_BYTES,
     DEQUANT_F16_PAIR_0_SRC1_BYTES_PER_TOKEN,
     DEQUANT_F16_PAIR_1_WEIGHT_BYTES,

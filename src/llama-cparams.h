@@ -49,6 +49,7 @@ struct llama_cparams {
     bool qwen4_kpool_cpu  = false;  // reduce the k-pool mean on the CPU when its rows are host data
     bool fused_conv_2d_dw;   // use the direct depthwise conv instead of im2col + mul_mat
     bool auto_fcdw;
+    bool fcdw_keep_on_gap;   // LLAMA_QWEN4_PLE_IM2COL=0: keep the direct conv on a capability gap
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool auto_fkvr;
     bool no_perf;

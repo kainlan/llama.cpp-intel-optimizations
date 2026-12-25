@@ -272,6 +272,43 @@ static void case_7_guard() {
     }
 }
 
+// (8) a fused op with a decomposed graph goes off on a capability gap and says why; any other op keeps running on the
+// CPU; LLAMA_QWEN4_PLE_IM2COL picks who decides.
+static void case_8_gap_and_ple_choice() {
+    fused_resolution_entry_data e;
+    e.present    = true;
+    e.probe_name = "direct depthwise conv";
+    CHECK(fused_resolution_keeps_op(e, true), "no gap, no mismatch: on");
+    e.n_cpu_gaps    = 2;
+    e.cpu_gap_layer = 3;
+    e.cpu_gap_dev   = "SYCL0";
+    CHECK(!fused_resolution_keeps_op(e, true), "a gap turns the decomposable op off");
+    CHECK(fused_resolution_keeps_op(e, false), "a gap leaves any other op on");
+    e.n_cpu_gaps     = 0;
+    e.n_cpu_landings = 4;
+    CHECK(fused_resolution_keeps_op(e, true), "a placement landing is no gap");
+    e.mismatch = true;
+    CHECK(!fused_resolution_keeps_op(e, false), "a mismatch turns any op off");
+
+    e.mismatch       = false;
+    e.n_cpu_landings = 0;
+    e.n_cpu_gaps     = 2;
+    e.enabled        = false;
+    const auto lines = fused_resolution_render(e, "f");
+    CHECK(lines.size() == 2, "%zu lines, want the gap and the verdict", lines.size());
+    CHECK(lines.size() == 2 &&
+              lines[0].text == "f: SYCL0 does not support direct depthwise conv (2 layer(s), e.g. layer 3)" &&
+              lines[1].text == "f: direct depthwise conv not supported, set to disabled",
+          "the gap line names the device and the layer");
+
+    CHECK(ple_conv_parse(nullptr).choice == ple_conv_choice::by_support, "unset");
+    CHECK(ple_conv_parse("").choice == ple_conv_choice::by_support, "empty");
+    CHECK(ple_conv_parse("1").choice == ple_conv_choice::im2col, "1");
+    CHECK(ple_conv_parse("0").choice == ple_conv_choice::direct, "0");
+    const ple_conv_setting odd = ple_conv_parse("yes");
+    CHECK(odd.choice == ple_conv_choice::by_support && odd.unknown, "an unknown value takes the default");
+}
+
 int main() {
     case_1_empty();
     case_2_partial();
@@ -280,6 +317,7 @@ int main() {
     case_5_a_b_b();
     case_6_text();
     case_7_guard();
+    case_8_gap_and_ple_choice();
 
     if (n_failed != 0) {
         fprintf(stderr, "%d check(s) failed\n", n_failed);

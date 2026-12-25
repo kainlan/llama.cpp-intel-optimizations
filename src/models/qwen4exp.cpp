@@ -1870,7 +1870,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
         ggml_set_input(ple_inp->emb);
         emb = ple_inp->emb;
         const char * overlap = std::getenv("LLAMA_QWEN4_PLE_OVERLAP");
-        if (n_tokens >= 128 && overlap && strcmp(overlap, "1") == 0) {
+        if (n_tokens >= 128 && !(overlap && strcmp(overlap, "0") == 0)) {
             res->prepare_host_input = [input = ple_inp.get()](const llama_ubatch * batch) {
                 input->prepare_storage(batch);
             };

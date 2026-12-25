@@ -116,6 +116,7 @@
 #include "ggml-sycl/element_wise.hpp"
 #include "ggml-sycl/exit-settle.hpp"
 #include "ggml-sycl/expert-slot.hpp"
+#include "ggml-sycl/f16-dot4.hpp"
 #include "ggml-sycl/f32-small-gemv.hpp"
 #include "ggml-sycl/fattn-qsa-rows.hpp"
 #include "ggml-sycl/fattn.hpp"
@@ -151,14 +152,14 @@
 #include "ggml-sycl/moe-ring-consumer.hpp"
 #include "ggml-sycl/mul-mat-bf16.hpp"
 #include "ggml-sycl/nonfa-stage.hpp"
+#include "ggml-sycl/norm-prompt-plan.hpp"
+#include "ggml-sycl/norm-prompt.hpp"
 #include "ggml-sycl/norm.hpp"
 #include "ggml-sycl/onednn-woq.hpp"
 #include "ggml-sycl/orchestrator.hpp"
 #include "ggml-sycl/pool-legacy-release.hpp"
 #include "ggml-sycl/presets.hpp"
 #include "ggml-sycl/prestage-class.hpp"
-#include "ggml-sycl/norm-prompt-plan.hpp"
-#include "ggml-sycl/norm-prompt.hpp"
 #include "ggml-sycl/q4-int8-plan.hpp"
 #include "ggml-sycl/q4-int8-prompt.hpp"
 #include "ggml-sycl/q4-prompt.hpp"
@@ -16640,8 +16641,9 @@ static ggml_sycl_dense_scratch_planned ggml_sycl_plan_load_dense_scratch(int    
         ggml_sycl::unified_cache_set_planned_mmq_src1_scratch(device, owner, maxima.mmq_src1_bytes_per_token, n_ubatch);
     ggml_sycl::zone_dequant_f16_inputs f16;
     if (f16_drawable) {
-        f16.weight_bytes = maxima.dequant_f16_weight_bytes;
-        f16.pairs        = maxima.dequant_f16_pairs;
+        f16.weight_bytes              = maxima.dequant_f16_weight_bytes;
+        f16.pairs                     = maxima.dequant_f16_pairs;
+        f16.src1_head_bytes_per_token = maxima.dequant_f16_src1_head_bytes_per_token;
     }
     f16.src1_bytes_per_token = ggml_sycl::zone_dense_src1_planned_bytes_per_token(
         f16_drawable, maxima.dequant_f16_src1_bytes_per_token, ggml_sycl_bf16_onednn_scratch_drawable(),
@@ -17153,14 +17155,16 @@ static void populate_inventory_globals(ggml_backend_sycl_context * ctx, const gg
                       dense_planned.mmq_src1 ? "" : unplanned);
         GGML_LOG_INFO(
             "[SYCL-PLAN] dense f16 dequant scratch: %.1f MB (weights %.1f MB + %zu B/token x n_ubatch=%u, RUNTIME "
-            "zone; the src1 row is the wider of the f16 arm's %zu and the BF16 oneDNN route's %zu B/token)%s\n",
+            "zone; the src1 row is the wider of the f16 arm's %zu and the BF16 oneDNN route's %zu B/token; the f16 "
+            "convolution's row at or below %lld rows: %zu B/token)%s\n",
             ggml_sycl::unified_cache_get_planned_dequant_f16_scratch_bytes(ctx->device) / (1024.0 * 1024.0),
             inventory_maxima.dequant_f16_weight_bytes / (1024.0 * 1024.0),
             ggml_sycl::zone_dense_src1_planned_bytes_per_token(
                 ggml_sycl_dequant_f16_scratch_drawable(), inventory_maxima.dequant_f16_src1_bytes_per_token,
                 ggml_sycl_bf16_onednn_scratch_drawable(), inventory_maxima.bf16_onednn_src1_bytes_per_token),
             dense_n_ubatch, inventory_maxima.dequant_f16_src1_bytes_per_token,
-            inventory_maxima.bf16_onednn_src1_bytes_per_token, dense_planned.dequant_f16 ? "" : unplanned);
+            inventory_maxima.bf16_onednn_src1_bytes_per_token, (long long) ggml_sycl::f16_dot4_untiled_rows,
+            inventory_maxima.dequant_f16_src1_head_bytes_per_token, dense_planned.dequant_f16 ? "" : unplanned);
     }
     const ggml_sycl_inventory_planner_inputs published =
         ggml_sycl_inventory_publish_planner_inputs(ctx->device, inventory);
@@ -41741,7 +41745,7 @@ static bool ggml_sycl_moe_stream_prepare(ggml_backend_sycl_context & ctx,
     }();
     static const bool hybrid = [] {
         const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_HYBRID");
-        return value && std::strcmp(value, "1") == 0;
+        return !(value && std::strcmp(value, "0") == 0);
     }();
     call.op.q8_hybrid = hybrid && call.op.policy == ggml_sycl::moe_exec_policy::AUTO && !call.plan->multi_device &&
                         src0->type == GGML_TYPE_Q8_0 && call.op.n_expert == 256 && call.op.n_expert_used == 8 &&
@@ -71034,28 +71038,17 @@ static ggml_sycl_mul_mat_f32_small_gemv_env ggml_sycl_mul_mat_f32_small_gemv_env
 struct f32_small_gemv_kernel;
 struct f16_dot4_kernel;
 
-enum class f16_dot4_mode { off, decode, scalar, batched, capture, tiled };
+using ggml_sycl::f16_dot4_mode;
 
 static f16_dot4_mode ggml_sycl_f16_dot4_mode() {
     static const auto mode = [] {
-        const char * value = std::getenv("GGML_SYCL_F16_DOT4");
-        if (value && std::strcmp(value, "1") == 0) {
-            return f16_dot4_mode::decode;
+        const ggml_sycl::f16_dot4_setting & setting = ggml_sycl::f16_dot4_env();
+        if (setting.unknown) {
+            GGML_LOG_WARN(
+                "[SYCL] GGML_SYCL_F16_DOT4 names no mode; using tiled (values: 0, 1, scalar, batched, "
+                "capture, tiled)\n");
         }
-        // PP is not qualified. Keep the old scalar and the strided oneDNN comparison explicit diagnostics.
-        if (value && std::strcmp(value, "scalar") == 0) {
-            return f16_dot4_mode::scalar;
-        }
-        if (value && std::strcmp(value, "batched") == 0) {
-            return f16_dot4_mode::batched;
-        }
-        if (value && std::strcmp(value, "capture") == 0) {
-            return f16_dot4_mode::capture;
-        }
-        if (value && std::strcmp(value, "tiled") == 0) {
-            return f16_dot4_mode::tiled;
-        }
-        return f16_dot4_mode::off;
+        return setting.mode;
     }();
     return mode;
 }
@@ -71087,12 +71080,10 @@ static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor *
            ggml_sycl_f16_dot4_shape(a, b, dst);
 }
 
-// Qwen4 PLE: four equal batches keep the conversion within the existing 8 MiB src1 plan at T=512.
+// Qwen4 PLE: above f16_dot4_untiled_rows rows, four equal batches (ggml_sycl::f16_dot4_batch).
 // Do not split a reduction, change decode, or introduce a second (tail) primitive after the first write.
 static int64_t ggml_sycl_f16_dot4_batch(f16_dot4_mode mode, const ggml_tensor * src1) {
-    const int64_t channels = src1->ne[2];
-    return mode == f16_dot4_mode::tiled && channels == 8192 && src1->ne[1] > 128 && src1->ne[1] <= 512 ? channels / 4 :
-                                                                                                         channels;
+    return ggml_sycl::f16_dot4_batch(mode, src1->ne[2], src1->ne[1]);
 }
 
 // Both small dot routes must retain the same weights and dependencies during direct submission and capture.
