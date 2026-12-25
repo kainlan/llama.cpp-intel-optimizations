@@ -219,8 +219,8 @@ struct room_fixture {
         }
         room = mem->get_room();
 
-        // one graph per reading: each step counted is one replay
-        room->set_replay_count([this]() { return ++n_submits; });
+        // one graph per reading: each step counted is one submission
+        room->set_submit_count([this]() { return ++n_submits; });
 
         room->set_copy([this](const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
             if (fail_move_in && strstr(dst->name, "_room_")) {
@@ -312,8 +312,8 @@ static void run_room_decode() {
         CHECK(s.max_splits == 1, "max splits %d", s.max_splits);
         CHECK(s.max_input == 0 && s.max_kv == 0 && s.max_other == 0, "copies input %zu kv %zu other %zu", s.max_input,
               s.max_kv, s.max_other);
-        CHECK(s.n_replays == s.n_steps && s.max_replays == 1, "%llu replays in %u steps, max %llu",
-              (unsigned long long) s.n_replays, s.n_steps, (unsigned long long) s.max_replays);
+        CHECK(s.n_submits == s.n_steps && s.max_submits == 1, "%llu submissions in %u steps, max %llu",
+              (unsigned long long) s.n_submits, s.n_steps, (unsigned long long) s.max_submits);
     }
 
     fprintf(stderr, "test-memory-hybrid-idx-reserve: decode in the room checked\n");

@@ -276,14 +276,14 @@ llama_kv_room::~llama_kv_room() {
         if (s.n_steps == 0) {
             continue;
         }
-        const std::string replays =
-            replay_count ? std::to_string(s.n_replays) + ", max " + std::to_string(s.max_replays) + " a step" :
+        const std::string submits =
+            submit_count ? std::to_string(s.n_submits) + ", max " + std::to_string(s.max_submits) + " a step" :
                            "not counted";
         LLAMA_LOG_WARN(
             "llama_kv_room: decode steps in %s form: %u, max splits %d, max copies a step input %zu kv %zu other %zu, "
-            "replays %s\n",
+            "command graphs submitted %s\n",
             value == LLAMA_KV_FORM_ROOM ? "room" : "host", s.n_steps, s.max_splits, s.max_input, s.max_kv, s.max_other,
-            replays.c_str());
+            submits.c_str());
     }
 
     if (move_every > 0) {
@@ -291,7 +291,7 @@ llama_kv_room::~llama_kv_room() {
     }
 }
 
-void llama_kv_room::note_step(int n_splits, const llama_sched_copies & copies, uint64_t replays) {
+void llama_kv_room::note_step(int n_splits, const llama_sched_copies & copies, uint64_t submits) {
     llama_kv_room_steps & s = steps[form];
 
     const bool first    = form == LLAMA_KV_FORM_ROOM && s.n_steps == 0;
@@ -302,15 +302,16 @@ void llama_kv_room::note_step(int n_splits, const llama_sched_copies & copies, u
     s.max_input  = std::max(s.max_input, copies.n_input);
     s.max_kv     = std::max(s.max_kv, copies.n_kv);
     s.max_other  = std::max(s.max_other, copies.n_other);
-    s.n_replays += replays;
-    s.max_replays = std::max(s.max_replays, replays);
+    s.n_submits += submits;
+    s.max_submits = std::max(s.max_submits, submits);
 
     if (first || first_kv) {
-        const std::string n_replays = replay_count ? std::to_string(replays) : "not counted";
+        const std::string n_submits = submit_count ? std::to_string(submits) : "not counted";
         LLAMA_LOG_WARN(
-            "llama_kv_room: a decode step in the room: splits %d, copies input %zu kv %zu other %zu, replays %s, "
+            "llama_kv_room: a decode step in the room: splits %d, copies input %zu kv %zu other %zu, command graphs "
+            "submitted %s, "
             "copied:%s\n",
-            n_splits, copies.n_input, copies.n_kv, copies.n_other, n_replays.c_str(),
+            n_splits, copies.n_input, copies.n_kv, copies.n_other, n_submits.c_str(),
             copies.names.empty() ? " nothing" : copies.names.c_str());
     }
 }

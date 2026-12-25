@@ -127,8 +127,8 @@ struct llama_kv_room_steps {
     size_t   max_input   = 0;  // copies of one step, by kind (llama_sched_copies)
     size_t   max_kv      = 0;
     size_t   max_other   = 0;
-    uint64_t n_replays   = 0;
-    uint64_t max_replays = 0;
+    uint64_t n_submits   = 0;  // command graphs submitted, one for each replayed segment of a split
+    uint64_t max_submits = 0;
 };
 
 // The stay rule (docs/design/sycl-kv-commits-with-fill.md 8.6). A stay is the time the room has the authority, from its
@@ -223,14 +223,15 @@ public:
     // `value` drops the graph recordings that name the room's tensors
     void set_drop_recordings(std::function<void()> value) { drop = std::move(value); }
 
-    // `value` counts the command graphs submitted so far. Unset, the replays of a step are not counted.
-    void set_replay_count(std::function<uint64_t()> value) { replay_count = std::move(value); }
+    // `value` counts the command graphs submitted so far: a split replayed in segments submits one for each. That is not
+    // the number of graphs served by replay. Unset, the submissions of a step are not counted.
+    void set_submit_count(std::function<uint64_t()> value) { submit_count = std::move(value); }
 
-    uint64_t count_replays() const { return replay_count ? replay_count() : 0; }
+    uint64_t count_submits() const { return submit_count ? submit_count() : 0; }
 
     // Counts a one-token step of the current form. Says so at the first step in the room, and at the first one there
     // that copied KV.
-    void note_step(int n_splits, const llama_sched_copies & copies, uint64_t replays);
+    void note_step(int n_splits, const llama_sched_copies & copies, uint64_t submits);
 
     const llama_kv_room_steps & get_steps(llama_kv_form value) const { return steps[value]; }
 
@@ -274,7 +275,7 @@ private:
 
     std::function<void()> drop;
 
-    std::function<uint64_t()> replay_count;
+    std::function<uint64_t()> submit_count;
     llama_kv_room_steps       steps[2];  // indexed by llama_kv_form
 };
 

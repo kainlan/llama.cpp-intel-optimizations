@@ -844,3 +844,7 @@ The verdict replaces the mirror of section 7. K5 removed its model and its `mirr
 | 7 | Paired interleaved runs against the fastest default host arm, moves included | the step is not more than 10 percent shorter |
 | 8 | A fill near 8,192 cells, the same comparison | device form is slower; then the room is made smaller |
 | 9 | The 4,493-token gate prompt, a second turn, and destroy with a queued step | text or bytes differ, or the kernel log is not clean |
+
+Condition 5 counts replays as the MoE decode census does (`GGML_SYCL_MOE_IDS_COPY_TRACE=1`): one for each graph served
+by replay, about 1 a step in the room (8.4). The `llama_kv_room` lines count something else and say so: the command
+graphs submitted, one for each replayed segment of a split, so they read higher.

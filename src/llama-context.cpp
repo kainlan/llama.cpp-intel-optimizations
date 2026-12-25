@@ -216,7 +216,7 @@ static void llama_context_wire_kv_room(llama_memory_t memory, const std::vector<
         auto submits = reinterpret_cast<submits_t>(llama_context_sycl_proc_addr(
             ggml_backend_get_device(backend.get()), "ggml_backend_sycl_graph_exec_submits"));
         if (submits != nullptr) {
-            room->set_replay_count(submits);
+            room->set_submit_count(submits);
             break;
         }
     }
@@ -6328,7 +6328,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     const bool     count_step   = room != nullptr && ubatch.n_tokens == 1;
-    const uint64_t replays_from = count_step ? room->count_replays() : 0;
+    const uint64_t submits_from = count_step ? room->count_submits() : 0;
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
@@ -6339,7 +6339,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     if (count_step) {
         room->note_step(ggml_backend_sched_get_n_splits(sched.get()), gf_prev_copies,
-                        room->count_replays() - replays_from);
+                        room->count_submits() - submits_from);
     }
 
     ret = GGML_STATUS_SUCCESS;
