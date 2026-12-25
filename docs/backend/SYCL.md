@@ -925,8 +925,9 @@ as oneDNN strided logical tensors:
 - GQA/MQA uses 5-D logical tensors `(batch, kv_heads, head_repetition, seq, head_dim)`.
 - Q/K/V must be f16, mask must be f16 or f32, `head_dim <= 512`, no attention sinks,
   no logit softcap, no FP8 KV, no multi-sequence batch, tensor batch must be the
-  proven batch-1 descriptor class, K/V must not use paged layouts, and prompt
-  batch must meet `GGML_SYCL_FA_ONEDNN_MIN_NCOLS` (default `8`).
+  proven batch-1 descriptor class, K/V must not use paged layouts, and the query
+  must have at least `GGML_SYCL_FA_ONEDNN_MIN_NCOLS` rows (default `2`; one row
+  is decode and stays on the decode kernels).
 - Direct GQA/MQA additionally requires the physical K/V token stride to match
   `head_dim`. If `nc_stride != head_dim`, the planner marks the shape as
   `MATERIALIZE_REQUIRED` and repacks K/V into dense f16 device buffers before

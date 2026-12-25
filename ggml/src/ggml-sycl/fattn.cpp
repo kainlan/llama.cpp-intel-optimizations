@@ -2505,8 +2505,8 @@ bool ggml_sycl_fa_d512_decode_esimd_enabled() {
 // Unlike oneDNN's compiled-partition-baked sqrt(D) divisor,
 // fattn-tile.hpp's flash_attn_tile<> takes scale as a runtime value, so it
 // serves any scale (including gemma's kq_scale=1.0 that SCALE_UNSUPPORTED-
-// rejects the oneDNN route above), and unlike oneDNN's MIN_NCOLS=8 it also
-// serves decode (ne01=1). Metadata-only, mirrors the oneDNN helper's shape
+// rejects the oneDNN route above), and unlike oneDNN's floor of 2 query rows
+// (GGML_SYCL_FA_ONEDNN_MIN_NCOLS) it also serves decode (ne01=1). Metadata-only, mirrors the oneDNN helper's shape
 // (graph-structural facts only, no resolved pointers) so supports_op and
 // dispatch-time reality can't disagree.
 //
@@ -3661,8 +3661,9 @@ static void ggml_sycl_flash_attn_ext_dispatch_ncols(ggml_backend_sycl_context & 
 
     if constexpr (D == 128) {
         // B580 driver timeouts were reproduced on the Mistral warmup shape
-        // D=128/ne01=2 through XMX-v2. Keep these small ragged multi-query
-        // batches on TILE; PP512 still reaches oneDNN/XMX and TG ne01=1 uses VEC.
+        // D=128/ne01=2 through XMX-v2. Keep the small ragged multi-query batches
+        // that oneDNN declines on TILE; the ones it takes returned above, and TG
+        // ne01=1 uses VEC.
         if (use_xmx && !params.kv_is_fp8 && ne01 > 1 && ne01 < 8) {
             use_xmx = false;
             dispatch_debug_kernel("tile_guard_d128_small_multiquery");
@@ -4225,9 +4226,9 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
     // prefill than a hand-rolled kernel, so it's tried first for the
     // audience it targets. Tile serves what oneDNN structurally cannot --
     // non-standard scale (gemma's kq_scale=1.0, SCALE_UNSUPPORTED-rejected
-    // by oneDNN's baked sqrt(D) divisor) and decode (ne01=1 < oneDNN's
-    // MIN_NCOLS=8) -- via a kernel that takes scale as a runtime value and
-    // has no ne01 floor.
+    // by oneDNN's baked sqrt(D) divisor) and decode (ne01=1, below oneDNN's
+    // floor of 2 query rows) -- via a kernel that takes scale as a runtime
+    // value and has no ne01 floor.
     //
     // ggml_sycl_flash_attn_ext_supported() only accepts a D=512 op when
     // EITHER ggml_sycl_fattn_d512_onednn_admissible() or

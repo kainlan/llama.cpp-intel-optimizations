@@ -105,11 +105,15 @@ ggml_sycl_onednn_fa_layout_plan ggml_sycl_flash_attn_ext_onednn_plan(const fattn
                                                                      int                  H_kv,
                                                                      bool                 kv_is_fp8,
                                                                      bool                 multi_seq) {
-    // Default threshold is 8 to avoid excessive JIT recompilation during TG.
-    // GGML_SYCL_FA_ONEDNN_MIN_NCOLS=0 disables the threshold (all batch sizes).
+    // Two query rows and up. One row is decode: it stays on the decode kernel, inside the recorded graph. A compiled
+    // partition is keyed by the row count and the exact KV length, which llama pads to 256 cells, so rows 2 to 7 add at
+    // most 6 partitions per attention shape (head size, head counts, scale, K/V strides) for every 256 cells the KV
+    // grows. The cache evicts nothing. (llama.cpp-l7tz: on the tile kernels a pass of 2 to 6 rows of Glimmer Q8 on the
+    // B70 took 96 to 120 ms, here 61 to 63.)
+    // GGML_SYCL_FA_ONEDNN_MIN_NCOLS=N moves the floor; 0 disables it (all batch sizes).
     static const int onednn_min_ncols = []() {
         const char * e = std::getenv("GGML_SYCL_FA_ONEDNN_MIN_NCOLS");
-        return e ? std::atoi(e) : 8;
+        return e ? std::atoi(e) : 2;
     }();
     if (params.ne01 < onednn_min_ncols) {
         return ggml_sycl_onednn_fa_reject(ggml_sycl_onednn_fa_layout_reason::BELOW_MIN_NCOLS);
