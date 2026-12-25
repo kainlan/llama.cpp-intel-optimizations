@@ -2666,7 +2666,7 @@ set_tests_properties(sycl-dsv4-hc-kernels PROPERTIES
 )
 
 # llama.cpp-i7kf: the SYCL "ggml_internal_top_k_rows" (the row lists of the Qwen4 decode room) against the CPU op, bit
-# for bit. --rule runs the per-item rule by a host loop and creates no SYCL object; without it the kernel runs on the
+# for bit. --rule runs the per-entry rule by a host loop and creates no SYCL object; without it the kernel runs on the
 # opencl:cpu device. Same link-only options as the test above.
 add_executable(test-sycl-top-k-rows
     tests/test-sycl-top-k-rows.cpp
