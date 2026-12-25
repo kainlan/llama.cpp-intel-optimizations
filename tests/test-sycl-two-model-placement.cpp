@@ -582,7 +582,7 @@ void test_room_with_one_model(mock_arena & m) {
 
     // Over its host budget, one model is still only warned about (the host ledger), never refused here.
     const placement_plan over = plan_draft(m.scaled(DRAFT_MB), /*host_budget=*/1, /*budget=*/m.scaled(DRAFT_MB) / 2);
-    CHECK(entries_on_host(over) > 0 && over.host_planned_bytes > over.host_budget, "the plan is over its budget");
+    CHECK(entries_on_host(over) > 0 && over.host_bytes > over.host_budget, "the plan is over its budget");
     CHECK(placement_plan_other_models_refusal(over).empty(), "one model: no refusal");
 }
 
@@ -602,6 +602,13 @@ void test_room_beside_a_live_model(mock_arena & m) {
     const placement_plan small = plan_draft(left / 2);
     CHECK(entries_on_host(small) == 0, "a draft that fits is wholly on the device");
 
+    // It asks nothing of the host, however small the host budget: what a fresh pinned pool would commit
+    // (host_planned_bytes) is not what the plan puts there.
+    const placement_plan fits = plan_draft(left / 2, /*host_budget=*/1);
+    CHECK(entries_on_host(fits) == 0 && fits.host_bytes == 0, "the draft puts nothing on the host");
+    CHECK(fits.host_planned_bytes > fits.host_budget, "a fresh pinned pool would still pass this budget");
+    CHECK(placement_plan_other_models_refusal(fits).empty(), "nothing overflows: no refusal");
+
     const placement_plan partly = plan_draft(m.scaled(DRAFT_MB));
     CHECK(entries_on_host(partly) > 0 && entries_on_host(partly) < partly.entries.size(),
           "a draft that fits partly puts the rest on the host");
@@ -616,21 +623,47 @@ void test_room_beside_a_live_model(mock_arena & m) {
 
     const placement_plan refused = plan_draft(m.scaled(DRAFT_MB), /*host_budget=*/1);
     const std::string    why     = placement_plan_other_models_refusal(refused);
+    CHECK(refused.host_bytes > refused.host_budget, "its overflow is over the host budget");
     CHECK(why.find("held by other models") != std::string::npos && why.find(" MB") != std::string::npos,
           "a plan neither side can hold is refused with its figures");
+
+    // A multi-device plan keeps each device's own part: the second device here has no cache, so nothing is held on it.
+    const std::vector<device_budget> two = {
+        { DEVICE,     MOCK_BUDGET, MOCK_BUDGET },
+        { DEVICE + 1, MOCK_BUDGET, MOCK_BUDGET },
+    };
+    const placement_plan multi = compute_multi_device_plan(
+        two, draft_inventory(m.scaled(DRAFT_MB)), 8, multi_gpu_mode::HYBRID, placement_kv_info{}, nullptr, 0, SIZE_MAX);
+    CHECK(multi.multi_device && multi.other_models_held_bytes == held_bytes, "the two-device plan names the total");
+    CHECK(multi.per_device_other_models_held == std::vector<size_t>({ held_bytes, 0 }),
+          "each device's own part is recorded");
+    CHECK(placement_plan_other_models_held_on(multi, DEVICE) == held_bytes, "the held bytes are the first device's");
+    CHECK(placement_plan_other_models_held_on(multi, DEVICE + 1) == 0, "nothing is held on the second");
+    CHECK(placement_plan_other_models_held_on(partly, DEVICE) == held_bytes, "one device: the plan's figure");
 }
 
-// The other model is freed: its room is back.
-void test_room_returns_when_the_other_is_freed(mock_arena & m) {
+// The figure is the load's own. The load's end clears it, committed or not, so a model freed later is not counted
+// while its neighbour lives, and the next load takes what the zone then holds.
+void test_room_after_the_load_ends(mock_arena & m) {
+    const size_t stays_bytes = m.scaled(DRAFT_MB);
+    const size_t goes_bytes  = m.scaled(TARGET_MB) / 2;
+    const size_t whole       = kv_weight_capacity(MOCK_BUDGET, m.zone);
+    size_t       held        = 1;
+    alloc_owner  stays       = m.occupy(stays_bytes);
     {
-        alloc_owner target = m.occupy(m.scaled(TARGET_MB));
-        m.cache->begin_model_load(1u << 0);
-        CHECK(m.room() < m.zone / 2, "the target holds most of the zone");
+        alloc_owner goes = m.occupy(goes_bytes);
+        m.cache->begin_model_load((1u << 0) | (1u << 1));
+        CHECK(m.room() == whole - stays_bytes - goes_bytes, "during the load both live models' bytes are held");
+        m.cache->end_model_load();
+        CHECK(m.room(MOCK_BUDGET, &held) == whole && held == 0, "after the load nothing is held");
     }
-    m.cache->set_live_model_mask(0);  // the target's teardown
-    CHECK(m.room() == kv_weight_capacity(MOCK_BUDGET, m.zone), "freed: the whole room");
-    m.cache->begin_model_load(0);
-    CHECK(entries_on_host(plan_draft(m.scaled(DRAFT_MB))) == 0, "freed: the draft fits");
+    m.cache->set_live_model_mask(1u << 0);  // the second model's teardown, the first still live
+    held = 1;
+    CHECK(m.room(MOCK_BUDGET, &held) == whole && held == 0, "a freed model's bytes are not held beside a live one");
+    m.cache->begin_model_load(1u << 0);
+    m.room(MOCK_BUDGET, &held);
+    CHECK(held == stays_bytes, "the next load counts what the live model holds now");
+    m.cache->end_model_load();
 }
 
 // A real weight entry's bytes are held while its model lives and are room once the model is freed.
@@ -692,7 +725,7 @@ int run_arena_cases() {
 
     test_room_with_one_model(m);
     test_room_beside_a_live_model(m);
-    test_room_returns_when_the_other_is_freed(m);
+    test_room_after_the_load_ends(m);
     test_freed_models_weight_is_room(m);
     m.cache->set_live_model_mask(0);
 
