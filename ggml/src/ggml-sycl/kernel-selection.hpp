@@ -6,6 +6,8 @@
 #include <optional>
 #include "ggml.h"
 
+struct ggml_backend_sycl_context;
+
 // Kernel types for MUL_MAT operations
 enum class ggml_sycl_mul_mat_kernel {
     DMMV_SOA,
@@ -45,6 +47,8 @@ std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_mul_mat_kernel_override(
 // should call this function to ensure consistent priority logic.
 //
 // Parameters:
+//   ctx: The backend context. The selection asks it whether the oneDNN WoQ int8 arm serves a Q8_0 product of few rows
+//        (llama.cpp-jn7l). A caller without one passes nullptr and such a product keeps MMVQ.
 //   src0: Weight tensor (quantized type like Q4_0, Q8_0)
 //   src1: Activation tensor (typically F32)
 //   device: Device ID for the operation
@@ -57,6 +61,7 @@ std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_mul_mat_kernel_override(
 // Returns:
 //   The preferred kernel, or nullopt if no eligible kernel found
 std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel(
+    ggml_backend_sycl_context *             ctx,
     const ggml_tensor *                     src0,
     const ggml_tensor *                     src1,
     int                                     device,

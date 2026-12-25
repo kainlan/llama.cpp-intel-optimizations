@@ -807,7 +807,8 @@ class DnnlGemmWrapper {
             // Not ready for this call. Any failure the cache did not remember is asked again next time. Meanwhile the
             // graph-entry walk counts this weight's f16 copy, which is sized before anything is submitted (or the graph
             // is refused by name): a dispatch that then gets a ready plan leaves the buffer unused, and one that does
-            // not has it. The buffer stays with the context.
+            // not has it. The buffer stays with the context. A product of 2 to 8 rows takes MMVQ instead, and the walk
+            // counts its Q8_1 activations.
             if (g_ggml_sycl_debug) {
                 std::fprintf(stderr, "[ONEDNN][WOQ-Q8] primitive creation failed m=%d n=%d k=%d\n", m, n, k);
             }
