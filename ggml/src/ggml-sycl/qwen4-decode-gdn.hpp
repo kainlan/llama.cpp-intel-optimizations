@@ -61,7 +61,7 @@ enum class decline : int {
     NONE = 0,
     OBSERVERS,  // no in-order queue; the dispatcher keeps a probe, a trace, an offload or a split from asking
     TOPOLOGY,   // the nodes are not the Qwen4 recurrent layer
-    PLE_LAYER,  // the layer also runs the per-layer-embedding convolution, or its number cannot be told
+    PLE_LAYER,  // the layer's per-layer-embedding gate is in this graph (has_ple), or its number cannot be told
     ROWS,       // not 1 to MAX_ROWS
     TYPES,
     SHAPES,
@@ -304,7 +304,8 @@ template <class M> inline float rms_scale(const float squares, const float eps) 
     return M::rsqrt(squares / HEAD_DIM + eps);
 }
 
-// A lane's share of head `index` of a row, the q heads first and then the k heads: normed, scaled and put in its tensor.
+// A lane's share of head `index` of a row, the q heads first and then the k heads: normed, scaled and put in its
+// tensor.
 inline void qk_store(const float * qk,
                      const int     row,
                      const int     index,
@@ -382,9 +383,9 @@ struct planned_tensor {
 };
 
 // Bytes of the one scratch block each context holds on `device` for the recurrent-layer stages:
-// scratch_block_bytes(), or 0 when no layer on that card can run a stage. A recorded graph keeps the block's address, so it is
-// claimed at this size and never grows. A layer can run a stage when it has the recurrent convolution weight and no
-// per-layer-embedding convolution.
+// scratch_block_bytes(), or 0 when the plan sees no layer on that card that can run a stage. A recorded graph keeps the
+// block's address, so it is claimed at this size and never grows. The plan counts a layer that has the recurrent
+// convolution weight and no per-layer-embedding convolution.
 inline size_t planned_scratch_bytes(const std::vector<planned_tensor> & tensors, const int device) {
     constexpr std::string_view conv = "ssm_conv1d.weight";
     for (const planned_tensor & t : tensors) {
@@ -465,8 +466,10 @@ inline int layer_of(const ggml_tensor * t) {
     return layer;
 }
 
-// Whether layer `layer` runs the per-layer-embedding gate, looked for backwards from node `from` to the end of the
-// layer before.
+// Whether layer `layer`'s per-layer-embedding gate is in `g`, looked for backwards from node `from` to the end of the
+// layer before. With the per-layer convolution on another backend the gate is in an earlier scheduler split, this walk
+// does not see it, and the stages run: they replace only nodes computed from the layer's convolution, and every
+// per-layer node comes before that one.
 inline bool has_ple(const ggml_cgraph * g, const int from, const int layer) {
     char gate[32];
     char prev[32];

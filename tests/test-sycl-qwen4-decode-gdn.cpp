@@ -502,6 +502,14 @@ bool every_stage_ran_and_some_recorded(const std::string & line) {
     return conv && out;
 }
 
+// The line counts one recorded conv stage: a replay is not counted again, so a step that records anew adds one.
+bool one_recorded_conv_stage(const std::string & line) {
+    const std::string group = "recorded conv ran=1";
+    const size_t      at    = line.find(group);
+    return at != std::string::npos && at + group.size() < line.size() &&
+           (line[at + group.size()] == ';' || line[at + group.size()] == ' ');
+}
+
 // One row per step on contexts that have computed nothing else, so each records its one graph and replays it.
 void run_recorded(ggml_backend_t cpu_backend, const weight_set & sycl_w, const weight_set & cpu_w, std::mt19937 & rng) {
     ggml_backend_t today_backend = ggml_backend_sycl_init(0);
@@ -553,7 +561,7 @@ void run_recorded(ggml_backend_t cpu_backend, const weight_set & sycl_w, const w
         bad += out_ok && conv_ok && gdn_ok ? 0 : 1;
     }
     CHECK(bad == 0);
-    CHECK(submits > 0);
+    CHECK(submits >= N_ONE_ROW_STEPS - 1);  // every step but the first, which runs eagerly
 
     cpu.free();
     today.free();
@@ -561,6 +569,7 @@ void run_recorded(ggml_backend_t cpu_backend, const weight_set & sycl_w, const w
     ggml_backend_free(today_backend);
     const std::string counts = free_and_read_counts(fused_backend);
     CHECK(every_stage_ran_and_some_recorded(counts));
+    CHECK(one_recorded_conv_stage(counts));
     std::printf("recorded one-row steps %d: far %d, command graphs submitted %llu, stage counts: %s", N_ONE_ROW_STEPS,
                 bad, static_cast<unsigned long long>(submits), counts.empty() ? "none\n" : counts.c_str());
     for (const spread * s : { &out, &conv, &gdn }) {
@@ -766,10 +775,11 @@ int main(int argc, char ** argv) {
 
     const int rc = run(sycl_backend, cpu_backend, sycl_w, cpu_w, swap);
 
+    // The context first: its recording holds leases on the weights.
+    ggml_backend_free(sycl_backend);
     sycl_w.free();
     cpu_w.free();
     (void) ggml_backend_sycl_model_unloaded_token(model);
-    ggml_backend_free(sycl_backend);
     ggml_backend_free(cpu_backend);
     std::printf("test-sycl-qwen4-decode-gdn%s: %s\n", swap ? " --swap" : "", rc == (swap ? 3 : 0) ? "OK" : "FAILED");
     return rc;

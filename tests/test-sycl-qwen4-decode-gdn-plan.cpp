@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <string>
 #include <vector>
@@ -202,8 +203,8 @@ static void build(graph & g, const graph_opts & o) {
 }
 
 // Facts of a stage whose weights are on the card in the layouts the kernels read.
-static facts good_facts(const graph & g, const block & b) {
-    facts               f     = facts_of(g.gf, b);
+static facts good_facts(const ggml_cgraph * gf, const block & b) {
+    facts               f     = facts_of(gf, b);
     int                 count = 0;
     const weight_spec * specs = weight_specs(b.st, count);
     for (int r = 0; r < count; r++) {
@@ -212,6 +213,10 @@ static facts good_facts(const graph & g, const block & b) {
     }
     f.max_work_group = 1024;
     return f;
+}
+
+static facts good_facts(const graph & g, const block & b) {
+    return good_facts(g.gf, b);
 }
 
 static void both_ranges_are_accepted_for_one_to_four_rows() {
@@ -370,8 +375,8 @@ static void each_fact_has_its_own_decline() {
     });
 }
 
-// Both ranges of the layer with the per-layer-embedding convolution stay as they are, and so does a layer whose number
-// cannot be told.
+// Both ranges of a layer whose per-layer-embedding gate is in the walked graph stay as they are, and so do those of a
+// layer whose number cannot be told.
 static void the_ple_layer_and_an_unnamed_layer_decline() {
     for (const bool unnamed : { false, true }) {
         graph      g;
@@ -389,6 +394,34 @@ static void the_ple_layer_and_an_unnamed_layer_decline() {
         CHECK_DECLINE(good_facts(g, conv), decline::PLE_LAYER);
         CHECK_DECLINE(good_facts(g, out), decline::PLE_LAYER);
     }
+}
+
+// The scheduler splits the graph around a per-layer convolution it runs on another backend. The split the stages walk
+// then starts past the gate, and they run.
+static void a_ple_gate_in_an_earlier_split_does_not_decline() {
+    graph      g;
+    graph_opts o;
+    o.ple = true;
+    build(g, o);
+    int i0 = 0;
+    while (i0 < g.gf->n_nodes && std::strcmp(g.gf->nodes[i0]->name, "ple_gate-3") != 0) {
+        i0++;
+    }
+    i0 += 2;  // past the gate and the product it scales
+    CHECK(i0 < g.i_conv);
+    if (i0 >= g.i_conv) {
+        return;
+    }
+    ggml_cgraph split = ggml_graph_view(g.gf, i0, g.gf->n_nodes);
+    block       conv;
+    block       out;
+    CHECK(walk(&split, g.i_conv - i0, conv));
+    CHECK(walk(&split, g.i_rms - i0, out));
+    if (conv.conv_input == nullptr || out.out == nullptr) {
+        return;
+    }
+    CHECK_DECLINE(good_facts(&split, conv), decline::NONE);
+    CHECK_DECLINE(good_facts(&split, out), decline::NONE);
 }
 
 static void a_tensor_the_kernels_do_not_write_may_not_be_read_outside() {
@@ -713,6 +746,7 @@ int main() {
     walk_refuses_a_matmul_that_asks_for_more_than_a_product();
     each_fact_has_its_own_decline();
     the_ple_layer_and_an_unnamed_layer_decline();
+    a_ple_gate_in_an_earlier_split_does_not_decline();
     a_tensor_the_kernels_do_not_write_may_not_be_read_outside();
     a_range_whose_outputs_overlap_what_it_reads_declines();
     a_recurrent_layer_on_the_card_plans_the_conv_stage_at_four_rows();

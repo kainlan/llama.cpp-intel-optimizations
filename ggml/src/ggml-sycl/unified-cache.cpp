@@ -9002,9 +9002,8 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     if (planned_runtime_scratch > runtime_floor) {
         // Every term of the requirement is named, so two lines whose totals differ say which term moved;
         // moe_host_scatter, qwen4_gdn, mmq_src1 and dequant_f16 are one context's and are held dense_contexts times. The
-        // ring is
-        // split as unified_cache_get_planned_runtime_zone_requirement() splits it, from the same getters: ring slots
-        // placed in the shared KV zone are not RUNTIME demand, so moe_onednn is the rest and moe_onednn_in_kv is
+        // ring is split as unified_cache_get_planned_runtime_zone_requirement() splits it, from the same getters: ring
+        // slots placed in the shared KV zone are not RUNTIME demand, so moe_onednn is the rest and moe_onednn_in_kv is
         // printed apart, outside the sum.
         const size_t ring_in_kv      = unified_cache_get_planned_pp_moe_onednn_kv_zone_bytes(dev_id);
         const size_t ring_in_runtime = planned_pp_moe_onednn > ring_in_kv ? planned_pp_moe_onednn - ring_in_kv : 0;

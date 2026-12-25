@@ -485,8 +485,13 @@ int ggml_sycl_qwen4_decode_gdn_try(ggml_backend_sycl_context &         ctx,
         return 0;
     }
 
-    // Claimed when the runtime plan was published; a context whose plan had no room tries again here.
-    args.scratch = ctx.qwen4_gdn_scratch.ensure_buffer(scratch_block_bytes(), device, *stream);
+    // Claimed when the runtime plan was published. A context that does not hold it asks here until it is refused once;
+    // the ordinary kernels are the declared next path, so the refusal is a cascade miss.
+    if (!ctx.qwen4_gdn_scratch_refused || ctx.qwen4_gdn_scratch.capacity(device) >= scratch_block_bytes()) {
+        args.scratch                  = ctx.qwen4_gdn_scratch.ensure_buffer(scratch_block_bytes(), device, *stream,
+                                                                            /*cascade_step=*/true);
+        ctx.qwen4_gdn_scratch_refused = args.scratch == nullptr;
+    }
     if (args.scratch == nullptr) {
         warn_decline(decline::SCRATCH);
         ctx.qwen4_gdn_counts.add(recording, b.st, decline::SCRATCH);

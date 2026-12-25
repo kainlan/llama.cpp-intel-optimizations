@@ -8,7 +8,8 @@
 // decline table; the kernels and the launch are in qwen4-decode-moe.cpp.
 //
 // On by default (llama.cpp-5zwi). Env GGML_SYCL_QWEN4_FUSED_DECODE=0 turns it off, read in
-// ggml_sycl_qwen4_decode_moe_enabled(). The value 2 also turns on qwen4-decode-gdn.cpp, which reads it itself.
+// ggml_sycl_qwen4_decode_moe_enabled(). The value 2 also turns on the stages of
+// qwen4-decode-gdn.cpp; qwen4-decode-gdn.hpp reads it itself.
 #pragma once
 
 #include "ggml-impl.h"

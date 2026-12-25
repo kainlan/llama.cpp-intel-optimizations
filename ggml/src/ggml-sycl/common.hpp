@@ -6629,6 +6629,8 @@ struct planned_scratch_stats {
 // A buffer shared across ops is race-free only on an in-order queue, where op N+1's producer is ordered after op
 // N's consumer. ctx.stream(device, idx) returns one in-order queue for every idx, so this holds for every path
 // that reaches here; the assertion turns a future out-of-order queue into a stop instead of a data race.
+//
+// `cascade_step` is the request's intent constraint of that name: the caller has a next path for a refusal.
 template <typename MarkerKernel>
 inline void * ggml_sycl_runtime_scratch_ensure(ggml_sycl::mem_handle & backing,
                                                size_t &                capacity,
@@ -6636,7 +6638,8 @@ inline void * ggml_sycl_runtime_scratch_ensure(ggml_sycl::mem_handle & backing,
                                                int                     device,
                                                sycl::queue &           queue,
                                                const char *            cohort,
-                                               bool *                  grew = nullptr) {
+                                               bool *                  grew         = nullptr,
+                                               bool                    cascade_step = false) {
     if (grew) {
         *grew = false;
     }
@@ -6660,6 +6663,7 @@ inline void * ggml_sycl_runtime_scratch_ensure(ggml_sycl::mem_handle & backing,
     req.intent.constraints.must_device            = true;
     req.intent.constraints.prefer_vram_zone       = ggml_sycl::vram_zone_id::RUNTIME;
     req.intent.constraints.forbid_vram_zone_spill = true;
+    req.intent.constraints.cascade_step           = cascade_step;
     ggml_sycl::allocation_result allocation       = ggml_sycl::unified_allocate_owner(req);
     if (!allocation) {
         return nullptr;
@@ -8119,11 +8123,11 @@ struct ggml_backend_sycl_context {
 
         planned_scratch_stats & stats(int device) { return slot(device).stats; }
 
-        void * ensure_buffer(size_t required_size, int device, sycl::queue & queue) {
+        void * ensure_buffer(size_t required_size, int device, sycl::queue & queue, bool cascade_step = false) {
             slot_t & s    = slot(device);
             bool     grew = false;
             void *   ptr  = ggml_sycl_runtime_scratch_ensure<RetireMarkerKernel>(
-                s.backing_handle, s.backing_capacity, required_size, device, queue, cohort_id, &grew);
+                s.backing_handle, s.backing_capacity, required_size, device, queue, cohort_id, &grew, cascade_step);
             if (grew) {
                 s.stats.allocs++;
             }
@@ -8163,6 +8167,9 @@ struct ggml_backend_sycl_context {
 
     // What those stages did in this context, logged as one line when it ends.
     ggml_sycl::qwen4_gdn::stage_counts qwen4_gdn_counts;
+
+    // A stage was refused the block: the context does not ask again (the claim at plan publish still may).
+    bool qwen4_gdn_scratch_refused = false;
 
     // One WARN-level line per planned scratch cohort and device that was used (uses, allocs, capacity against the
     // plan, peak demand). Emitted once, at teardown, so a normal run proves the planned buffers were exercised.

@@ -21704,8 +21704,8 @@ static void ggml_sycl_moe_host_scatter_claim_plan(ggml_backend_sycl_context & ct
 // llama.cpp-p1ia: claim the planned scratch of the fused Qwen4 recurrent-layer stages when the runtime-context
 // transaction publishes, as the scatter scratch above and through the same allocator. A recorded graph keeps the
 // block's address, and the zone can be full by the time a graph is recorded. Every context on the device claims its
-// own. A claim the zone cannot meet is reported, not fatal: each stage asks again, and keeps the ordinary kernels when
-// it is refused.
+// own. A claim the zone cannot meet is reported, not fatal: the first stage asks once more, and after a refusal every
+// stage of the context keeps the ordinary kernels.
 static void ggml_sycl_qwen4_gdn_claim_plan(ggml_backend_sycl_context & ctx) {
     const int    d       = ctx.device;
     const size_t planned = ggml_sycl::unified_cache_get_planned_qwen4_gdn_scratch_bytes(d);
@@ -63180,6 +63180,9 @@ void ggml_backend_sycl_context::log_planned_scratch_stats() {
         const planned_scratch_stats * stats;
         size_t                        capacity;
         size_t                        planned;
+        // Behind an opt-in switch: its Q4R plan line is printed only when the block is held or planned, so a capture
+        // with the switch unset carries the lines scripts/check-q4r-receipt.py expects and no others.
+        bool                          q4r_optional = false;
     };
 
     for (int dev = 0; dev < GGML_SYCL_MAX_DEVICES; ++dev) {
@@ -63193,10 +63196,10 @@ void ggml_backend_sycl_context::log_planned_scratch_stats() {
             { "moe-host-scatter", &moe_host_scatter_scratch.stats(dev), moe_host_scatter_scratch.capacity(dev),
              ggml_sycl::unified_cache_get_planned_moe_host_scatter_scratch_bytes(dev) },
             { "qwen4-gdn-decode", &qwen4_gdn_scratch.stats(dev), qwen4_gdn_scratch.capacity(dev),
-             ggml_sycl::unified_cache_get_planned_qwen4_gdn_scratch_bytes(dev) },
+             ggml_sycl::unified_cache_get_planned_qwen4_gdn_scratch_bytes(dev), true },
         };
         for (const cohort_t & c : cohorts) {
-            if (dev == device && q4r_placement_enabled()) {
+            if (dev == device && q4r_placement_enabled() && (!c.q4r_optional || c.capacity != 0 || c.planned != 0)) {
                 std::fprintf(stderr, "[SYCL-Q4R-PLAN] scratch device=%d cohort=%s bytes=%zu planned=%zu\n", dev, c.name,
                              c.capacity, c.planned);
             }
