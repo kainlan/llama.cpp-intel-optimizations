@@ -79,5 +79,5 @@ Not measured yet.
 | 2K | nvfp4-mask | 0.0007 | 0.0038 | 0.0290 | - | PASS |
 | 32K | f16-repeat | 0.0000 | 0.0000 | 0.0000 | 64 / 64 / 65 | PASS |
 | 32K | q8_0 | 0.0009 | 0.0031 | 0.0118 | 64 / 64 / 65 | PASS |
-| 32K | nvfp4 | not measured | | | | |
+| 32K | nvfp4 | 0.0029 | 0.0058 | 0.0213 | 64 / 64 / 65 | PASS |
 | 32K | nvfp4-mask | not measured | | | | |
