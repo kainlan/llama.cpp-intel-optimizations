@@ -2,14 +2,16 @@
 // runs 2 rows up to the bound on MMVQ_SOA, one kernel for each row, ahead of the unified arm. The bound is 8, or
 // GGML_SYCL_Q4_0_MMVQ_MAX_ROWS. A weight stored COALESCED does not take that route.
 //
-// The layout decides, not the row width, so three weights are multiplied:
+// The layout decides, not the row width, so four weights are multiplied:
 //   K=6656  attn_q.weight   not a multiple of 1024, so it cannot be coalesced and is stored SOA
+//   K=11008 attn_q.weight   stored SOA, and not a multiple of 512 either
 //   K=4096  attn_q.weight   the control, stored coalesced
 //   K=4096  output.weight   the same width stored SOA, which takes the SOA route
 //
 // Each product is compared with a host reference built from ggml's own Q4_0 dequantisation of the bytes that were
-// set, with the activations as the kernel that ran reads them (F16, or reference_mul_mat_q8). The kernel that ran is read from the backend's route trace: its dispatched-* stage is printed after the kernel
-// ran, and its resolved= field is the layout the weight is in.
+// set, with the activations as the kernel that ran reads them (F16, or reference_mul_mat_q8). The kernel that ran is
+// read from the backend's route trace: its dispatched-* stage is printed after the kernel ran, and its resolved=
+// field is the layout the weight is in.
 //
 // GPU work runs only from the lead session, one binary at a time:
 //
@@ -370,9 +372,10 @@ int main(int, char ** argv) {
     std::printf("bound=%lld rows\n", static_cast<long long>(bound));
 
     const weight_case weights[] = {
-        { "blk.0.attn_q.weight", 6656, 133, GGML_LAYOUT_SOA       },
-        { "blk.0.attn_q.weight", 4096, 128, GGML_LAYOUT_COALESCED },
-        { "output.weight",       4096, 128, GGML_LAYOUT_SOA       },
+        { "blk.0.attn_q.weight", 6656,  133, GGML_LAYOUT_SOA       },
+        { "blk.0.attn_q.weight", 11008, 128, GGML_LAYOUT_SOA       },
+        { "blk.0.attn_q.weight", 4096,  128, GGML_LAYOUT_COALESCED },
+        { "output.weight",       4096,  128, GGML_LAYOUT_SOA       },
     };
     const int64_t batches[] = { 2, 3, 4, 8, 9, 15, 16 };
     for (const weight_case & w : weights) {

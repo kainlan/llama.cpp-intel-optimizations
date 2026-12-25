@@ -82200,12 +82200,14 @@ static int64_t ggml_sycl_q4_0_mmvq_max_rows() {
 
 // llama.cpp-612r: whether this product of few rows runs on MMVQ_SOA ahead of the unified arm. The rule is
 // zone_q4_0_mmvq_takes_rows, and the layout it reads is the one the weight is in. A weight that is not on the device
-// yet (planning, supports_op) is read as the layout it will be stored in.
+// yet (planning, supports_op) is read as the layout it will be stored in. GGML_SYCL_FORCE_KERNEL and
+// GGML_SYCL_FORCE_MMQ win over the rule, and the dispatch tuning file does not. The router, the two walks that count
+// the Q8_1 src1 buffer and the RMSNorm fusion ask this one function, so they agree on which rows it takes.
 static bool ggml_sycl_q4_0_mmvq_takes_rows(const ggml_tensor * src0,
                                            const ggml_tensor * src1,
                                            const ggml_tensor * dst,
                                            int                 device,
-                                           const layout_mode * override_layout) {
+                                           const layout_mode * override_layout = nullptr) {
     ggml_sycl::zone_q4_0_mmvq_rows_facts facts;
     facts.rows        = src1->ne[1];
     facts.max_rows    = ggml_sycl_q4_0_mmvq_max_rows();
@@ -82214,16 +82216,24 @@ static bool ggml_sycl_q4_0_mmvq_takes_rows(const ggml_tensor * src0,
     if (!facts.q4_0_weight || facts.rows < 2 || facts.rows > facts.max_rows) {
         return false;
     }
+    if (ggml_sycl_force_kernel_env().has_value() || std::getenv("GGML_SYCL_FORCE_MMQ") != nullptr) {
+        return false;
+    }
     facts.plain_2d      = src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1;
     facts.whole_weight  = !src0->buffer || (!ggml_backend_buffer_is_sycl_split(src0->buffer) &&
                                            !ggml_backend_buffer_is_sycl_tp(src0->buffer));
     facts.f32_operands  = src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
     facts.dense_mul_mat = dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;
 
+    layout_mode env_override = GGML_LAYOUT_AOS;
+    if (!override_layout && ggml_sycl_layout_override_active(env_override)) {
+        override_layout = &env_override;
+    }
+    // An override names the layout asked for. The weight is stored in what the layout rules make of it.
     const auto        loaded = ggml_sycl_resolve(src0, device);
     const layout_mode stored = loaded && loaded.on_device ? loaded.layout :
-                               override_layout            ? *override_layout :
-                                                            ggml_sycl_dense_stored_layout(src0, device);
+                               override_layout ? ggml_sycl_adjust_layout_for_tensor(src0, *override_layout, device) :
+                                                 ggml_sycl_dense_stored_layout(src0, device);
     facts.stored_soa         = stored == GGML_LAYOUT_SOA;
     return ggml_sycl::zone_q4_0_mmvq_takes_rows(facts);
 }
@@ -83036,7 +83046,7 @@ MatmulDecision UnifiedMatmulOrchestrator::select(const ggml_tensor *            
 
     // llama.cpp-612r: ahead of the unified arm, which would take these rows to its ESIMD kernel. A forced kernel keeps
     // the route it names.
-    if (!forced_kernel.has_value() && !ggml_sycl_force_kernel_env().has_value() &&
+    if (!forced_kernel.has_value() &&
         ggml_sycl_q4_0_mmvq_takes_rows(src0, src1, dst, ctx_.device, has_override ? &override_layout : nullptr)) {
         decision.valid   = true;
         decision.backend = MatmulBackend::LegacyKernel;
@@ -111211,6 +111221,10 @@ static bool ggml_sycl_can_fuse_rmsnorm_mulmat(const ggml_tensor * rms_norm,
     if (ggml_sycl_q8_0_woq_takes_rows(ctx, mulmat->src[0], mulmat->src[1], mulmat, device)) {
         return false;
     }
+    // llama.cpp-612r: nor do the few rows of a Q4_0 SOA product that run on MMVQ_SOA (8 rows are in both ranges).
+    if (ggml_sycl_q4_0_mmvq_takes_rows(mulmat->src[0], mulmat->src[1], mulmat, device)) {
+        return false;
+    }
     // llama.cpp-1etg: decline whenever the UNFUSED MUL_MAT for (W, x) would
     // take the oneDNN PP route instead of mmq_generic. Measured (S6/qmen
     // profiler coverage, 2026-09-01, gemma4 B70 pp512): this fusion's own
@@ -128192,8 +128206,10 @@ static bool ggml_sycl_mmq_src1_ensure_for_graph(ggml_backend_sycl_context & ctx,
         const bool decode = ggml_nrows(src1) <= 1;
         if (!decode) {
 #    if GGML_SYCL_DNNL
-            // oneDNN PP does not quantize src1: same exemption the graph-recording prealloc applies.
-            if (ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device)) {
+            // oneDNN PP does not quantize src1: same exemption the graph-recording prealloc applies. The router's
+            // few-row Q4_0 rule is ahead of oneDNN, so the rows it takes are asked first.
+            if (!ggml_sycl_q4_0_mmvq_takes_rows(src0, src1, node, ctx.device) &&
+                ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device)) {
                 continue;
             }
 #    endif
@@ -128512,7 +128528,9 @@ static void ggml_sycl_mmvq_soa_pre_allocate_buffers(ggml_backend_sycl_context & 
         // guard (planned-host weight, src0 pointer kind) goes to the dense
         // dispatcher and its floor of 16, and would lose a buffer it may need
         // during recording (llama.cpp-je3b).
-        if (ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device)) {
+        // The few-row Q4_0 rows run on MMVQ_SOA ahead of oneDNN, so they are counted (llama.cpp-612r).
+        if (!ggml_sycl_q4_0_mmvq_takes_rows(src0, src1, node, ctx.device) &&
+            ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device)) {
             continue;
         }
 #    endif
