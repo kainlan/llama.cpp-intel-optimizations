@@ -50,9 +50,10 @@ building for code. The drafter's block stays at 8 rows; a 16-row block costs 6.5
 **Building it.** Best first by the product of the probabilities along the path (DDTree, https://arxiv.org/abs/2604.12989),
 which is the best tree of N nodes for that score. Two papers find the best size at about 32 nodes on their hardware
 (https://arxiv.org/abs/2607.08642, https://arxiv.org/abs/2611.12356). The selector is overconfident away from its greedy
-path: the second paper measured its first choice right 89 % of the time on that path and 18 % just after a fork. So the
-score must keep the probability mass outside the top 16, and a temperature above 1 (B-Line uses 1.4) is worth a try. Fit
-it on logged rounds, not by eye. Keep the number of rows fixed, because a new row count costs about 50 ms the first time.
+path: the second paper measured its first choice right 89 % of the time on that path and 18 % just after a fork. The
+lattice holds only the top 16, so the score is normalised over those; a constant factor for the missing mass gained
+nothing clear in the replay at 16 rows (d9ds). A temperature above 1 flattens the score (B-Line uses 1.4). In the replay 2
+was best on prose, and 1.4 and 2 were about equal on code. Keep the number of rows fixed, because a new row count costs about 50 ms the first time.
 
 **Checking it.** Every row stays in the slot's own sequence. The batch gets an optional parent index per row; the mask
 hides rows of the current batch that are not ancestors, and a row's position is its depth. Rejected rows are removed by
