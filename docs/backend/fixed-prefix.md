@@ -54,6 +54,11 @@ prefill and the first four decode intervals, it reports count, median and p95 (s
 `floor(0.95 * count)`); an empty sample has null percentiles. These are diagnostics even on
 divergent captures, not a speed comparison. Keep them separate from untraced benchmarks.
 
+`LLAMA_FIXED_PREFIX_QUEUED_STEP=1` checks the teardown. After the rows and the manifest are written, the probe
+submits the last target as one more step and frees the context without reading its logits. The log then has
+`one queued step left at teardown`. The files are the same with and without it. Exit 0 and a clean kernel log are
+the pass.
+
 New manifests also include `prefill_steady_us`, a **process-local** anchor. For a single-device
 diagnostic, run `scripts/parse-sycl-profile-ledger.py --fixed-prefix OUT/manifest.json RAW.json`
 with raw kernel profile JSON from that very invocation. The parser checks whole-file sample counts,

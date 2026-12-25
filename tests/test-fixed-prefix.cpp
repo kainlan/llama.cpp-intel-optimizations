@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -379,6 +380,15 @@ static void capture(common_params & params, const fs::path & out, const json & r
     file << manifest << '\n';
     file.close();
     std::fprintf(stderr, "fixed-prefix: %zu input tokens, %zu predictions\n", prompt.size(), targets.size());
+#if !defined(GGML_SYCL_Q4R_PRIVATE)
+    // Teardown check: everything is recorded, so submit one more step and free the context without reading its logits.
+    const char * queued = std::getenv("LLAMA_FIXED_PREFIX_QUEUED_STEP");
+    if (queued && std::string(queued) == "1") {
+        require(prompt.size() + targets.size() <= llama_n_ctx_seq(ctx), "no cell left for the queued step");
+        decode(&targets.back(), 1);
+        std::fprintf(stderr, "fixed-prefix: one queued step left at teardown\n");
+    }
+#endif
 }
 
 int main(int argc, char ** argv) {
