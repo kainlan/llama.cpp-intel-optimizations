@@ -4419,6 +4419,13 @@ set_tests_properties(sycl-layout-choice PROPERTIES
     ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_Q8_DENSE_AOS=0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
     TIMEOUT 180
 )
+# The one case that needs the AOS opt-in, which the process reads once (llama.cpp-2ca6).
+add_test(NAME sycl-layout-choice-q8-dense-aos COMMAND test-sycl-layout-choice unnamed-dense-under-aos)
+set_tests_properties(sycl-layout-choice-q8-dense-aos PROPERTIES
+    LABELS "sycl;layout;planner;tdd"
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_Q8_DENSE_AOS=1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 60
+)
 
 # Test: mem_handle::resolve() is a MUTATING operation on shared state
 # (llama.cpp-c48l).  extra->data_handle[dev] is resolved concurrently by every
