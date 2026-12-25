@@ -87,7 +87,14 @@ checks = {
     "an unprovable terminal quarantines instead of releasing":
         "ggml_sycl_execution_abort_and_release_graph(" in drain_terminal_impl,
     "the recorded exec graph is invalidated before control allocs are retired":
-        "sycl_exec_graph_clear_active(" in drain_terminal_impl,
+        ordered(drain_terminal_abi, "ggml_sycl_execution_drain_context_terminal_events(context.value);",
+                "ggml_sycl_execution_for_each_bound_backend(", "sycl_exec_graph_clear_active(backend_ctx,",
+                "return GGML_SYCL_EXECUTION_OK;"),
+    # A sibling context's begin runs the same wait to take the device over. Dropping the recordings there kept an MTP
+    # target from ever replaying: its draft context takes the device after every check batch (llama.cpp-1yvn).
+    "the terminal wait a hand-off shares keeps the recorded graphs":
+        bool(drain_terminal_impl) and "sycl_exec_graph_clear" not in drain_terminal_impl
+        and "invalidate_moe_segments" not in drain_terminal_impl,
     "an unknown or closed context is a typed no-op, not a sweep":
         ordered(drain_terminal_abi, "global_registry().extract(", "return ggml_sycl_execution_c_result(rc);",
                 "ggml_sycl_execution_drain_context_terminal_events("),

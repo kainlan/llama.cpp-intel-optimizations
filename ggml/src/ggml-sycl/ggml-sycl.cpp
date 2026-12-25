@@ -15562,6 +15562,12 @@ ggml_sycl_execution_result ggml_backend_sycl_execution_context_drain_terminal_ev
             return ggml_sycl_execution_c_result(rc);
         }
         ggml_sycl_execution_drain_context_terminal_events(context.value);
+        // The recorded graphs bake USM pointers, including the control-host allocations this teardown retires next.
+        // They must be destroyed before those, exactly as ~ggml_backend_sycl_context does.
+        ggml_sycl_execution_for_each_bound_backend(
+            context.value, [](ggml_backend_sycl_context * backend_ctx, const ggml_sycl_execution_backend_binding &) {
+                sycl_exec_graph_clear_active(backend_ctx, "context-drain");
+            });
         return GGML_SYCL_EXECUTION_OK;
     } catch (const std::bad_alloc &) {
         return ggml_sycl_execution_caught_bad_alloc();
@@ -16356,9 +16362,9 @@ static bool ggml_sycl_execution_recover_and_release_graph(ggml_backend_sycl_cont
 // DUPLICATED SEQUENCE -- KEEP BOTH IN STEP. The body below -- wait (a wait that throws is recorded in the latch and
 // goes straight to the abort) -> clear the event fields -> release, else recover and release, else abort -> retire --
 // is a near-verbatim twin of the lambda in ggml_sycl_execution_drain_context_terminal_events(). The duplication is
-// deliberate (the call sites genuinely differ: one context vs one backend, begin vs teardown, and only teardown clears
-// the executable graph), but the ORDERING is a correctness invariant shared by both. Any change to that ordering, to
-// the unproven-wait fallback, or to which event is waited on must be applied to the other function in the same commit.
+// deliberate (the call sites genuinely differ: one context vs one backend, begin vs teardown or hand-off), but the
+// ORDERING is a correctness invariant shared by both. Any change to that ordering, to the unproven-wait fallback, or to
+// which event is waited on must be applied to the other function in the same commit.
 static void ggml_sycl_execution_drain_own_terminal(ggml_backend_sycl_context * ctx) noexcept {
     if (!ctx) {
         return;
@@ -16409,7 +16415,11 @@ static void ggml_sycl_execution_drain_own_terminal(ggml_backend_sycl_context * c
     ggml_sycl_execution_try_retire_terminal(ctx);
 }
 
-// The unlocked terminal wait of the teardown sequence, scoped to one context.
+// The unlocked terminal wait, scoped to one context. Two callers: the teardown sequence, and a sibling context that
+// finds the device still claimed by this one's finished graph (ggml_sycl_execution_begin_dispatch_graph). Only teardown
+// drops the context's recorded graphs, in ggml_backend_sycl_execution_context_drain_terminal_events(): the hand-off
+// retires no allocation a recording names, and an MTP target and its draft context hand the device over on every check
+// batch, so dropping them there kept the target from ever replaying (llama.cpp-1yvn).
 //
 // A context that ran graphs still owns its per-device execution token when the
 // caller reaches teardown: the deferred-decode exit path leaves the invocation
@@ -16460,10 +16470,6 @@ static void ggml_sycl_execution_drain_context_terminal_events(uint64_t context_i
                 ggml_sycl_execution_abort_and_release_graph(backend_ctx);
             }
             ggml_sycl_execution_try_retire_terminal(backend_ctx);
-            // The recorded executable graph bakes USM pointers, including the
-            // control-host allocations the drain is about to retire. It must be
-            // destroyed before them, exactly as ~ggml_backend_sycl_context does.
-            sycl_exec_graph_clear_active(backend_ctx, "context-drain");
         });
 }
 
@@ -120833,7 +120839,8 @@ static bool ggml_sycl_execution_begin_dispatch_graph(ggml_backend_sycl_context *
         // point looks at a DIFFERENT context's terminal.
         //
         // Drain that other context's terminal via the exact primitive
-        // teardown already uses, then retry begin_graph ONCE. This runs here,
+        // teardown already uses (its recorded graphs stay: only teardown
+        // drops them), then retry begin_graph ONCE. This runs here,
         // in the CALLER, deliberately -- not inside begin_graph's own locked
         // body. begin_graph has already returned by the time we get here, so
         // its two lock_guards (g_execution_backend_binding_mutex,
