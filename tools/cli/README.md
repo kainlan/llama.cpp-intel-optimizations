@@ -208,6 +208,8 @@
 | `--spec-draft-p-split, --draft-p-split P` | speculative decoding split probability (default: 0.10)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_SPLIT) |
 | `--spec-draft-p-min, --draft-p-min P` | minimum speculative decoding probability (greedy) (default: 0.00)<br/>(env: LLAMA_ARG_SPEC_DRAFT_P_MIN) |
 | `--spec-draft-dump FNAME` | draft-dflash2: write each drafting round's candidates, their scores and the target's verdict to FNAME; a reload of the model starts the file again |
+| `--spec-draft-tree N` | draft-dflash2: the target verifies a tree of N drafted tokens per round instead of a chain (default: 0, 0 = off); --spec-draft-p-min and --spec-draft-n-min do not apply to a tree, and its rounds are left out of --spec-draft-dump and of the per-depth rank log<br/>(env: LLAMA_ARG_SPEC_DRAFT_TREE) |
+| `--spec-draft-tree-temp T` | draft-dflash2: temperature of the drafter's scores when the tree of --spec-draft-tree is built, must be above 0 (default: 2.0)<br/>(env: LLAMA_ARG_SPEC_DRAFT_TREE_TEMP) |
 | `--spec-draft-backend-sampling, --no-spec-draft-backend-sampling` | offload draft sampling to the backend (default: enabled)<br/>(env: LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING) |
 | `--spec-draft-sampling {greedy,probabilistic}` | how the draft is sampled: greedy takes its argmax, probabilistic samples it and has the target verify by rejection sampling (default: greedy)<br/>(env: LLAMA_ARG_SPEC_DRAFT_SAMPLING) |
 | `--spec-draft-device, -devd, --device-draft <dev1,dev2,..>` | comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)<br/>use --list-devices to see a list of available devices |

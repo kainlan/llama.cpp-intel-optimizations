@@ -102,6 +102,45 @@ llama-server -m target.gguf -md DFlash2.gguf \
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
 
+#### Candidate tree (`--spec-draft-tree`)
+
+The selector scores several candidates at each drafted position, so the target can check more than one of them in
+a pass. With `--spec-draft-tree N` the draft is a tree of the `N` most probable nodes instead of one chain (`0`, the
+default, keeps chains). A node's probability is the product along its path of the softmax of the selector scores
+divided by `--spec-draft-tree-temp` (default 2.0, above 0). This temperature scales the drafter's scores only, it is
+not the temperature of the request.
+
+```bash
+llama-server -m target.gguf -md DFlash2.gguf \
+    --spec-type draft-dflash2 --spec-draft-n-max 7 --spec-draft-tree 15 -fa on --jinja
+```
+
+The target decodes the last token and the nodes in one pass of `N + 1` rows, then follows the tree with the sampler
+of the request: each pick that matches a child goes on to it, and the first one that does not is the last token of
+the round. Grammar, penalties and random state advance once for each returned token, so the output is what the
+target alone would produce, greedy or sampled. The drafter is given the accepted path only. `--spec-draft-n-max`
+still sets the size of the drafter's block, and with it the depth of the tree. `--spec-draft-p-min` and
+`--spec-draft-n-min` do not apply to a tree.
+
+A new row count can make a backend compile new kernels, so the pass keeps `N + 1` rows. Near the end of the context
+it takes only the nodes there are cells for, and near the end of `-n` the tree is shallower. When the KV cache has
+no room for a batch with trees, the trees of that round are dropped before anything else is tried.
+
+A slot drafts a chain in place of a tree, and logs the reason once, in these cases:
+
+- the target cannot decode a tree: its memory cannot keep one branch of it (recurrent and hybrid memories, and a KV
+  cache that shares its cells with another), its positions have more than one dimension (M-RoPE), attention is not
+  causal, embeddings are pooled, the split mode is `tensor`, or the model reads its cache by position
+- the target context undoes tokens by replaying a checkpoint
+- probabilistic draft sampling, synthetic acceptance, or a backend sampler (`--backend-sampling`) on the slot
+- the batch holds other requests and the KV cache is not unified (`-kvu`)
+- the rows of all trees of the round, `N + 1` for each, do not fit in one micro-batch (`-ub`)
+
+A round drafted by another type in `--spec-type`, such as `ngram-copy`, is a chain. The rank log and
+`--spec-draft-dump` describe chains and leave tree rounds out. In the timings of a response, `draft_n` counts the
+nodes offered and `draft_n_accepted` the tokens accepted, and tree rounds are also counted alone:
+`draft_tree_rounds`, `draft_tree_nodes`, `draft_tree_accepted` and `draft_tree_depth_max`.
+
 See:
 
 - #27816, #30663
