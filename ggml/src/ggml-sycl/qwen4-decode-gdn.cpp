@@ -33,8 +33,7 @@
 namespace ggml_sycl::qwen4_gdn {
 namespace {
 
-constexpr int SG          = WARP_SIZE;
-constexpr int QK_CHANNELS = kernel::QK_CHANNELS;
+constexpr int SG = WARP_SIZE;
 static_assert(SG == kernel::LANES, "the shared arithmetic strides a head by the sub-group size");
 
 // The activations of the kernels: the backend's unary ops, so a fused value matches the op it replaces.
