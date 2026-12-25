@@ -94,8 +94,11 @@ and on ordinary text. If ordinary text loses speed, add the gate.
 
 ## Open questions
 
-1. Why do we accept 3.0 tokens a round on code where the drafter's authors report 5.66 on HumanEval (block 16, temperature
-   1, another engine)? Candidates: prompts, block 8 against 16, the Q4_0 drafter, the Q8_0 target, or a fault in the feature
-   path. Test: the same prompts as the authors, then the BF16 drafter against Q4_0, then the features against a reference.
+1. Do we lose accepted tokens to rounding? By reading, our DFlash-2 path matches the authors' code, vLLM, SGLang and
+   B-Line in every step (llama.cpp-lgwc), so a fault is unlikely. The 5.66 on HumanEval that an earlier version of this
+   page compared with belongs to another pair: Glimmer 1.0 with incoai's drafter, at block 16. We found no published
+   figure for ours, Glimmer 1.5 with Meta's drafter, on that benchmark. What is left is numeric: the Q4_0 drafter and its
+   8-bit activations. Test: the run published in upstream pull request 35740 (2.58 tokens a round at `n-max` 3), then
+   f16 activations against the default, then a Q8_0 or BF16 drafter.
 2. How much of the last 5 ms of the target pass is launch gaps, logits readback or primitive creation?
 3. Does a replaced oneDNN primitive cost microseconds or milliseconds (e0mp)?
