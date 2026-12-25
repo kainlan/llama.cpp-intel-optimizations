@@ -537,6 +537,10 @@ struct ggml_sycl_tensor_inventory {
     // together.
     const int32_t *                          kv_layer_phys;
     uint32_t                                 kv_layer_phys_count;
+    // The model's architecture builds a decode KV room (llama_kv_room_arch), so GGML_SYCL_KV_DECODE_ROOM=1 may reserve
+    // device memory for one. It sits in the padding after kv_layer_phys_count, so it added no bytes and nothing at run
+    // time tells an older libllama apart: libllama and libggml-sycl must be rebuilt together. false asks for no room.
+    bool                                     kv_decode_room_arch;
 };
 
 #if defined(__cplusplus) && UINTPTR_MAX == UINT64_MAX
@@ -550,6 +554,7 @@ static_assert(offsetof(ggml_sycl_tensor_inventory, lazy_table_count) == 200, "la
 static_assert(offsetof(ggml_sycl_tensor_inventory, n_ubatch_measure) == 204, "n_ubatch_measure moved");
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys) == 208, "kv_layer_phys moved");
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys_count) == 216, "kv_layer_phys_count moved");
+static_assert(offsetof(ggml_sycl_tensor_inventory, kv_decode_room_arch) == 220, "kv_decode_room_arch left the padding");
 static_assert(sizeof(ggml_sycl_lazy_table_info) == 88, "ggml_sycl_lazy_table_info layout changed");
 static_assert(offsetof(ggml_sycl_lazy_table_info, name) == 0, "lazy table name moved");
 static_assert(offsetof(ggml_sycl_lazy_table_info, type) == 8, "lazy table type moved");

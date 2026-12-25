@@ -155,6 +155,13 @@ struct llama_kv_room_stay {
     uint32_t n_need  = 1;  // the run the next move in asks for
 };
 
+// Only a graph that keys its reuse on the KV form can run in a room (another one could run a graph that names the other
+// tensors), and only the qwen4exp graph does. llama_memory_hybrid_idx creates the room, and the SYCL planner reserves
+// device memory for it, on this one answer.
+inline bool llama_kv_room_arch(llm_arch arch) {
+    return arch == LLM_ARCH_QWEN4EXP;
+}
+
 // A second set of K and V tensors, with fewer cells, for the layers of one memory whose KV is in host memory. A
 // one-token decode step can run on it (LLAMA_KV_FORM_ROOM). Each side records the cells it wrote that the other one
 // does not have, and is brought up to date before it is used. llama_kv_cache reaches its K and V only through an

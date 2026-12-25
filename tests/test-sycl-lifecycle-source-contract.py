@@ -1022,6 +1022,56 @@ def kv_room_reserved_in_room_form(source):
     return re.search(r"room->set_form\(LLAMA_KV_FORM_ROOM\);\s*reserved = graph_reserve\(", body) is not None
 
 
+# The backend's side of the decode KV room. test-kv-region-registry drives the slot table and the hold, not their
+# callers, and no test without a device reaches these, so each is pinned in the source. Comments already stripped.
+def _kv_decode_room_claims(active, llama_active):
+    def body(signature):
+        start = active.find(signature)
+        return _balanced_body(active, active.find("{", start)) if start >= 0 else ""
+
+    slot_alloc = body("static ggml_sycl::kv_region_handle ggml_sycl_kv_decode_room_slot_alloc(")
+    room_open = body("static void ggml_sycl_kv_decode_room_open(")
+    pending = body("static size_t ggml_sycl_kv_decode_room_pending_bytes(")
+    multi_stream = re.search(r"if\s*\(\s*!serves\s*\)\s*\{[^{}]*?return;\s*\}", room_open)
+    return {
+        "the KV capacity takes off a decode KV room no context holds yet": re.search(
+            r"const\s+size_t\s+room\s*=\s*ggml_sycl_kv_decode_room_pending_bytes\(\s*plan\s*,\s*device\s*\)\s*;\s*"
+            r"capacity\s*=\s*capacity\s*>\s*room\s*\?\s*capacity\s*-\s*room\s*:\s*0\s*;",
+            body("static size_t ggml_sycl_kv_capacity_live(")) is not None,
+        "the scratch hold's pending KV includes the decode KV room": re.search(
+            r"const\s+size_t\s+kv_pending\s*=[^;]*\+\s*ggml_sycl_kv_decode_room_pending_bytes\(\s*next_plan\s*,"
+            r"\s*ctx->device\s*\)\s*;",
+            body("static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(")) is not None,
+        "a held decode KV room is not taken off again":
+            "static_cast<bool>(ggml_sycl_kv_decode_room_hold(device).held())" in pending,
+        "a context with more streams opens no decode KV room":
+            "serves      = ggml_sycl::kv_decode_room_serves(" in room_open
+            and multi_stream is not None
+            and multi_stream.start() < room_open.find("ggml_sycl::kv_decode_room_table::reserve("),
+        "the planner asks for a decode KV room only for an architecture that builds one": re.search(
+            r"ggml_sycl::kv_decode_room_wanted_cells\(\s*std::getenv\(\s*\"GGML_SYCL_KV_DECODE_ROOM\"\s*\)\s*,"
+            r"\s*inventory->kv_decode_room_arch\s*\)", active) is not None
+            and re.search(r"inventory\.kv_decode_room_arch\s*=\s*llama_kv_room_arch\(\s*arch\s*\)\s*;",
+                          llama_active) is not None,
+        "a decode KV room buffer gives its slot back":
+            "room_table->vacate(room_slot);" in body("~ggml_backend_sycl_buffer_context() {"),
+        "an ended context releases the decode KV room":
+            "ggml_sycl_kv_decode_room_drop(device, context_id);"
+            in body("ggml_backend_sycl_context::~ggml_backend_sycl_context()")
+            and "ggml_sycl_kv_decode_room_drop_ended(ticket.context_id.value);"
+            in body("ggml_backend_sycl_execution_context_finish_drain(")
+            and "ggml_sycl_kv_decode_room_drop_ended(context.value);"
+            in body("ggml_backend_sycl_execution_context_close_if_idle(")
+            and "ggml_sycl_kv_decode_room_drop(device, context_id);"
+            in body("static void ggml_sycl_kv_decode_room_drop_ended("),
+        "the decode KV room's slots are device memory":
+            "constraints.must_device = true;" in re.sub(r"[ \t]+=", " =", slot_alloc)
+            and "constraints.forbid_vram_zone_spill = true;" in slot_alloc,
+    }
+
+
+backend_active = _strip_cpp_comments(backend)
+llama_active = _strip_cpp_comments(llama)
 context_class_body = _definition_body((root / "src/llama-context.h").read_text(), "struct llama_context {")
 context_cpp = _strip_cpp_comments((root / "src/llama-context.cpp").read_text())
 context_memory_creates = list(re.finditer(r"(?<![A-Za-z0-9_])memory\.reset\(model\.create_memory\([^;]*;", context_cpp))
@@ -1992,6 +2042,7 @@ checks = {
     "the decode KV room's release drops the graph recordings of the backends": kv_room_recordings_wired(context_cpp),
     # On a CPU buffer both forms reserve the same graph, so no test without a device tells them apart.
     "the decode KV room's graph is reserved in room form": kv_room_reserved_in_room_form(context_cpp),
+    **_kv_decode_room_claims(backend_active, llama_active),
 }
 failed = [name for name, ok in checks.items() if not ok]
 
@@ -2167,6 +2218,48 @@ for name, function, anchor, replacement in shutdown_lookup_mutants:
     caught = _shutdown_path_lookup_failures(cache_cpp.replace(anchor, replacement, 1), cache_hpp, device_pool_hpp)
     if not any(failure.startswith(function + ":") for failure in caught):
         mutant_failures.append(name + ": bypass was not detected")
+# Negative controls for the decode KV room claims: each drops one line from an in-memory copy of the backend. An
+# anchor takes its neighbour with it where the line alone is not unique.
+kv_room_mutants = (
+    ("a decode KV room buffer gives its slot back", "room_table->vacate(room_slot);", ""),
+    ("an ended context releases the decode KV room",
+     "ggml_sycl_kv_decode_room_drop(device, context_id);\n    {", "{"),
+    ("an ended context releases the decode KV room",
+     "ggml_sycl_kv_decode_room_drop_ended(ticket.context_id.value);", ""),
+    ("an ended context releases the decode KV room", "ggml_sycl_kv_decode_room_drop_ended(context.value);", ""),
+    ("an ended context releases the decode KV room",
+     "        ggml_sycl_kv_decode_room_drop(device, context_id);\n    }", "    }"),
+    ("the decode KV room's slots are device memory",
+     "req.intent.constraints.must_device      = true;\n"
+     "    req.intent.constraints.prefer_vram_zone = ggml_sycl::vram_zone_id::KV;",
+     "req.intent.constraints.prefer_vram_zone = ggml_sycl::vram_zone_id::KV;"),
+    ("the decode KV room's slots are device memory",
+     "prefer_vram_zone = ggml_sycl::vram_zone_id::KV;\n"
+     "    req.intent.constraints.forbid_vram_zone_spill = true;",
+     "prefer_vram_zone = ggml_sycl::vram_zone_id::KV;"),
+    ("the KV capacity takes off a decode KV room no context holds yet",
+     "capacity          = capacity > room ? capacity - room : 0;", "capacity          = capacity;"),
+    ("the scratch hold's pending KV includes the decode KV room",
+     " +\n                              ggml_sycl_kv_decode_room_pending_bytes(next_plan, ctx->device)", ""),
+    ("a held decode KV room is not taken off again",
+     "static_cast<bool>(ggml_sycl_kv_decode_room_hold(device).held())", "false"),
+    ("a context with more streams opens no decode KV room", "if (!serves) {", "if (false) {"),
+    ("the planner asks for a decode KV room only for an architecture that builds one",
+     'std::getenv("GGML_SYCL_KV_DECODE_ROOM"), inventory->kv_decode_room_arch)',
+     'std::getenv("GGML_SYCL_KV_DECODE_ROOM"), true)'),
+)
+for claim, anchor, replacement in kv_room_mutants:
+    if backend_active.count(anchor) != 1:
+        mutant_failures.append(claim + ": anchor not unique or missing: " + anchor.strip())
+        continue
+    if _kv_decode_room_claims(backend_active.replace(anchor, replacement, 1), llama_active)[claim]:
+        mutant_failures.append(claim + ": bypass was not detected: " + anchor.strip())
+room_arch_line = "inventory.kv_decode_room_arch = llama_kv_room_arch(arch);"
+room_arch_claim = "the planner asks for a decode KV room only for an architecture that builds one"
+if llama_active.count(room_arch_line) != 1:
+    mutant_failures.append(room_arch_claim + ": anchor not unique or missing: " + room_arch_line)
+elif _kv_decode_room_claims(backend_active, llama_active.replace(room_arch_line, "", 1))[room_arch_claim]:
+    mutant_failures.append(room_arch_claim + ": bypass was not detected: " + room_arch_line)
 if failed or mutant_failures:
     if failed:
         print("lifecycle source contract failed: " + ", ".join(failed), file=sys.stderr)

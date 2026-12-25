@@ -12561,6 +12561,7 @@ static void ggml_sycl_kv_decode_room_open(const ggml_backend_sycl_context * ctx,
     ggml_sycl::kv_decode_room room;
     int                       plan_device = -1;
     size_t                    displaced   = 0;
+    bool                      serves      = false;
     {
         std::lock_guard lock(g_tensor_inventory_mutex);
         const auto      live = ggml_sycl::lifecycle_select_placement_plan(model.model_id, model.load_txn_id, model.slot,
@@ -12571,6 +12572,7 @@ static void ggml_sycl_kv_decode_room_open(const ggml_backend_sycl_context * ctx,
         room        = live->plan->decode_room;
         plan_device = live->plan->device_id;
         displaced   = live->plan->decode_room_displaced_triplets;
+        serves      = ggml_sycl::kv_decode_room_serves(live->plan->planner_kv_unified, live->plan->planner_n_seq_max);
     }
     if (room.refusal == ggml_sycl::kv_decode_room_refusal::OFF) {
         return;
@@ -12593,6 +12595,10 @@ static void ggml_sycl_kv_decode_room_open(const ggml_backend_sycl_context * ctx,
     }
     if (plan_device != ctx->device) {
         say_refused("the plan's device is not this backend's");
+        return;
+    }
+    if (!serves) {
+        say_refused("the context has more than one KV stream, so it builds no room");
         return;
     }
     const uint64_t exec_id = ggml_sycl_context_execution_id(ctx);
@@ -12648,6 +12654,17 @@ static void ggml_sycl_kv_decode_room_drop_ended(uint64_t context_id) noexcept {
     for (int device = 0; device < GGML_SYCL_MAX_DEVICES; ++device) {
         ggml_sycl_kv_decode_room_drop(device, context_id);
     }
+}
+
+// The bytes `plan`'s decode KV room will take on `device` and does not hold yet.  The zone still shows them free, so a
+// reader of that free space has to take them off.
+static size_t ggml_sycl_kv_decode_room_pending_bytes(const ggml_sycl::placement_plan & plan, int device) {
+    if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
+        return 0;
+    }
+    return ggml_sycl::kv_decode_room_unheld_bytes(
+        plan.decode_room, plan.device_id, device, static_cast<bool>(ggml_sycl_kv_decode_room_hold(device).held()),
+        ggml_sycl::kv_decode_room_serves(plan.planner_kv_unified, plan.planner_n_seq_max));
 }
 
 // The end of an execution context is the end of its id, and the registry entries it keyed (the host
@@ -15087,7 +15104,9 @@ static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_measu
         const size_t budget = load_plan.multi_device && i < load_plan.per_device_vram_budgets.size() ?
                                   load_plan.per_device_vram_budgets[i] :
                                   load_plan.vram_budget;
-        size_t       non_kv = load_plan.weight_vram_bytes + load_plan.decode_room.bytes;
+        const size_t room =
+            ggml_sycl::kv_decode_room_serves(shape.kv_unified, shape.n_seq_max) ? load_plan.decode_room.bytes : 0;
+        size_t non_kv = load_plan.weight_vram_bytes + room;
         if (load_plan.multi_device) {
             const size_t used = i < load_plan.per_device_vram.size() ? load_plan.per_device_vram[i] : 0;
             const size_t kv   = load_plan.device_kv_vram_bytes(device);
@@ -16536,6 +16555,7 @@ static_assert(offsetof(ggml_sycl_tensor_inventory, lazy_table_count) == 200, "la
 static_assert(offsetof(ggml_sycl_tensor_inventory, n_ubatch_measure) == 204, "n_ubatch_measure moved");
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys) == 208, "kv_layer_phys moved");
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys_count) == 216, "kv_layer_phys_count moved");
+static_assert(offsetof(ggml_sycl_tensor_inventory, kv_decode_room_arch) == 220, "kv_decode_room_arch left the padding");
 static_assert(sizeof(ggml_sycl_lazy_table_info) == 88, "ggml_sycl_lazy_table_info layout changed");
 static_assert(offsetof(ggml_sycl_lazy_table_info, name) == 0, "lazy table name moved");
 static_assert(offsetof(ggml_sycl_lazy_table_info, type) == 8, "lazy table type moved");
@@ -17011,10 +17031,9 @@ static void ggml_sycl_inventory_fill_kv_info(ggml_sycl::placement_kv_info &     
     // intake, so a test can set the field directly and the planner never reads the environment itself.
     kv.moe_spread              = ggml_sycl::placement_moe_spread_enabled();
     // llama.cpp-0f3w: the device room of the decode KV is asked for only by GGML_SYCL_KV_DECODE_ROOM=1, read here,
-    // the one intake; without it the plan is the plan it was.
-    const char * decode_room_env = std::getenv("GGML_SYCL_KV_DECODE_ROOM");
+    // the one intake, and only for a model whose architecture builds one; without it the plan is the plan it was.
     kv.decode_room_cells =
-        decode_room_env != nullptr && std::strcmp(decode_room_env, "1") == 0 ? ggml_sycl::KV_DECODE_ROOM_CELLS : 0;
+        ggml_sycl::kv_decode_room_wanted_cells(std::getenv("GGML_SYCL_KV_DECODE_ROOM"), inventory->kv_decode_room_arch);
     // The lazy tables (th32 §4.1), an inventory class of their own: copied here, the one intake, and never into the
     // tensor rows, so no table enters g_tensor_inventory_detail and no zone maximum the rows size ever counts it. Every
     // entry point refuses a count with no array (ggml_sycl_inventory_malformed), so the copy reads what the count
@@ -19763,8 +19782,10 @@ static uint32_t ggml_sycl_largest_fitting_n_ctx(const ggml_sycl::placement_plan 
 // from the ring's slots, not from its planned placement, which a model load
 // resets while the ring a previous context left may still exist. Another
 // device's ring bytes stay counted as used, which can only make a
-// multi-device "-c" hint smaller. The "-c" hints, the KV re-fit and the ring's
-// admission all read this one number.
+// multi-device "-c" hint smaller. A decode KV room `plan` asks for and no
+// context holds yet is taken off: this publish allocates it after the KV's
+// place is chosen, and the live headroom still counts it as free. The "-c"
+// hints, the KV re-fit and the ring's admission all read this one number.
 static size_t ggml_sycl_kv_capacity_live(const ggml_sycl::placement_plan & plan,
                                          int                               device,
                                          const ggml_sycl::placement_plan * admitted,
@@ -19776,6 +19797,8 @@ static size_t ggml_sycl_kv_capacity_live(const ggml_sycl::placement_plan & plan,
     if (device == ring_device) {
         capacity += ggml_sycl::unified_cache_get_pp_moe_onednn_kv_zone_bytes_held(device);
     }
+    const size_t room = ggml_sycl_kv_decode_room_pending_bytes(plan, device);
+    capacity          = capacity > room ? capacity - room : 0;
     return plan.kv_capacity_after_dense_hold(capacity);
 }
 
@@ -22513,11 +22536,13 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // llama.cpp-kpjw: the worst-case outside-arena spill the hold can cause at the n_ubatch this transaction is about
     // to publish; the check below counts it (with the non-FA scratch when flash attention is off).
     // The KV this transaction's plan adds on the device and that is not live yet (none of it for a first context, whose
-    // KV cache is created after this publish; only the growth for one that already holds KV): the zone still shows
-    // those bytes free, and they are not room for a compute buffer.
+    // KV cache is created after this publish; only the growth for one that already holds KV), and a decode KV room the
+    // plan asks for and no context holds yet: the zone still shows those bytes free, and they are not room for a
+    // compute buffer.
     const size_t kv_with_slack = ggml_sycl_device_kv_bytes_with_slack(next_plan, ctx->device);
     const size_t kv_admitted   = admitted_kv ? ggml_sycl_device_kv_bytes_with_slack(*admitted_kv, ctx->device) : 0;
-    const size_t kv_pending    = kv_with_slack > kv_admitted ? kv_with_slack - kv_admitted : 0;
+    const size_t kv_pending    = (kv_with_slack > kv_admitted ? kv_with_slack - kv_admitted : 0) +
+                              ggml_sycl_kv_decode_room_pending_bytes(next_plan, ctx->device);
     const ggml_sycl_hold_fit_query hold_query   = { ctx->device, ctx->planned_scratch_owner, next_kv_info.n_ubatch,
                                                     kv_pending, /*rung_live=*/false };
     // The KV room this publish judged with, kept for the epoch it starts (the realized check asks over the same room).
@@ -42340,7 +42365,8 @@ struct ggml_backend_sycl_buffer_context {
         if (!managed_handle.valid() && !is_tp_compute_buffer && dev_ptr != nullptr && stream != nullptr) {
             GGML_ASSERT(false && "SYCL backend buffer missing mem_handle owner");
         }
-        // The slot goes back after the wait above, so the next buffer that takes it is not written by this one.
+        // The wait above covers this buffer type's stream only. The room's graphs and copies go to the graphs'
+        // queue, and llama_kv_room::drop_recordings() waits for those before the room frees its buffers.
         if (room_table) {
             room_table->vacate(room_slot);
         }

@@ -289,7 +289,8 @@ INV_TAIL = ("uint32_t kv_layer_count; uint32_t n_ctx_context; const uint32_t * k
             "bool n_ctx_context_is_default; bool use_mmap_resolved; bool use_mlock_resolved; "
             "uint8_t host_weight_layout; uint32_t n_ubatch_context; "
             "const struct ggml_sycl_lazy_table_info * lazy_tables; uint32_t lazy_table_count; "
-            "uint32_t n_ubatch_measure; const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; }")
+            "uint32_t n_ubatch_measure; const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; "
+            "bool kv_decode_room_arch; }")
 # The backend copies the inventory into its KV inputs through the one KV intake the plan dry run also uses
 # (llama.cpp-4zup), written over the KV inputs it is handed; the stage hands it g_placement_kv_info.
 STAGE_SIG = ("static void populate_inventory_globals(ggml_backend_sycl_context * ctx, "
@@ -642,8 +643,8 @@ def test_mutant_field_inserted_before_the_indexer_widths_fails():
 
 
 def test_mutant_field_appended_fails():
-    """A field appended after the slot-to-layer map: the struct no longer ends where the consumer's size pin says."""
-    mutant = _once(SYCL_H, "uint32_t kv_layer_phys_count; };", "uint32_t kv_layer_phys_count; uint8_t spare; };")
+    """A field appended after the decode-room flag: the struct no longer ends where the consumer's size pin says."""
+    mutant = _once(SYCL_H, "bool kv_decode_room_arch; };", "bool kv_decode_room_arch; uint8_t spare; };")
     assert not claim_loader_hands_the_requested_context(MODEL, MODEL_H, SYCL, mutant, RESOLVER)
 
 

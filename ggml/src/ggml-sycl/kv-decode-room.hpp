@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace ggml_sycl {
@@ -56,6 +57,12 @@ inline uint32_t kv_decode_room_cells(uint32_t n_ctx, uint32_t wanted) {
     return std::min(n_ctx, wanted) / KV_DECODE_ROOM_CELL_STEP * KV_DECODE_ROOM_CELL_STEP;
 }
 
+// The cells a layer's room is planned with; 0 asks for none. `env` is GGML_SYCL_KV_DECODE_ROOM, `arch_has_room` is
+// libllama's answer that the model's architecture builds a room.
+inline uint32_t kv_decode_room_wanted_cells(const char * env, bool arch_has_room) {
+    return arch_has_room && env != nullptr && std::strcmp(env, "1") == 0 ? KV_DECODE_ROOM_CELLS : 0;
+}
+
 struct kv_decode_room_slot {
     uint32_t slot      = 0;  // the KV cache slot it serves
     size_t   k_bytes   = 0;
@@ -73,6 +80,22 @@ struct kv_decode_room {
 
     bool held() const { return refusal == kv_decode_room_refusal::NONE; }
 };
+
+// llama's KV room serves one stream (llama_kv_room::create), so a context with more takes no room.
+inline bool kv_decode_room_serves(bool kv_unified, uint32_t n_seq_max) {
+    return kv_unified || n_seq_max <= 1;
+}
+
+// The room's bytes a live free figure of `device` must not count as free: the planned room of `room_device`, for a
+// context that takes it, while its slots are not held. Held slots are allocations, so the free figure is net of them
+// already, and a context that joins them takes nothing more.
+inline size_t kv_decode_room_unheld_bytes(const kv_decode_room & room,
+                                          int                    room_device,
+                                          int                    device,
+                                          bool                   slots_held,
+                                          bool                   serves) {
+    return room.held() && serves && !slots_held && device == room_device ? room.bytes : 0;
+}
 
 // One KV cache slot, indexed by slot in kv_decode_room_input::slots.
 struct kv_decode_room_slot_input {
