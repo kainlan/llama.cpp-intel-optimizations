@@ -3597,8 +3597,9 @@ static int case_decode_room_switch_off() {
     in.wanted_cells = kv_decode_room_wanted_cells("1", false);
     CHECK_EQ(ggml_sycl::kv_decode_room_plan(in).refusal, ggml_sycl::kv_decode_room_refusal::OFF, "no room for it");
     CHECK_EQ(kv_decode_room_wanted_cells("1", true), ggml_sycl::KV_DECODE_ROOM_CELLS, "the switch asks");
-    CHECK_EQ(kv_decode_room_wanted_cells(nullptr, true), 0, "unset");
-    CHECK_EQ(kv_decode_room_wanted_cells("0", true), 0, "any other value is off");
+    CHECK_EQ(kv_decode_room_wanted_cells(nullptr, true), ggml_sycl::KV_DECODE_ROOM_CELLS, "on when unset");
+    CHECK_EQ(kv_decode_room_wanted_cells("0", true), 0, "only 0 turns it off");
+    CHECK_EQ(kv_decode_room_wanted_cells(nullptr, false), 0, "unset asks for nothing where no room is built");
     return 0;
 }
 

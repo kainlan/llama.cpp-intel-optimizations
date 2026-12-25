@@ -12635,7 +12635,7 @@ static void ggml_sycl_kv_decode_room_open(const ggml_backend_sycl_context * ctx,
     if (said_held.insert(model.load_txn_id).second) {
         GGML_LOG_WARN(
             "[KV-ROOM] device %d: held the decode KV room: %zu layer slots of %u cells, %zu bytes (%.1f MiB), "
-            "%zu expert triplets displaced; experimental, off by default until llama.cpp-ov7m\n",
+            "%zu expert triplets displaced; GGML_SYCL_KV_DECODE_ROOM=0 turns it off\n",
             ctx->device, table->n_slots(), table->n_cells(), table->bytes(), table->bytes() / (1024.0 * 1024.0),
             displaced);
         if (table->n_cells() != room.n_cells || table->bytes() != room.bytes) {
@@ -17057,8 +17057,8 @@ static void ggml_sycl_inventory_fill_kv_info(ggml_sycl::placement_kv_info &     
     // Which order the single-device planner packs routed experts in when they do not all fit: read here, the one
     // intake, so a test can set the field directly and the planner never reads the environment itself.
     kv.moe_spread              = ggml_sycl::placement_moe_spread_enabled();
-    // llama.cpp-0f3w: the device room of the decode KV is asked for only by GGML_SYCL_KV_DECODE_ROOM=1, read here,
-    // the one intake, and only for a model whose architecture builds one; without it the plan is the plan it was.
+    // llama.cpp-0f3w, llama.cpp-s3fq: the device room of the decode KV is asked for unless GGML_SYCL_KV_DECODE_ROOM=0,
+    // read here, the one intake, and only for a model whose architecture builds one; any other plan is unchanged.
     kv.decode_room_cells =
         ggml_sycl::kv_decode_room_wanted_cells(std::getenv("GGML_SYCL_KV_DECODE_ROOM"), inventory->kv_decode_room_arch);
     kv.decode_room_hints = inventory->kv_decode_room_hints;

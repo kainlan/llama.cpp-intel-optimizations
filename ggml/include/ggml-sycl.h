@@ -74,7 +74,7 @@ GGML_BACKEND_API void ggml_backend_sycl_shutdown(void);
 // KV buffer type for a backend device (falls back to default buffer type if not SYCL)
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_buffer_type_from_dev(ggml_backend_dev_t device);
 
-// The buffer type over the device room of the decode KV that `dev` holds (GGML_SYCL_KV_DECODE_ROOM=1), with the cells
+// The buffer type over the device room of the decode KV that `dev` holds (GGML_SYCL_KV_DECODE_ROOM), with the cells
 // each layer's slot takes in *n_cells.  Null and 0 when no room is held. One buffer takes one layer's whole slot and
 // holds that layer's K, V and indexer rows; a request no free slot fits is refused, never served from elsewhere.
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_room_buffer_type_from_dev(ggml_backend_dev_t dev,
@@ -542,9 +542,10 @@ struct ggml_sycl_tensor_inventory {
     // together.
     const int32_t *                          kv_layer_phys;
     uint32_t                                 kv_layer_phys_count;
-    // The model's architecture builds a decode KV room (llama_kv_room_arch), so GGML_SYCL_KV_DECODE_ROOM=1 may reserve
-    // device memory for one. It sits in the padding after kv_layer_phys_count, so it added no bytes and nothing at run
-    // time tells an older libllama apart: libllama and libggml-sycl must be rebuilt together. false asks for no room.
+    // The model's architecture builds a decode KV room (llama_kv_room_arch), so the backend may reserve device memory
+    // for one unless GGML_SYCL_KV_DECODE_ROOM=0. It sits in the padding after kv_layer_phys_count, so it added no bytes
+    // and nothing at run time tells an older libllama apart: libllama and libggml-sycl must be rebuilt together. false
+    // asks for no room.
     bool                                     kv_decode_room_arch;
     // GGML_SYCL_KV_HINT_* bits of the context the model opens with (llama_model_params::kv_hint): each names why that
     // context builds no KV room, so the planner holds none. In the padding too, under the same rebuild rule. A clear

@@ -72,10 +72,10 @@ inline uint32_t kv_decode_room_cells(uint32_t n_ctx, uint32_t wanted) {
     return std::min(n_ctx, wanted) / KV_DECODE_ROOM_CELL_STEP * KV_DECODE_ROOM_CELL_STEP;
 }
 
-// The cells a layer's room is planned with; 0 asks for none. `env` is GGML_SYCL_KV_DECODE_ROOM, `arch_has_room` is
-// libllama's answer that the model's architecture builds a room.
+// The cells a layer's room is planned with; 0 asks for none. `env` is GGML_SYCL_KV_DECODE_ROOM: only `0`
+// turns the room off (llama.cpp-s3fq). `arch_has_room` is libllama's answer that the model's architecture builds one.
 inline uint32_t kv_decode_room_wanted_cells(const char * env, bool arch_has_room) {
-    return arch_has_room && env != nullptr && std::strcmp(env, "1") == 0 ? KV_DECODE_ROOM_CELLS : 0;
+    return arch_has_room && (env == nullptr || std::strcmp(env, "0") != 0) ? KV_DECODE_ROOM_CELLS : 0;
 }
 
 struct kv_decode_room_slot {
