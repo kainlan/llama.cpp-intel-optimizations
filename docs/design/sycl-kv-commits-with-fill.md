@@ -439,6 +439,10 @@ The planner left 85.9 MiB (90,072,678 B) free for KV with 6,604 expert triplets 
 take 20,480 B a cell. So the mirror holds **4,352 cells** in that room (a multiple of 256). The indexer is not
 mirrored. That room is left over, not reserved: K5 has to plan it.
 
+Note, 2026-12-24: the 85.9 MiB is headroom of the KV zone, not room left over in the planner's expert pack. A room that
+the planner takes from the pack displaces triplets for all its bytes, with no 85.9 MiB credit (8.5). The "0 at up to
+2,048 cells" row in section 2 counts on that headroom and does not hold for the planned room.
+
 A longer context stays in host form. The gate prompt of 4,493 tokens with 128 predictions needs 4,864 padded cells,
 95.0 MiB. It does not fit without giving up about three triplets, so class B refuses it and it runs as today. The
 1,766-token prompt with 128 predictions needs 2,048 cells and fits.
@@ -702,29 +706,35 @@ kernels. So "device form equals the default run" is never the test. Three checks
 
 ### 8.5 Capacity
 
-A cell of ten layers takes 25,600 B. The planner leaves 90,072,678 B free, which holds 3,518 cells, or 3,328 as a
-multiple of
-256. A triplet is 3,342,336 B and costs 0.0006 ms a decode step (measured, one pair, and small against the noise).
+A cell of ten layers takes 25,600 B. A triplet is 3,342,336 B and costs 0.0006 ms a decode step (measured, one pair,
+and small against the noise).
+
+The planner takes the room from the bytes it packs the experts into (`unified-cache.cpp:40458`), and it packs whole
+triplets until less than one is left (`unified-cache.cpp:41450-41486`; lines at 8bd10bd9de). So a room of B bytes
+displaces `floor(B / 3,342,336)` triplets or one more, depending on the bytes the pack had left. The 90,072,678 B that
+the planner reports free for KV is headroom of the KV zone, outside that pack, and does not lower the count.
 
 | Room, cells | MiB | Triplets displaced | Decode price, ms a step | Attention over the full room, ms a step more than at 2,048 cells |
 |---:|---:|---:|---:|---:|
-| 3,328 | 81.2 | 0 | 0 | 0.2 |
-| **8,192** | **200** | **36** | **0.02** | **0.8** |
-| 16,384 | 400 | 99 | 0.06 | 2.0 |
-| 32,768 | 800 | 225 | 0.14 | 4.2 |
-| 65,536 | 1,600 | 476 | 0.29 | 8.7 |
+| 3,328 | 81.2 | 25 or 26 | 0.015 | 0.2 |
+| **8,192** | **200** | **62 or 63** | **0.04** | **0.8** |
+| 16,384 | 400 | 125 or 126 | 0.08 | 2.0 |
+| 32,768 | 800 | 250 or 251 | 0.15 | 4.2 |
+| 65,536 | 1,600 | 501 or 502 | 0.30 | 8.7 |
 
-All derived. The last column is a line through two measured points (84.6 us at 1,792 cells and 88.1 us at 2,048, a
-layer), so the lower rows are far extrapolations. It matters because the masked kernel reads every cell of the extent,
-while a CPU row list reads at most the 2,048 selected cells and a tail. Above some fill, device form loses to the
-default host form. The line puts that near 90,000 cells. The expert price never sets a limit in decode; this does.
+The 8,192 row's count is measured: 62 at e7a521a602 and 63 at 6eed1f029a. The other counts are computed
+by the rule above. The two right columns are derived. The last column is a line through two measured points (84.6 us at
+1,792 cells and 88.1 us at 2,048, a layer), so the lower rows are far extrapolations. It matters because the masked
+kernel reads every cell of the extent, while a CPU row list reads at most the 2,048 selected cells and a tail. Above
+some fill, device form loses to the default host form. The line puts that near 90,000 cells. The expert price never sets
+a limit in decode; this does.
 
 **Rule.** `room = 256 * floor(min(n_ctx, wanted) / 256)`, with `wanted` = **8,192 cells** in the first version. The
 planner takes the room before it places experts, as `hold_kv_context_room` does for contexts whose KV fits
 (`ggml/src/ggml-sycl/unified-cache.cpp:40408`). If the KV is on the device already, there is no room. If the bytes
-cannot be reserved, the context opens as today. 8,192 cells hold the 4,493-token gate prompt and a long answer for 36
-triplets, 0.5 percent of those resident. A larger room waits for the prompt price, which is **not known** (condition
-2).
+cannot be reserved, the context opens as today. 8,192 cells hold the 4,493-token gate prompt and a long answer for 62 or
+63 triplets, 0.8 to 1.0 percent of those resident (measured: 62 of 7,465 at e7a521a602, 63 of 6,604 at 6eed1f029a). A
+larger room waits for the prompt price, which is **not known** (condition 2).
 
 **Graph memory.** The device compute buffer is already reserved for the host form at the full context: 2,754.6 MiB
 (measured). The whole short arm, prompts of 512 tokens included, needed 528.2 MiB at 2,048 cells (measured). A
@@ -813,7 +823,7 @@ row-list host arm the gain is not known.
 
 | Package | Implements | Files | Test that fails first | Stops when |
 |---|---|---|---|---|
-| **K5** `0f3w` | The room: one slot a layer for K, V and indexer rows, taken by the planner before the experts, reserved through `unified_allocate_owner` and held as `mem_handle`. Named attention scratch | `unified-cache.cpp:40408`, `ggml-sycl.cpp:12284`, `kv-region-registry.hpp` | `test-kv-region-registry`: the n-th slot is refused, and no slot, claim or byte stays taken. `test-kv-runtime-demotion`: 8,192 cells cost 36 triplets | host admission or the default plan changes by one byte with the room off |
+| **K5** `0f3w` | The room: one slot a layer for K, V and indexer rows, taken by the planner before the experts, reserved through `unified_allocate_owner` and held as `mem_handle`. Named attention scratch | `unified-cache.cpp:40408`, `ggml-sycl.cpp:12284`, `kv-region-registry.hpp` | `test-kv-region-registry`: the n-th slot is refused, and no slot, claim or byte stays taken. `test-kv-runtime-demotion`: 8,192 cells cost 36 triplets in the test's modelled input (measured on the device: 62 or 63, 8.5) | host admission or the default plan changes by one byte with the room off |
 | **K5b** `rs5a` | The accessor, the marks, the form in `apply()`, room tensors in the graph, `n_group` 0, the form in `can_reuse`, and both moves as plain tensor copies with the marks that choose the cells. Off by default. No slot claim and no queue order yet, so the switch stays off until K6 | `llama-kv-cache.{h,cpp}`, `llama-memory-hybrid-idx.{h,cpp}`, `models/qwen4exp.cpp` | `test-kv-cache` with a CPU buffer as the room: write in device form, then save the state. `test-qwen4-kpool` edge census: device form has no copy per layer and one split | an access to the bytes cannot go through the accessor, or a layer keeps a copy |
 | **K6** `ov7m` | Slot claims and queue order for both moves over ten layers, the stay rule, the device graph reserved at the room size, the recordings dropped before release. Then the shadow and the measurement | `llama-memory-hybrid-idx.cpp`, `llama-context.cpp`, `ggml-sycl.cpp` | `test-sycl-replan-hooks`: a delayed step and a fault at the n-th copy, on a device | a condition of 8.10 fails |
 | **K7** `mcgv` | Every row of the table in 8.2 driven on real caches: save, restore, clear, K-shift, removal, two contexts, both teardown orders, crossing the room size | `test-kv-cache`, `test-sycl-kv-view-resolution`, `test-kv-runtime-demotion` | each writer and reader during a stay, with the bytes compared | one of them sees or leaves bytes that differ from the host-only run |
@@ -826,17 +836,17 @@ The title of K6 ("a single layer") and rule 3 of the plan have to change with th
 2026-12-23.
 
 For: one accessor covers every reader and writer found, all 12 copies a layer go, decode copies nothing and waits for
-nothing, a failed move loses nothing, and 200 MiB cost 36 of 6,604 triplets. No fixed rule is bent: the host
-reservation at open stays whole, prompt attention stays on the CPU, nothing is evicted, and the default does not
-change. Against: the full gain rests on one pair of runs, the comparison with the row-list default is missing, and the
-prompt price is missing.
+nothing, a failed move loses nothing, and 200 MiB cost 63 of 6,604 triplets at 6eed1f029a and 62 of 7,465 at e7a521a602
+(measured; the review had derived 36). No fixed rule is bent: the host reservation at open stays whole, prompt attention
+stays on the CPU, nothing is evicted, and the default does not change. Against: the full gain rests on one pair of runs,
+the comparison with the row-list default is missing, and the prompt price is missing.
 
 The verdict replaces the mirror of section 7. K5 removed its model and its `mirror_*` cases.
 
 | # | Condition, measured by the lead | It fails when |
 |---|---|---|
 | 1 | Before K5: the default host arm with row lists against the masked arm, one load each | the row-list step is within 10 percent of 22.57 ms |
-| 2 | With K5: prompt t/s with and without the 36 triplets, paired | the prompt loses more than the noise of the pair |
+| 2 | With K5: prompt t/s with and without the room's 62 or 63 triplets, paired | the prompt loses more than the noise of the pair |
 | 3 | Bit checks 1 and 2 of 8.4 | one bit differs |
 | 4 | Shadow run, check 3 of 8.4 | the ruling of section 6 is not met, or one generated token differs |
 | 5 | Scheduler splits, copies and replays of a decode step in the room | more than one split, one KV copy, or clearly more than one replay a step |
@@ -844,6 +854,10 @@ The verdict replaces the mirror of section 7. K5 removed its model and its `mirr
 | 7 | Paired interleaved runs against the fastest default host arm, moves included | the step is not more than 10 percent shorter |
 | 8 | A fill near 8,192 cells, the same comparison | device form is slower; then the room is made smaller |
 | 9 | The 4,493-token gate prompt, a second turn, and destroy with a queued step | text or bytes differ, or the kernel log is not clean |
+
+Condition 2 compares the room on with the room off, so the prompt pays for the measured 62 or 63 triplets, about 1.7
+times the 36 the review derived. `GGML_SYCL_KV_DECODE_ROOM_HOST=1` keeps those triplets displaced, so it does not
+isolate this cost.
 
 Condition 5 counts replays as the MoE decode census does (`GGML_SYCL_MOE_IDS_COPY_TRACE=1`): one for each graph served
 by replay, about 1 a step in the room (8.4). The `llama_kv_room` lines count something else and say so: the command
