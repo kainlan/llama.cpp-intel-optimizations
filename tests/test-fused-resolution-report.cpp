@@ -272,6 +272,12 @@ static void case_7_guard() {
     }
 }
 
+// (8) LLAMA_QWEN4_PLE_OVERLAP is off only for "0"
+static void case_8_ple_overlap() {
+    CHECK(ple_overlap_enabled(nullptr) && ple_overlap_enabled("") && ple_overlap_enabled("1"), "overlap on");
+    CHECK(!ple_overlap_enabled("0"), "overlap off");
+}
+
 int main() {
     case_1_empty();
     case_2_partial();
@@ -280,6 +286,7 @@ int main() {
     case_5_a_b_b();
     case_6_text();
     case_7_guard();
+    case_8_ple_overlap();
 
     if (n_failed != 0) {
         fprintf(stderr, "%d check(s) failed\n", n_failed);

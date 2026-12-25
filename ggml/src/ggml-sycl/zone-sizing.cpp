@@ -8,6 +8,7 @@
 
 #include "zone-sizing.hpp"
 
+#include "f16-dot4.hpp"
 #include "tlsf-allocator.hpp"
 
 #include <algorithm>
@@ -209,6 +210,8 @@ path_scoped_maxima zone_scoped_maxima(const std::vector<zone_tensor_desc> & inve
         maxima.dequant_f16_weight_bytes = std::max(maxima.dequant_f16_weight_bytes, tensor.dequant_f16_weight_bytes);
         maxima.dequant_f16_src1_bytes_per_token =
             std::max(maxima.dequant_f16_src1_bytes_per_token, tensor.dequant_f16_src1_bytes_per_token);
+        maxima.dequant_f16_src1_head_bytes_per_token =
+            std::max(maxima.dequant_f16_src1_head_bytes_per_token, tensor.dequant_f16_src1_head_bytes_per_token);
         // A weight the scratch is planned to supply goes to the pairs, by its row width, and counts only at a
         // micro-batch where the scratch refuses its pair; every other marked weight counts at every micro-batch.
         if (tensor.dequant_f16_if_unsupplied_weight_bytes != 0) {
@@ -751,7 +754,8 @@ bool zone_dequant_f16_plan_bytes(size_t   max_weight_bytes,
                                  size_t   src1_bytes_per_token,
                                  uint32_t n_ubatch,
                                  size_t * src0_bytes,
-                                 size_t * src1_bytes) {
+                                 size_t * src1_bytes,
+                                 size_t   src1_head_bytes_per_token) {
     if (!src0_bytes || !src1_bytes) {
         return false;
     }
@@ -762,7 +766,12 @@ bool zone_dequant_f16_plan_bytes(size_t   max_weight_bytes,
     if (src1_bytes_per_token != 0 && n_ubatch != 0 && src1_bytes_per_token > (SIZE_MAX - (align - 1)) / n_ubatch) {
         return false;
     }
-    const size_t acts_raw = src1_bytes_per_token * n_ubatch;
+    const uint32_t head_rows = static_cast<uint32_t>(std::min<int64_t>(n_ubatch, f16_dot4_untiled_rows));
+    if (src1_head_bytes_per_token != 0 && head_rows != 0 &&
+        src1_head_bytes_per_token > (SIZE_MAX - (align - 1)) / head_rows) {
+        return false;
+    }
+    const size_t acts_raw = std::max(src1_bytes_per_token * n_ubatch, src1_head_bytes_per_token * head_rows);
     *src0_bytes           = (max_weight_bytes + align - 1) / align * align;
     *src1_bytes           = (acts_raw + align - 1) / align * align;
     return true;
@@ -898,7 +907,8 @@ bool zone_dense_scratch_total_bytes(size_t   mmq_bytes_per_token,
                                     size_t   f16_weight_bytes,
                                     size_t   f16_src1_bytes_per_token,
                                     uint32_t n_ubatch,
-                                    size_t * out) {
+                                    size_t * out,
+                                    size_t   f16_src1_head_bytes_per_token) {
     if (!out) {
         return false;
     }
@@ -906,7 +916,8 @@ bool zone_dense_scratch_total_bytes(size_t   mmq_bytes_per_token,
     size_t src0 = 0;
     size_t src1 = 0;
     if (!zone_mmq_src1_scratch_bytes(mmq_bytes_per_token, n_ubatch, &q8) ||
-        !zone_dequant_f16_plan_bytes(f16_weight_bytes, f16_src1_bytes_per_token, n_ubatch, &src0, &src1)) {
+        !zone_dequant_f16_plan_bytes(f16_weight_bytes, f16_src1_bytes_per_token, n_ubatch, &src0, &src1,
+                                     f16_src1_head_bytes_per_token)) {
         return false;
     }
     if (q8 > SIZE_MAX - src0 || q8 + src0 > SIZE_MAX - src1) {
@@ -932,12 +943,16 @@ uint32_t zone_dense_scratch_largest_ubatch(size_t                           mmq_
     // The total is monotonic in n_ubatch (a pair, once refused, stays refused at every wider micro-batch), so
     // step down from the bound until it fits. A hopeless zone (the weight copy alone is too big) walks the whole range,
     // at most search_max / 32 cheap steps, once per transaction.
+    size_t       f16_head = 0;
+    for (size_t i = 0; i < f16_count; ++i) {
+        f16_head = std::max(f16_head, f16[i].src1_head_bytes_per_token);
+    }
     for (; ub >= k_row_group; ub -= k_row_group) {
         size_t f16_weights = 0;
         size_t f16_per_tok = 0;
         size_t total       = 0;
         zone_dequant_f16_planned_at_merged(f16, f16_count, admission, ub, &f16_weights, &f16_per_tok);
-        if (zone_dense_scratch_total_bytes(mmq_bytes_per_token, f16_weights, f16_per_tok, ub, &total) &&
+        if (zone_dense_scratch_total_bytes(mmq_bytes_per_token, f16_weights, f16_per_tok, ub, &total, f16_head) &&
             total <= avail) {
             return ub;
         }

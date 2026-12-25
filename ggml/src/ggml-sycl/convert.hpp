@@ -446,7 +446,7 @@ void reorder_q4_0_coalesced_to_soa_sycl(
     dpct::queue_ptr stream);
 
 // True if ggml_sycl_dequant_batch_to_fp16 supports (type, layout).
-// Q8_0 SOA is experimental: GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED=1 enables it.
+// Q8_0 SOA is batched by default: GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED=0 turns it off.
 bool ggml_sycl_dequant_batch_supports_layout(ggml_type type, layout_mode layout);
 
 // Most experts one ggml_sycl_dequant_batch_to_fp16 launch takes. Their source

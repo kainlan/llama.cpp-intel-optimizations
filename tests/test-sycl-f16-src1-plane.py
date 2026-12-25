@@ -12,6 +12,7 @@ SYCL = Path(__file__).resolve().parents[1] / 'ggml/src/ggml-sycl'
 FIXTURE = r'''
 #include "zone-sizing.hpp"
 #include "tlsf-allocator.hpp"
+#include "f16-dot4.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -51,7 +52,8 @@ bool size_node(const ggml_tensor * src0, const ggml_tensor * src1, bool legacy_d
 int main(int argc, char **) {
     const bool enabled = argc == 2;
     const char * mode = std::getenv("GGML_SYCL_F16_DOT4");
-    const bool tiled = mode && std::strcmp(mode, "tiled") == 0;
+    // Unset and a value that names no mode take the default, tiled.
+    const bool tiled = !mode || std::strcmp(mode, "tiled") == 0 || std::strcmp(mode, "tiled-extra") == 0;
     for (int channels : {8192, 10240, 8191}) {
         for (int tokens : {1, 17, 128, 129, 230, 349, 512, 513}) {
             ggml_tensor a{GGML_TYPE_F16, {4, 1, channels, 1}};
@@ -60,7 +62,7 @@ int main(int argc, char **) {
             assert(ggml_sycl::zone_dequant_f16_region_bytes(tokens * 4, &plane));
             assert(ggml_sycl::zone_dequant_f16_region_bytes(ggml_nrows(&b) * 4, &full));
             assert(size_node(&a, &b, true, false, false, demand));
-            const bool group = tiled && channels == 8192 && tokens > 128 && tokens <= 512;
+            const bool group = tiled && channels == 8192 && tokens > 128;
             const size_t expected = group ? size_t(2048 * tokens * 4 * 2) : (enabled ? plane : full);
             if (demand != expected) {
                 std::fprintf(stderr, "C=%d T=%d expected=%zu got=%zu\n", channels, tokens, expected, demand);
@@ -109,7 +111,7 @@ class F16Src1Plane(unittest.TestCase):
         walk = cls.backend.split('static bool ggml_sycl_dequant_f16_ensure_for_graph(', 1)[1]
         begin = walk.index('size_t src0_bytes = 0;')
         sizing = walk[begin:walk.index('const int  d_begin', begin)]
-        start = cls.backend.index('enum class f16_dot4_mode')
+        start = cls.backend.index('using ggml_sycl::f16_dot4_mode;')
         policy = cls.backend[start:cls.backend.index('// Both small dot routes', start)]
         program = FIXTURE.replace('// GRAPH_SIZING', sizing).replace('// DOT4_POLICY', policy)
         directory = tempfile.TemporaryDirectory()
@@ -134,10 +136,13 @@ class F16Src1Plane(unittest.TestCase):
                 self.assertIn('full=28590080 plane=2816', result.stderr)
 
     def test_tiled_walk(self):
-        for mode in ('capture', 'tiled', 'tiled-extra'):
+        for mode in ('capture', 'tiled', 'tiled-extra', None):
             for plane in ('0', '1'):
                 with self.subTest(mode=mode, plane=plane):
-                    env = dict(os.environ, GGML_SYCL_F16_DOT4=mode, GGML_SYCL_F16_SRC1_PLANE=plane)
+                    env = dict(os.environ, GGML_SYCL_F16_SRC1_PLANE=plane)
+                    env.pop('GGML_SYCL_F16_DOT4', None)
+                    if mode:
+                        env['GGML_SYCL_F16_DOT4'] = mode
                     result = subprocess.run([self.binary] + (['enabled'] if plane == '1' else []),
                                             env=env, capture_output=True, text=True, timeout=10, check=False)
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -243,14 +248,17 @@ int main() {
     def test_unkeyed_moe_graphlet_rejects_dot4_on_both_bindings(self):
         # Use the backend's actual shape and recording predicates. A same-shape rebind must not
         # be eligible either at record time or when validating a previously cached block.
-        start = self.backend.index('enum class f16_dot4_mode')
+        start = self.backend.index('using ggml_sycl::f16_dot4_mode;')
         shape = self.backend[start:self.backend.index('static bool ggml_sycl_f16_dot4_admits', start)]
         start = self.backend.index('static bool ggml_sycl_unkeyed_dot4')
         guard = self.backend[start:self.backend.index('static int moe_block_graphlet_requested_size_from_env', start)]
         source = r'''
 #include <cassert>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
+#include "f16-dot4.hpp"
+#define GGML_LOG_WARN(...) std::fprintf(stderr, __VA_ARGS__)
 #define GGML_SYCL_F16 1
 #define GGML_SYCL_DNNL 1
 enum { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT_ID, GGML_OP_GET_ROWS, GGML_OP_FLASH_ATTN_EXT };
@@ -290,7 +298,7 @@ int main(int argc, char **) {
 }
 '''
         binary = self.binary.with_name('graphlet')
-        subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-x', 'c++', '-', '-o', binary],
+        subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-I', SYCL, '-x', 'c++', '-', '-o', binary],
                        input=source, text=True, check=True)
         for mode in ('0', 'capture', 'tiled', 'batched', 'scalar', '1'):
             with self.subTest(mode=mode):

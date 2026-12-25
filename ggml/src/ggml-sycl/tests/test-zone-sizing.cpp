@@ -22,6 +22,7 @@
 //
 
 #include "compute-alloc-scope.hpp"
+#include "f16-dot4.hpp"
 #include "moe-host-scatter.hpp"
 #include "tlsf-allocator.hpp"
 #include "unified-types.hpp"
@@ -5936,6 +5937,114 @@ int main() {
         CHECK(ggml_sycl::zone_runtime_requirement(plain, &plain_requirement) &&
                   plain_requirement == ring + control + 2 * (scatter + mmq + src0 + src1) + target + draft + state,
               "no next-n rows planned, none in the requirement");
+    }
+
+    // ---- Case 57: the f16 dot4 activation scratch is planned at or above what any row count asks (llama.cpp-u1qn) --
+    // Qwen4's PLE convolution, 8192 kernels. Above f16_dot4_untiled_rows rows the tiled mode converts a quarter of
+    // the channels at once, so a micro-batch just above the threshold asks for less than one at it: the plan needs
+    // the untiled row as a second term.
+    {
+        using ggml_sycl::f16_dot4_mode;
+        const size_t C = 8192;
+        for (const char * value : { static_cast<const char *>(nullptr), "", "tiled" }) {
+            const ggml_sycl::f16_dot4_setting s = ggml_sycl::f16_dot4_parse(value);
+            CHECK(s.mode == f16_dot4_mode::tiled && !s.unknown, "unset, empty and tiled are the default");
+        }
+        CHECK(ggml_sycl::f16_dot4_parse("0").mode == f16_dot4_mode::off, "0 is off");
+        CHECK(ggml_sycl::f16_dot4_parse("1").mode == f16_dot4_mode::decode, "1 is decode");
+        CHECK(ggml_sycl::f16_dot4_parse("scalar").mode == f16_dot4_mode::scalar, "scalar");
+        CHECK(ggml_sycl::f16_dot4_parse("batched").mode == f16_dot4_mode::batched, "batched");
+        CHECK(ggml_sycl::f16_dot4_parse("capture").mode == f16_dot4_mode::capture, "capture");
+        const ggml_sycl::f16_dot4_setting odd = ggml_sycl::f16_dot4_parse("off");
+        CHECK(odd.mode == f16_dot4_mode::tiled && odd.unknown, "an unknown value takes the default and is reported");
+
+        CHECK(ggml_sycl::f16_dot4_batch(f16_dot4_mode::tiled, C, 128) == 8192, "128 rows take every channel");
+        CHECK(ggml_sycl::f16_dot4_batch(f16_dot4_mode::tiled, C, 129) == 2048, "129 rows tile");
+        CHECK(ggml_sycl::f16_dot4_batch(f16_dot4_mode::tiled, C, 2048) == 2048, "tiling has no upper row count");
+        CHECK(ggml_sycl::f16_dot4_batch(f16_dot4_mode::tiled, 4096, 512) == 4096, "only 8192 channels tile");
+        CHECK(ggml_sycl::f16_dot4_batch(f16_dot4_mode::batched, C, 512) == 8192, "only tiled tiles");
+
+        const f16_dot4_mode modes[]    = { f16_dot4_mode::off,     f16_dot4_mode::decode,  f16_dot4_mode::scalar,
+                                           f16_dot4_mode::batched, f16_dot4_mode::capture, f16_dot4_mode::tiled };
+        const uint32_t      rows_set[] = { 1, 8, 128, 129, 512, 1024, 2048 };
+        for (const f16_dot4_mode mode : modes) {
+            const size_t per_token = ggml_sycl::f16_dot4_src1_row_bytes(mode, C, ggml_sycl::f16_dot4_untiled_rows + 1);
+            const size_t head      = ggml_sycl::f16_dot4_src1_row_bytes(mode, C, 1);
+            for (const uint32_t n_ubatch : rows_set) {
+                size_t src0 = 0, src1 = 0, total = 0;
+                CHECK(ggml_sycl::zone_dequant_f16_plan_bytes(0, per_token, n_ubatch, &src0, &src1, head), "plan");
+                for (const uint32_t rows : rows_set) {
+                    if (rows <= n_ubatch) {
+                        CHECK(src1 >= rows * ggml_sycl::f16_dot4_src1_row_bytes(mode, C, rows),
+                              "a graph of at most n_ubatch rows asks for no more than the plan");
+                    }
+                }
+                CHECK(
+                    ggml_sycl::zone_dense_scratch_total_bytes(0, 0, per_token, n_ubatch, &total, head) && total == src1,
+                    "the total carries the head term");
+            }
+        }
+
+        const size_t tiled_tail = ggml_sycl::f16_dot4_src1_row_bytes(f16_dot4_mode::tiled, C, 129);
+        const size_t tiled_head = ggml_sycl::f16_dot4_src1_row_bytes(f16_dot4_mode::tiled, C, 1);
+        CHECK(tiled_tail == 16384 && tiled_head == 65536, "a tiled row is 16 KiB, an untiled one 64 KiB");
+        size_t src0 = 0, src1 = 0;
+        for (const uint32_t n_ubatch : { 128u, 129u, 512u }) {
+            CHECK(ggml_sycl::zone_dequant_f16_plan_bytes(0, tiled_tail, n_ubatch, &src0, &src1, tiled_head) &&
+                      src1 == 8u * 1024 * 1024,
+                  "8 MiB from -ub 128 to -ub 512");
+        }
+        CHECK(
+            ggml_sycl::zone_dequant_f16_plan_bytes(0, tiled_tail, 32, &src0, &src1, tiled_head) && src1 == 32u * 65536,
+            "the head applies to no more rows than the micro-batch has");
+        CHECK(!ggml_sycl::zone_dequant_f16_plan_bytes(0, 0, 512, &src0, &src1, SIZE_MAX / 2),
+              "an overflowing head is refused");
+
+        const int64_t ple[4] = { 4, 1, 8192, 1 };
+        size_t        per = 0, wide = 0;
+        CHECK(ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ple_conv1d.weight", true, ple, &per,
+                                                 &wide) &&
+                  per == tiled_tail && wide == tiled_head,
+              "the PLE convolution weight is planned with both rows");
+        const int64_t in_file[4] = { 4, 8192, 1, 1 };
+        per = wide = 0;
+        CHECK(ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ple_conv1d.weight", true, in_file, &per,
+                                                 &wide) &&
+                  per == tiled_tail && wide == tiled_head,
+              "the file's 2-D shape of the PLE convolution weight is planned too");
+        CHECK(!ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ffn_down.weight", true, in_file, &per,
+                                                  &wide),
+              "another 2-D F16 weight is not the convolution");
+        CHECK(
+            ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::off, "blk.3.ple_conv1d.weight", true, ple, &per, &wide) &&
+                per == 65536 && wide == 65536,
+            "with the dot4 kernel off every row is untiled");
+        CHECK(!ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ple_conv1d.weight", false, ple, &per,
+                                                  &wide),
+              "only an F16 weight");
+        CHECK(
+            !ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ffn_down.weight", true, ple, &per, &wide),
+            "only the PLE convolution");
+        const int64_t dense[4] = { 4096, 1, 8192, 1 };
+        CHECK(!ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ple_conv1d.weight", true, dense, &per,
+                                                  &wide),
+              "only a four-term kernel");
+
+        zone_tensor_desc conv                         = desc("per_layer_token_conv", 65536, TYPE_Q4_0, 4, 1, 8192, 1);
+        conv.dequant_f16_src1_bytes_per_token         = tiled_tail;
+        conv.dequant_f16_src1_head_bytes_per_token    = tiled_head;
+        const std::vector<zone_tensor_desc> inventory = { conv };
+        CHECK(zone_scoped_maxima(inventory).dequant_f16_src1_head_bytes_per_token == tiled_head,
+              "the scoped maxima carry the head row");
+
+        ggml_sycl::zone_dequant_f16_inputs in;
+        in.src1_bytes_per_token      = tiled_tail;
+        in.src1_head_bytes_per_token = tiled_head;
+        const ggml_sycl::zone_onednn_pp_admission no_arena;
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(0, &in, 1, no_arena, 0, 8u * 1024 * 1024, 4096) == 512,
+              "the ladder bound counts the head row");
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(0, &in, 1, no_arena, 0, 4u * 1024 * 1024, 4096) == 64,
+              "a zone under the head figure holds only the rows the head fits");
     }
 
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");

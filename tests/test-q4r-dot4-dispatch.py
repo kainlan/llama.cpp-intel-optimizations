@@ -23,7 +23,10 @@ def fixture():
     guard = '#if defined(GGML_SYCL_PRIVATE_TESTING)'
     return r'''
 #include "graph-phase.hpp"
+#include "f16-dot4.hpp"
 #include "fallback-error.hpp"
+#define GGML_LOG_WARN(...) std::fprintf(stderr, __VA_ARGS__)
+#include <cstdio>
 #include "tests/q4r-dot4-witness.hpp"
 #include <atomic>
 #include <cassert>
@@ -40,7 +43,7 @@ q4r::fixture q4r::probe;
 ggml_tensor weight{}, x{}, y{};
 bool ggml_sycl_tensor_is_weight(const ggml_tensor * t) { return t->type == GGML_TYPE_F16; }
 bool ggml_is_contiguous(const ggml_tensor *) { return true; }
-''' + part('enum class f16_dot4_mode', '[[nodiscard]] static bool ggml_sycl_mul_mat_small_dot') + r'''
+''' + part('using ggml_sycl::f16_dot4_mode;', '[[nodiscard]] static bool ggml_sycl_mul_mat_small_dot') + r'''
 std::string fault;
 int events = 0;
 namespace sycl { using event = int; }

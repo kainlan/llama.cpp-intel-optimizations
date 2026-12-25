@@ -81,6 +81,11 @@ struct fused_resolution_line {
     std::string            text;  // no trailing newline
 };
 
+// LLAMA_QWEN4_PLE_OVERLAP: on unless the value is exactly "0".
+inline bool ple_overlap_enabled(const char * value) {
+    return !(value != nullptr && std::string(value) == "0");
+}
+
 // The lines of one present entry, at upstream's text and levels. `prefix` stands where upstream's
 // `func` stood.
 inline std::vector<fused_resolution_line> fused_resolution_render(const fused_resolution_entry_data & e,

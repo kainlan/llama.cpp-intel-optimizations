@@ -563,9 +563,13 @@ def evaluate(backend, common, cache, zone):
     results["the hold is published for this context's device and owner"] = \
         re.search(r"const\s+int\s+d\s*=\s*ctx\.device\s*;", hold_refresh) is not None and \
         re.search(r"unified_cache_set_planned_scratch_hold\(\s*d\s*,\s*hold\s*,\s*ctx\.planned_scratch_owner\s*\)", hold_refresh) is not None
-    plan_f16_at = backend.find("unified_cache_set_planned_dequant_f16_scratch(")
+    plan_load_fn = function_body(
+        backend, r"static ggml_sycl_dense_scratch_planned ggml_sycl_plan_load_dense_scratch\([^)]*\)\s*\{") or ""
     results["an f16 plan the build cannot draw is not planned (it would reserve bytes nothing draws)"] = \
-        "ggml_sycl_dequant_f16_scratch_drawable()" in backend[max(0, plan_f16_at - 700):plan_f16_at + 400] if plan_f16_at >= 0 else False
+        re.search(r"\bf16_drawable\s*=\s*ggml_sycl_dequant_f16_scratch_drawable\(\);.*"
+                  r"if\s*\(f16_drawable\)\s*\{\s*f16\.weight_bytes\s*=.*"
+                  r"unified_cache_set_planned_dequant_f16_scratch\(device,\s*owner,\s*f16,",
+                  plan_load_fn, re.S) is not None
 
     # I2: a hold-induced spill is not silent, and it can never cost cached weights.
     results["a held-back request is counted and warned about"] = \
@@ -691,7 +695,7 @@ def evaluate(backend, common, cache, zone):
         is not None and "g_planned_load_terms.owners.get(device_id, owner," in replan_locked_fn and \
         "planned_dequant_f16_figures_locked(device_id, owner," in replan_locked_fn and \
         "planned_dequant_f16_inputs_locked(device_id, owner, &inputs)" in f16_figures_fn and \
-        f16_inputs_fn.count("owners.get(device_id, owner,") == 4
+        f16_inputs_fn.count("owners.get(device_id, owner,") == 5
     results["the transaction re-plans the published model's own plan"] = \
         re.search(r"unified_cache_replan_planned_dense_scratch\(\s*ctx->device,\s*current_token\.owner,", txn) \
         is not None
@@ -1698,7 +1702,7 @@ if args.self_test:
         ("replan ignores its owner", "the dense replan re-derives only its owner's inputs",
          (backend, common, mutate_all_in_func(cache, r"static bool planned_dense_scratch_replan_locked\(",
                                               "g_planned_load_terms.owners.get(device_id, owner,",
-                                              "g_planned_load_terms.owners.get(device_id, lifecycle::SlotToken{},", 2),
+                                              "g_planned_load_terms.owners.get(device_id, lifecycle::SlotToken{},", 3),
           zone)),
         ("f16 figures read another owner's inputs", "the dense replan re-derives only its owner's inputs",
          (backend, common, mutate_in_func(cache, r"static bool planned_dequant_f16_inputs_locked\(",
