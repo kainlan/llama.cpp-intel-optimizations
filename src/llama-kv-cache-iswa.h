@@ -88,6 +88,10 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
+    bool get_can_tree() const override;
+    bool seq_tree_pending(llama_seq_id seq_id) const override;
+    bool seq_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf) override;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     // state write/load

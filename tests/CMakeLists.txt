@@ -412,6 +412,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # The measure-only llama_context (zhcn C7h): one MEASURE on a scheduler of its own, no allocation, no
     # log lines, the real context's compute peak. CPU only, tiny synthetic models. `model` as above.
     llama_build_and_test(test-measure-context.cpp LABEL model)
+
+    # A tree of candidate tokens decoded in one pass, against ordinary chains, on a tiny CPU model (d9ds).
+    # `model` as above; "--device NAME" runs the same checks on a GPU, by hand.
+    llama_build_and_test(test-llama-tree.cpp LABEL model)
 endif()
 
 llama_build(test-llama-archs.cpp)

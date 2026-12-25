@@ -234,6 +234,13 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
 
+    bool get_can_tree() const override;
+    bool seq_tree_pending(llama_seq_id seq_id) const override;
+    bool seq_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf) override;
+
+    // true if seq_commit_path() with these arguments succeeds
+    bool seq_can_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf) const;
+
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     // state write/load
@@ -346,7 +353,12 @@ public:
                llm_graph_result * res,
                   llama_context * lctx) const;
 
-    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
+    // sinfo: the cells of the ubatch, needed only if it holds a token tree (refused by the caches that pass none)
+    void set_input_attn_mask (
+            const llm_attn_mask & attn_mask,
+            const llama_ubatch  * ubatch,
+            bool                  causal_attn,
+            const slot_info     * sinfo = nullptr) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
@@ -441,6 +453,22 @@ private:
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
+
+    // an entry of a token tree, see llama_batch_ext_set_parent()
+    struct tree_entry {
+        int32_t   idx;    // batch index
+        int32_t   parent; // batch index of the parent, -1 for the root
+        uint32_t  cell;
+        llama_pos pos;
+    };
+
+    // v_trees[s]: the tree that the last decode of sequence s stored, the root first, empty if it stored none
+    std::vector<std::vector<tree_entry>> v_trees;
+
+    // the lowest position the next token of a sequence can have, for the SWA mask of find_slot(): after a tree it can
+    // follow any entry, the root included. not so for a sequence of the ubatch being placed, which passed the check of
+    // seq_tree_pending()
+    llama_pos get_pos_next_min(const llama_kv_cells & cells, llama_seq_id seq_id, const llama_ubatch & ubatch) const;
 
     std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
 

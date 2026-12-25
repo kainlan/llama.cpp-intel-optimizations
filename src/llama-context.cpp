@@ -6325,6 +6325,11 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    if (!balloc->get_parents().empty()) {
+        LLAMA_LOG_ERROR("%s: a token tree can only be decoded with a KV cache\n", __func__);
+        return -1;
+    }
+
     const uint32_t n_tokens = balloc->get_n_tokens();
 
     // [TAG_NO_CACHE_PAD]
@@ -6556,6 +6561,80 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+// the refusals of a batch with parent links that depend on the context, see llama_batch_ext_set_parent()
+bool llama_context::check_token_trees(const llama_batch_allocr & balloc) const {
+    const std::vector<int32_t> & parents = balloc.get_parents();
+
+    if (parents.empty()) {
+        return true;
+    }
+
+    const llama_batch & batch   = balloc.get_batch();
+    const auto        & hparams = model.hparams;
+
+    const char * reason = nullptr;
+
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+        reason = "this is a draft context";
+    } else if (!cparams.causal_attn) {
+        reason = "attention is not causal";
+    } else if (cparams.embeddings && cparams.pooling_type != LLAMA_POOLING_TYPE_NONE) {
+        reason = "pooled embeddings would mix the branches of the tree";
+    } else if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        reason = "tensor split mode builds its own attention mask";
+    } else if (hparams.ple_ngram_size > 0 || hparams.indexer_kpool > 0) {
+        reason = "this model reads the cache by position, where the branches of a tree overlap";
+    }
+
+    if (reason) {
+        LLAMA_LOG_ERROR("%s: a token tree is refused: %s\n", __func__, reason);
+        return false;
+    }
+
+    // separate streams split a batch into equal chunks of its sequences
+    const bool split_streams = !cparams.kv_unified && cparams.n_seq_max > 1;
+
+    for (int32_t i = 0; i < batch.n_tokens; ++i) {
+        const llama_seq_id seq_id = batch.seq_id[i][0];
+
+        if (split_streams && seq_id != batch.seq_id[0][0]) {
+            LLAMA_LOG_ERROR("%s: a batch with a token tree and several sequences needs a unified KV cache (-kvu)\n", __func__);
+            return false;
+        }
+
+        const int32_t p = parents[i];
+
+        if (p < 0) {
+            continue;
+        }
+
+        if (p/(int32_t) cparams.n_ubatch != i/(int32_t) cparams.n_ubatch) {
+            LLAMA_LOG_ERROR("%s: the token tree of sequence %d does not fit in one micro-batch of %u (entry %d, parent %d)\n",
+                    __func__, seq_id, cparams.n_ubatch, i, p);
+            return false;
+        }
+
+        if (sampling.samplers.count(seq_id) > 0) {
+            LLAMA_LOG_ERROR("%s: a token tree is refused: sequence %d has a backend sampler\n", __func__, seq_id);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool llama_context::seq_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf) {
+    if (!memory || seq_id < 0 || seq_id >= (llama_seq_id) (cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max)) {
+        return false;
+    }
+
+    if (leaf < 0) {
+        return memory->seq_rm(seq_id, pos_next, -1);
+    }
+
+    return memory->seq_commit_path(seq_id, pos_next, leaf);
+}
+
 int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
@@ -6652,6 +6731,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const uint32_t n_spans_max = llm_graph_n_spans_max(cparams);
     if (balloc->get_n_spans() > n_spans_max) {
         LLAMA_LOG_ERROR("%s: too many spans, n_spans = %u > %u\n", __func__, balloc->get_n_spans(), n_spans_max);
+        return -1;
+    }
+
+    if (!check_token_trees(*balloc)) {
         return -1;
     }
 
@@ -9546,6 +9629,14 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
     }
 
     mem->clear(data);
+}
+
+bool llama_memory_seq_commit_path(
+        llama_context * ctx,
+          llama_seq_id   seq_id,
+             llama_pos   pos_next,
+               int32_t   leaf) {
+    return ctx && ctx->seq_commit_path(seq_id, pos_next, leaf);
 }
 
 bool llama_memory_seq_rm(

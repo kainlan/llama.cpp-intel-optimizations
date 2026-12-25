@@ -337,6 +337,9 @@ struct llama_context {
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
 
+    // see llama_memory_seq_commit_path()
+    bool seq_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf);
+
     // compat version
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
@@ -751,6 +754,9 @@ private:
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
+
+    // the refusals of a batch with parent links that depend on the context
+    bool check_token_trees(const llama_batch_allocr & balloc) const;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active
