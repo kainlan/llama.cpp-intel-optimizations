@@ -5599,15 +5599,18 @@ not an expert stack, with K a multiple of 32, in the SOA layout, in a build with
 - the graph-entry walk, with the layout that is loaded, and then whether oneDNN builds the primitive for the node's
   shape (`DnnlGemmWrapper::woq_q8_0_prepare`, the cached primitive the dispatch takes next) and the context supplies
   its scratchpad. It submits nothing, and the scratchpad is 0 B for every matmul measured on Battlemage. It asks only
-  for nodes with more than one row of activations;
+  for nodes with more than one row of activations. A creation that fails for a passing reason is not remembered: this
+  graph counts the f16 copy and the next one asks again. Out of memory is always such a reason; a runtime error is one
+  until it has come three times in a row;
 - the dispatch arm, with the SOA plane in hand.
 
 Every other Q8_0 weight keeps its full copy, planned and counted: a coalesced or AOS layout, either variable off, a
 3-D weight. A node the walk finds unserved for a weight the planner took as served is counted too, and the walk grows
-the buffer inside the RUNTIME zone or refuses the graph by name before anything is submitted. One case is left to run
-time: oneDNN throws while it executes a primitive the walk saw ready. The f16 fallback then draws the src0 buffer,
-which the walk did not size for that op; it grows inside the RUNTIME zone with a `[SCRATCH]` WARN, or aborts naming the
-plan when the zone cannot hold it or a graph is being recorded.
+the buffer inside the RUNTIME zone or refuses the graph by name before anything is submitted. Two cases are left to run
+time: oneDNN throws while it executes a primitive the walk saw ready, or another context's call replaced the cached
+primitive after the walk and building it again fails. The f16 fallback then draws the src0 buffer, which the walk did
+not size for that op; it grows inside the RUNTIME zone with a `[SCRATCH]` WARN, or aborts naming the plan when the zone
+cannot hold it or a graph is being recorded.
 
 The planner can also plan a copy that is never drawn. It knows a weight's usage from its name, and it answers AOS for a
 name it does not know; the model loader registers usage from the architecture's tensor list. The shared-expert FFN
@@ -5652,8 +5655,12 @@ tiled kernel, loud as an op's growth of a planned buffer is. It warns once per d
 (`planned_scratch_stats::route_declined_warned`) so that it and the growth WARN do not silence each other. A copy
 wider than the plan counts an under-estimate against `mul-mat-dequant-f16-src1`; a copy within the plan is a zone
 short of its plan, which the WARN names instead. The route also declines while a command graph is recorded and when
-`gemm()` declines (a scratchpad, or a primitive oneDNN cannot create, remembered per descriptor), which it asks with
-`query_only` before its conversion, so such a decline writes nothing. The GEMM's scratchpad, if any, comes from the
+`gemm()` declines (a scratchpad, or a primitive oneDNN fails to create), which it asks with
+`query_only` before its conversion, so such a decline writes nothing. The primitive cache (`gemm.hpp`) remembers per
+descriptor and engine a shape that cannot be built: on an `unimplemented` or `invalid_arguments` status
+(`ggml_sycl_dnnl_status_is_unbuildable`), or after three `runtime_error` failures in a row, since oneDNN also reports
+a kernel generator running out of registers as one. `out_of_memory` is never remembered. Any failure not remembered
+declines that call only and is asked again. The GEMM's scratchpad, if any, comes from the
 ONEDNN zone through `gemm()`; on the Battlemage cards the primitive is `jit:gemm:any` with a 0 B scratchpad.
 
 ### A load-time consumer: the measured compute term (`llama.cpp-p6i0`)
