@@ -92,9 +92,8 @@ Expected in both logs: `[KV-ROOM] device 0: held the decode KV room: 10 layer sl
 profiled log only: `SYCL kernel profile (` and the warning `[SYCL] GGML_SYCL_KERNEL_PROFILE is set, so the backend's
 queues carry event profiling`. The kernel log line must print nothing. The raw JSON can be hundreds of MB.
 
-Attention timing loads no model. It needs the cell counts added to the parity test first: `git apply` the patch
-`/Apps/llama.cpp/.codescout/scratch/llama.cpp-ngat-logs/attn-time-cells.patch` (it also caps the selected pools at
-production's 512; `git apply --check` passes, not compiled), then:
+Attention timing loads no model. The cell counts are `TIME_SHAPES` in the parity test, which selects at most 512 pools
+as production does:
 
 ```bash
 ./scripts/sycl-build.sh test-sycl-fattn-cpu-gpu-parity

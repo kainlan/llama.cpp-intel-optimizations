@@ -836,7 +836,8 @@ static inputs make_inputs(const shape & s, uint32_t salt = 0) {
     const int n_pool    = s.n_kv / KPOOL;
     const int filled    = s.pos0 + s.ne01;
     x.n_pool            = n_pool;
-    x.n_top             = s.cut ? n_pool / 4 : n_pool;  // production: min(n_pool, top_k / kpool) = n_pool
+    // production selects min(n_pool, top_k / kpool) pools, top_k = 2048
+    x.n_top             = std::min(s.cut ? n_pool / 4 : n_pool, 2048 / KPOOL);
     const uint32_t seed = 0x4b31u ^ (uint32_t) (s.n_kv * 2654435761u) ^ (uint32_t) (s.ne01 * 40503u) ^ salt;
     x.cache_k0          = to_bytes(gen_f16((size_t) H_KV * D * s.n_kv, seed + 1));
     x.cache_v0          = to_bytes(gen_f16((size_t) H_KV * D * s.n_kv, seed + 2));
@@ -1304,10 +1305,13 @@ static void usage_env() {
 // --time-decode: one-token decode attention of one layer, CPU today against the GPU on device K/V
 // ---------------------------------------------------------------------------------------------------------
 
-// n_kv 1792 is the dec1 shape above; 2048 is the same position within the open pool block.
+// n_kv 1792 is the dec1 shape above; the others are the same position within the open pool block.
 static const shape TIME_SHAPES[] = {
     { "dec1_kv1792", 1792, 1, 1766, 4, false },
     { "dec1_kv2048", 2048, 1, 2022, 4, false },
+    { "dec1_kv8192", 8192, 1, 8166, 4, false },
+    { "dec1_kv32768", 32768, 1, 32742, 4, false },
+    { "dec1_kv131072", 131072, 1, 131046, 4, false },
 };
 
 static constexpr int    T_LAYERS        = 10;
