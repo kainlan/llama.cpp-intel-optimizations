@@ -95,6 +95,22 @@ void common_speculative_draft(common_speculative * spec);
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
 
+// where a token stands among the k candidates of one score row of a selector lattice (ids are token ids kept as floats)
+struct common_speculative_candidate_rank {
+    size_t rank;  // 1 is the highest score, 0 is not among the candidates
+    float  score; // the token's score, 0 when it is not among them
+    float  first; // the highest score of the row
+    float  p;     // softmax over the k candidates only, 0 when it is not among them
+};
+
+common_speculative_candidate_rank common_speculative_rank_candidate(const float * ids, const float * scores, size_t k,
+                                                                    llama_token token);
+
+// (optional) diagnostics: the target's verdict on a draft of n_draft tokens, as the accepted draft tokens followed by
+// the target's own next token. Call it once per verified draft, not for a replay. Read by the draft-dflash2 rank log
+// (trace verbosity) and --spec-draft-dump
+void common_speculative_verified(common_speculative * spec, llama_seq_id seq_id, uint16_t n_draft, const llama_tokens & accepted);
+
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
 void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);

@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "llama.h"
+#include "speculative.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -317,6 +318,23 @@ static void bench(llama_sampler * cnstr, const char * cnstr_name, const std::vec
 
 #define BENCH(__cnstr, __data, __n_iter) bench((__cnstr), #__cnstr, (__data), (__n_iter))
 
+// where the draft-dflash2 rank log puts a target token in one score row of a selector lattice
+static void test_speculative_rank_candidate() {
+    const float ids[4]    = { 7.0f, 201000.0f, 3.0f, 9.0f }; // ggml_top_k leaves candidates unordered
+    const float scores[4] = { 1.0f, 3.0f,      2.0f, 0.0f };
+
+    const auto first = common_speculative_rank_candidate(ids, scores, 4, 201000);
+    GGML_ASSERT(first.rank == 1 && first.score == 3.0f && first.first == 3.0f);
+
+    const auto third = common_speculative_rank_candidate(ids, scores, 4, 7);
+    GGML_ASSERT(third.rank == 3 && third.score == 1.0f && third.first == 3.0f);
+    // softmax over the four candidates: e^1 / (e^1 + e^3 + e^2 + e^0)
+    GGML_ASSERT(std::fabs(third.p - 0.08714f) < 1e-4f);
+
+    const auto none = common_speculative_rank_candidate(ids, scores, 4, 5);
+    GGML_ASSERT(none.rank == 0 && none.first == 3.0f && none.p == 0.0f);
+}
+
 static void test_perf() {
     const int n_vocab = 1 << 17;
 
@@ -339,6 +357,7 @@ int main(void) {
     ggml_time_init();
 
     test_dist_singleton_rng();
+    test_speculative_rank_candidate();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);

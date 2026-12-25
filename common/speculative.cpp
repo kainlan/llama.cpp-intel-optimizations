@@ -177,6 +177,34 @@ using common_speculative_draft_params_vec = std::vector<common_speculative_draft
 //
 // each implementation has a unique type and a state that is implementation-specific
 // in a subclass of common_speculative_impl
+common_speculative_candidate_rank common_speculative_rank_candidate(const float * ids, const float * scores, size_t k,
+                                                                    llama_token token) {
+    common_speculative_candidate_rank res = { 0, 0.0f, scores[0], 0.0f };
+
+    size_t found = k;
+    for (size_t j = 0; j < k; ++j) {
+        res.first = std::max(res.first, scores[j]);
+        if ((llama_token) ids[j] == token) {
+            found = j;
+        }
+    }
+    if (found == k) {
+        return res;
+    }
+
+    res.rank  = 1;
+    res.score = scores[found];
+
+    float sum = 0.0f;
+    for (size_t j = 0; j < k; ++j) {
+        res.rank += scores[j] > res.score;
+        sum      += std::exp(scores[j] - res.first);
+    }
+    res.p = std::exp(res.score - res.first) / sum;
+
+    return res;
+}
+
 struct common_speculative_impl {
     const common_speculative_type type;
 
@@ -212,6 +240,10 @@ struct common_speculative_impl {
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+
+    // (optional) diagnostics: the target's verdict on the last draft of this implementation, and its summary
+    virtual void verified(llama_seq_id /*seq_id*/, uint16_t /*n_draft*/, const llama_tokens & /*accepted*/) {}
+    virtual void print_verified_stats() const {}
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
@@ -1692,12 +1724,45 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // the last draft of a sequence, kept only while the trace log or --spec-draft-dump reads the target's verdict on it
+    struct draft_round {
+        llama_pos            pos0   = 0;
+        llama_token          anchor = 0;
+        std::vector<float>   rows;   // per drafted position: the top-k ids, then the top-k x top-k scores
+        std::vector<int32_t> picked; // per drafted position: the candidate the walk took
+    };
+
+    struct rank_counts {
+        size_t n_reached  = 0; // rounds with every earlier position accepted
+        size_t n_accepted = 0;
+        size_t n_rank1    = 0; // from here on: first mismatches, by the rank of the target's token
+        size_t n_rank2    = 0;
+        size_t n_rank3    = 0;
+        size_t n_rank4    = 0; // rank 4 to top-k
+        size_t n_none     = 0; // not among the candidates
+    };
+
+    std::vector<draft_round> rounds;
+    std::vector<rank_counts> ranks; // per draft position
+    std::ofstream            dump;
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        rounds.resize(n_seq);
+
+        if (!this->params.dump_path.empty()) {
+            dump.open(this->params.dump_path);
+            if (!dump) {
+                throw std::runtime_error("cannot write the --spec-draft-dump file " + this->params.dump_path);
+            }
+            dump << "# R seq pos anchor n_draft n_accepted next_token\n"
+                 << "# D depth picked id[k] score[k*k], score[p*k + c] = candidate c after candidate p of depth - 1\n"
+                 << "K " << selector_top_k << "\n";
+        }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1717,8 +1782,105 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
     }
 
+    // The rank of the target's token at the first mismatch is read in the score row of the candidate the walk took one
+    // position earlier. Every earlier position was accepted there, so it is the rank under the condition that the
+    // predecessor is the token the target really accepted (at the first position, the anchor).
+    void verified(llama_seq_id seq_id, uint16_t n_draft, const llama_tokens & accepted) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) rounds.size() || accepted.empty()) {
+            return;
+        }
+
+        const draft_round & r = rounds[seq_id];
+
+        const size_t      k          = selector_top_k;
+        const size_t      row_size   = k + k * k;
+        const size_t      n          = std::min<size_t>(n_draft, r.picked.size());
+        const size_t      n_accepted = accepted.size() - 1;
+        const llama_token next       = accepted.back();
+
+        if (n == 0) {
+            return;
+        }
+
+        if (dump.is_open()) {
+            dump << "R " << seq_id << ' ' << r.pos0 << ' ' << r.anchor << ' ' << n << ' ' << n_accepted << ' ' << next << '\n';
+            for (size_t d = 0; d < n; ++d) {
+                const float * row = r.rows.data() + d * row_size;
+                dump << "D " << d + 1 << ' ' << r.picked[d];
+                for (size_t j = 0; j < row_size; ++j) {
+                    if (j < k) {
+                        dump << ' ' << (llama_token) row[j];
+                    } else {
+                        dump << ' ' << row[j];
+                    }
+                }
+                dump << '\n';
+            }
+            dump.flush();
+        }
+
+        if (ranks.size() < n) {
+            ranks.resize(n);
+        }
+
+        for (size_t d = 0; d < n; ++d) {
+            const float *     row     = r.rows.data() + d * row_size;
+            const float *     scores  = row + k + (d == 0 ? 0 : r.picked[d - 1]) * k;
+            const llama_token drafted = (llama_token) row[r.picked[d]];
+
+            rank_counts & c = ranks[d];
+            c.n_reached++;
+
+            // the accepted tokens can end on a drafted end-of-generation token, which is no mismatch
+            if (d < n_accepted || next == drafted) {
+                c.n_accepted++;
+                if (d < n_accepted) {
+                    continue;
+                }
+                break;
+            }
+
+            const auto t = common_speculative_rank_candidate(row, scores, k, next);
+
+            if (t.rank == 0) {
+                c.n_none++;
+                SPC_TRC("seq %d depth %zu/%zu: target %d not among the top %zu (first score %.3f), drafted %d\n",
+                        seq_id, d + 1, n, next, k, t.first, drafted);
+                break;
+            }
+
+            size_t & n_rank = t.rank == 1 ? c.n_rank1 : t.rank == 2 ? c.n_rank2 : t.rank == 3 ? c.n_rank3 : c.n_rank4;
+            n_rank++;
+
+            SPC_TRC("seq %d depth %zu/%zu: target %d rank %zu of %zu, score %.3f (first %.3f), p %.4f within the top %zu, drafted %d\n",
+                    seq_id, d + 1, n, next, t.rank, k, t.score, t.first, t.p, k, drafted);
+            break;
+        }
+    }
+
+    void print_verified_stats() const override {
+        if (ranks.empty()) {
+            return;
+        }
+
+        SPC_TRC("%s", "per depth, of the rounds that reached it (a chance at that depth, not the cumulative 'acc per pos'):\n");
+        for (size_t d = 0; d < ranks.size(); ++d) {
+            const rank_counts & c = ranks[d];
+            SPC_TRC("depth %zu: reached %zu, accepted %zu (%.3f), else target at rank 1: %zu, 2: %zu, 3: %zu, 4-%d: %zu, not among them: %zu\n",
+                    d + 1, c.n_reached, c.n_accepted, c.n_reached > 0 ? (double) c.n_accepted / c.n_reached : 0.0,
+                    c.n_rank1, c.n_rank2, c.n_rank3, selector_top_k, c.n_rank4, c.n_none);
+        }
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        const bool record = dump.is_open() || common_log_get_verbosity_thold() >= LOG_LEVEL_TRACE;
+
+        for (auto & r : rounds) {
+            r.rows.clear();
+            r.picked.clear();
+        }
 
         batch.clear();
 
@@ -1834,10 +1996,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+                if (record) {
+                    draft_round & r = rounds[seq_id];
+                    r.pos0   = dp.pos0;
+                    r.anchor = dp.id_last;
+                    r.rows.insert(r.rows.end(), row, row + top_k + top_k * top_k);
+                    r.picked.push_back(predecessor);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
+                rounds[seq_id].picked.clear();
                 if (sample) {
                     dp.result_q->clear();
                 }
@@ -3748,6 +3918,14 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
     }
 }
 
+void common_speculative_verified(common_speculative * spec, llama_seq_id seq_id, uint16_t n_draft, const llama_tokens & accepted) {
+    common_speculative_impl * impl = spec->impl_last[seq_id];
+
+    if (impl != nullptr) {
+        impl->verified(seq_id, n_draft, accepted);
+    }
+}
+
 // TODO: support the case of more than one speculative implementations having a state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data) {
     if (spec == nullptr) {
@@ -3816,5 +3994,7 @@ void common_speculative_print_stats(const common_speculative * spec) {
                 impl->n_acc_tokens,
                 str_stats.c_str(),
                 str_perf.c_str());
+
+        impl->print_verified_stats();
     }
 }

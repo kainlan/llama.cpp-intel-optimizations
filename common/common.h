@@ -358,6 +358,8 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    std::string dump_path;      // draft-dflash2: file that gets each round's candidates and the target's verdict
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
