@@ -1161,11 +1161,15 @@ def mutation_matrix(files, cmake):
                  with_cache(cache_raw.replace(arena_read, "if (!ext_alloc_trace_enabled()) {\n        return;\n    }\n    " + arena_read, 1)),
                  cmake))
 
-    # The chokepoint reads an allocator figure, in its body and at a call.
+    # The chokepoint reads an allocator figure, in its body and at a call. Other functions read zone_used too,
+    # so the planted read goes into the chokepoint's own definition.
+    choke_at = cache_raw.index("void unified_cache_zone_refusal(const alloc_request & req,")
+    def in_choke(new_read):
+        return cache_raw[:choke_at] + cache_raw[choke_at:].replace("cache->zone_used(zone)", new_read, 1)
     muts.append(("chokepoint reads zone_largest_free", "H13 M74(c): the chokepoint reads cache->zone_largest_free",
-                 with_cache(cache_raw.replace("cache->zone_used(zone)", "cache->zone_largest_free(zone)", 1)), cmake))
+                 with_cache(in_choke("cache->zone_largest_free(zone)")), cmake))
     muts.append(("chokepoint reads an unnamed figure", "H13 M74(c): the chokepoint reads cache->zone_free_bytes",
-                 with_cache(cache_raw.replace("cache->zone_used(zone)", "cache->zone_free_bytes(zone)", 1)), cmake))
+                 with_cache(in_choke("cache->zone_free_bytes(zone)")), cmake))
     anchor = "    const alloc_constraints & constraints = req.intent.constraints;\n    if (constraints.cascade_step) {"
     muts.append(("chokepoint reads the cache before the trace gate",
                  "H13 M74(c): the chokepoint reads cache->zone_used before the trace gate",
