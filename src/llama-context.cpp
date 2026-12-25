@@ -794,10 +794,47 @@ static bool llama_context_sycl_plan_has_cpu_work(ggml_backend_dev_t dev) {
 #endif
 }
 
+// llama.cpp-c6g7: whether the CPU backend runs the GET_ROWS that reads the token embedding table: the scheduler's own
+// rule, the first device that supports both the table's buffer and the op. The table is this model's, or `ctx_other`'s
+// when this model has none (a DFlash or Eagle3 draft reads its target's) or never reads its own (the Gemma 4
+// assistant gathers its input rows from its target's). The last published plan does not answer
+// this: a load that maps no file leaves a host table out of the final plan, and a draft's plan never names its
+// target's table.
+static bool llama_context_token_table_read_on_cpu(const llama_model & model, const llama_context * ctx_other) {
+    ggml_tensor * table = model.tok_embd;
+    if ((table == nullptr || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) && ctx_other != nullptr) {
+        table = ctx_other->get_model().tok_embd;
+    }
+    if (table == nullptr || table->buffer == nullptr) {
+        return false;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ 2 * ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        throw std::runtime_error("failed to create the ggml context of the token table probe");
+    }
+    ggml_tensor * ids  = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+    ggml_tensor * rows = ggml_get_rows(ctx.get(), table, ids);
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(table->buffer);
+    for (const auto & dev : model.devices) {
+        if (ggml_backend_dev_supports_buft(dev.dev, buft) && ggml_backend_dev_supports_op(dev.dev, rows)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // llama.cpp-38af: the compute-buffer buft for the CPU backend. `buft` is the
 // backend's default. The first device's host buft is used for faster transfer of
 // the intermediate state; when the CPU will actually produce activations a SYCL
-// op consumes -- the backend's plan has CPU work, or this is a partial offload
+// op consumes -- the backend's plan has CPU work, the token embedding table is
+// read on the CPU, or this is a partial offload
 // (n_gpu_layers does not cover every layer and the output) -- it gets the
 // dedicated activation buft instead, so the scheduler copies those activations to
 // the device. With no CPU work the host buft stays: the dedicated identity would
@@ -818,6 +855,7 @@ static bool llama_context_sycl_plan_has_cpu_work(ggml_backend_dev_t dev) {
 // re-publish after the constructor enumerates the backends, so sched_reserve()
 // calls this again right before it builds each scheduler.
 static ggml_backend_buffer_type_t llama_context_cpu_compute_buft(const llama_model &        model,
+                                                                 const llama_context *      ctx_other,
                                                                  ggml_backend_buffer_type_t buft,
                                                                  bool                       log) {
     if (model.devices.empty()) {
@@ -829,7 +867,8 @@ static ggml_backend_buffer_type_t llama_context_cpu_compute_buft(const llama_mod
     }
     const bool plan_cpu_work   = llama_context_sycl_plan_has_cpu_work(dev.dev);
     const bool partial_offload = model.n_gpu_layers() <= model.hparams.n_layer_all;
-    if (plan_cpu_work || partial_offload) {
+    const bool token_table_cpu = llama_context_token_table_read_on_cpu(model, ctx_other);
+    if (plan_cpu_work || partial_offload || token_table_cpu) {
         if (auto * activation_buft = llama_context_sycl_cpu_activation_buft(dev.dev)) {
             buft = activation_buft;
         }
@@ -838,8 +877,8 @@ static ggml_backend_buffer_type_t llama_context_cpu_compute_buft(const llama_mod
     if (!log) {
         return buft;
     }
-    LLAMA_LOG_DEBUG("[SYCL-CPU-ACT] CPU compute buft '%s': plan_cpu_work=%d partial_offload=%d\n",
-                    ggml_backend_buft_name(buft), plan_cpu_work, partial_offload);
+    LLAMA_LOG_DEBUG("[SYCL-CPU-ACT] CPU compute buft '%s': plan_cpu_work=%d partial_offload=%d token_table_cpu=%d\n",
+                    ggml_backend_buft_name(buft), plan_cpu_work, partial_offload, token_table_cpu);
     return buft;
 }
 
@@ -850,14 +889,15 @@ static ggml_backend_buffer_type_t llama_context_cpu_compute_buft(const llama_mod
 // scheduler; the pipeline-parallel retry reuses it. The MEASURE and the ALLOC of one reserve both call it
 // so they plan against the same buft.
 static void llama_context_cpu_compute_buft_reselect(const llama_model &                       model,
+                                                    const llama_context *                     ctx_other,
                                                     const std::vector<ggml_backend_t> &       backend_ptrs,
                                                     std::vector<ggml_backend_buffer_type_t> & backend_buft,
                                                     bool                                      log) {
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         if (!model.devices.empty() &&
             ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i])) == GGML_BACKEND_DEVICE_TYPE_CPU) {
-            backend_buft[i] =
-                llama_context_cpu_compute_buft(model, ggml_backend_get_default_buffer_type(backend_ptrs[i]), log);
+            backend_buft[i] = llama_context_cpu_compute_buft(
+                model, ctx_other, ggml_backend_get_default_buffer_type(backend_ptrs[i]), log);
         }
     }
 }
@@ -1882,7 +1922,7 @@ llama_context::llama_context(
                 // use the host buffer of the first device CPU for faster transfer of the intermediate state
                 // (llama.cpp-38af: or its activation twin when the CPU produces activations; re-selected in
                 // sched_reserve() once the placement plan is final)
-                buft = llama_context_cpu_compute_buft(model, buft, !measure_only);
+                buft = llama_context_cpu_compute_buft(model, cparams.ctx_other, buft, !measure_only);
             }
 #ifdef GGML_USE_SYCL
             else if (backend_type == GGML_BACKEND_DEVICE_TYPE_GPU && llama_context_dev_is_sycl(dev)) {
@@ -4212,7 +4252,7 @@ sched_reserve_result llama_context::sched_reserve_impl(sched_reserve_mode mode, 
     }
 
     // llama.cpp-38af: the CPU compute buft as the plan stands now (see the helper).
-    llama_context_cpu_compute_buft_reselect(model, backend_ptrs, backend_buft, true);
+    llama_context_cpu_compute_buft_reselect(model, state.cparams.ctx_other, backend_ptrs, backend_buft, true);
 
     // The scheduler is created inside the scope, so its allocator reads the context's frozen
     // chunk caps. Only a context that owns the copy opens one.
@@ -4534,7 +4574,7 @@ sched_reserve_result llama_context::sched_measure_impl(sched_reserve_state & sta
     // The scheduler below is created inside the scope, so its allocator reads the frozen caps. A
     // load-time measure holds no copy: its LOAD_MEASURE scope reads the stage's caps, and a measure
     // over no SYCL backend (a CPU-only host) has no scope to open.
-    llama_context_cpu_compute_buft_reselect(model, backend_ptrs, backend_buft, !measure_only);
+    llama_context_cpu_compute_buft_reselect(model, state.cparams.ctx_other, backend_ptrs, backend_buft, !measure_only);
 
     const llama_context_sycl_plan_procs plan_procs = llama_context_sycl_plan_procs_for(backends);
     llama_plan_scope plan_scope = measure_only ? llama_plan_scope(plan_procs, measure_stage) :

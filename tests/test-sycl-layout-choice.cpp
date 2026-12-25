@@ -4080,6 +4080,223 @@ static bool run_dense_weights_before_kv_test() {
     return true;
 }
 
+// llama.cpp-c6g7: a dense model that misses the card by a little keeps every layer on it and gives the gather-only
+// embedding table (token_embd: one GET_ROWS per ubatch, one row per token) to the host. The figures are Glimmer 30B
+// Q8_0 on the B70 at -c 4096: 52 layers of 490.4 MiB, an untied 1362.7 MiB token_embd, an output head of the same
+// size, and a 28207 MiB shared KV+weight zone, which is about 149 MiB short of everything.
+namespace embd_host_case {
+constexpr size_t MiB         = 1024 * 1024;
+constexpr int    n_layers    = 52;
+constexpr size_t layer_bytes = 4904 * MiB / 10;
+constexpr size_t table_bytes = 13627 * MiB / 10;
+constexpr size_t norm_bytes  = 6656 * 4;
+constexpr size_t zone        = 28207 * MiB;
+constexpr size_t kv_width    = 160;
+
+// A tied table is also the output head: the loader carries no output.weight and does not mark the table gather-only.
+static std::vector<ggml_sycl::placement_tensor_info> inventory(bool tied = false) {
+    std::vector<ggml_sycl::placement_tensor_info> inv;
+    ggml_sycl::placement_tensor_info              table("token_embd.weight", table_bytes);
+    table.get_rows_only = !tied;
+    inv.push_back(table);
+    if (!tied) {
+        inv.push_back(ggml_sycl::placement_tensor_info("output.weight", table_bytes));
+    }
+    inv.push_back(ggml_sycl::placement_tensor_info("output_norm.weight", norm_bytes));
+    for (int l = 0; l < n_layers; ++l) {
+        inv.push_back(ggml_sycl::placement_tensor_info("blk." + std::to_string(l) + ".attn_q.weight", layer_bytes));
+    }
+    return inv;
+}
+
+static ggml_sycl::placement_kv_info kv_info(uint32_t n_ctx_context) {
+    ggml_sycl::placement_kv_info kv{};
+    kv.n_layer       = n_layers;
+    kv.n_embd_k_gqa  = kv_width;
+    kv.n_embd_v_gqa  = kv_width;
+    kv.n_ctx         = 512;
+    kv.n_ubatch      = 512;
+    kv.n_ctx_context = n_ctx_context;
+    kv.layer_kind.assign(n_layers, GGML_SYCL_KV_LAYER_FULL);
+    kv.layer_k_width.assign(n_layers, kv_width);
+    kv.layer_v_width.assign(n_layers, kv_width);
+    return kv;
+}
+
+static ggml_sycl::placement_plan plan_for(const std::vector<ggml_sycl::placement_tensor_info> & inv,
+                                          size_t                                                budget,
+                                          uint32_t                                              n_ctx_context = 4096) {
+    return ggml_sycl::compute_placement_plan(inv, budget, 0, kv_info(n_ctx_context), nullptr, 0,
+                                             ggml_sycl::host_ledger_budget());
+}
+
+static bool on_device(const ggml_sycl::placement_plan & plan, const std::string & name) {
+    const ggml_sycl::placement_entry * e = plan.find_dense_entry(name);
+    return e != nullptr && e->on_device && e->target_device == 0;
+}
+
+static bool on_host(const ggml_sycl::placement_plan & plan, const std::string & name) {
+    const ggml_sycl::placement_entry * e = plan.find_dense_entry(name);
+    return e != nullptr && !e->on_device && e->target_device == -1;
+}
+
+static int layers_on_device(const ggml_sycl::placement_plan & plan, int n) {
+    int count = 0;
+    for (int l = 0; l < n; ++l) {
+        count += plan.get_layer_device(l) == 0;
+    }
+    return count;
+}
+
+// Every entry where the other plan has it, and the same device and host totals.
+static bool same_placement(const ggml_sycl::placement_plan & a, const ggml_sycl::placement_plan & b) {
+    if (a.entries.size() != b.entries.size() || a.vram_bytes != b.vram_bytes || a.host_bytes != b.host_bytes ||
+        a.kv_vram_bytes != b.kv_vram_bytes || a.kv_context_reserve_bytes != b.kv_context_reserve_bytes) {
+        return false;
+    }
+    for (size_t i = 0; i < a.entries.size(); ++i) {
+        if (a.entries[i].name != b.entries[i].name || a.entries[i].expert_id != b.entries[i].expert_id ||
+            a.entries[i].on_device != b.entries[i].on_device ||
+            a.entries[i].target_device != b.entries[i].target_device) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool run_gather_only_table_goes_to_host_first_test() {
+    bool ok = true;
+
+    // The measured shape: everything but the table stays, and the KV and the context's room with it.
+    const auto short_by_a_little = plan_for(inventory(), zone);
+    if (!on_host(short_by_a_little, "token_embd.weight") || !on_device(short_by_a_little, "output.weight") ||
+        layers_on_device(short_by_a_little, n_layers) != n_layers || short_by_a_little.kv_host_bytes != 0 ||
+        short_by_a_little.weight_vram_bytes < n_layers * layer_bytes + table_bytes ||
+        short_by_a_little.kv_context_reserve_bytes != n_layers * (4096 - 512) * 2 * kv_width * 2) {
+        printf(
+            "FAIL: a model short of the zone by a little must keep all %d layers and put token_embd on the host: "
+            "%d layers on the device, token_embd %s, kv host %zu, room %zu\n",
+            n_layers, layers_on_device(short_by_a_little, n_layers),
+            on_host(short_by_a_little, "token_embd.weight") ? "host" : "device", short_by_a_little.kv_host_bytes,
+            short_by_a_little.kv_context_reserve_bytes);
+        ok = false;
+    }
+
+    // A model that fits is planned as before: the role changes nothing.
+    std::vector<ggml_sycl::placement_tensor_info> unmarked = inventory();
+    for (auto & t : unmarked) {
+        t.get_rows_only = false;
+    }
+    const size_t roomy = zone + table_bytes;
+    const auto   fits  = plan_for(inventory(), roomy);
+    if (!on_device(fits, "token_embd.weight") || layers_on_device(fits, n_layers) != n_layers ||
+        !same_placement(fits, plan_for(unmarked, roomy))) {
+        printf("FAIL: a model that fits must be planned as before, table on the device\n");
+        ok = false;
+    }
+
+    // A tied table is the output head's operand, so it has no host executor cheaper than a layer: a layer goes.
+    const auto tied = plan_for(inventory(/*tied=*/true), zone - table_bytes);
+    if (!on_device(tied, "token_embd.weight") || layers_on_device(tied, n_layers) != n_layers - 1) {
+        printf("FAIL: a tied table stays on the device and the last layer goes: %d layers, token_embd %s\n",
+               layers_on_device(tied, n_layers), on_host(tied, "token_embd.weight") ? "host" : "device");
+        ok = false;
+    }
+
+    // Still short after the table: the table goes, and only then the last layers.
+    const auto still_short = plan_for(inventory(), 26000 * MiB);
+    if (!on_host(still_short, "token_embd.weight") || !on_device(still_short, "output.weight") ||
+        layers_on_device(still_short, n_layers) != n_layers - 2) {
+        printf("FAIL: with the table gone the layers still short go to the host: %d layers, token_embd %s\n",
+               layers_on_device(still_short, n_layers), on_host(still_short, "token_embd.weight") ? "host" : "device");
+        ok = false;
+    }
+
+    // A context whose KV does not fit beside the weights even without the table: the table goes, every layer stays,
+    // and the room holds what is left (KV never moves a dense layer).
+    const auto big_context = plan_for(inventory(), zone, 65536);
+    if (!on_host(big_context, "token_embd.weight") || layers_on_device(big_context, n_layers) != n_layers ||
+        big_context.kv_host_bytes != 0 ||
+        big_context.kv_context_reserve_bytes >= n_layers * (65536 - 512) * 2 * kv_width * 2 ||
+        big_context.kv_context_reserve_bytes == 0) {
+        printf("FAIL: a large context keeps every layer and gives it the table's room: %d layers, room %zu, table %s\n",
+               layers_on_device(big_context, n_layers), big_context.kv_context_reserve_bytes,
+               on_host(big_context, "token_embd.weight") ? "host" : "device");
+        ok = false;
+    }
+
+    // The room the table leaves stays free for a Q8_0 model: only Q4_0 dense weights get a oneDNN WOQ second copy,
+    // which is why the Q4_0 plan is the control.
+    const auto typed = [](ggml_type type) {
+        std::vector<ggml_sycl::placement_tensor_info> inv = inventory();
+        for (auto & t : inv) {
+            t.type  = type;
+            t.ne[0] = 6656;
+            t.ne[1] = static_cast<int64_t>(t.size / 6656);
+        }
+        return inv;
+    };
+    const auto q8 = plan_for(typed(GGML_TYPE_Q8_0), zone);
+    if (!on_host(q8, "token_embd.weight") || q8.optional_layout_vram_bytes(-1) != 0) {
+        printf("FAIL: a Q8_0 model must leave the table's room free, optional layouts %zu bytes\n",
+               q8.optional_layout_vram_bytes(-1));
+        ok = false;
+    }
+#if GGML_SYCL_DNNL
+    const auto q4 = plan_for(typed(GGML_TYPE_Q4_0), zone);
+    if (!on_host(q4, "token_embd.weight") || q4.optional_layout_vram_bytes(-1) == 0) {
+        printf("FAIL: the Q4_0 control must fill the table's room with WOQ copies\n");
+        ok = false;
+    }
+#endif
+
+    // A MoE model whose dense part fits is planned as before; one whose dense part does not gives up the table first.
+    {
+        ggml_sycl::placement_tensor_info table("token_embd.weight", kv_order_case::dense_bytes);
+        table.get_rows_only = true;
+        ggml_sycl::placement_tensor_info plain("token_embd.weight", kv_order_case::dense_bytes);
+
+        std::vector<ggml_sycl::placement_tensor_info> moe_marked = { table };
+        std::vector<ggml_sycl::placement_tensor_info> moe_plain  = { plain };
+        for (const auto & item : kv_order_case::inventory()) {
+            moe_marked.push_back(ggml_sycl::placement_tensor_info(item.first, item.second));
+            moe_plain.push_back(ggml_sycl::placement_tensor_info(item.first, item.second));
+        }
+        const size_t dense_part =
+            3 * kv_order_case::dense_bytes + 2 * kv_order_case::kv_at_512 + 2 * kv_order_case::kv_extra_layer;
+        const auto moe_plan = [](const std::vector<ggml_sycl::placement_tensor_info> & inv, size_t budget) {
+            return ggml_sycl::compute_placement_plan(inv, budget, 0, kv_order_case::kv_info(4096), nullptr,
+                                                     kv_order_case::n_experts, ggml_sycl::host_ledger_budget());
+        };
+        // The second budget holds three triplets only without the table, so a table placed after the experts would
+        // lose its place to the third.
+        for (const size_t budget : { dense_part + 3 * kv_order_case::triplet_bytes + 1,
+                                     dense_part + 3 * kv_order_case::triplet_bytes + 1 - kv_order_case::dense_bytes }) {
+            const auto marked_fits = moe_plan(moe_marked, budget);
+            if (!on_device(marked_fits, "token_embd.weight") ||
+                !same_placement(marked_fits, moe_plan(moe_plain, budget))) {
+                printf("FAIL: a MoE model whose dense part fits must be planned as before (budget %zu)\n", budget);
+                ok = false;
+            }
+        }
+        const auto marked_short = moe_plan(moe_marked, dense_part - kv_order_case::dense_bytes);
+        if (!on_host(marked_short, "token_embd.weight") || marked_short.get_layer_device(0) != 0 ||
+            marked_short.get_layer_device(1) != 0 || marked_short.get_kv_device(1) != 0 ||
+            marked_short.kv_host_bytes != 0) {
+            printf("FAIL: a MoE model short of its dense part gives up the table first: table %s, layers %d/%d\n",
+                   on_host(marked_short, "token_embd.weight") ? "host" : "device", marked_short.get_layer_device(0),
+                   marked_short.get_layer_device(1));
+            ok = false;
+        }
+    }
+
+    if (ok) {
+        printf("PASS: a gather-only table goes to the host before a layer\n");
+    }
+    return ok;
+}
+}  // namespace embd_host_case
+
 // A KV cache slot lives where the weight layer that executes it lives, and the layer pays for every slot it executes.
 // The synthetic model has Inkling 2 Mini's shape: 24 weight layers, each with one dense attention weight, and 48 FULL
 // KV slots, the core layers 6..17 running three passes (slots 24..35 and 36..47 run layers 6..17 again).
@@ -7262,6 +7479,7 @@ int main() {
         mock_ok = run_moe_spread_swap_headroom_context_host_kv_test() && mock_ok;
         mock_ok = run_moe_spread_stay_mapped_holds_no_headroom_test() && mock_ok;
         mock_ok = run_dense_weights_before_kv_test() && mock_ok;
+        mock_ok = embd_host_case::run_gather_only_table_goes_to_host_first_test() && mock_ok;
         mock_ok = run_kv_slot_lives_with_its_layer_test() && mock_ok;
         mock_ok = run_kv_slot_of_host_layer_test() && mock_ok;
         mock_ok = run_kv_slot_modulo_map_test() && mock_ok;
