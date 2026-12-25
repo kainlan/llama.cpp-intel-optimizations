@@ -1049,7 +1049,7 @@ def gate36(files, bad):
         bad("gate 36: the model-load reservation does not size itself with ggml_sycl_compute_arena_bytes")
     # the cache's own zone sizing is the third reader of the function: a literal here is a second source
     zb = body_text(code(files, UC_C), "ensure_planned_arena_zones", bad, "gate 36")
-    if zb and not re.search(r"\bscratch_zone\s*=\s*ggml_sycl_compute_arena_bytes\s*\(\s*dev_id\s*\)\s*;", zb):
+    if zb and not re.search(r"\bscratch_zone\s*=\s*ggml_sycl_compute_arena_bytes\s*\(\s*dev_id\s*(?:,\s*&scratch_named\s*)?\)\s*;", zb):
         bad("gate 36: ensure_planned_arena_zones does not size the SCRATCH zone with ggml_sycl_compute_arena_bytes(dev_id)")
     lm = body_text(c, "ggml_sycl_plan_scope_load_measure_cap", bad, "gate 36")
     if lm and re.search(r"\b2\s*\*\s*1024|\bmin\s*\(\s*2|GiB", lm):
@@ -1486,7 +1486,7 @@ def mutants(files):
            edit(files, M, "const size_t arena_bytes = ggml_sycl::ggml_sycl_compute_arena_bytes(0);",
                 "const size_t arena_bytes = 512ULL << 20;", "g36m"), "does not size itself with")
     yield ("the zone sizing with a literal scratch size",
-           edit(files, UC_C, "size_t scratch_zone = ggml_sycl_compute_arena_bytes(dev_id);",
+           edit(files, UC_C, "size_t       scratch_zone       = ggml_sycl_compute_arena_bytes(dev_id, &scratch_named);",
                 "size_t scratch_zone = 512ULL << 20;", "g36o"),
            "ensure_planned_arena_zones does not size the SCRATCH zone")
     yield ("a second default in the sizing function's neighbour",

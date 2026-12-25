@@ -11748,7 +11748,7 @@ static void ggml_sycl_model_loading_effects(bool loading, bool outer) {
         // --- Compute Arena: reserve VRAM for compute scratch BEFORE weight preload ---
         // This guarantees FP16 attention scratch has VRAM even after weights fill budget.
         // Reserved unconditionally (arena is needed regardless of weight placement).
-        // Sized by ggml_sycl_compute_arena_bytes (512 MB, or GGML_SYCL_COMPUTE_ARENA_MB=N,
+        // Sized by ggml_sycl_compute_arena_bytes (128 MB, or GGML_SYCL_COMPUTE_ARENA_MB=N,
         // 0 to disable): the same function the chunk cap's probe set reads.
         const size_t arena_bytes = ggml_sycl::ggml_sycl_compute_arena_bytes(0);
         if (arena_bytes > 0) {
@@ -22219,7 +22219,7 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // (llama.cpp-k1ev, filed for that still-unexplained consumer). The
     // SCRATCH-zone-capacity check was itself falsified by a later sweep on
     // this merged tree (o3a0 + oyfl + rqak, f594574bf): p6144/p7168 both
-    // exceed the 512 MiB SCRATCH zone yet ran clean guard-off on BOTH
+    // exceed the then 512 MiB SCRATCH zone yet ran clean guard-off on BOTH
     // cards, and the B70 additionally ran p8192 clean -- all three would
     // have been wrongly refused by the zone-capacity predicate, which keys
     // off a resource (the SCRATCH zone) unrelated to what actually runs out
@@ -61936,42 +61936,10 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
                 return ptr;
             }
 
-            auto try_host_fallback = [&]() -> void * {
-                ggml_sycl::alloc_request req{};
-                req.queue                               = qptr;
-                req.device                              = device;
-                req.size                                = rounded_size;
-                req.intent.role                         = ggml_sycl::alloc_role::EXPERT_STAGING;
-                req.intent.category                     = ggml_sycl::runtime_category::STAGING;
-                req.intent.cohort_id                    = "sycl-pool-scratch-fallback";
-                req.intent.constraints.must_host_pinned = true;
-                req.intent.constraints.must_device      = false;
-                req.intent.constraints.use_pinned_pool  = true;
-
-                ggml_sycl::allocation_result allocation = ggml_sycl::unified_allocate_owner(req);
-                if (!allocation) return nullptr;
-                const size_t fallback_size = allocation.owner.metadata().size;
-                ggml_sycl::mem_handle owner =
-                    ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
-                const auto resolved = owner.resolve();
-                if (!resolved.ptr || resolved.on_device || ggml_sycl_ptr_is_invalid_sentinel(resolved.ptr)) {
-                    return nullptr;
-                }
-
-                {
-                    std::lock_guard<std::mutex> lock(arena_handles_mutex);
-                    arena_handles[resolved.ptr] = std::move(owner);
-                }
-                *actual_size = fallback_size;
-                return resolved.ptr;
-            };
-
-            ptr = try_host_fallback();
-            if (ptr) {
-                pp_scratch_profile_note_pool_alloc(rounded_size, true);
-                return ptr;
-            }
-            GGML_LOG_WARN("[POOL-LEG] arena exhausted (requested %zu bytes)\n", rounded_size);
+            // No host-pinned fallback: a GPU op does not read host memory. The caller refuses by name
+            // (ggml_sycl_pool_alloc).
+            GGML_LOG_WARN("[POOL-LEG] no device memory for %zu bytes, in the SCRATCH zone or outside the arena\n",
+                          rounded_size);
             return nullptr;
         }
 
@@ -62078,11 +62046,8 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
                 }
             }
         }
-        // Arena full or not reserved — fall back to unified cache.
-        // When VRAM is available, this returns device memory.  When VRAM is
-        // full (weights + KV consumed most of it), the cache automatically
-        // falls back to host-pinned memory (sycl::malloc_host) which the GPU
-        // can still access via PCIe zero-copy — slower but correct.
+        // Arena full or not reserved — ask the unified cache for device memory.
+        // There is no host-pinned fallback: a GPU op does not read host memory.
         {
             ggml_sycl::alloc_request req{};
             req.queue                = qptr;
@@ -62091,6 +62056,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
             req.intent.role          = ggml_sycl::alloc_role::COMPUTE;
             req.intent.category      = ggml_sycl::runtime_category::COMPUTE;
             req.intent.cohort_id     = "sycl-device-pool-legacy";
+            req.intent.constraints.must_device = true;
             req.suppress_failure_log = true;
 
             ggml_sycl::allocation_result allocation = ggml_sycl::unified_allocate_owner(req);
@@ -62099,7 +62065,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
                 ggml_sycl::mem_handle owner =
                     ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS);
                 const auto resolved = owner.resolve();
-                if (resolved.ptr && !ggml_sycl_ptr_is_invalid_sentinel(resolved.ptr)) {
+                if (resolved.ptr && resolved.on_device && !ggml_sycl_ptr_is_invalid_sentinel(resolved.ptr)) {
                     ptr                 = resolved.ptr;
                     *actual_size        = allocation_size;
                     active_handles[ptr] = { allocation_size, std::move(owner) };
@@ -62108,7 +62074,7 @@ struct ggml_sycl_pool_leg : public ggml_sycl_pool {
         }
 
         if (!ptr) {
-            GGML_LOG_WARN("%s: can't allocate %lu bytes (neither VRAM nor host-pinned)\n", __func__, rounded_size);
+            GGML_LOG_WARN("%s: no device memory for %lu bytes\n", __func__, rounded_size);
             return nullptr;
         }
         pool_size += *actual_size;
@@ -77510,8 +77476,8 @@ static bool ggml_sycl_copy_ids_to_host(ggml_backend_sycl_context & ctx,
             }
         } else {
             const size_t                  total_ids = ids_host.size();
-            ggml_sycl_pool_alloc<int32_t> packed_ids(ctx.pool(), total_ids);
-            int32_t *                     packed_ids_d = packed_ids.get();
+            ggml_sycl_pool_alloc<int32_t> packed_ids(ctx.pool());
+            int32_t *                     packed_ids_d = packed_ids.try_alloc(total_ids);
             if (!packed_ids_d) {
                 return false;
             }

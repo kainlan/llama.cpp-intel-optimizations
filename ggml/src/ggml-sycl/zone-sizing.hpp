@@ -400,6 +400,9 @@ bool zone_moe_mmvq_scratch_bytes(const std::vector<zone_moe_mmvq_operand> & ops,
 // the arena costs anything: the dispatch refuses the buffer late and by name, a refusal that never aborts and that
 // for a type with no fallback is a failed compute. The route an op of another type falls to then makes its own
 // allocations.
+// `moe_headroom_bytes` is planned on top of a non-zero bound, for the consumers no plan sizes: they allocate from the
+// zone while the expert ops hold their buffers. It is room and not the bound, so a limit that holds the bound but not
+// the headroom drops headroom without a clamp.
 // SIZE_MAX for either limit is no limit, for a caller with no budget or no reserve to answer to. `clamp` names the
 // limit that held the zone below the bound. A zone that live allocations keep below the bound misses the same way, so
 // it is kept rather than refused. Pure.
@@ -415,6 +418,12 @@ struct zone_scratch_plan {
     zone_scratch_clamp clamp    = zone_scratch_clamp::NONE;
 };
 
+// What the SCRATCH zone holds for the consumers no plan sizes: the arena's default, and the room a plan keeps beside
+// the MoE batched MMVQ bound. Measured on 4cb7a52fce (2026-12-25, llama.cpp-ni7y): the zone's high-water was 0.01 MB or
+// less, with no zone miss, on Muse Glimmer 30B Q8_0 with and without its DFlash drafter (B70), Mistral 7B Q4_0 and the
+// GPT-OSS 20B count gate (B50). The 512 MB reserved before was memory the weights could not use.
+constexpr size_t k_zone_scratch_unplanned_bytes = 128ull * 1024ull * 1024ull;
+
 // What the SCRATCH zone must hold: the larger of the arena's default and the non-FA attention estimate. Pure.
 size_t zone_scratch_required_bytes(size_t default_bytes, size_t nonfa_bytes);
 
@@ -422,7 +431,8 @@ zone_scratch_plan zone_scratch_zone_plan(size_t default_bytes,
                                          size_t nonfa_bytes,
                                          size_t moe_mmvq_bytes,
                                          size_t budget_cap_bytes,
-                                         size_t room_bytes);
+                                         size_t room_bytes,
+                                         size_t moe_headroom_bytes = 0);
 
 // The SCRATCH bytes a rebuild that something live blocks asks of a zone of `capacity_bytes`: `plan.wanted` when the
 // zone holds it (nothing to keep) or when it holds less than `plan.required` (it is short of what it must hold), and

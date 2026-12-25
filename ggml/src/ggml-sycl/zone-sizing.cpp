@@ -695,13 +695,19 @@ zone_scratch_plan zone_scratch_zone_plan(size_t default_bytes,
                                          size_t nonfa_bytes,
                                          size_t moe_mmvq_bytes,
                                          size_t budget_cap_bytes,
-                                         size_t room_bytes) {
+                                         size_t room_bytes,
+                                         size_t moe_headroom_bytes) {
     zone_scratch_plan plan;
     plan.required         = zone_scratch_required_bytes(default_bytes, nonfa_bytes);
     // The room is on top of what the zone must hold; SIZE_MAX, no limit, saturates.
     const size_t room_cap = room_bytes > SIZE_MAX - plan.required ? SIZE_MAX : plan.required + room_bytes;
     const size_t limit    = std::min(budget_cap_bytes, room_cap);
-    plan.wanted           = std::max(plan.required, std::min(moe_mmvq_bytes, limit));
+    // The bound with its headroom, saturating; a plan with no bound has no headroom to add.
+    size_t       moe_room = 0;
+    if (moe_mmvq_bytes > 0) {
+        moe_room = moe_mmvq_bytes > SIZE_MAX - moe_headroom_bytes ? SIZE_MAX : moe_mmvq_bytes + moe_headroom_bytes;
+    }
+    plan.wanted = std::max(plan.required, std::min(moe_room, limit));
     if (moe_mmvq_bytes > plan.required && moe_mmvq_bytes > limit) {
         plan.clamp = room_cap <= budget_cap_bytes ? zone_scratch_clamp::ROOM : zone_scratch_clamp::BUDGET;
     }

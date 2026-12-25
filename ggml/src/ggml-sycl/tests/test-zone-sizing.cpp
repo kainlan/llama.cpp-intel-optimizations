@@ -5958,6 +5958,53 @@ int main() {
               "a zone that cannot hold the plan was held to it");
     }
 
+    // ---- Case 58: the default SCRATCH floor, and the room it leaves beside the MoE bound (llama.cpp-ni7y) ----------
+    // A plan with no consumer holds the floor alone. A non-FA or MoE plan holds at least its consumer's bytes, and a
+    // MoE plan holds the floor on top of its bound, so consumers without a plan keep their room beside it.
+    {
+        constexpr size_t MiB = 1024ull * 1024ull;
+        using ggml_sycl::k_zone_scratch_unplanned_bytes;
+        using ggml_sycl::zone_scratch_clamp;
+        using ggml_sycl::zone_scratch_plan;
+        using ggml_sycl::zone_scratch_zone_plan;
+
+        constexpr size_t floor = k_zone_scratch_unplanned_bytes;
+        CHECK(floor == 128 * MiB, "the floor for consumers without a plan is not 128 MiB");
+
+        zone_scratch_plan plan = zone_scratch_zone_plan(floor, 0, 0, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(plan.required == floor && plan.wanted == floor, "a plan with no consumer does not hold the floor alone");
+        plan = zone_scratch_zone_plan(16 * MiB, 0, 0, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(plan.wanted == 16 * MiB, "a plan with no bound got the room that goes beside a bound");
+
+        // A MoE plan: the bound of a 72-op model at 512 rows, and one smaller than the floor.
+        for (const size_t bound : { 231 * MiB, 6 * MiB, 700 * MiB }) {
+            plan = zone_scratch_zone_plan(floor, 0, bound, SIZE_MAX, SIZE_MAX, floor);
+            CHECK(plan.wanted == bound + floor, "a MoE plan does not hold the floor on top of its bound");
+            CHECK(plan.required == floor, "the MoE bound became bytes a rebuild must get");
+            CHECK(plan.clamp == zone_scratch_clamp::NONE, "a MoE plan within its limits clamped");
+        }
+
+        // A non-FA plan holds the larger of the floor and its estimate, as before.
+        plan = zone_scratch_zone_plan(floor, 384 * MiB, 0, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(plan.required == 384 * MiB && plan.wanted == 384 * MiB, "a non-FA plan is short of its estimate");
+        plan = zone_scratch_zone_plan(floor, 48 * MiB, 0, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(plan.required == floor && plan.wanted == floor, "a small non-FA estimate moved the floor");
+
+        // A limit between the bound and the bound plus the floor keeps the bound whole and drops room, with no clamp.
+        plan = zone_scratch_zone_plan(floor, 0, 700 * MiB, 800 * MiB, SIZE_MAX, floor);
+        CHECK(plan.wanted == 800 * MiB && plan.clamp == zone_scratch_clamp::NONE,
+              "a limit that holds the bound named a clamp");
+        plan = zone_scratch_zone_plan(floor, 0, 900 * MiB, 800 * MiB, SIZE_MAX, floor);
+        CHECK(plan.wanted == 800 * MiB && plan.clamp == zone_scratch_clamp::BUDGET, "a short bound named no clamp");
+        // The sum saturates.
+        plan = zone_scratch_zone_plan(floor, 0, SIZE_MAX - 1, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(plan.wanted == SIZE_MAX, "the bound plus the floor wrapped");
+
+        // No headroom (GGML_SYCL_COMPUTE_ARENA_MB names the zone): the plan is the larger of the two, as before.
+        plan = zone_scratch_zone_plan(1024 * MiB, 0, 231 * MiB, SIZE_MAX, SIZE_MAX, 0);
+        CHECK(plan.wanted == 1024 * MiB, "a named zone size grew by the MoE bound");
+    }
+
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");
     return 0;
 }

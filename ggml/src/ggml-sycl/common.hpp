@@ -3958,16 +3958,25 @@ template <typename T> struct ggml_sycl_pool_alloc {
         GGML_ASSERT(pool != nullptr);
         if (ptr) {
             pool->free(ptr, actual_size);
+            ptr = nullptr;
         }
+        return alloc(size);
+    }
+
+    // size is in number of elements. Null when the pool has no device memory for it: only for a caller that has another
+    // route then.
+    T * try_alloc(size_t size) {
+        GGML_ASSERT(pool != nullptr);
+        GGML_ASSERT(ptr == nullptr);
         ptr = (T *) pool->alloc(size * sizeof(T), &this->actual_size);
         return ptr;
     }
 
-    // size is in number of elements
+    // As try_alloc(), but refuses by name where it returns null: graph_compute catches the refusal and fails the compute.
     T * alloc(size_t size) {
-        GGML_ASSERT(pool != nullptr);
-        GGML_ASSERT(ptr == nullptr);
-        ptr = (T *) pool->alloc(size * sizeof(T), &this->actual_size);
+        if (try_alloc(size) == nullptr && size != 0) {
+            throw ggml_sycl_fallback_error("op temp pool: no device memory in the SCRATCH zone or outside the arena");
+        }
         return ptr;
     }
 

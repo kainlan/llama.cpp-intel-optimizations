@@ -11,6 +11,10 @@ plans the zone stores that figure on every exit that leaves a zone holding it, a
 ggml_sycl_check_graph_scratch_headroom reads it back. The pure rules (zone_use_note_alloc, zone_use_note_miss,
 zone_use_text, zone_scratch_planned_next, zone_scratch_graph_start) are checked by test-zone-sizing Cases 45 and 57.
 
+The SCRATCH zone's default is k_zone_scratch_unplanned_bytes, and the op temp pool serves a GPU op from that zone or
+from device memory outside the arena; past both, ggml_sycl_pool_alloc refuses by name. It never gives host-pinned
+memory. The sizing rule is test-zone-sizing Case 58.
+
 Host-only text assertions, no SYCL device. llama_test_pytest hands this file to pytest.main(), so the checks live
 inside test_*() functions. Checks read COMMENT-STRIPPED, whitespace-normalised text. Each check has a mutation witness
 that applies the regression it guards and must make the check fail.
@@ -23,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SYCL = ROOT / "ggml/src/ggml-sycl"
 GS = (SYCL / "ggml-sycl.cpp").read_text()
 UC = (SYCL / "unified-cache.cpp").read_text()
+COMMON = (SYCL / "common.hpp").read_text()
 
 _LEXEME_RE = re.compile(
     r'"(?:\\.|[^"\\\n])*"'  # string literal (kept)
@@ -278,6 +283,100 @@ def test_witness_graph_start_demands_a_constant():
 def test_witness_a_leaked_zone_passes():
     assert not chk_start(mutate_in(GS, CHECK_SIG, "scratch_capacity, scratch_available)) {",
                                    "scratch_capacity, scratch_capacity)) {"))
+
+
+# ---- the default SCRATCH floor, and the room beside the MoE bound ----
+
+ARENA_BYTES_SIG = "size_t ggml_sycl_compute_arena_bytes(int device, bool * named)"
+DEFAULT_MB = "size_t mb = k_zone_scratch_unplanned_bytes / (1024 * 1024);"
+NAMED = "*named = env != nullptr;"
+ASKED = "size_t scratch_zone = ggml_sycl_compute_arena_bytes(dev_id, &scratch_named);"
+HEADROOM = "scratch_named ? 0 : k_zone_scratch_unplanned_bytes);"
+
+
+def chk_floor(uc: str) -> bool:
+    """The default comes from the one constant, and a size the variable names gets no room added."""
+    c = code(uc)
+    sizing = fn_body(c, ARENA_BYTES_SIG)
+    return (DEFAULT_MB in sizing and NAMED in sizing
+            and ordered(fn_body(c, ENSURE_SIG), ASKED, "zone_scratch_zone_plan(", HEADROOM))
+
+
+def test_the_default_floor_is_the_one_constant():
+    assert chk_floor(UC), (
+        "ggml_sycl_compute_arena_bytes must default to k_zone_scratch_unplanned_bytes and say whether "
+        "GGML_SYCL_COMPUTE_ARENA_MB named the size, and the ensure must add no room to a named one")
+
+
+def test_witness_the_default_is_a_literal():
+    assert not chk_floor(mutate_in(UC, ARENA_BYTES_SIG, DEFAULT_MB, "size_t mb = 512;"))
+
+
+def test_witness_a_named_size_gets_room_added():
+    assert not chk_floor(mutate_in(UC, ENSURE_SIG, HEADROOM, "k_zone_scratch_unplanned_bytes);"))
+
+
+# ---- the op temp pool gives a GPU op device memory or refuses ----
+
+LEG_ALLOC_SIG = "void * alloc(size_t size, size_t * actual_size) override"
+LEGACY_COHORT = 'req.intent.cohort_id = "sycl-device-pool-legacy";'
+LEGACY_DEVICE = "req.intent.constraints.must_device = true;"
+LEGACY_RESOLVED = "if (resolved.ptr && resolved.on_device && !ggml_sycl_ptr_is_invalid_sentinel(resolved.ptr)) { ptr ="
+POOL_ALLOC_SIG = "template <typename T> struct ggml_sycl_pool_alloc"
+REFUSE = "if (try_alloc(size) == nullptr && size != 0) {"
+THROW = "throw ggml_sycl_fallback_error("
+
+
+def pool_leg_alloc(gs: str) -> str:
+    return fn_body(fn_body(code(gs), POOL_SIG), LEG_ALLOC_SIG)
+
+
+def chk_pool_device_only(gs: str) -> bool:
+    body = pool_leg_alloc(gs)
+    legacy = body[body.find(LEGACY_COHORT) :] if LEGACY_COHORT in body else ""
+    return (bool(body) and "must_host_pinned" not in body and "EXPERT_STAGING" not in body
+            and ordered(legacy, LEGACY_DEVICE, "unified_allocate_owner(req)", LEGACY_RESOLVED))
+
+
+def test_the_pool_gives_no_host_memory():
+    assert chk_pool_device_only(GS), (
+        "ggml_sycl_pool_leg::alloc must take the SCRATCH zone or device memory outside the arena and nothing else: "
+        "no host-pinned fallback, and the legacy request is must_device")
+
+
+def test_witness_a_host_fallback_returns():
+    assert not chk_pool_device_only(
+        mutate_in(GS, POOL_SIG, LEGACY_DEVICE, "req.intent.constraints.must_host_pinned = true; " + LEGACY_DEVICE))
+
+
+def test_witness_the_legacy_request_may_go_to_host():
+    assert not chk_pool_device_only(mutate_in(GS, POOL_SIG, LEGACY_COHORT + " " + LEGACY_DEVICE, LEGACY_COHORT))
+
+
+def chk_pool_refuses(common: str) -> bool:
+    """alloc() refuses by name, so no caller of the wrapper dereferences a null pointer or aborts on one."""
+    body = fn_body(code(common), POOL_ALLOC_SIG)
+    alloc = fn_body(body, "T * alloc(size_t size)")
+    realloc = fn_body(body, "T * realloc(size_t size)")
+    return ordered(alloc, REFUSE, THROW) and "alloc(size)" in realloc
+
+
+def test_the_pool_wrapper_refuses_by_name():
+    assert chk_pool_refuses(COMMON), "ggml_sycl_pool_alloc::alloc must throw ggml_sycl_fallback_error on a null pool"
+
+
+def test_witness_the_wrapper_returns_null():
+    assert not chk_pool_refuses(mutate_in(COMMON, POOL_ALLOC_SIG, THROW, "(void) ("))
+
+
+def chk_packed_ids_keeps_its_route(gs: str) -> bool:
+    """The one caller with another route on a refusal asks without a throw."""
+    return ordered(code(gs), "ggml_sycl_pool_alloc<int32_t> packed_ids(ctx.pool());",
+                   "int32_t * packed_ids_d = packed_ids.try_alloc(total_ids);", "if (!packed_ids_d) { return false; }")
+
+
+def test_packed_ids_keeps_its_route():
+    assert chk_packed_ids_keeps_its_route(GS)
 
 
 if __name__ == "__main__":

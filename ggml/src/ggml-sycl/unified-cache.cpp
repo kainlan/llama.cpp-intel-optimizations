@@ -4961,7 +4961,7 @@ size_t unified_cache_nonfa_attn_scratch_demand_bytes(uint32_t n_head, uint32_t n
     }
 
     // Floor deliberately smaller than the oneDNN sibling's 64 MiB: this
-    // consumer shares the SCRATCH zone's own pre-existing 512 MiB default
+    // consumer shares the SCRATCH zone's own default (k_zone_scratch_unplanned_bytes)
     // (ensure_planned_arena_zones()), not a small dedicated zone, so a tiny
     // floor here does not risk starving the allocation at small shapes --
     // it only needs to catch the case where the formula itself underflows to
@@ -4983,7 +4983,7 @@ size_t unified_cache_nonfa_attn_scratch_demand_bytes(uint32_t n_head, uint32_t n
 // on top of the demand formula above before comparing against LIVE device
 // free memory. This REPLACES the guard's earlier predicate (refuse when
 // demand exceeds the SCRATCH zone's own capacity), which was measured to
-// over-refuse: p6144/p7168 both exceed the 512 MiB SCRATCH zone yet ran
+// over-refuse: p6144/p7168 both exceed the then 512 MiB SCRATCH zone yet ran
 // clean guard-off on both cards, and the B70 additionally ran p8192 clean --
 // all three would have been wrongly refused by the zone-capacity check.
 //
@@ -8650,7 +8650,8 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     // (ggml_sycl_compute_arena_bytes), so the three agree on that default. This ensure alone raises the zone above it,
     // by the non-FA attention estimate and the MoE batched MMVQ bound below: with GGML_SYCL_COMPUTE_ARENA_MB=0 the
     // reservation and the probe count no SCRATCH, while this zone still holds the non-FA floor and a MoE model's bound.
-    size_t scratch_zone  = ggml_sycl_compute_arena_bytes(dev_id);
+    bool         scratch_named      = false;  // GGML_SYCL_COMPUTE_ARENA_MB names the zone's size
+    size_t       scratch_zone       = ggml_sycl_compute_arena_bytes(dev_id, &scratch_named);
     size_t scratch_nonfa = 0;
     // A quarter of the available budget: the most of it a SCRATCH raise for a consumer with a fallback may claim, so
     // that it cannot starve the WEIGHT zone. The non-FA raise and the MoE bound are both held to this one figure.
@@ -8684,7 +8685,7 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
         // An all-zero recorded shape with no override active USUALLY means
         // populate_host_zone_sizing() has not run for this device yet --
         // there is nothing real to size from, and the formula's own 16 MiB
-        // floor (kNonfaAttnScratchFloorBytes) can never exceed the 512 MiB
+        // floor (kNonfaAttnScratchFloorBytes) can never exceed the
         // default scratch_zone anyway, so skip the whole block rather than
         // compute and (not) act on a result that was never going to raise
         // anything. That reasoning only holds while scratch_zone is at
@@ -8918,13 +8919,16 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
         scratch_accepted = zone_arena_scratch_accepts(scratch_shape, scratch_other_tail, scratch_required);
     }
     const size_t            moe_mmvq_bound = unified_cache_get_planned_moe_mmvq_scratch_bytes(dev_id);
+    // Beside the MoE bound, room for the consumers no plan sizes; a named size gets nothing added.
     const zone_scratch_plan scratch_plan =
-        zone_scratch_zone_plan(scratch_zone, scratch_nonfa, moe_mmvq_bound, scratch_budget_cap, scratch_room);
+        zone_scratch_zone_plan(scratch_zone, scratch_nonfa, moe_mmvq_bound, scratch_budget_cap, scratch_room,
+                               scratch_named ? 0 : k_zone_scratch_unplanned_bytes);
     if (scratch_plan.wanted > scratch_plan.required) {
         GGML_LOG_INFO(
-            "[UNIFIED-CACHE] SCRATCH zone planned at %.1f MB for the MoE batched MMVQ scratch bound (the zone "
-            "must hold %.1f MB without it)\n",
-            scratch_plan.wanted / (1024.0 * 1024.0), scratch_plan.required / (1024.0 * 1024.0));
+            "[UNIFIED-CACHE] SCRATCH zone planned at %.1f MB for the MoE batched MMVQ scratch bound of %.1f MB "
+            "and the room beside it (the zone must hold %.1f MB without the bound)\n",
+            scratch_plan.wanted / (1024.0 * 1024.0), moe_mmvq_bound / (1024.0 * 1024.0),
+            scratch_plan.required / (1024.0 * 1024.0));
     }
     if (scratch_plan.clamp != zone_scratch_clamp::NONE) {
         scratch_zone_clamp_warn(dev_id, scratch_plan, moe_mmvq_bound, scratch_budget_cap, scratch_room,
@@ -22125,16 +22129,19 @@ ggml_sycl_arena_backing_type ggml_sycl_arena_backing(int device) {
     return cache->arena_backing();
 }
 
-size_t ggml_sycl_compute_arena_bytes(int device) {
+size_t ggml_sycl_compute_arena_bytes(int device, bool * named) {
     (void) device;
     // Read on every call, not latched: the model-load reservation and the chunk
     // cap's probe set both come through here, and a test moves the variable
     // between loads.  GGML_SYCL_COMPUTE_ARENA_MB=0 turns the reservation off, and
     // then the probe's scratch is 0 as well.
-    size_t       mb  = 512;
+    size_t       mb  = k_zone_scratch_unplanned_bytes / (1024 * 1024);
     const char * env = std::getenv("GGML_SYCL_COMPUTE_ARENA_MB");
     if (env != nullptr) {
         mb = static_cast<size_t>(std::max(0, std::atoi(env)));
+    }
+    if (named != nullptr) {
+        *named = env != nullptr;
     }
     return mb * 1024ULL * 1024ULL;
 }

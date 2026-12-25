@@ -11382,11 +11382,12 @@ bool ggml_sycl_device_has_zones(int device);
 
 // The device's compute-arena size: the one source for what the model load
 // reserves in the SCRATCH zone and for what the load-time probe (stage (a))
-// sizes the compute chunks against.  512 MB, or GGML_SYCL_COMPUTE_ARENA_MB
-// (0 turns the reservation off).  A second reader of that variable is a second
-// source for one fact; gate 36 pins that there is none.  moua's accessor of this
+// sizes the compute chunks against.  k_zone_scratch_unplanned_bytes (128 MB), or GGML_SYCL_COMPUTE_ARENA_MB
+// (0 turns the reservation off).  `named`, when given, says whether the variable
+// named the size.  A second reader of that variable is a second source for one
+// fact; gate 36 pins that there is none.  moua's accessor of this
 // name replaces this definition.
-size_t ggml_sycl_compute_arena_bytes(int device);
+size_t ggml_sycl_compute_arena_bytes(int device, bool * named = nullptr);
 
 // (ExpertPlacementTable removed — the cache IS the placement.
 //  Use is_expert_resident() / get_expert_device_ptr() for residency,
