@@ -69,6 +69,9 @@ WALK_SIG = "static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl
 ADAPTER_SIG = "std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory("
 PREPARE_SIG = "static woq_q8_0_plan woq_q8_0_prepare(ggml_backend_sycl_context & ctx,"
 PICK_SIG = "auto pick_kernel_for_layout = [&](layout_mode layout) -> std::optional<ggml_sycl_mul_mat_kernel> {"
+ROWS_SIG = "static bool ggml_sycl_q8_0_woq_takes_rows(ggml_backend_sycl_context * ctx,"
+SELECT_SIG = "std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel("
+FUSION_SIG = "static bool ggml_sycl_can_fuse_rmsnorm_mulmat(const ggml_tensor * rms_norm,"
 GET_OPTIMAL_SIG = "static layout_mode get_optimal(ggml_type qtype, tensor_usage usage, int device_id = -1) {"
 
 
@@ -718,6 +721,57 @@ def test_a_declined_woq_shape_is_remembered():
             "if (!cached) { cache.note_creation_failed(key, eng);",
         ),
         "woq_q8_0_prepare",
+    )
+
+
+def test_few_rows_ask_one_rule_before_mmvq():
+    # llama.cpp-jn7l: MMVQ reads every weight once per row of the product, so a product of 2 to 8 rows the WoQ int8 arm
+    # serves leaves it. The router's walk, pick_kernel_for_layout and the RMSNorm fusion ask one function, which asks
+    # the rule in zone-sizing.hpp and, last, the walk's own served question. Unserved products keep MMVQ: the f16
+    # dequant behind ONEDNN_SOA is not a path for them.
+    assert ws_count(backend, ROWS_SIG) == 1, "ggml_sycl_q8_0_woq_takes_rows must be defined exactly once"
+    body = function_body(backend, ROWS_SIG)
+    assert_statements(
+        body,
+        (
+            "facts.rows = src1->ne[1];",
+            "facts.q8_0_weight = src0->type == GGML_TYPE_Q8_0;",
+            "facts.contiguous_weight = ggml_is_contiguous(src0);",
+            "facts.whole_weight = !src0->buffer || "
+            "(!ggml_backend_buffer_is_sycl_split(src0->buffer) && !ggml_backend_buffer_is_sycl_tp(src0->buffer));",
+            "facts.f32_activations = src1->type == GGML_TYPE_F32;",
+            "facts.default_precision = dst && dst->op_params[0] == GGML_PREC_UNDEFINED;",
+            "facts.dense_mul_mat = dst && dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;",
+            "return ggml_sycl::zone_q8_0_woq_takes_rows(facts, [&] { "
+            "return ctx != nullptr && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device); });",
+        ),
+        "the few-rows question",
+    )
+    assert backend.count("ggml_sycl::zone_q8_0_woq_takes_rows(") == 1, "one place asks the rule"
+    assert_statements(
+        function_body(backend, SELECT_SIG),
+        (
+            "if (use_mmvq_adj && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && "
+            "ggml_sycl_q8_0_woq_takes_rows(ctx, src0, src1, dst, device)) { use_mmvq_adj = false; }",
+        ),
+        "the router's priority walk",
+    )
+    assert_statements(
+        function_body(backend, PICK_SIG),
+        (
+            "} else if (batch <= MMVQ_MAX_BATCH_SIZE && "
+            "!ggml_sycl_q8_0_woq_takes_rows(&ctx_, src0, src1, dst, ctx_.device)) { "
+            "layout_kernel = ggml_sycl_mul_mat_kernel::MMVQ_SOA;",
+        ),
+        "pick_kernel_for_layout's SOA case",
+    )
+    assert_statements(
+        function_body(backend, FUSION_SIG),
+        (
+            "if (ggml_sycl_q8_0_woq_takes_rows(ctx, mulmat->src[0], mulmat->src[1], mulmat, device)) { "
+            "return false; }",
+        ),
+        "the RMSNorm->MUL_MAT fusion",
     )
 
 

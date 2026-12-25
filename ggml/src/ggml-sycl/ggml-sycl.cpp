@@ -82101,6 +82101,73 @@ const char * ggml_sycl_q8_0_woq_decline(const char * name, const int64_t * ne, b
     return ggml_sycl::zone_q8_0_woq_decline(facts);
 }
 
+#if GGML_SYCL_DEQUANT_F16_ARM
+// Whether the oneDNN WoQ int8 arm of ggml_sycl_op_mul_mat_sycl serves this Q8_0 node on device `d`, asked the way the
+// arm asks: the loaded layout, the shared rule, a oneDNN primitive for exactly this shape and its scratchpad. The
+// primitive is the cached one the dispatch then takes, so the ask builds it once per shape and submits no work. The
+// scratchpad is the context's own, which the dispatch asks for next; one of 0 bytes, as every matmul measured on
+// Battlemage has, allocates nothing.
+static bool ggml_sycl_q8_0_woq_serves_node(ggml_backend_sycl_context & ctx, const ggml_tensor * node, int d) {
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+    if (src0->view_src && ggml_nbytes(src0) != ggml_nbytes(src0->view_src)) {
+        return false;  // the arm owns no SOA plane for part of a weight (ggml_sycl_own_soa_plane)
+    }
+    if (ggml_sycl_q8_0_dense_planned_layout(ggml_sycl_resolve(src0, ctx.device)) != GGML_LAYOUT_SOA ||
+        ggml_sycl_q8_0_woq_decline(src0->name, src0->ne, true) != nullptr) {
+        return false;
+    }
+    const int64_t ldc = d == ctx.device ? node->ne[0] : src0->ne[1];
+    try {
+        const queue_ptr                      q    = ctx.stream(d, 0);
+        const DnnlGemmWrapper::woq_q8_0_plan plan = DnnlGemmWrapper::woq_q8_0_prepare(
+            ctx, static_cast<int>(src1->ne[1]), static_cast<int>(src0->ne[1]), static_cast<int>(src1->ne[0]), q, ldc);
+        // Not asked through ggml_sycl_scratchpad_declined: its test seam counts the dispatch's calls.
+        return plan.ready &&
+               (plan.prim.scratchpad_size == 0 ||
+                ctx.get_scratchpad_mem(plan.prim.scratchpad_md, ctx.engine_dnnl(q), q).get(true) != nullptr);
+    } catch (const ggml_sycl_fallback_error &) {
+        throw;  // ends the graph at graph_compute's handler, as it would at the dispatch
+    } catch (const std::exception & e) {
+        GGML_LOG_WARN("[SYCL] device %d: oneDNN WoQ-Q8 prepare for %s threw, taken as not served: %s\n", d, src0->name,
+                      e.what());
+        return false;
+    }
+}
+#endif
+
+// llama.cpp-jn7l: whether this product of few rows asks for the WoQ int8 arm in place of the MMVQ kernels, which read
+// every weight once per row of the product. The router's priority walk, pick_kernel_for_layout and the RMSNorm+MUL_MAT
+// fusion all ask it, and the rule is zone_q8_0_woq_takes_rows. A product the arm does not serve keeps MMVQ: the f16
+// dequant behind ONEDNN_SOA is no path for few rows. A null ctx (a caller that only asks which kernels exist) reads
+// false.
+static bool ggml_sycl_q8_0_woq_takes_rows(ggml_backend_sycl_context * ctx,
+                                          const ggml_tensor *         src0,
+                                          const ggml_tensor *         src1,
+                                          const ggml_tensor *         dst,
+                                          int                         device) {
+#if GGML_SYCL_DEQUANT_F16_ARM
+    ggml_sycl::zone_q8_0_woq_rows_facts facts;
+    facts.rows              = src1->ne[1];
+    facts.q8_0_weight       = src0->type == GGML_TYPE_Q8_0;
+    facts.contiguous_weight = ggml_is_contiguous(src0);
+    facts.whole_weight      = !src0->buffer || (!ggml_backend_buffer_is_sycl_split(src0->buffer) &&
+                                           !ggml_backend_buffer_is_sycl_tp(src0->buffer));
+    facts.f32_activations   = src1->type == GGML_TYPE_F32;
+    facts.default_precision = dst && dst->op_params[0] == GGML_PREC_UNDEFINED;
+    facts.dense_mul_mat     = dst && dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;
+    return ggml_sycl::zone_q8_0_woq_takes_rows(
+        facts, [&] { return ctx != nullptr && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device); });
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(src0);
+    GGML_UNUSED(src1);
+    GGML_UNUSED(dst);
+    GGML_UNUSED(device);
+    return false;
+#endif
+}
+
 static layout_mode ggml_sycl_mul_mat_kernel_layout(ggml_sycl_mul_mat_kernel kernel) {
     const auto * caps = ggml_sycl_mul_mat_kernel_get_caps(kernel);
     if (!caps) {
@@ -82268,6 +82335,7 @@ const std::optional<ggml_sycl_mul_mat_kernel> & ggml_sycl_force_kernel_env() {
 
 // Unified kernel selection function - consolidates logic from layout selection and dispatch
 std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel(
+    ggml_backend_sycl_context *             ctx,
     const ggml_tensor *                     src0,
     const ggml_tensor *                     src1,
     int                                     device,
@@ -82340,6 +82408,12 @@ std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel(
         use_mmvq_adj = false;
     }
     if (force_dmmv_env && use_dmmv) {
+        use_mmvq_adj = false;
+    }
+    // A Q8_0 product of few rows that the WoQ int8 arm serves skips the MMVQ entries and walks on to ONEDNN_SOA. An
+    // override still gets the MMVQ kernel it names (use_mmvq).
+    if (use_mmvq_adj && src1->ne[1] <= MMVQ_MAX_BATCH_SIZE &&
+        ggml_sycl_q8_0_woq_takes_rows(ctx, src0, src1, dst, device)) {
         use_mmvq_adj = false;
     }
     const bool output_weight      = src0->name && std::strstr(src0->name, "output.weight") != nullptr;
@@ -82792,7 +82866,7 @@ static bool ggml_sycl_select_mul_mat_layout(ggml_backend_sycl_context & ctx,
     }
 
     // Use unified kernel selection - consolidates all eligibility logic
-    auto preferred = ggml_sycl_select_preferred_kernel(src0, src1, ctx.device, std::nullopt, dst);
+    auto preferred = ggml_sycl_select_preferred_kernel(&ctx, src0, src1, ctx.device, std::nullopt, dst);
     if (!preferred.has_value()) {
         return false;
     }
@@ -82938,7 +83012,7 @@ MatmulDecision UnifiedMatmulOrchestrator::select(const ggml_tensor *            
 
     std::optional<ggml_sycl_mul_mat_kernel> kernel_override =
         forced_kernel.has_value() ? forced_kernel : ggml_sycl_force_kernel_env();
-    auto preferred = ggml_sycl_select_preferred_kernel(src0, src1, ctx_.device, kernel_override, dst);
+    auto preferred = ggml_sycl_select_preferred_kernel(&ctx_, src0, src1, ctx_.device, kernel_override, dst);
 
     auto set_decision = [&](ggml_sycl_mul_mat_kernel kernel) {
         decision.valid = true;
@@ -83012,7 +83086,8 @@ MatmulDecision UnifiedMatmulOrchestrator::select(const ggml_tensor *            
             case GGML_LAYOUT_SOA:
                 if (batch == 1) {
                     layout_kernel = ggml_sycl_mul_mat_kernel::DMMV_SOA;
-                } else if (batch <= MMVQ_MAX_BATCH_SIZE) {
+                } else if (batch <= MMVQ_MAX_BATCH_SIZE &&
+                           !ggml_sycl_q8_0_woq_takes_rows(&ctx_, src0, src1, dst, ctx_.device)) {
                     layout_kernel = ggml_sycl_mul_mat_kernel::MMVQ_SOA;
 #if GGML_SYCL_DNNL
                 } else if ((src0->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(src0) && src1->type == GGML_TYPE_F32 &&
@@ -83072,7 +83147,7 @@ MatmulDecision UnifiedMatmulOrchestrator::select(const ggml_tensor *            
 
     if (has_override) {
         if (auto layout_kernel = pick_kernel_for_layout(override_layout)) {
-            auto forced = ggml_sycl_select_preferred_kernel(src0, src1, ctx_.device, layout_kernel.value(), dst);
+            auto forced = ggml_sycl_select_preferred_kernel(&ctx_, src0, src1, ctx_.device, layout_kernel.value(), dst);
             if (forced.has_value()) {
                 set_decision(forced.value());
                 return decision;
@@ -83085,7 +83160,7 @@ MatmulDecision UnifiedMatmulOrchestrator::select(const ggml_tensor *            
 
     if (layout_mismatch) {
         if (auto layout_kernel = pick_kernel_for_layout(chosen_layout)) {
-            auto forced = ggml_sycl_select_preferred_kernel(src0, src1, ctx_.device, layout_kernel.value(), dst);
+            auto forced = ggml_sycl_select_preferred_kernel(&ctx_, src0, src1, ctx_.device, layout_kernel.value(), dst);
             if (forced.has_value()) {
                 set_decision(forced.value());
                 return decision;
@@ -111003,9 +111078,10 @@ static bool ggml_sycl_fusion_operand_view_offset_safe(const ggml_tensor * operan
 // Check if RMS_NORM + MUL + MUL_MAT can be fused
 static bool ggml_sycl_can_fuse_rmsnorm_mulmat(const ggml_tensor * rms_norm,
 
-                                              const ggml_tensor * mul,
-                                              const ggml_tensor * mulmat,
-                                              int                 device) {
+                                              const ggml_tensor *         mul,
+                                              const ggml_tensor *         mulmat,
+                                              int                         device,
+                                              ggml_backend_sycl_context * ctx) {
     // Skip fusion for small batch sizes (token generation) where overhead hurts performance
     const int64_t nrows = rms_norm->src[0]->ne[1];
     if (nrows < 8) {
@@ -111050,6 +111126,10 @@ static bool ggml_sycl_can_fuse_rmsnorm_mulmat(const ggml_tensor * rms_norm,
     // Gamma dimensions must match
     const ggml_tensor * gamma = get_mul_weight(mul, rms_norm);
     if (gamma->ne[0] != ncols) {
+        return false;
+    }
+    // llama.cpp-jn7l: a product the WoQ int8 arm takes does not fuse onto mmq_generic.
+    if (ggml_sycl_q8_0_woq_takes_rows(ctx, mulmat->src[0], mulmat->src[1], mulmat, device)) {
         return false;
     }
     // llama.cpp-1etg: decline whenever the UNFUSED MUL_MAT for (W, x) would
@@ -121719,7 +121799,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     ggml_tensor * mul_node    = cgraph->nodes[i + 1];
                     ggml_tensor * mulmat_node = cgraph->nodes[i + 2];
 
-                    if (ggml_sycl_can_fuse_rmsnorm_mulmat(node, mul_node, mulmat_node, sycl_ctx->device)) {
+                    if (ggml_sycl_can_fuse_rmsnorm_mulmat(node, mul_node, mulmat_node, sycl_ctx->device, sycl_ctx)) {
                         // Get original input, gamma, and GEMM weights
                         ggml_tensor * x = node->src[0];                        // Pre-RMSNorm input
 
@@ -128132,41 +128212,6 @@ static bool ggml_sycl_mmq_src1_ensure_for_graph(ggml_backend_sycl_context & ctx,
 // the native tiled kernel computes the op), the f16 arm has none. So a route demand the RUNTIME zone cannot hold
 // caps the buffer at max(plan, f16 demand) and the route declines, loudly; the graph is refused only for an f16
 // demand (zone_walk_ensure_dense_buffer).
-#    if GGML_SYCL_DEQUANT_F16_ARM
-// Whether the oneDNN WoQ int8 arm of ggml_sycl_op_mul_mat_sycl serves this Q8_0 node on device `d`, asked the way the
-// arm asks: the loaded layout, the shared rule, a oneDNN primitive for exactly this shape and its scratchpad. The
-// primitive is the cached one the dispatch then takes, so the ask builds it once per shape and submits no work. The
-// scratchpad is the context's own, which the dispatch asks for next; one of 0 bytes, as every matmul measured on
-// Battlemage has, allocates nothing.
-static bool ggml_sycl_q8_0_woq_serves_node(ggml_backend_sycl_context & ctx, const ggml_tensor * node, int d) {
-    const ggml_tensor * src0 = node->src[0];
-    const ggml_tensor * src1 = node->src[1];
-    if (src0->view_src && ggml_nbytes(src0) != ggml_nbytes(src0->view_src)) {
-        return false;  // the arm owns no SOA plane for part of a weight (ggml_sycl_own_soa_plane)
-    }
-    if (ggml_sycl_q8_0_dense_planned_layout(ggml_sycl_resolve(src0, ctx.device)) != GGML_LAYOUT_SOA ||
-        ggml_sycl_q8_0_woq_decline(src0->name, src0->ne, true) != nullptr) {
-        return false;
-    }
-    const int64_t ldc = d == ctx.device ? node->ne[0] : src0->ne[1];
-    try {
-        const queue_ptr                      q    = ctx.stream(d, 0);
-        const DnnlGemmWrapper::woq_q8_0_plan plan = DnnlGemmWrapper::woq_q8_0_prepare(
-            ctx, static_cast<int>(src1->ne[1]), static_cast<int>(src0->ne[1]), static_cast<int>(src1->ne[0]), q, ldc);
-        // Not asked through ggml_sycl_scratchpad_declined: its test seam counts the dispatch's calls.
-        return plan.ready &&
-               (plan.prim.scratchpad_size == 0 ||
-                ctx.get_scratchpad_mem(plan.prim.scratchpad_md, ctx.engine_dnnl(q), q).get(true) != nullptr);
-    } catch (const ggml_sycl_fallback_error &) {
-        throw;  // ends the graph at graph_compute's handler, as it would at the dispatch
-    } catch (const std::exception & e) {
-        GGML_LOG_WARN("[DEQUANT-F16] device %d: oneDNN WoQ-Q8 prepare for %s threw, counting its f16 copy: %s\n", d,
-                      src0->name, e.what());
-        return false;
-    }
-}
-#    endif
-
 static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph) {
 #    if GGML_SYCL_DNNL
     struct device_demand_t {
