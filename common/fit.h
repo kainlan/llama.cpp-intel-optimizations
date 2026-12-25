@@ -109,6 +109,16 @@ uint32_t common_model_n_ctx_train(const std::vector<std::string> & paths_model,
                                   const llama_model_params *       mparams,
                                   ggml_log_level                   log_level);
 
+// The bytes that a model's weights and the memory of a context of cparams take, without making the context, so that a
+// draft that reads its target, which cannot have a context of its own, is measured too: one figure for each device of
+// the model, named in devs, then one for the host. Compute buffers are not counted. Logs nothing below debug; throws on
+// failure, naming the first error.
+std::vector<size_t> common_measure_model_memory(const std::vector<std::string> &  paths_model,
+                                                const llama_model_params *        mparams,
+                                                const llama_context_params *      cparams,
+                                                std::vector<ggml_backend_dev_t> & devs,
+                                                ggml_log_level                    log_level);
+
 // Load a model + context with no_alloc and return the per-device memory breakdown.
 common_device_memory_data_vec common_get_device_memory_data(
      const std::vector<std::string> & paths_model,

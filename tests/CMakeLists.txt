@@ -4726,6 +4726,13 @@ llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK 
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
+# A draft that reads its target has no context before the target is loaded, so the draft announcement measures its
+# memory without one (llama.cpp-wr5u). The test writes its own 16-wide DFlash GGUFs: no model file, no GPU.
+llama_build_and_test(test-llama-draft-memory.cpp LABEL "model host tensor-placement")
+if (GGML_SYCL)
+    set_tests_properties(test-llama-draft-memory PROPERTIES
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}")
+endif()
 
 if (APPLE)
     llama_build(test-rset-release.cpp)

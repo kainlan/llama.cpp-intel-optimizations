@@ -859,6 +859,175 @@ void test_draft_room(mock_arena & m) {
     unified_cache_clear_draft_announcement();
 }
 
+// The tables that leave the card when a draft is `short_mb` more than the free room, of a target with these gathered-only
+// tables (in MB of the failing pair's zone) and `rest_mb` of other weights: their names, in the order of `tables`.
+std::string tables_moved(const mock_arena &                                  m,
+                         const std::vector<std::pair<std::string, size_t>> & tables,
+                         size_t                                              rest_mb,
+                         size_t                                              short_mb) {
+    std::vector<placement_tensor_info> inventory;
+    for (const auto & [name, mb] : tables) {
+        placement_tensor_info table(name, m.scaled(mb));
+        table.get_rows_only = true;
+        inventory.push_back(table);
+    }
+    for (int layer = 0; layer < 8; ++layer) {
+        inventory.emplace_back("blk." + std::to_string(layer) + ".ffn_up.weight",
+                               m.scaled(rest_mb) / 8 / GRAIN * GRAIN);
+    }
+    const auto plan = [&]() {
+        return compute_placement_plan(inventory, MOCK_BUDGET, DEVICE, placement_kv_info{}, nullptr, 0, SIZE_MAX);
+    };
+    const placement_plan alone = plan();
+    CHECK(entries_on_host(alone) == 0, "control: without a draft every weight is on the card");
+    unified_cache_announce_draft_model(DEVICE, m.room() - alone.vram_bytes + m.scaled(short_mb));
+    const placement_plan kept = plan();
+    unified_cache_clear_draft_announcement();
+    std::string moved;
+    for (const auto & [name, mb] : tables) {
+        if (!entry_of(kept, name.c_str())->on_device) {
+            moved += name + " ";
+        }
+    }
+    CHECK(entries_on_host(kept) == (size_t) std::count(moved.begin(), moved.end(), ' '), "no other weight moves");
+    return moved;
+}
+
+// The smallest single table that covers the shortfall moves; if none does, the largest, and then again.
+void test_draft_room_picks_tables(mock_arena & m) {
+    m.cache->begin_model_load(0);
+    const std::vector<std::pair<std::string, size_t>> two = {
+        { "token_embd.weight",           500  },
+        { "per_layer_token_embd.weight", 2000 }
+    };
+    CHECK(tables_moved(m, two, ZONE_MB - 3000, 1500) == "per_layer_token_embd.weight ", "one table covers: it alone");
+    const std::vector<std::pair<std::string, size_t>> three = {
+        { "token_embd.weight",           300  },
+        { "per_layer_token_embd.weight", 1000 },
+        { "position_embd.weight",        500  }
+    };
+    CHECK(tables_moved(m, three, ZONE_MB - 2300, 200) == "token_embd.weight ", "the smallest that covers");
+    CHECK(tables_moved(m, three, ZONE_MB - 2300, 1200) == "token_embd.weight per_layer_token_embd.weight ",
+          "none covers: the largest, then the smallest that covers the rest");
+}
+
+// A host that cannot take the table keeps it on the card: the plan is made again without the draft's room. The host
+// plan rounds to whole pinned chunks (2 GiB without a cache), so a weight too big for the card fills one chunk to half
+// a table short of full, and the moved table needs a second one.
+void test_draft_room_on_a_full_host(mock_arena & m) {
+    m.cache->begin_model_load(0);
+    const size_t draft = m.scaled(DRAFT_WANT_MB);
+    for (const bool multi : { false, true }) {
+        const auto plan = [&](size_t big, size_t host_budget) {
+            std::vector<placement_tensor_info> inventory = target_inventory(m, REST_ROOMY_MB);
+            inventory.emplace_back("blk.8.ffn_up.weight", big);
+            if (!multi) {
+                return compute_placement_plan(inventory, MOCK_BUDGET, DEVICE, placement_kv_info{}, nullptr, 0,
+                                              host_budget);
+            }
+            const std::vector<device_budget> two = {
+                { DEVICE,     MOCK_BUDGET, MOCK_BUDGET, 1.0, true  },
+                { DEVICE + 1, 0,           MOCK_BUDGET, 1.0, false },
+            };
+            return compute_multi_device_plan(two, inventory, 9, multi_gpu_mode::HYBRID, placement_kv_info{}, nullptr, 0,
+                                             host_budget);
+        };
+        unified_cache_clear_draft_announcement();
+        // the zones grow with the big weight faster than its bytes (the scratch zone holds it too): measured, not assumed
+        const size_t         mib   = 1ULL << 20;
+        const placement_plan first = plan(128 * mib, SIZE_MAX);
+        const placement_plan more  = plan(160 * mib, SIZE_MAX);
+        const size_t         chunk = first.host_zone_terms.chunk;
+        const size_t         table = entry_of(first, "token_embd.weight")->dst_size;
+        const size_t         slope = (more.host_zone_terms.zones() - first.host_zone_terms.zones()) / (32 * mib);
+        CHECK(table_on_device(first) && entries_on_host(first) == 1, "control: only the big weight is on the host");
+        CHECK(first.host_zone_terms.zones() < chunk && slope > 0, "control: the first host plan is below one chunk");
+        const size_t big =
+            (128 * mib + (chunk - first.host_zone_terms.zones() - table / 2) / std::max<size_t>(slope, 1)) / GRAIN *
+            GRAIN;
+
+        const placement_plan open = plan(big, SIZE_MAX);
+        unified_cache_announce_draft_model(DEVICE, draft);
+        const placement_plan moved = plan(big, SIZE_MAX);
+        CHECK(table_on_device(open) && !table_on_device(moved), "control: the draft moves the table");
+        CHECK(moved.host_planned_bytes > open.host_planned_bytes, "control: the table costs the host plan a chunk");
+        const size_t tight = open.host_planned_bytes + (moved.host_planned_bytes - open.host_planned_bytes) / 2;
+
+        const placement_plan back = plan(big, tight);
+        CHECK(table_on_device(back) && residencies(back) == residencies(open), "the table stays on the card");
+        CHECK(back.draft_kept_bytes.empty() && back.host_planned_bytes <= tight, "and the plan fits its host budget");
+
+        const placement_plan fits = plan(big, moved.host_planned_bytes);
+        CHECK(!table_on_device(fits) && fits.draft_kept_for(DEVICE) == draft, "a host that can take it does");
+        unified_cache_clear_draft_announcement();
+    }
+}
+
+// No table moves that would take host_bytes past the host budget. A locked mapping is charged to host_bytes and lives in
+// no pinned zone, so no other figure of the plan sees it. The last sixteen weights are ones no card holds: the host has
+// them already, and the budget leaves beside them the small table's bytes, or one byte less. They are many so that the
+// pinned figure, whose staging and scratch follow the largest one, stays below them.
+void test_draft_room_host_budget(mock_arena & m) {
+    m.cache->begin_model_load(0);
+    placement_kv_info locked;
+    locked.load_maps_files  = true;
+    locked.load_locks_files = true;
+    std::vector<placement_tensor_info> inventory;
+    for (const char * name : { "token_embd.weight", "per_layer_token_embd.weight" }) {
+        placement_tensor_info table(name, m.scaled(inventory.empty() ? 500 : 2000));
+        table.get_rows_only = true;
+        inventory.push_back(table);
+    }
+    for (int layer = 0; layer < 8; ++layer) {
+        inventory.emplace_back("blk." + std::to_string(layer) + ".ffn_up.weight",
+                               m.scaled(ZONE_MB - 3000) / 8 / GRAIN * GRAIN);
+    }
+    for (int layer = 8; layer < 24; ++layer) {
+        inventory.emplace_back("blk." + std::to_string(layer) + ".ffn_up.weight", size_t(1) << 30);
+    }
+    const auto on_card = [](const placement_plan & plan, const char * name) {
+        const placement_entry * e = entry_of(plan, name);
+        return e != nullptr && e->on_device;
+    };
+    for (const bool multi : { false, true }) {
+        const auto plan = [&](size_t host_budget) {
+            if (!multi) {
+                return compute_placement_plan(inventory, MOCK_BUDGET, DEVICE, locked, nullptr, 0, host_budget);
+            }
+            const std::vector<device_budget> two = {
+                { DEVICE,     MOCK_BUDGET, MOCK_BUDGET, 1.0, true  },
+                { DEVICE + 1, 0,           MOCK_BUDGET, 1.0, false },
+            };
+            return compute_multi_device_plan(two, inventory, 24, multi_gpu_mode::HYBRID, locked, nullptr, 0,
+                                             host_budget);
+        };
+        unified_cache_clear_draft_announcement();
+        const placement_plan alone = plan(SIZE_MAX);
+        CHECK(entries_on_host(alone) == 16 && on_card(alone, "token_embd.weight") &&
+                  on_card(alone, "per_layer_token_embd.weight"),
+              "control: only the sixteen are on the host");
+        const size_t small = entry_of(alone, "token_embd.weight")->dst_size;
+
+        unified_cache_announce_draft_model(DEVICE, m.room() - alone.vram_bytes + m.scaled(1500));
+        const placement_plan open = plan(SIZE_MAX);
+        CHECK(on_card(open, "token_embd.weight") && !on_card(open, "per_layer_token_embd.weight"),
+              "control: the large table covers the shortfall");
+        CHECK(open.host_planned_bytes == alone.host_planned_bytes && open.host_planned_bytes <= alone.host_bytes,
+              "control: no pinned figure sees a locked table");
+
+        const placement_plan some = plan(alone.host_bytes + small);
+        CHECK(!on_card(some, "token_embd.weight") && on_card(some, "per_layer_token_embd.weight"),
+              "the table the host can take moves, the other stays");
+        CHECK(some.host_bytes <= alone.host_bytes + small, "the host is within its budget");
+
+        const placement_plan none = plan(alone.host_bytes + small - 1);
+        CHECK(residencies(none) == residencies(alone) && none.host_bytes == alone.host_bytes,
+              "no table moves past the host budget");
+        CHECK(none.draft_kept_for(DEVICE) > 0, "the draft still has what was free");
+        unified_cache_clear_draft_announcement();
+    }
+}
+
 int run_arena_cases() {
     set_mock_environment();
     mock_arena m;
@@ -876,6 +1045,9 @@ int run_arena_cases() {
     CHECK(m.zone <= MOCK_BUDGET, "the budget covers the zone");
 
     test_draft_room(m);
+    test_draft_room_picks_tables(m);
+    test_draft_room_on_a_full_host(m);
+    test_draft_room_host_budget(m);
     test_room_with_one_model(m);
     test_room_beside_a_live_model(m);
     test_room_returns_when_the_other_is_freed(m);

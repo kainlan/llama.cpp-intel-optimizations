@@ -64,6 +64,7 @@
 #include <map>
 #include <new>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include <system_error>
@@ -30684,12 +30685,12 @@ size_t unified_cache_kv_arena_capacity(int device_id) {
 
 namespace {
 
-// The announced draft model (unified_cache_announce_draft_model), and the line each device's plans last logged about
-// it, so the plans of one load that keep the same room say it once.
+// The announced draft model (unified_cache_announce_draft_model), and the lines each device's plans logged about it,
+// so the plans of one load that keep the same room say it once.
 struct draft_announcement {
-    std::mutex                 mutex;
-    std::map<int, size_t>      bytes;
-    std::map<int, std::string> logged;
+    std::mutex                           mutex;
+    std::map<int, size_t>                bytes;
+    std::map<int, std::set<std::string>> logged;
 };
 
 draft_announcement & the_draft_announcement() {
@@ -30723,9 +30724,7 @@ size_t unified_cache_draft_model_bytes(int device_id) {
 static void log_draft_room_once(int device_id, const std::string & line) {
     draft_announcement &        announcement = the_draft_announcement();
     std::lock_guard<std::mutex> lock(announcement.mutex);
-    std::string &               last = announcement.logged[device_id];
-    if (last != line) {
-        last = line;
+    if (announcement.logged[device_id].insert(line).second) {
         GGML_LOG_WARN("%s\n", line.c_str());
     }
 }
@@ -40205,12 +40204,14 @@ static void placement_plan_size_host_side(placement_plan &                      
     placement_mark_device_entries_file_mapped(plan);
     populate_host_zone_sizing(plan, tensor_inventory, n_experts, kv_info, envelope);
     record_host_ledger_plan(plan, kv_info, host_budget, coverage_pin);
+    const size_t kv_host     = plan.kv_context_host_bytes;
+    const bool   over_budget = host_ledger_sat_add(plan.host_planned_bytes, kv_host) > plan.host_budget;
+    // read before the pin is withdrawn below: a planner that moved tables for a draft model gives the room up for it
+    plan.host_side_short     = over_budget || !plan.lazy_refusal.empty();
     if (!host_experts_pinned) {
         placement_plan_warn_context_host_kv_shortfall(plan, kv_info);
         return;
     }
-    const size_t kv_host     = plan.kv_context_host_bytes;
-    const bool   over_budget = host_ledger_sat_add(plan.host_planned_bytes, kv_host) > plan.host_budget;
     if (!over_budget && plan.lazy_refusal.empty()) {
         GGML_LOG_INFO(
             "[PLACEMENT] routed host experts pinned for the window ring: %.1f MB, host plan %.1f MB plus %.1f MB of "
@@ -40402,32 +40403,74 @@ static size_t add_dense_woq_alternates(placement_plan & plan, size_t remaining, 
     return charged_bytes;
 }
 
+// llama.cpp-wr5u: a host that cannot take the tables moved for a draft keeps them on the card, and the draft does
+// without the room: whether `plan`, whose host side is sized, is to be planned again with none. This is for what the
+// rule below cannot see when it moves a table: the pinned pool's whole chunks and the lazy tables' room.
+static bool placement_plan_draft_room_refused_by_host(const placement_plan & plan) {
+    if (!plan.draft_moved_tables || !plan.host_side_short) {
+        return false;
+    }
+    for (const auto & [device_id, kept] : plan.draft_kept_bytes) {
+        log_draft_room_once(device_id,
+                            "[PLACEMENT] device " + std::to_string(device_id) +
+                                ": no room kept for the draft model after all: with tables on the host for it the plan "
+                                "does not fit the host, so it is planned again with every table where it was");
+    }
+    return true;
+}
+
 // llama.cpp-wr5u: the one rule for the room a draft model gets. The target's plan stays the plan it makes without a
-// draft, except that weights only gathered from (get_rows_only) move to the host, the last one first, until the shared
-// zone has the announced room free on `device_id`. Nothing else moves: a draft that costs the target a layer, a layer's
-// KV or an expert is worse than none, so what the tables cannot free the draft does without. A table on the host costs a
-// few rows copied a token. `remaining` comes in as what every weight and KV slot of the plan left on the device, and
-// goes out without the draft's room, so nothing planned after uses it. `per_device_vram` is the device's total in a
-// multi-device plan.
+// draft, except that weights only gathered from (get_rows_only) move to the host until the shared zone has the announced
+// room free on `device_id`: the smallest one that covers what is short, else the largest, and again, and none that would
+// take host_bytes past `host_budget`. Nothing else moves: a draft that costs the target a layer, a layer's KV or an
+// expert is worse than none, so what the tables cannot free the draft does without. A table on the host costs a few rows
+// copied a token. `remaining` comes in as what every weight and KV slot of the plan left on the device, and goes out
+// without the draft's room, so nothing planned after uses it. `per_device_vram` is the device's total in a multi-device
+// plan.
 static void placement_plan_keep_draft_room(placement_plan & plan,
                                            int              device_id,
+                                           size_t           host_budget,
                                            size_t &         remaining,
                                            size_t *         per_device_vram = nullptr) {
-    const size_t wanted = unified_cache_draft_model_bytes(device_id);
+    const size_t wanted = plan.no_draft_room ? 0 : unified_cache_draft_model_bytes(device_id);
     if (wanted == 0) {
         return;
     }
     const double mb = 1024.0 * 1024.0;
     std::string  moved;
     char         text[256];
-    for (size_t i = plan.entries.size(); i-- > 0 && remaining < wanted;) {
-        const placement_entry & seen = std::as_const(plan.entries)[i];
-        if (!seen.get_rows_only || !seen.on_device || seen.target_device != device_id) {
-            continue;
+    bool         host_full = false;  // a table was passed over for the host budget
+    while (remaining < wanted) {
+        const size_t shortfall = wanted - remaining;
+        size_t       pick      = SIZE_MAX;
+        size_t       charge    = 0;
+        for (size_t i = 0; i < plan.entries.size(); ++i) {
+            const placement_entry & seen = std::as_const(plan.entries)[i];
+            if (!seen.get_rows_only || !seen.on_device || seen.target_device != device_id) {
+                continue;
+            }
+            // A table that would take host_bytes past the budget stays: beside another live model such a plan is
+            // refused, and a locked mapping counts in host_bytes and in no pinned zone, so no later figure shows it.
+            const size_t host_before = plan.host_bytes;
+            plan.charge_host_weight(seen.host_backing, seen.dst_size);
+            const size_t host_after = plan.host_bytes;
+            plan.uncharge_host_weight(seen.host_backing, seen.dst_size);
+            if (host_after > host_before && host_after > host_budget) {
+                host_full = true;
+                continue;
+            }
+            const size_t bytes =
+                seen.vram_charge_size != 0 ? seen.vram_charge_size : placement_vram_charge_bytes(seen.dst_size);
+            // one that covers beats any that does not; among those that cover the smallest, else the largest
+            if (pick == SIZE_MAX || (charge < shortfall ? bytes > charge : bytes >= shortfall && bytes < charge)) {
+                pick   = i;
+                charge = bytes;
+            }
         }
-        placement_entry & entry = plan.entries[i];
-        const size_t      charge =
-            entry.vram_charge_size != 0 ? entry.vram_charge_size : placement_vram_charge_bytes(entry.dst_size);
+        if (pick == SIZE_MAX) {
+            break;
+        }
+        placement_entry & entry = plan.entries[pick];
         entry.on_device     = false;
         entry.target_device = -1;
         plan.charge_host_weight(entry.host_backing, entry.dst_size);
@@ -40440,6 +40483,7 @@ static void placement_plan_keep_draft_room(placement_plan & plan,
         std::snprintf(text, sizeof(text), "%s%s (%.1f MB)", moved.empty() ? "" : ", ", entry.name.c_str(),
                       entry.dst_size / mb);
         moved += text;
+        plan.draft_moved_tables = true;
     }
     const size_t kept = std::min(wanted, remaining);
     remaining -= kept;
@@ -40448,7 +40492,11 @@ static void placement_plan_keep_draft_room(placement_plan & plan,
                   "[PLACEMENT] device %d: kept %.1f MB of the shared zone free for the draft model, which needs %.1f "
                   "MB; moved to the host for it: ",
                   device_id, kept / mb, wanted / mb);
-    log_draft_room_once(device_id, text + (moved.empty() ? std::string("nothing") : moved));
+    std::string line = text + (moved.empty() ? std::string("nothing") : moved);
+    if (host_full && kept < wanted) {
+        line += "; the host budget cannot take more";
+    }
+    log_draft_room_once(device_id, line);
 }
 
 placement_plan compute_placement_plan(const std::vector<std::pair<std::string, size_t>> & tensor_inventory,
@@ -41089,8 +41137,10 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
             envelope->n_ctx, envelope->n_ubatch, envelope->n_seq_max,
             placement_envelope_fa_name(envelope->flash_attn_type));
     }
-    placement_plan plan;
+    const planner_published_terms terms_before_plan = planner_published_terms::snapshot(device_id);
+    placement_plan                plan;
     placement_plan_copy_host_backing_fact(plan, kv_info, device_id);
+    plan.no_draft_room                       = kv_info.no_draft_room;
     bool host_experts_pinned                 = false;
     plan.vram_budget                         = vram_budget;
     plan.device_id                           = device_id;
@@ -41701,7 +41751,7 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
     log_explicit_ubatch_decision(plan.explicit_ubatch, device_id);
 
     // llama.cpp-wr5u: the draft model's room, out of what every weight and KV slot left.
-    placement_plan_keep_draft_room(plan, device_id, remaining);
+    placement_plan_keep_draft_room(plan, device_id, host_budget, remaining);
 
     // llama.cpp-21jd: dense WOQ extra copies for this single-device plan
     // (compute_multi_device_plan makes the same per-device call).
@@ -41728,6 +41778,13 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         plan, kv_info, device_id, host_ledger_sat_sub(remaining, plan.moe_mmid_device_pool_bytes));
     placement_plan_size_host_side(plan, tensor_inventory, n_experts, kv_info, envelope, host_budget, coverage_pin,
                                   host_experts_pinned);
+    if (placement_plan_draft_room_refused_by_host(plan)) {
+        terms_before_plan.restore(device_id);
+        placement_kv_info without_room = kv_info;
+        without_room.no_draft_room     = true;
+        return compute_placement_plan(tensor_inventory, vram_budget, device_id, without_room, envelope, n_experts,
+                                      host_budget, coverage_pin);
+    }
     publish_moe_mmid_device_pool_term(plan);
 
     // Build the name->index lookup for O(1) queries
@@ -42694,8 +42751,13 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
 
     const size_t n_devs = device_budgets.size();
 
+    std::vector<planner_published_terms> terms_before_plan;
+    for (const device_budget & budget : device_budgets) {
+        terms_before_plan.push_back(planner_published_terms::snapshot(budget.device_id));
+    }
     placement_plan plan;
     placement_plan_copy_host_backing_fact(plan, kv_info, /*plan_device=*/-1);
+    plan.no_draft_room            = kv_info.no_draft_room;
     plan.device_id                = -1;  // Multi-device
     plan.multi_device             = true;
     plan.vram_bytes               = 0;
@@ -43794,7 +43856,8 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
 
     // llama.cpp-wr5u: each device's room for the draft model, out of what every weight and KV slot left.
     for (size_t d = 0; d < n_devs; d++) {
-        placement_plan_keep_draft_room(plan, device_budgets[d].device_id, remaining[d], &plan.per_device_vram[d]);
+        placement_plan_keep_draft_room(plan, device_budgets[d].device_id, host_budget, remaining[d],
+                                       &plan.per_device_vram[d]);
     }
 
     plan.per_device_non_kv_mmid_vram = plan.per_device_vram;
@@ -43820,6 +43883,15 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
     // The multi-device builder sizes no window ring, so its routed experts are never pinned for one.
     placement_plan_size_host_side(plan, tensor_inventory, n_experts, kv_info, envelope, host_budget, coverage_pin,
                                   /*host_experts_pinned=*/false);
+    if (placement_plan_draft_room_refused_by_host(plan)) {
+        for (size_t d = 0; d < n_devs; ++d) {
+            terms_before_plan[d].restore(device_budgets[d].device_id);
+        }
+        placement_kv_info without_room = kv_info;
+        without_room.no_draft_room     = true;
+        return compute_multi_device_plan(device_budgets, tensor_inventory, n_layers, mode, without_room, envelope,
+                                         n_experts, host_budget, coverage_pin);
+    }
     publish_moe_mmid_device_pool_term(plan);
 
     plan.build_index();

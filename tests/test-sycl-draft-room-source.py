@@ -7,15 +7,18 @@ What the planner does with an announced draft is checked on values by test-sycl-
 pins the wiring that test cannot see:
 
   C1  common/ builds the draft's params in one place (common_draft_model), and the MoE cache fit, --fit and the
-      announcement all use it; the announcement measures with the same measure() as the MoE cache fit;
+      announcement all use it; the announcement measures it without a context (common_measure_model_memory), since a
+      draft that reads its target cannot have one before the target is loaded;
   C2  the target's load is announced to after the last no-alloc measurement (common_fit_apply) and before the model is
       loaded, by an object of the constructor's scope, so it is taken back on every exit path;
-  C3  the announcement is made only for a run with a draft model and not for a model-only load, takes the announcement
-      back in its destructor, cannot be copied, and a failed measurement warns and loads without it;
+  C3  the announcement is made only for a run with a draft model and a target that can be on SYCL, and not for a
+      model-only load; it is taken back in its destructor, also after a throw from the call itself, cannot be copied,
+      and a failed measurement warns and loads without it;
   B1  the backend hands the announcement out by proc address; it replaces any earlier one, on SYCL devices only;
   P1  the single-device planner keeps the room once, after the gather-only tables and the routed experts are placed and
       before the dense WOQ copies; the multi-device planner once per device, before anything that reads what is left;
-  P2  no planner reads the announcement past the one rule, and the rule moves only get_rows_only entries;
+  P2  no planner reads the announcement past the one rule, and the rule moves only get_rows_only entries; the backend
+      reads it only to keep the draft's room out of the live KV capacity until the draft is loaded;
   R1  the refit and the ring decision take the plan's kept room out of the capacity they read;
   S1  the preload does not fill the kept room with a dense WOQ copy;
   E1  the example that loads its draft through common_init_from_params gives that load no draft of its own.
@@ -128,10 +131,12 @@ def check_c1(tree: dict) -> list:
         body = body_of(tree[COMMON], signature)
         if "common_draft_model dft(params, spec_mtp);" not in body:
             problems.append(f"{name} does not build the draft from common_draft_model")
-    for name, signature in (("common_moe_cache_fit", "void common_moe_cache_fit(common_params & params)"),
-                            ("the announcement", "common_draft_announcement::common_draft_announcement(")):
-        if "dft.measure(" not in body_of(tree[COMMON], signature):
-            problems.append(f"{name} measures the draft outside common_draft_model::measure")
+    if "dft.measure(" not in body_of(tree[COMMON], "void common_moe_cache_fit(common_params & params)"):
+        problems.append("common_moe_cache_fit measures the draft outside common_draft_model::measure")
+    ctor = body_of(tree[COMMON], "common_draft_announcement::common_draft_announcement(")
+    if ("common_measure_model_memory(dft.params.model.get_paths(), &dft.mparams, &dft.cparams, devs, log_level);"
+            not in ctor):
+        problems.append("the announcement does not measure the draft without a context")
     return problems
 
 
@@ -155,11 +160,14 @@ def check_c3(tree: dict) -> list:
     problems = []
     common = flat(tree[COMMON])
     ctor = body_of(tree[COMMON], "common_draft_announcement::common_draft_announcement(")
-    if "if (model_only || !params.speculative.has_dft()) { return; }" not in ctor:
-        problems.append("a model-only load or a run without a draft model announces one")
-    if not in_order(ctor, "try {", "dft.measure(", "announce = proc;", "} catch (const std::exception & e) {",
+    if ("if (model_only || !params.speculative.has_dft() || (mparams.n_gpu_layers == 0 && params.devices.empty())) "
+            "{ return; }") not in ctor:
+        problems.append("a model-only load, a run without a draft model or a CPU-only target announces one")
+    if not in_order(ctor, "try {", "common_measure_model_memory(", "announce = proc;",
+                    "proc(devs.data(), bytes.data(), devs.size());", "} catch (const std::exception & e) {",
                     "LOG_WRN("):
-        problems.append("a failed measurement does not warn and load without the announcement")
+        problems.append("a failed measurement does not warn and load without the announcement, or a throw from the "
+                        "announcement call leaves it in place")
     dtor = body_of(tree[COMMON], "~common_draft_announcement()")
     if "if (announce != nullptr) { announce(nullptr, nullptr, 0); }" not in dtor:
         problems.append("the announcement is not taken back when its scope ends")
@@ -185,14 +193,14 @@ def check_b1(tree: dict) -> list:
 def check_p1(tree: dict) -> list:
     problems = []
     single = body_of(tree[CACHE], SINGLE_PLANNER)
-    call = "placement_plan_keep_draft_room(plan, device_id, remaining);"
+    call = "placement_plan_keep_draft_room(plan, device_id, host_budget, remaining);"
     if single.count("placement_plan_keep_draft_room(") != 1 or not in_order(
             single, "for (size_t idx : gather_only_indices)", "planner_recharge_expert_slots(", call,
             "add_dense_woq_alternates(plan, remaining, device_id);"):
         problems.append("the single-device plan does not keep the room between its packing and the WOQ copies")
     multi = body_of(tree[CACHE], MULTI_PLANNER)
     call = ("for (size_t d = 0; d < n_devs; d++) { placement_plan_keep_draft_room(plan, device_budgets[d].device_id, "
-            "remaining[d], &plan.per_device_vram[d]); }")
+            "host_budget, remaining[d], &plan.per_device_vram[d]); }")
     if multi.count("placement_plan_keep_draft_room(") != 1 or not in_order(
             multi, "moe_indices", call, "plan.per_device_non_kv_mmid_vram = plan.per_device_vram;",
             "account_moe_mmid_workspaces(plan, device_budgets)", "placement_plan_size_host_side(",
@@ -212,8 +220,13 @@ def check_p2(tree: dict) -> list:
         problems.append("the rule can move a weight that is not only gathered from")
     if "if (wanted == 0) { return; }" not in rule:
         problems.append("the rule acts on a plan with no draft announced")
-    if flat(tree[BACKEND]).count("unified_cache_draft_model_bytes("):
-        problems.append("the backend reads the announced bytes past the plan")
+    # the backend's one read: while the draft is announced it is not loaded, so the live KV room leaves the kept out
+    live = body_of(tree[BACKEND], "static size_t ggml_sycl_kv_capacity_live(")
+    if ("if (ggml_sycl::unified_cache_draft_model_bytes(device) != 0) { capacity -= std::min(capacity, "
+            "plan.draft_kept_for(device)); }") not in live:
+        problems.append("the live KV capacity offers the room kept for a draft that is not loaded yet")
+    if flat(tree[BACKEND]).count("unified_cache_draft_model_bytes(") != 1:
+        problems.append("the backend reads the announced bytes elsewhere than the live KV capacity")
     return problems
 
 
@@ -271,7 +284,15 @@ MUTANTS = [
      "    const common_draft_announcement draft_announcement(params, mparams, cparams, model_only);\n",
      "    { const common_draft_announcement draft_announcement(params, mparams, cparams, model_only); }\n"),
     ("model-only-load-announces", "C3", COMMON,
-     "if (model_only || !params.speculative.has_dft()) {", "if (!params.speculative.has_dft()) {"),
+     "if (model_only || !params.speculative.has_dft() ||", "if (!params.speculative.has_dft() ||"),
+    ("cpu-only-target-announces", "C3", COMMON,
+     " || (mparams.n_gpu_layers == 0 && params.devices.empty())", ""),
+    ("announced-after-the-call", "C3", COMMON,
+     "        announce = proc;  // first, so that a throw inside the call still takes the announcement back\n"
+     "        proc(devs.data(), bytes.data(), devs.size());\n",
+     "        proc(devs.data(), bytes.data(), devs.size());\n        announce = proc;\n"),
+    ("measured-with-a-context", "C1", COMMON,
+     "common_measure_model_memory(dft.params.model.get_paths(),", "dft.measure_with_context("),
     ("never-taken-back", "C3", COMMON, "        announce(nullptr, nullptr, 0);\n", ""),
     ("measurement-failure-throws", "C3", COMMON,
      "    } catch (const std::exception & e) {\n        LOG_WRN(\"%s: could not measure the draft model",
@@ -282,12 +303,16 @@ MUTANTS = [
      "    ggml_sycl::unified_cache_clear_draft_announcement();\n    for (size_t i = 0; i < n_devs;",
      "    for (size_t i = 0; i < n_devs;"),
     ("single-plan-keeps-nothing", "P1", CACHE,
-     "    placement_plan_keep_draft_room(plan, device_id, remaining);\n", ""),
+     "    placement_plan_keep_draft_room(plan, device_id, host_budget, remaining);\n", ""),
     ("multi-plan-keeps-nothing", "P1", CACHE,
-     "        placement_plan_keep_draft_room(plan, device_budgets[d].device_id, remaining[d], "
-     "&plan.per_device_vram[d]);\n", ""),
+     "        placement_plan_keep_draft_room(plan, device_budgets[d].device_id, host_budget, remaining[d],\n"
+     "                                       &plan.per_device_vram[d]);\n", ""),
     ("rule-moves-any-weight", "P2", CACHE,
      "if (!seen.get_rows_only || !seen.on_device", "if (!seen.on_device"),
+    ("live-capacity-offers-the-kept-room", "P2", BACKEND,
+     "capacity -= std::min(capacity, plan.draft_kept_for(device));", ""),
+    ("kept-room-held-after-the-draft-loaded", "P2", BACKEND,
+     "if (ggml_sycl::unified_cache_draft_model_bytes(device) != 0) {", "if (plan.draft_kept_for(device) != 0) {"),
     ("refit-ignores-the-kept-room", "R1", BACKEND,
      "nullptr, load_plan.draft_kept_for(device));", "nullptr, 0);"),
     ("ring-ignores-the-kept-room", "R1", BACKEND,

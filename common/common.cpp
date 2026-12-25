@@ -1291,9 +1291,10 @@ static decltype(&ggml_backend_sycl_announce_draft_model) common_draft_announce_p
 }
 
 // A backend that places weights at load (SYCL) plans the target before the draft model is loaded, so it is told what
-// the draft takes on each device: its weights and its context, not its compute buffers, which live outside the zone the
-// plan packs. The announcement holds until this goes out of scope, after the target's first context, so neither the
-// draft's own load nor any later one sees it. cparams and mparams are the target's.
+// the draft takes on each device: its weights and its context memory, measured without making its context, not its
+// compute buffers, which live outside the zone the plan packs. The announcement holds until this goes out of scope,
+// after the target's first context, so neither the draft's own load nor any later one sees it. cparams and mparams are
+// the target's.
 class common_draft_announcement {
   public:
     common_draft_announcement(const common_params &        params,
@@ -1318,7 +1319,8 @@ common_draft_announcement::common_draft_announcement(const common_params &      
                                                      const llama_model_params &   mparams,
                                                      const llama_context_params & cparams,
                                                      bool                         model_only) {
-    if (model_only || !params.speculative.has_dft()) {
+    // with no device layers and no device named the target has nothing on SYCL to keep room in
+    if (model_only || !params.speculative.has_dft() || (mparams.n_gpu_layers == 0 && params.devices.empty())) {
         return;
     }
     const auto proc = common_draft_announce_proc(params.devices);
@@ -1336,15 +1338,13 @@ common_draft_announcement::common_draft_announcement(const common_params &      
                                 cparams.n_ctx :
                                 common_model_n_ctx_train(params.model.get_paths(), &mparams, log_level);
 
-        std::vector<ggml_backend_dev_t>     devs;
-        const common_device_memory_data_vec mem = dft.measure(devs, log_level);
+        // without a context: a draft that reads its target cannot have one before the target is loaded
+        std::vector<ggml_backend_dev_t> devs;
+        const std::vector<size_t>       bytes =
+            common_measure_model_memory(dft.params.model.get_paths(), &dft.mparams, &dft.cparams, devs, log_level);
 
-        std::vector<size_t> bytes(devs.size());
-        for (size_t i = 0; i < devs.size(); i++) {
-            bytes[i] = mem[i].model + mem[i].context;
-        }
+        announce = proc;  // first, so that a throw inside the call still takes the announcement back
         proc(devs.data(), bytes.data(), devs.size());
-        announce = proc;
     } catch (const std::exception & e) {
         LOG_WRN("%s: could not measure the draft model, loading the target without room kept for it: %s\n", __func__,
                 e.what());

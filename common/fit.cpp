@@ -7,6 +7,7 @@
 
 #include "../src/llama-ext.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <stdexcept>
@@ -29,12 +30,17 @@ class common_params_fit_exception : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-// RAII: send llama logs below min_level to the debug log
+// RAII: send llama logs below min_level to the debug log, and keep the first error line if asked for
 struct common_fit_log_scope {
-    common_fit_log_scope(ggml_log_level min_level) : min_level(min_level) {
+    common_fit_log_scope(ggml_log_level min_level, std::string * first_error = nullptr) :
+        min_level(min_level),
+        first_error(first_error) {
         llama_log_get(&original_logger.callback, &original_logger.user_data);
         llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
             const common_fit_log_scope * self = (const common_fit_log_scope *) user_data;
+            if (level == GGML_LOG_LEVEL_ERROR && self->first_error != nullptr && self->first_error->empty()) {
+                *self->first_error = text;
+            }
             const ggml_log_level level_eff = level >= self->min_level ? level : GGML_LOG_LEVEL_DEBUG;
             self->original_logger.callback(level_eff, text, self->original_logger.user_data);
         }, this);
@@ -53,6 +59,7 @@ private:
         void * user_data;
     } original_logger;
     ggml_log_level min_level;
+    std::string *  first_error;
 };
 
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
@@ -258,6 +265,48 @@ uint32_t common_model_n_ctx_train(const std::vector<std::string> & paths_model,
         throw std::runtime_error("failed to load model");
     }
     return llama_model_n_ctx_train(model.get());
+}
+
+std::vector<size_t> common_measure_model_memory(const std::vector<std::string> &  paths_model,
+                                                const llama_model_params *        mparams,
+                                                const llama_context_params *      cparams,
+                                                std::vector<ggml_backend_dev_t> & devs,
+                                                ggml_log_level                    log_level) {
+    // quiet unless debugging: the caller says once what failed, with the first error the load logged
+    std::string          error;
+    common_fit_log_scope log_scope(
+        log_level == GGML_LOG_LEVEL_DEBUG ? log_level : (ggml_log_level) (GGML_LOG_LEVEL_CONT + 1), &error);
+
+    llama_model_params mparams_copy = *mparams;
+    mparams_copy.no_alloc           = true;
+    mparams_copy.load_mode          = LLAMA_LOAD_MODE_NONE;
+
+    llama_model_ptr model(common_model_load(paths_model, mparams_copy));
+    if (!model) {
+        while (!error.empty() && error.back() == '\n') {
+            error.pop_back();
+        }
+        throw std::runtime_error("failed to load model" + (error.empty() ? "" : ": " + error));
+    }
+
+    devs.clear();
+    for (int i = 0; i < llama_model_n_devices(model.get()); i++) {
+        devs.push_back(llama_model_get_device(model.get(), i));
+    }
+
+    std::vector<size_t> bytes(devs.size() + 1, 0);
+    for (const auto & [buft, mb] : llama_model_measure_memory_breakdown(model.get(), *cparams)) {
+        size_t at = devs.size();  // the host
+        if (!ggml_backend_buft_is_host(buft)) {
+            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+            at                     = std::find(devs.begin(), devs.end(), dev) - devs.begin();
+            if (at == devs.size()) {
+                continue;
+            }
+        }
+        bytes[at] += mb.model + mb.context;
+    }
+    return bytes;
 }
 
 common_device_memory_data_vec common_get_device_memory_data(

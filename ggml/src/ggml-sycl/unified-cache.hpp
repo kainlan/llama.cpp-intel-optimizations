@@ -899,6 +899,9 @@ struct placement_kv_info {
     // line names and which keys it, one line per table and load (§3.3, §10); 0 for a plan made outside a load, a dry
     // run's or a direct fixture's, which prints every decline.
     uint64_t                               lazy_load_txn           = 0;
+    // llama.cpp-wr5u: set by a planner that plans again with no room for the announced draft model, because the host
+    // could not take the tables it had moved for that room.
+    bool                                   no_draft_room           = false;
 
     bool valid() const { return n_layer > 0 && n_embd_k_gqa > 0 && n_embd_v_gqa > 0 && n_ctx > 0; }
 
@@ -1320,6 +1323,12 @@ struct placement_plan {
     // llama.cpp-wr5u: per device, the room of the shared zone this plan left free for the draft model the process was
     // started with (placement_plan_keep_draft_room). No entry and no KV is charged to it. Empty with none announced.
     std::map<int, size_t> draft_kept_bytes;
+    // The planner's own facts behind planning again with no room (placement_plan_draft_room_refused_by_host): none is
+    // to be kept, tables were moved to the host for it, and the host could not take the plan as first placed (over its
+    // budget with the host-tier KV, or refused by a lazy table; read before a pin is withdrawn).
+    bool                  no_draft_room      = false;
+    bool                  draft_moved_tables = false;
+    bool                  host_side_short    = false;
 
     size_t draft_kept_for(int device) const {
         const auto it = draft_kept_bytes.find(device);

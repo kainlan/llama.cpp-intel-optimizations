@@ -133,6 +133,13 @@ LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * m
 
 LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * ctx);
 
+// The weights and the context memory that a model loaded with no_alloc and a context of params take per buffer type,
+// measured without making the context: a model that reads its target (a DFlash or EAGLE-3 draft without its own token
+// embedding or output) cannot have a context of its own. Compute buffers are not part of it, nor is a memory that is the
+// target's (gemma4-assistant). Throws on failure.
+LLAMA_API llama_memory_breakdown llama_model_measure_memory_breakdown(const struct llama_model *          model,
+                                                                      const struct llama_context_params & params);
+
 // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
 LLAMA_API size_t llama_get_memory_available();
 

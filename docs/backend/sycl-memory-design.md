@@ -305,20 +305,38 @@ The boundary reclaim is eager today. When lazy reclaim replaces it, this figure 
 A draft model is loaded after its target, so a target planned alone can fill the zone and leave the draft on the host
 (Glimmer 30B Q8_0 with DFlash-2 on the B70: 18.7 tokens a second against about 37 with the draft on the card). The
 target is therefore told what is coming. `common_init_from_params` measures the draft without allocating it
-(`common_draft_announcement`; the same measure `--fit` makes) and passes its weights and context bytes per device to
-`ggml_backend_sycl_announce_draft_model`. The figure leaves out the draft's compute buffers, which are not in the zone
-the plan packs. The announcement is taken back after the target's first context, so the draft's own load does not
-subtract it. A measure that fails is a warning, and the target loads as it would alone.
+(`common_draft_announcement`) and passes its weights and context memory per device to
+`ggml_backend_sycl_announce_draft_model`. It measures without making the draft's context
+(`common_measure_model_memory`, `llama_model_measure_memory_breakdown`): a DFlash or EAGLE-3 draft with no token
+embedding or output of its own reads them from the target, so it has no context before the target is loaded. The figure
+leaves out the draft's compute buffers, which are not in the zone the plan packs, and a memory that is the target's
+(gemma4-assistant) counts nothing. The announcement is taken back after the target's first context, so the draft's own
+load does not subtract it. A measure that fails is one WARN naming the first error, and the target loads as it would
+alone. Nothing is announced for an MTP draft inside the target's own file (there is no separate draft model) or for a
+target with no device layers and no device named (`-ngl 0`).
+
+One limit, with two cards: the no-alloc load of the draft splits its layers over the cards by free memory, and the real
+load fills the best dense device first, so the room can be kept on the card the draft does not load on (llama.cpp-1gu7).
 
 The rule is `placement_plan_keep_draft_room()`, in one place for the single- and multi-device planners:
 
 - The plan is first the one the target gets alone. Then weights that are only gathered from (`get_rows_only`, the token
-  table) move to the host, the last one first, until the zone has the announced room free.
+  table) move to the host until the zone has the announced room free: the smallest one that covers what is short, else
+  the largest, and again.
 - Nothing else moves. A draft that costs the target a layer, a layer's KV or an expert is worse than one without room,
   so what the tables cannot free the draft does without.
+- A host that cannot take a moved table keeps it on the card. No table moves whose bytes would take `host_bytes` past
+  the host budget (a pinned copy or a locked mapping counts there, an unlocked mapping does not), so the draft's room
+  never makes a plan that neither side can hold beside another model. What that figure does not show, the pinned pool's
+  whole chunks and the lazy tables' room, is checked on the finished plan: when it is over its host budget with the
+  context's host-tier KV, or a lazy table refuses it (before the routed experts' pin is withdrawn for it), the planner
+  makes the plan again with no room, and the draft does without.
 - The kept room is recorded on the plan (`placement_plan::draft_kept_for`). Every later figure for this load leaves it
-  out: the pipeline ring decision, the context-time re-plan, and the dense second-copy headroom.
-- One WARN names what was kept and which weights are on the host for it.
+  out: the pipeline ring decision and the KV re-fit (both `unified_cache_kv_weight_capacity`), the live KV room of the
+  context transaction while the draft is announced (`ggml_sycl_kv_capacity_live`: the re-fit, the ring's admission and
+  the `-c` hints), and the dense second-copy headroom.
+- One WARN names what was kept and which weights are on the host for it; a second one says when the host could not take
+  them.
 
 With no announcement every figure is the one a lone model gets.
 

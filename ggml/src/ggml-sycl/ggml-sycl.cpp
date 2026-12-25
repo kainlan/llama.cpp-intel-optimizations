@@ -19598,7 +19598,9 @@ static uint32_t ggml_sycl_largest_fitting_n_ctx(const ggml_sycl::placement_plan 
 // resets while the ring a previous context left may still exist. Another
 // device's ring bytes stay counted as used, which can only make a
 // multi-device "-c" hint smaller. The "-c" hints, the KV re-fit and the ring's
-// admission all read this one number.
+// admission all read this one number. The room `plan` keeps for a draft model
+// comes off while the draft is announced, which is until it is loaded
+// (llama.cpp-wr5u); once loaded its bytes are missing from the live figure.
 static size_t ggml_sycl_kv_capacity_live(const ggml_sycl::placement_plan & plan,
                                          int                               device,
                                          const ggml_sycl::placement_plan * admitted,
@@ -19609,6 +19611,9 @@ static size_t ggml_sycl_kv_capacity_live(const ggml_sycl::placement_plan & plan,
     }
     if (device == ring_device) {
         capacity += ggml_sycl::unified_cache_get_pp_moe_onednn_kv_zone_bytes_held(device);
+    }
+    if (ggml_sycl::unified_cache_draft_model_bytes(device) != 0) {
+        capacity -= std::min(capacity, plan.draft_kept_for(device));
     }
     return plan.kv_capacity_after_dense_hold(capacity);
 }

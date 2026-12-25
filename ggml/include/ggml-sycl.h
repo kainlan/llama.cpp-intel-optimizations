@@ -74,7 +74,9 @@ GGML_BACKEND_API void ggml_backend_sycl_shutdown(void);
 // llama.cpp-wr5u: the draft model a program was started with, announced before the target model is loaded so that the
 // target's plan leaves it room. bytes[i] is what the draft's weights and context (not its compute buffers) take on
 // devs[i]; a device that is not SYCL is ignored. The call replaces any earlier announcement, and n_devs == 0 takes it
-// back. Also reachable through ggml_backend_reg_get_proc_address.
+// back. Also reachable through ggml_backend_reg_get_proc_address. The room is kept on the devices named, so with two
+// cards a caller that measures the draft by a no-alloc load can name a card the draft does not load on
+// (llama.cpp-1gu7).
 GGML_BACKEND_API void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
                                                              const size_t *             bytes,
                                                              size_t                     n_devs);
