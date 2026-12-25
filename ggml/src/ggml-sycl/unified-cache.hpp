@@ -514,6 +514,8 @@ struct placement_tensor_info {
     // The model loader's role for the tensor: consumed only by a row gather (GET_ROWS), so no MUL_MAT scratch is
     // planned for it (ggml_sycl_tensor_info::get_rows_only).
     bool        get_rows_only     = false;
+    // Weights of this type and shape in the whole model (ggml_sycl_tensor_info::model_shape_count); 0 unknown.
+    uint16_t    model_shape_count = 0;
 
     placement_tensor_info() = default;
 
@@ -10632,6 +10634,14 @@ size_t unified_cache_kv_weight_capacity(int      device_id,
 void   unified_cache_announce_draft_model(int device_id, size_t bytes);
 void   unified_cache_clear_draft_announcement();
 size_t unified_cache_draft_model_bytes(int device_id);
+// llama.cpp-5ozz: what the announced draft's own load will ask of the zones. The target's zones cannot be rebuilt
+// once it is live, so they are sized to hold both: the draft's dense scratch inputs are stored in the owner table
+// under unified_cache_draft_terms_owner(), and its oneDNN pair and Graph shape here. All are dropped by
+// unified_cache_clear_draft_announcement().
+lifecycle::SlotToken unified_cache_draft_terms_owner();
+void                 unified_cache_announce_draft_onednn(int                                        device_id,
+                                                         const zone_onednn_pp_pair &                pair,
+                                                         const onednn_graph_scratch_planned_shape & graph);
 size_t unified_cache_kv_vram_available(int device_id, bool multi_device);
 // Whether the effective cache mode (AUTO resolved) is GLOBAL, so the runtime-
 // context transaction can warn that a multi-device plan is unsupported there.

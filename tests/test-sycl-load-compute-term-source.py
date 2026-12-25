@@ -169,6 +169,7 @@ LOAD_SIG = "static void ggml_sycl_model_loading_effects(bool loading, bool outer
 TEARDOWN_SIG = "static void ggml_sycl_release_model_slot_resources(ggml_sycl::lifecycle::ModelToken owner)"
 ABORT_SIG = "static bool ggml_sycl_abort_owner_effects_noexcept(ggml_sycl::lifecycle::ModelToken owner,"
 DROP_CALL = "(void) ggml_sycl::unified_cache_drop_planned_load_terms(owner.owner);"
+RETRACT_SIG = "void unified_cache_clear_draft_announcement()"
 LAST_RELEASE_CALL = ("ggml_sycl_release_last_model_effects(site, ggml_sycl::unified_cache_release_cause::LOAD_ABORTED, "
                      "ggml_sycl_last_release_scope::EVERY_CACHE);")
 DROP_DECL = "bool unified_cache_drop_planned_load_terms(lifecycle::SlotToken owner) noexcept;"
@@ -367,8 +368,9 @@ def claim_load_entry_leaves_the_terms_alone(sycl: str) -> bool:
 
 
 def claim_only_the_owner_ends_drop(sycl: str, cache: str, header: str) -> bool:
-    """No whole-table clear survives anywhere, and the only drops are the two owner ends: the slot release and the
-    rollback."""
+    """No whole-table clear survives anywhere, and the only drops are the owner ends: the slot release and the
+    rollback of a model's slot, and the retraction of the announced draft, which owns the one slot beyond them
+    (llama.cpp-5ozz)."""
     t = norm(sycl)
     calls = [m.start() for m in re.finditer(r"\bunified_cache_drop_planned_load_terms\(", t)]
     spans = []
@@ -376,10 +378,13 @@ def claim_only_the_owner_ends_drop(sycl: str, cache: str, header: str) -> bool:
         b = body(t, sig)
         at = t.find(b) if b else -1
         spans.append((at, at + len(b)) if at >= 0 else (-1, -1))
+    retract = body(norm(cache), RETRACT_SIG)
     return (len(calls) == 2 and all(any(a <= c < z for a, z in spans) for c in calls)
             and all(sum(1 for c in calls if a <= c < z) == 1 for a, z in spans)
             and all("clear_planned_load_terms" not in norm(x) for x in (sycl, cache, header))
-            and len(re.findall(r"\bunified_cache_drop_planned_load_terms\(", norm(cache))) == 1)
+            and len(re.findall(r"\bunified_cache_drop_planned_load_terms\(", norm(cache))) == 2
+            and "const lifecycle::SlotToken owner = unified_cache_draft_terms_owner();" in retract
+            and retract.count("(void) unified_cache_drop_planned_load_terms(owner);") == 1)
 
 
 # ---- (b0) the probe plan is staged by the early inventory plan -----------------------------------------------------
@@ -777,6 +782,13 @@ def test_mutant_a_third_drop_site_fails():
               _LIVE_MASK_READ + " (void) ggml_sycl::unified_cache_drop_planned_load_terms("
               "ggml_sycl::lifecycle::global_registry().current_active_slot());", within=LOAD_SIG),
         CACHE, HEADER)
+
+
+def test_mutant_the_retraction_dropping_another_owner_fails():
+    assert not claim_only_the_owner_ends_drop(
+        SYCL, _once(CACHE, "const lifecycle::SlotToken owner = unified_cache_draft_terms_owner();",
+                    "const lifecycle::SlotToken owner = lifecycle::global_registry().current_active_slot();",
+                    within=RETRACT_SIG), HEADER)
 
 
 def test_mutant_a_whole_table_clear_declared_fails():

@@ -60,6 +60,11 @@ struct zone_tensor_desc {
     bool        has_shape = false;  // when false, ne is meaningless and must not group.
     std::string name;               // DIAGNOSTIC ONLY — never a decision input.
 
+    // How many weights of this type and shape the whole model holds, where the inventory is a subset of the model: the
+    // load's late inventory is the GPU-resident tensors alone, and a family of five blocks with two of them on the CPU
+    // is still a per-layer family. The family's size is max(this, what the inventory counts); 0 leaves the count alone.
+    size_t model_group_cardinality = 0;
+
     // Bytes this tensor occupies once oneDNN has DEQUANTIZED it into the type
     // its matmul reorder consumes. A second authoritative magnitude, not a
     // multiple of `size`: a quantized weight expands on the way into the
@@ -1411,6 +1416,13 @@ struct zone_arena_ensure_options {
 bool zone_arena_shortfall_is_reservation_only(const zone_arena_sizes & have,
                                               const zone_arena_sizes & need,
                                               size_t                   onednn_pair_bytes);
+
+// The RUNTIME zone a sizing that cannot rebuild checks the built zone against (llama.cpp-5ozz). The plan's requirement
+// counts the compute term, the room for a scheduler compute buffer, and that buffer alone has a second place: the
+// arena's KV zone takes it when RUNTIME does not serve it (alloc_constraints::spill_to_kv_zone_before_raw). So a zone of
+// `built_bytes` that holds `requirement` less `compute_term` serves as it is, and `built_bytes` is returned; otherwise
+// `runtime_zone`, the zone the plan asks for. Pure.
+size_t zone_arena_kept_runtime_need(size_t built_bytes, size_t runtime_zone, size_t requirement, size_t compute_term);
 
 // The pair bytes an ONEDNN zone kept short must keep room for: the pair held in the zone now (`held_pair_bytes`, 0 when
 // none is, or when it lies outside the arena) or the pair plan `kept` describes, whichever is larger. Pure.

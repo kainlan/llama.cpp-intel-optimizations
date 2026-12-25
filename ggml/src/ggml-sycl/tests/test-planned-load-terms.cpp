@@ -118,11 +118,11 @@ void test_owners_that_are_not_model_slots_are_refused() {
     check(t.set(0, kA, planned_load_term::COMPUTE, 50 * kMiB), "A stores 50 as the baseline");
     const SlotToken buffer_owner{ ggml_sycl::lifecycle::buffer_owner_slot, 1 };
     const SlotToken no_model{ ggml_sycl::lifecycle::no_model_slot, 1 };
-    const SlotToken past_the_table{ ggml_sycl::lifecycle::model_slot_count, 1 };
+    const SlotToken past_the_table{ planned_load_terms::slot_count, 1 };
     const SlotToken unminted{ 2, 0 };
     check(!t.set(0, buffer_owner, planned_load_term::COMPUTE, 900 * kMiB), "buffer_owner_slot is refused");
     check(!t.set(0, no_model, planned_load_term::STATE, 900 * kMiB), "no_model_slot is refused");
-    check(!t.set(0, past_the_table, planned_load_term::COMPUTE, 900 * kMiB), "slot model_slot_count is refused");
+    check(!t.set(0, past_the_table, planned_load_term::COMPUTE, 900 * kMiB), "a slot past the table is refused");
     check(!t.set(0, unminted, planned_load_term::COMPUTE, 900 * kMiB), "generation 0 (never minted) is refused");
     check(compute(t, 0) == 50 * kMiB && state(t, 0) == 0, "nothing was stored: the device still reads A's 50 only");
     check(!t.drop(buffer_owner), "buffer_owner_slot cannot drop anything");
@@ -133,6 +133,22 @@ void test_owners_that_are_not_model_slots_are_refused() {
     check(!t.set(GGML_SYCL_MAX_DEVICES, kA, planned_load_term::COMPUTE, 1), "device GGML_SYCL_MAX_DEVICES is refused");
     check(compute(t, -1) == 0, "device -1 reads 0");
     check(compute(t, GGML_SYCL_MAX_DEVICES) == 0, "device GGML_SYCL_MAX_DEVICES reads 0");
+}
+
+void test_the_announced_draft_has_a_slot_of_its_own() {
+    printf("the announced draft (llama.cpp-5ozz) is one owner past the model slots, merged and dropped like any\n");
+    planned_load_terms t;
+    const SlotToken    announced{ planned_load_terms::announced_slot, 1 };
+    check(planned_load_terms::announced_slot == ggml_sycl::lifecycle::model_slot_count, "the slot no model is given");
+    check(t.set(0, kA, planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN, 100), "the target stores its row");
+    check(t.set(0, announced, planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN, 300), "the draft stores a wider one");
+    check(t.merged(0, planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN) == 300,
+          "the device reads the wider row while the announcement stands");
+    size_t owners = 0;
+    t.for_each_owner(0, [&](SlotToken) { ++owners; });
+    check(owners == 2, "both are enumerated");
+    check(t.drop(announced), "the retracted announcement drops its term");
+    check(t.merged(0, planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN) == 100, "and the target's own figure stands again");
 }
 
 void test_a_slot_generation_is_its_own_owner() {
@@ -501,6 +517,7 @@ int main() {
     test_both_terms_are_one_owners_and_leave_together();
     test_two_devices_are_independent();
     test_owners_that_are_not_model_slots_are_refused();
+    test_the_announced_draft_has_a_slot_of_its_own();
     test_a_slot_generation_is_its_own_owner();
     test_a_newer_owner_replaces_a_stale_contribution_and_names_it();
     test_a_newer_owner_sweeps_the_slot_on_every_device();

@@ -33,6 +33,8 @@ pins the wiring that test cannot see:
   L1  a compute buffer that spills into the KV zone takes no draft's room in silence: after its hold-spill check, the
       auto -ub trial loses a rung above the default, and only such a rung, when the backend says the zone no longer
       holds that room;
+      The question is wired from its proc lookup to the trial (both builds), and it is asked once more after the
+      context's final reserve, to warn only;
   S1  the preload does not fill the kept room with a dense WOQ copy;
   E1  the example that loads its draft through common_init_from_params gives that load no draft of its own.
 
@@ -357,6 +359,27 @@ def check_l1(tree: dict) -> list:
         problems.append("the backend does not weigh the KV zone's free bytes against the room the plan keeps")
     if "return (void *) ggml_backend_sycl_planned_draft_room_fits;" not in flat(tree[BACKEND]):
         problems.append("the trial's question has no proc address")
+    # a lost line below switches the check off with everything else green
+    proc = body_of(tree[CONTEXT], "llama_context_sycl_draft_room_proc(ggml_backend_dev_t dev)")
+    if 'llama_context_sycl_proc_addr(dev, "ggml_backend_sycl_planned_draft_room_fits")' not in proc:
+        problems.append("a DL build looks the trial's question up by another name")
+    prepare = body_of(tree[CONTEXT], "void llama_context::sycl_auto_ubatch_prepare(ggml_type type_k, ggml_type type_v)")
+    for needle, problem in (
+            ("auto draft_room_fn = &ggml_backend_sycl_planned_draft_room_fits;", "a direct build"),
+            ("auto draft_room_fn = llama_context_sycl_draft_room_proc(first_dev);", "a DL build"),
+            ("prep->draft_room_fn = draft_room_fn;", "the prepared trial")):
+        if needle not in prepare:
+            problems.append(f"{problem} does not carry the draft's room question")
+    select = body_of(tree[CONTEXT], "void llama_context::sycl_select_auto_ubatch()")
+    if "auto draft_room_fn = prep.draft_room_fn;" not in select:
+        problems.append("the trial does not take the draft's room question from what was prepared")
+    ctor = flat(tree[CONTEXT])
+    if not in_order(ctor, "sched_reserve(); } auto_ubatch_prep.reset();",
+                    "llama_context_sycl_note_draft_room(backends, cparams.n_ubatch);"):
+        problems.append("nothing says after the final reserve that the draft's room is gone")
+    note = body_of(tree[CONTEXT], "static void llama_context_sycl_note_draft_room(")
+    if "if (!draft_room_fn(backend.get())) { LLAMA_LOG_WARN(" not in note:
+        problems.append("the question after the final reserve is not asked, or its answer is not logged")
     return problems
 
 
@@ -475,6 +498,18 @@ MUTANTS = [
      "return (void *) ggml_backend_sycl_planned_draft_room_fits;", "return nullptr;"),
     ("draft-room-weighed-as-nothing", "L1", BACKEND,
      "ggml_sycl::kv_zone_holds_draft_room(kept, free_bytes)", "ggml_sycl::kv_zone_holds_draft_room(0, free_bytes)"),
+    ("draft-room-proc-under-another-name", "L1", CONTEXT,
+     '"ggml_backend_sycl_planned_draft_room_fits"));', '"ggml_backend_sycl_planned_draft_room"));'),
+    ("direct-build-has-no-question", "L1", CONTEXT,
+     "hold_spill_fits;\n    auto draft_room_fn = &ggml_backend_sycl_planned_draft_room_fits;",
+     "hold_spill_fits;\n    auto draft_room_fn = nullptr;"),
+    ("dl-build-has-no-question", "L1", CONTEXT,
+     "= llama_context_sycl_draft_room_proc(first_dev);", "= nullptr;"),
+    ("question-not-prepared", "L1", CONTEXT, "    prep->draft_room_fn        = draft_room_fn;\n", ""),
+    ("trial-does-not-take-the-question", "L1", CONTEXT, "= prep.draft_room_fn;", "= nullptr;"),
+    ("no-note-after-the-final-reserve", "L1", CONTEXT,
+     "            llama_context_sycl_note_draft_room(backends, cparams.n_ubatch);\n", ""),
+    ("note-never-asks", "L1", CONTEXT, "if (!draft_room_fn(backend.get())) {", "if (false) {"),
     ("ring-ignores-the-kept-room", "R1", BACKEND,
      "plan.multi_device, nullptr,\n                                                       plan.draft_kept_for(device));",
      "plan.multi_device);"),

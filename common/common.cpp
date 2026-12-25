@@ -1314,9 +1314,10 @@ static decltype(&ggml_backend_sycl_announce_draft_model) common_draft_announce_p
 
 // A backend that places weights at load (SYCL) plans the target before the draft model is loaded, so it is told what
 // the draft takes on each device: its weights and its context memory, measured without making its context, not its
-// compute buffers, which live outside the zone the plan packs. The announcement holds until this goes out of scope,
-// after the target's first context, so neither the draft's own load nor any later one sees it. cparams and mparams are
-// the target's.
+// compute buffers, which live outside the zone the plan packs. The measure also gives the backend the draft's
+// inventory (llama.cpp-5ozz), from which it sizes the zones the target cannot rebuild for what the draft's load
+// will ask of them. The announcement holds until this goes out of scope, after the target's first context, so
+// neither the draft's own load nor any later one sees it. cparams and mparams are the target's.
 class common_draft_announcement {
   public:
     common_draft_announcement(const common_params &        params,
@@ -1352,6 +1353,12 @@ common_draft_announcement::common_draft_announcement(const common_params &      
     const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
 
     try {
+        const auto open =
+            reinterpret_cast<decltype(&ggml_backend_sycl_open_draft_measure)>(ggml_backend_reg_get_proc_address(
+                ggml_backend_reg_by_name(GGML_SYCL_NAME), "ggml_backend_sycl_open_draft_measure"));
+        if (open != nullptr) {
+            open();
+        }
         const common_draft_measure draft = common_draft_model_measure(params, mparams, cparams, log_level);
 
         // what was measured, so that a wrong figure is seen: the backend adds what the load takes beyond these bytes
@@ -1369,6 +1376,9 @@ common_draft_announcement::common_draft_announcement(const common_params &      
     } catch (const std::exception & e) {
         LOG_WRN("%s: could not measure the draft model, loading the target without room kept for it: %s\n", __func__,
                 e.what());
+        if (announce == nullptr) {
+            proc(nullptr, nullptr, 0, 0, 0);  // closes the draft measure the failed one may have left open
+        }
     }
 }
 
