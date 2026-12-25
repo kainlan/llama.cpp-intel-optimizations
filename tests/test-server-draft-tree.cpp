@@ -55,9 +55,9 @@ static void set_test_vocab(gguf_context * gguf) {
     gguf_set_val_u32 (gguf, "tokenizer.ggml.eos_token_id", TOK_EOS);
 }
 
-static void write_target(const std::string & path) {
-    gguf_context_ptr gguf = get_gguf_ctx(LLM_ARCH_LLAMA, false);
-    gguf_set_val_u32(gguf.get(), "llama.vocab_size", N_VOCAB);
+static void write_target(const std::string & path, llm_arch arch = LLM_ARCH_LLAMA, const char * name = "llama") {
+    gguf_context_ptr gguf = get_gguf_ctx(arch, false);
+    gguf_set_val_u32(gguf.get(), (std::string(name) + ".vocab_size").c_str(), N_VOCAB);
     set_test_vocab(gguf.get());
 
     static ggml_backend_dev_t no_devices[] = { nullptr };
@@ -156,6 +156,10 @@ struct server_config {
     bool    kv_unified  = true;
     bool    preempt     = true;  // --kv-unified-preempt
     bool    probabilistic = false;
+    int32_t     cache_ram_mib = 0;     // --cache-ram
+    bool        ngram_copy    = false;  // --spec-type ngram-copy,draft-dflash2
+    double      synth_len     = -1.0;   // --spec-synth-len
+    std::string target;                 // empty: the tiny LLaMA
 };
 
 static std::string path_target;
@@ -169,7 +173,7 @@ struct test_server {
     bool           loaded = false;
 
     explicit test_server(const server_config & cfg) {
-        params.model.path              = path_target;
+        params.model.path                = cfg.target.empty() ? path_target : cfg.target;
         params.devices                 = { nullptr };
         params.n_gpu_layers            = 0;
         params.n_ctx                   = cfg.n_ctx;
@@ -182,10 +186,14 @@ struct test_server {
         params.cpuparams_batch.n_threads = 1;
         params.warmup                  = false;
         params.fit_params              = false;
-        params.cache_ram_mib           = 0;
+        params.cache_ram_mib             = cfg.cache_ram_mib;
 
         if (cfg.draft) {
             params.speculative.types                 = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+            if (cfg.ngram_copy) {
+                params.speculative.types.insert(params.speculative.types.begin(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY);
+            }
+            params.speculative.synth_len             = cfg.synth_len;
             params.speculative.draft.mparams.path    = path_draft;
             params.speculative.draft.devices         = { nullptr };
             params.speculative.draft.n_gpu_layers    = 0;
@@ -215,6 +223,7 @@ struct request {
     bool         backend_sampling = false;
     int32_t      n_probs   = 1;
     std::string  grammar;
+    bool         cache_prompt = true;
 };
 
 struct response {
@@ -254,6 +263,7 @@ static std::vector<response> run(test_server & server, const std::vector<request
 
         task.params.n_predict     = req.n_predict;
         task.params.return_tokens = true;
+        task.params.cache_prompt  = req.cache_prompt;
 
         tasks.push_back(std::move(task));
     }
@@ -651,6 +661,46 @@ static void test_preemption() {
     CHECK(n_dropped > 0, "no room for the trees: none was dropped");
 }
 
+// The draft must read the rows of the nodes the target kept, not those of a sibling. A long answer fills the draft
+// cache from trees; then shorter and shorter prefixes of it are continued on that cache, and each must accept what a
+// server accepts that reads the same prefix as a prompt
+static void test_draft_rows() {
+    server_config cfg;
+    cfg.tree = 15;
+
+    int n_rounds = 0;
+    for (int32_t i = 0; i < 6; ++i) {
+        request req;
+        req.prompt    = { 1, 3, (llama_token) (3 + i % 4), 4, (llama_token) ((3 * i + 1) % 2), 5 };
+        req.temp      = 1.0f;
+        req.n_predict = 40;
+
+        test_server    warm(cfg);
+        test_server    cold(cfg);
+        const response all = run_one(warm, req);
+
+        for (int32_t n = (int32_t) all.tokens.size() - 1; n > 2; --n) {
+            request next   = req;
+            next.temp      = 0.0f;
+            next.n_predict = 9;
+            next.prompt.insert(next.prompt.end(), all.tokens.begin(), all.tokens.begin() + n);
+            const response got  = run_one(warm, next);
+            next.cache_prompt   = false;
+            const response want = run_one(cold, next);
+
+            check_same("draft rows", got, want);
+            CHECK(got.stats.n_prompt_cached > 0 && want.stats.n_prompt_cached == 0, "draft rows: wrong caches");
+            CHECK(got.stats.n_draft_tree_accepted == want.stats.n_draft_tree_accepted &&
+                      got.stats.n_draft_tree_rounds == want.stats.n_draft_tree_rounds,
+                  "draft rows %d, %d tokens: accepted %d in %d trees, want %d in %d", i, n,
+                  (int) got.stats.n_draft_tree_accepted, (int) got.stats.n_draft_tree_rounds,
+                  (int) want.stats.n_draft_tree_accepted, (int) want.stats.n_draft_tree_rounds);
+            n_rounds += got.stats.n_draft_tree_rounds;
+        }
+    }
+    CHECK(n_rounds > 100, "draft rows: only %d trees", n_rounds);
+}
+
 // a slot stops at the training context (256) while the draft still has cells, so the last drafts reach the limit
 static void test_context_limit() {
     std::vector<request> requests;
@@ -684,6 +734,117 @@ static void test_context_limit() {
                        none[i]);
         }
     }
+}
+
+// the sampler throws inside a walk (a grammar with no way on): the cache of that slot must not be used or saved
+static void test_failed_walk() {
+    request first;
+    first.grammar = "root ::= [0-7]{9} \"x\"";
+    first.eos     = true;
+    request other;
+    other.n_predict = 8;
+    for (int32_t j = 0; j < 60; ++j) {
+        const llama_token a = (3 * j + j / 5) % 7;
+        const llama_token b = (5 * j + j / 3) % 7;
+        if (j < 40) {
+            first.prompt.push_back(a == TOK_EOS ? 1 : a);
+        }
+        other.prompt.push_back(b == TOK_EOS ? 6 : b);
+    }
+    request next   = first;
+    next.grammar   = "";
+    next.eos       = false;
+    next.n_predict = 24;
+    next.prompt.insert(next.prompt.end(), { 3, 4, 5 });
+
+    server_config cfg;
+    cfg.tree          = 15;
+    cfg.cache_ram_mib = 64;
+
+    response want;
+    {
+        test_server server(cfg);
+        want = run_one(server, next);
+    }
+    // directly after it, the slot goes on with what it holds. After another request, from what it saved
+    for (const bool other_between : { false, true }) {
+        test_server server(cfg);
+        CHECK(!run_one(server, first).error.empty(), "failed walk: the sampler did not throw");
+        if (other_between) {
+            CHECK(run_one(server, other).error.empty(), "failed walk: the next request failed");
+        }
+        const response got = run_one(server, next);
+        check_same(other_between ? "after a failed walk and another request" : "after a failed walk", got, want);
+        CHECK(other_between || got.stats.n_prompt_cached == 0, "failed walk: the slot reused %d tokens",
+              (int) got.stats.n_prompt_cached);
+    }
+}
+
+// a prompt that ends in the batch whose trees find no room: its last row moves up when they are dropped
+static void test_prompt_beside() {
+    int n_dropped = 0;
+    for (int32_t n_prompt = 200; n_prompt < 244; ++n_prompt) {
+        request a;
+        a.prompt    = PROMPT_A;
+        a.n_predict = 30;
+        request b;
+        b.n_predict = 2;
+        for (int32_t j = 0; j < n_prompt; ++j) {
+            const llama_token t = (5 * j + j / 3 + n_prompt) % 7;
+            b.prompt.push_back(t == TOK_EOS ? 6 : t);
+        }
+
+        server_config cfg;
+        cfg.draft      = false;
+        cfg.n_parallel = 2;
+        std::vector<response> want;
+        {
+            test_server server(cfg);
+            want = { run_one(server, a), run_one(server, b) };
+        }
+        cfg.draft = true;
+        cfg.tree  = 15;
+        test_server                 server(cfg);
+        const std::vector<response> got = run(server, { a, b });
+        for (size_t i = 0; i < got.size(); ++i) {
+            check_same(("prompt of " + std::to_string(n_prompt) + " beside a tree, " + std::to_string(i)).c_str(),
+                       got[i], want[i]);
+        }
+        n_dropped += got[0].stats.n_draft_tokens != got[0].stats.n_draft_tree_nodes;
+    }
+    CHECK(n_dropped > 0, "prompt beside a tree: no tree was dropped");
+}
+
+// the trees of four slots fill the batch, the fifth slot still needs its rows
+static void test_full_batch() {
+    std::vector<request> requests(5);
+    for (size_t i = 0; i < requests.size(); ++i) {
+        requests[i].prompt    = { 1, 3, (llama_token) (3 + i % 4), 4, 5 };
+        requests[i].n_predict = 16;
+    }
+
+    server_config cfg;
+    cfg.draft      = false;
+    cfg.n_parallel = (int32_t) requests.size();
+    std::vector<response> want;
+    {
+        test_server server(cfg);
+        want = run(server, requests);
+    }
+    cfg.draft = true;
+    cfg.tree  = 15;
+    test_server                 server(cfg);
+    const std::vector<response> got = run(server, requests);
+
+    int n_tree_rounds  = 0;
+    int n_chain_rounds = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        check_same(("full batch, request " + std::to_string(i)).c_str(), got[i], want[i]);
+        n_tree_rounds += got[i].stats.n_draft_tree_rounds;
+        n_chain_rounds += got[i].stats.n_draft_verif_steps - got[i].stats.n_draft_tree_rounds;
+    }
+    CHECK(n_tree_rounds > 0 && n_chain_rounds > 0, "full batch: %d tree and %d chain rounds", n_tree_rounds,
+          n_chain_rounds);
 }
 
 // where libllama would refuse a tree, or the server cannot verify one, the round drafts a chain: an answer and no error
@@ -770,6 +931,66 @@ static void test_refusals() {
         test_server server(probabilistic);
         check_chain("probabilistic drafting", run_one(server, a));
     }
+    {
+        server_config synth = cfg;
+        synth.synth_len     = 2.0;
+        test_server server(synth);
+        check_chain("synthetic acceptance", run_one(server, a));
+    }
+    {
+        // the target checks an ngram-copy chain in one micro-batch: with that type the chain of the other slot has to
+        // be there too, and 24 rows do not hold a tree and a chain of the longest draft
+        server_config copy                    = cfg;
+        copy.n_ubatch                         = 24;
+        request other                         = b;
+        other.n_predict                       = 200;
+        const std::vector<response> none_long = baseline(a, other);
+        for (const bool ngram_copy : { false, true }) {
+            copy.ngram_copy = ngram_copy;
+            test_server                 server(copy);
+            const std::vector<response> got = run(server, { a, other });
+            const char * what = ngram_copy ? "small micro-batch with ngram-copy" : "small micro-batch, long neighbour";
+            check_same(what, got[0], none_long[0]);
+            check_same(what, got[1], none_long[1]);
+            if (ngram_copy) {
+                CHECK(got[0].stats.n_draft_tree_rounds == 0, "%s: %d trees", what,
+                      (int) got[0].stats.n_draft_tree_rounds);
+            } else {
+                check_trees(what, got[0]);
+            }
+        }
+    }
+
+    // targets that cannot have a tree: one undoes tokens by replaying a checkpoint, one has M-RoPE positions
+    const struct {
+        const char * what;
+        llm_arch     arch;
+        const char * name;
+    } targets[] = {
+        { "hybrid target", LLM_ARCH_GRANITE_HYBRID, "granitehybrid" },
+        { "M-RoPE target", LLM_ARCH_QWEN3VL,        "qwen3vl"       },
+    };
+
+    for (const auto & target : targets) {
+        server_config other = cfg;
+        other.n_parallel    = 1;
+        other.target        = path_target + "." + target.name;
+        write_target(other.target, target.arch, target.name);
+        response want;
+        {
+            server_config plain = other;
+            plain.draft         = false;
+            test_server server(plain);
+            want = run_one(server, a);
+        }
+        {
+            test_server    server(other);
+            const response got = run_one(server, a);
+            check_same(target.what, got, want);
+            check_chain(target.what, got);
+        }
+        remove(other.target.c_str());
+    }
 }
 
 // an argument names the one test to run
@@ -792,7 +1013,11 @@ int main(int argc, char ** argv) {
         { "end of generation", test_end_of_generation },
         { "limits",            test_limits            },
         { "preemption",        test_preemption        },
+        { "draft rows",        test_draft_rows        },
         { "context limit",     test_context_limit     },
+        { "failed walk",       test_failed_walk       },
+        { "prompt beside",     test_prompt_beside     },
+        { "full batch",        test_full_batch        },
         { "refusals",          test_refusals          },
     };
     for (const auto & test : tests) {

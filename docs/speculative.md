@@ -135,6 +135,8 @@ A slot drafts a chain in place of a tree, and logs the reason once, in these cas
 - probabilistic draft sampling, synthetic acceptance, or a backend sampler (`--backend-sampling`) on the slot
 - the batch holds other requests and the KV cache is not unified (`-kvu`)
 - the rows of all trees of the round, `N + 1` for each, do not fit in one micro-batch (`-ub`)
+- those rows, with a chain of the longest draft for every other running slot, do not fit in one batch (`-b`), or, with
+  `ngram-copy` in `--spec-type`, in one micro-batch (`-ub`)
 
 A round drafted by another type in `--spec-type`, such as `ngram-copy`, is a chain. The rank log and
 `--spec-draft-dump` describe chains and leave tree rounds out. In the timings of a response, `draft_n` counts the

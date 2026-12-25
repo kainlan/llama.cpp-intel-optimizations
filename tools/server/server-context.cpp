@@ -438,6 +438,11 @@ struct server_slot {
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
+        // the target could not write its state, an entry without one would be loaded as if it were whole
+        if (cur_size_tgt == 0) {
+            return false;
+        }
+
         const size_t cur_size = cur_size_tgt + cur_size_dft;
 
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
@@ -5191,8 +5196,8 @@ private:
         bool dropped = false;
 
         for (auto & slot : slots) {
-            // a slot that a decode error released still holds the tree of the lost round until its next task
-            if (!slot.is_processing() || slot.spec_tree.empty() || slot.spec_i_batch.empty()) {
+            // release() clears the tree of its slot, so only slots of this round hold one
+            if (slot.spec_tree.empty() || slot.spec_i_batch.empty()) {
                 continue;
             }
 
@@ -5535,7 +5540,14 @@ private:
 
             // verify and try to accept the draft
             if (is_tree) {
-                verify_tree(slot, spec_i_batch, off);
+                try {
+                    verify_tree(slot, spec_i_batch, off);
+                } catch (...) {
+                    // iterate() releases the slot and keeps its prompt for the next request. The target still holds the
+                    // whole tree and the draft lacks the rows of this round, so neither may be reused or saved
+                    slot.prompt_clear();
+                    throw;
+                }
             } else {
                 common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
@@ -5698,8 +5710,21 @@ private:
         }
         // the trees go first in the batch, each has to be inside one micro-batch
         const int64_t n_rows = (int64_t) (n_tree_slots + 1) * (1 + spec_tree_n);
-        if (n_rows > (int64_t) std::min(llama_n_ubatch(ctx_tgt), llama_n_batch(ctx_tgt))) {
+        if (n_rows > (int64_t) llama_n_ubatch(ctx_tgt)) {
             return "the rows of the trees do not fit in one micro-batch (-ub)";
+        }
+        // every other running slot can add a chain behind the trees, and the batch has room for n_batch entries. The
+        // target checks an ngram-copy chain in one micro-batch, so with that type the chains stay in the first one too
+        const auto & types  = params_base.speculative.types;
+        const bool has_copy = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY) != types.end();
+        const int64_t n_running =
+            std::count_if(slots.begin(), slots.end(), [](const auto & s) { return s.state == SLOT_STATE_GENERATING; });
+        const int64_t n_chains = std::max<int64_t>(0, n_running - n_tree_slots - 1);
+        const int64_t n_limit  = has_copy ? llama_n_ubatch(ctx_tgt) : llama_n_batch(ctx_tgt);
+        if (n_rows + n_chains * (1 + common_speculative_n_max(spec.get())) > n_limit) {
+            return has_copy ? "the rows of the trees and of the other drafts do not fit in one micro-batch (-ub, with "
+                              "ngram-copy)" :
+                              "the rows of the trees and of the other drafts do not fit in one batch (-b)";
         }
         return nullptr;
     }
