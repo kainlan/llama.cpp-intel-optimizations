@@ -30,9 +30,11 @@ THE CONTRACT.  With comments blanked:
       (llama.cpp-lj12) and all of a CPU dispatch recipe job's tasks (llama.cpp-o1hw) as one batch
       on the CPU arena) the success path ticks exactly once, at the function's own brace depth
       after its item loops, never inside an item, and then returns true.
-  W4. No polling and no knob.  watchdog_thread_fn waits on nothing and queries no event,
-      the heartbeat stays one relaxed store, and neither W1's nor W2's function gains a
-      getenv.
+  W4. No polling and no knob on the tick.  watchdog_thread_fn waits on nothing and queries
+      no event, and the heartbeat stays one relaxed store.  W1's function reads one
+      environment variable, its wait trace switch.  W2's function reads one,
+      GGML_SYCL_CPU_Q8_ROW_GROUPS, once per process into a function-local static: it picks the
+      row grouping, and by W2 it does not gate the tick.
   W5. The catalog row of GGML_SYCL_OP_TIMEOUT_MS names the tick points, the drain interval's
       knob, the reaper window and the residual limit.  The banner keeps its first line,
       which scripts count, and no longer claims a hung submit is the likely cause.
@@ -64,6 +66,8 @@ HEARTBEAT_SIG = r"void\s+ggml_sycl_watchdog_heartbeat\s*\(\s*\)\s*\{"
 HEARTBEAT_BODY = "g_watchdog_last_tick_ns.store(ggml_sycl_watchdog_now_ns(), std::memory_order_relaxed);"
 BANNER_FIRST = "[SYCL-WATCHDOG] No GPU progress for %lld ms (timeout %lld ms, %d devices known).\\n"
 BANNER_OLD = "Most likely a SYCL submit is hung"
+ROW_GROUPS_READ = ('static const bool enabled = [] { const char * env = std::getenv("GGML_SYCL_CPU_Q8_ROW_GROUPS"); '
+                   'return env && std::strcmp(env, "1") == 0; }();')
 
 
 class ContractError(Exception):
@@ -127,7 +131,8 @@ def check_queue_wait(backend: str) -> None:
 def check_batched(dispatch: str) -> None:
     code = blank_comments(dispatch)
     run = flat(body_of(code, RUN_SIG, "W2"))
-    if run.count(TICK) != 1 or not run.endswith(TICK):
+    # A tick after `)` would be the body of a braceless condition.
+    if run.count(TICK) != 1 or not re.search(r"[;{}] " + re.escape(TICK) + "$", run):
         fail("W2", "the batched row loop does not end with its one watchdog tick (once per batch, not per row)")
     recipe = flat(body_of(code, RECIPE_SIG, "W6"))
     tail = (r"std::memcpy\(task\.output, output, rows \* static_cast<size_t>\(N\) \* sizeof\(float\)\); "
@@ -159,8 +164,10 @@ def check_no_polling(backend: str, dispatch: str, common: str) -> None:
     qw = body_of(blank_comments(backend), QUEUE_WAIT_SIG, "W4")
     if len(re.findall(r"\bgetenv\s*\(", qw)) != 1:
         fail("W4", "the queue wait reads an environment variable besides GGML_SYCL_WAIT_TRACE")
-    if re.search(r"\bgetenv\s*\(", body_of(blank_comments(dispatch), RUN_SIG, "W4")):
-        fail("W4", "the batched row loop reads an environment variable")
+    run = flat(body_of(blank_comments(dispatch), RUN_SIG, "W4"))
+    if len(re.findall(r"\bgetenv\s*\(", run)) != 1 or ROW_GROUPS_READ not in run:
+        fail("W4", "the batched row loop may read one environment variable, GGML_SYCL_CPU_Q8_ROW_GROUPS, once per "
+                   "process into a function-local static, and nothing else")
 
 
 def check_doc_and_banner(doc: str, common: str) -> None:
@@ -195,6 +202,8 @@ def self_test(s: dict) -> int:
         pass
 
     BATCH_TICK = r"\n\s*ggml_sycl_watchdog_heartbeat\(\);\n"
+    # The tick that ends the batched executor, with the definition that follows it.
+    LAST_TICK = r"\n\s*ggml_sycl_watchdog_heartbeat\(\);\n\}\n(\s*void ggml_sycl_cpu_expert_mul_mat_batched\()"
 
     def one(pattern: str, repl: str, text: str) -> str:
         """Exactly one substitution, or the mutant's anchor drifted: a W7 placement mutant whose insertion missed
@@ -268,6 +277,18 @@ def self_test(s: dict) -> int:
         ("queue wait gains a knob", "backend",
          sub(QW_UNTRACED_HEAD, r"\1        static const bool tick = std::getenv(\"GGML_SYCL_X\") != nullptr;\n\2"),
          "W4"),
+        ("batched loop gains a second environment read", "dispatch",
+         sub(r'(std::getenv\("GGML_SYCL_CPU_Q8_ROW_GROUPS"\);\n)', r'\1            std::getenv("GGML_SYCL_X");\n'), "W4"),
+        ("row groups read on every batch", "dispatch",
+         sub(r'static (const bool enabled = \[\] \{\n\s*const char \* env = std::getenv\("GGML_SYCL_CPU_Q8_ROW_GROUPS")', r"\1"),
+         "W4"),
+        ("batched loop ticks under group_q8", "dispatch",
+         lambda t: re.sub(LAST_TICK, r"\n    if (group_q8)\n        ggml_sycl_watchdog_heartbeat();\n}\n\1", t, count=1),
+         "W2"),
+        ("batched loop ticks under a new knob", "dispatch",
+         lambda t: re.sub(LAST_TICK, r'\n    static const bool tick = std::getenv("GGML_SYCL_X") != nullptr;\n'
+                          r"    if (tick) {\n        ggml_sycl_watchdog_heartbeat();\n    }\n}\n\1", t, count=1),
+         "W2"),
         ("catalog row not updated", "doc", sub(r" Progress is a host tick, judged only[^|]*\(llama\.cpp-4lnb\)\.", ""), "W5"),
         ("catalog row loses the drain knob", "doc", sub(r"`GGML_SYCL_DRAIN_INTERVAL`", "the drain interval"), "W5"),
         ("banner first line changed", "common", sub(r"No GPU progress for %lld ms", "No progress for %lld ms"), "W5"),
