@@ -18,6 +18,7 @@
 
 #include "ggml.h"
 #include "lightning-indexer-predicate.hpp"
+#include "sycl-kernel-profiler.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -179,57 +180,60 @@ inline void lightning_indexer_launch_impl(sycl::queue & queue, const lightning_i
     }
     const int64_t groups_x = dims.groups_x;
 
-    queue.parallel_for(
-        sycl::nd_range<2>(sycl::range<2>(dims.groups_y, groups_x * BLOCK_SIZE), sycl::range<2>(1, BLOCK_SIZE)),
-        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(LANES)]] {
-            const int64_t lid   = item.get_local_id(1);
-            const int64_t lane  = lid % LANES;
-            const int64_t block = (int64_t) item.get_group(0) * groups_x + (int64_t) item.get_group(1);
-            const int64_t row   = block * LIGHTNING_INDEXER_ROWS_PER_BLOCK + lid / LANES;
-            // `row` is uniform across the sub-group (a sub-group never spans two rows), so this return cannot
-            // split the reduction below
-            if (row >= n_rows) {
-                return;
-            }
+    ggml_sycl_profile_op(queue, "sycl.lightning_indexer", [&] {
+        return queue.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(dims.groups_y, groups_x * BLOCK_SIZE), sycl::range<2>(1, BLOCK_SIZE)),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(LANES)]] {
+                const int64_t lid   = item.get_local_id(1);
+                const int64_t lane  = lid % LANES;
+                const int64_t block = (int64_t) item.get_group(0) * groups_x + (int64_t) item.get_group(1);
+                const int64_t row   = block * LIGHTNING_INDEXER_ROWS_PER_BLOCK + lid / LANES;
+                // `row` is uniform across the sub-group (a sub-group never spans two rows), so this return cannot
+                // split the reduction below
+                if (row >= n_rows) {
+                    return;
+                }
 
-            const int64_t i_bs     = row / a.n_kv;
-            const int64_t i_kv     = row % a.n_kv;
-            const int64_t i_batch  = i_bs / a.n_stream;
-            const int64_t i_stream = i_bs % a.n_stream;
+                const int64_t i_bs     = row / a.n_kv;
+                const int64_t i_kv     = row % a.n_kv;
+                const int64_t i_batch  = i_bs / a.n_stream;
+                const int64_t i_stream = i_bs % a.n_stream;
 
-            const char * k_base = a.k + i_kv * a.nbk2 + i_stream * a.nbk3;
-            float        k_local[EPL];
-#pragma unroll
-            for (int j = 0; j < EPL; ++j) {
-                k_local[j] = lightning_indexer_k_elem<KT>(k_base, lane * EPL + j);
-            }
-
-            const char *  q_base = a.q + i_batch * a.nbq2 + i_stream * a.nbq3;
-            const float * w_base = (const float *) (a.w + i_batch * a.nbw1 + i_stream * a.nbw3);
-
-            float score = 0.0f;
-            for (int64_t h = 0; h < a.n_head; ++h) {
-                const float * q_row = (const float *) (q_base + h * a.nbq1);
-                float         dot   = 0.0f;
+                const char * k_base = a.k + i_kv * a.nbk2 + i_stream * a.nbk3;
+                float        k_local[EPL];
 #pragma unroll
                 for (int j = 0; j < EPL; ++j) {
-                    dot += q_row[lane * EPL + j] * k_local[j];
+                    k_local[j] = lightning_indexer_k_elem<KT>(k_base, lane * EPL + j);
                 }
-                dot = sycl::reduce_over_group(item.get_sub_group(), dot, sycl::plus<float>());
-                if (lane == 0) {
-                    score += sycl::max(dot, 0.0f) * w_base[h];
-                }
-            }
 
-            if (lane == 0) {
-                const sycl::half * m_base =
-                    (const sycl::half *) (a.m + i_batch * a.nbm1 + (i_stream % a.nem3) * a.nbm3);
-                // flat-index store: storing through a strided base pointer hangs/misroutes writes on this
-                // stack when n_batch * n_stream > 1
-                const int64_t dst_idx = i_kv + i_batch * (a.nb1 / sizeof(float)) + i_stream * (a.nb3 / sizeof(float));
-                a.dst[dst_idx]        = score + (float) m_base[i_kv];
-            }
-        });
+                const char *  q_base = a.q + i_batch * a.nbq2 + i_stream * a.nbq3;
+                const float * w_base = (const float *) (a.w + i_batch * a.nbw1 + i_stream * a.nbw3);
+
+                float score = 0.0f;
+                for (int64_t h = 0; h < a.n_head; ++h) {
+                    const float * q_row = (const float *) (q_base + h * a.nbq1);
+                    float         dot   = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < EPL; ++j) {
+                        dot += q_row[lane * EPL + j] * k_local[j];
+                    }
+                    dot = sycl::reduce_over_group(item.get_sub_group(), dot, sycl::plus<float>());
+                    if (lane == 0) {
+                        score += sycl::max(dot, 0.0f) * w_base[h];
+                    }
+                }
+
+                if (lane == 0) {
+                    const sycl::half * m_base =
+                        (const sycl::half *) (a.m + i_batch * a.nbm1 + (i_stream % a.nem3) * a.nbm3);
+                    // flat-index store: storing through a strided base pointer hangs/misroutes writes on this
+                    // stack when n_batch * n_stream > 1
+                    const int64_t dst_idx =
+                        i_kv + i_batch * (a.nb1 / sizeof(float)) + i_stream * (a.nb3 / sizeof(float));
+                    a.dst[dst_idx] = score + (float) m_base[i_kv];
+                }
+            });
+    });
 }
 
 template <int LANES, ggml_type KT>

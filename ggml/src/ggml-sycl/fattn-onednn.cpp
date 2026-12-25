@@ -6,6 +6,8 @@
 
 #include "fattn-onednn.hpp"
 
+#include "sycl-kernel-profiler.hpp"
+
 #if GGML_SYCL_DNNL
 
 #    include "common.hpp"
@@ -419,7 +421,23 @@ static sycl::event ggml_sycl_onednn_fa_materialize_one(sycl::queue &            
     const int64_t dst_nb2 = value_tensor ? desc.v_target_nb2 : desc.k_target_nb2;
 
     if (value_tensor) {
-        return stream.parallel_for<onednn_fa_materialize_v_kernel>(
+        return ggml_sycl_profile_op(stream, "sycl.fattn_materialize", [&] {
+            return stream.parallel_for<onednn_fa_materialize_v_kernel>(
+                sycl::range<3>((size_t) H_kv, (size_t) n_kv, (size_t) D), [=](sycl::id<3> idx) {
+                    const int    h = (int) idx[0];
+                    const int    t = (int) idx[1];
+                    const int    d = (int) idx[2];
+                    const size_t src_off =
+                        (size_t) h * (size_t) src_nb2 + (size_t) t * (size_t) src_nb1 + (size_t) d * sizeof(sycl::half);
+                    const size_t dst_off =
+                        (size_t) h * (size_t) dst_nb2 + (size_t) t * (size_t) dst_nb1 + (size_t) d * sizeof(sycl::half);
+                    reinterpret_cast<sycl::half *>(dst + dst_off)[0] =
+                        reinterpret_cast<const sycl::half *>(src + src_off)[0];
+                });
+        });
+    }
+    return ggml_sycl_profile_op(stream, "sycl.fattn_materialize", [&] {
+        return stream.parallel_for<onednn_fa_materialize_k_kernel>(
             sycl::range<3>((size_t) H_kv, (size_t) n_kv, (size_t) D), [=](sycl::id<3> idx) {
                 const int    h = (int) idx[0];
                 const int    t = (int) idx[1];
@@ -431,18 +449,7 @@ static sycl::event ggml_sycl_onednn_fa_materialize_one(sycl::queue &            
                 reinterpret_cast<sycl::half *>(dst + dst_off)[0] =
                     reinterpret_cast<const sycl::half *>(src + src_off)[0];
             });
-    }
-    return stream.parallel_for<onednn_fa_materialize_k_kernel>(
-        sycl::range<3>((size_t) H_kv, (size_t) n_kv, (size_t) D), [=](sycl::id<3> idx) {
-            const int    h = (int) idx[0];
-            const int    t = (int) idx[1];
-            const int    d = (int) idx[2];
-            const size_t src_off =
-                (size_t) h * (size_t) src_nb2 + (size_t) t * (size_t) src_nb1 + (size_t) d * sizeof(sycl::half);
-            const size_t dst_off =
-                (size_t) h * (size_t) dst_nb2 + (size_t) t * (size_t) dst_nb1 + (size_t) d * sizeof(sycl::half);
-            reinterpret_cast<sycl::half *>(dst + dst_off)[0] = reinterpret_cast<const sycl::half *>(src + src_off)[0];
-        });
+    });
 }
 
 static bool ggml_sycl_flash_attn_ext_onednn_materialize_q_f32(const fattn_params &                  params,
@@ -500,18 +507,20 @@ static bool ggml_sycl_flash_attn_ext_onednn_materialize_q_f32(const fattn_params
     // observable here without a wait, matching the no-host-waits convention
     // used elsewhere in this backend (see e.g. ggml_sycl_graph_safe_memcpy).
     try {
-        out->q_evt = stream.parallel_for<onednn_fa_materialize_q_f32_kernel>(
-            sycl::range<3>((size_t) H_q, (size_t) n_q, (size_t) D), [=](sycl::id<3> idx) {
-                const int64_t h = (int64_t) idx[0];
-                const int64_t t = (int64_t) idx[1];
-                const int64_t d = (int64_t) idx[2];
-                const size_t  src_off =
-                    (size_t) h * (size_t) src_nb2 + (size_t) t * (size_t) src_nb1 + (size_t) d * sizeof(float);
-                const size_t dst_off =
-                    (size_t) h * (size_t) dst_nb2 + (size_t) t * (size_t) dst_nb1 + (size_t) d * sizeof(sycl::half);
-                reinterpret_cast<sycl::half *>(dst + dst_off)[0] =
-                    static_cast<sycl::half>(reinterpret_cast<const float *>(src + src_off)[0]);
-            });
+        out->q_evt = ggml_sycl_profile_op(stream, "sycl.fattn_materialize", [&] {
+            return stream.parallel_for<onednn_fa_materialize_q_f32_kernel>(
+                sycl::range<3>((size_t) H_q, (size_t) n_q, (size_t) D), [=](sycl::id<3> idx) {
+                    const int64_t h = (int64_t) idx[0];
+                    const int64_t t = (int64_t) idx[1];
+                    const int64_t d = (int64_t) idx[2];
+                    const size_t  src_off =
+                        (size_t) h * (size_t) src_nb2 + (size_t) t * (size_t) src_nb1 + (size_t) d * sizeof(float);
+                    const size_t dst_off =
+                        (size_t) h * (size_t) dst_nb2 + (size_t) t * (size_t) dst_nb1 + (size_t) d * sizeof(sycl::half);
+                    reinterpret_cast<sycl::half *>(dst + dst_off)[0] =
+                        static_cast<sycl::half>(reinterpret_cast<const float *>(src + src_off)[0]);
+                });
+        });
     } catch (const std::exception & e) {
         if (std::getenv("GGML_SYCL_FA_DISPATCH_DEBUG")) {
             fprintf(stderr, "[SYCL] fattn: oneDNN materialized Q repack failed: %s\n", e.what());

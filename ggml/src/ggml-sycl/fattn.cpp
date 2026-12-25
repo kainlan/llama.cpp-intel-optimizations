@@ -1519,10 +1519,12 @@ void ggml_sycl_v2_pre_allocate_buffers(ggml_backend_sycl_context & ctx, ggml_cgr
 
     // Pre-fill identity block table (needed for graph recording)
     // This is a kernel launch, which is fine during graph recording prep
-    ctx.stream()->parallel_for<class fattn_v2_fill_block_table_kernel>(
-        sycl::range<1>(block_table_size), [block_table_ptr = v2_auto.block_table](sycl::id<1> idx) {
-            block_table_ptr[idx] = static_cast<int32_t>(idx[0]);
-        });
+    ggml_sycl_profile_op(*ctx.stream(), "sycl.fattn_setup", [&] {
+        return ctx.stream()->parallel_for<class fattn_v2_fill_block_table_kernel>(
+            sycl::range<1>(block_table_size), [block_table_ptr = v2_auto.block_table](sycl::id<1> idx) {
+                block_table_ptr[idx] = static_cast<int32_t>(idx[0]);
+            });
+    });
 
     // Wait for pre-allocation to complete before graph recording starts
     ctx.stream()->wait();
@@ -4628,15 +4630,19 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
             if (use_v2_dispatch && v2_auto.block_table && v2_auto.seq_lens) {
                 // Fill identity block table: block_table[i] = i
                 // Use a kernel for efficiency (parallel fill)
-                ctx.stream()->parallel_for<class fattn_v2_fill_block_table_runtime_kernel>(
-                    sycl::range<1>(block_table_size), [block_table_ptr = v2_auto.block_table](sycl::id<1> idx) {
-                        block_table_ptr[idx] = static_cast<int32_t>(idx[0]);
-                    });
+                ggml_sycl_profile_op(*ctx.stream(), "sycl.fattn_setup", [&] {
+                    return ctx.stream()->parallel_for<class fattn_v2_fill_block_table_runtime_kernel>(
+                        sycl::range<1>(block_table_size), [block_table_ptr = v2_auto.block_table](sycl::id<1> idx) {
+                            block_table_ptr[idx] = static_cast<int32_t>(idx[0]);
+                        });
+                });
 
                 // Fill seq_lens: all sequences have the same context length
-                ctx.stream()->parallel_for<class fattn_v2_fill_seq_lens_kernel>(
-                    sycl::range<1>(seq_lens_size), [seq_lens_ptr = v2_auto.seq_lens, ctx_len = max_context_len](
-                                                       sycl::id<1> idx) { seq_lens_ptr[idx] = ctx_len; });
+                ggml_sycl_profile_op(*ctx.stream(), "sycl.fattn_setup", [&] {
+                    return ctx.stream()->parallel_for<class fattn_v2_fill_seq_lens_kernel>(
+                        sycl::range<1>(seq_lens_size), [seq_lens_ptr = v2_auto.seq_lens, ctx_len = max_context_len](
+                                                           sycl::id<1> idx) { seq_lens_ptr[idx] = ctx_len; });
+                });
 
                 // Note: In-order queue ensures parallel_for fills complete before V2 kernel
 
