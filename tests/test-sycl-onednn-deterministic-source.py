@@ -498,8 +498,8 @@ def self_test(raws: dict[str, str]) -> int:
                     "        auto softmax_pd"))])
     # A function taking an attribute by reference is handed one the helper never saw.
     expect_fail("get-or-create-with-fresh-attr", "D5", gemm,
-                [("cache.get_or_create(key, eng, a_md, b_any_md, c_md, attr);",
-                  "cache.get_or_create(key, eng, a_md, b_any_md, c_md, {});")])
+                [("cache.get_or_create(\"woq_q4_0\", key, eng, a_md, b_any_md, c_md, attr);",
+                  "cache.get_or_create(\"woq_q4_0\", key, eng, a_md, b_any_md, c_md, {});")])
     # The kernel bench's references time the primitive the backend runs.
     expect_fail("tools-ref-attr-without-helper", "D3", f"{TOOLS_REF_DIR}/onednn_woq_gemm.cpp",
                 [("    dnnl::primitive_attr attr;\n    ggml_sycl_dnnl_attr_set_reproducible(attr);\n",

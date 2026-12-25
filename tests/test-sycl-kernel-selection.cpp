@@ -31,7 +31,7 @@ static bool test_invalid_device_returns_nullopt() {
 
     // Invalid device ID -1
     // No MUL_MAT node: a nullptr dst keeps the f16 dequant arm's MMQ types on MMQ (Q4_0 is not one of them).
-    auto result = ggml_sycl_select_preferred_kernel(src0, src1, -1, std::nullopt, nullptr);
+    auto result = ggml_sycl_select_preferred_kernel(nullptr, src0, src1, -1, std::nullopt, nullptr);
 
     ggml_free(ctx);
 
@@ -68,7 +68,7 @@ static bool test_batch1_selects_dmmv_or_mmvq() {
     ggml_set_name(src1, "test_input");
 
     // No MUL_MAT node: a nullptr dst keeps the f16 dequant arm's MMQ types on MMQ (Q4_0 is not one of them).
-    auto result = ggml_sycl_select_preferred_kernel(src0, src1, 0, std::nullopt, nullptr);
+    auto result = ggml_sycl_select_preferred_kernel(nullptr, src0, src1, 0, std::nullopt, nullptr);
 
     ggml_free(ctx);
     ggml_backend_free(backend);
@@ -125,7 +125,7 @@ static bool test_force_kernel_override() {
     // Force MMQ_AOS (AOS layout works without buffer setup)
     // No MUL_MAT node: a nullptr dst keeps the f16 dequant arm's MMQ types on MMQ (Q4_0 is not one of them).
     auto result = ggml_sycl_select_preferred_kernel(
-        src0, src1, 0, std::optional<ggml_sycl_mul_mat_kernel>(ggml_sycl_mul_mat_kernel::MMQ_AOS), nullptr);
+        nullptr, src0, src1, 0, std::optional<ggml_sycl_mul_mat_kernel>(ggml_sycl_mul_mat_kernel::MMQ_AOS), nullptr);
 
     ggml_free(ctx);
     ggml_backend_free(backend);
