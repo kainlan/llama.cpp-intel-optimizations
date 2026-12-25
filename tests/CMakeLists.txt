@@ -337,6 +337,18 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-server-component.cpp  LABEL behavior)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
+    if (NOT WIN32)
+        # the server's tree drafting (--spec-draft-tree), in this process, on a tiny target and DFlash2 draft written by
+        # the test (d9ds). Loads models, so `model`; CPU only
+        llama_build_and_test(test-server-draft-tree.cpp LABEL model)
+        target_include_directories(test-server-draft-tree PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+        target_link_libraries(test-server-draft-tree PRIVATE server-context)
+        if (GGML_SYCL)
+            set_tests_properties(test-server-draft-tree PROPERTIES
+                ENVIRONMENT
+                "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}")
+        endif()
+    endif()
     llama_build_and_test(test-json-schema-to-grammar.cpp  LABEL behavior)
 
     if (NOT GGML_BACKEND_DL)
