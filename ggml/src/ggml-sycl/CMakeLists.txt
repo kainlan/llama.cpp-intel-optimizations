@@ -150,8 +150,8 @@ if (BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/../../../scripts/check-sycl-counter-dump.py
                 --root ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
-    # The gate reads every function body of the backend and takes about 9 minutes on this tree (535 s measured). Its
-    # own TIMEOUT stands above a sweep's shorter --timeout, which would stop it before it reports.
+    # The gate checks the whole backend once per mutant (76): about a minute of CPU on this tree. Its own TIMEOUT
+    # stands above a sweep's shorter --timeout, because a loaded host stretches it.
     set_tests_properties(test-sycl-counter-dump-gate PROPERTIES LABELS "sycl;source-contract;host;python"
                                                                 TIMEOUT 1200)
     # llama.cpp-moua L4: every "Proc name:" in ggml-sycl.h has an unconditional registration arm and a definition,
