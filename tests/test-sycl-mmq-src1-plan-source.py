@@ -914,8 +914,7 @@ def evaluate(backend, common, cache, zone):
     # difference between zones would otherwise be invisible).
     landing_fn = function_body(backend, r"static void ggml_sycl_log_compute_buffer_landing\([^)]*\)\s*\{") or ""
     results["each flagged compute buffer's landing zone is printed by name and size"] = \
-        "[SCRATCH-STATS]" in landing_fn and "compute_buffer=%s" in landing_fn and "size=%.1f MB" in landing_fn and \
-        "zone=%s" in landing_fn and "GGML_LOG_WARN" in landing_fn and \
+        re.search(r'GGML_LOG_WARN\(\s*"\[SCRATCH-STATS\][^"]*compute_buffer=%s size=%\.1f MB zone=%s', landing_fn) is not None and \
         re.search(r"if\s*\(\s*ggml_backend_buffer_t\s+published\s*=\s*ggml_backend_sycl_buffer_publish\(\s*buft\s*,\s*ctx\s*,\s*size\s*,\s*\"arena RUNTIME zone\"\s*\)\s*\)\s*\{\s*"
                   r"if\s*\(\s*kv_zone_first\s*\)\s*\{\s*ggml_sycl_log_compute_buffer_landing\(\s*buft_ctx->device\s*,\s*buft_ctx->name\s*,\s*size\s*,\s*landed_zone\s*\)",
                   backend[flag_site:flag_site + 3200]) is not None and \
@@ -1891,8 +1890,9 @@ if args.self_test:
                  "                    kv_req.intent.constraints.spill_to_kv_zone_before_raw = true;"), common, cache, zone)),
         ("landing line dropped", "each flagged compute buffer's landing zone is printed by name and size",
          (mutate(backend, "ggml_sycl_log_compute_buffer_landing(buft_ctx->device,", "ggml_sycl_XXXX(buft_ctx->device,"), common, cache, zone)),
+        # the opt-in [SYCL-Q4R-PLAN] line above it prints zone=%s too, so the anchor is the WARN line's own text
         ("landing line without the zone", "each flagged compute buffer's landing zone is printed by name and size",
-         (mutate_in_func(backend, r"static void ggml_sycl_log_compute_buffer_landing\(", "zone=%s", "zone=?"), common, cache, zone)),
+         (mutate_in_func(backend, r"static void ggml_sycl_log_compute_buffer_landing\(", "MB zone=%s", "MB zone=?"), common, cache, zone)),
         ("F3 text not net of KV", "the F3 refusal says its figure is net of the KV-zone room",
          (mutate_in_func(backend, r"static bool ggml_sycl_check_hold_spill_headroom\(", "net of the KV", "net of the XX"), common, cache, zone)),
         # review r5: each of these survived every gate and every unit test.
