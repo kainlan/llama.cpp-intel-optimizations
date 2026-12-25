@@ -225,6 +225,18 @@ def claim_transaction_claims_after_commit_before_hold(sycl: str) -> bool:
             and txn.count("ggml_sycl_moe_host_scatter_claim_plan(") == 1)
 
 
+def claim_transaction_claims_qwen4_gdn_scratch(sycl: str) -> bool:
+    """llama.cpp-p1ia: the publish path claims the planned Qwen4 recurrent-layer scratch too, once, as the statement
+    right after the scatter claim, at its whole plan."""
+    text = norm(sycl)
+    txn = body(text, TXN_SIG)
+    helper = body(text, "static void ggml_sycl_qwen4_gdn_claim_plan(ggml_backend_sycl_context & ctx)")
+    claims = "ggml_sycl_moe_host_scatter_claim_plan(*ctx); ggml_sycl_qwen4_gdn_claim_plan(*ctx);"
+    return (claims in txn and txn.count("ggml_sycl_qwen4_gdn_claim_plan(") == 1
+            and "planned = ggml_sycl::unified_cache_get_planned_qwen4_gdn_scratch_bytes(d);" in helper
+            and "ctx.qwen4_gdn_scratch.ensure_buffer(planned, d, *ctx.stream(d, 0))" in helper)
+
+
 def claim_helper_claims_the_whole_plan(sycl: str) -> bool:
     """The helper sizes the claim from the published plan, skips a scratch already at plan, claims through the
     context's own scratch on its in-order stream, and reports a failed claim instead of aborting."""
@@ -660,6 +672,15 @@ def test_mutant_zone_requirement_counting_one_context_fails():
 
 def test_mutant_no_claim_fails():
     assert not claim_transaction_claims_after_commit_before_hold(_once(SYCL, _CLAIM_CALL, "", within=TXN_SIG))
+
+
+def test_qwen4_gdn_scratch_is_claimed_at_publish():
+    assert claim_transaction_claims_qwen4_gdn_scratch(SYCL)
+
+
+def test_mutant_no_qwen4_gdn_claim_fails():
+    assert not claim_transaction_claims_qwen4_gdn_scratch(
+        _once(SYCL, "ggml_sycl_qwen4_gdn_claim_plan(*ctx);", "", within=TXN_SIG))
 
 
 def test_mutant_claim_after_the_hold_refresh_fails():
