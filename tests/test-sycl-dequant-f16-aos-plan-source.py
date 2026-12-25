@@ -44,7 +44,9 @@ With GGML_SYCL_ONEDNN_PP_TRACE=1 the arm prints one WARN line per conversion
 llama.cpp-wr5u: a Q4_0 weight whose f16 copy does not fit the planned pair runs in chunks, and the plan holds no
 dense copy of it. A chunked product that ran marks the op dispatched (without that, MMQ_SOA rewrote dst from 8-bit
 activations); one that declined skips the whole-weight f16 route; and the legacy f16 arm refuses the weight before it
-draws a buffer.
+draws a buffer. A tiling row leaves the plan only for the LM head and a draft model's fc, whose layout the name rule
+decides at load too: the gate pins that the model loader registers no usage for them, so a registration added there
+turns it red.
 
 Run with --self-test to prove every check fires against a mutant of the thing it requires.
 """
@@ -64,6 +66,7 @@ parser.add_argument("--backend", default=str(sycl / "ggml-sycl.cpp"))
 parser.add_argument("--convert", default=str(sycl / "convert.cpp"))
 parser.add_argument("--catalog", default=str(root / "docs/backend/sycl-env-vars.md"))
 parser.add_argument("--selection", default=str(sycl / "kernel-selection.hpp"))
+parser.add_argument("--loader", default=str(root / "src/llama-model-loader.cpp"))
 parser.add_argument("--self-test", action="store_true")
 args = parser.parse_args()
 
@@ -97,6 +100,11 @@ CHUNKED_ROUTE_A = "if (chunked == ggml_sycl_chunked_f16::NOT_CHUNKED && onednn_p
 CHUNKED_LEGACY = "the legacy f16 arm refuses a chunked weight before it draws a buffer"
 CHUNKED_THROW = ('throw ggml_sycl_fallback_error("mul_mat\'s f16 arm has no planned dense copy of a chunked Q4_0 '
                  'weight");')
+UNREGISTERED = "the model loader registers no usage for the LM head or a draft model's fc"
+USAGE_SIG = "auto usage_from_tensor = [](llm_tensor t) -> ggml_backend_sycl_tensor_usage {"
+OUTPUT_UNKNOWN = "case LLM_TENSOR_OUTPUT: return GGML_SYCL_TENSOR_USAGE_UNKNOWN;"
+DEFAULT_UNKNOWN = "default: return GGML_SYCL_TENSOR_USAGE_UNKNOWN;"
+UNKNOWN_STORES_NOTHING = "if (mapped == tensor_usage::UNKNOWN) { return true; }"
 ADMISSION = ("the router helper admits through the planner's one admission function and takes the batch from the one "
              "PP admission, once each, and compares no batch itself")
 # The loaded-layout helper's refusals, each with the conversion it must precede: a refusal deleted or moved past its
@@ -396,6 +404,10 @@ def check(srcs):
         nows("if (ggml_sycl_q4_0_chunked_f16_weight(src0, ctx.device).rows_per_chunk != 0) { "
              "throw ggml_sycl_fallback_error("))
     results[CHUNKED_LEGACY] = 0 <= refuses_at < op_body.find(nows("sycl::half * src0_pp_scratch = nullptr;"))
+    usage_fn = nows(function_body(strip_comments(srcs["loader"]), USAGE_SIG))
+    results[UNREGISTERED] = (
+        nows(OUTPUT_UNKNOWN) in usage_fn and nows(DEFAULT_UNKNOWN) in usage_fn and "LLM_TENSOR_FC:" not in usage_fn
+        and nows(UNKNOWN_STORES_NOTHING) in nows(backend_code))
     return results
 
 
@@ -421,6 +433,7 @@ sources = {
     "convert": Path(args.convert).read_text(),
     "catalog": Path(args.catalog).read_text(),
     "selection": Path(args.selection).read_text(),
+    "loader": Path(args.loader).read_text(),
 }
 results = check(sources)
 
@@ -637,6 +650,10 @@ if args.self_test:
          CHUNKED_DONE_EXPR + " if (used_onednn_fp16) { unified_dispatched = true; }", CHUNKED_DONE_EXPR),
         (CHUNKED_DECLINED, "backend", CHUNKED_ROUTE_A, "if (onednn_pp_candidate) {"),
         (CHUNKED_LEGACY, "backend", CHUNKED_THROW, ""),
+        (UNREGISTERED, "loader", OUTPUT_UNKNOWN, "case LLM_TENSOR_OUTPUT: return GGML_SYCL_TENSOR_USAGE_FFN_WEIGHT;"),
+        (UNREGISTERED, "loader", DEFAULT_UNKNOWN, "default: return GGML_SYCL_TENSOR_USAGE_FFN_WEIGHT;"),
+        (UNREGISTERED, "loader", "case LLM_TENSOR_FFN_GATE:", "case LLM_TENSOR_FC: case LLM_TENSOR_FFN_GATE:"),
+        (UNREGISTERED, "backend", UNKNOWN_STORES_NOTHING, "if (mapped == tensor_usage::UNKNOWN) {}"),
     ]
     covered = {name for name, *_ in mutants}
     dead = [name for name in results if name not in covered]

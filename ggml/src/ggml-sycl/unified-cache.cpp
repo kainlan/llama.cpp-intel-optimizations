@@ -26954,6 +26954,18 @@ bool unified_cache_reserve_onednn_scratch(int device_id, size_t weights_size, si
     return cache->reserve_onednn_scratch(weights_size, activations_size);
 }
 
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+// A device test's stand-in for the planned oneDNN PP pair (ggml_sycl::test_set_chunked_f16_pair): a process that loads
+// no model has none planned.
+static std::atomic<size_t> g_test_chunked_f16_pair_weights{ 0 };
+static std::atomic<size_t> g_test_chunked_f16_pair_activations{ 0 };
+
+void test_set_chunked_f16_pair(size_t weights_bytes, size_t activations_bytes) {
+    g_test_chunked_f16_pair_weights.store(weights_bytes, std::memory_order_release);
+    g_test_chunked_f16_pair_activations.store(activations_bytes, std::memory_order_release);
+}
+#endif
+
 // The most an op's f16 pair may be for the ONEDNN zone to count it as planned, and the planned halves, read once from
 // the cache's admission (unified_cache::onednn_pp_admission): the plan its zone sizing stored when it kept or built the
 // zone (see unified_cache::onednn_zone_plan_ for a zone with none stored) over the zone's capacity, bounded by
@@ -26977,6 +26989,21 @@ bool unified_cache_get_onednn_pp_pair_bound(int      device_id,
     if (!cache || !cache->arena_active()) {
         return false;
     }
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    if (const size_t weights = g_test_chunked_f16_pair_weights.load(std::memory_order_acquire)) {
+        const size_t activations = g_test_chunked_f16_pair_activations.load(std::memory_order_acquire);
+        if (bound) {
+            *bound = weights + activations;
+        }
+        if (planned_weights) {
+            *planned_weights = weights;
+        }
+        if (planned_activations) {
+            *planned_activations = activations;
+        }
+        return true;
+    }
+#endif
     // One read: the bound and the planned halves describe the same stored plan, by the formula the dense scratch plan
     // settles on (unified_cache::onednn_pp_admission).
     const zone_onednn_pp_admission admission = cache->onednn_pp_admission();

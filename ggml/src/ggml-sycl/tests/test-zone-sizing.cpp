@@ -5863,6 +5863,42 @@ int main() {
         plain[0].dequant_f16_chunkable   = true;
         plain[0].pp_scratch_type_enabled = false;
         CHECK(zone_scoped_maxima(plain).dequant_f16_weight_bytes == fc_copy, "scratch off: counts always");
+
+        // Which weights the planner may take for SOA before there is a tensor. A tile is 32 blocks, 1024 values: the
+        // drafter's fc row of 33280 does not tile, the row of an fc of 20480 x 4096 does.
+        const auto soa_facts = [](const char * name, int64_t ne0) {
+            ggml_sycl::zone_q4_0_certain_soa_facts facts;
+            facts.name            = name;
+            facts.row_elements    = ne0;
+            facts.tile_elements   = 1024;
+            facts.reorder_allowed = true;
+            facts.output_head     = std::strcmp(name, "output.weight") == 0;
+            facts.policy_soa      = true;
+            return facts;
+        };
+        const auto certain = [](const ggml_sycl::zone_q4_0_certain_soa_facts & facts) {
+            return ggml_sycl::zone_q4_0_certain_soa(facts);
+        };
+        CHECK(certain(soa_facts("fc.weight", 33280)), "an fc row that does not tile");
+        CHECK(certain(soa_facts("fc.weight", 20480)), "a tiling fc: the loader registers no usage for it");
+        CHECK(certain(soa_facts("output.weight", 20480)), "a tiling output head likewise");
+        CHECK(!certain(soa_facts("blk.0.ffn_gate_shexp.weight", 20480)),
+              "a tiling row the loader may register FFN is stored COALESCED");
+        CHECK(certain(soa_facts("blk.0.ffn_gate_shexp.weight", 33280)), "the same name, a row that does not tile");
+        auto facts             = soa_facts("fc.weight", 20480);
+        facts.policy_soa       = false;
+        facts.policy_coalesced = true;
+        CHECK(!certain(facts), "a tiling row the policy answers COALESCED for");
+        facts.row_elements = 33280;
+        CHECK(certain(facts), "COALESCED on a row that does not tile is stored SOA");
+        facts.policy_coalesced = false;
+        CHECK(!certain(facts), "a policy that answers neither");
+        facts                = soa_facts("fc.weight", 33280);
+        facts.override_other = true;
+        CHECK(!certain(facts), "an override for another layout");
+        facts                 = soa_facts("fc.weight", 33280);
+        facts.reorder_allowed = false;
+        CHECK(!certain(facts), "no reorder");
     }
 
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");
