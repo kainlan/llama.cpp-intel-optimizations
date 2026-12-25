@@ -1144,6 +1144,9 @@ int main(void) {
     int n_fail = 0;
     for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (!dev) {
+            continue;
+        }
         ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
         if (!backend) {
             printf("%s: failed to init, skipped\n", ggml_backend_dev_name(dev));
