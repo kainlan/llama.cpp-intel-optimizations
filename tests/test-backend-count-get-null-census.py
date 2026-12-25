@@ -25,7 +25,12 @@ EXPECTED_BY_FILE = {
     "src/llama-lazy-storage.cpp": 1,
     "src/llama-model.cpp": 3,
     "src/llama.cpp": 3,
+    # upstream's split of test-backend-ops into one file per op group: main.cpp
+    # has its own copy of the two device walks
     "tests/test-backend-ops.cpp": 2,
+    "tests/test-backend-ops/main.cpp": 2,
+    "tests/test-backend-allreduce.cpp": 1,
+    "tests/test-moe-cache-ops.cpp": 1,
     # upstream's new device-enumerating tests: each walks 0..count and the
     # fork null-checks every get (a disabled device slot reads back as null)
     "tests/test-backend-sched.cpp": 1,
@@ -62,7 +67,10 @@ def source_files():
     for path in ROOT.rglob("*"):
         if not path.is_file() or path.suffix not in SOURCE_SUFFIXES:
             continue
-        if any(part in {".git", "build", "vendor"} for part in path.parts):
+        # Relative parts: the checkout itself may live under .codescout. That
+        # directory is untracked scratch, nested worktrees of this repository
+        # included (see REPO_SKIP_DIRS in scripts/check-sycl-alloc-zone-contract.py).
+        if any(part in {".git", ".codescout", "build", "vendor"} for part in path.relative_to(ROOT).parts):
             continue
         yield path
 
@@ -132,14 +140,16 @@ expected_classes = Counter({
     # `dev ? ... : nullptr` registry walk is the 28th, and the five
     # device-enumerating tests added by the upstream sync (backend-ops, sched,
     # tensor, fp8, sleep) make it 33; the two walks in upstream's
-    # test-mtmd-model.cpp (aa16847 sync) make it 35.
-    "null-checked-consumer": 35,
+    # test-mtmd-model.cpp (aa16847 sync) make it 35. The probe harness no longer
+    # walks the registry (llama.cpp-6ky6): 34. backend-ops/main.cpp's two walks,
+    # backend-allreduce's and moe-cache-ops' make it 38.
+    "null-checked-consumer": 38,
     "comparison-only": 9,
 })
 if classified != expected_classes:
     fail(f"classification drifted: {dict(classified)}")
-if sum(classified.values()) != 44:
-    fail(f"expected 44 classified calls, found {sum(classified.values())}")
+if sum(classified.values()) != 47:
+    fail(f"expected 47 classified calls, found {sum(classified.values())}")
 if Counter({path: count for path, count in COMPARISON_ONLY.items()}) != Counter(
     relative
     for relative, text, match, line in calls
@@ -149,5 +159,5 @@ if Counter({path: count for path, count in COMPARISON_ONLY.items()}) != Counter(
 
 print(
     "backend count/get census: PASS "
-    "(44/44 classified: 35 null-checked, 9 comparison-only; unsafe 0)"
+    "(47/47 classified: 38 null-checked, 9 comparison-only; unsafe 0)"
 )
