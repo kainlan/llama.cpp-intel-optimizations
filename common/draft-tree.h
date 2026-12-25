@@ -1,6 +1,9 @@
 // A tree of drafted candidates, verified by the target in one pass (llama.cpp-d9ds).
 //
-// The pass has one row for the anchor and one per node: row 0 is the anchor, row i + 1 is node i of the tree.
+// The pass has one row for the anchor and one per node: row 0 is the anchor, row i + 1 is node i of the tree. With
+// the anchor at batch index b and position p, node i is batch index b + i + 1 with parent b + parent + 1 and position
+// p + depth. To keep a path: leaf = b + (path.empty() ? 0 : path.back() + 1), pos_next = p + path.size() + 1.
+// An empty tree sets no parent, so that decode is an ordinary one: leaf = -1.
 
 #pragma once
 
@@ -23,6 +26,9 @@ using common_draft_tree = std::vector<common_draft_tree_node>;
 
 // The n_nodes most probable nodes, where a node's probability is the product along its path of the softmax of its
 // score row divided by temp. It has fewer nodes only if the candidates to max_depth do not give as many.
+// temp must be above 0; it scales the drafter's scores and is not the request's temperature (0 when greedy).
+// Ties: the shallower node, then the parent taken earlier, then the earlier candidate. Of two candidates with
+// the same token at one position, only the better one becomes a child, so siblings never share a token.
 //
 // rows: one DFlash-2 selector row per drafted position, stride floats apart: k token ids (as floats), then k x k scores,
 // score[p*k + c] = candidate c after candidate p of the position before. At the first position every p reads the same.

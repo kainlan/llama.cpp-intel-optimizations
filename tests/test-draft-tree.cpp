@@ -151,7 +151,7 @@ static void test_brute_force() {
     size_t n_case = 0;
     for (const auto & shape : shapes) {
         for (int round = 0; round < 20; ++round) {
-            table t(shape.second, shape.first);
+            table t(shape.second, shape.first, 3);
             t.randomize(rng);
 
             const float temp = 0.5f + 0.25f * (round % 7);
@@ -223,6 +223,11 @@ static void test_ties() {
     }
     assert((paths(sure.build(3, 3, 1.0f)) == std::vector<std::string>{ "b", "bb", "bbb" }));
 
+    // the only likely child of `a` is as probable as `b`: the shallower node is taken
+    table level(2, 2);
+    level.score(1, 0, 0) = 1000.0f;
+    assert((paths(level.build(2, 2, 1.0f)) == std::vector<std::string>{ "a", "b" }));
+
     printf("%s: OK\n", __func__);
 }
 
@@ -247,6 +252,13 @@ static void test_few_candidates() {
     const auto tree = dup.build(15, 7, 1.0f);
     assert(tree.size() == 2 + 2 * 2);
     check_order(tree, dup, 7);
+    for (const auto & node : tree) {
+        const size_t d = node.depth - 1;
+        const size_t p = node.parent < 0 ? 0 : tree[node.parent].cand;
+        for (size_t c = 0; c < dup.k; ++c) {
+            assert(dup.id(d, c) != dup.id(d, node.cand) || dup.score(d, p, c) <= dup.score(d, p, node.cand));
+        }
+    }
 
     printf("%s: OK\n", __func__);
 }
@@ -322,6 +334,9 @@ static void test_walk() {
     eog = tree;
     eog[4].token = EOG;
     check(eog, { 10, 21, EOG, 99 }, { 0, 3, 4 }, { 0, 1, 4, 5 });
+    // only its own children hold the walk back, wherever they stand behind it
+    eog = tree; eog[0].token = EOG; check(eog, { EOG },     {},    { 0 });
+    eog = tree; eog[1].token = EOG; check(eog, { EOG, 99 }, { 1 }, { 0, 2 });
     // clang-format on
 
     printf("%s: OK\n", __func__);
