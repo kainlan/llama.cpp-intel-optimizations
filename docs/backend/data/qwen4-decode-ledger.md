@@ -76,13 +76,18 @@ upper bound is 13,363 us. Three things to know about this verdict:
 - The figure is not a forecast of the gain. A fused kernel still does part of that work, and it also removes gaps, which
   are not measured. 992 us of it sit in the sparse-attention layers, where package 2 reaches the MoE block only.
 
-**Package 4: build for speed.** Ten layers at 195.2 us are 8.1% of the step; the bar is 5%.
+**Package 4: build for speed, by a thin margin.** The masked kernel takes 132.8 us of device time a layer at 8,192
+cells: ten layers are 5.5% of the step, and the bar is 5%. In the profiled run, with about 4,600 cells in use, it took
+76.4 us a layer, 3.2% of the step. So the gain at a shallow fill is at most about 3%; it grows with the fill.
 
 | Attention at | 1,792 | 2,048 | 8,192 | 32,768 | 131,072 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `gpu_chain` median us a layer, two halves | 83.6 / 83.3 | 86.7 / 86.8 | 194.2 / 196.3 | 672.9 / 673.8 | 2,303.7 / 2,300.6 |
+| device time, median us a layer | 31.1 | 34.8 | 132.8 | 508.5 | 2,045.7 |
+| `gpu_chain` wall time, median us a layer, two halves | 83.6 / 83.3 | 86.7 / 86.8 | 194.2 / 196.3 | 672.9 / 673.8 | 2,303.7 / 2,300.6 |
 
-Archive `measurements/q4i-attn-time-9fa93ad48f`.
+The first version of this page decided on the wall time, 8.1% of the step. That was wrong: the wall time also holds the
+upload of the new K and V row and the start of a graph for one layer, which a faster kernel does not remove. Archives
+`measurements/pdlw-prof-parity` (device time, `GGML_SYCL_KERNEL_PROFILE=1`) and `measurements/q4i-attn-time-9fa93ad48f`.
 
 ## Commands (lead only, GPU)
 
@@ -130,4 +135,5 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 GGML_CPU_FA_F16_ROWS=1 LLAMA_KV_ROWS_DISABLE
 
 Expected: `K1_TIME {"kv":8192,...` and the same for 32768 and 131072, a `K1_TIME_CHECK` `PASS` for each, then
 `K1_TIME_DONE`. 131,072 cells hold about 2.7 GB of K and V on the card. A check failure stops the later sizes. Pass
-the mean of the two `gpu_chain` medians at 8192 as `--attn-us` to the script.
+the median device time of `fattn.decode.esimd_partitioned` at 8192 as `--attn-us` to the script: run the command with
+`GGML_SYCL_KERNEL_PROFILE=1 GGML_SYCL_KERNEL_PROFILE_RAW=1`. The launches come in five equal groups, one a size.

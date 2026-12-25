@@ -117,6 +117,7 @@
 #include "ggml-sycl/exit-settle.hpp"
 #include "ggml-sycl/expert-slot.hpp"
 #include "ggml-sycl/f32-small-gemv.hpp"
+#include "ggml-sycl/fattn-qsa-rows.hpp"
 #include "ggml-sycl/fattn.hpp"
 #include "ggml-sycl/fused-gemm.hpp"
 #include "ggml-sycl/fusion-alias.hpp"
@@ -695,7 +696,8 @@ static bool ggml_sycl_fa_mask_sinks_refresh_safe(const ggml_cgraph * cgraph) {
         if (!node || node->op != GGML_OP_FLASH_ATTN_EXT) {
             continue;
         }
-        if (!tensor_refresh_safe(node->src[3]) || !tensor_refresh_safe(node->src[4])) {
+        if (!tensor_refresh_safe(node->src[3]) || !tensor_refresh_safe(node->src[4]) ||
+            !tensor_refresh_safe(node->src[5])) {
             return false;
         }
     }
@@ -82771,6 +82773,7 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
         const ggml_tensor * V     = node->src[2];
         const ggml_tensor * mask  = node->src[3];
         const ggml_tensor * sinks = node->src[4];
+        const ggml_tensor * rows  = node->src[5];
 
         // Inkling Task 30f (llama.cpp-vuw7): the rel bias table and positions. q_pos's shape follows Q's.
         const ggml_tensor * rel_table  = node->src[6];
@@ -82783,6 +82786,7 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
         const void * dst_ptr    = resolve_for_graph(node);
         const void * mask_ptr   = resolve_for_graph(mask);
         const void * sinks_ptr  = resolve_for_graph(sinks);
+        const void * rows_ptr   = resolve_for_graph(rows);
         auto         dims_match = [](const int64_t recorded[GGML_MAX_DIMS], const ggml_tensor * tensor) {
             for (int d = 0; d < GGML_MAX_DIMS; ++d) {
                 const int64_t current = tensor ? tensor->ne[d] : 0;
@@ -82808,7 +82812,8 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
             // against the wrong n_kv/mask extents.
             !dims_match(snap.mask_ne, mask) || !dims_match(snap.sinks_ne, sinks) || rel_table_ptr != snap.rel_table ||
             rel_q_pos_ptr != snap.rel_q_pos || rel_kv_pos_ptr != snap.rel_kv_pos ||
-            !dims_match(snap.rel_table_ne, rel_table) || !dims_match(snap.rel_kv_pos_ne, rel_kv_pos)) {
+            !dims_match(snap.rel_table_ne, rel_table) || !dims_match(snap.rel_kv_pos_ne, rel_kv_pos) ||
+            rows_ptr != snap.rows || !dims_match(snap.rows_ne, rows)) {
             GGML_SYCL_DEBUG("[SYCL-GRAPH] FA pointer/shape drift detected; re-recording graph\n");
             GGML_SYCL_DEBUG(
                 "[SYCL-GRAPH] FA ptrs current q=%p k=%p v=%p dst=%p mask=%p sinks=%p rel_table=%p rel_q_pos=%p "
@@ -142247,6 +142252,11 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
         case GGML_OP_ARANGE:
             return op->type == GGML_TYPE_F32;
         case GGML_OP_FLASH_ATTN_EXT:
+            // The row-list form (src[5]) has no host dispatch, and a card reads no host K/V: a KV-host buft that
+            // GGML_SYCL_ATTN_HOST_DISPATCH let through above and --no-kv-offload's CPU buffer both run on the CPU.
+            if (placement_declines && op->src[5] != nullptr && ggml_sycl::qsa_rows::kv_in_host_memory(op)) {
+                return false;
+            }
             return ggml_sycl_flash_attn_ext_supported(op);
         case GGML_OP_ALL_REDUCE_SUM:
             // All-reduce sum is supported for F32 and F16
