@@ -283,6 +283,9 @@ struct llama_load_measure_device {
     // A device only: the context memory the measure placed on this device's plain buffer type (a hybrid or recurrent
     // model's state). The real context allocates it in the RUNTIME zone before the compute buffer (llama.cpp-p6i0).
     size_t              state_bytes = 0;
+    // The contexts whose chunks are in this term: the target, and the draft of an MTP head when it is counted. Each
+    // draws its own dense scratch from the RUNTIME zone, so the reservation plans one share for each.
+    uint32_t            contexts    = 1;
 };
 
 // The reservation's door for one measured device (llama.cpp-p6i0): its per-chunk peaks, at the n_ctx it was
@@ -291,7 +294,7 @@ inline bool llama_sycl_l4_reserve_compute_term(const llama_sycl_l4_procs &      
                                                struct ggml_sycl_load_txn         txn,
                                                const llama_load_measure_device & d,
                                                uint32_t                          n_ctx) {
-    return llama_sycl_l4_reserve_compute_term(procs, txn, d.device, d.chunk_bytes, n_ctx);
+    return llama_sycl_l4_reserve_compute_term(procs, txn, d.device, d.chunk_bytes, n_ctx, d.contexts);
 }
 
 struct llama_load_measure_result {
@@ -345,6 +348,7 @@ inline void llama_load_measure_count_draft(llama_load_measure_result & measured,
         mine->chunk_bytes.insert(mine->chunk_bytes.end(), d.chunk_bytes.begin(), d.chunk_bytes.end());
         mine->total += d.total;
         mine->state_bytes += d.state_bytes;
+        mine->contexts += 1;
         mine->cap = d.cap > mine->cap ? d.cap : mine->cap;
     }
     measured.n_splits = draft.n_splits > measured.n_splits ? draft.n_splits : measured.n_splits;

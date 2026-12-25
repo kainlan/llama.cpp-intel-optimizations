@@ -995,6 +995,11 @@ struct zone_planned_buffer {
 // False on overflow.
 bool zone_planned_scratch_hold_bytes(const zone_planned_buffer * buffers, size_t count, size_t * out);
 
+// How many of `contexts` shares of one per-context buffer of `plan` bytes its holders have drawn from the zone:
+// `capacities` holds what each of `count` holders' backing has now. A holder at or above the plan drew its share. A
+// shorter one has not: growth allocates a new backing of the whole plan.
+uint32_t zone_planned_shares_drawn(size_t plan, const size_t * capacities, size_t count, uint32_t contexts);
+
 // Whether a spill-capable RUNTIME request of `size` bytes may take the zone's `available` bytes while `hold`
 // bytes are held. A request that does not may spill exactly as one does when the zone is full.
 bool zone_runtime_alloc_respects_hold(size_t available, size_t hold, size_t size);
@@ -1141,6 +1146,11 @@ struct zone_runtime_terms {
     size_t dequant_f16          = 0;  // the dense f16 dequant buffer
     size_t compute              = 0;  // the compute buffer the load measured
     size_t state                = 0;  // the context memory the load measured on the plain buffer type
+
+    // The backend contexts the load runs on the device (two with a counted draft context). Each claims its own host
+    // scatter, Q8_1 src1 and f16 dequant scratch, so those three are planned once per context; the other terms are
+    // already totals. Zero is one context.
+    uint32_t contexts = 1;
 };
 
 // The RUNTIME zone's requirement: the sum of `terms`. False, with *out unwritten, when the sum would wrap or `out` is

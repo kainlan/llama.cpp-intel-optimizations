@@ -187,14 +187,17 @@ REQ_FIELDS = (
     "terms.dequant_f16 = dequant_f16;",
     "terms.compute = compute;",
     "terms.state = state;",
+    "terms.contexts = unified_cache_get_planned_dense_scratch_contexts(device_id);",
 )
 REQ_RETURN = "return zone_runtime_requirement(terms, out);"
-PURE_ADDED = (
-    "const size_t added[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16, terms.compute, terms.state, "
-    "terms.moe_mmid_device_pool };"
-)
+# The terms each context claims for itself, planned once for every context, and the terms that are already totals.
+PURE_CONTEXTS = "const size_t contexts = terms.contexts > 1 ? terms.contexts : 1;"
+PURE_PER_CONTEXT = "const size_t per_context[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16 };"
+PURE_ADDED = "const size_t added[] = { terms.compute, terms.state, terms.moe_mmid_device_pool };"
 PURE_LOOP = (
     "size_t total = terms.base;",
+    "for (const size_t term : per_context) { if (term > (SIZE_MAX - total) / contexts) { return false; } "
+    "total += term * contexts; }",
     "for (const size_t term : added) { if (term > SIZE_MAX - total) { return false; } total += term; }",
     "*out = total; return true;",
 )
@@ -202,7 +205,8 @@ PURE_LOOP = (
 
 def claim_requirement_is_the_pure_sum(uc: str, zs: str) -> bool:
     """The cache's getter reads every RUNTIME term into zone_runtime_terms and returns the pure helper's answer; it
-    adds nothing itself. The helper starts from the base and adds every other term, each addition checked."""
+    adds nothing itself. The helper starts from the base, adds the terms each context claims once for every context
+    and every other term once, each addition checked."""
     req = fn_body(code(uc), REQ_SIG)
     pure = fn_body(code(zs), PURE_SIG)
     return (
@@ -210,7 +214,8 @@ def claim_requirement_is_the_pure_sum(uc: str, zs: str) -> bool:
         and bool(pure)
         and ordered(req, "zone_runtime_terms terms;", *REQ_FIELDS, REQ_RETURN)
         and "*out" not in req
-        and ordered(pure, "if (out == nullptr) { return false; }", PURE_ADDED, *PURE_LOOP)
+        and ordered(pure, "if (out == nullptr) { return false; }", PURE_CONTEXTS, PURE_PER_CONTEXT, PURE_ADDED,
+                    *PURE_LOOP)
     )
 
 
@@ -491,6 +496,16 @@ def test_witness_getter_leaves_out_the_host_scatter_term():
 def test_witness_pure_sum_leaves_out_the_host_scatter_term():
     m = mutate_in(ZS, PURE_SIG, "{ terms.moe_host_scatter, ", "{ ")
     assert not claim_requirement_is_the_pure_sum(UC, m)
+
+
+def test_witness_pure_sum_counts_one_context():
+    m = mutate_in(ZS, PURE_SIG, "total += term * contexts;", "total += term;")
+    assert not claim_requirement_is_the_pure_sum(UC, m)
+
+
+def test_witness_getter_leaves_out_the_context_count():
+    m = mutate_in(UC, REQ_SIG, "terms.contexts = unified_cache_get_planned_dense_scratch_contexts(device_id);", "")
+    assert not claim_requirement_is_the_pure_sum(m, ZS)
 
 
 def test_witness_pure_sum_adds_unchecked():

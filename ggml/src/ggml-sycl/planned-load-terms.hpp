@@ -14,13 +14,13 @@
 // rollback, or the slot's release at teardown.
 //
 // The dense scratch plan's inputs live here too, so they are kept and dropped by owner like the terms above: the Q8_1
-// src1 bytes per token, the f16 dequant weight maximum and src1 bytes per token, the n_ubatch they are sized at, and a
-// flag per buffer for a figure the sizing rejected. unified-cache.cpp sizes each buffer's plan from the merge of each
-// input over the owners whose figure for that buffer was accepted (merged_accepted): one model's overflow does not
-// invalidate the plan of a model already running, and the rejected owner adds nothing to that buffer's plan while it
-// is live. The f16 figures depend on the n_ubatch, because the oneDNN PP scratch supplies a weight's copies only while
-// the pair it asks for fits the zone it was planned in, so the owner also keeps the inputs they are derived from, and a
-// re-plan at another n_ubatch derives them again.
+// src1 bytes per token, the f16 dequant weight maximum and src1 bytes per token, the n_ubatch they are sized at, the
+// number of contexts that draw them, and a flag per buffer for a figure the sizing rejected. unified-cache.cpp sizes
+// each buffer's plan from the merge of each input over the owners whose figure for that buffer was accepted
+// (merged_accepted): one model's overflow does not invalidate the plan of a model already running, and the rejected
+// owner adds nothing to that buffer's plan while it is live. The f16 figures depend on the n_ubatch, because the oneDNN
+// PP scratch supplies a weight's copies only while the pair it asks for fits the zone it was planned in, so the owner
+// also keeps the inputs they are derived from, and a re-plan at another n_ubatch derives them again.
 //
 // An owner's planned n_ubatch is the largest of the values its live backend contexts last published, each context's
 // own entry replaced by its own later publish, or the load's n_ubatch when no context is live (planned_n_ubatch).
@@ -70,6 +70,7 @@ enum class planned_load_term {
     DENSE_SCRATCH_LOAD_N_UBATCH,  // the n_ubatch the load planned at: the plan's with no live context
     MMQ_SRC1_REJECTED,            // 1: the Q8_1 src1 figure overflowed its sizing
     DEQUANT_F16_REJECTED,         // 1: the f16 dequant figure overflowed its sizing
+    DENSE_SCRATCH_CONTEXTS,       // the contexts the load measured over: each draws its own dense scratch
     COUNT,                        // not a term: the number of terms, so a term added above is counted with it
 };
 

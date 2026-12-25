@@ -734,13 +734,14 @@ static bool fake_reserve_compute(struct ggml_sycl_load_txn,
                                  int32_t          device,
                                  const uint64_t * chunks,
                                  uint32_t         n,
-                                 uint32_t         n_ctx) {
+                                 uint32_t         n_ctx,
+                                 uint32_t         n_contexts) {
     uint64_t sum = 0;
     for (uint32_t i = 0; i < n; ++i) {
         sum += chunks[i];
     }
     g_reserve_seq.push_back("compute " + std::to_string(device) + " " + std::to_string(sum) + " " +
-                            std::to_string(n_ctx));
+                            std::to_string(n_ctx) + " x" + std::to_string(n_contexts));
     return std::find(g_reserve_decline_compute.begin(), g_reserve_decline_compute.end(), device) ==
            g_reserve_decline_compute.end();
 }
@@ -768,15 +769,16 @@ static void test_probe_reserve() {
         g_reserve_seq.clear();
         g_reserve_decline_state.clear();
         g_reserve_decline_compute.clear();
-        const std::vector<llama_load_measure_device> devs = {
+        std::vector<llama_load_measure_device> devs = {
             with_state(chunked(0, false, { 1618052864, 536870912 }), 118038528), chunked(1, false, { 100 }),
             with_state(chunked(-1, true, { 900 }), 77)
         };
+        devs[0].contexts                      = 2;  // a target and the draft of an MTP head
         const llama_load_probe_reservations r = llama_load_probe_reserve(procs, ggml_sycl_load_txn{ 5 }, devs, 262144);
         CHECK(r.compute_declined.empty(), "a device was declined");
         CHECK(r.state_reserved == std::vector<int32_t>({ 0 }), "the reserved state was not listed");
-        CHECK(g_reserve_seq == std::vector<std::string>({ "state 0 118038528 txn 5", "compute 0 2154923776 262144",
-                                                          "compute 1 100 262144" }),
+        CHECK(g_reserve_seq == std::vector<std::string>({ "state 0 118038528 txn 5", "compute 0 2154923776 262144 x2",
+                                                          "compute 1 100 262144 x1" }),
               "the reservations were not state-then-compute per device: %zu call(s)", g_reserve_seq.size());
     }
     // a declined state declines the device, and its compute term is not offered
@@ -789,9 +791,9 @@ static void test_probe_reserve() {
         const llama_load_probe_reservations r = llama_load_probe_reserve(procs, ggml_sycl_load_txn{ 5 }, devs, 4096);
         CHECK(r.compute_declined == std::vector<int32_t>({ 0 }), "a declined state did not decline its device");
         CHECK(r.state_reserved == std::vector<int32_t>({ 1 }), "a declined state was listed as reserved");
-        CHECK(
-            g_reserve_seq == std::vector<std::string>({ "state 0 64 txn 5", "state 1 32 txn 5", "compute 1 300 4096" }),
-            "a device whose state was declined was offered its compute term");
+        CHECK(g_reserve_seq ==
+                  std::vector<std::string>({ "state 0 64 txn 5", "state 1 32 txn 5", "compute 1 300 4096 x1" }),
+              "a device whose state was declined was offered its compute term");
     }
     // a declined compute term declines the device; its state, already reserved, stays (the memory is real)
     {
@@ -1017,8 +1019,8 @@ static void test_draft_context_counted_with_the_head_only() {
         llama_load_measure_result r = target;
         llama_load_measure_count_draft(r, c.first, c.second, shape, draft_of);
         CHECK(asked.empty() && r.devices.size() == 2 && r.devices[0].total == 1000 &&
-                  r.devices[0].chunk_bytes.size() == 1 && r.devices[1].total == 300 && r.n_splits == 3 &&
-                  r.trace.size() == 1 && r.draft_uncounted.empty(),
+                  r.devices[0].chunk_bytes.size() == 1 && r.devices[0].contexts == 1 && r.devices[1].total == 300 &&
+                  r.n_splits == 3 && r.trace.size() == 1 && r.draft_uncounted.empty(),
               "load_mtp %d, nextn %u", (int) c.first, c.second);
     }
 
@@ -1038,6 +1040,8 @@ static void test_draft_context_counted_with_the_head_only() {
               d0.cap);
         CHECK(r.devices[1].host && r.devices[1].total == 320, "host: %zu", r.devices[1].total);
         CHECK(r.devices[2].device == 1 && r.devices[2].total == 70, "a device only the draft computes on");
+        CHECK(d0.contexts == 2 && r.devices[2].contexts == 1, "device 0 carries %u context(s), device 1 %u",
+              d0.contexts, r.devices[2].contexts);
     }
     CHECK(r.n_splits == 5 && r.trace == (std::vector<std::string>{ "target", "draft" }), "splits %d, %zu trace lines",
           r.n_splits, r.trace.size());

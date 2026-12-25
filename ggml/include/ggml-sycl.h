@@ -1983,7 +1983,9 @@ GGML_BACKEND_API bool ggml_backend_sycl_load_record_compute_term(struct ggml_syc
 // The load's compute reservation (llama.cpp-p6i0): the probe measure's compute term for device, handed to the
 // planner before the weight pack.  chunk_bytes[0..n_chunks) are the measure's per-chunk peaks (one allocation each);
 // the backend sizes a planned RUNTIME term from them at its allocator's grain, with no headroom, so the weight pack
-// leaves room for the scheduler's compute buffer.  It never touches the ledger the record writes.  False, reserving
+// leaves room for the scheduler's compute buffer.  n_contexts is how many contexts those peaks cover on the device
+// (one, or two with the draft of an MTP head): each draws its own dense scratch from RUNTIME, so the plan holds that
+// many shares of it.  It never touches the ledger the record writes.  False, reserving
 // nothing, when txn is not the open load transaction, when n_ctx is 0, when device is out of range or has no VRAM
 // arena, when chunk_bytes is null with n_chunks > 0 or the sum overflows, or while the backend admits no mutation;
 // the load then goes on with its compute buffer unplanned.
@@ -1992,7 +1994,8 @@ GGML_BACKEND_API bool ggml_backend_sycl_load_reserve_compute_term(struct ggml_sy
                                                                   int32_t                   device,
                                                                   const uint64_t *          chunk_bytes,
                                                                   uint32_t                  n_chunks,
-                                                                  uint32_t                  n_ctx);
+                                                                  uint32_t                  n_ctx,
+                                                                  uint32_t                  n_contexts);
 
 // The reservation's units (llama.cpp-p6i0): the bytes ggml_backend_sycl_load_reserve_compute_term would size from
 // chunk_bytes[0..n_chunks), written to *out, with no state read or written.  The loader's admitted check sizes the

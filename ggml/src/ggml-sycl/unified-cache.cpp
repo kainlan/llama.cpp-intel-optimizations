@@ -1106,6 +1106,8 @@ static std::atomic<size_t>   g_planned_dequant_f16_src1_bytes[GGML_SYCL_MAX_DEVI
 // The inputs the plan is sized from stay in the owner table, which a re-plan at the runtime n_ubatch re-derives from
 // and the plan-at-n_ubatch readers read under its mutex (planned_dense_scratch_snapshot_of).
 static std::atomic<uint32_t> g_planned_dense_scratch_n_ubatch[GGML_SYCL_MAX_DEVICES][2]{};
+// The contexts that draw the dense scratch (planned_load_term::DENSE_SCRATCH_CONTEXTS), merged over the owners.
+static std::atomic<uint32_t> g_planned_dense_scratch_contexts[GGML_SYCL_MAX_DEVICES]{};
 // llama.cpp-p6i0: the load's planned compute term (the scheduler's compute buffer, measured at the load's measure
 // shape and rounded to the RUNTIME TLSF's grain), folded into the same RUNTIME zone requirement.
 // llama.cpp-ihk6: this is the MERGE over the owners on the device (g_planned_load_terms below), published there; it is
@@ -3217,6 +3219,9 @@ static void planned_dense_scratch_publish_locked(int device_id) {
 // every device. Called with g_planned_load_terms.mutex held.
 static void planned_load_terms_publish_locked() {
     for (int device_id = 0; device_id < GGML_SYCL_MAX_DEVICES; ++device_id) {
+        g_planned_dense_scratch_contexts[device_id].store(static_cast<uint32_t>(g_planned_load_terms.owners.merged(
+                                                              device_id, planned_load_term::DENSE_SCRATCH_CONTEXTS)),
+                                                          std::memory_order_release);
         g_planned_compute_term_bytes[device_id].store(
             g_planned_load_terms.owners.merged(device_id, planned_load_term::COMPUTE), std::memory_order_release);
         g_planned_state_term_bytes[device_id].store(
@@ -3273,8 +3278,25 @@ static bool unified_cache_set_planned_load_term(int                  device_id,
     });
 }
 
-bool unified_cache_set_planned_compute_term(int device_id, lifecycle::SlotToken owner, size_t bytes) {
-    return unified_cache_set_planned_load_term(device_id, owner, planned_load_term::COMPUTE, bytes);
+bool unified_cache_set_planned_compute_term(int                  device_id,
+                                            lifecycle::SlotToken owner,
+                                            size_t               bytes,
+                                            uint32_t             contexts) {
+    const planned_load_term_value values[] = {
+        { planned_load_term::COMPUTE,                bytes    },
+        { planned_load_term::DENSE_SCRATCH_CONTEXTS, contexts },
+    };
+    return planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) {
+        return g_planned_load_terms.owners.set(device_id, owner, values, 2, replaced);
+    });
+}
+
+uint32_t unified_cache_get_planned_dense_scratch_contexts(int device_id) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return 1;
+    }
+    const uint32_t contexts = g_planned_dense_scratch_contexts[device_id].load(std::memory_order_acquire);
+    return contexts != 0 ? contexts : 1;  // 0: no load has said
 }
 
 size_t unified_cache_get_planned_compute_term_bytes(int device_id) {
@@ -3813,6 +3835,7 @@ struct planned_dense_scratch_snapshot {
     zone_dequant_f16_inputs  f16[lifecycle::model_slot_count];
     size_t                   n_f16 = 0;
     zone_onednn_pp_admission admission;
+    uint32_t                 contexts = 1;  // each draws the whole dense scratch
 };
 
 // One read of the snapshot under g_planned_load_terms.mutex, so the inputs and the admission are of one table state.
@@ -3839,11 +3862,13 @@ static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of(int devi
         }
     });
     snapshot.admission = g_planned_load_terms.admission[device_id];
+    snapshot.contexts  = unified_cache_get_planned_dense_scratch_contexts(device_id);
     return snapshot;
 }
 
-// The dense scratch plan of `snapshot` at `n_ubatch`, its f16 half derived at that n_ubatch against the snapshot's
-// admission. False when a half's merged inputs could not be sized: no zone can hold a plan nobody could compute.
+// The dense scratch plan of `snapshot` at `n_ubatch` for all the contexts that draw it, its f16 half derived at that
+// n_ubatch against the snapshot's admission. False when a half's merged inputs could not be sized, or the shares
+// overflow: no zone can hold a plan nobody could compute.
 static bool planned_dense_scratch_bytes_at_for(const planned_dense_scratch_snapshot & snapshot,
                                                uint32_t                               n_ubatch,
                                                size_t *                               out) {
@@ -3854,7 +3879,13 @@ static bool planned_dense_scratch_bytes_at_for(const planned_dense_scratch_snaps
     size_t f16_per_tok = 0;
     zone_dequant_f16_planned_at_merged(snapshot.f16, snapshot.n_f16, snapshot.admission, n_ubatch, &f16_weights,
                                        &f16_per_tok);
-    return zone_dense_scratch_total_bytes(snapshot.q8_per_token, f16_weights, f16_per_tok, n_ubatch, out);
+    size_t one = 0;
+    if (!zone_dense_scratch_total_bytes(snapshot.q8_per_token, f16_weights, f16_per_tok, n_ubatch, &one) ||
+        one > SIZE_MAX / snapshot.contexts) {
+        return false;
+    }
+    *out = one * snapshot.contexts;
+    return true;
 }
 
 bool unified_cache_planned_dense_scratch_bytes_at(int device_id, uint32_t n_ubatch, size_t * out) {
@@ -3913,9 +3944,11 @@ bool unified_cache_dense_scratch_runtime_fit(int        device_id,
                                               unified_cache_get_planned_moe_control_requirement(device_id), &other)) {
         other = 0;  // unanswerable: the zone sizing keeps its default and so does this check
     }
-    // The host-expert MoE scatter scratch (llama.cpp-cre6) does not follow n_ubatch either.
+    // The host-expert MoE scatter scratch (llama.cpp-cre6) does not follow n_ubatch either. Each context holds one.
     const size_t moe_host_scatter = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device_id);
-    other                         = moe_host_scatter > SIZE_MAX - other ? SIZE_MAX : other + moe_host_scatter;
+    const size_t scatter_shares =
+        moe_host_scatter > SIZE_MAX / snapshot.contexts ? SIZE_MAX : moe_host_scatter * snapshot.contexts;
+    other                             = scatter_shares > SIZE_MAX - other ? SIZE_MAX : other + scatter_shares;
     // Nor does the MoE MMID workspace's device pool the plan sized, which a context holds for its lifetime: the zone
     // was raised by it, so a rung is not admitted into the room the pool holds.
     const size_t moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);
@@ -3925,9 +3958,12 @@ bool unified_cache_dense_scratch_runtime_fit(int        device_id,
     }
     const bool fits = other <= zone_bytes && need <= zone_bytes - other;
     if (largest_ubatch) {
+        // The search sizes one context's scratch, so it gets one context's share of the room the others leave.
+        const size_t one_context = other < zone_bytes ? other + (zone_bytes - other) / snapshot.contexts : zone_bytes;
+
         *largest_ubatch = fits ? n_ubatch :
                                  zone_dense_scratch_largest_ubatch(snapshot.q8_per_token, snapshot.f16, snapshot.n_f16,
-                                                                   snapshot.admission, other, zone_bytes, n_ubatch);
+                                                                   snapshot.admission, other, one_context, n_ubatch);
     }
     return fits;
 }
@@ -4329,6 +4365,7 @@ bool unified_cache_get_planned_runtime_zone_requirement(int device_id, size_t * 
     terms.dequant_f16          = dequant_f16;
     terms.compute              = compute;
     terms.state                = state;
+    terms.contexts             = unified_cache_get_planned_dense_scratch_contexts(device_id);
     return zone_runtime_requirement(terms, out);
 }
 
@@ -4611,8 +4648,10 @@ pp_moe_onednn_explicit_ubatch_room unified_cache_explicit_ubatch_room(int      d
     const size_t ring_bytes     = unified_cache_get_planned_pp_moe_onednn_scratch_bytes(device_id);
     const size_t ring_kv_bytes  = unified_cache_get_planned_pp_moe_onednn_kv_zone_bytes(device_id);
     const size_t ring_runtime   = ring_bytes > ring_kv_bytes ? ring_bytes - ring_kv_bytes : 0;
-    const size_t mmq_src1       = unified_cache_get_planned_mmq_src1_scratch_bytes(device_id);
-    const size_t dequant_f16    = unified_cache_get_planned_dequant_f16_scratch_bytes(device_id);
+    // The requirement holds these once per context, so the whole of what it holds is taken out.
+    const size_t contexts       = unified_cache_get_planned_dense_scratch_contexts(device_id);
+    const size_t mmq_src1       = unified_cache_get_planned_mmq_src1_scratch_bytes(device_id) * contexts;
+    const size_t dequant_f16    = unified_cache_get_planned_dequant_f16_scratch_bytes(device_id) * contexts;
     if (!unified_cache_get_planned_runtime_zone_requirement(device_id, &requirement) ||
         !unified_cache_planned_dense_scratch_bytes_at(device_id, n_ubatch_default, &in.dense_scratch_default_bytes) ||
         !unified_cache_planned_dense_scratch_bytes_at(device_id, n_ubatch, &in.dense_scratch_bytes) ||
@@ -8813,7 +8852,8 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
             runtime_floor / (1024.0 * 1024.0));
     }
     if (planned_runtime_scratch > runtime_floor) {
-        // Every term of the requirement is named, so two lines whose totals differ say which term moved. The ring is
+        // Every term of the requirement is named, so two lines whose totals differ say which term moved;
+        // moe_host_scatter, mmq_src1 and dequant_f16 are one context's and are held dense_contexts times. The ring is
         // split as unified_cache_get_planned_runtime_zone_requirement() splits it, from the same getters: ring slots
         // placed in the shared KV zone are not RUNTIME demand, so moe_onednn is the rest and moe_onednn_in_kv is
         // printed apart, outside the sum.
@@ -8823,7 +8863,7 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
             "[UNIFIED-CACHE] Runtime zone raised to %.1f MB for PP scratch planning "
             "(pipeline=%.1f MB, moe_onednn=%.1f MB, moe_onednn_in_kv=%.1f MB, moe_control=%.1f MB, "
             "moe_host_scatter=%.1f KB, moe_mmid_pool=%.1f MB, mmq_src1=%.1f MB, dequant_f16=%.1f MB, compute=%.1f MB, "
-            "state=%.1f MB)\n",
+            "state=%.1f MB, dense_contexts=%u)\n",
             runtime_zone / (1024.0 * 1024.0), planned_pp_pipeline / (1024.0 * 1024.0),
             ring_in_runtime / (1024.0 * 1024.0), ring_in_kv / (1024.0 * 1024.0),
             planned_moe_control.bytes / (1024.0 * 1024.0),
@@ -8832,7 +8872,8 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
             unified_cache_get_planned_mmq_src1_scratch_bytes(dev_id) / (1024.0 * 1024.0),
             unified_cache_get_planned_dequant_f16_scratch_bytes(dev_id) / (1024.0 * 1024.0),
             unified_cache_get_planned_compute_term_bytes(dev_id) / (1024.0 * 1024.0),
-            unified_cache_get_planned_state_term_bytes(dev_id) / (1024.0 * 1024.0));
+            unified_cache_get_planned_state_term_bytes(dev_id) / (1024.0 * 1024.0),
+            unified_cache_get_planned_dense_scratch_contexts(dev_id));
     }
 
     // The MoE batched MMVQ scratch bound raises the zone's plan on top of what it must hold (zone_scratch_zone_plan

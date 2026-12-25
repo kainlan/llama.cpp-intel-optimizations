@@ -955,6 +955,14 @@ uint32_t zone_dense_scratch_largest_ubatch(size_t                           mmq_
     return 0;
 }
 
+uint32_t zone_planned_shares_drawn(size_t plan, const size_t * capacities, size_t count, uint32_t contexts) {
+    uint32_t drawn = 0;
+    for (size_t i = 0; capacities && i < count && drawn < contexts; ++i) {
+        drawn += capacities[i] >= plan ? 1 : 0;
+    }
+    return drawn;
+}
+
 bool zone_planned_scratch_hold_bytes(const zone_planned_buffer * buffers, size_t count, size_t * out) {
     if (!out || (count != 0 && !buffers)) {
         return false;
@@ -1109,9 +1117,16 @@ bool zone_runtime_requirement(const zone_runtime_terms & terms, size_t * out) {
     if (out == nullptr) {
         return false;
     }
-    const size_t added[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16,
-                             terms.compute,          terms.state,    terms.moe_mmid_device_pool };
-    size_t       total   = terms.base;
+    const size_t contexts      = terms.contexts > 1 ? terms.contexts : 1;
+    const size_t per_context[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16 };
+    const size_t added[]       = { terms.compute, terms.state, terms.moe_mmid_device_pool };
+    size_t       total         = terms.base;
+    for (const size_t term : per_context) {
+        if (term > (SIZE_MAX - total) / contexts) {
+            return false;
+        }
+        total += term * contexts;
+    }
     for (const size_t term : added) {
         if (term > SIZE_MAX - total) {
             return false;
