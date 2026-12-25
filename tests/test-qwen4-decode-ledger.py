@@ -119,6 +119,30 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(out["classes"][GDN]["untimed"], 1.0)
         self.assertEqual(out["unexplained_us"], STEP_US - out["busy_us"])
 
+    def ordered(self, *more):
+        """step_events with graph positions: layer 0 at nodes 10 and 20, layer 1 at 30 and 40."""
+        out = []
+        for s in (10, 11, 12):
+            out += [dict(e, node_idx=10 * i) for i, e in enumerate(step_events(s), start=1)]
+            out += [dict(event(s, tensor, "sycl.unary", at, at + 5), **({} if idx is None else {"node_idx": idx}))
+                    for tensor, idx, at in more]
+        return build(out)["classes"]
+
+    def test_a_launch_between_two_of_one_layer_belongs_to_it(self):
+        base = build(capture())["classes"]
+        got = self.ordered(("node_15", 15, 120), (None, None, 130), ("node_35", 35, 180))
+        self.assertEqual(got[GDN]["small_us"], base[GDN]["small_us"] + 10.0)  # one by node order, one by submit order
+        self.assertEqual(got[HYBRID]["small_us"], base[HYBRID]["small_us"] + 5.0)
+        self.assertEqual((got["rest"]["launches"], got["no node context"]["launches"]), (0.0, 0.0))
+
+    def test_a_launch_between_two_layers_belongs_to_neither(self):
+        got = self.ordered(("node_5", 5, 1), ("node_25", 25, 162), (None, None, 163), ("node_99", 99, 400))
+        self.assertEqual((got["rest"]["launches"], got["no node context"]["launches"]), (3.0, 1.0))
+
+    def test_interleaved_layers_are_refused(self):
+        with self.assertRaisesRegex(ledger.LedgerError, "interleave"):
+            self.ordered(("ffn_out-0", 35, 180))
+
     def test_route_markers_are_not_launches(self):
         extra = [event(s, "ffn_out-0", "mulmat.dispatch.entry", 5, 5, status="host_span_only", queue="host")
                  for s in (10, 11, 12)]
