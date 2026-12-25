@@ -138,6 +138,12 @@ inline bool kv_reads_device_arena(bool multi_device, bool global_cache_mode) {
 // arena (llama.cpp-moua).
 constexpr size_t kv_alloc_slack_per_layer = 64 * 1024;
 
+// llama.cpp-wr5u: the room still kept for a draft model once the target's KV, `kv_demand` bytes with its slack, has taken
+// what it needs of the `headroom` its fit read. The target's KV comes before the draft, so what it took is not kept.
+inline size_t kv_draft_room_left(size_t kept, size_t headroom, size_t kv_demand) {
+    return std::min(kept, headroom > kv_demand ? headroom - kv_demand : 0);
+}
+
 // The bytes one layer of KV asks the zone for: the tiered KV allocator aligns
 // each layer's allocation to 512 bytes.
 inline size_t kv_layer_alloc_bytes(size_t kv_bytes) {

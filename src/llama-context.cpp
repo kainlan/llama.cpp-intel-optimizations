@@ -9808,6 +9808,10 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
     return ctx->memory_breakdown();
 }
 
+size_t llama_model_n_tensors(const struct llama_model * model) {
+    return model->n_tensors();
+}
+
 llama_memory_breakdown llama_model_measure_memory_breakdown(const struct llama_model *          model,
                                                             const struct llama_context_params & params) {
     if (!model->no_alloc()) {

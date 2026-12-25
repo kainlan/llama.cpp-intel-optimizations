@@ -8,18 +8,27 @@ pins the wiring that test cannot see:
 
   C1  common/ builds the draft's params in one place (common_draft_model), and the MoE cache fit, --fit and the
       announcement all use it; the announcement measures it without a context (common_measure_model_memory), since a
-      draft that reads its target cannot have one before the target is loaded;
+      draft that reads its target cannot have one before the target is loaded, and with an F16 KV, which is what the
+      planner that places the draft charges;
   C2  the target's load is announced to after the last no-alloc measurement (common_fit_apply) and before the model is
       loaded, by an object of the constructor's scope, so it is taken back on every exit path;
   C3  the announcement is made only for a run with a draft model and a target that can be on SYCL, and not for a
       model-only load; it is taken back in its destructor, also after a throw from the call itself, cannot be copied,
       and a failed measurement warns and loads without it;
-  B1  the backend hands the announcement out by proc address; it replaces any earlier one, on SYCL devices only;
+  C4  the measure binds a layer kept on the CPU to CPU buffers (no GPU host type among the CPU's), and counts weights
+      and context memory each by common_measure_memory_figure(), which test-llama-draft-memory checks on values;
+  B1  the backend hands the announcement out by proc address; it replaces any earlier one, on SYCL devices only, and
+      adds what the draft's load takes beyond its bytes;
   P1  the single-device planner keeps the room once, after the gather-only tables and the routed experts are placed and
       before the dense WOQ copies; the multi-device planner once per device, before anything that reads what is left;
   P2  no planner reads the announcement past the one rule, and the rule moves only get_rows_only entries; the backend
-      reads it only to keep the draft's room out of the live KV capacity until the draft is loaded;
-  R1  the refit and the ring decision take the plan's kept room out of the capacity they read;
+      reads it only while the draft is not loaded, to leave the room out and to record what KV took of it;
+  R1  the ring decision leaves the plan's kept room out of the capacity it reads, the dry run's KV fit does not, and
+      records what the KV took;
+  K1  the target's KV comes before the draft: the "-c" hints and a publish's KV fits read the live capacity with the
+      kept room in it, a probe's fit without it, and a publish records what the KV took before the ring is admitted;
+  K2  the draft's room costs no context at the prompt ring either: the admission gets the capacity with nothing kept and
+      the kept room beside it, only a publish may use the room, and what a reserved ring took of it is recorded;
   S1  the preload does not fill the kept room with a dense WOQ copy;
   E1  the example that loads its draft through common_init_from_params gives that load no draft of its own.
 
@@ -36,7 +45,8 @@ COMMON = "common/common.cpp"
 BACKEND = "ggml/src/ggml-sycl/ggml-sycl.cpp"
 CACHE = "ggml/src/ggml-sycl/unified-cache.cpp"
 EXAMPLE = "examples/speculative/speculative.cpp"
-FILES = (COMMON, BACKEND, CACHE, EXAMPLE)
+FIT = "common/fit.cpp"
+FILES = (COMMON, BACKEND, CACHE, EXAMPLE, FIT)
 
 SINGLE_PLANNER = "placement_plan compute_placement_plan(const std::vector<placement_tensor_info> & tensor_inventory,"
 MULTI_PLANNER = ("placement_plan compute_multi_device_plan(const std::vector<device_budget> & device_budgets, "
@@ -127,16 +137,17 @@ def check_c1(tree: dict) -> list:
         problems.append("common_draft_model can be copied, which would leave mparams pointing into the source")
     for name, signature in (("common_moe_cache_fit", "void common_moe_cache_fit(common_params & params)"),
                             ("common_fit_apply", "void common_fit_apply(common_params & params,"),
-                            ("the announcement", "common_draft_announcement::common_draft_announcement(")):
+                            ("the announcement's measure", "common_draft_measure common_draft_model_measure(")):
         body = body_of(tree[COMMON], signature)
         if "common_draft_model dft(params, spec_mtp);" not in body:
             problems.append(f"{name} does not build the draft from common_draft_model")
     if "dft.measure(" not in body_of(tree[COMMON], "void common_moe_cache_fit(common_params & params)"):
         problems.append("common_moe_cache_fit measures the draft outside common_draft_model::measure")
-    ctor = body_of(tree[COMMON], "common_draft_announcement::common_draft_announcement(")
-    if ("common_measure_model_memory(dft.params.model.get_paths(), &dft.mparams, &dft.cparams, devs, log_level);"
-            not in ctor):
-        problems.append("the announcement does not measure the draft without a context")
+    measure = body_of(tree[COMMON], "common_draft_measure common_draft_model_measure(")
+    if not in_order(measure, "dft.cparams.type_k = GGML_TYPE_F16;", "dft.cparams.type_v = GGML_TYPE_F16;",
+                    "common_measure_model_memory(dft.params.model.get_paths(), &dft.mparams, &dft.cparams, draft.devs, "
+                    "log_level, &draft.n_layer, &draft.n_weights, &draft.context);"):
+        problems.append("the announcement does not measure the draft without a context and with an F16 KV")
     return problems
 
 
@@ -163,16 +174,29 @@ def check_c3(tree: dict) -> list:
     if ("if (model_only || !params.speculative.has_dft() || (mparams.n_gpu_layers == 0 && params.devices.empty())) "
             "{ return; }") not in ctor:
         problems.append("a model-only load, a run without a draft model or a CPU-only target announces one")
-    if not in_order(ctor, "try {", "common_measure_model_memory(", "announce = proc;",
-                    "proc(devs.data(), bytes.data(), devs.size());", "} catch (const std::exception & e) {",
-                    "LOG_WRN("):
+    if not in_order(ctor, "try {", "common_draft_model_measure(params, mparams, cparams, log_level);",
+                    "announce = proc;",
+                    "proc(draft.devs.data(), draft.bytes.data(), draft.devs.size(), draft.n_layer, draft.n_weights);",
+                    "} catch (const std::exception & e) {", "LOG_WRN("):
         problems.append("a failed measurement does not warn and load without the announcement, or a throw from the "
                         "announcement call leaves it in place")
     dtor = body_of(tree[COMMON], "~common_draft_announcement()")
-    if "if (announce != nullptr) { announce(nullptr, nullptr, 0); }" not in dtor:
+    if "if (announce != nullptr) { announce(nullptr, nullptr, 0, 0, 0); }" not in dtor:
         problems.append("the announcement is not taken back when its scope ends")
     if "common_draft_announcement(const common_draft_announcement &) = delete;" not in common:
         problems.append("the announcement can be copied, which would take it back early")
+    return problems
+
+
+def check_c4(tree: dict) -> list:
+    problems = []
+    measure = body_of(tree[FIT], "std::vector<size_t> common_measure_model_memory(")
+    if not in_order(measure, "mparams_copy.no_alloc = true;", "mparams_copy.no_host = true;", "llama_model_ptr model("):
+        problems.append("a layer kept on the CPU can bind the GPU's host buffer type, and count on the card")
+    if not in_order(measure, "common_measure_memory_figure(true, host, dev, devs, cpu_dev);",
+                    "common_measure_memory_figure(false, host, dev, devs, cpu_dev);",
+                    "bytes[at_weights] += mb.model;", "bytes[at_context] += mb.context;"):
+        problems.append("the measure does not count the weights and the context memory each by the figure rule")
     return problems
 
 
@@ -185,8 +209,11 @@ def check_b1(tree: dict) -> list:
     body = body_of(tree[BACKEND], "void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,")
     if not in_order(body, "ggml_sycl::unified_cache_clear_draft_announcement();", "for (size_t i = 0; i < n_devs;",
                     "ggml_backend_dev_backend_reg(devs[i]) == ggml_backend_sycl_reg()",
-                    "ggml_sycl::unified_cache_announce_draft_model(ctx->device, bytes[i]);"):
+                    "ggml_sycl::unified_cache_announce_draft_model(ctx->device, bytes[i] + rounding);"):
         problems.append("the announcement does not replace the earlier one with the SYCL devices' bytes")
+    if ("const size_t rounding = n_kv_layers * ggml_sycl::kv_alloc_slack_per_layer + "
+            "n_weights * ggml_sycl::tlsf_allocator::block_grain;") not in body:
+        problems.append("the announced bytes leave out the draft's KV slack or its weights' rounding")
     return problems
 
 
@@ -220,22 +247,34 @@ def check_p2(tree: dict) -> list:
         problems.append("the rule can move a weight that is not only gathered from")
     if "if (wanted == 0) { return; }" not in rule:
         problems.append("the rule acts on a plan with no draft announced")
-    # the backend's one read: while the draft is announced it is not loaded, so the live KV room leaves the kept out
+    # the backend's two reads: while the draft is announced it is not loaded, so the live KV room can leave the kept
+    # out, and what KV takes of it is recorded
+    kept = body_of(tree[BACKEND], "static size_t ggml_sycl_draft_room_kept(")
+    if "return ggml_sycl::unified_cache_draft_model_bytes(device) != 0 ? plan.draft_kept_for(device) : 0;" not in kept:
+        problems.append("room stays kept for a draft that is no longer announced")
     live = body_of(tree[BACKEND], "static size_t ggml_sycl_kv_capacity_live(")
-    if ("if (ggml_sycl::unified_cache_draft_model_bytes(device) != 0) { capacity -= std::min(capacity, "
-            "plan.draft_kept_for(device)); }") not in live:
+    if "if (keep_draft_room) { capacity -= std::min(capacity, ggml_sycl_draft_room_kept(plan, device)); }" not in live:
         problems.append("the live KV capacity offers the room kept for a draft that is not loaded yet")
+    take = body_of(tree[BACKEND], "static void ggml_sycl_kv_takes_draft_room(")
+    record = body_of(tree[BACKEND], "static void ggml_sycl_draft_room_record(")
+    if not in_order(take, "const size_t kept = ggml_sycl_draft_room_kept(plan, device);", "if (kept == 0) { return; }",
+                    "ggml_sycl_draft_room_record(",
+                    "ggml_sycl::kv_draft_room_left(kept, headroom, ggml_sycl_device_kv_bytes_with_slack(plan, "
+                    "device)));") or \
+            not in_order(record, "if (left >= kept) { return; }", "plan.draft_kept_bytes[device] = left;"):
+        problems.append("what KV takes of the kept room is not recorded on the plan, or is after the draft loaded")
     if flat(tree[BACKEND]).count("unified_cache_draft_model_bytes(") != 1:
-        problems.append("the backend reads the announced bytes elsewhere than the live KV capacity")
+        problems.append("the backend reads the announced bytes somewhere else than ggml_sycl_draft_room_kept")
     return problems
 
 
 def check_r1(tree: dict) -> list:
     problems = []
     refit = body_of(tree[BACKEND], "ggml_sycl_measure_refit_kv(")
-    if ("unified_cache_kv_weight_capacity(device, budget, load_plan.multi_device, nullptr, "
-            "load_plan.draft_kept_for(device));") not in refit:
-        problems.append("the refit counts the draft's room as KV room")
+    if not in_order(refit, "unified_cache_kv_weight_capacity(device, budget, load_plan.multi_device);",
+                    "ggml_sycl::plan_runtime_kv_residency(fit_in);",
+                    "ggml_sycl_kv_takes_draft_room(plan, devices[i], headroom[i]);"):
+        problems.append("the dry run's KV fit cannot use the draft's room, or does not record what the KV took of it")
     ring = body_of(tree[BACKEND], "static size_t ggml_sycl_ring_plan_weight_room(")
     if ("unified_cache_kv_weight_capacity(device, budget, plan.multi_device, nullptr, "
             "plan.draft_kept_for(device));") not in ring:
@@ -244,6 +283,52 @@ def check_r1(tree: dict) -> list:
     if "const size_t taken = held + kept_for_draft;" not in capacity or \
             "return capacity > taken ? capacity - taken : 0;" not in capacity:
         problems.append("the capacity does not take the kept room out beside what other models hold")
+    return problems
+
+
+def check_k1(tree: dict) -> list:
+    problems = []
+    hint = body_of(tree[BACKEND], "static uint32_t ggml_sycl_largest_fitting_n_ctx_live(")
+    if "ggml_sycl_kv_capacity_live(plan, d, admitted, ring_device, false);" not in hint:
+        problems.append("the -c hint leaves out room the KV may use")
+    txn = body_of(tree[BACKEND], "ggml_sycl_run_runtime_context_transaction(ggml_backend_t backend,")
+    if not in_order(txn, "ggml_sycl_kv_capacity_live(next_plan, device, nullptr, ctx->device, probe_mode)",
+                    "ggml_sycl_kv_capacity_live(next_plan, in.devices[i], nullptr, ctx->device, false);"):
+        problems.append("a publish's KV fit does not read the kept room, or a probe's does")
+    if not in_order(txn, "if (!probe_mode) { const std::vector<int> kv_devices",
+                    "ggml_sycl_kv_takes_draft_room(next_plan, device, "
+                    "ggml_sycl_kv_capacity_live(next_plan, device, admitted_kv, ctx->device, false));",
+                    "ggml_sycl_kv_capacity_live(next_plan, ctx->device, admitted_kv, ctx->device, false);"):
+        problems.append("a publish does not record what its KV took before the ring is admitted, or the ring's "
+                        "capacity has the kept room taken off already")
+    # the definition and the five calls above: another caller has to say which side it is on
+    if flat(tree[BACKEND]).count("ggml_sycl_kv_capacity_live(") != 6:
+        problems.append("the live KV capacity has a caller this gate does not know")
+    return problems
+
+
+def check_k2(tree: dict) -> list:
+    problems = []
+    txn = body_of(tree[BACKEND], "ggml_sycl_run_runtime_context_transaction(ggml_backend_t backend,")
+    if not in_order(txn, "ring_kv_zone.draft_kept_bytes = ggml_sycl_draft_room_kept(next_plan, ctx->device);",
+                    "ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, ring_n_ubatch, probe_mode, &ring_kv_zone, "
+                    "&ring_draft_left);"):
+        problems.append("the ring is not admitted beside the room the plan keeps")
+    if not in_order(txn, "&ring_draft_left);", 'return refuse("PP MoE oneDNN scratch ring does not fit");',
+                    'ggml_sycl_draft_room_record(next_plan, ctx->device, "the prompt ring", ring_draft_left);'):
+        problems.append("what the ring took of the kept room is not recorded on the plan")
+    replan = body_of(tree[BACKEND], "static ggml_sycl_ring_replan_result ggml_sycl_replan_pp_moe_onednn_ring(")
+    if ("decided = ggml_sycl::pp_moe_onednn_admit_ring_beside_draft(admit_in, kv_zone ? kv_zone->draft_kept_bytes : 0, "
+            "!probe_mode);") not in replan:
+        problems.append("a publish's ring can be refused for a draft's room, or a probe's can take it")
+    if not in_order(replan, "const ggml_sycl::pp_moe_onednn_ring_admission & admission = decided.ring;",
+                    "if (arena && !admission.admit) {",
+                    "reserve_pp_moe_onednn_scratch(weight_slot_bytes, new_activation_slot_bytes, "
+                    "new_output_slot_bytes, ring_depth)) {",
+                    "if (draft_left_bytes && kv_zone && decided.draft_kept_bytes < kv_zone->draft_kept_bytes) { "
+                    "*draft_left_bytes = decided.draft_kept_bytes; }"):
+        problems.append("the ring's answer is not the try that decided, or the room it took is not handed back after "
+                        "the reserve")
     return problems
 
 
@@ -264,8 +349,8 @@ def check_e1(tree: dict) -> list:
     return []
 
 
-CLAUSES = {"C1": check_c1, "C2": check_c2, "C3": check_c3, "B1": check_b1, "P1": check_p1, "P2": check_p2,
-           "R1": check_r1, "S1": check_s1, "E1": check_e1}
+CLAUSES = {"C1": check_c1, "C2": check_c2, "C3": check_c3, "C4": check_c4, "B1": check_b1, "P1": check_p1, "P2": check_p2,
+           "R1": check_r1, "K1": check_k1, "K2": check_k2, "S1": check_s1, "E1": check_e1}
 
 # (name, clause, file, old, new): `old` must be in the file's text exactly once.
 MUTANTS = [
@@ -289,19 +374,26 @@ MUTANTS = [
      " || (mparams.n_gpu_layers == 0 && params.devices.empty())", ""),
     ("announced-after-the-call", "C3", COMMON,
      "        announce = proc;  // first, so that a throw inside the call still takes the announcement back\n"
-     "        proc(devs.data(), bytes.data(), devs.size());\n",
-     "        proc(devs.data(), bytes.data(), devs.size());\n        announce = proc;\n"),
+     "        proc(draft.devs.data(), draft.bytes.data(), draft.devs.size(), draft.n_layer, draft.n_weights);\n",
+     "        proc(draft.devs.data(), draft.bytes.data(), draft.devs.size(), draft.n_layer, draft.n_weights);\n"
+     "        announce = proc;\n"),
     ("measured-with-a-context", "C1", COMMON,
      "common_measure_model_memory(dft.params.model.get_paths(),", "dft.measure_with_context("),
-    ("never-taken-back", "C3", COMMON, "        announce(nullptr, nullptr, 0);\n", ""),
+    ("never-taken-back", "C3", COMMON, "            announce(nullptr, nullptr, 0, 0, 0);\n", ""),
     ("measurement-failure-throws", "C3", COMMON,
      "    } catch (const std::exception & e) {\n        LOG_WRN(\"%s: could not measure the draft model",
      "    } catch (const std::bad_alloc & e) {\n        LOG_WRN(\"%s: could not measure the draft model"),
+    ("cpu-layer-counted-on-the-card", "C4", FIT, "    mparams_copy.no_host            = true;\n", ""),
+    ("weights-counted-by-the-context-rule", "C4", FIT,
+     "common_measure_memory_figure(true, host, dev, devs, cpu_dev);",
+     "common_measure_memory_figure(false, host, dev, devs, cpu_dev);"),
     ("no-proc-address", "B1", BACKEND,
      "return (void *) ggml_backend_sycl_announce_draft_model;", "return nullptr;"),
     ("announcement-accumulates", "B1", BACKEND,
-     "    ggml_sycl::unified_cache_clear_draft_announcement();\n    for (size_t i = 0; i < n_devs;",
-     "    for (size_t i = 0; i < n_devs;"),
+     "    ggml_sycl::unified_cache_clear_draft_announcement();\n", ""),
+    ("announced-with-the-draft-kv-types", "C1", COMMON,
+     "    dft.cparams.type_k = GGML_TYPE_F16;\n    dft.cparams.type_v = GGML_TYPE_F16;\n", ""),
+    ("announced-without-rounding", "B1", BACKEND, "bytes[i] + rounding);", "bytes[i]);"),
     ("single-plan-keeps-nothing", "P1", CACHE,
      "    placement_plan_keep_draft_room(plan, device_id, host_budget, remaining);\n", ""),
     ("multi-plan-keeps-nothing", "P1", CACHE,
@@ -310,11 +402,41 @@ MUTANTS = [
     ("rule-moves-any-weight", "P2", CACHE,
      "if (!seen.get_rows_only || !seen.on_device", "if (!seen.on_device"),
     ("live-capacity-offers-the-kept-room", "P2", BACKEND,
-     "capacity -= std::min(capacity, plan.draft_kept_for(device));", ""),
+     "capacity -= std::min(capacity, ggml_sycl_draft_room_kept(plan, device));", ""),
     ("kept-room-held-after-the-draft-loaded", "P2", BACKEND,
-     "if (ggml_sycl::unified_cache_draft_model_bytes(device) != 0) {", "if (plan.draft_kept_for(device) != 0) {"),
-    ("refit-ignores-the-kept-room", "R1", BACKEND,
-     "nullptr, load_plan.draft_kept_for(device));", "nullptr, 0);"),
+     "return ggml_sycl::unified_cache_draft_model_bytes(device) != 0 ? plan.draft_kept_for(device) : 0;",
+     "return plan.draft_kept_for(device);"),
+    ("take-not-recorded", "P2", BACKEND, "    plan.draft_kept_bytes[device] = left;\n", ""),
+    ("dry-run-holds-the-kept-room-back", "R1", BACKEND,
+     "ggml_sycl::unified_cache_kv_weight_capacity(device, budget, load_plan.multi_device);",
+     "ggml_sycl::unified_cache_kv_weight_capacity(device, budget, load_plan.multi_device, nullptr,\n"
+     "                                                        load_plan.draft_kept_for(device));"),
+    ("dry-run-records-no-take", "R1", BACKEND,
+     "        ggml_sycl_kv_takes_draft_room(plan, devices[i], headroom[i]);\n", ""),
+    ("hint-leaves-out-the-kept-room", "K1", BACKEND,
+     "ggml_sycl_kv_capacity_live(plan, d, admitted, ring_device, /*keep_draft_room=*/false);",
+     "ggml_sycl_kv_capacity_live(plan, d, admitted, ring_device, /*keep_draft_room=*/true);"),
+    ("publish-fit-leaves-out-the-kept-room", "K1", BACKEND,
+     "/*keep_draft_room=*/probe_mode));", "/*keep_draft_room=*/true));"),
+    ("probe-takes-the-draft-room", "K1", BACKEND,
+     "/*keep_draft_room=*/probe_mode));", "/*keep_draft_room=*/false));"),
+    ("publish-records-no-take", "K1", BACKEND,
+     "ggml_sycl_kv_takes_draft_room(next_plan, device,", "ggml_sycl_kv_reads_draft_room(next_plan, device,"),
+    ("ring-capacity-already-less-the-room", "K1", BACKEND,
+     "ggml_sycl_kv_capacity_live(next_plan, ctx->device, admitted_kv, ctx->device, /*keep_draft_room=*/false);",
+     "ggml_sycl_kv_capacity_live(next_plan, ctx->device, admitted_kv, ctx->device, /*keep_draft_room=*/true);"),
+    ("ring-told-of-no-kept-room", "K2", BACKEND,
+     "    ring_kv_zone.draft_kept_bytes  = ggml_sycl_draft_room_kept(next_plan, ctx->device);\n", ""),
+    ("draft-costs-a-context-at-the-ring", "K2", BACKEND,
+     "kv_zone->draft_kept_bytes : 0,\n                                                                   !probe_mode);",
+     "kv_zone->draft_kept_bytes : 0,\n                                                                   false);"),
+    ("probe-takes-the-draft-room-at-the-ring", "K2", BACKEND,
+     "kv_zone->draft_kept_bytes : 0,\n                                                                   !probe_mode);",
+     "kv_zone->draft_kept_bytes : 0,\n                                                                   true);"),
+    ("ring-take-not-handed-back", "K2", BACKEND,
+     "            *draft_left_bytes = decided.draft_kept_bytes;\n", ""),
+    ("ring-take-not-recorded", "K2", BACKEND,
+     '    ggml_sycl_draft_room_record(next_plan, ctx->device, "the prompt ring", ring_draft_left);\n', ""),
     ("ring-ignores-the-kept-room", "R1", BACKEND,
      "plan.multi_device, nullptr,\n                                                       plan.draft_kept_for(device));",
      "plan.multi_device);"),

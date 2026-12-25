@@ -267,11 +267,26 @@ uint32_t common_model_n_ctx_train(const std::vector<std::string> & paths_model,
     return llama_model_n_ctx_train(model.get());
 }
 
+int common_measure_memory_figure(bool                                    weights,
+                                 bool                                    buft_is_host,
+                                 ggml_backend_dev_t                      buft_dev,
+                                 const std::vector<ggml_backend_dev_t> & devs,
+                                 ggml_backend_dev_t                      cpu_dev) {
+    const size_t at = std::find(devs.begin(), devs.end(), buft_dev) - devs.begin();
+    if (at < devs.size() && (weights || !buft_is_host)) {
+        return (int) at;
+    }
+    return buft_is_host || buft_dev == cpu_dev ? (int) devs.size() : -1;
+}
+
 std::vector<size_t> common_measure_model_memory(const std::vector<std::string> &  paths_model,
                                                 const llama_model_params *        mparams,
                                                 const llama_context_params *      cparams,
                                                 std::vector<ggml_backend_dev_t> & devs,
-                                                ggml_log_level                    log_level) {
+                                                ggml_log_level                    log_level,
+                                                size_t *                          n_layer,
+                                                size_t *                          n_weights,
+                                                std::vector<size_t> *             context) {
     // quiet unless debugging: the caller says once what failed, with the first error the load logged
     std::string          error;
     common_fit_log_scope log_scope(
@@ -280,6 +295,9 @@ std::vector<size_t> common_measure_model_memory(const std::vector<std::string> &
     llama_model_params mparams_copy = *mparams;
     mparams_copy.no_alloc           = true;
     mparams_copy.load_mode          = LLAMA_LOAD_MODE_NONE;
+    // Without a GPU's host buffer types among the CPU's, so that a layer kept on the CPU binds a CPU buffer: SYCL_Host
+    // belongs to the GPU, and its bytes would count there.
+    mparams_copy.no_host            = true;
 
     llama_model_ptr model(common_model_load(paths_model, mparams_copy));
     if (!model) {
@@ -294,17 +312,32 @@ std::vector<size_t> common_measure_model_memory(const std::vector<std::string> &
         devs.push_back(llama_model_get_device(model.get(), i));
     }
 
-    std::vector<size_t> bytes(devs.size() + 1, 0);
+    // A weight that the backend's planner will keep on the host although its layer is on the device, such as a table
+    // that is only gathered from, counts for the device here: more than the card gets, which is the safe side.
+    std::vector<size_t>      bytes(devs.size() + 1, 0);
+    std::vector<size_t>      of_context(devs.size() + 1, 0);
+    const ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     for (const auto & [buft, mb] : llama_model_measure_memory_breakdown(model.get(), *cparams)) {
-        size_t at = devs.size();  // the host
-        if (!ggml_backend_buft_is_host(buft)) {
-            ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-            at                     = std::find(devs.begin(), devs.end(), dev) - devs.begin();
-            if (at == devs.size()) {
-                continue;
-            }
+        const bool               host       = ggml_backend_buft_is_host(buft);
+        const ggml_backend_dev_t dev        = ggml_backend_buft_get_device(buft);
+        const int                at_weights = common_measure_memory_figure(true, host, dev, devs, cpu_dev);
+        const int                at_context = common_measure_memory_figure(false, host, dev, devs, cpu_dev);
+        if (at_weights >= 0) {
+            bytes[at_weights] += mb.model;
         }
-        bytes[at] += mb.model + mb.context;
+        if (at_context >= 0) {
+            bytes[at_context] += mb.context;
+            of_context[at_context] += mb.context;
+        }
+    }
+    if (context != nullptr) {
+        *context = of_context;
+    }
+    if (n_layer != nullptr) {
+        *n_layer = llama_model_n_layer(model.get());
+    }
+    if (n_weights != nullptr) {
+        *n_weights = llama_model_n_tensors(model.get());
     }
     return bytes;
 }

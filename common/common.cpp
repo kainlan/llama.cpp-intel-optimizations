@@ -1276,6 +1276,28 @@ struct common_draft_model {
     }
 };
 
+common_draft_measure common_draft_model_measure(const common_params &        params,
+                                                const llama_model_params &   mparams,
+                                                const llama_context_params & cparams,
+                                                ggml_log_level               log_level) {
+    const bool         spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    common_draft_model dft(params, spec_mtp);
+    // a context size that is not given is the one the target was trained with
+    dft.cparams.n_ctx =
+        cparams.n_ctx != 0 ? cparams.n_ctx : common_model_n_ctx_train(params.model.get_paths(), &mparams, log_level);
+    // The planner that places the draft charges its KV as F16 whatever type it is given (kv_layer_bytes_for_kind in the
+    // SYCL unified cache), so a draft with a quantized KV is announced as large as it is planned.
+    dft.cparams.type_k = GGML_TYPE_F16;
+    dft.cparams.type_v = GGML_TYPE_F16;
+
+    // without a context: a draft that reads its target cannot have one before the target is loaded
+    common_draft_measure draft;
+    draft.bytes = common_measure_model_memory(dft.params.model.get_paths(), &dft.mparams, &dft.cparams, draft.devs,
+                                              log_level, &draft.n_layer, &draft.n_weights, &draft.context);
+    return draft;
+}
+
 // the SYCL backend's draft announcement, or null without that backend or with devices named and none of them its own
 static decltype(&ggml_backend_sycl_announce_draft_model) common_draft_announce_proc(
     const std::vector<ggml_backend_dev_t> & devices) {
@@ -1304,7 +1326,7 @@ class common_draft_announcement {
 
     ~common_draft_announcement() {
         if (announce != nullptr) {
-            announce(nullptr, nullptr, 0);
+            announce(nullptr, nullptr, 0, 0, 0);
         }
     }
 
@@ -1328,23 +1350,22 @@ common_draft_announcement::common_draft_announcement(const common_params &      
         return;
     }
     const ggml_log_level log_level = params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
-    const bool           spec_mtp  = std::find(params.speculative.types.begin(), params.speculative.types.end(),
-                                               COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     try {
-        common_draft_model dft(params, spec_mtp);
-        // a context size that is not given is the one the target was trained with
-        dft.cparams.n_ctx = cparams.n_ctx != 0 ?
-                                cparams.n_ctx :
-                                common_model_n_ctx_train(params.model.get_paths(), &mparams, log_level);
+        const common_draft_measure draft = common_draft_model_measure(params, mparams, cparams, log_level);
 
-        // without a context: a draft that reads its target cannot have one before the target is loaded
-        std::vector<ggml_backend_dev_t> devs;
-        const std::vector<size_t>       bytes =
-            common_measure_model_memory(dft.params.model.get_paths(), &dft.mparams, &dft.cparams, devs, log_level);
+        // what was measured, so that a wrong figure is seen: the backend adds what the load takes beyond these bytes
+        std::string figures;
+        for (size_t i = 0; i < draft.bytes.size(); ++i) {
+            figures += string_format("%s%s weights %.1f MiB, context %.1f MiB", i == 0 ? "" : "; ",
+                                     i < draft.devs.size() ? ggml_backend_dev_name(draft.devs[i]) : "host",
+                                     (draft.bytes[i] - draft.context[i]) / (1024.0 * 1024.0),
+                                     draft.context[i] / (1024.0 * 1024.0));
+        }
+        LOG_INF("%s: the draft model measures: %s\n", __func__, figures.c_str());
 
         announce = proc;  // first, so that a throw inside the call still takes the announcement back
-        proc(devs.data(), bytes.data(), devs.size());
+        proc(draft.devs.data(), draft.bytes.data(), draft.devs.size(), draft.n_layer, draft.n_weights);
     } catch (const std::exception & e) {
         LOG_WRN("%s: could not measure the draft model, loading the target without room kept for it: %s\n", __func__,
                 e.what());

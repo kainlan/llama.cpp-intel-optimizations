@@ -40433,8 +40433,10 @@ static bool placement_plan_draft_room_refused_by_host(const placement_plan & pla
 // take host_bytes past `host_budget`. Nothing else moves: a draft that costs the target a layer, a layer's KV or an
 // expert is worse than none, so what the tables cannot free the draft does without. A table on the host costs a few rows
 // copied a token. `remaining` comes in as what every weight and KV slot of the plan left on the device, and goes out
-// without the draft's room, so nothing planned after uses it. `per_device_vram` is the device's total in a multi-device
-// plan.
+// without the draft's room, so nothing planned after uses it. The room is kept beside the KV's allocation slack: the
+// planner charges a KV layer its bytes, while the context's fit asks kv_alloc_slack_per_layer more for each layer on
+// the device (plan_runtime_kv_residency), and a room taken from that slack would cost the target a layer's KV.
+// `per_device_vram` is the device's total in a multi-device plan.
 static void placement_plan_keep_draft_room(placement_plan & plan,
                                            int              device_id,
                                            size_t           host_budget,
@@ -40444,12 +40446,19 @@ static void placement_plan_keep_draft_room(placement_plan & plan,
     if (wanted == 0) {
         return;
     }
+    size_t n_kv_slots = 0;  // this device's KV layers, each of which the context's fit gives its slack
+    for (const auto & [slot, owner] : plan.kv_device) {
+        n_kv_slots += owner == device_id && slot >= 0 && plan.kv_size_for_layer(static_cast<uint32_t>(slot)) > 0;
+    }
+    const size_t slack = n_kv_slots * kv_alloc_slack_per_layer;
+    const size_t need  = wanted + slack;
+
     const double mb = 1024.0 * 1024.0;
     std::string  moved;
     char         text[256];
     bool         host_full = false;  // a table was passed over for the host budget
-    while (remaining < wanted) {
-        const size_t shortfall = wanted - remaining;
+    while (remaining < need) {
+        const size_t shortfall = need - remaining;
         size_t       pick      = SIZE_MAX;
         size_t       charge    = 0;
         for (size_t i = 0; i < plan.entries.size(); ++i) {
@@ -40493,7 +40502,7 @@ static void placement_plan_keep_draft_room(placement_plan & plan,
         moved += text;
         plan.draft_moved_tables = true;
     }
-    const size_t kept = std::min(wanted, remaining);
+    const size_t kept = std::min(wanted, remaining > slack ? remaining - slack : 0);
     remaining -= kept;
     plan.draft_kept_bytes[device_id] = kept;
     std::snprintf(text, sizeof(text),

@@ -109,15 +109,30 @@ uint32_t common_model_n_ctx_train(const std::vector<std::string> & paths_model,
                                   const llama_model_params *       mparams,
                                   ggml_log_level                   log_level);
 
+// llama.cpp-wr5u: the figure of common_measure_model_memory() that a buffer type's bytes count in: the index in devs of
+// its device, devs.size() for the host, or -1 for none. SYCL binds a weight the card holds to a buffer type the host
+// sees (SYCL_Host, SYCL_Mapped) and its cache puts it on the card, so weights count on their buffer type's device also
+// then. Context memory on such a type is host memory (SYCL_KV_Host), and so is all that is on cpu_dev.
+int common_measure_memory_figure(bool                                    weights,
+                                 bool                                    buft_is_host,
+                                 ggml_backend_dev_t                      buft_dev,
+                                 const std::vector<ggml_backend_dev_t> & devs,
+                                 ggml_backend_dev_t                      cpu_dev);
+
 // The bytes that a model's weights and the memory of a context of cparams take, without making the context, so that a
 // draft that reads its target, which cannot have a context of its own, is measured too: one figure for each device of
-// the model, named in devs, then one for the host. Compute buffers are not counted. Logs nothing below debug; throws on
-// failure, naming the first error.
+// the model, named in devs, then one for the host, by common_measure_memory_figure(). A layer that mparams keeps on the
+// CPU counts for the host. Compute buffers are not counted. n_layer and n_weights, when not null, get the model's layers
+// and weight tensors, and context, when not null, the context memory's share of each figure. Logs nothing below debug;
+// throws on failure, naming the first error.
 std::vector<size_t> common_measure_model_memory(const std::vector<std::string> &  paths_model,
                                                 const llama_model_params *        mparams,
                                                 const llama_context_params *      cparams,
                                                 std::vector<ggml_backend_dev_t> & devs,
-                                                ggml_log_level                    log_level);
+                                                ggml_log_level                    log_level,
+                                                size_t *                          n_layer   = nullptr,
+                                                size_t *                          n_weights = nullptr,
+                                                std::vector<size_t> *             context   = nullptr);
 
 // Load a model + context with no_alloc and return the per-device memory breakdown.
 common_device_memory_data_vec common_get_device_memory_data(

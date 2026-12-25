@@ -720,7 +720,10 @@ constexpr size_t REST_MB       = TARGET_MB;
 constexpr size_t REST_ROOMY_MB = TARGET_MB - 348;
 
 // A target model: its token table (only gathered from), its output matrix and eight layers, `rest_mb` without the table.
-std::vector<placement_tensor_info> target_inventory(const mock_arena & m, size_t rest_mb) {
+// `role` names each layer's one weight; a layer has KV only with an attention weight.
+std::vector<placement_tensor_info> target_inventory(const mock_arena &  m,
+                                                    size_t              rest_mb,
+                                                    const std::string & role = "ffn_up") {
     const size_t          part = m.scaled(rest_mb) / 9 / GRAIN * GRAIN;
     placement_tensor_info table("token_embd.weight", m.scaled(TABLE_MB));
     table.get_rows_only                          = true;
@@ -728,7 +731,7 @@ std::vector<placement_tensor_info> target_inventory(const mock_arena & m, size_t
         table, { "output.weight", part }
     };
     for (int layer = 0; layer < 8; ++layer) {
-        inventory.emplace_back("blk." + std::to_string(layer) + ".ffn_up.weight", part);
+        inventory.emplace_back("blk." + std::to_string(layer) + "." + role + ".weight", part);
     }
     return inventory;
 }
@@ -889,6 +892,131 @@ void test_draft_room(mock_arena & m) {
           "the room is kept on the draft's device");
     CHECK(multi_kept.per_device_vram.at(0) == multi_roomy.per_device_vram.at(0) - table_charge,
           "the device's total drops by the table");
+    unified_cache_clear_draft_announcement();
+}
+
+// The same target with real KV: eight full-attention layers of KV_WIDTH-wide K and V, KV_CELL_BYTES a token for all
+// eight together.
+constexpr uint32_t KV_WIDTH      = 256;
+constexpr uint32_t KV_N_CTX      = 1024;
+constexpr size_t   KV_CELL_BYTES = 8 * 2 * KV_WIDTH * sizeof(uint16_t);
+constexpr size_t   KV_SLACK      = 8 * kv_alloc_slack_per_layer;
+
+placement_kv_info target_kv(uint32_t n_ctx) {
+    placement_kv_info kv{};
+    kv.n_layer      = 8;
+    kv.n_embd_k_gqa = KV_WIDTH;
+    kv.n_embd_v_gqa = KV_WIDTH;
+    kv.n_ctx        = n_ctx;
+    kv.layer_kind.assign(8, GGML_SYCL_KV_LAYER_FULL);
+    kv.layer_k_width.assign(8, KV_WIDTH);
+    kv.layer_v_width.assign(8, KV_WIDTH);
+    return kv;
+}
+
+// No gathered-only table: a draft's room could move one, and these cases are about the KV's room. Both planners fit
+// every layer, with more left than the draft of test_draft_room_gives_way_to_kv() and the KV's slack.
+placement_plan plan_target_kv(const mock_arena & m, bool multi) {
+    auto inventory = target_inventory(m, REST_ROOMY_MB, "attn_q");
+    inventory.erase(inventory.begin());  // token_embd.weight
+    if (!multi) {
+        return compute_placement_plan(inventory, MOCK_BUDGET, DEVICE, target_kv(KV_N_CTX), nullptr, 0, SIZE_MAX);
+    }
+    const std::vector<device_budget> two = {
+        { DEVICE,     MOCK_BUDGET, MOCK_BUDGET, 1.0, true  },
+        { DEVICE + 1, 0,           MOCK_BUDGET, 1.0, false },
+    };
+    return compute_multi_device_plan(two, inventory, 8, multi_gpu_mode::HYBRID, target_kv(KV_N_CTX), nullptr, 0,
+                                     SIZE_MAX);
+}
+
+// The zone's room once `plan`'s weights are on the device: what the context's KV fit has to read.
+size_t kv_headroom_of(const mock_arena & m, const placement_plan & plan) {
+    const size_t weights =
+        plan.multi_device ? plan.per_device_vram.at(0) - plan.device_kv_vram_bytes(DEVICE) : plan.weight_vram_bytes;
+    return m.room() > weights ? m.room() - weights : 0;
+}
+
+// The context's KV fit, as ggml_sycl_run_runtime_context_transaction() runs it, at a context of `n_ctx` tokens.
+kv_residency_result fit_target_kv(const placement_plan & plan, size_t headroom, uint32_t n_ctx) {
+    const placement_kv_info kv = target_kv(n_ctx);
+    kv_residency_input      in;
+    for (uint32_t l = 0; l < 8; ++l) {
+        in.load_kv_device.push_back(plan.get_kv_device(static_cast<int>(l)));
+        in.layer_kv_bytes.push_back(kv.kv_bytes_for_layer(l));
+        in.swa_layer_mask.push_back(0);
+    }
+    in.devices   = { DEVICE };
+    in.available = { headroom };
+    return plan_runtime_kv_residency(in);
+}
+
+bool keeps_every_layer(const kv_residency_result & fit) {
+    return fit.fits && fit.per_device.size() == 1 && fit.per_device[0].demoted_layers.empty();
+}
+
+// The planner charges a KV layer its bytes, and the context's fit asks for kv_alloc_slack_per_layer more for each layer
+// on the device. A draft that wants more than is left gets what is left beside that, so the target keeps every layer.
+void test_draft_room_leaves_the_kv_slack(mock_arena & m) {
+    m.cache->begin_model_load(0);
+    for (const bool multi : { false, true }) {
+        unified_cache_clear_draft_announcement();
+        const placement_plan alone = plan_target_kv(m, multi);
+        CHECK(alone.device_kv_vram_bytes(DEVICE) == KV_N_CTX * KV_CELL_BYTES,
+              "control: every layer's KV is on the device");
+        CHECK(keeps_every_layer(fit_target_kv(alone, kv_headroom_of(m, alone), KV_N_CTX)),
+              "control: without a draft the context's fit keeps every layer");
+        const size_t left = kv_headroom_of(m, alone) - alone.device_kv_vram_bytes(DEVICE);
+        CHECK(left > KV_SLACK, "control: the slack fits in what the plan leaves");
+
+        unified_cache_announce_draft_model(DEVICE, left + m.scaled(1000));
+        const placement_plan kept = plan_target_kv(m, multi);
+        CHECK(residencies(kept) == residencies(alone) && kept.device_kv_vram_bytes(DEVICE) == KV_N_CTX * KV_CELL_BYTES,
+              "the draft moves no weight and no KV");
+        CHECK(kept.draft_kept_for(DEVICE) == left - KV_SLACK, "the draft has what is left beside the KV's slack");
+        CHECK(keeps_every_layer(fit_target_kv(kept, kv_headroom_of(m, kept) - kept.draft_kept_for(DEVICE), KV_N_CTX)),
+              "the room kept for the draft takes no layer's KV");
+
+        // the slack costs only a draft that wants all of what is left
+        unified_cache_announce_draft_model(DEVICE, 1);
+        CHECK(plan_target_kv(m, multi).draft_kept_for(DEVICE) == 1, "a draft that fits beside the slack is kept whole");
+    }
+    unified_cache_clear_draft_announcement();
+}
+
+// The target's KV comes before the draft: KV that grows at the context (more sequences, SWA) takes the kept room before
+// a layer is demoted, and what it took is no longer kept.
+void test_draft_room_gives_way_to_kv(mock_arena & m) {
+    m.cache->begin_model_load(0);
+    unified_cache_clear_draft_announcement();
+    const placement_plan alone = plan_target_kv(m, false);
+    const size_t         want  = m.scaled(300);
+    unified_cache_announce_draft_model(DEVICE, want);
+    const placement_plan kept     = plan_target_kv(m, false);
+    const size_t         headroom = kv_headroom_of(m, kept);
+    CHECK(kept.draft_kept_for(DEVICE) == want && headroom == kv_headroom_of(m, alone),
+          "control: the draft is kept whole, and the two plans leave the same room");
+
+    // past the room beside the kept one, inside the headroom
+    const uint32_t inside = static_cast<uint32_t>((headroom - want / 2 - KV_SLACK) / KV_CELL_BYTES);
+    const size_t   demand = inside * KV_CELL_BYTES + KV_SLACK;
+    CHECK(demand > headroom - want && demand <= headroom, "control: the growth is inside the kept room");
+    CHECK(!keeps_every_layer(fit_target_kv(kept, headroom - want, inside)),
+          "control: held out of the fit, the kept room would demote a layer");
+    CHECK(keeps_every_layer(fit_target_kv(kept, headroom, inside)), "growth inside the kept room demotes nothing");
+    CHECK(kv_draft_room_left(want, headroom, demand) == headroom - demand, "the KV's share is no longer kept");
+
+    // past the headroom: the fit is the one without a draft
+    const uint32_t past = static_cast<uint32_t>((headroom + m.scaled(300)) / KV_CELL_BYTES);
+    const auto     with = fit_target_kv(kept, headroom, past);
+    const auto     none = fit_target_kv(alone, kv_headroom_of(m, alone), past);
+    CHECK(with.fits && !with.per_device.at(0).demoted_layers.empty() &&
+              with.per_device.at(0).demoted_layers == none.per_device.at(0).demoted_layers,
+          "growth past the kept room demotes what it demotes without a draft");
+
+    CHECK(kv_draft_room_left(want, headroom, headroom - 2 * want) == want, "KV beside the room leaves it whole");
+    CHECK(kv_draft_room_left(want, headroom, headroom) == 0, "KV in all of the headroom leaves none");
+    CHECK(kv_draft_room_left(want, headroom, headroom + 1) == 0, "nor below none");
     unified_cache_clear_draft_announcement();
 }
 
@@ -1079,6 +1207,8 @@ int run_arena_cases() {
 
     test_draft_room(m);
     test_draft_room_picks_tables(m);
+    test_draft_room_leaves_the_kv_slack(m);
+    test_draft_room_gives_way_to_kv(m);
     test_draft_room_on_a_full_host(m);
     test_draft_room_host_budget(m);
     test_room_with_one_model(m);

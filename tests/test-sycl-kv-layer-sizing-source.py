@@ -1063,7 +1063,7 @@ def kv_headroom_wiring_violations(sycl_cpp: str, cache_cpp: str) -> list[str]:
         found.append("the allocator demotes device-planned KV itself")
 
     live = strip_comments(function(sycl_cpp, LIVE_HINT_SIGNATURE))
-    if not re.search(r"ggml_sycl_kv_capacity_live\(\s*plan\s*,\s*d\s*,\s*admitted\s*,\s*ring_device\s*\)", live):
+    if not re.search(r"ggml_sycl_kv_capacity_live\(\s*plan\s*,\s*d\s*,\s*admitted\s*,\s*ring_device\s*,\s*false\s*\)", live):
         found.append("the -c hint does not read the live KV headroom")
 
     if not re.search(r"if\s*\(\s*next_plan\.multi_device\s*&&\s*next_plan\.devices\.size\(\)\s*>\s*1\s*&&\s*"
@@ -1316,7 +1316,8 @@ def test_mutation_allocator_inline_cap_is_witnessed() -> None:
 
 def test_mutation_available_from_budgets_is_witnessed() -> None:
     cpp, cache = GGML_SYCL_CPP.read_text(), UNIFIED_CACHE_CPP.read_text()
-    mutated = cpp.replace("in.available.push_back(ggml_sycl_kv_capacity_live(next_plan, device, nullptr, ctx->device));",
+    mutated = cpp.replace("in.available.push_back(ggml_sycl_kv_capacity_live(next_plan, device, nullptr, ctx->device,\n"
+                          "                                                              /*keep_draft_room=*/probe_mode));",
                           "in.available.push_back(next_plan.per_device_vram_budgets[device]);", 1)
     _assert_witnessed(cpp, mutated, _headroom_checker(cache), "the transaction's in.available is not the live KV headroom",
                       "in.available pointed at per_device_vram_budgets")
@@ -1324,7 +1325,7 @@ def test_mutation_available_from_budgets_is_witnessed() -> None:
 
 def test_mutation_hint_bypasses_capacity_helper_is_witnessed() -> None:
     cpp, cache = GGML_SYCL_CPP.read_text(), UNIFIED_CACHE_CPP.read_text()
-    mutated = cpp.replace("ggml_sycl_kv_capacity_live(plan, d, admitted, ring_device)",
+    mutated = cpp.replace("ggml_sycl_kv_capacity_live(plan, d, admitted, ring_device, /*keep_draft_room=*/false)",
                           "ggml_sycl::unified_cache_kv_vram_available(d, plan.multi_device)", 1)
     _assert_witnessed(cpp, mutated, _headroom_checker(cache), "the -c hint does not read the live KV headroom",
                       "the -c hint reads the zone directly, without what its KV replaces")
@@ -1859,7 +1860,7 @@ def optional_layout_yield_violations(sycl_cpp: str, cache_cpp: str) -> list[str]
     if yields[0] > demote:
         found.append("optional layouts are released after KV demotion is decided")
     refit = re.search(r"in\.available\[i\]\s*=\s*ggml_sycl_kv_capacity_live\(\s*next_plan\s*,\s*in\.devices\[i\]\s*,"
-                      r"\s*nullptr\s*,\s*ctx->device\s*\);.*?"
+                      r"\s*nullptr\s*,\s*ctx->device\s*,\s*false\s*\);.*?"
                       r"in\.optional_layouts\.clear\(\);\s*residency\s*=\s*ggml_sycl::plan_runtime_kv_residency\(in\);",
                       txn[yields[0]:demote], re.S)
     if refit is None:
@@ -1932,7 +1933,8 @@ def test_mutation_no_refit_after_yield_is_witnessed() -> None:
 
 
 def test_mutation_refit_ignores_ring_is_witnessed() -> None:
-    _sycl_mutation("in.available[i] = ggml_sycl_kv_capacity_live(next_plan, in.devices[i], nullptr, ctx->device);",
+    _sycl_mutation("in.available[i] = ggml_sycl_kv_capacity_live(next_plan, in.devices[i], nullptr, ctx->device,\n"
+                   "                                                                 /*keep_draft_room=*/false);",
                    "in.available[i] = ggml_sycl::unified_cache_kv_vram_available(in.devices[i], next_plan.multi_device);",
                    "not redone against the live headroom", "refit reads a headroom that counts the ring as used")
 

@@ -1,10 +1,12 @@
 // A draft that reads its target (a DFlash or EAGLE-3 draft without its own token embedding or output) cannot have a
 // context before the target is loaded, so the draft announcement measures its weights and context memory without one
-// (common_measure_model_memory, llama.cpp-wr5u). The draft GGUFs are written here (16 wide, one layer), so no model
+// (common_measure_model_memory, llama.cpp-wr5u). The draft GGUFs are written here (32 wide, one layer), so no model
 // file is needed. Only the CPU is used, and the ctest registration pins ONEAPI_DEVICE_SELECTOR=opencl:cpu, so no GPU
-// is touched. A SYCL device is not covered: the backend registers none under that selector.
+// is touched. A SYCL device is not covered: the backend registers none under that selector, so what it binds is given to
+// the figure rule (common_measure_memory_figure) as values here.
 
 #include "../src/llama-ext.h"
+#include "common.h"
 #include "fit.h"
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -13,6 +15,7 @@
 
 #include <unistd.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -29,7 +32,7 @@ static int n_failed = 0;
         }                                                                \
     } while (0)
 
-static const int64_t n_embd  = 16;
+static const int64_t n_embd  = 32;  // a quantized K or V row is 32 wide
 static const int64_t n_head  = 2;
 static const int64_t n_ff    = 32;
 static const int64_t n_vocab = 32;
@@ -165,6 +168,51 @@ static size_t context_bytes(const char * path, const llama_context_params & cpar
     return total;
 }
 
+// Which figure a buffer type's bytes count in. The buffer types are what the rule reads of them: whether the host sees
+// them and which device they belong to. The devices are only compared, so they need not exist.
+static void test_memory_figure() {
+    const auto dev = [](uintptr_t id) {
+        return reinterpret_cast<ggml_backend_dev_t>(id);
+    };
+    const ggml_backend_dev_t gpu    = dev(0x10);
+    const ggml_backend_dev_t second = dev(0x20);
+    const ggml_backend_dev_t cpu    = dev(0x30);
+    const ggml_backend_dev_t other  = dev(0x40);
+
+    const std::vector<ggml_backend_dev_t> devs = { gpu, second };
+    const int                             host = 2;
+
+    struct buffer_type {
+        bool               is_host;
+        ggml_backend_dev_t device;
+    };
+
+    const buffer_type sycl_mapped = { true, gpu };   // SYCL_Mapped and SYCL_Host: a weight the card holds
+    const buffer_type device      = { false, gpu };  // the device's own
+    const buffer_type kv_host     = { true, gpu };   // SYCL_KV_Host
+    const buffer_type cpu_mapped  = { true, cpu };   // CPU and CPU_Mapped
+    const buffer_type cpu_repack  = { false, cpu };  // CPU_REPACK says it is not host memory
+
+    const auto figure = [&](bool weights, const buffer_type & buft) {
+        return common_measure_memory_figure(weights, buft.is_host, buft.device, devs, cpu);
+    };
+
+    CHECK(figure(true, sycl_mapped) == 0);
+    CHECK(figure(true, { true, second }) == 1);
+    CHECK(figure(true, device) == 0);
+    CHECK(figure(false, device) == 0);
+    CHECK(figure(false, kv_host) == host);
+    CHECK(figure(false, { true, second }) == host);
+    CHECK(figure(true, cpu_mapped) == host);
+    CHECK(figure(false, cpu_mapped) == host);
+    CHECK(figure(true, cpu_repack) == host);
+    CHECK(figure(false, cpu_repack) == host);
+    // a device the model does not use: host memory where the host sees it, else no figure
+    CHECK(figure(true, { true, other }) == host);
+    CHECK(figure(true, { false, other }) == -1);
+    CHECK(figure(false, { false, other }) == -1);
+}
+
 static bool make_file(char * path) {
     const int fd = mkstemps(path, 5);
     if (fd < 0) {
@@ -177,6 +225,8 @@ static bool make_file(char * path) {
 
 int main() {
     llama_backend_init();
+
+    test_memory_figure();
 
     char path_reading[] = "/tmp/llama-draft-reading-XXXXXX.gguf";
     char path_own[]     = "/tmp/llama-draft-own-XXXXXX.gguf";
@@ -238,6 +288,43 @@ int main() {
             context_first = context_own;
         } else {
             CHECK(context_own > context_first);
+        }
+    }
+
+    // What the announcement measures of the draft model of a run's params. The planner that places a draft charges its
+    // KV as F16 whatever type it is given (kv_layer_bytes_for_kind), so a draft with -ctkd q8_0 -ctvd q8_0 is announced
+    // as large as with F16.
+    {
+        common_params params;
+        params.speculative.draft.mparams.path = path_own;
+        params.speculative.draft.devices      = { nullptr };
+        params.speculative.draft.n_gpu_layers = 0;
+
+        const llama_context_params cparams_tgt = draft_cparams(1000, 1, false);
+        const auto                 announced   = [&]() {
+            return common_draft_model_measure(params, draft_mparams(false), cparams_tgt, GGML_LOG_LEVEL_ERROR);
+        };
+        try {
+            const common_draft_measure f16        = announced();
+            params.speculative.draft.cache_type_k = GGML_TYPE_Q8_0;
+            params.speculative.draft.cache_type_v = GGML_TYPE_Q8_0;
+            const common_draft_measure q8         = announced();
+            CHECK(sum(f16.bytes) > 0 && sum(q8.bytes) == sum(f16.bytes));
+            CHECK(f16.n_layer == 1 && f16.n_weights == 14);
+
+            // control: the two types do differ in a context of their own
+            llama_context_params typed     = cparams_tgt;
+            size_t               total_f16 = 0;
+            size_t               total_q8  = 0;
+            size_t               context   = 0;
+            CHECK(measure_breakdown(path_own, typed, total_f16, context));
+            typed.type_k = GGML_TYPE_Q8_0;
+            typed.type_v = GGML_TYPE_Q8_0;
+            CHECK(measure_breakdown(path_own, typed, total_q8, context));
+            CHECK(total_q8 < total_f16);
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "the announcement's measure threw: %s\n", e.what());
+            n_failed++;
         }
     }
 

@@ -140,6 +140,9 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 LLAMA_API llama_memory_breakdown llama_model_measure_memory_breakdown(const struct llama_model *          model,
                                                                       const struct llama_context_params & params);
 
+// The weight tensors a model holds, also one loaded with no_alloc.
+LLAMA_API size_t llama_model_n_tensors(const struct llama_model * model);
+
 // RAM that the system can give without swapping: MemAvailable, or less under a cgroup memory limit, 0 if unknown
 LLAMA_API size_t llama_get_memory_available();
 
