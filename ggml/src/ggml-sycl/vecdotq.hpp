@@ -454,6 +454,46 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q4_0> {
 
         return vec_dot_q4_0_q8_1_impl(v, u, d, *q8_1_ds);
     }
+
+    // The multi-row form of operator() (llama.cpp-typc): one lane's half block of the weight against the same half
+    // block of ROWS activation rows, row r's term added to partial_sum[r]. The weight's ints and scale are loaded once.
+    // q8_1_quant_ptr and q8_1_ds point into activation row 0, and row r is r * y_row_stride bytes further on. The loads
+    // of one row and its arithmetic are operator()'s, so partial_sum[r] gets the term a one-row launch over row r adds.
+    template <int ROWS>
+    __dpct_inline__ void add_rows(const void * __restrict__ vbq,
+                                  const std::pair<int, int> ibx_offset,
+                                  const std::pair<int, int> d_offset,
+                                  const int8_t *            q8_1_quant_ptr,
+                                  const sycl::half2 *       q8_1_ds,
+                                  const size_t              y_row_stride,
+                                  const int &               iqs,
+                                  float (&partial_sum)[ROWS]) {
+        const uint8_t * bq4_0 = static_cast<const uint8_t *>(vbq) + ibx_offset.first;
+        const ggml_half d = *(reinterpret_cast<const ggml_half *>(static_cast<const uint8_t *>(vbq) + d_offset.first));
+        int             v[q4_0_traits::vdr_mmvq];
+
+#pragma unroll
+        for (size_t i = 0; i < q4_0_traits::vdr_mmvq; ++i) {
+            v[i] = get_int_from_uint8(bq4_0, iqs + i);
+        }
+
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const size_t        row_offset = r * y_row_stride;
+            const int8_t *      qs         = q8_1_quant_ptr + row_offset;
+            const sycl::half2 * ds =
+                reinterpret_cast<const sycl::half2 *>(reinterpret_cast<const char *>(q8_1_ds) + row_offset);
+            int u[2 * q4_0_traits::vdr_mmvq];
+
+#pragma unroll
+            for (size_t i = 0; i < q4_0_traits::vdr_mmvq; ++i) {
+                u[2 * i + 0] = get_int_from_int8_aligned(qs, iqs + i);
+                u[2 * i + 1] = get_int_from_int8_aligned(qs, iqs + i + q4_0_traits::qi);
+            }
+
+            partial_sum[r] += vec_dot_q4_0_q8_1_impl(v, u, d, *ds);
+        }
+    }
 };
 
 template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q8_0> {

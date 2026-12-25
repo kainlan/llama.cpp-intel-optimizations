@@ -1148,7 +1148,7 @@ _PRIORITY_MMVQ_AOS = "caseggml_sycl_mul_mat_kernel::MMVQ_AOS:if(use_mmvq_adj){re
 _REORDER_MMVQ_SIGNATURE = re.compile(r"inline\s+bool\s+ggml_sycl_supports_reorder_mmvq\s*\([^)]*\)\s*\{")
 _FUSED_ADD_SIGNATURE = re.compile(r"static\s+bool\s+ggml_sycl_mmvq_fused_add_supported\s*\([^)]*\)\s*\{")
 _MMVQ_Q4_1_ARM = "mul_mat_vec_q4_1_q8_1_sycl(src0_dd_i,src1_ddq_i_bs,dst_dd_i_bs,ne00,row_diff,stream);"
-_MMVQ_COLUMN_LOOP = "for(inti=0;i<src1_ncols;i++){"
+_MMVQ_COLUMN_LOOP = "for(inti=0;i<src1_ncols;i+=launch_rows){"
 
 # Each check of the Q4_1 one-row contract, by the message it fails with. A claim is something the tree could get
 # wrong, and test_q4_1_one_row_mutations_are_detected rejects one mutant at each; an anchor only finds the text the

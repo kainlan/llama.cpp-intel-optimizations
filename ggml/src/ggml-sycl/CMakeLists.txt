@@ -1146,7 +1146,7 @@ if (BUILD_TESTING)
     # site still submits the raw row count -- and it passes on every tree
     # written after the fix, so it needs a poisoned control. It is also the only
     # thing that can see the PAIRING: test-mmvq-launch-geometry proves the
-    # padding arithmetic, not that all eleven sites use it, and not that the
+    # padding arithmetic, not that every site uses it, and not that the
     # kernels they submit still reject the rows that padding invents.
     add_test(NAME sycl-mmvq-launch-geometry-contract
         COMMAND ${Python3_EXECUTABLE}

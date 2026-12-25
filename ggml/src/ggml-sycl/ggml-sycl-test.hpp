@@ -52,6 +52,18 @@ void test_set_chunked_f16_pair(size_t weights_bytes, size_t activations_bytes);
 // The chunked f16 route declines before it dequantizes chunk `chunk`, with the earlier chunks' columns written; -1 (the
 // default): it does not.
 void test_set_chunked_f16_decline_at_chunk(int64_t chunk);
+// llama.cpp-typc: true makes a Q4_0 MMVQ product of several activation rows take one launch for each row, the form
+// before the multi-row kernels, so that a test can compare the two in one process; false (the default) does not.
+void test_set_mmvq_q4_0_per_row(bool per_row);
+
+// The MMVQ launches this process has submitted over SOA or coalesced Q4_0 weights: one_row those of one activation
+// row, multi_row those of several.
+struct test_mmvq_q4_0_launch_counts {
+    uint64_t one_row;
+    uint64_t multi_row;
+};
+
+test_mmvq_q4_0_launch_counts test_get_mmvq_q4_0_launch_counts();
 #endif
 void               test_clear_host_weight_registry();
 bool               test_backend_supports_graphs(ggml_backend_t backend);
