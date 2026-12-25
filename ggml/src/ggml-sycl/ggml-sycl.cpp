@@ -44944,6 +44944,14 @@ layout_mode ggml_sycl_adjust_layout_for_tensor(const ggml_tensor * tensor, layou
     return resolved;
 }
 
+// The layout a dense weight is stored in when it is placed: the policy's choice for its type and use, after the shape
+// and device adjustment. The weight's placement stores this, and the router asks it for a weight not yet placed.
+static layout_mode ggml_sycl_dense_stored_layout(const ggml_tensor * tensor, int device) {
+    const layout_mode policy =
+        layout_policy::get_with_override(tensor->type, ggml_sycl_get_tensor_usage(tensor), device);
+    return ggml_sycl_adjust_layout_for_tensor(tensor, policy, device);
+}
+
 layout_mode ggml_sycl_select_moe_mmvq_layout(const ggml_tensor * src0, int device, bool host_weights) {
     const char * reason   = nullptr;
     layout_mode  resolved = ggml_sycl_select_moe_gpu_layout(src0, device, &reason);
@@ -50873,8 +50881,7 @@ static void ggml_sycl_preload_model_weights() {
                     // selected by the planner/policy.  Keeping an independent
                     // quantized-weight heuristic here made embeddings use SOA
                     // even though GET_ROWS is a row-gather consumer.
-                    const tensor_usage usage          = ggml_sycl_get_tensor_usage(tensor);
-                    layout_mode        preload_layout = layout_policy::get_with_override(tensor->type, usage, device);
+                    layout_mode preload_layout = ggml_sycl_dense_stored_layout(tensor, device);
                     // A same-device alternate replaces the staged layout only when this
                     // device holds the tensor SOLELY as an alternate (a replica of another
                     // device's primary). When the primary is also planned here, the alternate
@@ -52373,9 +52380,9 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
         full_tensor) {
         do_reorder = true;
     }
-    const layout_mode target_layout =
-        is_weight_buffer ? layout_policy::get_with_override(tensor->type, usage, ctx->device) : GGML_LAYOUT_AOS;
-    layout_mode adjusted_layout = ggml_sycl_adjust_layout_for_tensor(tensor, target_layout, ctx->device);
+    layout_mode adjusted_layout = is_weight_buffer ?
+                                      ggml_sycl_dense_stored_layout(tensor, ctx->device) :
+                                      ggml_sycl_adjust_layout_for_tensor(tensor, GGML_LAYOUT_AOS, ctx->device);
     if (is_weight_buffer && usage == tensor_usage::MOE_EXPERT_WEIGHT &&
         (tensor->type == GGML_TYPE_Q8_0 || tensor->type == GGML_TYPE_MXFP4)) {
         const char * moe_layout_reason = nullptr;
@@ -82178,6 +82185,49 @@ static bool ggml_sycl_q8_0_woq_takes_rows(ggml_backend_sycl_context * ctx,
 #endif
 }
 
+// GGML_SYCL_Q4_0_MMVQ_MAX_ROWS moves the bound of zone_q4_0_mmvq_takes_rows for a measurement. Unset, or not a
+// non-negative integer, the bound is k_zone_q4_0_mmvq_max_rows.
+static int64_t ggml_sycl_q4_0_mmvq_max_rows() {
+    static const int64_t rows = [] {
+        const char *    env    = std::getenv("GGML_SYCL_Q4_0_MMVQ_MAX_ROWS");
+        char *          end    = nullptr;
+        const long long parsed = env ? std::strtoll(env, &end, 10) : 0;
+        return env && end != env && *end == '\0' && parsed >= 0 ? static_cast<int64_t>(parsed) :
+                                                                  ggml_sycl::k_zone_q4_0_mmvq_max_rows;
+    }();
+    return rows;
+}
+
+// llama.cpp-612r: whether this product of few rows runs on MMVQ_SOA ahead of the unified arm. The rule is
+// zone_q4_0_mmvq_takes_rows, and the layout it reads is the one the weight is in. A weight that is not on the device
+// yet (planning, supports_op) is read as the layout it will be stored in.
+static bool ggml_sycl_q4_0_mmvq_takes_rows(const ggml_tensor * src0,
+                                           const ggml_tensor * src1,
+                                           const ggml_tensor * dst,
+                                           int                 device,
+                                           const layout_mode * override_layout) {
+    ggml_sycl::zone_q4_0_mmvq_rows_facts facts;
+    facts.rows        = src1->ne[1];
+    facts.max_rows    = ggml_sycl_q4_0_mmvq_max_rows();
+    facts.q4_0_weight = src0->type == GGML_TYPE_Q4_0;
+    // Decode and every other weight type stop here, without a look at where the weight is.
+    if (!facts.q4_0_weight || facts.rows < 2 || facts.rows > facts.max_rows) {
+        return false;
+    }
+    facts.plain_2d      = src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1;
+    facts.whole_weight  = !src0->buffer || (!ggml_backend_buffer_is_sycl_split(src0->buffer) &&
+                                           !ggml_backend_buffer_is_sycl_tp(src0->buffer));
+    facts.f32_operands  = src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
+    facts.dense_mul_mat = dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;
+
+    const auto        loaded = ggml_sycl_resolve(src0, device);
+    const layout_mode stored = loaded && loaded.on_device ? loaded.layout :
+                               override_layout            ? *override_layout :
+                                                            ggml_sycl_dense_stored_layout(src0, device);
+    facts.stored_soa         = stored == GGML_LAYOUT_SOA;
+    return ggml_sycl::zone_q4_0_mmvq_takes_rows(facts);
+}
+
 static layout_mode ggml_sycl_mul_mat_kernel_layout(ggml_sycl_mul_mat_kernel kernel) {
     const auto * caps = ggml_sycl_mul_mat_kernel_get_caps(kernel);
     if (!caps) {
@@ -82982,6 +83032,17 @@ MatmulDecision UnifiedMatmulOrchestrator::select(const ggml_tensor *            
     if (!has_override && forced_layout) {
         override_layout = *forced_layout;
         has_override    = true;
+    }
+
+    // llama.cpp-612r: ahead of the unified arm, which would take these rows to its ESIMD kernel. A forced kernel keeps
+    // the route it names.
+    if (!forced_kernel.has_value() && !ggml_sycl_force_kernel_env().has_value() &&
+        ggml_sycl_q4_0_mmvq_takes_rows(src0, src1, dst, ctx_.device, has_override ? &override_layout : nullptr)) {
+        decision.valid   = true;
+        decision.backend = MatmulBackend::LegacyKernel;
+        decision.kernel  = ggml_sycl_mul_mat_kernel::MMVQ_SOA;
+        decision.layout  = GGML_LAYOUT_SOA;
+        return decision;
     }
 
     if (allow_unified && ggml_sycl_mul_mat_takes_unified_arm(src0, src1, ctx_.device)) {
@@ -85051,15 +85112,23 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
         const int64_t M = src1 ? src1->ne[1] : -1;
         const int64_t K = src0 ? src0->ne[0] : -1;
         const int64_t N = src0 ? src0->ne[1] : -1;
+        // layout= is what the decision asked for; resolved= is the layout the weight is in.
+        const char *  resolved_name = "none";
+        if (src0) {
+            const auto loaded = ggml_sycl_resolve(src0, ctx.device);
+            if (loaded) {
+                resolved_name = ggml_sycl_layout_mode_name(loaded.layout);
+            }
+        }
         fprintf(stderr,
                 "[MUL-MAT-ROUTE] %s idx=%d device=%d valid=%d backend=%s kernel=%s layout=%s onednn=%s "
-                "src0=%s src0_type=%s src1=%s dst=%s M=%lld K=%lld N=%lld forced_layout=%s\n",
+                "src0=%s src0_type=%s src1=%s dst=%s M=%lld K=%lld N=%lld forced_layout=%s resolved=%s\n",
                 stage ? stage : "decision", route_trace_idx, ctx.device, decision.valid ? 1 : 0,
                 ggml_sycl_matmul_backend_name(decision.backend), ggml_sycl_mul_mat_kernel_name(decision.kernel),
                 ggml_sycl_layout_mode_name(decision.layout), ggml_sycl_onednn_path_name(decision.onednn_path),
                 src0 && src0->name ? src0->name : "?", src0 ? ggml_type_name(src0->type) : "?",
                 src1 && src1->name ? src1->name : "?", dst && dst->name ? dst->name : "?", (long long) M, (long long) K,
-                (long long) N, forced_layout ? ggml_sycl_layout_mode_name(*forced_layout) : "none");
+                (long long) N, forced_layout ? ggml_sycl_layout_mode_name(*forced_layout) : "none", resolved_name);
     };
     // The TG fast-path below returns before the orchestrator runs, so none of the
     // trace_decision() sites downstream of it ever fire for a batch=1 reordered
