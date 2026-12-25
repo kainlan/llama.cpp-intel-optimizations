@@ -3071,6 +3071,41 @@ set_tests_properties(sycl-fattn-rel-bucket PROPERTIES
     TIMEOUT 60
 )
 
+# llama.cpp-pdlw: the plan of the row-list flash attention (fattn-qsa-rows.hpp). SYCL-free header, no -fsycl; reads
+# tensor headers only. ggml-base builds the tensors.
+add_executable(test-sycl-fattn-qsa-rows-plan
+    tests/test-sycl-fattn-qsa-rows-plan.cpp
+)
+target_include_directories(test-sycl-fattn-qsa-rows-plan PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+target_link_libraries(test-sycl-fattn-qsa-rows-plan PRIVATE ggml-base)
+add_test(NAME sycl-fattn-qsa-rows-plan COMMAND test-sycl-fattn-qsa-rows-plan)
+set_tests_properties(sycl-fattn-qsa-rows-plan PROPERTIES
+    LABELS "sycl;fattn;hostonly"
+    TIMEOUT 60
+)
+
+# llama.cpp-pdlw: the row-list flash attention on a card, against the CPU backend and the masked kernel. No model; it
+# allocates about 1 GB of device buffers, so it is serial and outside the default sweep (mem-handle).
+add_executable(test-sycl-fattn-qsa-rows
+    tests/test-sycl-fattn-qsa-rows.cpp
+)
+target_compile_options(test-sycl-fattn-qsa-rows PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+target_link_options(test-sycl-fattn-qsa-rows PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+target_link_libraries(test-sycl-fattn-qsa-rows PRIVATE ggml-base ggml ggml-sycl)
+set_target_properties(test-sycl-fattn-qsa-rows PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME sycl-fattn-qsa-rows COMMAND test-sycl-fattn-qsa-rows)
+set_tests_properties(sycl-fattn-qsa-rows PROPERTIES
+    LABELS "sycl;fattn;device;mem-handle;gpu-serial"
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0"
+    RUN_SERIAL TRUE
+    SKIP_RETURN_CODE 77
+    TIMEOUT 300
+)
+
 # llama.cpp-36j0: the MoE executor's per-layer cost. The header includes only
 # ggml.h, kv-room-cost.hpp and the STL: host-only, no -fsycl, links only
 # ggml-base. Pins the Qwen3.8/B70 and GPT-OSS/B50 shapes the brief measured.
