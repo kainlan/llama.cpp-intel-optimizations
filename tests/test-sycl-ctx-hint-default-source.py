@@ -378,7 +378,7 @@ INV_TAIL = ("uint32_t kv_layer_count; uint32_t n_ctx_context; const uint32_t * k
             "uint8_t host_weight_layout; uint32_t n_ubatch_context; "
             "const struct ggml_sycl_lazy_table_info * lazy_tables; uint32_t lazy_table_count; "
             "uint32_t n_ubatch_measure; const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; "
-            "bool kv_decode_room_arch; }")
+            "bool kv_decode_room_arch; uint8_t kv_decode_room_hints; }")
 SIZE_PINS = (
     "static_assert(sizeof(ggml_sycl_tensor_inventory) == 224,",
     "static_assert(offsetof(ggml_sycl_tensor_inventory, n_ctx_context_is_default) == 184,",

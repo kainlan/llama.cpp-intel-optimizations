@@ -749,7 +749,10 @@ cannot be reserved, the context opens as today. 8,192 cells hold the 4,493-token
 63 triplets, 0.8 to 1.0 percent of those resident (measured: 62 of 7,465 at e7a521a602, 63 of 6,604 at 6eed1f029a). A
 larger room waits for the prompt price, which is **not known** (condition 2).
 
-Only `qwen4exp` asks for a room, and a plan with more than one KV stream gets none. From the plan to the context that
+Only `qwen4exp` asks for a room, and a plan with more than one KV stream gets none. The plan also gets none when the
+load says that the context will split its streams, run without flash attention or use a K or V type other than F16
+(`llama_model_params::kv_hint`; a clear bit means "not known"). The slots not yet held are placed in the KV zone model
+before the layers, in the runtime-context transaction's count of the layers that fit. From the plan to the context that
 allocates the slots, the room is not free KV room. `ggml_sycl_kv_capacity_live()` takes its bytes off the live KV
 headroom, and the runtime-context transaction counts them as pending KV. Once the device holds the slots, the live
 headroom already excludes them.

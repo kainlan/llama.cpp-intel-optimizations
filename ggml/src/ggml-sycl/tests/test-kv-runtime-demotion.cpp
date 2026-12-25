@@ -3690,6 +3690,62 @@ static int case_decode_room_refusals() {
     return 0;
 }
 
+// The load already knows the context cannot take a room: no byte of it is charged.
+static int case_decode_room_hints() {
+    using namespace decode_room_fixture;
+    using ggml_sycl::kv_decode_room_refusal;
+
+    const struct {
+        uint8_t                hint;
+        kv_decode_room_refusal why;
+    } refused[] = {
+        { ggml_sycl::KV_DECODE_ROOM_HINT_SPLIT_STREAMS, kv_decode_room_refusal::SPLIT_STREAMS },
+        { ggml_sycl::KV_DECODE_ROOM_HINT_NO_FLASH_ATTN, kv_decode_room_refusal::NO_FLASH_ATTN },
+        { ggml_sycl::KV_DECODE_ROOM_HINT_NOT_F16,       kv_decode_room_refusal::NOT_F16       },
+    };
+
+    for (const auto & r : refused) {
+        ggml_sycl::kv_decode_room_input in   = ten_layers();
+        in.hints                             = r.hint;
+        const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
+        CHECK_EQ(room.refusal, r.why, "a known blocker names itself");
+        CHECK(room.bytes == 0 && room.n_cells == 0 && room.slots.empty(), "and the plan loses nothing to it");
+    }
+    ggml_sycl::kv_decode_room_input off = ten_layers();
+    off.wanted_cells                    = 0;
+    off.hints                           = ggml_sycl::KV_DECODE_ROOM_HINT_SPLIT_STREAMS;
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(off).refusal, kv_decode_room_refusal::OFF, "the switch off says nothing");
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(ten_layers()).bytes, 209715200, "no hint, the room as before");
+    return 0;
+}
+
+// Slots not yet held are allocated in the KV zone before the KV layers, so the yield plan counts them there.
+static int case_decode_room_slots_in_the_zone_model() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room room  = ggml_sycl::kv_decode_room_plan(ten_layers());
+    const std::vector<size_t> slots = ggml_sycl::kv_decode_room_unheld_slot_bytes(room, 0, 0, false, true);
+    CHECK_EQ(slots.size(), 10, "one allocation a slot");
+    CHECK_EQ(slots.empty() ? 0 : slots[0], 8192 * LAYER_ROW, "of the slot's bytes");
+    CHECK(ggml_sycl::kv_decode_room_unheld_slot_bytes(room, 0, 0, true, true).empty(), "held slots are in the zone");
+    CHECK(ggml_sycl::kv_decode_room_unheld_slot_bytes(room, 0, 1, false, true).empty(), "another device takes none");
+    CHECK(ggml_sycl::kv_decode_room_unheld_slot_bytes(room, 0, 0, false, false).empty(), "no room for the context");
+
+    const size_t              mb     = 1024 * 1024;
+    kv_optional_layouts       copies = interleaved_copies();
+    const std::vector<size_t> small(13, 8 * mb);
+    copies.ahead = { 8 * mb };
+    CHECK_EQ(ggml_sycl::kv_layers_allocatable(copies.zone, small, copies.ahead), 0, "the slot takes the free 8 MB");
+    ggml_sycl::kv_optional_layout_yield y = plan_optional_layout_yield(copies, small);
+    CHECK_EQ(y.groups.size(), 3, "the slot takes a layer's room, so a third copy goes");
+    CHECK_EQ(y.kv_layers, 13, "and all thirteen still land");
+
+    copies.ahead = { 128 * mb };  // no hole takes it: the room is refused, and its bytes stay the layers'
+    y            = plan_optional_layout_yield(copies, small);
+    CHECK_EQ(y.groups.size(), 2, "a room that cannot be allocated costs the layers nothing");
+    CHECK_EQ(y.kv_layers, 13, "and all thirteen land");
+    return 0;
+}
+
 // llama.cpp-5n7k: the device room model. 2 layers of 64 cells, a room of 32 cells, reads padded to 8 cells, pools of 4.
 namespace room_fixture {
 
@@ -5144,6 +5200,12 @@ int main() {
         return rc;
     }
     if (int rc = run_case("decode_room_refusals", case_decode_room_refusals)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_hints", case_decode_room_hints)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_slots_in_the_zone_model", case_decode_room_slots_in_the_zone_model)) {
         return rc;
     }
     if (int rc = run_case("t31b_host_room_refusal_device", case_t31b_host_room_refusal_device)) {

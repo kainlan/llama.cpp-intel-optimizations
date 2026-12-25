@@ -839,6 +839,8 @@ struct placement_kv_info {
     // The cells a layer the device room of the decode KV asks for (kv-decode-room.hpp); 0 = no room. The backend fills
     // it from GGML_SYCL_KV_DECODE_ROOM where it copies the inventory in; a test sets it directly.
     uint32_t                     decode_room_cells        = 0;
+    // KV_DECODE_ROOM_HINT_* bits of the context the model opens with, copied from the inventory.
+    uint8_t                      decode_room_hints        = 0;
     // MoE hyperparameters (0 for dense models)
     int               n_expert_used    = 0;  // Top-k experts selected per token
     // SWA (Sliding Window Attention) — 0 means all layers use full attention
@@ -2533,6 +2535,7 @@ inline kv_decode_room_input placement_kv_decode_room_input(const placement_plan 
                                                            size_t                    pack_bound) {
     kv_decode_room_input in;
     in.wanted_cells  = kv_info.decode_room_cells;
+    in.hints         = kv_info.decode_room_hints;
     in.n_ctx_context = kv_info.n_ctx_context != 0 ? kv_info.n_ctx_context : kv_info.n_ctx;
     in.device        = device_id;
     in.kv_capacity   = plan.kv_vram_bytes + plan.kv_context_reserve_bytes;
@@ -4418,6 +4421,8 @@ struct optional_layout_release {
     std::vector<mem_handle>                  owners;  // each retired copy's direct_alloc_owner
     std::vector<size_t>                      sizes;   // same indexing as owners
     sycl::event                              readers_done;
+    // Allocations the KV zone takes before the KV layers (kv_optional_layouts::ahead), for result.kv_layers.
+    std::vector<size_t>                      ahead;
 };
 
 inline bool expert_retire_succeeded(expert_retire_status status) {
@@ -5390,7 +5395,7 @@ class unified_cache {
     optional_layout_release      yield_optional_layouts_begin(const std::vector<optional_layout_pick_group> & groups);
     optional_layout_yield_result yield_optional_layouts_finish(optional_layout_release &   release,
                                                                const std::vector<size_t> & layer_bytes);
-    size_t                       kv_layers_allocatable(const std::vector<size_t> & layer_bytes);
+    size_t kv_layers_allocatable(const std::vector<size_t> & layer_bytes, const std::vector<size_t> & ahead = {});
 
     // Fast O(1) lookup for inference-time weight resolution.
     // Returns nullptr if not staged.  No allocation, no state machine.

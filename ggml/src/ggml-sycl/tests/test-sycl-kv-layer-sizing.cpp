@@ -1074,6 +1074,11 @@ static void test_decode_room_input_reads_the_plan() {
     check_eq("slot id", room.slots.empty() ? 99u : room.slots[0].slot, 1u);
     check_eq("K bytes", room.slots.empty() ? 0u : room.slots[0].k_bytes, 8192u * 1024 * 2);
     check_eq("V bytes", room.slots.empty() ? 0u : room.slots[0].v_bytes, 8192u * 256 * 2);
+
+    kv.decode_room_hints                  = ggml_sycl::KV_DECODE_ROOM_HINT_SPLIT_STREAMS;
+    const ggml_sycl::kv_decode_room split = ggml_sycl::kv_decode_room_plan(
+        ggml_sycl::placement_kv_decode_room_input(plan, kv, /*device_id=*/0, /*remaining=*/1u << 30, SIZE_MAX));
+    check_eq("split streams take no byte", split.bytes, 0u);
 }
 
 int main() {

@@ -22,14 +22,23 @@ static constexpr uint32_t KV_DECODE_ROOM_CELL_STEP = 256;   // llama's KV cell p
 static constexpr size_t   KV_DECODE_ROOM_ALIGNMENT = 128;
 static_assert(KV_DECODE_ROOM_CELL_STEP % KV_DECODE_ROOM_ALIGNMENT == 0, "a room row tensor needs no padding");
 
+// What the caller already knows about the context that makes llama_kv_room::create refuse it: the bits of
+// ggml_sycl_tensor_inventory::kv_decode_room_hints. A clear bit is "not known", never "fine to refuse".
+static constexpr uint8_t KV_DECODE_ROOM_HINT_SPLIT_STREAMS = 1;  // more than one KV stream
+static constexpr uint8_t KV_DECODE_ROOM_HINT_NO_FLASH_ATTN = 2;  // the V cache is transposed
+static constexpr uint8_t KV_DECODE_ROOM_HINT_NOT_F16       = 4;  // K or V is not F16
+
 enum class kv_decode_room_refusal {
-    NONE,          // held
-    OFF,           // nobody asked
-    NO_CONTEXT,    // the context is smaller than one cell step
-    KV_ON_DEVICE,  // no layer's attention KV goes to host memory
-    SWA_LAYER,     // a sliding-window layer would need a slot; the room holds full-attention layers only
-    MULTI_DEVICE,  // a multi-device plan holds no room
-    DOES_NOT_FIT,  // the bytes are not reservable before the experts
+    NONE,           // held
+    OFF,            // nobody asked
+    NO_CONTEXT,     // the context is smaller than one cell step
+    KV_ON_DEVICE,   // no layer's attention KV goes to host memory
+    SWA_LAYER,      // a sliding-window layer would need a slot; the room holds full-attention layers only
+    MULTI_DEVICE,   // a multi-device plan holds no room
+    DOES_NOT_FIT,   // the bytes are not reservable before the experts
+    SPLIT_STREAMS,  // the context will have more than one KV stream
+    NO_FLASH_ATTN,  // the context runs without flash attention
+    NOT_F16,        // the context's K or V type is not F16
 };
 
 inline const char * kv_decode_room_refusal_name(kv_decode_room_refusal r) {
@@ -48,6 +57,12 @@ inline const char * kv_decode_room_refusal_name(kv_decode_room_refusal r) {
             return "the plan uses more than one device";
         case kv_decode_room_refusal::DOES_NOT_FIT:
             return "the room does not fit the free device budget";
+        case kv_decode_room_refusal::SPLIT_STREAMS:
+            return "the context will have more than one KV stream";
+        case kv_decode_room_refusal::NO_FLASH_ATTN:
+            return "the context runs without flash attention";
+        case kv_decode_room_refusal::NOT_F16:
+            return "the context's KV type is not F16";
     }
     return "unknown";
 }
@@ -97,6 +112,21 @@ inline size_t kv_decode_room_unheld_bytes(const kv_decode_room & room,
     return room.held() && serves && !slots_held && device == room_device ? room.bytes : 0;
 }
 
+// The slot allocations kv_decode_room_unheld_bytes() counts, in the order they are made.
+inline std::vector<size_t> kv_decode_room_unheld_slot_bytes(const kv_decode_room & room,
+                                                            int                    room_device,
+                                                            int                    device,
+                                                            bool                   slots_held,
+                                                            bool                   serves) {
+    std::vector<size_t> bytes;
+    if (kv_decode_room_unheld_bytes(room, room_device, device, slots_held, serves) != 0) {
+        for (const kv_decode_room_slot & slot : room.slots) {
+            bytes.push_back(slot.bytes());
+        }
+    }
+    return bytes;
+}
+
 // One KV cache slot, indexed by slot in kv_decode_room_input::slots.
 struct kv_decode_room_slot_input {
     bool   executes_on_device = false;  // its weight layer is on the planning device
@@ -110,6 +140,7 @@ struct kv_decode_room_slot_input {
 
 struct kv_decode_room_input {
     uint32_t wanted_cells  = 0;         // 0 = the switch is off
+    uint8_t  hints         = 0;         // KV_DECODE_ROOM_HINT_* bits of the context the model opens with
     uint32_t n_ctx_context = 0;         // the context the model opens with
     int      device        = -1;        // the planning device
     size_t   kv_capacity   = 0;         // the KV the plan already charges on the device, its context room included
@@ -155,6 +186,15 @@ inline kv_decode_room kv_decode_room_plan(const kv_decode_room_input & in) {
         r.refusal = why;
         return r;
     };
+    if (in.hints & KV_DECODE_ROOM_HINT_SPLIT_STREAMS) {
+        return refuse(kv_decode_room_refusal::SPLIT_STREAMS);
+    }
+    if (in.hints & KV_DECODE_ROOM_HINT_NO_FLASH_ATTN) {
+        return refuse(kv_decode_room_refusal::NO_FLASH_ATTN);
+    }
+    if (in.hints & KV_DECODE_ROOM_HINT_NOT_F16) {
+        return refuse(kv_decode_room_refusal::NOT_F16);
+    }
     const uint32_t cells = kv_decode_room_cells(in.n_ctx_context, in.wanted_cells);
     if (cells == 0) {
         return refuse(kv_decode_room_refusal::NO_CONTEXT);

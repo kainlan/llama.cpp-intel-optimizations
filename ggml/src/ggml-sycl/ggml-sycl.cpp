@@ -12656,6 +12656,11 @@ static void ggml_sycl_kv_decode_room_drop_ended(uint64_t context_id) noexcept {
     }
 }
 
+// Whether `device` holds the slots of its decode KV room already.
+static bool ggml_sycl_kv_decode_room_slots_held(int device) {
+    return static_cast<bool>(ggml_sycl_kv_decode_room_hold(device).held());
+}
+
 // The bytes `plan`'s decode KV room will take on `device` and does not hold yet.  The zone still shows them free, so a
 // reader of that free space has to take them off.
 static size_t ggml_sycl_kv_decode_room_pending_bytes(const ggml_sycl::placement_plan & plan, int device) {
@@ -12663,7 +12668,15 @@ static size_t ggml_sycl_kv_decode_room_pending_bytes(const ggml_sycl::placement_
         return 0;
     }
     return ggml_sycl::kv_decode_room_unheld_bytes(
-        plan.decode_room, plan.device_id, device, static_cast<bool>(ggml_sycl_kv_decode_room_hold(device).held()),
+        plan.decode_room, plan.device_id, device, ggml_sycl_kv_decode_room_slots_held(device),
+        ggml_sycl::kv_decode_room_serves(plan.planner_kv_unified, plan.planner_n_seq_max));
+}
+
+// The same room as the slot allocations the KV zone model has to make before the KV layers.
+static std::vector<size_t> ggml_sycl_kv_decode_room_pending_slot_bytes(const ggml_sycl::placement_plan & plan,
+                                                                       int                               device) {
+    return ggml_sycl::kv_decode_room_unheld_slot_bytes(
+        plan.decode_room, plan.device_id, device, ggml_sycl_kv_decode_room_slots_held(device),
         ggml_sycl::kv_decode_room_serves(plan.planner_kv_unified, plan.planner_n_seq_max));
 }
 
@@ -16556,6 +16569,12 @@ static_assert(offsetof(ggml_sycl_tensor_inventory, n_ubatch_measure) == 204, "n_
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys) == 208, "kv_layer_phys moved");
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys_count) == 216, "kv_layer_phys_count moved");
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_decode_room_arch) == 220, "kv_decode_room_arch left the padding");
+static_assert(offsetof(ggml_sycl_tensor_inventory, kv_decode_room_hints) == 221,
+              "kv_decode_room_hints left the padding");
+static_assert(ggml_sycl::KV_DECODE_ROOM_HINT_SPLIT_STREAMS == GGML_SYCL_KV_HINT_SPLIT_STREAMS &&
+                  ggml_sycl::KV_DECODE_ROOM_HINT_NO_FLASH_ATTN == GGML_SYCL_KV_HINT_NO_FLASH_ATTN &&
+                  ggml_sycl::KV_DECODE_ROOM_HINT_NOT_F16 == GGML_SYCL_KV_HINT_NOT_F16,
+              "the planner's KV hint bits are the inventory's");
 static_assert(sizeof(ggml_sycl_lazy_table_info) == 88, "ggml_sycl_lazy_table_info layout changed");
 static_assert(offsetof(ggml_sycl_lazy_table_info, name) == 0, "lazy table name moved");
 static_assert(offsetof(ggml_sycl_lazy_table_info, type) == 8, "lazy table type moved");
@@ -17034,6 +17053,7 @@ static void ggml_sycl_inventory_fill_kv_info(ggml_sycl::placement_kv_info &     
     // the one intake, and only for a model whose architecture builds one; without it the plan is the plan it was.
     kv.decode_room_cells =
         ggml_sycl::kv_decode_room_wanted_cells(std::getenv("GGML_SYCL_KV_DECODE_ROOM"), inventory->kv_decode_room_arch);
+    kv.decode_room_hints = inventory->kv_decode_room_hints;
     // The lazy tables (th32 §4.1), an inventory class of their own: copied here, the one intake, and never into the
     // tensor rows, so no table enters g_tensor_inventory_detail and no zone maximum the rows size ever counts it. Every
     // entry point refuses a count with no array (ggml_sycl_inventory_malformed), so the copy reads what the count
@@ -22070,6 +22090,7 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
             in.available.push_back(ggml_sycl_kv_capacity_live(next_plan, device, nullptr, ctx->device));
             optional_layouts.push_back(
                 ggml_sycl::unified_cache_optional_layouts_snapshot(device, next_plan.multi_device));
+            optional_layouts.back().fit.ahead = ggml_sycl_kv_decode_room_pending_slot_bytes(next_plan, device);
             in.optional_layouts.push_back(optional_layouts.back().fit);
         }
         ring_readmit = ring_kv_zone_bytes > 0;
@@ -22128,6 +22149,7 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
                 device_layer_bytes[i] = ggml_sycl::kv_device_layer_alloc_bytes(in, in.devices[i]);
                 releases[i]           = ggml_sycl::unified_cache_yield_optional_layouts_begin(
                     in.devices[i], next_plan.multi_device, optional_layouts[i].pick_groups(residency.yields[i]));
+                releases[i].ahead = optional_layouts[i].fit.ahead;
                 retired_any = retired_any || releases[i].result.retired > 0;
             }
             if (retired_any) {

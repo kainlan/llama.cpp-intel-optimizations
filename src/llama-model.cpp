@@ -464,7 +464,8 @@ static void llama_model_sycl_populate_inventory(ggml_sycl_tensor_inventory &    
                                                 size_t                               max_pp_pipeline_weight_bytes,
                                                 const llama_hparams &                hparams,
                                                 uint32_t                             n_ctx_hint,
-                                                uint32_t                             n_ubatch_hint) {
+                                                uint32_t                             n_ubatch_hint,
+                                                uint32_t                             kv_hint) {
     const uint32_t n_layer             = hparams.n_layer();
     inventory                         = {};
     inventory.tensors                 = tensors.data();
@@ -658,6 +659,11 @@ static void llama_model_sycl_populate_inventory(ggml_sycl_tensor_inventory &    
     inventory.kv_layer_phys_count = kv_layer_phys != nullptr ? n_layer : 0;
     // whether the planner may reserve device memory for this model's decode KV room
     inventory.kv_decode_room_arch = llama_kv_room_arch(arch);
+    static_assert(LLAMA_KV_HINT_SPLIT_STREAMS == GGML_SYCL_KV_HINT_SPLIT_STREAMS &&
+                      LLAMA_KV_HINT_NO_FLASH_ATTN == GGML_SYCL_KV_HINT_NO_FLASH_ATTN &&
+                      LLAMA_KV_HINT_NOT_F16 == GGML_SYCL_KV_HINT_NOT_F16,
+                  "llama_model_params::kv_hint bits are the inventory's");
+    inventory.kv_decode_room_hints = static_cast<uint8_t>(kv_hint);
 
     uint32_t    n_head_ctx_max        = 0;
     uint32_t    n_head_swa_max        = 0;
@@ -861,7 +867,7 @@ static bool llama_model_sycl_build_early_inventory(llama_model_loader &         
         inventory, model.arch, out.tensors, out.swa_layer_mask.get(), sinks_layer_mask.get(),
         out.kv_layer_arrays.k_width.get(), out.kv_layer_arrays.v_width.get(), out.kv_layer_arrays.kind.get(),
         out.kv_layer_arrays.idx_k_width.get(), out.kv_layer_arrays.phys.get(), out.total_size,
-        max_pp_pipeline_weight_bytes, hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint());
+        max_pp_pipeline_weight_bytes, hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint(), model.get_kv_hint());
     llama_model_sycl_set_inventory_host_backing(inventory, ml, use_mlock);
     llama_model_sycl_set_inventory_lazy_tables(inventory, ml, out.lazy);
     return true;
@@ -943,7 +949,7 @@ static void llama_model_sycl_set_late_inventory(llama_model_loader & ml,
                                         kv_layer_arrays.k_width.get(), kv_layer_arrays.v_width.get(),
                                         kv_layer_arrays.kind.get(), kv_layer_arrays.idx_k_width.get(),
                                         kv_layer_arrays.phys.get(), total_size, max_pp_pipeline_weight_bytes, hparams,
-                                        model.get_n_ctx_hint(), model.get_n_ubatch_hint());
+                                        model.get_n_ctx_hint(), model.get_n_ubatch_hint(), model.get_kv_hint());
     llama_model_sycl_set_inventory_host_backing(inventory, ml, use_mlock);
     llama_model_sycl_lazy_tables lazy;
     llama_model_sycl_set_inventory_lazy_tables(inventory, ml, lazy);
@@ -5134,6 +5140,7 @@ llama_model_params llama_model_default_params() {
         /*.n_rs_seq_hint               =*/ 0,
         /*.n_batch_hint                =*/ 0,
         /*.n_seq_max_hint              =*/ 0,
+        /*.kv_hint                     =*/ 0,
     };
     // clang-format on
 
