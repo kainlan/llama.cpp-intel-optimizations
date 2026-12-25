@@ -163,6 +163,7 @@
 #include "ggml-sycl/q4-prompt.hpp"
 #include "ggml-sycl/quantize.hpp"
 #include "ggml-sycl/queue-profiling.hpp"
+#include "ggml-sycl/qwen4-decode-moe.hpp"
 #include "ggml-sycl/repeat_back.hpp"
 #include "ggml-sycl/residency-probe.hpp"
 #include "ggml-sycl/runtime-context-section.hpp"
@@ -120432,6 +120433,12 @@ struct ggml_sycl_execution_dispatch_scope {
     ggml_sycl_execution_dispatch_scope & operator=(const ggml_sycl_execution_dispatch_scope &) = delete;
 };
 
+// GGML_SYCL_DISABLE_FUSION, read once. The graph walk and the fused Qwen4 decode block test it.
+static bool ggml_sycl_fusion_env_disabled() {
+    static const bool disabled = getenv("GGML_SYCL_DISABLE_FUSION") != nullptr;
+    return disabled;
+}
+
 #ifdef GGML_SYCL_GRAPH
 // One recording owns all resident weights and compute buffers until its executable retires.
 struct ggml_sycl_q4_bindings {
@@ -121593,6 +121600,63 @@ static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                
     ggml_sycl_norm_prompt_note(name);
     return chain + g.count;
 }
+
+// The fused Qwen4 MoE decode block (qwen4-decode-moe.hpp, GGML_SYCL_QWEN4_FUSED_DECODE) at node i, ending before
+// `end`. Every dispatcher that walks graph nodes asks here: the compute_impl walk and the keyed segment record and
+// replay. Only unobserved single-device eager dispatch takes it; a recorded graph, an offload, a probe or a trace
+// leaves the nodes to the ordinary path. Returns the nodes consumed, or 0.
+static int ggml_sycl_qwen4_decode_moe_dispatch(ggml_backend_sycl_context &                     ctx,
+                                               ggml_cgraph *                                   cgraph,
+                                               const int                                       i,
+                                               const int                                       end,
+                                               const std::unordered_set<const ggml_tensor *> * fused_nodes) {
+    if (!ggml_sycl_qwen4_decode_moe_enabled() || cgraph->nodes[i]->op != GGML_OP_SOFT_MAX) {
+        return 0;
+    }
+    ggml_sycl::qwen4_moe::block b;
+    if (ggml_sycl_fusion_env_disabled() || ctx.graph_recording_dispatch || ggml_sycl_graph_recording_this_thread() ||
+        g_sycl_tp_config.enabled || g_sycl_tp_config.is_multiprocess || ggml_sycl_info().total_gpu_count != 1 ||
+        !g_moe_precomputed_down_sum_final.empty() ||
+        ggml_sycl_cpu_offload_active_for_compute(ggml_sycl_cpu_offload_enabled(), ggml_sycl_info().has_cpu_device,
+                                                 &ctx) ||
+        ggml_sycl_nan_check_enabled() || ggml_sycl::sycl_timeline_records_spans() ||
+        ggml_sycl_kernel_profile_enabled() || ggml_sycl_op_timing_mode() || ggml_sycl_mul_mat_route_trace_enabled() ||
+        ggml_sycl_tensor_trace_pattern() || ggml_sycl_debug_sync_any_enabled() || routing_index_capture_enabled() ||
+        !ggml_sycl::qwen4_moe::walk(cgraph, i, b) || b.last >= end) {
+        return 0;
+    }
+    for (ggml_tensor * node : b.nodes) {
+        if ((fused_nodes && fused_nodes->count(node)) ||
+            ggml_sycl_moe_precomputed_skip_contains(g_moe_precomputed_mmid_skip, node, ctx.device)) {
+            return 0;
+        }
+    }
+    // The block's pending CPU work must land before the kernels read it, as the per-node walk would publish it.
+    for (int n = i; n <= b.last; n++) {
+        const ggml_tensor * node = cgraph->nodes[n];
+        if (!ggml_sycl_is_noop(node)) {
+            flush_pending_cpu_scatter_if_consumed(node, ctx.device);
+            flush_pending_secondary_scatter_if_consumed(node, ctx.device);
+            flush_pending_attn_if_consumed(node, ctx.device);
+        }
+    }
+
+    ggml_sycl_q4_bindings bindings{ ctx.device, {} };
+    if (ctx.stream()) {
+        bindings.use_queue_order(*ctx.stream());
+    }
+    ggml_sycl_qwen4_moe_hooks hooks;
+    hooks.self    = &bindings;
+    hooks.compute = [](void * self, const ggml_tensor * t) {
+        return static_cast<ggml_sycl_q4_bindings *>(self)->bind_compute(t);
+    };
+    hooks.weight_aos = [](void * self, const ggml_tensor * w) {
+        return static_cast<ggml_sycl_q4_bindings *>(self)->bind_weight(w);
+    };
+    hooks.expert_table = ggml_sycl_moe_decode_direct_table;
+    hooks.owners       = &bindings.owners;
+    return ggml_sycl_qwen4_decode_moe_try(ctx, cgraph, i, end, hooks);
+}
 #endif
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
@@ -122179,7 +122243,6 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     if (g_sycl_tp_config.is_multiprocess && g_ggml_sycl_tp_debug) {
         fprintf(stderr, "[RANK %d] GRAPH_COMPUTE_IMPL: after tp_new_pass\n", g_sycl_tp_config.mpi_rank);
     }
-    static bool disable_fusion_env          = (getenv("GGML_SYCL_DISABLE_FUSION") != nullptr);
     static bool moe_down_sum_fusion_enabled = [] {
         const char * env = getenv("GGML_SYCL_MOE_DOWN_SUM_FUSION");
         return env && std::atoi(env) != 0;
@@ -122189,7 +122252,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         return env && std::atoi(env) != 0;
     }();
     // Also disable fusion when TP is enabled - fused ops don't handle TP buffers
-    bool disable_fusion = disable_fusion_env || (g_sycl_tp_config.enabled && g_sycl_tp_config.world_size > 1);
+    bool disable_fusion =
+        ggml_sycl_fusion_env_disabled() || (g_sycl_tp_config.enabled && g_sycl_tp_config.world_size > 1);
     // Diagnostic (llama.cpp-81gx): per-site fusion bitmask so an incorrect result can be
     // bisected to ONE fusion site without rebuilding between probes. Bit set = site enabled.
     // Default (GGML_SYCL_FUSION_MASK unset) leaves every site enabled -- byte-for-byte the
@@ -122695,6 +122759,16 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             if (prompt_walk_ok(GGML_OP_RMS_NORM, 10) && fusion_site_on(9) && fusion_site_on(1) && fusion_site_on(4) &&
                 !(fusion_skip_mul_prefix && *fusion_skip_mul_prefix)) {
                 const int consumed = ggml_sycl_norm_prompt_try(*sycl_ctx, cgraph, i, fused_nodes);
+                if (consumed) {
+                    gpu_queue_dirty = true;
+                    i += consumed - 1;
+                    continue;
+                }
+            }
+            if (node->op == GGML_OP_SOFT_MAX && !disable_fusion && !cpu_offload_active && !host_compute_enabled &&
+                !dense_run.ranges_active() && !do_nan_check && !timeline_spans_enabled) {
+                const int consumed =
+                    ggml_sycl_qwen4_decode_moe_dispatch(*sycl_ctx, cgraph, i, cgraph->n_nodes, &fused_nodes);
                 if (consumed) {
                     gpu_queue_dirty = true;
                     i += consumed - 1;
@@ -127087,6 +127161,20 @@ static std::vector<moe_graph_keyed_item> moe_graph_keyed_plan(const ggml_cgraph 
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node     = cgraph->nodes[i];
         bool                boundary = false;
+        // A decode-shaped Qwen4 block that the fused kernels may take is one direct run, so its MUL_MAT_IDs are
+        // not boundaries and its range reaches ggml_sycl_qwen4_decode_moe_dispatch() whole.
+        ggml_sycl::qwen4_moe::block qwen4_block;
+        if (node && node->op == GGML_OP_SOFT_MAX && ggml_sycl_qwen4_decode_moe_enabled() &&
+            ggml_sycl::qwen4_moe::walk(cgraph, i, qwen4_block) &&
+            qwen4_block.x->ne[1] <= ggml_sycl::qwen4_moe::MAX_ROWS) {
+            close_run(i);
+            plan.push_back({ i, qwen4_block.last + 1, false, false });
+            i              = qwen4_block.last;
+            run_start      = i + 1;
+            run_work       = 0;
+            expert_section = true;
+            continue;
+        }
         if (node) {
             const bool moe_named = std::strncmp(node->name, "ffn_moe_", 8) == 0;
             if (node->op == GGML_OP_MUL_MAT_ID) {
@@ -127376,6 +127464,19 @@ static bool moe_graph_dispatch_direct_node(ggml_backend_sycl_context * sycl_ctx,
     return true;
 }
 
+// The fused Qwen4 block at node i of a keyed split's direct run [.., end). True leaves i at the block's last node.
+static bool moe_graph_dispatch_qwen4_block(ggml_backend_sycl_context * sycl_ctx,
+                                           ggml_cgraph *               cgraph,
+                                           int &                       i,
+                                           const int                   end) {
+    const int consumed = ggml_sycl_qwen4_decode_moe_dispatch(*sycl_ctx, cgraph, i, end, nullptr);
+    if (consumed == 0) {
+        return false;
+    }
+    i += consumed - 1;
+    return true;
+}
+
 static void moe_graph_record_segment_slot(ggml_backend_sycl_context *                   sycl_ctx,
                                           ggml_cgraph *                                 cgraph,
                                           ggml_backend_sycl_context::moe_segment_slot & slot) {
@@ -127396,7 +127497,9 @@ static void moe_graph_record_segment_slot(ggml_backend_sycl_context *           
 
     auto dispatch_direct = [&](int start, int end) {
         for (int i = start; i < end; i++) {
-            moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+            if (!moe_graph_dispatch_qwen4_block(sycl_ctx, cgraph, i, end)) {
+                moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+            }
         }
     };
 
@@ -127552,7 +127655,9 @@ static void moe_graph_replay_segment_slot(ggml_backend_sycl_context *           
             }
             g_graph_diag_counters.seg_direct_segments.fetch_add(1, std::memory_order_relaxed);
             for (int i = seg.start_node; i < seg.end_node; i++) {
-                moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+                if (!moe_graph_dispatch_qwen4_block(sycl_ctx, cgraph, i, seg.end_node)) {
+                    moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+                }
             }
         } else {
             const int     node_index = slot.boundary_nodes[b_idx++];
