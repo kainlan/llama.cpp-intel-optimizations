@@ -16,7 +16,7 @@ still-unexplained consumer). Round 2 (also llama.cpp-oyfl) retreated to "does
 the demand exceed the SCRATCH zone the arena already reserved" -- simpler,
 and it refused every case that actually aborted, but a 2026-09-09 bracketing
 sweep on f594574bf (task llama.cpp-pvjr, o3a0 + oyfl + rqak merged) falsified
-that one too: several shapes exceeding the 512 MiB SCRATCH zone ran clean on
+that one too: several shapes exceeding the then 512 MiB SCRATCH zone ran clean on
 both cards, so the zone's own capacity is not the resource that actually runs
 out. That sweep is the "new evidence that k1ev's consumer is understood and
 bounded" round 1's own text asked for -- it re-derived a live-free-memory
@@ -776,7 +776,7 @@ def test_docs_reflect_the_headroom_predicate():
     the GGML_SYCL_NONFA_ATTN_SCRATCH_MB env-var row must describe the
     headroom predicate that replaced the zone-capacity one, not the retired
     claims that motivated it -- both of which the pvjr sweep falsified: the
-    B70 (and B50) ran several shapes clean that exceeded the 512 MiB SCRATCH
+    B70 (and B50) ran several shapes clean that exceeded the then 512 MiB SCRATCH
     zone, so "the zone-only check is not more conservative than reality" and
     "nothing measured runs with a demand above the zone" are no longer true."""
     for name, text in (

@@ -1081,6 +1081,22 @@ using common_init_result_ptr = std::unique_ptr<common_init_result>;
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only = false);
 
+// What common_init_from_params tells a backend that places weights at load of the draft model of `params`, before it
+// loads the target: what the draft takes on each device (then on the host) without its compute buffers, its layers and
+// its weight tensors. mparams and cparams are the target's. Throws on failure.
+struct common_draft_measure {
+    std::vector<ggml_backend_dev_t> devs;
+    std::vector<size_t>             bytes;    // weights and context memory, for each of devs and then the host
+    std::vector<size_t>             context;  // the context memory's share of bytes
+    size_t                          n_layer   = 0;
+    size_t                          n_weights = 0;
+};
+
+common_draft_measure common_draft_model_measure(const common_params &        params,
+                                                const llama_model_params &   mparams,
+                                                const llama_context_params & cparams,
+                                                ggml_log_level               log_level);
+
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 

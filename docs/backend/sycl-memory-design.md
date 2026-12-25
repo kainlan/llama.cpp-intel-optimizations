@@ -282,6 +282,170 @@ lazy-reclaim plan's last change lands, move these items under "Today's code".
 Until each item under "Today's code" is fixed, the sections below describe the mechanism as it runs today; those that
 touch an item name it.
 
+### A load plans the room the live models left (llama.cpp-3f0i)
+
+Several models can be loaded at once, a target and its draft model for one. Every planner reads the room for a load's
+weights and KV from one function, `unified_cache_kv_weight_capacity()`: the budget and the shared KV+weight zone, less
+what the other live models hold in that zone. The load boundary (`unified_cache::begin_model_load`) takes that figure
+after its reclaim and before the load allocates anything, so the load's own weights never count against it, and its
+late pass and mid-load re-plan read the same room. The load's end, committed or not, clears it
+(`unified_cache::end_model_load`). With no other model live the figure is 0 and every plan is the one a lone model
+gets. It is all the zone holds, not a sum over the other models' entries: KV carries no model identity. Their optional
+layout copies are in it too, since those yield to KV admission and never to a load's weights. It counts allocated bytes
+only: a first model that has no context yet has not allocated its KV, so that planned KV is not counted.
+
+Weights that do not fit go to the host in the planner's usual order. While another model holds part of the zone, a
+plan whose charged host bytes (its host weights and host KV, an unlocked mapping's bytes not among them) exceed the
+host budget is refused at the stage (`placement_plan_other_models_refusal`); with no other model's bytes in the zone an
+over-budget host plan stays a warning of the host ledger. A planned weight the preload then cannot place (no room, no
+owner, a rejected materialization) ends the load with an ERROR naming the figures, after the copies in flight have
+finished, and the load's abort gives back what it staged. The other model stays loaded.
+
+The boundary reclaim is eager today. When lazy reclaim replaces it, this figure must leave out the reclaimable room.
+
+### The SCRATCH zone at a graph start, and what each arena zone used (llama.cpp-ni7y)
+
+The zone plan says what the SCRATCH zone must hold: the larger of its default (`zone_scratch_default_bytes`: 128 MiB,
+512 MiB for a load without flash attention, or `GGML_SYCL_COMPUTE_ARENA_MB`) and the non-FA attention raise, without the MoE batched MMVQ bound, whose
+requests have a miss path. That one figure
+sizes the zone and is what a graph start demands: the ensure stores it on every exit that leaves a zone holding it
+(`zone_scratch_planned_next`: a rebuilt zone takes the plan's figure; a kept one the larger of the two, or its
+capacity when the plan's figure is above it, as for a zone kept short of the non-FA estimate), and
+`ggml_sycl_check_graph_scratch_headroom` aborts when the zone is built short of it or does not have it free
+(`zone_scratch_graph_start`). Until 2026-12-25 the check demanded a constant 512 MB, so any smaller zone aborted the
+first graph.
+
+SCRATCH, RUNTIME and ONEDNN each keep a `zone_use` record under their allocator group's mutex: the used bytes at their
+highest, the largest request placed and the largest missed, each with the purpose that asked (the request's
+`zone_purpose`, else its cohort, else its call site). The cache logs one `[UNIFIED-CACHE] <ZONE> zone use:` WARN per
+used zone at teardown. `llama-cli` drops WARN, so read it from a run with `-v` or from another tool.
+
+### The SCRATCH default, and what a zone miss does (llama.cpp-ni7y)
+
+The default is the room for the consumers no plan sizes: 128 MiB since 2026-12-25, 512 MiB before. Measured then, the
+zone's high-water was 0.01 MB or less with no miss (Muse Glimmer 30B Q8_0 with and without its drafter on the B70,
+Mistral 7B Q4_0 and the GPT-OSS 20B count gate on the B50). None of those runs is a MoE model on the batched MMVQ
+experts. The non-FA attention consumer fills the zone: on the B50, Mistral with `-fa off -p 2048` reached 512 of 512 MB
+with 22 live at the old size and 128 of 128 MB with 9 live at the new one (llama.cpp-auq8, c-gxxh). A plan
+with a consumer holds at least that consumer's bytes: the non-FA estimate by `max`, the MoE bound plus the default, so
+that the unplanned consumers keep their room while the expert ops hold theirs. A size `GGML_SYCL_COMPUTE_ARENA_MB`
+names is used as the default and gets nothing added beside the bound.
+
+The op temp pool (`ggml_sycl_pool_leg`) takes the zone, or else device memory outside the arena. Past both,
+`ggml_sycl_pool_alloc` throws `ggml_sycl_fallback_error` and the graph compute returns `GGML_STATUS_FAILED`. It gives
+no host-pinned memory: a GPU op does not read host memory.
+
+The arena cannot be rebuilt once weights are live, and the 512 MiB default had covered three needs that arise then.
+Each now takes less of the zone:
+
+- **A MoE bound re-sized for a context's larger micro-batch.** The zone keeps the load's size, and an expert op whose
+  scratch does not fit takes the miss path ("The SCRATCH zone and the MoE batched MMVQ scratch bound").
+- **The non-FA attention need of a context.** The load does not know the context. It knows that flash attention is off
+  when the caller says so ("A load without flash attention" below). The part the zone does not hold is device memory
+  outside the arena. The runtime-context guard counts it: its reserve is `R` plus 512 MiB less the zone's capacity
+  ("A non-tensor consumer").
+- **A second model's load, or any later ensure while the arena is in use.** The zone is kept when it holds the
+  floor, which is the arena size. A MoE bound takes the miss path for what does not fit, and a non-FA estimate above the zone, from the new
+  model or from a context already accepted, does not refuse the load: the graph start then expects the capacity the
+  zone holds, and one WARN names both figures. A zone below the floor still refuses.
+
+**A load without flash attention** keeps the 512 MiB default (llama.cpp-ni7y): the guard's outside-arena reserve was
+fitted with that zone, and a context that opened then must still open. On the B50 figures the guard admits 7424 tokens
+with it and 3328 with a 128 MiB zone. `llama_model_params::flash_attn_type_hint` carries the setting to the load
+(`common_model_params_to_llama`, `llama-bench`, the diffusion CLI, libmtmd's own layer loads;
+`test-sycl-ctx-hint-default-source` checks every hand-built load), the placement envelope carries DISABLED for it and
+for an architecture that forces flash attention off (`llm_arch_forces_flash_attn_off`), and the inventory publishes it
+for the device ahead of the ensure that sizes the zones (`unified_cache_set_planned_flash_attn_off`). It raises the
+default alone. The floor
+stays the arena size (`ggml_sycl_compute_arena_bytes`, 128 MiB), which is also what the load reserves in the zone and
+what the chunk-cap probe counts, so a second such load beside a live model keeps a 128 MiB zone and is not refused.
+`GGML_SYCL_COMPUTE_ARENA_MB` wins over it.
+
+The limit: AUTO that resolves off is not known at load. Such a context has the 128 MiB zone, and the guard counts what
+the zone lacks, so on a card with no room outside the arena it is refused at a smaller context than an explicit
+`-fa off` load is. A caller that does not set the hint is in the same position.
+
+### A target's plan leaves room for the draft it starts with (llama.cpp-wr5u)
+
+A draft model is loaded after its target, so a target planned alone can fill the zone and leave the draft on the host
+(Glimmer 30B Q8_0 with DFlash-2 on the B70: 18.7 tokens a second against about 37 with the draft on the card). The
+target is therefore told what is coming. `common_init_from_params` measures the draft without allocating it
+(`common_draft_model_measure`) and passes its weights and context memory per device, with its layers and weight tensors,
+to `ggml_backend_sycl_announce_draft_model`. The KV is measured as F16, whatever `-ctkd` and `-ctvd` say, because the
+planner that places the draft charges F16 (`kv_layer_bytes_for_kind`), and each device named also gets what the draft's
+load takes beyond its bytes: the KV fit's slack for its layers and one allocator block a weight. It measures without
+making the draft's context (`common_measure_model_memory`, `llama_model_measure_memory_breakdown`): a DFlash or EAGLE-3
+draft with no token embedding or output of its own reads them from the target, so it has no context before the target is
+loaded. A weight buffer counts on the device its buffer type belongs to, also when the host can see it
+(`common_measure_memory_figure`): SYCL binds a weight the card holds to `SYCL_Host` or `SYCL_Mapped`, and the cache puts
+it on the card, so a rule that read host-visible as host announced the KV alone (measured on the B70: 50 MB of about
+1540). Context memory on such a type stays host memory. The measure loads with `no_host`, so a layer kept on the CPU
+binds a CPU buffer and not the GPU's host type. One INFO line prints the measured weights and context memory per device
+and host. A weight the planner will keep on the host although its layer is on the card counts on the card, which is the
+safe side. A draft's own token table counts as host: it is an input-layer tensor, which the load keeps on the CPU, so
+under `no_host` it binds a CPU buffer. The figure leaves out the draft's compute buffers, which are not in the zone the
+plan packs, and a memory that is the target's (gemma4-assistant) counts nothing. The announcement is taken back after
+the target's first context, so the draft's own load does not subtract it. A measure that fails is one WARN naming the
+first error, and the target loads as it would alone. Nothing is announced for an MTP draft inside the target's own file
+(there is no separate draft model) or for a target with no device layers and no device named (`-ngl 0`).
+
+Where the announced figure can be off:
+
+- Two cards: the no-alloc load of the draft splits its layers over the cards by free memory, and the real load fills the
+  best dense device first, so the room can be kept on the card the draft does not load on (llama.cpp-1gu7).
+- Another model already loaded: `ggml_backend_sycl_kv_layer_on_device_from_dev`, which says where a layer's KV goes,
+  answers from the last published plan (the call names no model), so a draft layer's KV can be measured on the host and
+  the figure can be low. The loader also asks that plan where each weight goes, by tensor name
+  (`ggml_backend_sycl_planned_target_device`), so a draft weight whose name that model keeps on the host is measured as
+  host too.
+- `-ngld` and `-otd` change what the measure counts, and the draft's own plan does not read them, so with either one set
+  the room can be too small.
+- `examples/speculative` loads its draft with the target's cache types and micro-batch, not the draft's.
+
+The rule is `placement_plan_keep_draft_room()`, in one place for the single- and multi-device planners:
+
+- The plan is first the one the target gets alone. Then weights that are only gathered from (`get_rows_only`, the token
+  table) move to the host until the zone has the announced room free: the smallest one that covers what is short, else
+  the largest, and again.
+- Nothing else moves. A draft that costs the target a layer, a layer's KV or an expert is worse than one without room,
+  so what the tables cannot free the draft does without. The room is kept beside the KV's allocation slack
+  (`kv_alloc_slack_per_layer`, 64 KiB for each KV layer on the device): the planner charges a KV layer its bytes, and
+  the context's fit asks for the slack too, so a room that took it would cost the target a layer's KV.
+- A host that cannot take a moved table keeps it on the card. No table moves whose bytes would take `host_bytes` past
+  the host budget (a pinned copy or a locked mapping counts there, an unlocked mapping does not), so the draft's room
+  never makes a plan that neither side can hold beside another model. What that figure does not show, the pinned pool's
+  whole chunks and the lazy tables' room, is checked on the finished plan: when it is over its host budget with the
+  context's host-tier KV, or a lazy table refuses it (before the routed experts' pin is withdrawn for it), the planner
+  makes the plan again with no room, and the draft does without.
+- The kept room is recorded on the plan (`placement_plan::draft_kept_for`). While the draft is announced, the pipeline
+  ring decision, the dense second-copy headroom, a probe's KV fit and the prompt ring's admission leave it out. The
+  plan's forecast of the context's host-tier KV (`kv_context_host_bytes`) counts the room as free, because the context's
+  KV may take it.
+- Only the single-card planner holds a context room (`hold_kv_context_room`), so on two cards the context's KV can take
+  the kept room.
+- The draft's room may cost the target speed, never a context. So KV that grows at the context past what the load planned
+  (more sequences, an SWA model) is fitted against the whole live room, in a publish and in the dry run, and the `-c`
+  hints quote that room. A layer's KV goes to the host only when the whole room does not hold it, as without a draft: a
+  target layer's KV on the host costs CPU attention for every token, and a draft layer on the host costs less.
+- The same holds for the prompt ring (`pp_moe_onednn_admit_ring_beside_draft`). It is admitted beside the kept room. A
+  publish whose ring that refuses is admitted once more with the room free, and takes from it what the ring holds in the
+  KV zone and the compute-buffer reserve it was admitted with, so a later read admits the same ring. A ring refused both
+  times gets the refusal it gets without a draft. A probe keeps the room and leaves it out of the ring's admission. The
+  load's refusal of an explicit `-ub` compares RUNTIME bytes only, so the kept room does not reach it.
+- The automatic `-ub` asks about the room after the buffers exist. A probe cannot settle it: the ladder's probes run on
+  a context whose KV is admitted, so they fit no KV (`kv_residency_needs_refit`), a dense model admits no ring, and a
+  compute buffer the RUNTIME zone cannot hold still spills into the KV zone. So once a rung above the default has
+  reserved its buffers, the trial asks `ggml_backend_sycl_planned_draft_room_fits`, and the rung loses with
+  `the draft model's room` when the KV zone no longer holds it. The default rung is not asked, so the room never takes
+  `-ub` below the default and never costs a context. A MoE model can lose the room at the default, on purpose: its
+  publish at 512 may take the room for the ring, as above.
+- What the KV or the ring took is no longer kept (`ggml_sycl_draft_room_record`, one INFO line each), so nothing later
+  subtracts it.
+- One WARN names what was kept and which weights are on the host for it; a second one says when the host could not take
+  them.
+
+With no announcement every figure is the one a lone model gets.
+
 ## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
 
 The division of labour between the planner and the dispatcher is fixed, and it
@@ -338,17 +502,20 @@ proven structural, upstream, where `requires_host_staging` and the HOST tier are
 modelled).
 
 **A gather-only embedding table goes to the host first (llama.cpp-c6g7).** A weight the loader marks gather-only
-(`get_rows_only`: an input-layer table read by GET_ROWS, one row a token; never a tied `token_embd`, which is also the
-output head) costs a few KB copied per token on the CPU, where a decoder layer on the CPU costs its whole compute. The
-single-device planner therefore places it after the dense layers, their KV and the context's KV room: it takes the
-device only if it fits what they left. A model that fits is planned as before, and a dense model short by less than
-the table keeps every layer on the device; the two-card planner does not reorder. ggml-cpu runs the GET_ROWS because
-the plan says host. That is CPU work: its output reaches the SYCL split as a `#` copy, and a dense model's context
-then records no command graph (llama.cpp-f4sy). llama-context asks the scheduler's question about the table itself
-(`llama_context_token_table_read_on_cpu`), because the last published plan can miss it: a load that maps no file drops
-a host table from the final plan, and a draft that reads its target's table has a plan of its own. The room the table
-leaves stays free for a Q8_0 model; a Q4_0 model fills it with dense WOQ copies, which only a context's KV admission
-can take back (a second model's load cannot, llama.cpp-wr5u).
+(`get_rows_only`: an input-layer table read by GET_ROWS, one row a token, or one of a DFlash-2 selector's two candidate
+tables, a few rows a drafted token; never a tied `token_embd`, which is also the output head) costs a few KB copied per
+token on the CPU, where a decoder layer on the CPU costs its whole compute. The single-device planner therefore places
+it after the dense layers, their KV and the context's KV room: it takes the device only if it fits what they left. A
+model that fits is planned as before, and a dense model short by less than the table keeps every layer on the device;
+the two-card planner does not reorder. ggml-cpu runs the GET_ROWS because the plan says host. That is CPU work: its
+output reaches the SYCL split as a `#` copy, and a dense model's context then records no command graph
+(llama.cpp-f4sy). llama-context asks the scheduler's question about every table the graph gathers from
+(`llama_context_gather_table_read_on_cpu`; the loader records each tensor whose kind its op table reads with
+`GGML_OP_GET_ROWS`, so the list holds `per_layer_token_embd` and the selector's tables too), over every device the
+scheduler is given, the target's included. It does not rely on the last published plan, which can miss such a table: a
+load that maps no file drops a host table from the final plan, and a draft that reads its target's table has a plan of
+its own. The room the table leaves stays free for a Q8_0 model; a Q4_0 model fills it with dense WOQ copies, which only
+a context's KV admission can take back (a second model's load cannot, llama.cpp-wr5u).
 
 ### The executor cost model and the prefill ring (owner ruling 2026-10-19)
 
@@ -3527,9 +3694,14 @@ happens next depends on the expert type:
 
 The rule, `zone_scratch_zone_plan` (test-zone-sizing Cases 47 to 49): what the
 zone must hold (`required`) is the larger of its default
-(`GGML_SYCL_COMPUTE_ARENA_MB`, 512 MiB) and the non-FA attention raise, which
-has no miss path; the zone is planned at the larger of that and the bound held
-to two limits, `wanted = max(required, min(bound, quarter, required + room))`:
+(`GGML_SYCL_COMPUTE_ARENA_MB`, else 128 MiB, or 512 MiB for a load without flash
+attention) and the non-FA attention raise,
+which has no miss path; the zone is planned at the larger of that and the bound,
+with the headroom for unplanned consumers on top (the default when the variable
+names no size, 0 when it does; nothing for a plan with no bound), held to two
+limits, `wanted = max(required, min(bound + headroom, quarter, required + room))`.
+A limit that holds the bound but not the headroom drops headroom and names no
+clamp (Case 58):
 
 - `quarter` is a quarter of the available budget, the one figure the ensure
   also clamps the non-FA raise to, so that no SCRATCH raise for a consumer with
@@ -3747,7 +3919,7 @@ eligibility.
 log, not carried over by analogy.** An earlier version of this formula
 copied the oneDNN floor's c=1.5 by analogy, and it under-covered the
 repro: the log (session scratchpad `oyfl/fa_off-2026-09-07.log`) shows the
-SCRATCH zone at 460.0 MB of its 512 MB capacity immediately before the
+SCRATCH zone at 460.0 MB of its then 512 MB capacity immediately before the
 failing request, whose own raw (no concurrency factor) demand at that
 shape (n_head=32, n_ubatch=512, n_ctx=8192) is exactly 256 MiB — so the
 real pressure was `460 + 256 = 716` MiB against a 256 MiB single-shot
@@ -3872,7 +4044,7 @@ own hardware merits, not the guard's opinion) on Mistral 7B Q4_0,
 | B70 | 11264 | 1056 MiB | ran clean |
 | B70 | 12288 | 1152 MiB | 4 outside-arena staging failures, survived only on the scalar fallback |
 
-`p6144`/`p7168` both exceed the 512 MiB SCRATCH zone yet ran clean on
+`p6144`/`p7168` both exceed the then 512 MiB SCRATCH zone yet ran clean on
 BOTH cards, and the B70 additionally ran `p8192` clean — all three would
 have been wrongly refused by the zone-capacity predicate, which keys off
 a resource (this one SCRATCH zone) unrelated to what actually runs out
@@ -3902,7 +4074,12 @@ that wants that context to run should not silently get a
 perf-degraded one instead) gives `893 < R <= 989` MiB; the intersection
 is `893 < R <= 955` MiB, and `R = 928 MiB` was chosen near its middle —
 margins at the four measured bracket points are 27–69 MB, i.e. at the
-sweep's own 1024-token resolution, not exact. `R` absorbs the oneDNN
+sweep's own 1024-token resolution, not exact. The sweep ran with a
+512 MiB SCRATCH zone that held part of the staging, and the zone's floor is
+now 128 MiB, so `reserve` is `R` plus 512 MiB less the zone's capacity
+(`zone_nonfa_outside_reserve_bytes()`, llama.cpp-ni7y; a larger zone earns
+nothing). No new sweep was run: on the B50 the non-flash-attention 2048 and
+4096 token prompts already fail on master (llama.cpp-auq8). `R` absorbs the oneDNN
 overflow, the `src1` staging buffer, and the B50's residual k1ev
 consumption, all **only over the measured range**; a shape well beyond it
 is refused conservatively rather than extrapolated.
@@ -4272,7 +4449,7 @@ device's budget read again. That plan is final, and the stage is not asked
 again. A plan never stands against a WEIGHT zone smaller than the one it was
 packed for: materialization refuses a planned expert the zone cannot hold
 ("[DIRECT-STAGE] WEIGHT zone full ... refusing unplanned host fallback"), and
-the S1 preload then aborts the load ("planned expert materialization failed").
+the S1 preload then refuses the load ("[S1-PRELOAD] load refused: could not place ...").
 A WARN, "device N keeps its PP MoE oneDNN scratch ring ... its arena was rebuilt
 with a RUNTIME zone X MB smaller without it, but the WEIGHT room its plan packs
 against did not grow", names the WEIGHT room with the ring, without it and after
@@ -5463,8 +5640,9 @@ REFUSAL, the trial continues DOWNWARD (`llama_auto_ubatch_descend`, `src/llama-a
 skip rungs above the cap, floor 64), settles on the first rung that fits and says so (`auto n_ubatch lowered from %u to
 %u`). A real fit refusal is exactly one of: the probe ran and refused the candidate, the rung's compute buffers did not
 fit, or its hold spill left no headroom (`rung_fit_refused`, set only at those three returns of `try_candidate`). A
-lifecycle failure, a publish that threw or raced, a KV that would be demoted and a compute buffer that fell back to host
-are not fit refusals: they never lower `-ub`, and the walk ends at the first such loss at any of its rungs. The
+lifecycle failure, a publish that threw or raced, a KV that would be demoted, a compute buffer that fell back to host
+and a rung that took the draft model's room (llama.cpp-wr5u) are not fit refusals: they never lower `-ub` below the
+default, and the walk ends at the first such loss at any of its rungs. The
 continuation publishes below the default, so it marks the ring dirty and the settle republishes the rung it keeps. A
 lowered result is not stored for itself (the lookup refuses any value under the ladder's first rung, so it could only be a
 miss), except when a cached rung was just refused: the lowered value then overwrites that entry, so the refused value is
@@ -5657,6 +5835,35 @@ differ under `GGML_SYCL_Q8_DENSE_AOS=1`, and under `GGML_SYCL_Q8_DENSE_LAYOUT=co
 there the f16 copy stays planned, and it is a surplus where the loader did load SOA. At the default settings `test-sycl-layout-choice`
 pins that an `attn_gate` and a `ffn_gate_shexp` Q8_0 weight plan no f16 copy, and its ctest
 `sycl-layout-choice-q8-dense-aos` that they keep it under the AOS setting.
+
+**A Q4_0 weight too large for the planned oneDNN PP pair has no f16 copy either (`llama.cpp-wr5u`).** The pair is
+sized for the per-layer weight families, so a single dense weight can be larger than its weights half: a draft model's
+`fc` (33280 x 6656) is 422.5 MiB in f16 against a half of 253.5 MiB. Such a product runs in chunks of output rows
+through the pair: each chunk of weight rows is dequantized once, and multiplied against as many activation rows at a
+time as the activations half holds, into its own columns of the destination, so neither half of the held pair grows.
+One rule says which weights run this way, `zone_onednn_pp_chunk_plan` (`zone-sizing.hpp`, host-tested in
+`test-zone-sizing`): not the ones whose whole copy passes the scratch's verdict, which keep the route they had.
+
+The planner keeps the heaviest such singleton apart (`path_scoped_maxima::dequant_f16_chunked`) and counts it only
+where the rule does not take it; a second, lighter one counts as before. It marks a weight only where the weight is
+certain to be stored SOA (`ggml_sycl_q4_0_certain_soa`, decided by `zone_q4_0_certain_soa`, host-tested): no layout
+override asks for another layout, and either its row does not tile or the name rule alone decides its layout at load. A
+row tiles when its count of 32-value blocks is a multiple of `MMVQ_COALESCED_TILE_BLOCKS` (`WARP_SIZE`, 32 in this
+build): the draft model's `fc` has 1040 blocks a row, so it does not. The loader registers no usage for the LM head or
+for a draft model's `fc`, so there the rule's SOA answer holds at any row width, 20480 included. Any other name may be
+registered FFN or attention, which is stored COALESCED where its row tiles (`ffn_*_shexp` is one the rule does not
+know), so its copy stays counted. A Q4_0 output head is under the same rule: one certain to be stored SOA that does not
+fit the pair runs in chunks and leaves the plan, although the head's copy is otherwise reserved whatever the output rows
+are.
+
+At run time the question about the weight is `ggml_sycl_q4_0_chunked_f16_weight`: the rule with the device's admission,
+for a weight loaded SOA. No dense arm draws an f16 copy of such a weight. The graph-entry walk counts none, and the
+legacy f16 arm refuses the op by name. The unified arm runs the chunked route for a 2-D F32 product of 2 or more rows
+that the few-row `MMVQ_SOA` rule does not take and oneDNN PP admits. For any other product of that weight that reaches
+the arm, and where the route declines (the scratch or oneDNN refuses), the unified ESIMD kernel computes the whole
+output, or `MMQ_SOA` where that kernel is off; neither needs a copy of the weight. A decline that is not by rule warns
+once a process. The route's dispatch floor is 2 rows, below the dense oneDNN floor, because the plan holds no copy of
+the weight for any other f16 route to draw.
 
 The MMQ claim is the one whose router twin can refuse a weight the plan reserved for, so its terms are composed in one
 function, `mmq_dequant_f16_plan_claims`, which both sides call with the same head, expert, 2-D and dequant flags, and

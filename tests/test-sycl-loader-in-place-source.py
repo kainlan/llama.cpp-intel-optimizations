@@ -94,6 +94,21 @@ The charge (ucc = unified-cache.cpp)
       (C5) and placement_host_backing_when_host (ucc) ask it, and no other code compares the byte with a value.
       ggml_sycl_inventory_malformed (gs), the refusal point of every entry point, refuses an unknown byte and names it.
 
+Another live model's bytes in the shared zone (llama.cpp-3f0i; the figures and the rules run in
+test-sycl-two-model-placement --arena)
+  M1. A plan neither side can hold beside the live models is refused at the stage:
+      ggml_sycl_stage_refuse_other_models_plan asks placement_plan_other_models_refusal, logs one ERROR line and answers
+      true; the late and the early pass return GGML_SYCL_LIFECYCLE_PLAN_REJECTED on it, the late one before any host
+      zone is configured and the early one before the probe plan is staged; and the host ledger's WARN asks the same
+      predicate, so it does not say that plan is kept.
+  M2. A planned weight the preload cannot place ends the load, not the process: the three s1_refuse_no_room calls sit in
+      branches with no GGML_ABORT and in no try block; the refusal drains, logs one ERROR and throws, and the preload's
+      call is in no try block; a failed wait in the drain leaves no later copy unwaited, and the final drain of a load
+      still fails on it.
+  M3. The held figure ends with its load: the call that ends an outer load holds a scope object that clears it on every
+      return and throw from there, the finisher effect's included, and so does the recovery arm that ends one; a load
+      that fails to begin clears it too, and unified_cache::end_model_load zeroes it.
+
 Run: python3 -I tests/test-sycl-loader-in-place-source.py [--self-test]
 """
 
@@ -595,6 +610,132 @@ def clause_c4_loader_pool_refusal(t: dict) -> list:
     return problems
 
 
+OTHER_LATE = (r"if\s*\(\s*ggml_sycl_stage_refuse_other_models_plan\s*\(\s*decision\.snapshot->plan\.get\s*\(\s*\)\s*,"
+              r"\s*early\s*\)\s*\)\s*\{\s*return\s+GGML_SYCL_LIFECYCLE_PLAN_REJECTED\s*;")
+OTHER_EARLY = (r"if\s*\(\s*early_candidate\s*&&\s*ggml_sycl_stage_refuse_other_models_plan\s*\(\s*early_candidate->plan"
+               r"\.get\s*\(\s*\)\s*,\s*early\s*\)\s*\)\s*\{\s*return\s+GGML_SYCL_LIFECYCLE_PLAN_REJECTED\s*;")
+PRELOAD_SIG = r"\bstatic\s+void\s+ggml_sycl_preload_model_weights\s*\(\s*\)\s*\{"
+BEGIN_SIG = r"\bggml_sycl_lifecycle_result\s+ggml_backend_sycl_model_load_begin\s*\(\s*ggml_sycl_load_txn\s*\*\s*txn\s*\)\s*\{"
+END_SIG = (r"\bggml_sycl_lifecycle_result\s+ggml_backend_sycl_model_load_end\s*\(\s*ggml_sycl_load_txn\s+txn\s*,[^)]*\)"
+           r"\s*\{")
+NO_ROOM_THROW = 'throw std::runtime_error("S1 preload could not place a planned weight on its device");'
+
+
+def enclosing_blocks(text: str, pos: int) -> list:
+    """The '{' of every brace block open at `pos`, outermost first, skipping string and char literals."""
+    stack, i = [], 0
+    while i < pos:
+        c = text[i]
+        if c in "\"'":
+            j = i + 1
+            while j < len(text) and text[j] != c:
+                j += 2 if text[j] == "\\" else 1
+            i = j + 1
+            continue
+        if c == "{":
+            stack.append(i)
+        elif c == "}" and stack:
+            stack.pop()
+        i += 1
+    return stack
+
+
+def block_opens_with(text: str, brace: int, word: str) -> bool:
+    return re.search(rf"\b{word}\s*\Z", text[max(0, brace - 40) : brace]) is not None
+
+
+def clause_m1_other_models_refusal(t: dict) -> list:
+    problems = []
+    helper = fn(t, GS, "ggml_sycl_stage_refuse_other_models_plan")
+    if not re.search(r"\bggml_sycl::placement_plan_other_models_refusal\s*\(\s*\*plan\s*\)", helper):
+        problems.append("ggml_sycl_stage_refuse_other_models_plan does not ask placement_plan_other_models_refusal")
+    if helper.count("GGML_LOG_") != 1 or "GGML_LOG_ERROR" not in helper:
+        problems.append("ggml_sycl_stage_refuse_other_models_plan does not log the refusal on one ERROR line")
+    if not re.search(r"\bGGML_LOG_ERROR\s*\(.*?;\s*return\s+true\s*;", helper, re.S):
+        problems.append("ggml_sycl_stage_refuse_other_models_plan does not answer true for the plan it refused")
+    stage = body_of(t[GS], STAGE_SIG)
+    late = re.search(OTHER_LATE, stage)
+    early = re.search(OTHER_EARLY, stage)
+    configure = stage.find("ggml_sycl_configure_host_zones_for_plan(")
+    probe = stage.find("lifecycle_stage_probe_placement_plan(")
+    if not late or configure < 0 or late.start() > configure:
+        problems.append("the late pass does not refuse the plan before a host zone is configured for it")
+    if not early or probe < 0 or early.start() > probe:
+        problems.append("the early pass does not refuse the candidate before it is staged as the probe plan")
+    record = fn(t, UCC, "record_host_ledger_plan")
+    if not re.search(r"!\s*placement_plan_other_models_refusal\s*\(\s*plan\s*\)\s*\.\s*empty\s*\(\s*\)", record):
+        problems.append("the host ledger's WARN does not name this rule for the plan the stage refuses")
+    return problems
+
+
+def clause_m2_preload_refuses(t: dict) -> list:
+    problems = []
+    preload = body_of(t[GS], PRELOAD_SIG)
+    calls = [m.start() for m in re.finditer(r"\bs1_refuse_no_room\s*\(", preload)]
+    if len(calls) != 3:
+        problems.append(f"the preload refuses a weight it cannot place at {len(calls)} sites, not 3")
+    for call in calls:
+        blocks = enclosing_blocks(preload, call)
+        if any(block_opens_with(preload, b, "try") for b in blocks):
+            problems.append("a try block encloses a refusal, so its throw can be swallowed")
+        branch = next((b for b in reversed(blocks) if block_opens_with(preload, b, "else")), None)
+        if branch is None or "GGML_ABORT" in balanced(preload, branch):
+            problems.append("an out-of-room branch of the preload still aborts the process")
+    refuse = body_of(preload, r"\bauto\s+s1_refuse_no_room\s*=\s*\[&\]\s*\([^)]*\)\s*\{")
+    order = [refuse.find("s1_drain_all("), refuse.find("GGML_LOG_ERROR"), refuse.find(NO_ROOM_THROW)]
+    if min(order, default=-1) < 0 or order != sorted(order) or refuse.count("GGML_LOG_") != 1 or "try" in refuse:
+        problems.append("the refusal does not drain the copies, log one ERROR and then throw")
+    drain = body_of(preload, r"\bauto\s+s1_drain_all\s*=\s*\[&\]\s*\([^)]*\)\s*\{")
+    waits = [m.start() for m in re.finditer(r"\bs1_wait_event\s*\(", drain)]
+    guarded = waits and all(any(block_opens_with(drain, b, "try") for b in enclosing_blocks(drain, w)) for w in waits)
+    handler = re.search(r"\bcatch\s*\(\s*const\s+std::exception\s*&\s*e\s*\)\s*\{", drain)
+    handled = balanced(drain, handler.end() - 1) if handler else "throw"
+    if not guarded or re.search(r"\b(?:throw|break|return)\b|GGML_ABORT", handled) or "return failed;" not in drain:
+        problems.append("a failed wait in the drain leaves the later copies unwaited")
+    if not re.search(r'if\s*\(\s*const\s+std::exception_ptr\s+failed\s*=\s*s1_drain_all\s*\(\s*"bulk-final-drain"\s*\)\s*\)'
+                     r"\s*\{\s*std::rethrow_exception\s*\(\s*failed\s*\)\s*;", preload):
+        problems.append("the final drain does not re-raise a failed copy, so the load can go on without it")
+    effects = fn(t, GS, "ggml_sycl_model_loading_effects")
+    at = effects.find("ggml_sycl_preload_model_weights();")
+    if at < 0 or any(block_opens_with(effects, b, "try") for b in enclosing_blocks(effects, at)):
+        problems.append("the preload's throw does not leave the load's exit")
+    return problems
+
+
+def clause_m3_figure_ends_with_its_load(t: dict) -> list:
+    problems = []
+    finish = body_of(t[GS], END_SIG)
+    guard = re.search(r"\bggml_sycl_model_load_room_end\s+room_end\s*\{\s*ticket\.outer\s*\}\s*;", finish)
+    prepared = finish.find("registry->prepare_end(")
+    acquire = finish.find("registry->acquire_finisher_effect(ticket)")
+    # Above the acquire, and in a block the acquire is inside: an object in a block of its own would clear at once.
+    held = guard is not None and 0 <= prepared < guard.start() < acquire
+    if held:
+        outer = enclosing_blocks(finish, guard.start())
+        held = enclosing_blocks(finish, acquire)[: len(outer)] == outer
+    if not held:
+        problems.append("a way out of the call that ends the load keeps the held figure")
+    recovery = re.search(r"\bggml_sycl_model_load_room_end\s+room_end\s*\{\s*recovery\.finisher\s*&&\s*recovery\.outer"
+                         r"\s*\}\s*;", finish)
+    abort = finish.find("ggml_sycl_finalize_binding_failure_abort(")
+    if not recovery or abort < 0 or recovery.start() > abort:
+        problems.append("a recovery that ends the load keeps the held figure")
+    scope = body_of(t[GS], r"\bstruct\s+ggml_sycl_model_load_room_end\s*\{")
+    if not re.search(r"~ggml_sycl_model_load_room_end\s*\(\s*\)\s*\{\s*if\s*\(\s*armed\s*\)\s*\{\s*"
+                     r"ggml_sycl_end_model_load_room\s*\(\s*\)\s*;", scope):
+        problems.append("the load's scope object does not clear the figure")
+    if "cache->end_model_load();" not in fn(t, GS, "ggml_sycl_end_model_load_room"):
+        problems.append("ggml_sycl_end_model_load_room does not end the load on the caches")
+    begin = body_of(t[GS], BEGIN_SIG)
+    failed = begin.find("catch (...)")
+    if failed < 0 or begin.find("ggml_sycl_end_model_load_room();", failed) < 0:
+        problems.append("a load that fails to begin keeps the held figure")
+    end = body_of(t[UCC], r"\bvoid\s+unified_cache::end_model_load\s*\(\s*\)\s*\{")
+    if not re.search(r"\bother_models_held_bytes_\s*=\s*0\s*;", end):
+        problems.append("unified_cache::end_model_load keeps the figure")
+    return problems
+
+
 def clause_c5_loader_holds_what_it_places(t: dict) -> list:
     problems = []
     rule = body_of(t[HPP], r"\bconstexpr\s+bool\s+placement_loader_holds_host_dense\s*\(")
@@ -691,6 +832,9 @@ CLAUSES = [
     ("C2 the loader fact has one source", clause_c2_one_fact),
     ("C3 the loader's buffers are charged as the pool holds them", clause_c3_pool_footprint),
     ("C4 a loader pool over the budget refuses the load by name", clause_c4_loader_pool_refusal),
+    ("M1 a plan the live models leave no room for is refused at the stage", clause_m1_other_models_refusal),
+    ("M2 a weight the preload cannot place ends the load, not the process", clause_m2_preload_refuses),
+    ("M3 the held figure ends with its load", clause_m3_figure_ends_with_its_load),
     ("C5 the term and the replay count what the loader places", clause_c5_loader_holds_what_it_places),
     ("C6 the layout byte is read through one function, an unknown byte refused", clause_c6_layout_byte_read_once),
 ]
@@ -725,6 +869,55 @@ def mutate_re(rel: str, pattern: str, new: str):
 
 
 MUTANTS = [
+    ("other-predicate-not-asked", "M1", mutate(GS, "ggml_sycl::placement_plan_other_models_refusal(*plan)",
+                                              "std::string()")),
+    ("other-refusal-logs-nothing", "M1", mutate_re(
+        GS, r"(static bool ggml_sycl_stage_refuse_other_models_plan\b.*?)GGML_LOG_ERROR", r"\1(void)")),
+    ("other-refusal-answers-false", "M1", mutate_re(
+        GS, r"(static bool ggml_sycl_stage_refuse_other_models_plan\b.*?)return true;", r"\1return false;")),
+    ("other-late-pass-goes-on", "M1", mutate_re(
+        GS, r"ggml_sycl_stage_refuse_other_models_plan\(decision\.snapshot->plan\.get\(\), early\)", "false")),
+    ("other-early-pass-goes-on", "M1", mutate_re(
+        GS, r"ggml_sycl_stage_refuse_other_models_plan\(early_candidate->plan\.get\(\), early\)", "false")),
+    ("other-late-after-the-effects", "M1", mutate_re(
+        GS, r"(if \(ggml_sycl_stage_refuse_other_models_plan\(decision)",
+        r"ggml_sycl_configure_host_zones_for_plan(cache, 0); \1")),
+    ("other-early-after-the-probe", "M1", mutate_re(
+        GS, r"(if \(early_candidate && ggml_sycl_stage_refuse_other_models_plan\()",
+        r"lifecycle_stage_probe_placement_plan(txn); \1")),
+    ("other-ledger-says-kept", "M1", mutate_re(
+        UCC, r"!placement_plan_other_models_refusal\(plan\)\.empty\(\)", "false")),
+    ("preload-refuses-two-sites", "M2", mutate(GS, "s1_refuse_no_room(tensor->name, dst_size);", "(void) 0;")),
+    ("preload-branch-aborts", "M2", mutate(GS, "s1_refuse_no_room(tensor->name, dst_size);",
+                                           's1_refuse_no_room(tensor->name, dst_size); GGML_ABORT("x");')),
+    ("preload-refusal-swallowed", "M2", mutate(GS, "s1_refuse_no_room(tensor->name, src_size);",
+                                               "try { s1_refuse_no_room(tensor->name, src_size); } catch (...) {}")),
+    ("preload-refusal-undrained", "M2", mutate(GS, 's1_drain_all("no-room");', "")),
+    ("preload-refusal-returns", "M2", mutate(GS, NO_ROOM_THROW, "return;")),
+    ("preload-wait-unguarded", "M2", mutate_re(
+        GS, r"try \{\s*(s1_wait_event\(pending, reason\);)\s*\} catch \(const ggml_sycl_fallback_error &\)", r"\1 if (false)")),
+    ("preload-drain-stops-at-a-failure", "M2", mutate(GS, "failed = std::current_exception();", "break;")),
+    ("preload-final-drain-swallows", "M2", mutate(GS, "std::rethrow_exception(failed);", "(void) failed;")),
+    ("preload-call-in-a-try", "M2", mutate(GS, "        ggml_sycl_preload_model_weights();\n",
+                                           "        try { ggml_sycl_preload_model_weights(); } catch (...) {}\n")),
+    ("figure-kept-at-load-end", "M3", mutate_re(
+        GS, r"ggml_sycl_model_load_room_end\s+room_end\{ ticket\.outer \};", "")),
+    ("figure-kept-when-the-finisher-effect-fails", "M3", mutate_re(
+        GS, r"ggml_sycl_model_load_room_end\s+room_end\{ ticket\.outer \};(.*?throw std::bad_alloc\(\);\s*\}\s*\})",
+        r"\1 ggml_sycl_model_load_room_end room_end{ ticket.outer };")),
+    ("figure-cleared-before-the-load-ran", "M3", mutate_re(
+        GS, r"ggml_sycl_model_load_room_end\s+room_end\{ ticket\.outer \};",
+        "{ ggml_sycl_model_load_room_end room_end{ ticket.outer }; }")),
+    ("figure-kept-by-the-recovery", "M3", mutate_re(
+        GS, r"ggml_sycl_model_load_room_end\s+room_end\{ recovery\.finisher && recovery\.outer \};", "")),
+    ("figure-scope-does-nothing", "M3", mutate_re(
+        GS, r"(~ggml_sycl_model_load_room_end\(\) \{\s*if \(armed\) \{)\s*ggml_sycl_end_model_load_room\(\);", r"\1")),
+    ("figure-kept-by-the-helper", "M3", mutate(GS, "cache->end_model_load();", "(void) cache;")),
+    ("figure-kept-on-failed-begin", "M3", mutate_re(
+        GS, r"(ggml_backend_sycl_model_load_begin\(ggml_sycl_load_txn \* txn\) \{.*?)ggml_sycl_end_model_load_room\(\);",
+        r"\1")),
+    ("figure-end-zeroes-nothing", "M3", mutate_re(
+        UCC, r"(void unified_cache::end_model_load\(\) \{.*?)other_models_held_bytes_ = 0;", r"\1")),
     ("buffer-owner-kept", "O1", mutate_re(GS, r"alloc_owner_ref\{\s*ggml_sycl::alloc_owner_kind::MODEL\s*,\s*model_id\s*\}",
                                           "alloc_owner_ref{ ggml_sycl::alloc_owner_kind::BUFFER, owner_id }")),
     ("deviation-note-back", "O1", mutate(GS, "static ggml_sycl::alloc_intent ggml_sycl_host_buft_intent(",

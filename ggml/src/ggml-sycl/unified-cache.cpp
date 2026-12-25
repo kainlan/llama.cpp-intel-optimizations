@@ -66,6 +66,7 @@
 #include <map>
 #include <new>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include <system_error>
@@ -1307,6 +1308,7 @@ static std::atomic<uint32_t> g_planned_onednn_graph_scratch_n_ctx[GGML_SYCL_MAX_
 static std::atomic<uint32_t> g_planned_nonfa_attn_scratch_n_head[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<uint32_t> g_planned_nonfa_attn_scratch_n_ubatch[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<uint32_t> g_planned_nonfa_attn_scratch_n_ctx[GGML_SYCL_MAX_DEVICES]{};
+static std::atomic<bool>          g_planned_flash_attn_off[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<size_t>   g_planned_pp_moe_onednn_weight_slot_bytes[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<size_t>   g_planned_pp_moe_onednn_activation_slot_bytes[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<size_t>   g_planned_pp_moe_onednn_output_slot_bytes[GGML_SYCL_MAX_DEVICES]{};
@@ -3546,6 +3548,12 @@ static bool planned_dequant_f16_inputs_locked(int                       device_i
                     &inputs->src1_head_bytes_per_token)) {
         return false;
     }
+    if (!owners.get(device_id, owner, planned_load_term::DEQUANT_F16_CHUNKED_WEIGHT_BYTES,
+                    &inputs->chunked.weight_bytes) ||
+        !owners.get(device_id, owner, planned_load_term::DEQUANT_F16_CHUNKED_SRC1_BYTES_PER_TOKEN,
+                    &inputs->chunked.src1_bytes_per_token)) {
+        return false;
+    }
     for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {
         zone_dequant_f16_pair & pair = inputs->pairs.pair[i];
         if (!owners.get(device_id, owner, planned_load_term_dequant_f16_pair_weight[i], &pair.weight_bytes) ||
@@ -3606,16 +3614,18 @@ bool unified_cache_set_planned_dequant_f16_scratch(int                          
     // load's pair moves to the zone it rebuilds, so a zone too small for the pair does not inflate the plan the RUNTIME
     // zone is sized for; one that can keep the zone moves to the kept plan over it (zone_onednn_pp_admission_next says
     // what a rebuild after that stores instead).
-    constexpr int           n_terms        = 4 + 2 * planned_load_term_dequant_f16_pair_count;
+    constexpr int           n_terms        = 6 + 2 * planned_load_term_dequant_f16_pair_count;
     planned_load_term_value terms[n_terms] = {
         { planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES,              inputs.weight_bytes              },
         { planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN,      inputs.src1_bytes_per_token      },
         { planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH,                  n_ubatch                         },
         { planned_load_term::DEQUANT_F16_ALWAYS_SRC1_HEAD_BYTES_PER_TOKEN, inputs.src1_head_bytes_per_token },
+        { planned_load_term::DEQUANT_F16_CHUNKED_WEIGHT_BYTES,             inputs.chunked.weight_bytes      },
+        { planned_load_term::DEQUANT_F16_CHUNKED_SRC1_BYTES_PER_TOKEN,     inputs.chunked.src1_bytes_per_token },
     };
     for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {
-        terms[4 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], inputs.pairs.pair[i].weight_bytes };
-        terms[5 + 2 * i] = { planned_load_term_dequant_f16_pair_src1[i], inputs.pairs.pair[i].src1_bytes_per_token };
+        terms[6 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], inputs.pairs.pair[i].weight_bytes };
+        terms[7 + 2 * i] = { planned_load_term_dequant_f16_pair_src1[i], inputs.pairs.pair[i].src1_bytes_per_token };
     }
     bool       planned = false;
     const bool stored  = planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) {
@@ -4561,6 +4571,7 @@ load_published_terms load_published_terms::snapshot(int device) {
     terms.onednn_weights        = g_planned_onednn_pair_weights_bytes[device].load(std::memory_order_acquire);
     terms.onednn_activations    = g_planned_onednn_pair_activations_bytes[device].load(std::memory_order_acquire);
     terms.onednn_stored         = unified_cache_get_planned_onednn_scratchpad_bytes_stored(device);
+    terms.flash_attn_off        = unified_cache_get_planned_flash_attn_off(device);
     terms.onednn_zone_plan      = onednn_zone_plan_load_of_device(device);
     terms.planner               = planner_published_terms::snapshot(device);
     return terms;
@@ -4597,7 +4608,8 @@ uint32_t load_published_terms::differing(const load_published_terms & other) con
            bit(!zone_onednn_plan_same(onednn_zone_plan, other.onednn_zone_plan), LOAD_PUBLISHED_GROUP_ZONE_PLAN) |
            bit(a.moe_mmvq != b.moe_mmvq, LOAD_PUBLISHED_GROUP_MOE_MMVQ) |
            bit(a.mmid_pool != b.mmid_pool, LOAD_PUBLISHED_GROUP_MOE_MMID) |
-           bit(a.qwen4_gdn != b.qwen4_gdn, LOAD_PUBLISHED_GROUP_QWEN4_GDN);
+           bit(a.qwen4_gdn != b.qwen4_gdn, LOAD_PUBLISHED_GROUP_QWEN4_GDN) |
+           bit(flash_attn_off != other.flash_attn_off, LOAD_PUBLISHED_GROUP_FLASH_ATTN);
 }
 
 void load_published_terms::take_groups(const load_published_terms & from, uint32_t groups) {
@@ -4650,6 +4662,9 @@ void load_published_terms::take_groups(const load_published_terms & from, uint32
     }
     if (groups & LOAD_PUBLISHED_GROUP_QWEN4_GDN) {
         planner.qwen4_gdn = from.planner.qwen4_gdn;
+    }
+    if (groups & LOAD_PUBLISHED_GROUP_FLASH_ATTN) {
+        flash_attn_off = from.flash_attn_off;
     }
 }
 
@@ -4713,6 +4728,9 @@ void load_published_terms::restore(int device, uint32_t groups) const noexcept {
     }
     if (groups & LOAD_PUBLISHED_GROUP_QWEN4_GDN) {
         unified_cache_set_planned_qwen4_gdn_scratch_bytes(device, planner.qwen4_gdn);
+    }
+    if (groups & LOAD_PUBLISHED_GROUP_FLASH_ATTN) {
+        unified_cache_set_planned_flash_attn_off(device, flash_attn_off);
     }
 }
 
@@ -4929,6 +4947,20 @@ nonfa_attn_scratch_planned_shape unified_cache_get_planned_nonfa_attn_scratch_sh
     return shape;
 }
 
+void unified_cache_set_planned_flash_attn_off(int device_id, bool off) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    g_planned_flash_attn_off[device_id].store(off, std::memory_order_release);
+}
+
+bool unified_cache_get_planned_flash_attn_off(int device_id) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return false;
+    }
+    return g_planned_flash_attn_off[device_id].load(std::memory_order_acquire);
+}
+
 // llama.cpp-oyfl: shared MB-count env-var parser for
 // GGML_SYCL_NONFA_ATTN_SCRATCH_MB and GGML_SYCL_ONEDNN_GRAPH_ZONE_MB,
 // replacing each site's own std::atol()-based copy. atol() cannot report a
@@ -5088,7 +5120,7 @@ size_t unified_cache_nonfa_attn_scratch_demand_bytes(uint32_t n_head, uint32_t n
     }
 
     // Floor deliberately smaller than the oneDNN sibling's 64 MiB: this
-    // consumer shares the SCRATCH zone's own pre-existing 512 MiB default
+    // consumer shares the SCRATCH zone's own default (k_zone_scratch_unplanned_bytes)
     // (ensure_planned_arena_zones()), not a small dedicated zone, so a tiny
     // floor here does not risk starving the allocation at small shapes --
     // it only needs to catch the case where the formula itself underflows to
@@ -5110,7 +5142,7 @@ size_t unified_cache_nonfa_attn_scratch_demand_bytes(uint32_t n_head, uint32_t n
 // on top of the demand formula above before comparing against LIVE device
 // free memory. This REPLACES the guard's earlier predicate (refuse when
 // demand exceeds the SCRATCH zone's own capacity), which was measured to
-// over-refuse: p6144/p7168 both exceed the 512 MiB SCRATCH zone yet ran
+// over-refuse: p6144/p7168 both exceed the then 512 MiB SCRATCH zone yet ran
 // clean guard-off on both cards, and the B70 additionally ran p8192 clean --
 // all three would have been wrongly refused by the zone-capacity check.
 //
@@ -5152,8 +5184,10 @@ size_t unified_cache_nonfa_attn_outside_arena_reserve_bytes() {
     return static_cast<size_t>(kNonfaAttnOutsideArenaReserveBytes);
 }
 
-bool unified_cache_nonfa_attn_scratch_fits_headroom(size_t demand_bytes, size_t free_bytes) {
-    const size_t reserve_bytes = unified_cache_nonfa_attn_outside_arena_reserve_bytes();
+bool unified_cache_nonfa_attn_scratch_fits_headroom(size_t demand_bytes, size_t free_bytes, size_t scratch_zone_bytes) {
+    // llama.cpp-ni7y: R was fitted with a 512 MiB SCRATCH zone; what a smaller zone does not hold comes on top.
+    const size_t reserve_bytes =
+        zone_nonfa_outside_reserve_bytes(unified_cache_nonfa_attn_outside_arena_reserve_bytes(), scratch_zone_bytes);
     // A demand this close to SIZE_MAX cannot happen from the real formula
     // (it is bounded by n_head/n_ubatch/n_ctx each fitting in a uint32_t),
     // but this is a pure function a test can call with any value -- guard
@@ -5165,7 +5199,7 @@ bool unified_cache_nonfa_attn_scratch_fits_headroom(size_t demand_bytes, size_t 
     return (demand_bytes + reserve_bytes) <= free_bytes;
 }
 
-size_t unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(size_t free_bytes) {
+size_t unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(size_t free_bytes, size_t scratch_zone_bytes) {
     // The inverse of fits_headroom()'s own comparison: fits_headroom(d, free)
     // is true iff d + reserve <= free, i.e. iff d <= (free - reserve) when
     // free >= reserve, and never (for any d >= 0) when free < reserve. This
@@ -5173,7 +5207,8 @@ size_t unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(size_t free_byte
     // a caller who wants "the largest demand still refused/allowed" must
     // derive it from THIS function, not re-subtract the reserve by hand, so
     // the two can never drift against each other.
-    const size_t reserve_bytes = unified_cache_nonfa_attn_outside_arena_reserve_bytes();
+    const size_t reserve_bytes =
+        zone_nonfa_outside_reserve_bytes(unified_cache_nonfa_attn_outside_arena_reserve_bytes(), scratch_zone_bytes);
     return free_bytes > reserve_bytes ? free_bytes - reserve_bytes : 0;
 }
 
@@ -8735,6 +8770,15 @@ void unified_cache::scratch_zone_kept_warn(int dev_id, const zone_scratch_plan &
     if (!scratch_zone_warn_latch(scratch_zone_kept_warn_bytes_, plan.wanted)) {
         return;
     }
+    if (kept_bytes < plan.required) {
+        GGML_LOG_WARN(
+            "[VRAM-ARENA] device %d keeps its SCRATCH zone of %.1f MB: the non-flash-attention staging estimate asks "
+            "for %.1f MB (the plan for %.1f MB), and live allocations block the rebuild. Staging beyond the zone takes "
+            "device memory outside the arena while the card has room, which the context's non-flash-attention check "
+            "counts\n",
+            dev_id, kept_bytes / (1024.0 * 1024.0), plan.required / (1024.0 * 1024.0), plan.wanted / (1024.0 * 1024.0));
+        return;
+    }
     GGML_LOG_WARN(
         "[VRAM-ARENA] device %d keeps its SCRATCH zone of %.1f MB: the MoE batched MMVQ scratch bound asks for a "
         "%.1f MB zone (the zone must hold %.1f MB without it), and live allocations block the rebuild. %s. The zone's "
@@ -8777,7 +8821,14 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     // (ggml_sycl_compute_arena_bytes), so the three agree on that default. This ensure alone raises the zone above it,
     // by the non-FA attention estimate and the MoE batched MMVQ bound below: with GGML_SYCL_COMPUTE_ARENA_MB=0 the
     // reservation and the probe count no SCRATCH, while this zone still holds the non-FA floor and a MoE model's bound.
-    size_t scratch_zone  = ggml_sycl_compute_arena_bytes(dev_id);
+    bool         scratch_named      = false;  // GGML_SYCL_COMPUTE_ARENA_MB names the zone's size
+    size_t       scratch_zone       = ggml_sycl_compute_arena_bytes(dev_id, &scratch_named);
+    // That is what every SCRATCH zone holds, and stays the plan's floor. A load without flash attention raises the
+    // default alone, so a zone something live keeps at the floor is kept rather than refused, and the non-FA guard
+    // counts what it lacks.
+    const size_t scratch_floor      = scratch_zone;
+    scratch_zone =
+        zone_scratch_default_bytes(scratch_floor, scratch_named, unified_cache_get_planned_flash_attn_off(dev_id));
     size_t scratch_nonfa = 0;
     // A quarter of the available budget: the most of it a SCRATCH raise for a consumer with a fallback may claim, so
     // that it cannot starve the WEIGHT zone. The non-FA raise and the MoE bound are both held to this one figure.
@@ -8811,7 +8862,7 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
         // An all-zero recorded shape with no override active USUALLY means
         // populate_host_zone_sizing() has not run for this device yet --
         // there is nothing real to size from, and the formula's own 16 MiB
-        // floor (kNonfaAttnScratchFloorBytes) can never exceed the 512 MiB
+        // floor (kNonfaAttnScratchFloorBytes) can never exceed the
         // default scratch_zone anyway, so skip the whole block rather than
         // compute and (not) act on a result that was never going to raise
         // anything. That reasoning only holds while scratch_zone is at
@@ -9050,13 +9101,17 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
         scratch_accepted = zone_arena_scratch_accepts(scratch_shape, scratch_other_tail, scratch_required);
     }
     const size_t            moe_mmvq_bound = unified_cache_get_planned_moe_mmvq_scratch_bytes(dev_id);
+    // Beside the MoE bound, room for the consumers no plan sizes; a named size gets nothing added. The attention of a
+    // context without flash attention is not one of them: the default and the non-FA estimate hold it.
     const zone_scratch_plan scratch_plan =
-        zone_scratch_zone_plan(scratch_zone, scratch_nonfa, moe_mmvq_bound, scratch_budget_cap, scratch_room);
+        zone_scratch_zone_plan(scratch_zone, scratch_nonfa, moe_mmvq_bound, scratch_budget_cap, scratch_room,
+                               scratch_named ? 0 : k_zone_scratch_unplanned_bytes, scratch_floor);
     if (scratch_plan.wanted > scratch_plan.required) {
         GGML_LOG_INFO(
-            "[UNIFIED-CACHE] SCRATCH zone planned at %.1f MB for the MoE batched MMVQ scratch bound (the zone "
-            "must hold %.1f MB without it)\n",
-            scratch_plan.wanted / (1024.0 * 1024.0), scratch_plan.required / (1024.0 * 1024.0));
+            "[UNIFIED-CACHE] SCRATCH zone planned at %.1f MB for the MoE batched MMVQ scratch bound of %.1f MB "
+            "and the room beside it (the zone must hold %.1f MB without the bound)\n",
+            scratch_plan.wanted / (1024.0 * 1024.0), moe_mmvq_bound / (1024.0 * 1024.0),
+            scratch_plan.required / (1024.0 * 1024.0));
     }
     if (scratch_plan.clamp != zone_scratch_clamp::NONE) {
         scratch_zone_clamp_warn(dev_id, scratch_plan, moe_mmvq_bound, scratch_budget_cap, scratch_room,
@@ -9064,12 +9119,23 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     }
     scratch_zone = scratch_plan.wanted;
 
+    // The graph start demands of the SCRATCH zone what this plan says it must hold (zone_scratch_planned_next), so the
+    // one figure sizes the zone and checks it. Every success exit below stores it: keep_arena_as_built() for a zone
+    // this call kept, the end of the function for one it reserved (`rebuilt`).
+    const auto store_scratch_planned = [&](bool rebuilt) {
+        scratch_zone_planned_bytes_.store(
+            zone_scratch_planned_next(scratch_zone_planned_bytes_.load(std::memory_order_acquire), scratch_required,
+                                      scratch_plan.floor, zone_capacity(vram_zone_id::SCRATCH), rebuilt),
+            std::memory_order_release);
+    };
+
     // An arena kept as it was built: its compute zone is bound again when nothing holds it bound. The DIRECT
     // Graph-scratch cap (onednn_graph_scratch_direct_cap_bytes()) is a fraction of the budget this arena was planned
     // with, not of the live budget, which shrinks as the arena's own zones consume it; the zones are kept as they are,
     // so the snapshot does not rise (onednn_graph_direct_cap_snapshot_keep). Each caller then stores the ONEDNN plan
     // its keep describes.
     const auto keep_arena_as_built = [&]() {
+        store_scratch_planned(false);
         if (!compute_arena_ptr_ || !vram_owns(compute_arena_ptr_)) {
             compute_arena_bind();
         }
@@ -9168,10 +9234,10 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
             runtime_zone                 = sizes.runtime;
             giving_back                  = true;
         }
-        // A rebuild that something live blocks keeps a SCRATCH zone that holds what it must and is short of the MoE
-        // batched MMVQ bound alone (zone_scratch_kept_bytes), so the zones are asked for no more SCRATCH than they
-        // hold. When the other zones hold their plan the arena is kept as it is; otherwise the keep of a short ONEDNN
-        // zone below decides. A ring that alone holds the arena keeps nothing yet (see
+        // A rebuild that something live blocks keeps a SCRATCH zone that holds the default, although it is short of the
+        // non-FA estimate or of the MoE batched MMVQ bound (zone_scratch_kept_bytes), so the zones are asked for no
+        // more SCRATCH than they hold. When the other zones hold their plan the arena is kept as it is; otherwise the
+        // keep of a short ONEDNN zone below decides. A ring that alone holds the arena keeps nothing yet (see
         // zone_arena_ensure_options::ring_release_first): the call refuses with keep_deferred set, the caller releases
         // the ring, and the rebuild that follows sizes the zone whole.
         const size_t scratch_kept = zone_scratch_kept_bytes(scratch_plan, arena_zones.scratch);
@@ -9309,6 +9375,7 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     // that is above or below the one held (see keep_arena_as_built above for why it is a snapshot).
     onednn_graph_scratch_direct_cap_plan_snapshot_bytes_.store(available_budget(), std::memory_order_release);
 #endif
+    store_scratch_planned(true);
     onednn_zone_plan_store(live_plan);
     return true;
 }
@@ -9388,20 +9455,20 @@ bool unified_cache::shutdown_resources() {
                     ggml_sycl::zone_sizing_underestimate_count("onednn"));
     (void) ggml_sycl::zone_sizing_log_underestimate_summary();
 
-    // The SCRATCH zone's use, in the same "silent unless used" form as the oneDNN Graph high-water line below: how much
-    // of the zone was in use at once, in how many allocations, and how many requests it could not place and sent to raw
-    // device memory. WARN because INFO is dropped at default verbosity. Ahead of the early returns below for the same
+    // Each arena zone's use, in the same "silent unless used" form as the oneDNN Graph high-water line below: how much
+    // of the zone was in use at once, against its size, who asked for the largest block, and how many requests it could
+    // not place. WARN because INFO is dropped at default verbosity. Ahead of the early returns below for the same
     // reason as that line, so a process-exit teardown still reports.
-    {
-        zone_scratch_use scratch_use;
+    for (const vram_zone_id zone : { vram_zone_id::SCRATCH, vram_zone_id::RUNTIME, vram_zone_id::ONEDNN }) {
+        zone_use use;
         {
-            std::lock_guard<std::mutex> lock(arena_allocator_group_mutex(vram_zone_id::SCRATCH));
-            scratch_use = scratch_zone_use_;
+            std::lock_guard<std::mutex> lock(arena_allocator_group_mutex(zone));
+            use = arena_zone_use_[static_cast<int>(zone)];
         }
-        if (scratch_use.requests != 0 || scratch_use.misses != 0) {
+        if (use.requests != 0 || use.misses != 0) {
             // device_id_, not a queue lookup: this runs in static destruction, after dev_mgr is gone
-            const std::string line = zone_scratch_use_text(scratch_use, device_id_,
-                                                           arena_zones_[static_cast<int>(vram_zone_id::SCRATCH)].size);
+            const std::string line =
+                zone_use_text(use, vram_zone_name(zone), device_id_, arena_zones_[static_cast<int>(zone)].size);
             GGML_LOG_WARN("%s\n", line.c_str());
         }
     }
@@ -19007,6 +19074,31 @@ uint32_t unified_cache::live_model_mask() const {
     return live_model_mask_;
 }
 
+void unified_cache::begin_model_load(uint32_t live_mask) {
+    // Publish liveness before the reset consults it: this is a LOAD boundary, so any other model's weights -- including
+    // the ones sitting idle at zero leases between graphs -- must survive it (llama.cpp-0qlw).
+    set_live_model_mask(live_mask);
+    reset_model_weight_entries(weight_reclaim_mode::LOAD_BOUNDARY);
+    // llama.cpp-3f0i: the reset has taken what the reclaim rule permits and this load has allocated nothing yet, so
+    // what is in the shared zone now is what the live models hold: their weights, their KV and whatever else of
+    // theirs lives there, none of which carries a model identity this could be summed from. A live model's optional
+    // layout copies are in it too: they yield to KV admission only, never to a load's weights.
+    const size_t                        zone = arena_active() ? zone_capacity(vram_zone_id::WEIGHT) : 0;
+    const size_t                        free = arena_active() ? zone_available(vram_zone_id::WEIGHT) : 0;
+    std::unique_lock<std::shared_mutex> lock(rw_mutex_);
+    other_models_held_bytes_ = live_mask != 0 && zone > free ? zone - free : 0;
+}
+
+void unified_cache::end_model_load() {
+    std::unique_lock<std::shared_mutex> lock(rw_mutex_);
+    other_models_held_bytes_ = 0;
+}
+
+size_t unified_cache::other_models_held_bytes() const {
+    std::shared_lock<std::shared_mutex> lock(rw_mutex_);
+    return other_models_held_bytes_;
+}
+
 // Is this cache id's owner a buffer? The tag lives in the id itself, so no
 // per-entry field is needed and an entry cannot disagree with its own key.
 static bool cache_id_is_buffer_owned(const ggml_sycl_cache_id & id) noexcept {
@@ -22225,16 +22317,19 @@ ggml_sycl_arena_backing_type ggml_sycl_arena_backing(int device) {
     return cache->arena_backing();
 }
 
-size_t ggml_sycl_compute_arena_bytes(int device) {
+size_t ggml_sycl_compute_arena_bytes(int device, bool * named) {
     (void) device;
     // Read on every call, not latched: the model-load reservation and the chunk
     // cap's probe set both come through here, and a test moves the variable
     // between loads.  GGML_SYCL_COMPUTE_ARENA_MB=0 turns the reservation off, and
     // then the probe's scratch is 0 as well.
-    size_t       mb  = 512;
+    size_t       mb  = k_zone_scratch_unplanned_bytes / (1024 * 1024);
     const char * env = std::getenv("GGML_SYCL_COMPUTE_ARENA_MB");
     if (env != nullptr) {
         mb = static_cast<size_t>(std::max(0, std::atoi(env)));
+    }
+    if (named != nullptr) {
+        *named = env != nullptr;
     }
     return mb * 1024ULL * 1024ULL;
 }
@@ -23173,9 +23268,11 @@ bool unified_alloc(const alloc_request & req_in, alloc_handle * out) {
                 // llama.cpp-kpjw: a request the hold keeps out (hold_spill, decided above) that the KV zone could
                 // not take falls through to the raw device allocation below like one that found the zone full, and
                 // is counted (as a RAW spill) and warned about once, at the raw exit once its allocation is made.
+                const zone_request_origin origin{ req.zone_purpose != nullptr ? req.zone_purpose : req.intent.cohort_id,
+                                                  req.intent.site_file, req.intent.site_line };
                 if (!hold_spill) {
                     ptr = cache->zone_alloc(zid, alloc_size, req.alignment != 0 ? req.alignment : 64, reserved_alloc_id,
-                                            &exact_arena, arena_runtime_registry_commit, &arena_publication);
+                                            &exact_arena, arena_runtime_registry_commit, &arena_publication, origin);
                 } else if (req.intent.constraints.spill_to_kv_zone_before_raw) {
                     hold_spill_zone_free = cache->zone_available(zid);
                 }
@@ -27089,6 +27186,19 @@ bool unified_cache_reserve_onednn_scratch(int device_id, size_t weights_size, si
     return cache->reserve_onednn_scratch(weights_size, activations_size);
 }
 
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+// A device test's stand-in for the planned oneDNN PP pair (ggml_sycl::test_set_chunked_f16_pair): a process that loads
+// no model has none planned.
+static std::atomic<size_t> g_test_chunked_f16_pair_weights{ 0 };
+static std::atomic<size_t> g_test_chunked_f16_pair_activations{ 0 };
+
+void test_set_chunked_f16_pair(size_t weights_bytes, size_t activations_bytes) {
+    // the activations half first: a reader reads the weights half first, so one that sees it sees both
+    g_test_chunked_f16_pair_activations.store(activations_bytes, std::memory_order_release);
+    g_test_chunked_f16_pair_weights.store(weights_bytes, std::memory_order_release);
+}
+#endif
+
 // The most an op's f16 pair may be for the ONEDNN zone to count it as planned, and the planned halves, read once from
 // the cache's admission (unified_cache::onednn_pp_admission): the plan its zone sizing stored when it kept or built the
 // zone (see unified_cache::onednn_zone_plan_ for a zone with none stored) over the zone's capacity, bounded by
@@ -27112,6 +27222,21 @@ bool unified_cache_get_onednn_pp_pair_bound(int      device_id,
     if (!cache || !cache->arena_active()) {
         return false;
     }
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    if (const size_t weights = g_test_chunked_f16_pair_weights.load(std::memory_order_acquire)) {
+        const size_t activations = g_test_chunked_f16_pair_activations.load(std::memory_order_acquire);
+        if (bound) {
+            *bound = weights + activations;
+        }
+        if (planned_weights) {
+            *planned_weights = weights;
+        }
+        if (planned_activations) {
+            *planned_activations = activations;
+        }
+        return true;
+    }
+#endif
     // One read: the bound and the planned halves describe the same stored plan, by the formula the dense scratch plan
     // settles on (unified_cache::onednn_pp_admission).
     const zone_onednn_pp_admission admission = cache->onednn_pp_admission();
@@ -27282,7 +27407,8 @@ bool unified_cache::reserve_persistent_scratch(const std::string & buffer_name, 
     void *     ptr = nullptr;
     mem_handle owner;
     if (arena_active()) {
-        ptr = zone_alloc(vram_zone_id::SCRATCH, size_bytes);
+        ptr = zone_alloc(vram_zone_id::SCRATCH, size_bytes, 256, 0, nullptr, nullptr, nullptr,
+                         { buffer_name.c_str(), nullptr, 0 });
         if (!ptr) {
             GGML_LOG_WARN("[UNIFIED-CACHE] Arena SCRATCH zone full for persistent scratch '%s' (%.1f MB)\n",
                           buffer_name.c_str(), size_bytes / (1024.0f * 1024.0f));
@@ -30084,7 +30210,8 @@ void * unified_cache::arena_alloc(size_t size) {
     const size_t aligned        = (size + 255) & ~size_t(255);
 
     if (arena_active()) {
-        void * ptr = zone_alloc(vram_zone_id::SCRATCH, aligned, 256);
+        void * ptr = zone_alloc(vram_zone_id::SCRATCH, aligned, 256, 0, nullptr, nullptr, nullptr,
+                                { "arena_alloc", nullptr, 0 });
         if (profile_active) {
             t_arena_pp_profile.compute_arena_alloc_calls++;
             t_arena_pp_profile.compute_arena_alloc_bytes += aligned;
@@ -30768,15 +30895,75 @@ size_t unified_cache_kv_arena_capacity(int device_id) {
     return cache->zone_available(vram_zone_id::KV);
 }
 
-size_t unified_cache_kv_weight_capacity(int device_id, size_t vram_budget, bool multi_device) {
+namespace {
+
+// The announced draft model (unified_cache_announce_draft_model), and the lines each device's plans logged about it,
+// so the plans of one load that keep the same room say it once.
+struct draft_announcement {
+    std::mutex                           mutex;
+    std::map<int, size_t>                bytes;
+    std::map<int, std::set<std::string>> logged;
+};
+
+draft_announcement & the_draft_announcement() {
+    static draft_announcement announcement;
+    return announcement;
+}
+
+}  // namespace
+
+void unified_cache_announce_draft_model(int device_id, size_t bytes) {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    announcement.bytes[device_id] = bytes;
+}
+
+void unified_cache_clear_draft_announcement() {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    announcement.bytes.clear();
+    announcement.logged.clear();
+}
+
+size_t unified_cache_draft_model_bytes(int device_id) {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    const auto                  it = announcement.bytes.find(device_id);
+    return it == announcement.bytes.end() ? 0 : it->second;
+}
+
+// WARN: the line says why a weight is on the host, and INFO is dropped at default verbosity.
+static void log_draft_room_once(int device_id, const std::string & line) {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    if (announcement.logged[device_id].insert(line).second) {
+        GGML_LOG_WARN("%s\n", line.c_str());
+    }
+}
+
+size_t unified_cache_kv_weight_capacity(int      device_id,
+                                        size_t   vram_budget,
+                                        bool     multi_device,
+                                        size_t * other_models_held,
+                                        size_t   kept_for_draft) {
+    if (other_models_held != nullptr) {
+        *other_models_held = 0;
+    }
     if (!vram_arena_enabled()) {
-        return vram_budget;
+        return vram_budget > kept_for_draft ? vram_budget - kept_for_draft : 0;
     }
     auto *       cache       = kv_reads_device_arena(multi_device, get_effective_mode() == unified_cache_mode::GLOBAL) ?
                                    get_existing_cache_for_device(device_id) :
                                    nullptr;
     const size_t shared_zone = cache && cache->arena_active() ? cache->zone_capacity(vram_zone_id::WEIGHT) : 0;
-    return kv_weight_capacity(vram_budget, shared_zone);
+    const size_t capacity    = kv_weight_capacity(vram_budget, shared_zone);
+    // Without a zone nothing says what the others hold, and the budget stays the limit.
+    const size_t held        = shared_zone > 0 ? cache->other_models_held_bytes() : 0;
+    if (other_models_held != nullptr) {
+        *other_models_held = held;
+    }
+    const size_t taken = held + kept_for_draft;
+    return capacity > taken ? capacity - taken : 0;
 }
 
 size_t unified_cache_kv_vram_available(int device_id, bool multi_device) {
@@ -31319,9 +31506,13 @@ void * unified_cache_zone_alloc(int device_id, vram_zone_id zone, size_t size, s
     return cache->zone_alloc(zone, size, align);
 }
 
-allocation_result unified_cache_zone_allocate_owner(
-    int device_id, vram_zone_id zone, size_t size, size_t align) noexcept {
+allocation_result unified_cache_zone_allocate_owner(int          device_id,
+                                                    vram_zone_id zone,
+                                                    size_t       size,
+                                                    size_t       align,
+                                                    const char * purpose) noexcept {
     alloc_request req{};
+    req.zone_purpose                        = purpose;
     req.device                              = device_id;
     req.size                                = size;
     req.alignment                           = align;
@@ -32586,7 +32777,8 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
                                  uint64_t                             allocation_id,
                                  arena_authority::allocation_record * exact,
                                  zone_registry_commit_fn              registry_commit,
-                                 void *                               registry_context) {
+                                 void *                               registry_context,
+                                 const zone_request_origin &          origin) {
     if (exact) *exact = {};
     if (!arena_base_ || size == 0) {
         return nullptr;
@@ -32605,8 +32797,8 @@ void * unified_cache::zone_alloc(vram_zone_id                         zone,
     size_t reclaimed = 0;
     for (;;) {
         zone_alloc_miss miss = zone_alloc_miss::NONE;
-        void * ptr = zone_alloc_once(zone, size, align, allocation_id, exact, registry_commit, registry_context, &miss,
-                                     reclaimed != 0);
+        void * ptr = zone_alloc_once(zone, size, align, allocation_id, exact, registry_commit, registry_context, origin,
+                                     &miss, reclaimed != 0);
         if (ptr != nullptr && reclaimed != 0) {
             zone_alloc_note_reclaimed(size, reclaimed);
         }
@@ -32629,6 +32821,7 @@ void * unified_cache::zone_alloc_once(vram_zone_id                         zone,
                                       arena_authority::allocation_record * exact,
                                       zone_registry_commit_fn              registry_commit,
                                       void *                               registry_context,
+                                      const zone_request_origin &          origin,
                                       zone_alloc_miss *                    miss,
                                       bool                                 after_reclaim) {
     // Audit-only: measure whether alloc/free time is even visible against graph
@@ -32750,13 +32943,13 @@ void * unified_cache::zone_alloc_once(vram_zone_id                         zone,
     std::lock_guard<std::mutex> lock(arena_allocator_group_mutex(zone));
     allocator_group & group = arena_allocator_groups_[arena_allocator_group_index(zone)];
 
-    // The SCRATCH zone's use is counted here, under the group lock this call holds: each placement, and each request
-    // the zone cannot place, which unified_allocate then sends to raw device memory. The lock covers the zone's used
-    // bytes and its group's live allocations, so a placement reads both as this call left them.
-    const bool scratch = zone == vram_zone_id::SCRATCH;
+    // The SCRATCH, RUNTIME and ONEDNN zones' use is counted here, under the group lock this call holds: each
+    // placement, and each request the zone cannot place. The lock covers the zone's used bytes and its group's live
+    // allocations, so a placement reads both as this call left them.
+    const bool tracked = zone == vram_zone_id::SCRATCH || zone == vram_zone_id::RUNTIME || zone == vram_zone_id::ONEDNN;
     if (group.state != allocator_group_state::OPEN || !arena_zone_open(zone)) {
-        if (scratch) {
-            zone_scratch_use_note_miss(scratch_zone_use_, size);
+        if (tracked) {
+            zone_use_note_miss(arena_zone_use_[static_cast<size_t>(zone)], size, origin);
         }
         return nullptr;
     }
@@ -32789,17 +32982,18 @@ void * unified_cache::zone_alloc_once(vram_zone_id                         zone,
             zone_used_free(*alloc, offset, z.used);
             return nullptr;
         }
-        if (scratch) {
-            zone_scratch_use_note_alloc(scratch_zone_use_, size, zone_count, group.allocations.size());
+        if (tracked) {
+            zone_use_note_alloc(arena_zone_use_[static_cast<size_t>(zone)], size, zone_count, group.allocations.size(),
+                                origin);
         }
         if (exact) *exact = committed;
         return ptr;
     }
-    // As above, the refusal is zone_alloc()'s to record. The SCRATCH zone's miss stays here: SCRATCH draws on no kept
+    // As above, the refusal is zone_alloc()'s to record. The tracked zones' miss stays here: none of them draws on kept
     // room, so its attempt runs once.
     *miss = zone_alloc_miss::NO_ROOM;
-    if (scratch) {
-        zone_scratch_use_note_miss(scratch_zone_use_, size);
+    if (tracked) {
+        zone_use_note_miss(arena_zone_use_[static_cast<size_t>(zone)], size, origin);
     }
     if (profile_active) {
         const size_t idx = static_cast<size_t>(zone);
@@ -37944,6 +38138,8 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
         // The head's copy is reserved UNCONDITIONALLY otherwise (owner decision) until llama.cpp-fkpg delivers
         // n_outputs to the planner: whether the head runs on many rows (perplexity, embeddings) or on the last row
         // only (chat, llama-bench) is not known here, and an unused plan is bounded by that one weight's f16 copy.
+        // One head is the exception (llama.cpp-wr5u): a Q4_0 head certain to be stored SOA whose copy does not fit the
+        // oneDNN PP pair runs in chunks through the pair, so its copy leaves the plan (dequant_f16_chunkable below).
         //
         // llama.cpp-gldu: a quantized type no MMQ, coalesced or unified kernel serves takes the same fields, from the
         // router's own type lists (aos_dequant_f16_plan_claims in unified-types.hpp composes them: !coalesced && !MMQ,
@@ -37992,6 +38188,11 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
                 desc.dequant_f16_if_unsupplied_src1_bytes_per_token = src1_bytes;
                 desc.pp_scratch_type_enabled =
                     onednn_pp_unified_scratch_enabled(item.type) && ggml_sycl_onednn_pp_type_admitted(item.type);
+                // llama.cpp-wr5u: the chunked f16 route reads a Q4_0 matrix stored SOA a range of rows at a time, so
+                // its copy leaves the plan where it does not fit the oneDNN PP pair. Only a weight certain to be
+                // stored SOA is marked: any other keeps its copy counted.
+                desc.dequant_f16_chunkable = item.type == GGML_TYPE_Q4_0 && is_matrix &&
+                                             ggml_sycl_q4_0_certain_soa(item.name.c_str(), item.ne[0]);
             }
         }
         // The f16 activation row the oneDNN PP scratch is asked for when it supplies this weight's op (both callers of
@@ -39096,10 +39297,12 @@ static size_t host_ledger_plan_chunk(const unified_cache * cache) {
 // within the rooms they leave, so the line and the check below count it. The budget is an input, never read here: a
 // load passes the value its transaction stored, and a caller planning against another budget passes that one. One INFO
 // line names them. A plan whose host bytes exceed the budget logs one would-refuse WARN carrying each term and is kept
-// whole: phase (a) of th32 T2 refuses nothing here. The stage refuses one such plan, a plan charged the loader term
-// whose commit total exceeds the budget (placement_plan_loader_pool_refusal), and the WARN says so. The cache supplies
-// the live oneDNN scratch and the chunk size, which the terms keep so a re-plan re-records from the same inputs; a plan
-// made before any cache exists counts the default chunk (host_ledger_plan_cache, host_ledger_plan_chunk).
+// whole: phase (a) of th32 T2 refuses nothing here. The stage refuses two such plans, and the WARN names the rule that
+// refuses: one that other live models leave neither side room for (placement_plan_other_models_refusal), which it asks
+// first, and one charged the loader term whose commit total exceeds the budget (placement_plan_loader_pool_refusal).
+// The cache supplies the live oneDNN scratch and the chunk size, which the terms keep so a re-plan re-records from the
+// same inputs; a plan made before any cache exists counts the default chunk (host_ledger_plan_cache,
+// host_ledger_plan_chunk).
 static void record_host_ledger_plan(placement_plan &          plan,
                                     const placement_kv_info & kv_info,
                                     size_t                    host_budget,
@@ -39124,17 +39327,31 @@ static void record_host_ledger_plan(placement_plan &          plan,
         const std::string reason =
             host_headroom_refusal_reason(kv_info.host_headroom_exhausted, kv_info.host_mem_available_pre,
                                          kv_info.host_mem_total, kv_info.host_headroom);
+        // the ledger only warns, but the stage refuses the plans these two rules name, in this order
+        const char * outcome = !placement_plan_other_models_refusal(plan).empty() ?
+                                   "the stage refuses the load: other-models-leave-no-room" :
+                               !placement_plan_loader_pool_refusal(plan).empty() ?
+                                   "the stage refuses the load: loader-pool-over-budget" :
+                                   "the plan is kept: the ledger is WARN-only";
         GGML_LOG_WARN(
             "[HOST-LEDGER] device=%d would refuse: host-budget-exceeded host_budget=%zu "
             "host_planned_bytes=%zu weight=%zu kv=%zu staging=%zu scratch=%zu runtime=%zu loader_zone=%zu "
             "loader_grown=%zu rounding=%zu (%s)%s\n",
             plan.device_id, plan.host_budget, plan.host_planned_bytes, t.weight, t.kv, t.staging, t.scratch, t.runtime,
-            t.loader_zone, t.loader_grown, t.rounding,
-            // the ledger only warns, but the stage refuses a plan whose loader pool does not fit the budget
-            placement_plan_loader_pool_refusal(plan).empty() ? "the plan is kept: the ledger is WARN-only" :
-                                                               "the stage refuses the load: loader-pool-over-budget",
-            reason.c_str());
+            t.loader_zone, t.loader_grown, t.rounding, outcome, reason.c_str());
     }
+}
+
+// What a plan made beside other live models adds to its zone and budget lines (llama.cpp-3f0i); empty, so the lines
+// are unchanged, when no other model holds anything in the shared zone.
+static std::string placement_plan_held_text(const placement_plan & plan) {
+    if (plan.other_models_held_bytes == 0) {
+        return {};
+    }
+    char text[96];
+    std::snprintf(text, sizeof(text), ", held by other models=%.1f MB",
+                  plan.other_models_held_bytes / (1024.0 * 1024.0));
+    return text;
 }
 
 // The resident working set (design 5efe §4.5, §7 C5), once per plan beside its Totals line: the plan line, and the
@@ -39920,8 +40137,8 @@ static void populate_host_zone_sizing(placement_plan &                          
     // Unconditional (not gated behind GGML_SYCL_DNNL, unlike the oneDNN
     // sibling above): the batched-mul_mat path this sizes is the native
     // SYCL/oneMath route, not a oneDNN one. This is a best-effort, plan-time
-    // defense only -- at model load the envelope's flash_attn_type is always
-    // AUTO (llama-model.cpp hardcodes it) and planner_n_ctx here is the
+    // defense only -- at model load the envelope's flash_attn_type is AUTO unless
+    // the caller turned flash attention off, and planner_n_ctx here is the
     // load-time conservative default, not the context a later
     // llama_new_context_with_model() will actually request (llama.cpp-fkpg).
     // The authoritative check, using the REAL runtime n_ctx/n_ubatch and the
@@ -39930,7 +40147,8 @@ static void populate_host_zone_sizing(placement_plan &                          
     // resize this zone after the fact (the arena is a single fixed
     // allocation) but can refuse the update with the size arithmetic instead
     // of letting prompt processing abort later. The planning shape on purpose:
-    // the load cannot know whether the context runs flash attention.
+    // the load knows an explicit off (unified_cache_get_planned_flash_attn_off),
+    // which sizes the SCRATCH default, but not how AUTO resolves.
     if (plan.device_id >= 0) {
         unified_cache_set_planned_nonfa_attn_scratch_shape(plan.device_id, plan.planner_n_head_all_max,
                                                            plan.planner_n_ubatch, plan.planner_n_ctx);
@@ -40273,12 +40491,14 @@ static void placement_plan_size_host_side(placement_plan &                      
     placement_mark_device_entries_file_mapped(plan);
     populate_host_zone_sizing(plan, tensor_inventory, n_experts, kv_info, envelope);
     record_host_ledger_plan(plan, kv_info, host_budget, coverage_pin);
+    const size_t kv_host     = plan.kv_context_host_bytes;
+    const bool   over_budget = host_ledger_sat_add(plan.host_planned_bytes, kv_host) > plan.host_budget;
+    // read before the pin is withdrawn below: a planner that moved tables for a draft model gives the room up for it
+    plan.host_side_short     = over_budget || !plan.lazy_refusal.empty();
     if (!host_experts_pinned) {
         placement_plan_warn_context_host_kv_shortfall(plan, kv_info);
         return;
     }
-    const size_t kv_host     = plan.kv_context_host_bytes;
-    const bool   over_budget = host_ledger_sat_add(plan.host_planned_bytes, kv_host) > plan.host_budget;
     if (!over_budget && plan.lazy_refusal.empty()) {
         GGML_LOG_INFO(
             "[PLACEMENT] routed host experts pinned for the window ring: %.1f MB, host plan %.1f MB plus %.1f MB of "
@@ -40468,6 +40688,111 @@ static size_t add_dense_woq_alternates(placement_plan & plan, size_t remaining, 
             remaining / (1024.0 * 1024.0));
     }
     return charged_bytes;
+}
+
+// llama.cpp-wr5u: a host that cannot take the tables moved for a draft keeps them on the card, and the draft does
+// without the room: whether `plan`, whose host side is sized, is to be planned again with none. This is for what the
+// rule below cannot see when it moves a table: the pinned pool's whole chunks and the lazy tables' room.
+static bool placement_plan_draft_room_refused_by_host(const placement_plan & plan) {
+    if (!plan.draft_moved_tables || !plan.host_side_short) {
+        return false;
+    }
+    for (const auto & [device_id, kept] : plan.draft_kept_bytes) {
+        log_draft_room_once(device_id,
+                            "[PLACEMENT] device " + std::to_string(device_id) +
+                                ": no room kept for the draft model after all: with tables on the host for it the plan "
+                                "does not fit the host, so it is planned again with every table where it was");
+    }
+    return true;
+}
+
+// llama.cpp-wr5u: the one rule for the room a draft model gets. The target's plan stays the plan it makes without a
+// draft, except that weights only gathered from (get_rows_only) move to the host until the shared zone has the announced
+// room free on `device_id`: the smallest one that covers what is short, else the largest, and again, and none that would
+// take host_bytes past `host_budget`. Nothing else moves: a draft that costs the target a layer, a layer's KV or an
+// expert is worse than none, so what the tables cannot free the draft does without. A table on the host costs a few rows
+// copied a token. `remaining` comes in as what every weight and KV slot of the plan left on the device, and goes out
+// without the draft's room, so nothing planned after uses it. The room is kept beside the KV's allocation slack: the
+// planner charges a KV layer its bytes, while the context's fit asks kv_alloc_slack_per_layer more for each layer on
+// the device (plan_runtime_kv_residency), and a room taken from that slack would cost the target a layer's KV.
+// `per_device_vram` is the device's total in a multi-device plan.
+static void placement_plan_keep_draft_room(placement_plan & plan,
+                                           int              device_id,
+                                           size_t           host_budget,
+                                           size_t &         remaining,
+                                           size_t *         per_device_vram = nullptr) {
+    const size_t wanted = plan.no_draft_room ? 0 : unified_cache_draft_model_bytes(device_id);
+    if (wanted == 0) {
+        return;
+    }
+    size_t n_kv_slots = 0;  // this device's KV layers, each of which the context's fit gives its slack
+    for (const auto & [slot, owner] : plan.kv_device) {
+        n_kv_slots += owner == device_id && slot >= 0 && plan.kv_size_for_layer(static_cast<uint32_t>(slot)) > 0;
+    }
+    const size_t slack = n_kv_slots * kv_alloc_slack_per_layer;
+    const size_t need  = wanted + slack;
+
+    const double mb = 1024.0 * 1024.0;
+    std::string  moved;
+    char         text[256];
+    bool         host_full = false;  // a table was passed over for the host budget
+    while (remaining < need) {
+        const size_t shortfall = need - remaining;
+        size_t       pick      = SIZE_MAX;
+        size_t       charge    = 0;
+        for (size_t i = 0; i < plan.entries.size(); ++i) {
+            const placement_entry & seen = std::as_const(plan.entries)[i];
+            if (!seen.get_rows_only || !seen.on_device || seen.target_device != device_id) {
+                continue;
+            }
+            // A table that would take host_bytes past the budget stays: beside another live model such a plan is
+            // refused, and a locked mapping counts in host_bytes and in no pinned zone, so no later figure shows it.
+            const size_t host_before = plan.host_bytes;
+            plan.charge_host_weight(seen.host_backing, seen.dst_size);
+            const size_t host_after = plan.host_bytes;
+            plan.uncharge_host_weight(seen.host_backing, seen.dst_size);
+            if (host_after > host_before && host_after > host_budget) {
+                host_full = true;
+                continue;
+            }
+            const size_t bytes =
+                seen.vram_charge_size != 0 ? seen.vram_charge_size : placement_vram_charge_bytes(seen.dst_size);
+            // one that covers beats any that does not; among those that cover the smallest, else the largest
+            if (pick == SIZE_MAX || (charge < shortfall ? bytes > charge : bytes >= shortfall && bytes < charge)) {
+                pick   = i;
+                charge = bytes;
+            }
+        }
+        if (pick == SIZE_MAX) {
+            break;
+        }
+        placement_entry & entry = plan.entries[pick];
+        entry.on_device     = false;
+        entry.target_device = -1;
+        plan.charge_host_weight(entry.host_backing, entry.dst_size);
+        plan.weight_vram_bytes -= charge;
+        plan.vram_bytes -= charge;
+        if (per_device_vram != nullptr) {
+            *per_device_vram -= charge;
+        }
+        remaining += charge;
+        std::snprintf(text, sizeof(text), "%s%s (%.1f MB)", moved.empty() ? "" : ", ", entry.name.c_str(),
+                      entry.dst_size / mb);
+        moved += text;
+        plan.draft_moved_tables = true;
+    }
+    const size_t kept = std::min(wanted, remaining > slack ? remaining - slack : 0);
+    remaining -= kept;
+    plan.draft_kept_bytes[device_id] = kept;
+    std::snprintf(text, sizeof(text),
+                  "[PLACEMENT] device %d: kept %.1f MB of the shared zone free for the draft model, which needs %.1f "
+                  "MB; moved to the host for it: ",
+                  device_id, kept / mb, wanted / mb);
+    std::string line = text + (moved.empty() ? std::string("nothing") : moved);
+    if (host_full && kept < wanted) {
+        line += "; the host budget cannot take more";
+    }
+    log_draft_room_once(device_id, line);
 }
 
 placement_plan compute_placement_plan(const std::vector<std::pair<std::string, size_t>> & tensor_inventory,
@@ -41231,8 +41556,10 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
             envelope->n_ctx, envelope->n_ubatch, envelope->n_seq_max,
             placement_envelope_fa_name(envelope->flash_attn_type));
     }
-    placement_plan plan;
+    const planner_published_terms terms_before_plan = planner_published_terms::snapshot(device_id);
+    placement_plan                plan;
     placement_plan_copy_host_backing_fact(plan, kv_info, device_id);
+    plan.no_draft_room                       = kv_info.no_draft_room;
     bool host_experts_pinned                 = false;
     plan.vram_budget                         = vram_budget;
     plan.device_id                           = device_id;
@@ -41443,7 +41770,9 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
             // device headroom. Planned weights must fit the actual allocator
             // zone, not an idealized budget, or S1 can mark experts device-
             // planned that zone_alloc(WEIGHT) can never materialize.
-            remaining       = unified_cache_kv_weight_capacity(device_id, vram_budget, /*multi_device=*/false);
+            remaining       = unified_cache_kv_weight_capacity(device_id, vram_budget, /*multi_device=*/false,
+                                                               &plan.other_models_held_bytes);
+            plan.other_models_room_bytes = plan.other_models_held_bytes != 0 ? remaining : 0;
 
             // The RUNTIME charge holds the dense buffers themselves. A compute request they displace
             // needs different room: first the shared zone, then outside the arena. Leave the part the
@@ -41472,9 +41801,10 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
             }
             GGML_LOG_INFO(
                 "[PLACEMENT] Zone reservation: scratch=%.1f MB + oneDNN=%.1f MB + "
-                "runtime=%.1f MB (arena=%.1f MB, weight zone=%.1f MB)\n",
+                "runtime=%.1f MB (arena=%.1f MB, weight zone=%.1f MB%s)\n",
                 scratch_reserve / (1024.0 * 1024.0), onednn_reserve / (1024.0 * 1024.0),
-                runtime_reserve / (1024.0 * 1024.0), arena_total / (1024.0 * 1024.0), remaining / (1024.0 * 1024.0));
+                runtime_reserve / (1024.0 * 1024.0), arena_total / (1024.0 * 1024.0), remaining / (1024.0 * 1024.0),
+                placement_plan_held_text(plan).c_str());
         }
     }
     log_moe_device_policy("MOE-POLICY", device_id, vram_budget, remaining, arena_total, scratch_reserve,
@@ -41658,9 +41988,10 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         }
     }
 
-    // llama.cpp-c6g7: a gather-only table (get_rows_only: token_embd, one GET_ROWS per ubatch, one row per token)
-    // costs a few KB copied per token on the host, where a decoder layer there costs its whole compute. It takes the
-    // device only if it fits what the dense layers, their KV and the context's room left.
+    // llama.cpp-c6g7, llama.cpp-76pj: a gather-only table (get_rows_only: an input layer's table, read by GET_ROWS a
+    // row a token, or one of a DFlash-2 selector's two candidate tables, a few rows a drafted token) costs a few rows
+    // copied on the host, where a decoder layer there costs its whole compute. It takes the device only if it fits
+    // what the dense layers, their KV and the context's room left; the selector tables are meant to be among them.
     for (size_t idx : gather_only_indices) {
         place_standalone(idx);
         const placement_entry & entry = plan.entries[idx];
@@ -41858,6 +42189,9 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
     log_kv_context_room(room, kv_info, device_id);
     log_explicit_ubatch_decision(plan.explicit_ubatch, device_id);
 
+    // llama.cpp-wr5u: the draft model's room, out of what every weight and KV slot left.
+    placement_plan_keep_draft_room(plan, device_id, host_budget, remaining);
+
     // llama.cpp-21jd: dense WOQ extra copies for this single-device plan
     // (compute_multi_device_plan makes the same per-device call).
     //
@@ -41877,12 +42211,22 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         reject_moe_mmid_workspaces(plan);
     }
     // The context's host-tier KV, which the host side holds beside the pinned plan (llama.cpp-fqis). `remaining` is the
-    // VRAM the plan leaves free with the dense WOQ copies in it, since add_dense_woq_alternates takes it by value; the
-    // MMID device pool was charged to vram_bytes after it, so it comes off here.
+    // VRAM the plan leaves free with the dense WOQ copies in it, since add_dense_woq_alternates takes it by value. The
+    // room kept for a draft model is free to the context's KV too (llama.cpp-wr5u). The MMID device pool was charged to
+    // vram_bytes after it, so it comes off here.
     plan.kv_context_host_bytes = placement_plan_kv_context_host_bytes(
-        plan, kv_info, device_id, host_ledger_sat_sub(remaining, plan.moe_mmid_device_pool_bytes));
+        plan, kv_info, device_id,
+        host_ledger_sat_sub(host_ledger_sat_add(remaining, plan.draft_kept_for(device_id)),
+                            plan.moe_mmid_device_pool_bytes));
     placement_plan_size_host_side(plan, tensor_inventory, n_experts, kv_info, envelope, host_budget, coverage_pin,
                                   host_experts_pinned);
+    if (placement_plan_draft_room_refused_by_host(plan)) {
+        terms_before_plan.restore(device_id);
+        placement_kv_info without_room = kv_info;
+        without_room.no_draft_room     = true;
+        return compute_placement_plan(tensor_inventory, vram_budget, device_id, without_room, envelope, n_experts,
+                                      host_budget, coverage_pin);
+    }
     publish_moe_mmid_device_pool_term(plan);
 
     // Build the name->index lookup for O(1) queries
@@ -42009,9 +42353,9 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         plan.host_cpu_owned_bytes / (1024.0 * 1024.0), plan.host_mapped_bytes / (1024.0 * 1024.0),
         plan.host_mapped_source_bytes / (1024.0 * 1024.0));
     placement_plan_log_working_set("[PLACEMENT]", plan, kv_info);
-    GGML_LOG_INFO("[PLACEMENT] Total: %.1f MB device + %.1f MB host (budget=%.1f MB)\n",
+    GGML_LOG_INFO("[PLACEMENT] Total: %.1f MB device + %.1f MB host (budget=%.1f MB%s)\n",
                   plan.vram_bytes / (1024.0 * 1024.0), plan.host_bytes / (1024.0 * 1024.0),
-                  vram_budget / (1024.0 * 1024.0));
+                  vram_budget / (1024.0 * 1024.0), placement_plan_held_text(plan).c_str());
 
     return plan;
 }
@@ -42850,8 +43194,13 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
 
     const size_t n_devs = device_budgets.size();
 
+    std::vector<planner_published_terms> terms_before_plan;
+    for (const device_budget & budget : device_budgets) {
+        terms_before_plan.push_back(planner_published_terms::snapshot(budget.device_id));
+    }
     placement_plan plan;
     placement_plan_copy_host_backing_fact(plan, kv_info, /*plan_device=*/-1);
+    plan.no_draft_room            = kv_info.no_draft_room;
     plan.device_id                = -1;  // Multi-device
     plan.multi_device             = true;
     plan.decode_room.refusal =
@@ -42922,6 +43271,7 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
     plan.devices.resize(n_devs);
     plan.per_device_vram.resize(n_devs, 0);
     plan.per_device_vram_budgets.resize(n_devs, 0);
+    plan.per_device_other_models_held.assign(n_devs, 0);
     std::vector<size_t> remaining(n_devs);
     for (size_t d = 0; d < n_devs; d++) {
         plan.devices[d]                  = device_budgets[d].device_id;
@@ -42945,8 +43295,12 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
             // materialization. The WEIGHT zone is the shared KV+weight
             // allocator; packing against the larger VRAM budget can create
             // planned entries that cannot be staged.
+            size_t held     = 0;
             remaining[d] = unified_cache_kv_weight_capacity(device_budgets[d].device_id, device_budgets[d].vram_budget,
-                                                            /*multi_device=*/true);
+                                                            /*multi_device=*/true, &held);
+            plan.per_device_other_models_held[d] = held;
+            plan.other_models_held_bytes += held;
+            plan.other_models_room_bytes += held != 0 ? remaining[d] : 0;
         }
 
         log_moe_device_policy("MOE-POLICY-MULTI", device_budgets[d].device_id, device_budgets[d].vram_budget,
@@ -43947,6 +44301,12 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
         }
     }
 
+    // llama.cpp-wr5u: each device's room for the draft model, out of what every weight and KV slot left.
+    for (size_t d = 0; d < n_devs; d++) {
+        placement_plan_keep_draft_room(plan, device_budgets[d].device_id, host_budget, remaining[d],
+                                       &plan.per_device_vram[d]);
+    }
+
     plan.per_device_non_kv_mmid_vram = plan.per_device_vram;
     for (uint32_t layer = 0; layer < plan.kv_layer_count(); ++layer) {
         const int owner = plan.get_kv_device(static_cast<int>(layer));
@@ -43970,6 +44330,15 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
     // The multi-device builder sizes no window ring, so its routed experts are never pinned for one.
     placement_plan_size_host_side(plan, tensor_inventory, n_experts, kv_info, envelope, host_budget, coverage_pin,
                                   /*host_experts_pinned=*/false);
+    if (placement_plan_draft_room_refused_by_host(plan)) {
+        for (size_t d = 0; d < n_devs; ++d) {
+            terms_before_plan[d].restore(device_budgets[d].device_id);
+        }
+        placement_kv_info without_room = kv_info;
+        without_room.no_draft_room     = true;
+        return compute_multi_device_plan(device_budgets, tensor_inventory, n_layers, mode, without_room, envelope,
+                                         n_experts, host_budget, coverage_pin);
+    }
     publish_moe_mmid_device_pool_term(plan);
 
     plan.build_index();
@@ -44101,9 +44470,9 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
         plan.host_cpu_owned_bytes / (1024.0 * 1024.0), plan.host_mapped_bytes / (1024.0 * 1024.0),
         plan.host_mapped_source_bytes / (1024.0 * 1024.0));
     placement_plan_log_working_set("[PLACEMENT-MULTI]", plan, kv_info);
-    GGML_LOG_INFO("[PLACEMENT-MULTI] Total: %.1f MB device + %.1f MB host (budget=%.1f MB)\n",
+    GGML_LOG_INFO("[PLACEMENT-MULTI] Total: %.1f MB device + %.1f MB host (budget=%.1f MB%s)\n",
                   plan.vram_bytes / (1024.0 * 1024.0), plan.host_bytes / (1024.0 * 1024.0),
-                  plan.vram_budget / (1024.0 * 1024.0));
+                  plan.vram_budget / (1024.0 * 1024.0), placement_plan_held_text(plan).c_str());
 
     return plan;
 }

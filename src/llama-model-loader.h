@@ -86,6 +86,9 @@ struct llama_model_loader {
     int n_tensors = 0;
     int n_created = 0;
 
+    // the created tensors whose kind is read with ggml_get_rows() (llm_tensor_info_for), for the model to keep
+    std::vector<struct ggml_tensor *> gather_tables;
+
     uint64_t n_elements = 0;
     size_t   n_bytes    = 0;
 

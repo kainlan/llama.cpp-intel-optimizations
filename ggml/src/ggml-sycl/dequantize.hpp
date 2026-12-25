@@ -716,10 +716,12 @@ static void dequantize_block_q4_0(const void * __restrict__ vx, dst_t * __restri
     }
 }
 
-template<typename dst_t>
-static void dequantize_block_q4_0_reorder(const void * __restrict__ vx, dst_t * __restrict__ yy, int64_t nb32,
-                                  const sycl::nd_item<3> &item_ct1) {
-
+template <typename dst_t>
+static void dequantize_block_q4_0_reorder(const void * __restrict__ vx,
+                                          const void * __restrict__ vd,
+                                          dst_t * __restrict__ yy,
+                                          int64_t                  nb32,
+                                          const sycl::nd_item<3> & item_ct1) {
     const int64_t i = item_ct1.get_group(2);
     auto k=nb32;
     // assume 32 threads
@@ -733,7 +735,7 @@ static void dequantize_block_q4_0_reorder(const void * __restrict__ vx, dst_t * 
     dst_t * y_ptr = yy + lane_ib * QK4_0;
 
     auto qs = (const uint8_t*)vx + lane_ib * QK4_0 / 2;
-    auto s_ptr = (const sycl::half*)((const uint8_t*)vx + k / 2) + lane_ib;
+    auto s_ptr = (const sycl::half *) vd + lane_ib;
 
     const float d = float(*s_ptr);
 
@@ -743,7 +745,6 @@ static void dequantize_block_q4_0_reorder(const void * __restrict__ vx, dst_t * 
         y_ptr[l + 0] = d * ((vq & 0xF) - 8);
         y_ptr[l + 16] = d * ((vq >> 4) - 8);
     }
-
 }
 
 // COALESCED layout dequant: word-major interleaved within tiles of WARP_SIZE blocks.

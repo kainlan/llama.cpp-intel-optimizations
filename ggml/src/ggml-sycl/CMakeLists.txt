@@ -1146,7 +1146,7 @@ if (BUILD_TESTING)
     # site still submits the raw row count -- and it passes on every tree
     # written after the fix, so it needs a poisoned control. It is also the only
     # thing that can see the PAIRING: test-mmvq-launch-geometry proves the
-    # padding arithmetic, not that all eleven sites use it, and not that the
+    # padding arithmetic, not that every site uses it, and not that the
     # kernels they submit still reject the rows that padding invents.
     add_test(NAME sycl-mmvq-launch-geometry-contract
         COMMAND ${Python3_EXECUTABLE}
@@ -4357,7 +4357,7 @@ set_tests_properties(sycl-runtime-alloc-arena-teardown-refusal-classes PROPERTIE
 # the released arena again and runs the release a failed load deferred; and a device's published terms go back to a
 # default load_published_terms, their start values. Its own process, because its first arm reads a process where
 # nothing has been published. It allocates arenas on the device, one at a time: 64 MiB ones, and for the two arms whose
-# start reserves the arena again a 2 GiB early arena, which holds the 1296 MiB of the start's default zones with room.
+# start reserves the arena again a 2 GiB early arena, which holds the 912 MiB of the start's default zones with room.
 # So it carries `cache` and runs alone with that family, not in the sweep.
 add_test(NAME sycl-runtime-alloc-last-release-empties-the-arena
     COMMAND test-sycl-runtime-alloc --case last_release_empties_the_arena
@@ -5169,6 +5169,15 @@ set_tests_properties(test-sycl-two-model-placement PROPERTIES
     LABELS "sycl;tensor-placement;cross-model;host;tdd"
     ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0,1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
     TIMEOUT 120
+)
+# The same binary's --arena cases: the room a second load plans in (llama.cpp-3f0i), on a real unified_cache on the
+# OpenCL CPU device.
+add_test(NAME test-sycl-two-model-placement-arena COMMAND test-sycl-two-model-placement --arena)
+set_tests_properties(test-sycl-two-model-placement-arena PROPERTIES
+    LABELS "sycl;tensor-placement;cross-model;hostonly;tdd"
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 120
+    SKIP_RETURN_CODE 77
 )
 endif()
 

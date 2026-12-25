@@ -1563,6 +1563,13 @@ if (Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-ring-drop-source.py --self-test)
     set_tests_properties(test-sycl-moe-ring-drop-source PROPERTIES
         LABELS "sycl;moe;source;source-contract;hostonly;python" TIMEOUT 120)
+    # A target's plan leaves room for the draft model the process was started with (llama.cpp-wr5u): the announcement
+    # common/ makes, the one rule in the planner, and every later figure that leaves the kept room out. Run WITH
+    # --self-test so each mutant is caught by the pin it names. Text only: no device, no model.
+    add_test(NAME test-sycl-draft-room-source
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-draft-room-source.py --self-test)
+    set_tests_properties(test-sycl-draft-room-source PROPERTIES
+        LABELS "sycl;tensor-placement;source;source-contract;hostonly;python" TIMEOUT 120)
     # The swap policy header is plain host code: standard includes only, and no mutable state outside the struct the
     # caller owns. Run WITH --self-test so each pin is shown to catch its mutant.
     add_test(NAME test-sycl-moe-swap-policy-source
@@ -4643,6 +4650,26 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
         )
     endforeach()
 
+    # llama.cpp-wr5u: a Q4_0 weight whose f16 copy does not fit the planned oneDNN PP pair, run in chunks of output
+    # rows through it, against ggml's own Q4_0 dequantisation. It loads no model; the planned halves are a test input.
+    add_executable(test-sycl-q4-0-chunked-f16-backend test-sycl-q4-0-chunked-f16-backend.cpp)
+    target_link_libraries(test-sycl-q4-0-chunked-f16-backend PRIVATE ggml-sycl-private-fixtures)
+    target_include_directories(test-sycl-q4-0-chunked-f16-backend PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_definitions(test-sycl-q4-0-chunked-f16-backend PRIVATE
+        GGML_SYCL_WARP_SIZE=32
+        GGML_SYCL_PRIVATE_TESTING=1)
+    target_compile_options(test-sycl-q4-0-chunked-f16-backend PRIVATE "-fsycl" "-Wno-narrowing")
+    target_link_options(test-sycl-q4-0-chunked-f16-backend PRIVATE "-fsycl")
+    add_test(NAME test-sycl-q4-0-chunked-f16-backend COMMAND $<TARGET_FILE:test-sycl-q4-0-chunked-f16-backend>)
+    set_tests_properties(test-sycl-q4-0-chunked-f16-backend PROPERTIES
+        LABELS "sycl;quant;soa;device;gpu-serial"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77
+        TIMEOUT 300
+    )
+
     # Column-split form of the Q8_0 matvec against its row form and a CPU reference, SOA and coalesced. The cases are
     # in test-sycl-mmvq-q8-0-column-split-cases.h: the decode-profile shapes with and without a fused addend, SOA row
     # slices, and row counts that leave padded rows in the last work-group of each layout. It runs the production
@@ -4874,6 +4901,24 @@ llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK 
 llama_build_and_test(test-model-load-cancel.cpp LABEL "model behavior")
 llama_build_and_test(test-autorelease.cpp       LABEL "model behavior")
 llama_build_and_test(test-backend-sampler.cpp   LABEL "model behavior backend")
+# A draft that reads its target has no context before the target is loaded, so the draft announcement measures its
+# memory without one (llama.cpp-wr5u). The test writes its own 16-wide DFlash GGUFs: no model file, no GPU.
+llama_build_and_test(test-llama-draft-memory.cpp LABEL "model host tensor-placement")
+if (GGML_SYCL)
+    set_tests_properties(test-llama-draft-memory PROPERTIES
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}")
+
+    # The same rule on the buffer types a real SYCL device binds. A no_alloc load names them and allocates no weight, but
+    # it opens a card, so it carries `model`, which the ctest sweep excludes, and is run by hand, pinned to the B70. It
+    # exits 77 with no SYCL device.
+    llama_test(test-llama-draft-memory NAME test-llama-draft-memory-sycl LABEL model ARGS --sycl)
+    set_tests_properties(test-llama-draft-memory-sycl PROPERTIES
+        LABELS "model;sycl;tensor-placement;gpu-serial"
+        RUN_SERIAL TRUE
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}")
+endif()
 
 if (APPLE)
     llama_build(test-rset-release.cpp)
@@ -5875,6 +5920,17 @@ if (Python3_Interpreter_FOUND)
     llama_test_pytest(${Python3_EXECUTABLE}
         NAME test-sycl-moe-mmvq-scratch-zone-source
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-mmvq-scratch-zone-source.py
+        LABEL "sycl;python;source-assert;mutation"
+        TIMEOUT 120)
+endif()
+
+# Source gate for the arena zones' use lines (SCRATCH, RUNTIME, ONEDNN) and for the graph start holding the SCRATCH zone
+# to the figure the zone plan stored, not to a constant. The pure rules are test-zone-sizing Cases 45 and 57. Host-only,
+# reads the sources as text.
+if (Python3_Interpreter_FOUND)
+    llama_test_pytest(${Python3_EXECUTABLE}
+        NAME test-sycl-scratch-zone-use-source
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-scratch-zone-use-source.py
         LABEL "sycl;python;source-assert;mutation"
         TIMEOUT 120)
 endif()

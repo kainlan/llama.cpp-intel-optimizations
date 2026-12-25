@@ -42,10 +42,11 @@ args = parser.parse_args()
 # The launch sites this gate governs, identified exactly as the ticket did.
 SITE_ANCHOR = "constexpr size_t num_subgroups = 16;"
 
-# The ticket's own inventory. Pinned as a number so a NEW site added later --
-# the way all eleven of these accumulated -- fails the gate instead of quietly
+# The ticket's own inventory of eleven, plus the multi-row Q4_0 launchers of
+# llama.cpp-typc (SOA and coalesced). Pinned as a number so a NEW site added
+# later -- the way all of these accumulated -- fails the gate instead of quietly
 # inheriting the defect.
-EXPECTED_SITES = 11
+EXPECTED_SITES = 13
 
 
 def strip_comments(source):
@@ -236,7 +237,7 @@ def evaluate(mmvq, header):
 # written after this fix -- which is every tree from here on.
 MUTANTS = {
     # Half one: the pre-99ke geometry, restored at a single site. One unpadded
-    # site out of eleven is exactly how this would regress. The anchor is the one
+    # site among all of them is exactly how this would regress. The anchor is the one
     # line that carries the padded range, not the statements around it: the Q4_0
     # reorder site grew a profiler wrapper (llama.cpp-0av5) between the range and
     # its submit, and a mutant spelled as a multi-statement block broke with it.
@@ -244,8 +245,8 @@ MUTANTS = {
         "mmvq",
         "global_size(1, GGML_SYCL_MMV_Y, padded_num_y * WARP_SIZE)",
         "global_size(1, GGML_SYCL_MMV_Y, block_num_y * WARP_SIZE)"),
-    # Half two: the guard removed from the kernel eight of the eleven sites
-    # share. Padding without it writes past the end of a row slice.
+    # Half two: the guard removed from the row kernel most of the sites share.
+    # Padding without it writes past the end of a row slice.
     "every kernel reached from a padded site rejects rows past nrows": (
         "mmvq",
         " const int row = workgroup_id * sg_range + sg_id;\n\n"
