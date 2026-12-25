@@ -602,7 +602,7 @@ owns the one authority, and both caches point to it.
 | W3 | `state_read_data` | host; the bytes land later, in the reader's destructor, before the call returns | accessor, and it marks the cells it restores |
 | W4 | `state_clear` | host | accessor, marks |
 | W5 | stream copy in `update` | not reachable: the room asks for one stream | accessor all the same |
-| W6 | K-shift in `update` | host, a CPU graph | accessor at the start of `update`, marks every used cell |
+| W6 | K-shift in `update` | host, a CPU graph | accessor at the start of `update`, marks every cell of the room |
 | R1 | `get_k`, `get_v`, masked attention | side of the step's form | `apply()` |
 | R2 | the same, row lists | host form only: no SYCL kernel takes a list (`fattn.cpp:2728-2732`) | `apply()`; device form turns lists off (8.4) |
 | R3 | `state_write_data` | host; the bytes are read in the writer's destructor | accessor. No decode runs in between |
@@ -624,32 +624,43 @@ the room size. The stay rule of 8.6 allows it. Otherwise the step runs in host f
 
 **Move in** (host to room):
 
-1. Take the claim of all ten slots. If one is missing or busy, give the others back and stay in host form.
+1. Take no claim. The slots of all ten layers were taken when the room's buffers were allocated, and stay taken
+   until those buffers are freed. A context without all ten slots has no room.
 2. Queue the copies of the host marks below the room size on the context's compute queue, one for each run of cells,
    tenant and layer. The host rows are complete: the CPU backend has finished its splits when the last host step
    returns. No host writer can change them, because every one goes through the accessor.
 3. Clear those marks and set the authority to the room.
-4. Build and queue the decode step on the same in-order queue. The queue is the event that orders it after the copies,
-   so the submit thread waits for nothing.
+4. Build and queue the decode step on the same in-order queue. The queue orders it after the copies, so the copies
+   need no wait.
 
 **Move back** (room to host):
 
-1. Wait once for the queue. This is the only wait of the design, and a prompt, a state save or a K-shift needs a quiet
-   queue anyway.
-2. Copy the room marks to the host tensors and wait for these copies.
-3. Clear the marks, set the authority to the host and release the claims with the last event.
+1. Queue the copies of the room marks to the host tensors on the same queue, after the steps.
+2. Wait once for the queue, because the caller is about to read or change the host bytes.
+3. Clear the marks and set the authority to the host. The slots stay taken.
+
+**Where the submit thread waits.** A decode step of a running stay copies nothing and waits for nothing. These wait:
+
+- The first step of a stay. `llama_context::reserve_kv_room` synchronizes the scheduler and reserves the device graph at
+  the full room size, and the reserve synchronizes again. A reserve may replace the compute buffer, so the scheduler
+  must be quiet. This happens at the start of a stay, not in steady decode. The stay rule (8.6) limits how often a short
+  stay repeats it. It also runs again after another graph reserve on the context, and at each step after a reserve that
+  failed. Its time has not been measured.
+- A move back, once, for the copies and the steps queued before them.
+- The release of the room, and the test hook `GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY`.
 
 | Failure | Result |
 |---|---|
-| before either copy (claim refused, staging refused) | nothing changed; host form, or the caller gets an error on the way back |
+| before a copy is queued (the copy is refused) | nothing changed; host form, or the caller gets an error on the way back |
 | during the move in | the host still has the authority, and its marks stay. The room holds a partial copy nobody reads |
 | during the move back | the room still has the authority and all its marks. Some host cells already hold the new bytes, which nobody reads. The caller gets an error, and the move can be repeated |
 | after the copy, before the publication | the same as during: authority and marks change together, last, in host memory |
 | a decode step fails | its cells were marked before it ran, so they come back |
 | the device is lost | all cells of the stay are lost, 25,600 B each, and the context with them (8.1) |
 
-Today a SYCL error inside a copy ends the process, so the two middle rows cover refusals that return. The rule holds for
-both. The prompt's cells keep a host copy, but it cannot be used without the recurrent state.
+A copy returns false when it is refused, when it throws, or when the queue has recorded a failure for this room. The
+wait after it reports a recorded failure the same way. A `ggml_sycl_fallback_error` is thrown on. No test injects a
+failure into the device copies. The prompt's cells keep a host copy, but it cannot be used without the recurrent state.
 
 ### 8.4 The graph
 
@@ -684,8 +695,9 @@ off for good at the first split-copy name, but keyed slots are exempt (`ggml-syc
 arms recorded no expert op and so used keyed slots, about 40 and 1 a step (inferred from the code and their counters).
 The slot cache has a permanent off switch of its own, 512 warm-ups with no replay between them
 (`graph-segment-cache.hpp:117-147`). The stay rule keeps form changes far below that. Before the room is released, the
-recordings are dropped with `ggml_backend_sycl_graph_invalidate` (`ggml-sycl.cpp:128859`), which waits for the queue
-and has no production caller today.
+recordings are dropped: `llama_kv_room::drop_recordings` waits for the queue and then calls
+`ggml_backend_sycl_graph_invalidate`, through the hook that `llama_context_wire_kv_room` sets. With nothing recorded the
+call does nothing.
 
 **Re-plans.** The scheduler plans again when a node changes its backend (`ggml/src/ggml-backend.cpp:3049-3066`): once
 at a move in and once at the first host step after a move back. A state save in the middle of decode causes none,
@@ -754,16 +766,16 @@ charged.
 
 | Event | Cells | Bytes | Copies | Time at 23.8 GB/s |
 |---|---|---:|---:|---:|
-| Move in after a prompt of 1,766 tokens | the prompt | 45.2 MB | 30 | 1.9 ms |
+| First move in, or the first after a clear that drops the data or a K-shift | the whole room, 8,192 | 209.7 MB | 30 | 8.8 ms |
 | 128 decode steps | none | 0 | 0 | 0 |
 | Move back for the next prompt | 128, and cell 0 | 3.3 MB | 60 | 0.1 ms |
-| Move in after a second prompt of 500 tokens | 500 | 12.8 MB | 30 | 0.5 ms |
+| Move in after a second prompt of 500 tokens, with no clear or shift since the move back | 500 | 12.8 MB | 30 | 0.5 ms |
 | State save during decode | the cells of the stay | 25,600 B each | 60 | as above |
-| Largest move in, the whole room | 8,192 | 209.7 MB | 30 | 8.8 ms |
 
 Derived. A copy is one run of cells in one tenant (K, V or indexer row) of one layer. The fixed cost of a copy is not
 in the time; at the 16 us of a scheduler edge, 60 copies are 1 ms. The host memory is not pinned for the device, so
-the real rate may be lower.
+the real rate may be lower. A new context, `clear` with the data flag and a K-shift mark every cell of the room on the
+host side. The next move in then copies the whole room, whatever the length of the prompt.
 
 **The stay rule.** The first decode step after a prompt is slow in every arm (260 and 124 ms in the default arm, 192
 and 96 in the device arm, measured), so a move in at that step adds no slow step. Leaving and coming back in the
@@ -809,10 +821,11 @@ that never leaves host form.
 | K | one layer has no slot and the others move | `room_k_all_layers` |
 | L | the authority moves at every change of batch shape | `room_l_short_stay` |
 
-`room_turns` checks the bytes and copies of 8.6, and that decode copies nothing. `room_random` runs 400 random mixes
-of prompts, decode steps, removals, edits, state reads and failures against the host-only run. Each case failed before
-any rule was written, and each of A to L fails again when only its own rule is off (`KRT_ROOM_OFF=<1 to 12>`). The
-model proves the decision rules. It does not prove a device queue, a real graph or a lifetime.
+`room_turns` checks the bytes and copies of the moves, and that decode copies nothing. The model starts with no marks,
+so its first move in copies the prompt only. The real room starts with every cell marked. `room_random` runs 400 random
+mixes of prompts, decode steps, removals, edits, state reads and failures against the host-only run. Each case failed
+before any rule was written, and each of A to L fails again when only its own rule is off (`KRT_ROOM_OFF=<1 to 12>`).
+The model proves the decision rules. It does not prove a device queue, a real graph or a lifetime.
 
 ### 8.9 What each later package implements
 
@@ -836,11 +849,11 @@ The title of K6 ("a single layer") and rule 3 of the plan have to change with th
 **GO with conditions**, for K5 and K5b now and for K6 when their tests pass. Signed: `llama.cpp-5n7k` design review,
 2026-12-23.
 
-For: one accessor covers every reader and writer found, all 12 copies a layer go, decode copies nothing and waits for
-nothing, a failed move loses nothing, and 200 MiB cost 63 of 6,604 triplets at 6eed1f029a and 62 of 7,465 at e7a521a602
-(measured; the review had derived 36). No fixed rule is bent: the host reservation at open stays whole, prompt attention
-stays on the CPU, nothing is evicted, and the default does not change. Against: the full gain rests on one pair of runs,
-the comparison with the row-list default is missing, and the prompt price is missing.
+For: one accessor covers every reader and writer found, all 12 copies a layer go, a step of a running stay copies
+nothing and waits for nothing, a failed move loses nothing, and 200 MiB cost 63 of 6,604 triplets at 6eed1f029a and 62
+of 7,465 at e7a521a602 (measured; the review had derived 36). No fixed rule is bent: the host reservation at open stays
+whole, prompt attention stays on the CPU, nothing is evicted, and the default does not change. Against: the full gain
+rests on one pair of runs, the comparison with the row-list default is missing, and the prompt price is missing.
 
 The verdict replaces the mirror of section 7. K5 removed its model and its `mirror_*` cases.
 
