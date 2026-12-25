@@ -73,11 +73,11 @@ Not measured yet.
 
 | context | arm | NLL increase (nats/token) | upper 95% | mean KL | recall (arm / F16 / items) | verdict |
 |---|---|---|---|---|---|---|
-| 2K | f16-repeat | not measured | | | | |
-| 2K | q8_0 | not measured | | | | |
-| 2K | nvfp4 | not measured | | | | |
-| 2K | nvfp4-mask | not measured | | | | |
-| 32K | f16-repeat | not measured | | | | |
-| 32K | q8_0 | not measured | | | | |
+| 2K | f16-repeat | 0.0000 | 0.0000 | 0.0000 | - | PASS |
+| 2K | q8_0 | 0.0005 | 0.0041 | 0.0184 | - | PASS |
+| 2K | nvfp4 | 0.0004 | 0.0041 | 0.0291 | - | PASS |
+| 2K | nvfp4-mask | 0.0007 | 0.0038 | 0.0290 | - | PASS |
+| 32K | f16-repeat | 0.0000 | 0.0000 | 0.0000 | 64 / 64 / 65 | PASS |
+| 32K | q8_0 | 0.0009 | 0.0031 | 0.0118 | 64 / 64 / 65 | PASS |
 | 32K | nvfp4 | not measured | | | | |
 | 32K | nvfp4-mask | not measured | | | | |
