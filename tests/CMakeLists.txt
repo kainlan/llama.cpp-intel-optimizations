@@ -645,6 +645,11 @@ llama_build_and_test(test-sycl-qwen4-decode-moe-plan.cpp LABEL "sycl hostonly" L
 target_include_directories(test-sycl-qwen4-decode-moe-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src
                                                                   ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
 
+# The same for the two fused ranges of a resident Qwen4 recurrent layer (ggml-sycl/qwen4-decode-gdn.hpp).
+llama_build_and_test(test-sycl-qwen4-decode-gdn-plan.cpp LABEL "sycl hostonly" LINK ggml-base)
+target_include_directories(test-sycl-qwen4-decode-gdn-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src
+                                                                  ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
+
 # The in-place compaction the unified cache's deferred-free walks drop their ready entries with: one pass, survivors in
 # order, each drop destroyed as soon as its visit returns true. ggml-sycl/vector-compact.hpp includes only the standard
 # library, so the test links nothing: no SYCL runtime is loaded and no device is opened.
