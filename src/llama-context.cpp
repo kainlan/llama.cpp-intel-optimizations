@@ -1553,7 +1553,11 @@ llama_context::llama_context(
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
 
-    cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
+    // An encoder pass returns a row for every token, so a model with an encoder keeps n_batch. A DFlash draft is read by
+    // decoding, so its decoder holds the rows that were asked for, and its encoder pass grows the output buffer to its own
+    // rows in output_reserve(). With embeddings on every token is an output, so that context keeps n_batch too.
+    const bool full_outputs = llama_model_has_encoder(&model) && (model.arch != LLM_ARCH_DFLASH || cparams.embeddings);
+    cparams.n_outputs_max   = params.n_outputs_max == 0 || full_outputs ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
 
@@ -6657,6 +6661,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    // the graph reserve holds this many output rows
+    if (n_outputs_all > cparams.n_outputs_max) {
+        LLAMA_LOG_ERROR("%s: the batch asks for %u output rows, the context has room for n_outputs_max = %u\n",
+                __func__, n_outputs_all, cparams.n_outputs_max);
+        return -1;
+    }
+
     if (!cparams.causal_attn && n_tokens_all > cparams.n_ubatch) {
         LLAMA_LOG_ERROR("%s: non-causal attention requires n_ubatch >= n_tokens (n_ubatch = %u, n_tokens = %u)\n",
                 __func__, cparams.n_ubatch, n_tokens_all);
@@ -7238,7 +7249,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     this->n_outputs = 0;
 
-    GGML_ASSERT(n_outputs_max <= cparams.n_outputs_max);
+    // decode() refuses more rows than n_outputs_max; a DFlash encoder pass returns up to n_batch of them
+    GGML_ASSERT(n_outputs_max <= std::max(cparams.n_outputs_max, cparams.n_batch));
 
     return n_outputs_max;
 }
