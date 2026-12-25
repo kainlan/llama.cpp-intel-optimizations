@@ -566,8 +566,10 @@ SYCL work that uses the pointer.
 
 A process may switch models sequentially, keep multiple `llama_model` objects
 alive, and create multiple contexts. Those object lifetimes are distinct from
-execution support: current planner globals are process-wide rather than keyed by
-model, and per-device arena state is not keyed by context. The graph-compute
+execution support: the placement plan readers on the scheduler and dense dispatch
+paths ask the owning model's plan (§5.1), other planner globals (the tensor
+inventory, the layer count, KV tiering and the MoE executor's plan reads) are
+still process-wide, and per-device arena state is not keyed by context. The graph-compute
 eviction guard and graph-compute mutex are separate process-global state. Live
 ownership must therefore be safe across coexisting objects, but concurrent
 inference on the same SYCL device is not supported. The mutex does not
@@ -582,7 +584,8 @@ completes and shared by its contexts:
 | Global / struct | Current location | Correct scope |
 |---|---|---|
 | `g_tensor_inventory` | `ggml-sycl.cpp:12335` | Model-scoped: populated at set_tensor_data, read-only during inference |
-| `g_placement_publication` | `ggml-sycl.cpp:2189` | Model-scoped: an immutable published snapshot, not a mutable plan (see below) |
+| `g_placement_publication` | `ggml-sycl.cpp:2189` | The LAST published model's snapshot: immutable, not a mutable plan (see below) |
+| `g_lifecycle_model_plans` | `unified-cache.cpp` | One immutable snapshot per published model (see "Which plan answers") |
 | `g_placement_kv_info` | `ggml-sycl.cpp:12351` | Model-scoped: per-layer KV sizing |
 | `g_model_n_layer` | `ggml-sycl.cpp:12350` | Model-scoped |
 | `unified_cache` WEIGHT zone | `unified-cache.cpp` | Model-scoped: weight entries survive across requests. The host `WEIGHT` zone also holds cache-lifetime owners that no graph boundary checks (`HOST_COMPUTE` logits, the `EXPERT_CACHE` pinned-buffer pool, the CPU job input marker's word through `persistent_owner`), each freed per allocation through `unified_free_record` (llama.cpp-nqbe) |
@@ -599,6 +602,24 @@ Their replacement is not a renamed global. `g_placement_publication` holds a
 a builder publishes a fresh immutable snapshot with a release store and every
 reader takes an acquire load. A null pointer, not a separate boolean, is the
 "no plan yet" state — which is why the flag row has no successor.
+
+**Which plan answers (llama.cpp-7hcy).** The publication is the plan of whichever
+model was published last, so it is not the answer to a question about another
+model. A question about a weight, a model or a context goes through
+`weight_placement_plan_owner(tensor)`, `model_placement_plan_owner(model_id)` or
+`ggml_sycl_context_plan_owner(ctx)`. While at most one model has a published plan
+these return the publication (or the bound load candidate), and the question
+costs one atomic load. With several they return the owner's entry in the
+immutable `lifecycle_model_plans` view, which is rebuilt whenever a plan is
+published, replaced or erased, so an unloaded model's plan leaves with it. The
+model id comes from the weight's wrapper, or from the context's execution owner.
+A tensor with no model id (a hand-built graph) is answered by the bound load
+candidate, or by no plan. An op with no weight operand (ROPE, a view, a residual
+add) names no model, so it is declined for the host only when every published
+plan that has its layer puts that layer on the host: that can cost a copy to the
+device, and it never moves an op off the device because of another model's layer.
+The KV placement questions, the MoE executor's plan reads and a few by-name
+load-time queries still read the publication (the follow-up of llama.cpp-7hcy).
 
 **Invariant:** No context-level operation (graph compute, KV reset, slot eviction)
 may modify model-scoped globals. A load or reset must preserve weight entries
@@ -618,7 +639,7 @@ Owned per inference context; reset between requests or at context free:
 | RUNTIME compute buffers | `vram_zone_id::RUNTIME` | `arena_reserve` at graph compute boundary |
 | SCRATCH per-token buffers | `vram_zone_id::SCRATCH` | Each graph compute step (`ggml-sycl.cpp:86003`) |
 | oneDNN scratch | `vram_zone_id::ONEDNN` | Acquired/released per graph compute |
-| `g_layer_on_cpu` (process-scoped despite the per-graph reset in this row's Reset boundary column -- no model/context key; see the ownership table's `docs/design/sycl-memory-ownership-table.md` §6 row for the full risk analysis) | `ggml-sycl.cpp:15328` | Recomputed at each graph build |
+| `ggml_sycl_layer_map` (`on_cpu`, `plan_forced`, `classified`: which layers run on the CPU) | `ggml_backend_sycl_context::layer_map` (`common.hpp`) | Seeded from the context model's plan at its first graph after a load boundary; with the context |
 | MoE routing buffers | RUNTIME zone | Per-inference reset |
 | Staging / DMA buffers | HOST / RUNTIME | Per-weight-stream event |
 
@@ -1747,13 +1768,14 @@ All five are known non-conformances, not exemptions.
   - The secondary-queue setup also reaches it under its function-local
     `static std::mutex init_mutex`. That lock is unranked, taken under L2 and
     L3, and itself takes L1.
-  - The layer map takes L1 under a second unranked lock. Both
-    `ggml_backend_sycl_graph_compute_impl` and `should_dispatch_to_cpu` take the
-    file-static `g_layer_map_mutex` and, under it, call `build_layer_device_map`,
-    which takes L1. Like `init_mutex`, that lock is taken under L3 and itself
-    takes L1. It is never taken under L1. Its other acquisitions are
-    `should_dispatch_to_cpu`'s per-layer classification and
-    `ggml_sycl_reset_layer_map_state`. The reset runs from
+  - The layer map. `ggml_sycl_context_layer_map` seeds a context's map at its
+    first graph after a load boundary: it takes `g_tensor_inventory_mutex` (L1),
+    for the layer count, and releases it before it takes `g_layer_map_mutex`,
+    under which it takes nothing. `should_dispatch_to_cpu`'s per-layer
+    classification holds `g_layer_map_mutex` while it calls
+    `resolve_allocation`, so what that takes is taken under it. Both run under
+    L3. The lock is never taken under L1. Its other acquisition is
+    `ggml_sycl_reset_layer_map_state`, which runs from
     `ggml_sycl_reset_model_load_scratch_state` after that function's L1 block
     has closed.
   - The data-pointer slow path (`ggml_sycl_get_data_ptr_slow` to

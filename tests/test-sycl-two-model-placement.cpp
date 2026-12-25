@@ -1,0 +1,419 @@
+// With two models loaded, "where does this weight, layer or expert live" is answered from the plan of the model
+// that owns it (llama.cpp-7hcy).  Placement used to ask the last published plan: after a small draft model loaded,
+// the target model's layers past the draft's last one had no entry there, read as "on the host", and supports_op
+// moved them off the GPU.
+//
+// The plans are published as a load's commit publishes them (the model's row, then the process publication), and
+// the weights are stand-ins: a buffer type whose name says it is this backend's, so tensor->extra->model_id is the
+// ownership record, over storage no device backs.  No queue or cache is touched.
+//
+// Usage:
+//   ./build/bin/test-sycl-two-model-placement
+
+#include "common.hpp"
+#include "ggml-backend-impl.h"
+#include "ggml-sycl-test.hpp"
+#include "ggml-sycl.h"
+#include "ggml.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace ggml_sycl;
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond, msg)                                                        \
+    do {                                                                        \
+        if (!(cond)) {                                                          \
+            std::fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, msg); \
+            ++g_failures;                                                       \
+        }                                                                       \
+    } while (0)
+
+constexpr int DEVICE = 0;
+
+const char * stand_in_buft_name(ggml_backend_buffer_type_t) {
+    return "SYCL_StandIn";
+}
+
+bool stand_in_buft_is_host(ggml_backend_buffer_type_t) {
+    return true;
+}
+
+ggml_backend_buffer_type_t stand_in_buft() {
+    static ggml_backend_buffer_type buft = [] {
+        ggml_backend_buffer_type b{};
+        b.iface.get_name = stand_in_buft_name;
+        b.iface.is_host  = stand_in_buft_is_host;
+        return b;
+    }();
+    return &buft;
+}
+
+// One loaded model: its weights (stamped with its model id) and the graph nodes built on them.
+struct test_model {
+    uint64_t                          id;
+    ggml_context *                    ctx    = nullptr;
+    ggml_backend_buffer_t             buffer = nullptr;
+    std::deque<ggml_tensor_extra_gpu> extras;
+
+    explicit test_model(uint64_t model_id) : id(model_id) {
+        ggml_init_params params{};
+        params.mem_size = 4u << 20;
+        params.no_alloc = true;
+        ctx             = ggml_init(params);
+        buffer          = ggml_backend_buffer_init(stand_in_buft(), {}, nullptr, 1u << 20);
+        ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+
+    ~test_model() {
+        ggml_backend_buffer_free(buffer);
+        ggml_free(ctx);
+    }
+
+    test_model(const test_model &)             = delete;
+    test_model & operator=(const test_model &) = delete;
+
+    ggml_tensor * weight(const std::string & name, int64_t experts = 1) {
+        ggml_tensor * t = experts > 1 ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 16, 16, experts) :
+                                        ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 16);
+        ggml_set_name(t, name.c_str());
+        t->buffer = buffer;
+        t->data   = reinterpret_cast<void *>(uintptr_t(0x1000));  // never read
+        extras.emplace_back();
+        extras.back().model_id = id;
+        t->extra               = &extras.back();
+        return t;
+    }
+
+    ggml_tensor * dense(int layer, const char * role = "ffn_up") {
+        return weight("blk." + std::to_string(layer) + "." + role + ".weight");
+    }
+
+    // A MUL_MAT on this model's weight, named as a graph names it (no "blk." in the node's own name).
+    ggml_tensor * mul_mat(int layer) {
+        ggml_tensor * w   = dense(layer);
+        ggml_tensor * x   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+        ggml_tensor * out = ggml_mul_mat(ctx, w, x);
+        ggml_set_name(out, ("ffn_up-" + std::to_string(layer)).c_str());
+        return out;
+    }
+
+    // An op with a layer and no weight operand: nothing in it says which model it belongs to.
+    ggml_tensor * residual(int layer) {
+        ggml_tensor * x   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+        ggml_tensor * out = ggml_add(ctx, x, x);
+        ggml_set_name(out, ("blk." + std::to_string(layer) + ".residual").c_str());
+        return out;
+    }
+};
+
+// Layers [0, first_host_layer) on the device, the rest on the host.
+placement_plan layers_plan(int n_layers, int first_host_layer, ggml_layout_mode layout = GGML_LAYOUT_AOS) {
+    placement_plan plan{};
+    for (int l = 0; l < n_layers; ++l) {
+        const bool on_device = l < first_host_layer;
+        plan.layer_device[l] = on_device ? DEVICE : -1;
+        for (const char * role : { "attn_q", "ffn_up" }) {
+            placement_entry e;
+            e.name          = "blk." + std::to_string(l) + "." + role + ".weight";
+            e.layer_id      = l;
+            e.layout        = layout;
+            e.on_device     = on_device;
+            e.target_device = on_device ? DEVICE : -1;
+            plan.entries.push_back(e);
+        }
+    }
+    plan.build_index();
+    return plan;
+}
+
+placement_plan all_on_device(int n_layers, ggml_layout_mode layout = GGML_LAYOUT_AOS) {
+    return layers_plan(n_layers, n_layers, layout);
+}
+
+// Publishes plans in the order given and takes them all down again.  `survivor` is the publication the last unload
+// restores, as a teardown publishes the latest live model's plan.
+struct published_models {
+    struct row {
+        uint64_t                                       model_id;
+        uint64_t                                       load_txn_id;
+        std::shared_ptr<const lifecycle_plan_snapshot> snapshot;
+    };
+
+    std::vector<row> rows;
+
+    void load(uint64_t model_id, placement_plan plan) {
+        const uint64_t txn = model_id + 1000;
+        rows.push_back({ model_id, txn, test_publish_model_plan(model_id, txn, std::move(plan)) });
+    }
+
+    void unload(uint64_t model_id) {
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].model_id == model_id) {
+                const row gone = rows[i];
+                rows.erase(rows.begin() + i);
+                test_unload_model_plan(gone.model_id, gone.load_txn_id, rows.empty() ? nullptr : rows.back().snapshot);
+                return;
+            }
+        }
+    }
+
+    ~published_models() {
+        while (!rows.empty()) {
+            unload(rows.back().model_id);
+        }
+    }
+};
+
+bool declined(const ggml_tensor * op) {
+    return test_op_planned_on_host(op, DEVICE);
+}
+
+ggml_sycl_planned_weight_residency residency(const ggml_tensor * weight) {
+    return ggml_sycl_get_planned_weight_residency(weight, DEVICE);
+}
+
+constexpr auto ON_DEVICE = ggml_sycl_planned_weight_residency::DEVICE;
+constexpr auto ON_HOST   = ggml_sycl_planned_weight_residency::HOST;
+
+// A 52-layer target, then a 5-layer draft: the target's layers past the draft's last one are still on the device.
+void test_small_draft_loaded_after_the_target() {
+    test_model       target(71001), draft(71002);
+    published_models models;
+    models.load(target.id, all_on_device(52));
+    models.load(draft.id, all_on_device(5));
+
+    for (int layer : { 0, 4, 10, 51 }) {
+        CHECK(residency(target.dense(layer)) == ON_DEVICE, "target weight reads from the target's plan");
+        CHECK(!declined(target.mul_mat(layer)), "target MUL_MAT stays on the device");
+        CHECK(!declined(target.residual(layer)), "target weight-less op stays on the device");
+    }
+    for (int layer : { 0, 4 }) {
+        CHECK(residency(draft.dense(layer)) == ON_DEVICE, "draft weight reads from the draft's plan");
+        CHECK(!declined(draft.mul_mat(layer)), "draft MUL_MAT stays on the device");
+    }
+}
+
+// The reverse order: now the target publishes last, and the draft's answers are still the draft's.  Both use the same
+// tensor names; the layouts differ so that an answer from the wrong plan shows.
+void test_target_loaded_after_the_draft() {
+    test_model       target(71001), draft(71002);
+    published_models models;
+    models.load(draft.id, all_on_device(5, GGML_LAYOUT_SOA));
+    models.load(target.id, all_on_device(52, GGML_LAYOUT_AOS));
+
+    ggml_layout_mode layout = GGML_LAYOUT_AOS;
+    CHECK(ggml_sycl_get_planned_weight_layout(draft.dense(2), DEVICE, &layout) && layout == GGML_LAYOUT_SOA,
+          "the draft's layout comes from the draft's plan");
+    CHECK(ggml_sycl_get_planned_weight_layout(target.dense(2), DEVICE, &layout) && layout == GGML_LAYOUT_AOS,
+          "the target's layout comes from the target's plan");
+    CHECK(!declined(draft.mul_mat(2)), "draft MUL_MAT stays on the device");
+    CHECK(!declined(target.mul_mat(40)), "target MUL_MAT stays on the device");
+}
+
+// A host-tiered model beside one wholly on the device, in both publication orders.
+void test_host_tiered_beside_device() {
+    for (bool tiered_first : { true, false }) {
+        test_model       tiered(71001), device(71002);
+        published_models models;
+        if (tiered_first) {
+            models.load(tiered.id, layers_plan(10, 5));
+            models.load(device.id, all_on_device(10));
+        } else {
+            models.load(device.id, all_on_device(10));
+            models.load(tiered.id, layers_plan(10, 5));
+        }
+
+        CHECK(residency(tiered.dense(7)) == ON_HOST, "tiered model's host weight reads as host");
+        CHECK(residency(tiered.dense(2)) == ON_DEVICE, "tiered model's device weight reads as device");
+        CHECK(residency(device.dense(7)) == ON_DEVICE, "device model's weight reads as device");
+        CHECK(declined(tiered.mul_mat(7)), "tiered model's host MUL_MAT goes to the CPU");
+        CHECK(!declined(tiered.mul_mat(2)), "tiered model's device MUL_MAT stays");
+        CHECK(!declined(device.mul_mat(7)), "device model's MUL_MAT stays");
+        // The plans disagree about layer 7 and the op names neither model: not declined.
+        CHECK(!declined(device.residual(7)), "a weight-less op is not declined while a plan has it on the device");
+    }
+}
+
+// Every plan that has the layer puts it on the host: a weight-less op there is declined, as with one model.
+void test_weightless_op_follows_agreeing_plans() {
+    {
+        test_model       a(71001), b(71002);
+        published_models models;
+        models.load(a.id, layers_plan(10, 5));
+        models.load(b.id, layers_plan(10, 6));
+        CHECK(declined(a.residual(7)), "both plans have layer 7 on the host");
+        CHECK(!declined(a.residual(5)), "one plan has layer 5 on the device");
+    }
+    {
+        test_model       tiered(71001), draft(71002);
+        published_models models;
+        models.load(tiered.id, layers_plan(10, 5));
+        models.load(draft.id, all_on_device(5));
+        CHECK(declined(tiered.residual(7)), "only the tiered model has layer 7, on the host");
+        CHECK(!declined(tiered.residual(30)), "no plan has layer 30: nothing says it is on the host");
+    }
+}
+
+// One model loaded: every answer is the one the single published plan gave before, a layer it has no entry for
+// included (it reads as host).
+void test_one_model_is_unchanged() {
+    test_model       tiered(71001);
+    published_models models;
+    models.load(tiered.id, layers_plan(10, 5));
+
+    CHECK(residency(tiered.dense(7)) == ON_HOST, "host weight");
+    CHECK(residency(tiered.dense(2)) == ON_DEVICE, "device weight");
+    CHECK(declined(tiered.mul_mat(7)), "host MUL_MAT");
+    CHECK(!declined(tiered.mul_mat(2)), "device MUL_MAT");
+    CHECK(declined(tiered.residual(7)), "weight-less op on a host layer");
+    CHECK(!declined(tiered.residual(2)), "weight-less op on a device layer");
+    CHECK(declined(tiered.residual(30)), "weight-less op on a layer the plan does not have (as before)");
+    CHECK(model_placement_plan_owner(999).get() == global_placement_plan_owner().get(),
+          "with one model every model question is answered by the publication");
+}
+
+// Unloading takes a model's plan with it and changes nothing for the others.
+void test_unload_takes_the_plan_with_it() {
+    test_model       a(71001), b(71002), c(71003);
+    published_models models;
+    models.load(a.id, layers_plan(10, 5));
+    models.load(b.id, all_on_device(10));
+    models.load(c.id, all_on_device(5));
+
+    std::weak_ptr<const lifecycle_plan_snapshot> gone = models.rows[1].snapshot;
+    models.unload(b.id);
+    CHECK(gone.expired(), "nothing keeps an unloaded model's plan alive");
+    CHECK(declined(a.mul_mat(7)), "a: host layer unchanged");
+    CHECK(!declined(a.mul_mat(2)), "a: device layer unchanged");
+    CHECK(!declined(c.mul_mat(2)), "c unchanged");
+
+    models.unload(c.id);
+    CHECK(declined(a.mul_mat(7)), "a alone: host layer unchanged");
+    CHECK(!declined(a.mul_mat(2)), "a alone: device layer unchanged");
+    CHECK(declined(a.residual(7)), "a alone: weight-less op on its host layer");
+}
+
+// A weight whose owner has no published plan is not answered from another model's.
+void test_unknown_owner_gets_no_plan() {
+    test_model       a(71001), b(71002), stray(79999);
+    published_models models;
+    models.load(a.id, all_on_device(5));
+    models.load(b.id, layers_plan(5, 0));
+    CHECK(residency(stray.dense(2)) == ggml_sycl_planned_weight_residency::UNKNOWN,
+          "no plan names this weight's model");
+    CHECK(model_placement_plan_owner(stray.id)->entries.empty(), "no plan for an unpublished model");
+}
+
+// Multi-device plans: "placed on another card" is the owner's answer.
+void test_other_device_is_the_owners_answer() {
+    auto on_card = [](int card) {
+        placement_plan plan = all_on_device(3);
+        plan.multi_device   = true;
+        plan.devices        = { 0, 1 };
+        for (size_t i = 0; i < plan.entries.size(); ++i) {
+            plan.entries[i].target_device = card;
+        }
+        plan.build_index();
+        for (auto & layer : plan.layer_device) {
+            layer.second = card;
+        }
+        return plan;
+    };
+    test_model       a(71001), b(71002);
+    published_models models;
+    models.load(a.id, on_card(1));
+    models.load(b.id, on_card(0));
+    CHECK(ggml_sycl_weight_is_planned_on_other_device(a.dense(1), DEVICE), "a's weight is on the other card");
+    CHECK(!ggml_sycl_weight_is_planned_on_other_device(b.dense(1), DEVICE), "b's weight is on this card");
+}
+
+// Expert residency is the owner's too: same tensor name, one model's experts on the host, the other's on the device.
+void test_experts_are_the_owners_answer() {
+    const std::string name         = "blk.0.ffn_gate_exps.weight";
+    auto              experts_plan = [&](bool on_device) {
+        placement_plan plan{};
+        plan.layer_device[0] = DEVICE;
+        for (int x = 0; x < 4; ++x) {
+            placement_entry e;
+            e.name          = name;
+            e.layer_id      = 0;
+            e.expert_id     = x;
+            e.expert_role   = expert_tensor_role::GATE;
+            e.on_device     = on_device;
+            e.target_device = on_device ? DEVICE : -1;
+            plan.entries.push_back(e);
+        }
+        plan.build_index();
+        return plan;
+    };
+    auto mul_mat_id = [&](test_model & model) {
+        ggml_tensor * exps = model.weight(name, 4);
+        ggml_tensor * x    = ggml_new_tensor_2d(model.ctx, GGML_TYPE_F32, 16, 1);
+        ggml_tensor * ids  = ggml_new_tensor_2d(model.ctx, GGML_TYPE_I32, 2, 1);
+        ggml_tensor * out  = ggml_mul_mat_id(model.ctx, exps, x, ids);
+        ggml_set_name(out, "ffn_moe_gate-0");
+        return out;
+    };
+    test_model       host(71001), device(71002);
+    published_models models;
+    models.load(host.id, experts_plan(false));
+    models.load(device.id, experts_plan(true));
+    CHECK(declined(mul_mat_id(host)), "experts the owner placed on the host");
+    CHECK(!declined(mul_mat_id(device)), "experts the owner placed on the device");
+}
+
+// A context's CPU-offload layer map is seeded from its own model's plan.
+void test_layer_map_follows_its_model() {
+    test_model       tiered(71001), device(71002);
+    published_models models;
+    models.load(tiered.id, layers_plan(10, 5));
+    models.load(device.id, all_on_device(10));
+
+    ggml_sycl_layer_map map;
+    map.reset_to_plan(10, *model_placement_plan_owner(tiered.id));
+    CHECK(map.on_cpu[7] && map.plan_forced[7] && map.classified[7], "the tiered model's host layer");
+    CHECK(!map.on_cpu[2] && map.classified[2], "the tiered model's device layer");
+    map.reset_to_plan(10, *model_placement_plan_owner(device.id));
+    CHECK(!map.on_cpu[7] && map.classified[7], "the device model's layer");
+
+    // The count comes from the tensor inventory, which is the last loaded model's: a 5-layer draft's count must not
+    // cut the map of a 30-layer target short.
+    test_model big(71003);
+    models.load(big.id, layers_plan(30, 20));
+    map.reset_to_plan(5, *model_placement_plan_owner(big.id));
+    CHECK(map.on_cpu.size() == 30 && map.classified.size() == 30 && map.plan_forced.size() == 30,
+          "the map holds every layer its plan names");
+    CHECK(map.on_cpu.size() == 30 && map.on_cpu[25] && map.plan_forced[25], "a host layer past the inventory's count");
+}
+
+}  // namespace
+
+int main() {
+    setenv("GGML_SYCL_STRICT_LEASES", "0", 1);
+    test_small_draft_loaded_after_the_target();
+    test_target_loaded_after_the_draft();
+    test_host_tiered_beside_device();
+    test_weightless_op_follows_agreeing_plans();
+    test_one_model_is_unchanged();
+    test_unload_takes_the_plan_with_it();
+    test_unknown_owner_gets_no_plan();
+    test_other_device_is_the_owners_answer();
+    test_experts_are_the_owners_answer();
+    test_layer_map_follows_its_model();
+    if (g_failures != 0) {
+        std::fprintf(stderr, "test-sycl-two-model-placement: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test-sycl-two-model-placement: all ok\n");
+    return 0;
+}

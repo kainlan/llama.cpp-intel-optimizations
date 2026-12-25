@@ -567,6 +567,16 @@ bool test_plan_publication_prepare_failure_is_caught();
 bool test_provisional_placement_id_exhaustion_is_caught();
 void test_set_kv_placement_plan(const placement_plan & plan, uint32_t n_layers, size_t kv_per_layer);
 void test_clear_kv_placement_plan();
+// Publishes `plan` as model `model_id`'s, as a load's commit does: the model's row, then the process publication.
+std::shared_ptr<const lifecycle_plan_snapshot> test_publish_model_plan(uint64_t       model_id,
+                                                                       uint64_t       load_txn_id,
+                                                                       placement_plan plan);
+// Unload as a teardown does it: the model's row goes, then `latest_live` (a surviving model's, or null) is published.
+void                                           test_unload_model_plan(uint64_t                                               model_id,
+                                                                      uint64_t                                               load_txn_id,
+                                                                      const std::shared_ptr<const lifecycle_plan_snapshot> & latest_live);
+// supports_op's placement verdict for one op.
+bool                                           test_op_planned_on_host(const ggml_tensor * op, int device);
 // The executor-deciding latch read (override-aware), the process latch itself, and the
 // writer's plan condition.
 bool test_moe_multi_gpu_for_executor();

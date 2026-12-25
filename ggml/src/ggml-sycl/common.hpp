@@ -6083,7 +6083,8 @@ inline ggml_sycl::resolved_ptr ggml_sycl_resolve(const ggml_tensor * tensor, int
                                                  std::strstr(tensor_name, "exps.weight") != nullptr &&
                                                  std::strstr(tensor_name, ".bias") == nullptr &&
                                                  ggml_sycl_get_tensor_usage(tensor) == tensor_usage::MOE_EXPERT_WEIGHT;
-            if (ggml_sycl::coherent_placement_plan_owner(cache)->entries.size() != 0 && is_composite_moe_weight) {
+            if (is_composite_moe_weight && (ggml_sycl::coherent_placement_plan_owner(cache)->entries.size() != 0 ||
+                                            !ggml_sycl::weight_placement_plan_owner(tensor)->entries.empty())) {
                 GGML_SYCL_DEBUG(
                     "[RESOLVE] refusing composite MoE expert tensor materialization for placement-planned '%s' "
                     "device %d\n",
@@ -6376,8 +6377,7 @@ inline ggml_sycl_planned_weight_residency ggml_sycl_get_planned_weight_residency
         return ggml_sycl_planned_weight_residency::UNKNOWN;
     }
 
-    auto *     cache      = ggml_sycl::get_unified_cache_for_device(device);
-    const auto plan_owner = ggml_sycl::coherent_placement_plan_owner(cache);
+    const auto plan_owner = ggml_sycl::weight_placement_plan_owner(tensor);
     if (plan_owner->entries.empty()) {
         return ggml_sycl_planned_weight_residency::UNKNOWN;
     }
@@ -6437,9 +6437,8 @@ inline bool ggml_sycl_get_planned_weight_layout(const ggml_tensor * tensor, int 
         !ggml_sycl_valid_device_index(device)) {
         return false;
     }
-    auto *     cache      = ggml_sycl::get_unified_cache_for_device(device);
-    const auto plan_owner = ggml_sycl::coherent_placement_plan_owner(cache);
-    if (!plan_owner || plan_owner->entries.empty()) {
+    const auto plan_owner = ggml_sycl::weight_placement_plan_owner(tensor);
+    if (plan_owner->entries.empty()) {
         return false;
     }
     const auto * entry = plan_owner->find_dense_entry(std::string(tensor->name));
@@ -6459,9 +6458,8 @@ inline bool ggml_sycl_weight_is_planned_on_other_device(const ggml_tensor * tens
         !ggml_sycl_valid_device_index(device)) {
         return false;
     }
-    auto *     cache      = ggml_sycl::get_unified_cache_for_device(device);
-    const auto plan_owner = ggml_sycl::coherent_placement_plan_owner(cache);
-    if (!plan_owner || !plan_owner->multi_device) {
+    const auto plan_owner = ggml_sycl::weight_placement_plan_owner(tensor);
+    if (!plan_owner->multi_device) {
         return false;
     }
     const std::string name(tensor->name);
@@ -6668,6 +6666,38 @@ struct ggml_sycl_grouped_gemm_tile {
     int32_t n1;
 };
 
+// The CPU-offload classification of each layer of the model one backend context executes: seeded from that model's
+// plan, and filled for the layers the plan does not name as their weights are first dispatched.  Per context, not per
+// process: two loaded models have two different layer 7s (llama.cpp-7hcy).
+struct ggml_sycl_layer_map {
+    std::vector<bool>     on_cpu;
+    std::vector<bool>     plan_forced;           // on_cpu came from the plan, not from where a weight resolved
+    std::vector<bool>     classified;
+    std::atomic<uint64_t> load_generation{ 0 };  // the load boundary it was seeded after; 0 = never
+
+    // `n_layers` is the tensor inventory's count, which is the last loaded model's: the map also holds every layer
+    // this context's plan names.
+    void reset_to_plan(size_t n_layers, const ggml_sycl::placement_plan & plan) {
+        for (const auto & [layer_id, target_device] : plan.layer_device) {
+            n_layers = std::max(n_layers, static_cast<size_t>(std::max(layer_id, -1) + 1));
+        }
+        on_cpu.assign(n_layers, false);
+        plan_forced.assign(n_layers, false);
+        classified.assign(n_layers, false);
+        if (plan.entries.empty()) {
+            return;
+        }
+        for (const auto & [layer_id, target_device] : plan.layer_device) {
+            if (layer_id < 0 || static_cast<size_t>(layer_id) >= n_layers) {
+                continue;
+            }
+            on_cpu[layer_id]      = target_device < 0;
+            plan_forced[layer_id] = true;
+            classified[layer_id]  = true;
+        }
+    }
+};
+
 struct ggml_backend_sycl_context {
     // Retained by MMID queue capabilities so an exact queue binding cannot
     // outlive the backend context that selected it.
@@ -6688,6 +6718,7 @@ struct ggml_backend_sycl_context {
     int                                  execution_dispatch_depth      = 0;
     uint64_t                             execution_tripwire_invocation = 0;
     std::vector<int>                     execution_aggregate_devices;
+    ggml_sycl_layer_map                  layer_map;  // ggml_sycl_context_layer_map() seeds and returns it
     uint64_t                             execution_root_model_id = 0;
     uint64_t                             execution_root_load_txn_id = 0;
     uint32_t                             execution_root_slot = GGML_SYCL_MODEL_SLOT_NONE;

@@ -195,7 +195,7 @@ def check(backend: str, common: str, doc: str) -> list[str]:
          "begin() is not handed graph_prologue_memo_may_arm as its arming condition")
     need("A", re.fullmatch(r"\{ if \(ggml_sycl_moe_multi_gpu_requested\(\)\) \{ return false; \} "
                            r"return ggml_sycl_routable_device_count\(\) <= 1 \|\| "
-                           r"ggml_sycl_current_plan_is_single_device_for_graph\(ctx->device\); \}", b["may_arm"])
+                           r"ggml_sycl_current_plan_is_single_device_for_graph\(ctx, ctx->device\); \}", b["may_arm"])
          is not None,
          "the arming condition is not: no cross-card expert path, and one routable device or a single-device plan")
     need("A", len(re.findall(r"\b(?:prologue_memo|memo) ?\. ?begin\(", norm(backend))) == 1,
@@ -380,7 +380,7 @@ def mutants(backend: str, common: str, doc: str):
     yield "the arming condition ignores the cross-card expert path", "A", be(
         r"if \(ggml_sycl_moe_multi_gpu_requested\(\)\) \{\s*return false;\s*\}", "")
     yield "the arming condition ignores the plan", "A", be(
-        r"\|\|\s*ggml_sycl_current_plan_is_single_device_for_graph\(ctx->device\);", "|| true;")
+        r"\|\|\s*ggml_sycl_current_plan_is_single_device_for_graph\(ctx, ctx->device\);", "|| true;")
     yield "a wrapper arms the memo by itself", "A", be(
         r"(auto & memo = ctx->prologue_memo;\s*)graph_prologue_memo_begin\(ctx, cgraph, is_decode\);",
         r"\1memo.begin(graph_prologue_memo_key(ctx, cgraph, is_decode), [] { return true; });")

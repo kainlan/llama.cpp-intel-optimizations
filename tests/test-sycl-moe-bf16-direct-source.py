@@ -379,13 +379,19 @@ def function_body(text, name_head):
     return None
 
 
+# The plan the predicate asks: the one of the model that owns the weight, not whichever model was published last
+# (llama.cpp-7hcy).
+PLAN_ASK = "ggml_sycl::weight_placement_plan_owner(src0)"
+PLAN_ARM_HEAD = "if (!plan->entries.empty()) {"
+
+
 def claim_a_predicate(s):
     fails = []
     sycl = s["sycl"]
     if sycl.count(PREDICATE_HEAD) != 1 or len(re.findall(rf"\b(?:static )?bool {PREDICATE}\(", sycl)) != 1:
         return [f"{PREDICATE}(op, device) is not defined exactly once as a static bool in ggml-sycl.cpp"]
     body = braced_body(sycl, PREDICATE_HEAD) or ""
-    for needed in ("GGML_TYPE_BF16", "ggml_is_contiguous(", "ggml_sycl_moe_plan_owner_for_device(device)",
+    for needed in ("GGML_TYPE_BF16", "ggml_is_contiguous(", PLAN_ASK,
                    "ggml_sycl_moe_tensor_plan_primary_layout(", "GGML_LAYOUT_AOS", f"{OWN_BUFFER}("):
         if needed not in body:
             fails.append(f"the predicate does not ask {needed}")
@@ -410,12 +416,12 @@ def claim_a_predicate(s):
         if forbidden in body:
             fails.append(f"the predicate carries {forbidden!r}")
     view_at = body.find("src0->view_src != nullptr")
-    plan_at = body.find("ggml_sycl_moe_plan_owner_for_device(device)")
+    plan_at = body.find(PLAN_ASK)
     if view_at < 0 or (plan_at >= 0 and view_at > plan_at):
         fails.append("the predicate does not decline a view of the weight before it asks the plan")
-    plan_arm = braced_body(body, "if (plan) {")
+    plan_arm = braced_body(body, PLAN_ARM_HEAD)
     if plan_arm is None:
-        fails.append("the predicate has no `if (plan) {` arm")
+        fails.append(f"the predicate has no `{PLAN_ARM_HEAD}` arm")
     else:
         statements = [stmt for stmt in tight(plan_arm).split(";") if stmt]
         last = statements[-1] if statements else ""
@@ -423,7 +429,7 @@ def claim_a_predicate(s):
             fails.append("the plan arm does not end by returning the plan's AOS primary layout on this device")
         if f"{OWN_BUFFER}(" in plan_arm or "->buffer" in plan_arm:
             fails.append("the plan arm consults the weight's buffer: a known plan answers alone")
-        tail = body[body.find("if (plan) {") + len("if (plan) {") + len(plan_arm) :]
+        tail = body[body.find(PLAN_ARM_HEAD) + len(PLAN_ARM_HEAD) + len(plan_arm) :]
         # The no-plan arm, whole: a weight nothing has placed yet counts, and a placed one only in this device's own
         # VRAM buffer.
         if not tight(tail).endswith(NO_PLAN_TAIL):
@@ -916,7 +922,8 @@ def test_claim_holds(sources, claim):
 # at or after `region` (a head that occurs once; None is the whole file), and must occur there. Several anchors
 # (the graph flag, the fallback throw, the table call) also occur in other routes, so they are scoped to this one.
 MUTANTS = [
-    ("a", "sycl", PREDICATE_HEAD, "ggml_sycl_moe_plan_owner_for_device(device)", "nullptr"),
+    ("a", "sycl", PREDICATE_HEAD, PLAN_ASK, "nullptr"),
+    ("a", "sycl", PREDICATE_HEAD, PLAN_ASK, "ggml_sycl_moe_plan_owner_for_device(device)"),
     ("a", "sycl", None, PREDICATE_HEAD, PREDICATE_HEAD + ' if (getenv("X")) { return true; }'),
     ("a", "sycl", PREDICATE_HEAD, "return ggml_sycl_moe_tensor_plan_primary_layout(",
      "(void) ggml_sycl_moe_tensor_plan_primary_layout("),

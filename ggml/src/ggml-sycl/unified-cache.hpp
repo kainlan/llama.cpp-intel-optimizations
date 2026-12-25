@@ -3052,6 +3052,26 @@ std::shared_ptr<const placement_plan> coherent_cache_placement_plan_owner(const 
 placement_cache_read                  cache_placement_coherence(const unified_cache * cache) noexcept;
 uint64_t                              lifecycle_next_plan_publication_id() noexcept;
 
+// The latest published plan of every model that has one, as one immutable value.  Rebuilt by every publish, replace
+// and erase of a model's plan.  Null before the first publication, and if it could not be rebuilt; a reader then
+// answers from the process publication.
+struct lifecycle_model_plans {
+    std::vector<std::shared_ptr<const lifecycle_plan_snapshot>> latest;  // one per model_id
+};
+
+std::shared_ptr<const lifecycle_model_plans> lifecycle_published_model_plans() noexcept;
+
+// True while two or more models have a published plan.  One atomic load, so a lone model pays nothing more.
+bool lifecycle_several_models_published() noexcept;
+
+// "Where does this weight, layer or expert live" is a question about one model's plan (llama.cpp-7hcy).  While at
+// most one model has a published plan both of these are global_placement_plan_owner().  With several, they answer
+// from that model's plan; a model with none (a load not yet committed) is answered by this thread's bound candidate,
+// else by an empty plan, never by another model's.
+std::shared_ptr<const placement_plan> model_placement_plan_owner(uint64_t model_id) noexcept;
+// The owner is the model_id the weight's wrapper records, through a view.
+std::shared_ptr<const placement_plan> weight_placement_plan_owner(const ggml_tensor * tensor) noexcept;
+
 // The one builder of a candidate-shaped snapshot (model_id 0, the load's transaction,
 // version 0).  Staging calls it and stores the result; the load-time measure's plan
 // override calls it and never stores.

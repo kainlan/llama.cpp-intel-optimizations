@@ -194,7 +194,51 @@ std::unordered_map<uint64_t, lifecycle_plan_record>                             
 std::unordered_map<uint64_t, std::shared_ptr<const lifecycle_plan_snapshot>>      g_lifecycle_probe_plans;
 std::unordered_map<uint64_t, std::unordered_map<uint64_t, lifecycle_plan_record>> g_lifecycle_plan_models;
 std::atomic<uint64_t> g_lifecycle_plan_next_version{ 1 };
+
+// The readers' view of g_lifecycle_plan_models: written under g_lifecycle_plan_mutex, read without it, through the
+// shared_ptr atomic free functions only.
+std::shared_ptr<const lifecycle_model_plans> g_lifecycle_model_plans;
+std::atomic<size_t>                          g_lifecycle_model_plan_count{ 0 };
+
+// Rebuild that view; the caller holds g_lifecycle_plan_mutex.  Returns the view it replaced, so the caller drops it,
+// and any snapshot only it held, after the unlock.  A view that cannot be built leaves readers none, and they answer
+// from the process publication.
+std::shared_ptr<const lifecycle_model_plans> lifecycle_rebuild_model_plans_locked() noexcept {
+    std::shared_ptr<lifecycle_model_plans> next;
+    try {
+        next = std::make_shared<lifecycle_model_plans>();
+        next->latest.reserve(g_lifecycle_plan_models.size());
+        for (const auto & model : g_lifecycle_plan_models) {
+            std::shared_ptr<const lifecycle_plan_snapshot> latest;
+            for (const auto & record : model.second) {
+                const auto & snapshot = record.second.snapshot;
+                if (snapshot && (!latest || snapshot->version > latest->version)) {
+                    latest = snapshot;
+                }
+            }
+            if (latest) {
+                next->latest.push_back(std::move(latest));
+            }
+        }
+    } catch (const std::bad_alloc &) {
+        next.reset();
+        GGML_LOG_WARN("[SYCL] no memory for the per-model plan view: placement answers from the last published plan\n");
+    }
+    const size_t count = next ? next->latest.size() : 0;
+    auto         replaced =
+        std::atomic_exchange(&g_lifecycle_model_plans, std::shared_ptr<const lifecycle_model_plans>(std::move(next)));
+    g_lifecycle_model_plan_count.store(count, std::memory_order_release);
+    return replaced;
+}
 }  // namespace
+
+std::shared_ptr<const lifecycle_model_plans> lifecycle_published_model_plans() noexcept {
+    return std::atomic_load(&g_lifecycle_model_plans);
+}
+
+bool lifecycle_several_models_published() noexcept {
+    return g_lifecycle_model_plan_count.load(std::memory_order_acquire) > 1;
+}
 
 static moe_mmid_workspace_registry & unified_cache_moe_mmid_registry();
 
@@ -239,9 +283,11 @@ void lifecycle_plan_clear_for_test() {
     // Declared before the lock, so the records, and their leases, are destroyed after the unlock with no lock held.
     std::unordered_map<uint64_t, lifecycle_plan_record>                               candidates;
     std::unordered_map<uint64_t, std::unordered_map<uint64_t, lifecycle_plan_record>> models;
+    std::shared_ptr<const lifecycle_model_plans>                                      retired;
     std::lock_guard                                                                   lock(g_lifecycle_plan_mutex);
     candidates.swap(g_lifecycle_plan_candidates);
     models.swap(g_lifecycle_plan_models);
+    retired = lifecycle_rebuild_model_plans_locked();
 }
 #endif
 
@@ -382,7 +428,8 @@ bool lifecycle_publish_placement_plan(uint64_t model_id,
                                       uint64_t actual_device_bytes,
                                       bool     have_actual,
                                       std::shared_ptr<const lifecycle_plan_snapshot> * published_out) noexcept {
-    ring_lease displaced;  // a lease the publish displaces, dropped after the unlock
+    ring_lease                                   displaced;  // a lease the publish displaces, dropped after the unlock
+    std::shared_ptr<const lifecycle_model_plans> retired;
     try {
         std::lock_guard             lock(g_lifecycle_plan_mutex);
         auto                        candidate = g_lifecycle_plan_candidates.find(load_txn_id);
@@ -427,6 +474,7 @@ bool lifecycle_publish_placement_plan(uint64_t model_id,
         record.lease                   = std::move(candidate->second.lease);
         g_lifecycle_plan_candidates.erase(candidate);
         g_lifecycle_probe_plans.erase(load_txn_id);  // the probe placement lives as long as the candidate
+        retired = lifecycle_rebuild_model_plans_locked();
         if (published_out) {
             *published_out = std::move(immutable);
         }
@@ -489,7 +537,8 @@ bool lifecycle_replace_placement_plan(const std::shared_ptr<const lifecycle_plan
     // The MMID context a prepared replacement displaces can hold its pools' last owners: declared before the plan
     // lock, so the swap is decided under it and the release runs after it (canonical 12.5: no final release under a
     // listed lock).
-    std::shared_ptr<void> displaced_mmid, rollback_displaced_mmid;
+    std::shared_ptr<void>                        displaced_mmid, rollback_displaced_mmid;
+    std::shared_ptr<const lifecycle_model_plans> retired;
     try {
         std::lock_guard             lock(g_lifecycle_plan_mutex);
         auto                        model = g_lifecycle_plan_models.find(expected->model_id);
@@ -513,6 +562,7 @@ bool lifecycle_replace_placement_plan(const std::shared_ptr<const lifecycle_plan
                                                                   stable_workspace, &rollback_displaced_mmid);
             throw;
         }
+        retired = lifecycle_rebuild_model_plans_locked();
         return true;
     } catch (...) {
         return false;
@@ -615,7 +665,8 @@ bool workspace_admission_authority_issuer::direct(
 }
 
 void lifecycle_erase_placement_plan(uint64_t model_id, uint64_t load_txn_id) noexcept {
-    ring_lease displaced;  // the erased record's lease, dropped after the unlock
+    ring_lease                                   displaced;  // the erased record's lease, dropped after the unlock
+    std::shared_ptr<const lifecycle_model_plans> retired;    // and the view that still named its plan
     try {
         std::lock_guard             lock(g_lifecycle_plan_mutex);
         auto                        model = g_lifecycle_plan_models.find(model_id);
@@ -630,6 +681,7 @@ void lifecycle_erase_placement_plan(uint64_t model_id, uint64_t load_txn_id) noe
         if (model->second.empty()) {
             g_lifecycle_plan_models.erase(model);
         }
+        retired = lifecycle_rebuild_model_plans_locked();
     } catch (...) {
     }
 }

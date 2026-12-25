@@ -346,6 +346,20 @@ def test_executable_on_device_is_only_an_ingredient_of_the_candidate():
     )
 
 
+def test_executability_asks_the_plan_of_the_model_that_owns_the_weight():
+    # With two models loaded the last published plan is some other model's: a one-card draft published after a
+    # two-card target would answer ALLOWED for the target's split weights (llama.cpp-7hcy).
+    lo, hi = function_span(backend, "ggml_sycl_onednn_pp_executable_on_device")
+    body = backend[lo:hi]
+    assert len(re.findall(r"\bweight_placement_plan_owner\s*\(\s*src0\s*\)", body)) == 1, (
+        "ggml_sycl_onednn_pp_executable_on_device() must read the plan through weight_placement_plan_owner(src0)"
+    )
+    for wrong in ("ggml_sycl_onednn_pp_current_placement", "ggml_sycl_global_plan_owner", "ggml_sycl_has_global_plan"):
+        assert not re.search(rf"\b{wrong}\s*\(", body), (
+            f"ggml_sycl_onednn_pp_executable_on_device() calls {wrong}(), which answers from the last published plan"
+        )
+
+
 def test_admission_inputs_are_read_only_where_the_question_is_answered():
     cand = function_span(backend, "ggml_sycl_onednn_pp_candidate")
     admitted = function_span(backend, "ggml_sycl_onednn_pp_type_admitted")
