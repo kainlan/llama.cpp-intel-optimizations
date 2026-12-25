@@ -5592,7 +5592,7 @@ int8 plane, so only the activations of such a weight are converted to f16, and o
 rule says which weights it serves: `ggml_sycl_q8_0_woq_decline`, which is `zone_q8_0_woq_decline` (`zone-sizing.hpp`,
 host-tested in `test-zone-sizing` Case 54) with the build and process facts filled in. It serves a 2-D weight that is
 not an expert stack, with K a multiple of 32, in the SOA layout, in a build with oneDNN and `GGML_SYCL_F16`, with
-`GGML_SYCL_Q8_ONEDNN_SOA` and `GGML_SYCL_ONEDNN_WOQ_Q8` on. Three places ask it:
+`GGML_SYCL_Q8_ONEDNN_SOA` and `GGML_SYCL_ONEDNN_WOQ_Q8` on. Four places ask it:
 
 - the planner, with the layout it plans for the device (`planner_default_device_layout`, SOA only where reordering is
   on and no `GGML_SYCL_LAYOUT_OVERRIDE` asks for another layout);
@@ -5600,7 +5600,11 @@ not an expert stack, with K a multiple of 32, in the SOA layout, in a build with
   shape (`DnnlGemmWrapper::woq_q8_0_prepare`, the cached primitive the dispatch takes next) and the context supplies
   its scratchpad. It submits nothing, and the scratchpad is 0 B for every matmul measured on Battlemage. It asks only
   for nodes with more than one row of activations;
-- the dispatch arm, with the SOA plane in hand.
+- the dispatch arm, with the SOA plane in hand;
+- the router, for 2 to 8 rows: the priority walk, `pick_kernel_for_layout` and the RMSNorm+MUL_MAT fusion, through
+  `ggml_sycl_q8_0_woq_takes_rows`. A no keeps MMVQ. The served answer the walk and the router get first in a
+  `graph_compute` call stands for the rest of that call, so the dispatch takes the route whose buffers were counted
+  (llama.cpp-jn7l).
 
 Every other Q8_0 weight keeps its full copy, planned and counted: a coalesced or AOS layout, either variable off, a
 3-D weight. A node the walk finds unserved for a weight the planner took as served is counted too, and the walk grows

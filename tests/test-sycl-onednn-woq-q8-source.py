@@ -58,6 +58,61 @@ planner = PLANNER.read_text()
 GEMM = Path(os.environ.get("GGML_SYCL_WOQ_Q8_GEMM_SOURCE", str(ROOT / "ggml/src/ggml-sycl/gemm.hpp")))
 gemm = GEMM.read_text()
 
+def test_the_recordable_graph_answer_is_set_before_the_walks():
+    # llama.cpp-jn7l: the arm's oneDNN execute must not go into a command graph, whatever order the products come in. The
+    # graph-entry walks and the dispatch read one answer, set once per call under the graph lock, ahead of both walks.
+    body = function_body(backend, COMPUTE_SIG)
+    answer = "sycl_ctx->graph_may_be_recorded = ggml_sycl_split_may_be_recorded(*sycl_ctx, cgraph, cached_is_decode);"
+    assert_statements(body, (answer,), "graph_compute")
+    assert_statements(
+        function_body(backend, RECORDABLE_SIG),
+        (
+            "if (ggml_sycl_context_graphs_off(ctx) || ctx.moe_graphs_disabled || ctx.moe_graph_preload_refused) { "
+            "return false; }",
+            "if (is_decode) { return true; }",
+            "return (ctx.moe_graph_rerecord || ctx.moe_graphs_disabled_once) && "
+            "!ggml_sycl_moe_prompt_runs_direct(ctx.device, cgraph);",
+        ),
+        "the record question",
+    )
+    # The decider and the question share their conditions.
+    assert_statements(
+        body,
+        (
+            "if (is_prompt_phase && ggml_sycl_moe_prompt_runs_direct(sycl_ctx->device, cgraph)) {",
+            "use_sycl_graph = !ggml_sycl_context_graphs_off(*sycl_ctx);",
+        ),
+        "graph_compute",
+    )
+    assert len(re.findall(r"graph_may_be_recorded\s*=[^=]", backend)) == 1, "one place answers"
+    set_at = ws_find(body, "sycl_ctx->graph_may_be_recorded =")
+    for walk in ("ggml_sycl_mmq_src1_ensure_for_graph(", "ggml_sycl_dequant_f16_ensure_for_graph("):
+        assert ws_find(body, "std::lock_guard<std::mutex> graph_lock(") < set_at < ws_find(body, walk), walk
+
+
+def test_the_walks_answer_is_kept_for_the_dispatch():
+    # llama.cpp-jn7l: a second ask that answered differently would route a product to kernels whose buffers the walk did
+    # not count. The answer is kept from the first ask of a graph_compute call and dropped at the next call.
+    body = function_body(backend, SERVES_NODE_SIG)
+    assert_statements(
+        body,
+        (
+            "const auto ask = std::make_tuple(src0, src1->ne[1], d, ldc);",
+            "const auto told = ctx.woq_served_this_graph.find(ask);",
+            "if (told != ctx.woq_served_this_graph.end()) { return told->second; }",
+            "ctx.woq_served_this_graph.emplace(ask, served);",
+        ),
+        "the served question",
+    )
+    assert ws_find(body, "return told->second;") < ws_find(body, "woq_q8_0_prepare("), "look before asking oneDNN"
+    compute = function_body(backend, COMPUTE_SIG)
+    clear_at = ws_find(compute, "sycl_ctx->woq_served_this_graph.clear();")
+    assert clear_at >= 0, "graph_compute must drop the last graph's answers"
+    assert clear_at < ws_find(compute, "ggml_sycl_mmq_src1_ensure_for_graph("), "before the first walk"
+
+
+COMPUTE_SIG = "static ggml_status ggml_backend_sycl_graph_compute_unchecked("
+RECORDABLE_SIG = "static bool ggml_sycl_split_may_be_recorded(const ggml_backend_sycl_context & ctx,"
 ARM_SIG = "static bool ggml_sycl_onednn_woq_q8_enabled() {"
 SOA_ELIGIBILITY_SIG = "static bool ggml_sycl_q8_0_onednn_soa_enabled() {"
 SOA_SERVES_SIG = "static bool ggml_sycl_q8_0_onednn_soa_serves(const ggml_tensor * dst) {"
@@ -689,9 +744,9 @@ def test_walk_asks_for_what_the_dispatch_will_do():
             "const queue_ptr q = ctx.stream(d, 0); "
             "const DnnlGemmWrapper::woq_q8_0_plan plan = DnnlGemmWrapper::woq_q8_0_prepare( "
             "ctx, static_cast<int>(src1->ne[1]), static_cast<int>(src0->ne[1]), static_cast<int>(src1->ne[0]), q, ldc);",
-            "return plan.ready && (plan.prim.scratchpad_size == 0 || "
+            "served = plan.ready && (plan.prim.scratchpad_size == 0 || "
             "ctx.get_scratchpad_mem(plan.prim.scratchpad_md, ctx.engine_dnnl(q), q).get(true) != nullptr);",
-            "src0->name, e.what()); return false; }",
+            "src0->name, e.what()); } ctx.woq_served_this_graph.emplace(ask, served); return served;",
         ),
         "the walk's question",
     )
@@ -742,6 +797,7 @@ def test_few_rows_ask_one_rule_before_mmvq():
             "facts.f32_activations = src1->type == GGML_TYPE_F32;",
             "facts.default_precision = dst && dst->op_params[0] == GGML_PREC_UNDEFINED;",
             "facts.dense_mul_mat = dst && dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;",
+            "facts.recordable_graph = ctx != nullptr && ctx->graph_may_be_recorded;",
             "return ggml_sycl::zone_q8_0_woq_takes_rows(facts, [&] { "
             "return ctx != nullptr && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device); });",
         ),

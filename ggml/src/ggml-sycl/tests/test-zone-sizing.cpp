@@ -5646,6 +5646,16 @@ int main() {
         CHECK(refused(&zone_q8_0_woq_rows_facts::default_precision), "an op that sets an accumulator precision");
         CHECK(refused(&zone_q8_0_woq_rows_facts::dense_mul_mat), "a MoE op's expert rows");
         CHECK(asked == 0, "an op the arm cannot take never asks it");
+
+        // A graph that may be recorded keeps few rows on MMVQ whatever order its products come in: the arm's oneDNN
+        // execute would go into the command graph.
+        zone_q8_0_woq_rows_facts rec = op;
+        rec.recordable_graph         = true;
+        rec.rows                     = 2;
+        CHECK(!zone_q8_0_woq_takes_rows(rec, serves), "2 rows in a graph that may be recorded: MMVQ");
+        rec.rows = 8;
+        CHECK(!zone_q8_0_woq_takes_rows(rec, serves), "8 rows in a graph that may be recorded: MMVQ");
+        CHECK(asked == 0, "a graph that may be recorded never asks the arm");
     }
 
     // ---- Case 54: which dense Q8_0 weights the oneDNN WoQ int8 arm serves (llama.cpp-ipk5) -------------------------

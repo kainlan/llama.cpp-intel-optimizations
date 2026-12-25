@@ -82118,29 +82118,38 @@ static bool ggml_sycl_q8_0_woq_serves_node(ggml_backend_sycl_context & ctx, cons
         return false;
     }
     const int64_t ldc = d == ctx.device ? node->ne[0] : src0->ne[1];
+    // llama.cpp-jn7l: the first answer of a graph_compute call stands for the rest of it, so the dispatch takes the
+    // route the walk counted buffers for.
+    const auto    ask  = std::make_tuple(src0, src1->ne[1], d, ldc);
+    const auto    told = ctx.woq_served_this_graph.find(ask);
+    if (told != ctx.woq_served_this_graph.end()) {
+        return told->second;
+    }
+    bool served = false;
     try {
         const queue_ptr                      q    = ctx.stream(d, 0);
         const DnnlGemmWrapper::woq_q8_0_plan plan = DnnlGemmWrapper::woq_q8_0_prepare(
             ctx, static_cast<int>(src1->ne[1]), static_cast<int>(src0->ne[1]), static_cast<int>(src1->ne[0]), q, ldc);
         // Not asked through ggml_sycl_scratchpad_declined: its test seam counts the dispatch's calls.
-        return plan.ready &&
-               (plan.prim.scratchpad_size == 0 ||
-                ctx.get_scratchpad_mem(plan.prim.scratchpad_md, ctx.engine_dnnl(q), q).get(true) != nullptr);
+        served =
+            plan.ready && (plan.prim.scratchpad_size == 0 ||
+                           ctx.get_scratchpad_mem(plan.prim.scratchpad_md, ctx.engine_dnnl(q), q).get(true) != nullptr);
     } catch (const ggml_sycl_fallback_error &) {
         throw;  // ends the graph at graph_compute's handler, as it would at the dispatch
     } catch (const std::exception & e) {
         GGML_LOG_WARN("[SYCL] device %d: oneDNN WoQ-Q8 prepare for %s threw, taken as not served: %s\n", d, src0->name,
                       e.what());
-        return false;
     }
+    ctx.woq_served_this_graph.emplace(ask, served);
+    return served;
 }
 #endif
 
 // llama.cpp-jn7l: whether this product of few rows asks for the WoQ int8 arm in place of the MMVQ kernels, which read
 // every weight once per row of the product. The router's priority walk, pick_kernel_for_layout and the RMSNorm+MUL_MAT
 // fusion all ask it, and the rule is zone_q8_0_woq_takes_rows. A product the arm does not serve keeps MMVQ: the f16
-// dequant behind ONEDNN_SOA is no path for few rows. A null ctx (a caller that only asks which kernels exist) reads
-// false.
+// dequant behind ONEDNN_SOA is no path for few rows. So does a product in a graph that may be recorded, where the arm's
+// oneDNN execute would go into the command graph. A null ctx (a caller that only asks which kernels exist) reads false.
 static bool ggml_sycl_q8_0_woq_takes_rows(ggml_backend_sycl_context * ctx,
                                           const ggml_tensor *         src0,
                                           const ggml_tensor *         src1,
@@ -82156,6 +82165,7 @@ static bool ggml_sycl_q8_0_woq_takes_rows(ggml_backend_sycl_context * ctx,
     facts.f32_activations   = src1->type == GGML_TYPE_F32;
     facts.default_precision = dst && dst->op_params[0] == GGML_PREC_UNDEFINED;
     facts.dense_mul_mat     = dst && dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;
+    facts.recordable_graph  = ctx != nullptr && ctx->graph_may_be_recorded;
     return ggml_sycl::zone_q8_0_woq_takes_rows(
         facts, [&] { return ctx != nullptr && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device); });
 #else
@@ -111156,7 +111166,8 @@ static bool ggml_sycl_can_fuse_rmsnorm_mulmat(const ggml_tensor * rms_norm,
     // not the defect; landing on mmq_generic INSTEAD OF a route 7.7x
     // faster, silently, is. Fusion for M in [8,16) and for weight types
     // oneDNN PP skips is deliberately preserved by reusing the exact
-    // candidacy predicate rather than a blanket mask/threshold.
+    // candidacy predicate rather than a blanket mask/threshold. A Q8_0 weight the WoQ arm serves is the exception: it
+    // declines from 2 rows up, unless the graph may be recorded (llama.cpp-jn7l).
     if (ggml_sycl_onednn_pp_candidate(mulmat->src[0], mulmat->src[1], mulmat, device)) {
         return false;
     }
@@ -135928,6 +135939,34 @@ size_t ggml_backend_sycl_test_park_tenant_staging(ggml_backend_t backend, size_t
 }
 #endif
 
+// Nothing this context computes goes into a command graph.
+static bool ggml_sycl_context_graphs_off(const ggml_backend_sycl_context & ctx) {
+    return g_ggml_sycl_disable_graph || g_sycl_graph_multithreaded.load(std::memory_order_relaxed) ||
+           ctx.graphs_disabled || (g_sycl_tp_config.enabled && g_sycl_tp_config.world_size > 1);
+}
+
+// A placement-planned MoE prompt split runs on the direct executor.
+static bool ggml_sycl_moe_prompt_runs_direct(int device, const ggml_cgraph * cgraph) {
+    return (ggml_sycl_has_global_plan() || ggml_sycl_planner_authoritative_residency_active(device)) &&
+           ggml_sycl_graph_has_op(cgraph, GGML_OP_MUL_MAT_ID);
+}
+
+// llama.cpp-jn7l: whether this split may go into a command graph, asked at graph entry before the walks. False only
+// where it certainly runs directly. A decode split may be recorded. A prompt split is recorded by segmented MoE replay
+// alone (moe_graph_record_segments), which moe_graphs_disabled_once turns on further down.
+static bool ggml_sycl_split_may_be_recorded(const ggml_backend_sycl_context & ctx,
+                                            const ggml_cgraph *               cgraph,
+                                            bool                              is_decode) {
+    if (ggml_sycl_context_graphs_off(ctx) || ctx.moe_graphs_disabled || ctx.moe_graph_preload_refused) {
+        return false;
+    }
+    if (is_decode) {
+        return true;
+    }
+    return (ctx.moe_graph_rerecord || ctx.moe_graphs_disabled_once) &&
+           !ggml_sycl_moe_prompt_runs_direct(ctx.device, cgraph);
+}
+
 static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t backend, ggml_cgraph * cgraph) {
     if (moe_hostpath_waits_enabled()) {
         moe_token_stamps_enter();
@@ -136099,6 +136138,11 @@ static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t back
     sycl_ctx->moe_graph_preload_refused =
         ggml_sycl_moe_graph_preload_decide(cgraph, sycl_ctx->device, moe_host_tier_boundary, &probe_key) ==
         ggml_sycl::moe_graph_preload_split_decision::REFUSED;
+
+    // llama.cpp-jn7l: the walks below and the dispatch read this one answer. The order of a split's products is not the
+    // protection: the first matmul decides the phase, and a later product of few rows is recorded with the graph.
+    sycl_ctx->graph_may_be_recorded = ggml_sycl_split_may_be_recorded(*sycl_ctx, cgraph, cached_is_decode);
+    sycl_ctx->woq_served_this_graph.clear();
 
     // llama.cpp-479i: the dense MMQ/MMVQ Q8_1 src1 buffer is planned, and the graph's demand is checked against it
     // here, before anything is submitted. The walks grow context-owned slots, so they run under the graph lock. A
@@ -137030,11 +137074,9 @@ normal_dispatch:
         // segment slots can serve are the exception (llama.cpp-7pm2): the verdict is the whole-graph slot's.
         use_sycl_graph = false;
     } else if (sycl_ctx->exec_graph) {
-        use_sycl_graph = !g_ggml_sycl_disable_graph && !g_sycl_graph_multithreaded.load(std::memory_order_relaxed) &&
-                         !sycl_ctx->graphs_disabled && !(g_sycl_tp_config.enabled && g_sycl_tp_config.world_size > 1);
+        use_sycl_graph = !ggml_sycl_context_graphs_off(*sycl_ctx);
     } else {
-        use_sycl_graph = !g_ggml_sycl_disable_graph && !g_sycl_graph_multithreaded.load(std::memory_order_relaxed) &&
-                         !sycl_ctx->graphs_disabled && !(g_sycl_tp_config.enabled && g_sycl_tp_config.world_size > 1);
+        use_sycl_graph = !ggml_sycl_context_graphs_off(*sycl_ctx);
         if (use_sycl_graph) {
             // A MUL_MAT_ID that cannot be recorded (llama.cpp-7pm2) vetoes only the whole-graph capture. A decode
             // graph segmented replay can serve runs it with those nodes as direct boundaries.
@@ -137586,9 +137628,7 @@ normal_dispatch:
             return GGML_STATUS_SUCCESS;
         }
 
-        if (is_prompt_phase &&
-            ((ggml_sycl_has_global_plan() || ggml_sycl_planner_authoritative_residency_active(sycl_ctx->device)) &&
-             ggml_sycl_graph_has_op(cgraph, GGML_OP_MUL_MAT_ID))) {
+        if (is_prompt_phase && ggml_sycl_moe_prompt_runs_direct(sycl_ctx->device, cgraph)) {
             // Placement-planned MoE PP must use the direct executor.  The direct
             // path builds selected-ID pointer tables and materializes prompt
             // layouts before dispatch; graph preload uses replay-oriented tables

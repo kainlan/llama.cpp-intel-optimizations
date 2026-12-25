@@ -7,7 +7,9 @@
 //   mul_mat     MUL_MAT with one activation column (the decode kernels), with 2 to 8 columns (the oneDNN arm when it
 //               serves them, else the decode kernels) and with a larger batch (the prompt route), on a tile-aligned and
 //               on non-aligned shapes; ops that set an accumulator precision (BF16, F32), which the oneDNN arm does not
-//               serve; and a few columns through one graph that is recorded and replayed
+//               serve; graphs computed again and again with new activations: one that holds a product of one column and
+//               one of a few (recorded and replayed, the few on the decode kernels), one that holds only a few (never
+//               recorded), and few-column graphs with one-column graphs of the same weight between them
 //   get_rows    GET_ROWS with rows in mixed order, repeats included (on the device-buffer route the 1024-column
 //               weight carries a dense weight's name, because an embedding of that width is not stored SOA there)
 //
@@ -600,22 +602,26 @@ struct mul_mat_expect {
     tolerance tol;
 };
 
-mul_mat_expect expected_route(int64_t batch, bool prec_set) {
-    const bool      onednn = !prec_set && (batch > 8 || (batch > 1 && woq_env_on()));
+// In a graph that may be recorded (`recordable`: one whose first product has one column) 2 to 8 columns keep the
+// decode kernels, so that the arm's oneDNN execute stays out of the command graph.
+mul_mat_expect expected_route(int64_t batch, bool prec_set, bool recordable = false) {
+    const bool      onednn = !prec_set && (batch > 8 || (batch > 1 && !recordable && woq_env_on()));
     const tolerance tol    = onednn ? tolerance{ 1e-2f, 5e-2f } : tolerance{ 1e-3f, 1e-2f };
     return { onednn, tol };
 }
 
 // Which arm served the MUL_MAT. With GGML_SYCL_ONEDNN_WOQ_Q8 on, a case of 2 columns or more must have run the oneDNN
-// arm that reads the stored int8 plane; with it off, no case may have, nor may one of a single column or one whose op
-// sets an accumulator precision. Numerics alone do not tell: the dequantising fallback gives the same result.
+// arm that reads the stored int8 plane; with it off, no case may have, nor may one of a single column, one whose op
+// sets an accumulator precision, or one of up to 8 columns in a graph that may be recorded. Numerics alone do not tell:
+// the dequantising fallback gives the same result.
 void check_woq_arm(const char *        name,
                    const std::string & trace,
                    int64_t             ncols,
                    int64_t             rows,
                    int64_t             batch,
-                   bool                prec_set) {
-    const bool        want_woq = woq_env_on() && expected_route(batch, prec_set).onednn_route;
+                   bool                prec_set,
+                   bool                recordable = false) {
+    const bool        want_woq = woq_env_on() && expected_route(batch, prec_set, recordable).onednn_route;
     const std::string shape =
         " M=" + std::to_string(batch) + " K=" + std::to_string(ncols) + " N=" + std::to_string(rows) + " arm=woq_q8";
     bool        ran = false;
@@ -637,6 +643,7 @@ void check_woq_arm(const char *        name,
     fail_case(name, "%s",
               want_woq   ? "GGML_SYCL_ONEDNN_WOQ_Q8 is on and the oneDNN WoQ arm did not run" :
               prec_set   ? "the op sets an accumulator precision and the oneDNN WoQ arm ran" :
+              recordable ? "a product in a graph that may be recorded ran the oneDNN WoQ arm" :
               batch == 1 ? "a product of one column ran the oneDNN WoQ arm" :
                            "GGML_SYCL_ONEDNN_WOQ_Q8 is off and the oneDNN WoQ arm ran");
     std::printf("%s", seen.empty() ? "     (no onednn_woq_q8 trace line)\n" : seen.c_str());
@@ -691,49 +698,214 @@ void run_mul_mat_case(ggml_backend_t backend,
     check_woq_arm(name.c_str(), trace, ncols, rows, batch, prec_set);
 }
 
-// A few columns through one graph computed four times with new activations each time: the second compute records it
-// and the later ones replay it (main lowers GGML_SYCL_GRAPH_MIN_NODES so that a one-node graph is recorded).
-void run_mul_mat_replay_case(ggml_backend_t backend, weight_route route, int64_t ncols, int64_t rows, int64_t batch) {
-    const std::string name = case_label("mul_mat_replay", route, ncols, rows, batch);
-    weight_fixture    fx(backend, route, name.c_str());
+// A backend context of its own. A recorded graph is keyed by the graph's shapes, so on a shared context a later case
+// of the same shapes could replay an earlier case's recording against that case's buffers. Declared before the fixture,
+// so the fixture's buffers are freed first.
+struct own_backend {
+    ggml_backend_t backend = ggml_backend_sycl_init(0);
+
+    own_backend() = default;
+
+    ~own_backend() {
+        if (backend) {
+            ggml_backend_free(backend);
+        }
+    }
+
+    own_backend(const own_backend &)             = delete;
+    own_backend & operator=(const own_backend &) = delete;
+};
+
+// One MUL_MAT of `batch` columns over the fixture's weight: its activations and its result.
+struct product {
+    int64_t       batch = 0;
+    ggml_tensor * input = nullptr;
+    ggml_tensor * out   = nullptr;
+
+    product(const weight_fixture & fx, int64_t ncols, int64_t batch_, const char * input_name) : batch(batch_) {
+        input = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, ncols, batch);
+        ggml_set_name(input, input_name);
+        out = ggml_mul_mat(fx.ctx, fx.weight, input);
+    }
+};
+
+// The weight's bytes and the values the two references are computed from.
+struct weight_values {
+    std::vector<block_q8_0_test> aos;
+    std::vector<float>           w;
+    std::vector<float>           w_old;
+
+    weight_values(int64_t ncols, int64_t rows, uint32_t seed) :
+        aos(make_q8_0_aos(ncols, rows, 1, seed)),
+        w(dequantize_aos(aos, ncols, rows)),
+        w_old(dequantize_aos(old_order_control_aos(aos, ncols, rows, 1), ncols, rows)) {}
+};
+
+// New activations for every product of the graph, one compute, each result against its references, and the arm check
+// on the compute's trace. `recordable` says the graph's first product has one column.
+bool compute_products(weight_fixture &               fx,
+                      ggml_cgraph *                  graph,
+                      const std::vector<product *> & products,
+                      const weight_values &          values,
+                      const std::string &            name,
+                      int64_t                        ncols,
+                      int64_t                        rows,
+                      uint32_t                       seed,
+                      bool                           recordable) {
+    std::vector<std::vector<float>> acts;
+    for (const product * p : products) {
+        acts.push_back(make_activations(ncols, p->batch, seed + static_cast<uint32_t>(acts.size())));
+        ggml_backend_tensor_set(p->input, acts.back().data(), 0, acts.back().size() * sizeof(float));
+    }
+    stderr_capture capture;
+    if (!capture.capturing()) {
+        fail_case(name.c_str(), "stderr capture failed (tmpfile or dup), so the arm check has no trace");
+        return false;
+    }
+    const bool        computed = fx.compute_graph(graph);
+    const std::string trace    = capture.finish();
+    if (!computed) {
+        return false;
+    }
+    for (size_t i = 0; i < products.size(); ++i) {
+        const int64_t        batch  = products[i]->batch;
+        const mul_mat_expect expect = expected_route(batch, false, recordable);
+        check_against_references((name + " n=" + std::to_string(batch)).c_str(), read_f32(products[i]->out),
+                                 reference_mul_mat(values.w, acts[i], ncols, rows, batch, !expect.onednn_route),
+                                 reference_mul_mat(values.w_old, acts[i], ncols, rows, batch, !expect.onednn_route),
+                                 expect.tol, expect.onednn_route ? "onednn-route" : "q8_1-route");
+    }
+    // In a graph that may be recorded no product runs the arm, so one product's check covers the whole trace; any
+    // other graph here holds one product.
+    check_woq_arm(name.c_str(), trace, ncols, rows, products.back()->batch, false, recordable);
+    return true;
+}
+
+bool graphs_on(ggml_backend_t backend) {
+    return ggml_sycl::test_backend_supports_graphs(backend) && !ggml_sycl::test_backend_graphs_disabled(backend);
+}
+
+// A graph whose first product has one column and whose second has a few, computed four times with new activations: the
+// second compute records it and the later ones replay it (main lowers GGML_SYCL_GRAPH_MIN_NODES so that a graph this
+// small is recorded). The few columns keep the decode kernels.
+void run_mul_mat_mixed_replay_case(weight_route route, int64_t ncols, int64_t rows, int64_t batch) {
+    const std::string name = case_label("mul_mat_mixed_replay", route, ncols, rows, batch);
+    own_backend       own;
+    if (!own.backend) {
+        fail_case(name.c_str(), "no second backend context");
+        return;
+    }
+    weight_fixture fx(own.backend, route, name.c_str());
     if (!fx.make_weight("blk.0.attn_q.weight", ncols, rows, 1)) {
         return;
     }
-    ggml_tensor * input = ggml_new_tensor_2d(fx.ctx, GGML_TYPE_F32, ncols, batch);
-    ggml_set_name(input, "q8_kbn_input_replay");
-    ggml_tensor * out   = ggml_mul_mat(fx.ctx, fx.weight, input);
+    product       one(fx, ncols, 1, "q8_kbn_input_mixed_1");
+    product       few(fx, ncols, batch, "q8_kbn_input_mixed_n");
     ggml_cgraph * graph = ggml_new_graph(fx.ctx);
-    ggml_build_forward_expand(graph, out);
+    ggml_build_forward_expand(graph, one.out);
+    ggml_build_forward_expand(graph, few.out);
 
-    const std::vector<block_q8_0_test> aos     = make_q8_0_aos(ncols, rows, 1, 51);
-    const std::vector<block_q8_0_test> old_aos = old_order_control_aos(aos, ncols, rows, 1);
-    if (!fx.upload(aos, true) || !fx.assert_soa("after upload")) {
+    const weight_values values(ncols, rows, 51);
+    if (!fx.upload(values.aos, true) || !fx.assert_soa("after upload")) {
         return;
     }
-    const std::vector<float> w        = dequantize_aos(aos, ncols, rows);
-    const std::vector<float> w_old    = dequantize_aos(old_aos, ncols, rows);
-    const mul_mat_expect     expect   = expected_route(batch, false);
-    const uint64_t           replayed = ggml_sycl::test_backend_graph_replay_count(backend);
     for (uint32_t pass = 0; pass < 4; ++pass) {
-        const std::vector<float> act = make_activations(ncols, batch, 60 + pass);
-        ggml_backend_tensor_set(input, act.data(), 0, act.size() * sizeof(float));
-        if (!fx.compute_graph(graph)) {
+        if (!compute_products(fx, graph, { &one, &few }, values, name + " pass=" + std::to_string(pass), ncols, rows,
+                              60 + 2 * pass, true)) {
             return;
         }
-        const std::string pass_name = name + " pass=" + std::to_string(pass);
-        check_against_references(pass_name.c_str(), read_f32(out),
-                                 reference_mul_mat(w, act, ncols, rows, batch, !expect.onednn_route),
-                                 reference_mul_mat(w_old, act, ncols, rows, batch, !expect.onednn_route), expect.tol,
-                                 expect.onednn_route ? "onednn-route" : "q8_1-route");
     }
-    const uint64_t replays = ggml_sycl::test_backend_graph_replay_count(backend) - replayed;
-    const bool     graphs =
-        ggml_sycl::test_backend_supports_graphs(backend) && !ggml_sycl::test_backend_graphs_disabled(backend);
+    const uint64_t replays = ggml_sycl::test_backend_graph_replay_count(own.backend);
     std::printf("     [%s] replayed computes: %llu (graphs %s)\n", name.c_str(),
-                static_cast<unsigned long long>(replays), graphs ? "on" : "off");
-    if (graphs && replays == 0) {
+                static_cast<unsigned long long>(replays), graphs_on(own.backend) ? "on" : "off");
+    if (graphs_on(own.backend) && replays == 0) {
         fail_case(name.c_str(), "four computes of one graph replayed none");
     }
+}
+
+// A graph that holds only a few columns is a prompt graph: it runs the arm and is never recorded.
+void run_mul_mat_few_replay_case(weight_route route, int64_t ncols, int64_t rows, int64_t batch) {
+    const std::string name = case_label("mul_mat_few_replay", route, ncols, rows, batch);
+    own_backend       own;
+    if (!own.backend) {
+        fail_case(name.c_str(), "no second backend context");
+        return;
+    }
+    weight_fixture fx(own.backend, route, name.c_str());
+    if (!fx.make_weight("blk.0.attn_q.weight", ncols, rows, 1)) {
+        return;
+    }
+    product       few(fx, ncols, batch, "q8_kbn_input_few");
+    ggml_cgraph * graph = ggml_new_graph(fx.ctx);
+    ggml_build_forward_expand(graph, few.out);
+
+    const weight_values values(ncols, rows, 52);
+    if (!fx.upload(values.aos, true) || !fx.assert_soa("after upload")) {
+        return;
+    }
+    for (uint32_t pass = 0; pass < 4; ++pass) {
+        if (!compute_products(fx, graph, { &few }, values, name + " pass=" + std::to_string(pass), ncols, rows,
+                              70 + pass, false)) {
+            return;
+        }
+    }
+    const uint64_t replays = ggml_sycl::test_backend_graph_replay_count(own.backend);
+    if (replays != 0) {
+        fail_case(name.c_str(), "a graph of a few columns replayed %llu computes",
+                  static_cast<unsigned long long>(replays));
+    }
+}
+
+// Graphs of 2, 3 and 4 columns with one-column graphs of the same weight between them on one context. A one-column graph
+// runs twice before each, so that it can be recorded again: the prompt graph drops the recording.
+void run_mul_mat_alternating_case(weight_route route, int64_t ncols, int64_t rows) {
+    const std::string name = case_label("mul_mat_alternating", route, ncols, rows, 0);
+    own_backend       own;
+    if (!own.backend) {
+        fail_case(name.c_str(), "no second backend context");
+        return;
+    }
+    weight_fixture fx(own.backend, route, name.c_str());
+    if (!fx.make_weight("blk.0.attn_q.weight", ncols, rows, 1)) {
+        return;
+    }
+    product                    one(fx, ncols, 1, "q8_kbn_input_alt_1");
+    std::vector<product>       few       = { product(fx, ncols, 2, "q8_kbn_input_alt_2"),
+                                             product(fx, ncols, 3, "q8_kbn_input_alt_3"),
+                                             product(fx, ncols, 4, "q8_kbn_input_alt_4") };
+    ggml_cgraph *              one_graph = ggml_new_graph(fx.ctx);
+    std::vector<ggml_cgraph *> few_graphs;
+    ggml_build_forward_expand(one_graph, one.out);
+    for (const product & p : few) {
+        few_graphs.push_back(ggml_new_graph(fx.ctx));
+        ggml_build_forward_expand(few_graphs.back(), p.out);
+    }
+
+    const weight_values values(ncols, rows, 53);
+    if (!fx.upload(values.aos, true) || !fx.assert_soa("after upload")) {
+        return;
+    }
+    uint32_t seed = 80;
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0; i < few.size(); ++i) {
+            const std::string step = name + " pass=" + std::to_string(pass) + " before=" + std::to_string(few[i].batch);
+            for (int k = 0; k < 2; ++k) {
+                if (!compute_products(fx, one_graph, { &one }, values, step, ncols, rows, seed++, true)) {
+                    return;
+                }
+            }
+            const uint64_t before = ggml_sycl::test_backend_graph_replay_count(own.backend);
+            if (!compute_products(fx, few_graphs[i], { &few[i] }, values, step, ncols, rows, seed++, false)) {
+                return;
+            }
+            if (ggml_sycl::test_backend_graph_replay_count(own.backend) != before) {
+                fail_case(step.c_str(), "a graph of a few columns was replayed");
+            }
+        }
+    }
+    std::printf("     [%s] replayed one-column computes: %llu (graphs %s)\n", name.c_str(),
+                static_cast<unsigned long long>(ggml_sycl::test_backend_graph_replay_count(own.backend)),
+                graphs_on(own.backend) ? "on" : "off");
 }
 
 // A prompt through a 3-D weight runs one GEMM per matrix, each on its own rows of the one stored plane. The WoQ arm
@@ -834,7 +1006,8 @@ int main(int, char ** argv) {
     // dense weight coalesced in a device buffer; the second prints which arm served each MUL_MAT.
     setenv("GGML_SYCL_Q8_DENSE_LAYOUT", "soa", 1);
     setenv("GGML_SYCL_MUL_MAT_ROUTE_TRACE", "1", 1);
-    // For the replay case: a one-node graph is recorded. A graph computed once, as every other case is, never records.
+    // For the replay cases: a graph of one or two nodes is recorded. A graph computed once, as every other case is,
+    // never records.
     setenv("GGML_SYCL_GRAPH_MIN_NODES", "1", 1);
 
     ggml_backend_t backend = ggml_backend_sycl_init(0);
@@ -864,7 +1037,9 @@ int main(int, char ** argv) {
         run_mul_mat_case(backend, route, 1024, 45, 4);
         run_mul_mat_case(backend, route, 800, 19, 5);
         run_mul_mat_case(backend, route, 224, 37, 4, GGML_PREC_BF16);
-        run_mul_mat_replay_case(backend, route, 224, 37, 4);
+        run_mul_mat_mixed_replay_case(route, 224, 37, 4);
+        run_mul_mat_few_replay_case(route, 224, 37, 4);
+        run_mul_mat_alternating_case(route, 224, 37);
         // Prompt: a batch above the MMVQ limit and above the oneDNN prompt minimum.
         run_mul_mat_case(backend, route, 1024, 45, 24);
         run_mul_mat_case(backend, route, 224, 37, 24);
