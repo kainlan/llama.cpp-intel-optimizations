@@ -299,3 +299,11 @@ def test_whole_lines(gate):
     for wrong in [[prefix + record], [prefix + record, prefix + 'b\n'], [prefix + record, prefix + record, 'b\n']]:
         with pytest.raises(ValueError, match='log prefix'):
             list(gate.whole_lines(wrong))
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-q"]))

@@ -222,3 +222,11 @@ def test_replay_role_and_evidence(capture):
         record(arm, doc, **{field: value})
         with pytest.raises(ValueError, match='different ' + field):
             gate.check(history, wallref, ref, arm)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-q"]))
