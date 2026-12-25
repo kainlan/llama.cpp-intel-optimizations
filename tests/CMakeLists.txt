@@ -639,6 +639,12 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     set_tests_properties(test-sycl-cow-chunked-vector PROPERTIES LABELS "sycl;hostonly" TIMEOUT 30)
 endif()
 
+# Which Qwen4 MoE blocks the one-launch decode chain takes and why it declines the others (ggml-sycl/qwen4-decode-moe.hpp).
+# The plan part needs no SYCL, so the test builds graphs and links ggml-base only: no SYCL runtime, no device.
+llama_build_and_test(test-sycl-qwen4-decode-moe-plan.cpp LABEL "sycl hostonly" LINK ggml-base)
+target_include_directories(test-sycl-qwen4-decode-moe-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src
+                                                                  ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
+
 # The in-place compaction the unified cache's deferred-free walks drop their ready entries with: one pass, survivors in
 # order, each drop destroyed as soon as its visit returns true. ggml-sycl/vector-compact.hpp includes only the standard
 # library, so the test links nothing: no SYCL runtime is loaded and no device is opened.
@@ -860,6 +866,22 @@ if (GGML_SYCL AND GGML_SYCL_GRAPH AND NOT GGML_BACKEND_DL)
     target_compile_options(test-sycl-q4-projections PRIVATE "-fsycl")
     target_link_options(test-sycl-q4-projections PRIVATE "-fsycl")
     set_tests_properties(test-sycl-q4-projections PROPERTIES
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77)
+endif()
+
+# The fused Qwen4 decode MoE block on a device (ggml-sycl/qwen4-decode-moe.cpp) against the separate kernels and a float
+# reference. Synthetic Q8_0 weights in the shipped shapes, no model load; about 2 GB of device memory.
+if (GGML_SYCL AND GGML_SYCL_GRAPH AND NOT GGML_BACKEND_DL)
+    llama_build_and_test(test-sycl-qwen4-decode-moe.cpp LABEL "sycl gpu-serial" LINK ggml-sycl ggml-base)
+    target_include_directories(test-sycl-qwen4-decode-moe PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src
+                                                                  ${CMAKE_SOURCE_DIR}/ggml/src/ggml-sycl
+                                                                  ${CMAKE_SOURCE_DIR}/ggml/include)
+    target_compile_definitions(test-sycl-qwen4-decode-moe PRIVATE GGML_SYCL_GRAPH GGML_SYCL_WARP_SIZE=32)
+    target_compile_options(test-sycl-qwen4-decode-moe PRIVATE "-fsycl")
+    target_link_options(test-sycl-qwen4-decode-moe PRIVATE "-fsycl")
+    set_tests_properties(test-sycl-qwen4-decode-moe PROPERTIES
         ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1"
         RUN_SERIAL TRUE
         SKIP_RETURN_CODE 77)
