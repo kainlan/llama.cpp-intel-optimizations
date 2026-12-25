@@ -505,6 +505,29 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     return cur;
 }
 
+namespace {
+
+// A graph names the K and V tensors of one form (llama_memory_hybrid_idx_context::get_kv_form), so it is reused only
+// in that form. Both graph builders add this input: with dense attention on every layer there is no k-pool input, and
+// the shapes of the two forms can be equal.
+class llm_graph_input_kv_form : public llm_graph_input_i {
+public:
+    explicit llm_graph_input_kv_form(llama_kv_form form) : form(form) {}
+
+    void set_input(const llama_ubatch * /*ubatch*/) override {}
+
+    bool can_reuse(const llm_graph_params & params) override {
+        const auto * mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx);
+
+        return mctx != nullptr && form == mctx->get_kv_form();
+    }
+
+private:
+    const llama_kv_form form;
+};
+
+}  // namespace
+
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
@@ -516,6 +539,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // qwen4exp always builds llama_memory_hybrid_idx, so this downcast is safe
     // the indexer cache inside it is absent when the GGUF has no indexer tensors
     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
+
+    res->add_input(std::make_unique<llm_graph_input_kv_form>(mctx_hyb->get_kv_form()));
 
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
     if (mctx_idx) {
@@ -680,6 +705,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     auto * inp_hyb = build_inp_mem_hybrid();
     const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
+
+    res->add_input(std::make_unique<llm_graph_input_kv_form>(mctx_hyb->get_kv_form()));
 
     // the draft memory has no recurrent layer, but its input still has to be allocated
     ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
@@ -870,9 +897,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
-        // the graph names the K and V tensors of one form
-        res &= form              == mctx->get_kv_form();
-        res &= n_group           == sel_group(params.cparams, params.ubatch, form);
+        res &= n_group           == sel_group(params.cparams, params.ubatch, mctx->get_kv_form());
 
         return res;
     }
@@ -914,7 +939,6 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
-    llama_kv_form form = LLAMA_KV_FORM_HOST;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -946,8 +970,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->form    = mctx_hyb->get_kv_form();
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, inp->form);
+    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, mctx_hyb->get_kv_form());
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
