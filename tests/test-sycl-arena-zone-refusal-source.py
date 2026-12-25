@@ -256,10 +256,12 @@ def claim_runtime_line_names_every_term(uc: str) -> bool:
         t in line
         for t in (
             "moe_host_scatter=%.1f KB",
+            "qwen4_gdn=%.1f KB",
             "moe_mmid_pool=%.1f MB",
             "mmq_src1=%.1f MB",
             "dequant_f16=%.1f MB",
             "unified_cache_get_planned_moe_host_scatter_scratch_bytes(dev_id) / 1024.0",
+            "unified_cache_get_planned_qwen4_gdn_scratch_bytes(dev_id) / 1024.0",
             "unified_cache_get_planned_moe_mmid_device_pool_bytes(dev_id)",
             "unified_cache_get_planned_mmq_src1_scratch_bytes(dev_id)",
             "unified_cache_get_planned_dequant_f16_scratch_bytes(dev_id)",

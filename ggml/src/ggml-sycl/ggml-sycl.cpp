@@ -166,6 +166,7 @@
 #include "ggml-sycl/q4-prompt.hpp"
 #include "ggml-sycl/quantize.hpp"
 #include "ggml-sycl/queue-profiling.hpp"
+#include "ggml-sycl/qwen4-decode-gdn.hpp"
 #include "ggml-sycl/qwen4-decode-moe.hpp"
 #include "ggml-sycl/repeat_back.hpp"
 #include "ggml-sycl/residency-probe.hpp"
@@ -16874,7 +16875,7 @@ static void ggml_sycl_put_back_ring_terms(int device, const ggml_sycl::load_publ
     with_ring.restore(device, ggml_sycl::LOAD_PUBLISHED_GROUP_RING | ggml_sycl::LOAD_PUBLISHED_GROUP_GRAPH |
                                   ggml_sycl::LOAD_PUBLISHED_GROUP_NONFA | ggml_sycl::LOAD_PUBLISHED_GROUP_CONTROL |
                                   ggml_sycl::LOAD_PUBLISHED_GROUP_SCATTER | ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMVQ |
-                                  ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMID);
+                                  ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMID | ggml_sycl::LOAD_PUBLISHED_GROUP_QWEN4_GDN);
 }
 
 // The per-device planner inputs an inventory carries, as ggml_sycl_inventory_publish_planner_inputs() published them.
@@ -21067,12 +21068,13 @@ struct ggml_sycl_runtime_pending_terms {
     size_t compute_term_bytes  = 0;  // the load's planned compute term
     size_t state_term_bytes    = 0;  // the load's planned state term
     size_t host_scatter_bytes  = 0;  // the planned host-expert scatter scratch this context does not hold yet
+    size_t qwen4_gdn_bytes     = 0;  // the planned Qwen4 recurrent-layer scratch this context does not hold yet
     size_t mmid_pools_bytes    = 0;  // the next plan's MMID workspace pools on the device
     size_t nextn_dev_bytes     = 0;  // the planned device next-n rows that no buffer holds yet
 
     size_t sum() const {
-        return dense_scratch_bytes + compute_term_bytes + state_term_bytes + host_scatter_bytes + mmid_pools_bytes +
-               nextn_dev_bytes;
+        return dense_scratch_bytes + compute_term_bytes + state_term_bytes + host_scatter_bytes + qwen4_gdn_bytes +
+               mmid_pools_bytes + nextn_dev_bytes;
     }
 };
 
@@ -21165,6 +21167,7 @@ static void ggml_sycl_log_ring_refusal_runtime_terms(int device, const ggml_sycl
     const ggml_sycl::moe_control_requirement control =
         ggml_sycl::unified_cache_get_planned_moe_control_requirement(device);
     const size_t host_scatter = ggml_sycl::unified_cache_get_planned_moe_host_scatter_scratch_bytes(device);
+    const size_t qwen4_gdn    = ggml_sycl::unified_cache_get_planned_qwen4_gdn_scratch_bytes(device);
     const size_t compute      = ggml_sycl::unified_cache_get_planned_compute_term_bytes(device);
     const size_t state        = ggml_sycl::unified_cache_get_planned_state_term_bytes(device);
     const size_t mmid_pool    = ggml_sycl::unified_cache_get_planned_moe_mmid_device_pool_bytes(device);
@@ -21195,27 +21198,30 @@ static void ggml_sycl_log_ring_refusal_runtime_terms(int device, const ggml_sycl
 
     GGML_LOG_WARN(
         "[SYCL-PLAN] %sRUNTIME zone terms (bytes): device=%d n_ubatch=%u; admission: zone=%zu used=%zu available=%zu "
-        "pending=%zu (dense_scratch=%zu compute=%zu state=%zu host_scatter_unheld=%zu mmid_pools=%zu "
-        "nextn_dev_unheld=%zu unattributed=%zu; txn_inputs=%d) net=%zu ring_request=%zu (weights=%zu activation=%zu "
+        "pending=%zu (dense_scratch=%zu compute=%zu state=%zu host_scatter_unheld=%zu qwen4_gdn_unheld=%zu "
+        "mmid_pools=%zu nextn_dev_unheld=%zu unattributed=%zu; txn_inputs=%d) net=%zu ring_request=%zu (weights=%zu "
+        "activation=%zu "
         "output=%zu per slot, "
         "depth=%u) admission_slots (activation=%zu output=%zu) candidate_kv_zone_part=%zu (activation=%d output=%d "
         "headroom=%zu kv_capacity=%zu kv=%zu compute_reserve=%zu largest_block=%zu budget_room=%zu); plan, recomputed "
         "from the terms published now (ring restored to n_ubatch=%u; on a publish dense is this transaction's "
         "re-plan): answerable=%d floor=%zu requirement=%zu zone_for_requirement=%zu fixed=%zu (pipeline=%zu "
-        "control=%zu host_scatter=%zu plan_compute=%zu plan_state=%zu mmid_pool=%zu nextn_dev=%zu) dense=%zu "
+        "control=%zu host_scatter=%zu qwen4_gdn=%zu plan_compute=%zu plan_state=%zu mmid_pool=%zu nextn_dev=%zu) "
+        "dense=%zu "
         "(mmq_src1=%zu "
         "dequant_f16=%zu, each of %zu context(s); dense_at_txn_start=%zu) ring_runtime=%zu (ring=%zu "
         "restored_kv_zone_part=%zu)\n",
         v.probe_mode ? "probe: " : "", device, v.n_ubatch, v.zone_bytes, v.used_bytes, v.available_bytes, pending_bytes,
         pending.dense_scratch_bytes, pending.compute_term_bytes, pending.state_term_bytes, pending.host_scatter_bytes,
-        pending.mmid_pools_bytes, pending.nextn_dev_bytes, unattributed, v.kv_zone ? 1 : 0, v.net_bytes, v.ring_request,
-        v.weight_slot_bytes, v.activation_bytes, v.output_bytes, v.ring_depth, a.activation_slot_bytes,
-        a.output_slot_bytes, a.kv_zone_bytes, a.activation_in_kv_zone ? 1 : 0, a.output_in_kv_zone ? 1 : 0,
-        a.kv_zone_headroom_bytes, v.kv_zone ? v.kv_zone->kv_capacity_bytes : 0, v.kv_zone ? v.kv_zone->kv_bytes : 0,
-        a.compute_reserve_bytes, v.kv_largest_block, v.kv_zone ? v.kv_zone->budget_room_bytes : 0, v.restored_n_ubatch,
-        answerable ? 1 : 0, floor_bytes, requirement, planned_zone, fixed, pipeline, control.bytes, host_scatter,
-        compute, state, mmid_pool, ggml_sycl::unified_cache_get_planned_nextn_dev_bytes(device), dense, mmq_src1,
-        dequant_f16, contexts, v.kv_zone ? v.kv_zone->dense_at_txn_start_bytes : 0, ring_runtime, ring, ring_kv);
+        pending.qwen4_gdn_bytes, pending.mmid_pools_bytes, pending.nextn_dev_bytes, unattributed, v.kv_zone ? 1 : 0,
+        v.net_bytes, v.ring_request, v.weight_slot_bytes, v.activation_bytes, v.output_bytes, v.ring_depth,
+        a.activation_slot_bytes, a.output_slot_bytes, a.kv_zone_bytes, a.activation_in_kv_zone ? 1 : 0,
+        a.output_in_kv_zone ? 1 : 0, a.kv_zone_headroom_bytes, v.kv_zone ? v.kv_zone->kv_capacity_bytes : 0,
+        v.kv_zone ? v.kv_zone->kv_bytes : 0, a.compute_reserve_bytes, v.kv_largest_block,
+        v.kv_zone ? v.kv_zone->budget_room_bytes : 0, v.restored_n_ubatch, answerable ? 1 : 0, floor_bytes, requirement,
+        planned_zone, fixed, pipeline, control.bytes, host_scatter, qwen4_gdn, compute, state, mmid_pool,
+        ggml_sycl::unified_cache_get_planned_nextn_dev_bytes(device), dense, mmq_src1, dequant_f16, contexts,
+        v.kv_zone ? v.kv_zone->dense_at_txn_start_bytes : 0, ring_runtime, ring, ring_kv);
 }
 
 static ggml_sycl_ring_replan_result ggml_sycl_replan_pp_moe_onednn_ring(
@@ -21550,6 +21556,7 @@ struct ggml_sycl_scratch_shares {
     uint32_t f16_src0     = 0;
     uint32_t f16_src1     = 0;
     uint32_t host_scatter = 0;
+    uint32_t qwen4_gdn    = 0;
 };
 
 static ggml_sycl_scratch_shares ggml_sycl_scratch_shares_drawn(int                               d,
@@ -21581,8 +21588,9 @@ static ggml_sycl_scratch_shares ggml_sycl_scratch_shares_drawn(int              
 //
 // A load with an MTP head runs two contexts on one device, one after the other in one thread, and each holds its own
 // buffers. The load says so (unified_cache_get_planned_dense_scratch_contexts), and the hold is then every share that
-// no live context has drawn yet, the host scatter scratch's included, whichever context refreshes it. The teardown of
-// the context that refreshed last drops it until the other one's next graph entry publishes it again.
+// no live context has drawn yet, the host scatter and Qwen4 recurrent-layer scratches' included, whichever context
+// refreshes it. The teardown of the context that refreshed last drops it until the other one's next graph entry
+// publishes it again.
 //
 // A hold persists while a buffer is short of its plan, including for a graph that counts no node for it: such a
 // graph proves nothing about the next one (a PP graph can draw what a decode graph does not). The idle part is
@@ -21602,6 +21610,7 @@ static void ggml_sycl_planned_scratch_hold_refresh(ggml_backend_sycl_context & c
         { ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(d, true),
          ctx.dequant_f16_src1_scratch.capacity(d) },
         { 0, 0 }, // the host scatter scratch, held only for more than one context
+        { 0, 0 }, // the Qwen4 recurrent-layer scratch, held likewise
     };
     const uint32_t contexts = ggml_sycl::unified_cache_get_planned_dense_scratch_contexts(d);
     if (contexts > 1) {
@@ -21611,9 +21620,11 @@ static void ggml_sycl_planned_scratch_hold_refresh(ggml_backend_sycl_context & c
         buffers[1]                             = { buffers[1].plan * (contexts - drawn.f16_src0), 0 };
         buffers[2]                             = { buffers[2].plan * (contexts - drawn.f16_src1), 0 };
         buffers[3]                             = { scatter * (contexts - drawn.host_scatter), 0 };
+        const size_t gdn                       = ggml_sycl::unified_cache_get_planned_qwen4_gdn_scratch_bytes(d);
+        buffers[4]                             = { gdn * (contexts - drawn.qwen4_gdn), 0 };
     }
     size_t hold = 0;
-    if (!ggml_sycl::zone_planned_scratch_hold_bytes(buffers, 4, &hold)) {
+    if (!ggml_sycl::zone_planned_scratch_hold_bytes(buffers, 5, &hold)) {
         hold = 0;  // an overflowing plan was published as zero; there is nothing coherent to hold
     }
     ggml_sycl::unified_cache_set_planned_scratch_hold(d, hold, ctx.planned_scratch_owner);
@@ -21688,6 +21699,30 @@ static void ggml_sycl_moe_host_scatter_claim_plan(ggml_backend_sycl_context & ct
         "per run of adjacent rows (llama.cpp-cre6)\n",
         d, planned / 1024.0, ctx.moe_host_scatter_scratch.capacity(d) / 1024.0,
         (cache ? cache->zone_available(ggml_sycl::vram_zone_id::RUNTIME) : 0) / (1024.0 * 1024.0));
+}
+
+// llama.cpp-p1ia: claim the planned scratch of the fused Qwen4 recurrent-layer stages when the runtime-context
+// transaction publishes, as the scatter scratch above and through the same allocator. A recorded graph keeps the
+// block's address, and the zone can be full by the time a graph is recorded. Every context on the device claims its
+// own. A claim the zone cannot meet is reported, not fatal: the first stage asks once more, and after a refusal every
+// stage of the context keeps the ordinary kernels.
+static void ggml_sycl_qwen4_gdn_claim_plan(ggml_backend_sycl_context & ctx) {
+    const int    d       = ctx.device;
+    const size_t planned = ggml_sycl::unified_cache_get_planned_qwen4_gdn_scratch_bytes(d);
+    if (planned == 0 || ctx.qwen4_gdn_scratch.capacity(d) >= planned) {
+        return;
+    }
+    if (ctx.qwen4_gdn_scratch.ensure_buffer(planned, d, *ctx.stream(d, 0)) != nullptr) {
+        GGML_LOG_INFO("[SYCL-PLAN] Qwen4 recurrent-layer scratch claimed on device %d: %.1f KB (RUNTIME zone)\n", d,
+                      ctx.qwen4_gdn_scratch.capacity(d) / 1024.0);
+        return;
+    }
+    ggml_sycl::unified_cache * cache = ggml_sycl::get_unified_cache_for_device(d);
+    GGML_LOG_WARN(
+        "[QWEN4-GDN] device %d: the planned recurrent-layer scratch (%.1f KB) could not be claimed when the plan was "
+        "published (RUNTIME zone has %.1f MB free); a stage that cannot get it keeps the ordinary kernels "
+        "(llama.cpp-p1ia)\n",
+        d, planned / 1024.0, (cache ? cache->zone_available(ggml_sycl::vram_zone_id::RUNTIME) : 0) / (1024.0 * 1024.0));
 }
 
 // llama.cpp-kpjw, kept per owner (llama.cpp-45qo): a model whose own dense scratch figure overflowed its sizing
@@ -22751,6 +22786,16 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
         ring_kv_zone.pending_terms.host_scatter_bytes =
             ring_kv_zone.runtime_pending_bytes - ring_kv_zone.pending_terms.sum();
     }
+    // The Qwen4 recurrent-layer scratch (llama.cpp-p1ia), by the same rule.
+    {
+        const size_t qwen4_gdn_planned = ggml_sycl::unified_cache_get_planned_qwen4_gdn_scratch_bytes(ctx->device);
+        const size_t qwen4_gdn_held    = ctx->qwen4_gdn_scratch.capacity(ctx->device);
+        ring_kv_zone.runtime_pending_bytes +=
+            qwen4_gdn_planned > qwen4_gdn_held ? qwen4_gdn_planned - qwen4_gdn_held : 0;
+        ring_kv_zone.runtime_pending_bytes += qwen4_gdn_planned * (scratch_contexts - 1 - others_drawn.qwen4_gdn);
+        ring_kv_zone.pending_terms.qwen4_gdn_bytes =
+            ring_kv_zone.runtime_pending_bytes - ring_kv_zone.pending_terms.sum();
+    }
     // The next plan's pools are pending RUNTIME bytes when this transaction materializes them (a changed workspace
     // plan: the current plan's pools, still allocated, are then already missing from the RUNTIME zone's free space,
     // so they are counted twice, which is conservative), and when no context holds them yet (a load_end deferral the
@@ -22963,6 +23008,7 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     ggml_sycl_mmq_src1_claim_plan(*ctx);
     // So is the host-expert MoE scatter scratch (llama.cpp-cre6); the ring re-plan above left it that room.
     ggml_sycl_moe_host_scatter_claim_plan(*ctx);
+    ggml_sycl_qwen4_gdn_claim_plan(*ctx);
     ggml_sycl_planned_scratch_hold_refresh(*ctx);
     // This plan's own reserve is what the realized-spill check (try_candidate, after sched_reserve()) must see, not a losing rung's.
     ggml_sycl::unified_cache_begin_planned_hold_epoch(ctx->device, ctx->planned_scratch_owner, next_kv_info.n_ubatch,
@@ -42444,7 +42490,7 @@ static ggml_sycl_scratch_shares ggml_sycl_scratch_shares_drawn(int              
     if (d < 0 || d >= GGML_SYCL_MAX_DEVICES) {
         return shares;
     }
-    std::vector<size_t> held[4];
+    std::vector<size_t> held[5];
     {
         std::lock_guard<std::mutex> lock(g_backend_context_by_device_mutex);
         for (const ggml_backend_sycl_context * other : g_backend_context_by_device[d]) {
@@ -42455,6 +42501,7 @@ static ggml_sycl_scratch_shares ggml_sycl_scratch_shares_drawn(int              
             held[1].push_back(other->dequant_f16_src0_scratch.capacity(d));
             held[2].push_back(other->dequant_f16_src1_scratch.capacity(d));
             held[3].push_back(other->moe_host_scatter_scratch.capacity(d));
+            held[4].push_back(other->qwen4_gdn_scratch.capacity(d));
         }
     }
     auto drawn = [&](size_t plan, const std::vector<size_t> & capacities) {
@@ -42464,6 +42511,7 @@ static ggml_sycl_scratch_shares ggml_sycl_scratch_shares_drawn(int              
     shares.f16_src0     = drawn(ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(d, false), held[1]);
     shares.f16_src1     = drawn(ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(d, true), held[2]);
     shares.host_scatter = drawn(ggml_sycl::unified_cache_get_planned_moe_host_scatter_scratch_bytes(d), held[3]);
+    shares.qwen4_gdn    = drawn(ggml_sycl::unified_cache_get_planned_qwen4_gdn_scratch_bytes(d), held[4]);
     return shares;
 }
 
@@ -63132,6 +63180,9 @@ void ggml_backend_sycl_context::log_planned_scratch_stats() {
         const planned_scratch_stats * stats;
         size_t                        capacity;
         size_t                        planned;
+        // Behind an opt-in switch: its Q4R plan line is printed only when the block is held or planned, so a capture
+        // with the switch unset carries the lines scripts/check-q4r-receipt.py expects and no others.
+        bool                          q4r_optional = false;
     };
 
     for (int dev = 0; dev < GGML_SYCL_MAX_DEVICES; ++dev) {
@@ -63144,9 +63195,11 @@ void ggml_backend_sycl_context::log_planned_scratch_stats() {
              ggml_sycl::unified_cache_get_planned_dequant_f16_buffer_bytes(dev, true) },
             { "moe-host-scatter", &moe_host_scatter_scratch.stats(dev), moe_host_scatter_scratch.capacity(dev),
              ggml_sycl::unified_cache_get_planned_moe_host_scatter_scratch_bytes(dev) },
+            { "qwen4-gdn-decode", &qwen4_gdn_scratch.stats(dev), qwen4_gdn_scratch.capacity(dev),
+             ggml_sycl::unified_cache_get_planned_qwen4_gdn_scratch_bytes(dev), true },
         };
         for (const cohort_t & c : cohorts) {
-            if (dev == device && q4r_placement_enabled()) {
+            if (dev == device && q4r_placement_enabled() && (!c.q4r_optional || c.capacity != 0 || c.planned != 0)) {
                 std::fprintf(stderr, "[SYCL-Q4R-PLAN] scratch device=%d cohort=%s bytes=%zu planned=%zu\n", dev, c.name,
                              c.capacity, c.planned);
             }
@@ -63277,10 +63330,15 @@ ggml_backend_sycl_context::~ggml_backend_sycl_context() {
     ggml_sycl::drain_retained_handles(true);
     ggml_sycl_block_exec_dense_release(this);
     log_planned_scratch_stats();
+    if (const std::string counts = qwen4_gdn_counts.line(); !counts.empty()) {
+        GGML_LOG_INFO("[QWEN4-GDN] stages by outcome (a replayed recording is not counted again): %s\n",
+                      counts.c_str());
+    }
     mmvq_q8_activation_cache.release();
     dequant_f16_src0_scratch.release();
     dequant_f16_src1_scratch.release();
     moe_host_scatter_scratch.release();
+    qwen4_gdn_scratch.release();
     resident_decode_q8_scratch        = {};
     resident_decode_q8_scratch_bytes  = 0;
     resident_decode_q8_scratch_device = -1;
@@ -121602,16 +121660,22 @@ static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                
     return chain + g.count;
 }
 
-// What makes every block of this context keep its nodes: a recorded graph, a split, an offload, a probe or a trace.
-static bool ggml_sycl_qwen4_decode_moe_observed(ggml_backend_sycl_context & ctx) {
-    return ggml_sycl_fusion_env_disabled() || ctx.graph_recording_dispatch || ggml_sycl_graph_recording_this_thread() ||
-           g_sycl_tp_config.enabled || g_sycl_tp_config.is_multiprocess || ggml_sycl_info().total_gpu_count != 1 ||
+// What keeps the nodes of both fused Qwen4 decode stages on the ordinary path: a split, an offload, a probe or a trace.
+static bool ggml_sycl_qwen4_decode_observed(ggml_backend_sycl_context & ctx) {
+    return ggml_sycl_fusion_env_disabled() || g_sycl_tp_config.enabled || g_sycl_tp_config.is_multiprocess ||
+           ggml_sycl_info().total_gpu_count != 1 ||
            ggml_sycl_cpu_offload_active_for_compute(ggml_sycl_cpu_offload_enabled(), ggml_sycl_info().has_cpu_device,
                                                     &ctx) ||
            ggml_sycl_nan_check_enabled() || ggml_sycl::sycl_timeline_records_spans() ||
            ggml_sycl_kernel_profile_enabled() || ggml_sycl_op_timing_mode() ||
            ggml_sycl_mul_mat_route_trace_enabled() || ggml_sycl_tensor_trace_pattern() ||
            ggml_sycl_debug_sync_any_enabled() || routing_index_capture_enabled();
+}
+
+// A recorded graph keeps the MoE block's nodes too.
+static bool ggml_sycl_qwen4_decode_moe_observed(ggml_backend_sycl_context & ctx) {
+    return ctx.graph_recording_dispatch || ggml_sycl_graph_recording_this_thread() ||
+           ggml_sycl_qwen4_decode_observed(ctx);
 }
 
 static ggml_sycl_qwen4_moe_hooks ggml_sycl_qwen4_decode_moe_hooks(ggml_backend_sycl_context & ctx,
@@ -121626,6 +121690,9 @@ static ggml_sycl_qwen4_moe_hooks ggml_sycl_qwen4_decode_moe_hooks(ggml_backend_s
     };
     hooks.weight_aos = [](void * self, const ggml_tensor * w) {
         return static_cast<ggml_sycl_q4_bindings *>(self)->bind_weight(w);
+    };
+    hooks.why = [](void * self) {
+        return static_cast<ggml_sycl_q4_bindings *>(self)->fail;
     };
     hooks.expert_table = ggml_sycl_moe_decode_direct_table;
     hooks.owners       = &bindings.owners;
@@ -121701,6 +121768,50 @@ static int ggml_sycl_qwen4_decode_moe_dispatch(ggml_backend_sycl_context &      
 
     ggml_sycl_q4_bindings bindings{ ctx.device, {} };
     return ggml_sycl_qwen4_decode_moe_try(ctx, cgraph, i, end, ggml_sycl_qwen4_decode_moe_hooks(ctx, bindings));
+}
+
+// One end of a resident Qwen4 recurrent layer (qwen4-decode-gdn.hpp, GGML_SYCL_QWEN4_FUSED_DECODE=2) at node i,
+// ending before `end`; asked wherever the MoE block is. Unlike that block it also records into a command graph.
+// Returns the nodes consumed, or 0.
+static int ggml_sycl_qwen4_decode_gdn_dispatch(ggml_backend_sycl_context &                     ctx,
+                                               ggml_cgraph *                                   cgraph,
+                                               const int                                       i,
+                                               const int                                       end,
+                                               const std::unordered_set<const ggml_tensor *> * fused_nodes) {
+    const ggml_op op = cgraph->nodes[i]->op;
+    if (!ggml_sycl_qwen4_decode_gdn_enabled() || (op != GGML_OP_SSM_CONV && op != GGML_OP_RMS_NORM)) {
+        return 0;
+    }
+    ggml_sycl::qwen4_gdn::block b;
+    if (!ggml_sycl::qwen4_gdn::walk(cgraph, i, b)) {
+        return 0;
+    }
+    using ggml_sycl::qwen4_gdn::decline;
+    decline why = ggml_sycl_qwen4_decode_observed(ctx) ? decline::OBSERVERS :
+                  b.last >= end                        ? decline::RANGE :
+                                                         decline::NONE;
+    for (ggml_tensor * node : b.nodes) {
+        if (why == decline::NONE &&
+            ((fused_nodes && fused_nodes->count(node)) ||
+             ggml_sycl_moe_precomputed_skip_contains(g_moe_precomputed_mmid_skip, node, ctx.device))) {
+            why = decline::HELD;
+        }
+    }
+    if (why != decline::NONE) {
+        ctx.qwen4_gdn_counts.add(ggml_sycl_graph_recording_this_thread(), b.st, why);
+        return 0;
+    }
+    for (int n = i; n <= b.last; n++) {
+        const ggml_tensor * node = cgraph->nodes[n];
+        if (!ggml_sycl_is_noop(node)) {
+            flush_pending_cpu_scatter_if_consumed(node, ctx.device);
+            flush_pending_secondary_scatter_if_consumed(node, ctx.device);
+            flush_pending_attn_if_consumed(node, ctx.device);
+        }
+    }
+
+    ggml_sycl_q4_bindings bindings{ ctx.device, {} };
+    return ggml_sycl_qwen4_decode_gdn_try(ctx, cgraph, b, ggml_sycl_qwen4_decode_moe_hooks(ctx, bindings));
 }
 #endif
 
@@ -122814,6 +122925,17 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 !dense_run.ranges_active() && !do_nan_check && !timeline_spans_enabled) {
                 const int consumed =
                     ggml_sycl_qwen4_decode_moe_dispatch(*sycl_ctx, cgraph, i, cgraph->n_nodes, &fused_nodes);
+                if (consumed) {
+                    gpu_queue_dirty = true;
+                    i += consumed - 1;
+                    continue;
+                }
+            }
+            if ((node->op == GGML_OP_SSM_CONV || node->op == GGML_OP_RMS_NORM) && !disable_fusion &&
+                !cpu_offload_active && !host_compute_enabled && !dense_run.ranges_active() && !do_nan_check &&
+                !timeline_spans_enabled) {
+                const int consumed =
+                    ggml_sycl_qwen4_decode_gdn_dispatch(*sycl_ctx, cgraph, i, cgraph->n_nodes, &fused_nodes);
                 if (consumed) {
                     gpu_queue_dirty = true;
                     i += consumed - 1;
@@ -127508,12 +127630,15 @@ static bool moe_graph_dispatch_direct_node(ggml_backend_sycl_context * sycl_ctx,
     return true;
 }
 
-// The fused Qwen4 block at node i of a keyed split's direct run [.., end). True leaves i at the block's last node.
+// A fused Qwen4 stage at node i of a keyed split's run [.., end). True leaves i at the stage's last node.
 static bool moe_graph_dispatch_qwen4_block(ggml_backend_sycl_context * sycl_ctx,
                                            ggml_cgraph *               cgraph,
                                            int &                       i,
                                            const int                   end) {
-    const int consumed = ggml_sycl_qwen4_decode_moe_dispatch(*sycl_ctx, cgraph, i, end, nullptr);
+    int consumed = ggml_sycl_qwen4_decode_moe_dispatch(*sycl_ctx, cgraph, i, end, nullptr);
+    if (consumed == 0) {
+        consumed = ggml_sycl_qwen4_decode_gdn_dispatch(*sycl_ctx, cgraph, i, end, nullptr);
+    }
     if (consumed == 0) {
         return false;
     }
@@ -127593,7 +127718,9 @@ static void moe_graph_record_segment_slot(ggml_backend_sycl_context *           
             for (int i = item.start; i < item.end; i++) {
                 recording_node_index = i;
                 recording_node       = cgraph->nodes[i];
-                moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+                if (!moe_graph_dispatch_qwen4_block(sycl_ctx, cgraph, i, item.end)) {
+                    moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+                }
             }
             end_guard.open = false;
             seg_graph.end_recording();

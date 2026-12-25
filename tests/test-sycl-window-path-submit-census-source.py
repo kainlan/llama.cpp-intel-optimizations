@@ -217,6 +217,9 @@ FILES = [
     # the fused decode MoE block (router, gate and up, down): ggml_sycl_qwen4_decode_moe_dispatch (ggml-sycl.cpp) calls
     # ggml_sycl_qwen4_decode_moe_try for 1 to 4 rows of a resident Qwen4 layer; on unless GGML_SYCL_QWEN4_FUSED_DECODE=0
     "qwen4-decode-moe.cpp",
+    # the two ends of the resident recurrent layer: ggml_sycl_qwen4_decode_gdn_dispatch (ggml-sycl.cpp) calls
+    # ggml_sycl_qwen4_decode_gdn_try for 1 to 4 rows; opt-in with GGML_SYCL_QWEN4_FUSED_DECODE=2
+    "qwen4-decode-gdn.cpp",
 ]
 
 # Every other source under ggml/src/ggml-sycl that holds a launch-like call (either class, before any receiver or

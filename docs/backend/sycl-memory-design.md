@@ -4964,8 +4964,9 @@ the load too.
 
 A plan that is tried and discarded publishes nothing. While a plan is computed
 the planner publishes terms of its own: the MoE host scatter scratch for the
-experts it moved to host, the MoE CONTROL requirement, the MoE MMID workspace's
-device pools, the MoE batched MMVQ scratch bound, and the oneDNN Graph and
+experts it moved to host, the fused Qwen4 recurrent-layer scratch (opt-in), the
+MoE CONTROL requirement, the MoE MMID workspace's device pools, the MoE batched
+MMVQ scratch bound, and the oneDNN Graph and
 non-FA attention scratch shapes. The plan with the room is discarded here, so
 before the zones are sized the load puts those terms back as they stood before
 it planned with the room (`ggml_sycl::planner_published_terms` in
@@ -5047,7 +5048,8 @@ whatever holds the arena keeps the zones at the size an earlier load gave them,
 and the device-wide terms the load publishes from its inventory before the
 entry check (the PP MoE ring, the PP pipeline scratch) are this load's alone.
 The planner's own terms (the MoE CONTROL requirement, the host scatter scratch,
-the MoE MMID workspace's device pools) are published by the plan after that
+the Qwen4 recurrent-layer scratch, the MoE MMID workspace's device pools) are
+published by the plan after that
 check, so the entry check reads them as they stand: the last plan's on the
 device, or what an uncommitted load put back.
 

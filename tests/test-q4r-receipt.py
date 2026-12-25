@@ -3,6 +3,7 @@
 import importlib
 import json
 from pathlib import Path
+import re
 
 import pytest
 
@@ -11,6 +12,33 @@ import pytest
 def gate(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / 'scripts'))
     return importlib.import_module('check-q4r-receipt')
+
+
+def scratch_lines_printed(held):
+    """The cohorts whose plan line the backend prints at teardown, with `held` bytes in every opt-in cohort.
+
+    The table and the print condition are read from the backend source: running them takes a device context."""
+    source = (Path(__file__).resolve().parents[1] / 'ggml/src/ggml-sycl/ggml-sycl.cpp').read_text(encoding='utf-8')
+    body = source.split('void ggml_backend_sycl_context::log_planned_scratch_stats() {', 1)[1].split('\n}\n', 1)[0]
+    table = body.split('const cohort_t cohorts[] = {', 1)[1].split('};', 1)[0]
+    condition = re.search(r'if \((dev == device.*?)\) \{', body, re.S).group(1)
+    for old, new in [('&&', ' and '), ('||', ' or '), ('q4r_placement_enabled()', 'True'), ('c.', '')]:
+        condition = condition.replace(old, new)
+    condition = '(' + re.sub(r'!(?!=)', ' not ', condition) + ')'
+    printed = []
+    for row in re.split(r'\n\s*\{ "', table)[1:]:
+        optional = re.search(r',\s*true\s*\},', row) is not None
+        bytes_ = held if optional else 0
+        values = {'dev': 0, 'device': 0, 'q4r_optional': optional, 'capacity': bytes_, 'planned': bytes_}
+        if eval(condition, {'__builtins__': {}}, values):
+            printed.append(row.split('"', 1)[0])
+    return printed
+
+
+def test_backend_prints_the_checkers_scratch_cohorts(gate):
+    expected = [line.split('cohort=')[1].split()[0] for line in gate.scratch(False)]
+    assert scratch_lines_printed(0) == expected
+    assert scratch_lines_printed(74752) == expected + ['qwen4-gdn-decode']
 
 
 def proof(path, serial):
