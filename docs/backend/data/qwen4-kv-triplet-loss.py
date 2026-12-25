@@ -6,6 +6,11 @@ kv_room_break_even_gbps in ggml/src/ggml-sycl/kv-room-cost.hpp, which test-kv-ro
 llama.cpp-073y owns the Q8_0 CPU expert rate. Every output is a break-even to compare with a measurement, and charges displacement only:
 the GPU's own attention time is not in it, so "no triplet lost" is not a win.
 
+Limit of the 85.9 MiB slack (llama.cpp-67su): it is the shared zone's live free figure, of which 72.25 MiB is the
+prompt window ring's room. "No triplet lost" holds only when the KV itself takes the slack at run time, and then the
+ring reserve pays, which is not charged here. A room the planner takes before placing experts gets none of it: run
+with --slack-mib 0 for that case (see qwen4-b70-roofline.md).
+
     python3 -B docs/backend/data/qwen4-kv-triplet-loss.py [--slack-mib 85.9] [--scratch-mib 0]
 """
 import argparse
