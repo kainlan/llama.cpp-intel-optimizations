@@ -15857,7 +15857,7 @@ static bool ggml_sycl_execution_begin_graph(ggml_backend_sycl_context *   ctx,
     // waits on a queue, and a queue wait held under either of those mutexes is a
     // stall hazard (the teardown drain keeps its waits outside all ranked locks
     // for the same reason). Every begin runs under graph_compute's L3, and under
-    // L2 as well on the bypass paths and the two direct compute_impl() calls
+    // L2 as well on the bypass paths and the two whole-graph records
     // (compute_impl_unlocked drops L2 first), so graph_compute_unchecked drains
     // this backend's terminal before it takes either, and the drain here finds
     // nothing unless a caller computed on one backend from two threads at once.
@@ -136523,7 +136523,7 @@ static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t back
         static_cast<ggml_backend_sycl_context *>(backend->context)->device, nullptr, nullptr);
     // A compute with no synchronize after it (a back-to-back caller) leaves this backend's invocation submitted and
     // unreleased, and the next begin has to drain it: a wait on the device. Every path below that begins a graph runs
-    // under graph_mutex (L3), and the bypass paths and the two direct compute_impl() calls also under
+    // under graph_mutex (L3), and the bypass paths and the two whole-graph records also under
     // g_sycl_graph_compute_mutex (L2); compute_impl_unlocked drops L2 first. No wait may sit under a listed lock
     // (canonical contract section 12.5), so the drain runs here, before either. It needs neither lock: synchronize
     // and the teardown drain run the same wait, release and retire under none, and synchronize reads and clears
@@ -136802,8 +136802,9 @@ static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t back
 
     // llama.cpp-u7vj: every path that dispatches nodes opens a tracked invocation
     // through ggml_sycl_execution_dispatch_scope -- compute_impl's at its entry,
-    // and the segment record/replay and block graphlets that dispatch without
-    // compute_impl their own -- but the matching submit lives only on this
+    // the two whole-graph records' ahead of their recording, and the segment
+    // record/replay and block graphlets that dispatch without compute_impl their
+    // own -- but the matching submit lives only on this
     // function's normal exit. Thirteen bypass paths run
     // the compute and then return early, so the graph ended SEALED -- never
     // COMPLETE -- and release_invocation() correctly refuses a non-terminal graph.

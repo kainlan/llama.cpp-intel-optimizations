@@ -866,18 +866,27 @@ def depth_change(text):
     return lowest, depth
 
 
+def unconditional_at(text, at):
+    """True when the statement at `at` starts right after another one, so it hangs off no unbraced if, else or loop."""
+    before = re.sub(r"^[ \t]*#.*$", "", text[:at], flags=re.M).rstrip()
+    return before[-1:] in ("", ";", "{", "}")
+
+
 def scope_live_at(blank, unit_open, at):
     """True when a dispatch scope opened in this unit is still open at `at`."""
     before = blank[unit_open:at]
     for decl in SCOPE_DECL_ANY.finditer(before):
-        if depth_change(before[decl.end():])[0] >= 0:
+        if unconditional_at(before, decl.start()) and depth_change(before[decl.end():])[0] >= 0:
             return True
     for decl in SCOPE_OPTIONAL.finditer(before):
         rest = before[decl.end():]
-        opened = re.search(r"\b" + decl.group(1) + r"\s*\.\s*emplace\s*\(", rest)
-        # The emplace is unconditional (in the declaration's own block), and nothing releases the scope before `at`.
-        if (opened and depth_change(rest[:opened.start()]) == (0, 0) and depth_change(rest)[0] >= 0
-                and not re.search(r"\b" + decl.group(1) + r"\s*\.\s*reset\s*\(", rest[opened.end():])):
+        name = r"\b" + decl.group(1)
+        opened = re.search(name + r"\s*\.\s*emplace\s*\(", rest)
+        # The emplace is unconditional (a statement of the declaration's own block), and nothing releases or reassigns
+        # the scope before `at`.
+        if (opened and unconditional_at(rest, opened.start()) and depth_change(rest[:opened.start()]) == (0, 0)
+                and depth_change(rest)[0] >= 0
+                and not re.search(name + r"\s*(?:\.\s*(?:reset|swap)\s*\(|=(?!=))", rest[opened.end():])):
             return True
     return False
 
@@ -947,13 +956,13 @@ def whole_graph_record_violations(source):
     return found
 
 
-def without_first(source, function, statement):
-    """The source without the first `statement` at or after the definition of the static `function`."""
+def replace_first_in(source, function, statement, replacement):
+    """The source with the first `statement` at or after the definition of the static `function` replaced."""
     at = re.search(r"^static [^;\n]*\b" + function + r"\s*\([^;{]*\{", source, re.M)
     if not at:
         return source
     head, tail = source[:at.start()], source[at.start():]
-    return head + tail.replace(statement, "", 1)
+    return head + tail.replace(statement, replacement, 1)
 
 
 record_scope_found = record_scope_violations(backend)
@@ -962,16 +971,24 @@ BEGIN = "model_sycl_graph.begin_recording(*(sycl_ctx->stream()));"
 record_scope_mutants = {
     "re-record-without-scope": backend.replace(EMPLACE, "", 1),
     "scope-released-before-recording": backend.replace(BEGIN, "record_scope.reset(); " + BEGIN, 1),
-    "segment-slot-without-scope": without_first(backend, "moe_graph_record_segment_slot", SCOPE_DECL),
-    "segment-record-without-scope": without_first(backend, "moe_graph_record_segments", SCOPE_DECL),
-    "block-graphlets-without-scope": without_first(backend, "moe_graph_try_block_graphlets", SCOPE_DECL),
+    "segment-slot-without-scope": replace_first_in(backend, "moe_graph_record_segment_slot", SCOPE_DECL, ""),
+    "segment-record-without-scope": replace_first_in(backend, "moe_graph_record_segments", SCOPE_DECL, ""),
+    "block-graphlets-without-scope": replace_first_in(backend, "moe_graph_try_block_graphlets", SCOPE_DECL, ""),
     # compute_impl's scope covers its own pause and resume, the direct MMID graphs and the dense range graphs.
-    "compute-impl-without-scope": without_first(backend, "ggml_backend_sycl_graph_compute_impl", SCOPE_DECL),
+    "compute-impl-without-scope": replace_first_in(backend, "ggml_backend_sycl_graph_compute_impl", SCOPE_DECL, ""),
     # A scope that closes with its block is not open at a recording after it.
-    "segment-slot-scope-in-a-block": without_first(backend, "moe_graph_record_segment_slot", SCOPE_DECL).replace(
+    "segment-slot-scope-in-a-block": replace_first_in(backend, "moe_graph_record_segment_slot", SCOPE_DECL, "").replace(
         "    g_graph_diag_counters.seg_record_attempts.fetch_add(1, std::memory_order_relaxed);\n",
         "    { ggml_sycl_execution_dispatch_scope execution_scope(sycl_ctx); }\n"
         "    g_graph_diag_counters.seg_record_attempts.fetch_add(1, std::memory_order_relaxed);\n", 1),
+    # A scope opened under an unbraced if or else is open on one branch only.
+    "emplace-under-an-unbraced-if": backend.replace(EMPLACE, "if (x) " + EMPLACE, 1),
+    "emplace-under-an-unbraced-else": backend.replace(EMPLACE, "if (x) {} else " + EMPLACE, 1),
+    "segment-slot-scope-under-an-unbraced-if": replace_first_in(
+        backend, "moe_graph_record_segment_slot", SCOPE_DECL, "    if (x) " + SCOPE_DECL.lstrip()),
+    # Assigning over the optional releases the scope as reset() does.
+    "scope-assigned-nullopt-before-recording": backend.replace(BEGIN, "record_scope = std::nullopt; " + BEGIN, 1),
+    "scope-assigned-braces-before-recording": backend.replace(BEGIN, "record_scope = {}; " + BEGIN, 1),
 }
 whole_graph_found = whole_graph_record_violations(backend)
 whole_graph_mutants = {
