@@ -7,6 +7,7 @@
 #include "../src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
+#include "ngram-copy.h"
 #include "ngram-map.h"
 #include "ngram-mod.h"
 #include "sampling.h"
@@ -83,7 +84,8 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"ngram-map-k",    COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v",  COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
     {"ngram-mod",      COMMON_SPECULATIVE_TYPE_NGRAM_MOD},
-    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE}
+    {"ngram-cache",    COMMON_SPECULATIVE_TYPE_NGRAM_CACHE},
+    {"ngram-copy",     COMMON_SPECULATIVE_TYPE_NGRAM_COPY}
 };
 
 static std::string common_speculative_get_devices_str(const std::vector<ggml_backend_dev_t> & devices) {
@@ -2956,6 +2958,46 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     }
 };
 
+// copy lookup (common/ngram-copy.h): a sequence it has nothing for is left to the next implementation
+struct common_speculative_impl_ngram_copy : public common_speculative_impl {
+    std::vector<common_ngram_copy> seqs;
+
+    common_speculative_impl_ngram_copy(const common_ngram_copy_config & config, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_COPY, n_seq, config.n_max)
+        , seqs(n_seq, common_ngram_copy(config))
+    {
+        SPC_INF("adding speculative implementation 'ngram-copy', n_max = %d\n", config.n_max);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        seqs[seq_id].begin();
+    }
+
+    bool process(const common_batch & /*batch*/) override {
+        return true;
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        assert(dparams.size() == n_seq);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+
+            // n_max is the caller's room, 0 is none and -1 sets no limit of its own
+            *dp.result = seqs[seq_id].draft(*dp.prompt, dp.id_last, dp.n_max >= 0 ? dp.n_max : n_max);
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!is_other) {
+            seqs[seq_id].accept(n_accepted);
+        }
+    }
+};
+
 struct common_speculative_impl_ngram_cache : public common_speculative_impl {
     common_params_speculative_ngram_cache params;
 
@@ -3174,6 +3216,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:  return "ngram-map-k4v";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:      return "ngram-mod";
         case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:    return "ngram-cache";
+        case COMMON_SPECULATIVE_TYPE_NGRAM_COPY:     return "ngram-copy";
         default:                                     return "unknown";
     }
 }
@@ -3276,6 +3319,9 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
                 n_max = std::max(n_max, (int32_t) 8);
+                break;
+            case COMMON_SPECULATIVE_TYPE_NGRAM_COPY:
+                n_max = std::max(n_max, std::max(0, spec->ngram_copy.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NONE:
             case COMMON_SPECULATIVE_TYPE_COUNT:
@@ -3569,7 +3615,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // this list here defines the priority of the speculators
         // the one with highest priority are listed first
@@ -3578,6 +3624,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_NGRAM_COPY);
 
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,   params.draft.ctx_dft != nullptr);
@@ -3684,6 +3731,25 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 impls.push_back(create_state_ngram_cache(config, n_seq));
                 break;
             }
+            case COMMON_SPECULATIVE_TYPE_NGRAM_COPY: {
+                common_ngram_copy_config config_copy;
+                config_copy.n_max = config.params.ngram_copy.n_max;
+
+                // the target checks a copy and the token before it in one ubatch: split over more, a
+                // rejected tail can cost a sliding-window cache cells that the rollback still needs
+                llama_context * ctx_tgt = config.params.draft.ctx_tgt;
+                if (ctx_tgt) {
+                    const int32_t n_fit = common_ngram_copy_fit(config_copy.n_max, llama_n_ubatch(ctx_tgt), n_seq);
+                    if (config_copy.n_max > n_fit) {
+                        SPC_WRN("ngram-copy n_max limited from %d to %d by n_ubatch = %u and %u sequences\n",
+                                config_copy.n_max, n_fit, llama_n_ubatch(ctx_tgt), n_seq);
+                        config_copy.n_max = n_fit;
+                    }
+                }
+
+                impls.push_back(std::make_unique<common_speculative_impl_ngram_copy>(config_copy, n_seq));
+                break;
+            }
             default:
                 break;
         }
@@ -3703,6 +3769,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
             case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+            case COMMON_SPECULATIVE_TYPE_NGRAM_COPY:
                 return false;
             default:
                 return true;
@@ -3954,6 +4021,18 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 void common_speculative_print_stats(const common_speculative * spec) {
     if (spec == nullptr) {
         return;
+    }
+
+    // with the copy lookup the split between the drafters is the result of a run: show it by default
+    const bool show_split = std::any_of(spec->impls.begin(), spec->impls.end(), [](const auto & impl) {
+        return impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_COPY;
+    });
+    if (show_split) {
+        for (const auto & impl : spec->impls) {
+            SPC_INF("%16s: since start, all slots: rounds = %6zu, tokens offered = %6zu, tokens accepted = %6zu\n",
+                    common_speculative_type_to_str(impl->type).c_str(), impl->n_gen_drafts, impl->n_gen_tokens,
+                    impl->n_acc_tokens);
+        }
     }
 
     for (const auto & impl : spec->impls) {

@@ -19,6 +19,7 @@
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
+#include "ngram-copy.h"
 #include "sampling.h"
 #include "speculative.h"
 #include "mtmd.h"
@@ -67,6 +68,27 @@ static common_speculative_output_limits server_output_limits(const common_params
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
     return result;
+}
+
+// lower the longest ngram-copy to what one micro-batch holds for every slot, before the context is created:
+// the output reservation is sized from it, one row of logits per token. common_speculative_init() lowers it
+// again if the context gets a smaller micro-batch than the one asked for here. If the automatic choice raises it,
+// the cap stays at this value, because the reservation is already made: -ub sets both
+static void server_fit_ngram_copy(common_params & params) {
+    const auto & types = params.speculative.types;
+    if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY) == types.end()) {
+        return;
+    }
+
+    const int32_t n_ubatch = params.n_ubatch > 0 ? std::min(params.n_ubatch, params.n_batch) : params.n_batch;
+    const int32_t n_max    = params.speculative.ngram_copy.n_max;
+    const int32_t n_fit    = common_ngram_copy_fit(n_max, n_ubatch, std::max(1, params.n_parallel));
+
+    if (n_fit < n_max) {
+        SRV_WRN("ngram-copy n_max limited from %d to %d by n_ubatch = %d and %d slots\n", n_max, n_fit, n_ubatch,
+                params.n_parallel);
+        params.speculative.ngram_copy.n_max = n_fit;
+    }
 }
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
@@ -1331,6 +1353,7 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        server_fit_ngram_copy(params_base);
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
@@ -1623,6 +1646,8 @@ private:
 
         // try speculative decoding
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+            // known without a draft model too: ngram-copy fits its copies into the target's ubatch
+            params_base.speculative.draft.ctx_tgt = ctx_tgt;
             try {
                 spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
             } catch (const std::exception & e) {
