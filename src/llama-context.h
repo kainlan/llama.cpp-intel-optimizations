@@ -326,6 +326,9 @@ struct llama_context {
                 int32_t   il_start,
                 int32_t   il_end);
 
+    // marks, or unmarks, the graphs that follow as those of a check batch on the backends that care
+    void set_check_batch(bool check_batch);
+
     // process a single ubatch with a specific graph type
     // if memory_context is provided, it will be applied first to the context's memory
     // ret contains the status of the graph computation
@@ -915,6 +918,10 @@ private:
     void *              abort_callback_data = nullptr;
 
     std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns;
+
+    // the backends that have a route of their own for a check batch (llama-check-batch.h)
+    using set_check_batch_t = void (*)(ggml_backend_t, bool);
+    std::vector<std::pair<ggml_backend_t, set_check_batch_t>> set_check_batch_fns;
 
     // pointers and buffer types used for the compute buffer of each backend
     std::vector<ggml_backend_t>             backend_ptrs;

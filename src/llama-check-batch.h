@@ -1,0 +1,21 @@
+#pragma once
+
+#include <cstdint>
+
+// Whether a ubatch of a llama_decode call is a check batch: the call carries 2 to 4 tokens and asks for the output of
+// every one of them, on one sequence, in a causal generation context. Speculative decoding sends such a call to check
+// a draft (the drafted tokens after the last accepted one, every position's logits read back). A backend that has a
+// decode path for it can then use it; llama only marks the graph.
+//
+// The row count of a ubatch says nothing on its own. A prompt split into ubatches ends in a remainder of a few rows:
+// that call carries more than 4 tokens, or does not ask for every output, so it is not a check batch. Parallel
+// sequences decoding one token each are not one either.
+inline bool llama_is_check_batch(uint32_t n_tokens_batch,
+                                 uint32_t n_outputs_batch,
+                                 uint32_t n_tokens_ubatch,
+                                 uint32_t n_seqs_ubatch,
+                                 bool     causal_attn,
+                                 bool     embeddings) {
+    return causal_attn && !embeddings && n_tokens_batch >= 2 && n_tokens_batch <= 4 &&
+           n_outputs_batch == n_tokens_batch && n_tokens_ubatch >= 2 && n_seqs_ubatch == 1;
+}

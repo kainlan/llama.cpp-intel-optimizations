@@ -1427,7 +1427,7 @@ def mutants(src: str) -> list[tuple[str, str, str]]:
         "moe_host_scatter_submit_flagged_unused(slot, joins, ws.events);")
     sub("N5", "flagged scatter handed no joins", "moe_host_scatter_submit_flagged(slot, joins, ws.events);",
         "moe_host_scatter_submit_flagged(slot, {}, ws.events);")
-    sub("N5", "flagged scatter copies drop their dependency", "rows_bytes, queue, deps);", "rows_bytes, queue);")
+    sub("N5", "flagged scatter copies drop their dependency", "flags_bytes, queue, deps);", "flags_bytes, queue);")
     sub("N7", "record build no longer reached", "ggml_sycl_moe_hybrid_decode_record_build(ctx, src0,",
         "ggml_sycl_moe_hybrid_decode_record_build_retired(ctx, src0,")
     # llama.cpp-7pvo (N8): the route takes the op in the default configuration.
@@ -1438,7 +1438,9 @@ def mutants(src: str) -> list[tuple[str, str, str]]:
         "stats->record_route_residency_retired(")
     predictor_block = (
         "        if (predictor) {\n"
-        "            predictor->record_actual(seq_layer, std::vector<int>(ids_rows, ids_rows + n_ids));\n        }\n"
+        "            for (int t = 0; t < n_slots; t += n_ids) {  // one observation per token\n"
+        "                predictor->record_actual(seq_layer, std::vector<int>(ids_rows + t, ids_rows + t + n_ids));\n"
+        "            }\n        }\n"
     )
     residency_open = "        if (stats) {\n            const int n_host"
     if predictor_block in src and residency_open in src:

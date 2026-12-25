@@ -77,6 +77,78 @@ static int test_direct_stamp() {
     return 0;
 }
 
+// A marked check batch of 2 to 4 rows takes the decode routes; no other multi-row op does.
+static int test_direct_request_check_batch() {
+    using ggml_sycl::moe_decode_direct_request_admissible;
+    for (int64_t rows = 0; rows <= 5; ++rows) {
+        for (int marked = 0; marked <= 1; ++marked) {
+            ggml_sycl::moe_decode_direct_request r = decode_request();
+            r.src1_tokens                          = rows;
+            r.ids_tokens                           = rows;
+            r.check_batch                          = marked != 0;
+            const bool want                        = rows == 1 || (marked != 0 && rows >= 2 && rows <= 4);
+            if (moe_decode_direct_request_admissible(r) != want) {
+                std::printf("FAILED: %d rows, %s: want %s\n", static_cast<int>(rows),
+                            marked ? "marked a check batch" : "not marked", want ? "admitted" : "refused");
+                return 1;
+            }
+        }
+    }
+
+    ggml_sycl::moe_decode_direct_request r = decode_request();
+    r.check_batch                          = true;
+    r.src1_tokens                          = 3;
+    r.ids_tokens                           = 2;
+    CHECK(!moe_decode_direct_request_admissible(r), "activation rows and routed rows must agree");
+
+    r              = decode_request();
+    r.check_batch  = true;
+    r.src1_tokens  = 3;
+    r.ids_tokens   = 3;
+    r.ids_selected = 0;
+    CHECK(!moe_decode_direct_request_admissible(r), "no selected experts means nothing to dispatch");
+    r.ids_selected    = 10;
+    r.graph_recording = true;
+    CHECK(!moe_decode_direct_request_admissible(r), "graph recording keeps its own MoE handling for a check batch");
+    r.graph_recording = false;
+    r.layout_override = true;
+    CHECK(!moe_decode_direct_request_admissible(r), "a layout override keeps the retained route for a check batch");
+    r.layout_override        = false;
+    r.dedicated_decode_route = true;
+    CHECK(!moe_decode_direct_request_admissible(r), "types with their own decode executor keep it for a check batch");
+    return 0;
+}
+
+// The rows of a check batch that routed to one host expert are one CPU job's work: the grouped list keeps them
+// together, in row order.
+static int test_host_slots_group_by_expert() {
+    using ggml_sycl::moe_host_slot;
+    int                        w[2]      = {};
+    const void * const         host_w[4] = { &w[0], nullptr, &w[1], nullptr };
+    const int32_t              ids[8]    = { 2, 0, 1, 2, 0, 3, 2, 0 };  // 4 rows of 2
+    int32_t                    flags[8]  = {};
+    std::vector<moe_host_slot> slots;
+    CHECK(ggml_sycl::moe_host_slots_from_ids(ids, 8, host_w, 4, flags, slots), "in-range ids are accepted");
+    ggml_sycl::moe_host_slots_group_by_expert(slots);
+
+    CHECK(slots.size() == 6, "grouping neither drops nor adds a host slot");
+    for (size_t i = 0; i < slots.size(); ++i) {
+        CHECK(slots[i].slot >= 0 && slots[i].slot < 8 && slots[i].expert == ids[slots[i].slot] &&
+                  flags[slots[i].slot] == 1,
+              "each entry still names a flagged slot and the expert that slot routed to");
+    }
+    int runs = 1;
+    for (size_t i = 1; i < slots.size(); ++i) {
+        if (slots[i].expert != slots[i - 1].expert) {
+            ++runs;
+        } else {
+            CHECK(slots[i].slot > slots[i - 1].slot, "one expert's rows stay in row order");
+        }
+    }
+    CHECK(runs == 2, "each host expert's slots are adjacent");
+    return 0;
+}
+
 // Stand-ins for graph nodes: only their identity matters.
 static const int k_gate_dst  = 0;
 static const int k_up_dst    = 0;
@@ -730,7 +802,8 @@ int main() {
         test_direct_retry_cap() != 0 || test_pool_ring() != 0 || test_gather_runs() != 0 ||
         test_shared_activation() != 0 || test_shared_ids() != 0 || test_shared_act_sibling() != 0 ||
         test_sibling_pending() != 0 || test_glu_input_host_produced() != 0 || test_wait_census_classes() != 0 ||
-        test_cpu_job_order() != 0 || test_host_slots_from_ids() != 0) {
+        test_cpu_job_order() != 0 || test_host_slots_from_ids() != 0 || test_direct_request_check_batch() != 0 ||
+        test_host_slots_group_by_expert() != 0) {
         return 1;
     }
     std::printf("OK: moe decode host path decisions\n");

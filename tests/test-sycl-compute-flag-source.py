@@ -5,7 +5,8 @@ A node without GGML_TENSOR_FLAG_COMPUTE is an unselected branch of ggml_build_fo
 upload that node's inputs, so a kernel run for it reads memory nobody wrote (on the B50 at default context: a
 GET_ROWS on the token embedding with garbage ids, a GPU page fault and a lost device).
 
-With `#if 0` regions, comments and string literals blanked, in ggml-sycl.cpp (H in prestage-class.hpp):
+With `#if 0` regions, comments and string literals blanked, in ggml-sycl.cpp (H in prestage-class.hpp; the hash of S in
+graph-signature.hpp):
   H. ggml_sycl_graph_node_is_computed (prestage-class.hpp), the one statement of the rule, tests
      `(node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0`.
   P. ggml_sycl_is_noop, the predicate every dispatching walker consults, returns true for a node that is not
@@ -25,7 +26,8 @@ With `#if 0` regions, comments and string literals blanked, in ggml-sycl.cpp (H 
      return) as a miss: it drops the cached secondary ops and builds the split plan anew. B4 and B5 sit on doubly
      opt-in paths (GGML_SYCL_PERSISTENT_TG, GGML_SYCL_PERSISTENT_SPLIT) with no test vehicle: this contract is
      their gate.
-  S. ggml_sycl_graph_signature mixes node->flags, so a graph recorded for one selection is not replayed for another.
+  S. ggml_sycl_graph_signature returns graph_structure_signature, which mixes node->flags, so a graph recorded for
+     one selection is not replayed for another.
   W. Dispatch census: every function that calls ggml_sycl_compute_forward( or the segment paths' dispatch helper
      ggml_sycl_segment_forward_or_throw( also consults ggml_sycl_is_noop or ggml_sycl_graph_node_is_computed, unless
      WALKER_ALLOW names it with its reason. A dispatch helper counts as much as a walker: its guard is the only
@@ -48,10 +50,12 @@ SYCL = ROOT / "ggml/src/ggml-sycl"
 
 HELPER_SIG = "static inline bool ggml_sycl_graph_node_is_computed(const ggml_tensor * node) {"
 NOOP_SIG = "static inline bool ggml_sycl_is_noop(const ggml_tensor * node) {"
-GRAPH_SIG = "static uint64_t ggml_sycl_graph_signature(const ggml_cgraph * cgraph) {"
+GRAPH_SIG = "inline uint64_t graph_structure_signature(ggml_tensor * const * nodes, int n_nodes, int n_leafs) {"
+GRAPH_SIG_WRAPPER = "static uint64_t ggml_sycl_graph_signature(const ggml_cgraph * cgraph) {"
 SELECTION_SIG = "static uint64_t ggml_sycl_graph_selection_hash(const ggml_cgraph * cgraph) {"
 
 HELPER_TEST = re.compile(r"\(\s*node->flags\s*&\s*GGML_TENSOR_FLAG_COMPUTE\s*\)\s*!=\s*0")
+SIG_CALL = re.compile(r"return\s+ggml_sycl::graph_structure_signature\(\s*cgraph->nodes\s*,")
 # the rule is one disjunct of is_noop's answer, first or last
 NOOP_TEST = re.compile(r"!\s*ggml_sycl_graph_node_is_computed\(\s*node\s*\)\s*\|\||"
                        r"\|\|\s*!\s*ggml_sycl_graph_node_is_computed\(\s*node\s*\)(?=\s*;)")
@@ -273,6 +277,7 @@ def claims(sycl, prestage):
     helper = body(prestage, HELPER_SIG)
     noop = body(sycl, NOOP_SIG)
     sig = body(sycl, GRAPH_SIG)
+    wrapper = body(sycl, GRAPH_SIG_WRAPPER)
     sel = body(sycl, SELECTION_SIG)
     probe = function_span(sycl, "ggml_sycl_probe_block_exec_runtime_context")
     aliases = function_span(sycl, "ggml_sycl_block_exec_publish_aliases")
@@ -308,7 +313,8 @@ def claims(sycl, prestage):
         "B4 extract_persistent_plan_split lists weights of computed MUL_MAT nodes only":
             split is not None and SPLIT_WEIGHTS.search(sycl[split[0]:split[1]]) is not None,
         "B5 the cached split path rebuilds when extract_persistent_plan rebuilt the plan": split_rebuilt_ok,
-        "S ggml_sycl_graph_signature mixes node->flags": FLAG_MIX.search(sig) is not None,
+        "S ggml_sycl_graph_signature mixes node->flags":
+            SIG_CALL.search(wrapper) is not None and FLAG_MIX.search(sig) is not None,
         "W every dispatching function consults the rule (unguarded: " + ", ".join(unguarded) + ")": not unguarded,
         "W0 the census parsed every ggml_sycl_compute_forward call (stray at lines: %s)" % stray: not stray,
         "W1 the census meets its floor (%d of >= %d functions, %d of >= %d guarded)" %
@@ -429,7 +435,9 @@ def mutants(sycl, raw, prestage):
             sycl, persistent_span(sycl, "cached"), SELECTION_COMPARE, "false"),
         "selection hash store removed from the persistent full build": mutate_span(
             sycl, persistent_span(sycl, "build"), re.compile(SELECTION_STORE.pattern + r"\s*;"), ""),
-        "mix(node->flags) removed from ggml_sycl_graph_signature": mutate_in_body(sycl, GRAPH_SIG, FLAG_MIX, ""),
+        "mix(node->flags) removed from graph_structure_signature": mutate_in_body(sycl, GRAPH_SIG, FLAG_MIX, ""),
+        "ggml_sycl_graph_signature stops calling graph_structure_signature": mutate_in_body(
+            sycl, GRAPH_SIG_WRAPPER, SIG_CALL, "return 0 * ("),
         f"guard stripped from walker {victim}": strip_guards,
         "guard removed from moe_graph_dispatch_direct_node": mutate_span(
             sycl, function_span(sycl, "moe_graph_dispatch_direct_node"),
@@ -453,7 +461,9 @@ def mutants(sycl, raw, prestage):
 
 
 def main():
-    raw = (SYCL / "ggml-sycl.cpp").read_text()
+    # graph-signature.hpp holds the hash ggml_sycl_graph_signature returns (claim S); appended, so every offset into
+    # ggml-sycl.cpp stands.
+    raw = (SYCL / "ggml-sycl.cpp").read_text() + "\n" + (SYCL / "graph-signature.hpp").read_text()
     sycl = prepare(raw)
     prestage = prepare((SYCL / "prestage-class.hpp").read_text())
     failed = check(sycl, prestage)

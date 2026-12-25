@@ -482,6 +482,9 @@ Where the time goes: a check batch of two tokens costs 3.8 plain tokens, and eac
 mostly the step from one token to two. Read in the code, not profiled: the hybrid decode route takes exactly one token
 (`moe-decode-hostpath.hpp`), and recorded segments are kept for decode steps only. So a check batch runs on the prompt path.
 
+That describes the measured build. Since 2026-12-25 llama marks a check batch (`src/llama-check-batch.h`): its graph is
+classified as decode and both decode routes accept its 2 to 4 tokens. The speed of that has not been measured.
+
 Memory of the draft context at the default context: 934 MiB of compute buffer on the card, and 2,560 MiB of KV in host memory
 (2,048 for K and V, 512 for the indexer). The head itself loads with the model, once.
 

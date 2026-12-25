@@ -2046,8 +2046,8 @@ MUTANTS = [
      [("gs", "        if (moe_hybrid_with_plan) {\n            // Not recordable:",
        "        if (moe_hybrid_with_plan && ne12 == 1) {\n            // Not recordable:")], "r5d-nesting"),
     ("new-no-retain-query-reader",
-     [("gs", "ggml_sycl_moe_decode_direct_table(ctx, src0, selected_rows, &direct_layout);\n",
-       "ggml_sycl_moe_decode_direct_table(ctx, src0, selected_rows, &direct_layout);\n"
+     [("gs", "ggml_sycl_moe_decode_direct_table(ctx, src0, ids->ne[0], &direct_layout);\n",
+       "ggml_sycl_moe_decode_direct_table(ctx, src0, ids->ne[0], &direct_layout);\n"
        "            const void * const * gate_table =\n"
        "                moe_fusion_full_local_ptr_table(src0, ctx.device, direct_layout);\n")],
      "table-sources"),

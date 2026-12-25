@@ -127,6 +127,7 @@
 #include "ggml-sycl/getrows.hpp"
 #include "ggml-sycl/graph-phase.hpp"
 #include "ggml-sycl/graph-recorder-scope.hpp"
+#include "ggml-sycl/graph-signature.hpp"
 #include "ggml-sycl/host-weight-alias.hpp"
 #include "ggml-sycl/kernel-selection.hpp"
 #include "ggml-sycl/kv-decode-room-slots.hpp"
@@ -38530,21 +38531,20 @@ static moe_host_scatter_form moe_host_scatter_submit_compact(const pending_cpu_s
 
 // The flagged scatter of an event-chained hybrid decode route's slot (llama.cpp-7pvo; pending_cpu_scatter::flagged_rows
 // says what its job left). Its rows and flags are copied into the planned scratch behind `deps`, the joins of the job
-// that wrote them, and one kernel places each flagged row at its destination; the device kernel already wrote the
-// rows of the device slots. The raw pointers the kernel takes are views resolved here, at submission, from handles
-// retained until it completes. The scratch is reused by the next flush and by the next route op's table copy, so
-// only an in-order queue orders them after this kernel. Aborts rather than drop the rows when it cannot run: nothing
-// else knows which rows are the host's.
+// that wrote them, and a kernel places each flagged row at its destination; the device kernel already wrote the
+// rows of the device slots. A scratch that does not hold all the slot's rows (a check batch of several tokens) takes
+// them in chunks, each with its own copies and kernel. The raw pointers the kernel takes are views resolved here, at
+// submission, from handles retained until the last one completes. The scratch is reused by the next chunk, the next
+// flush and the next route op's table copy, so only an in-order queue orders them after this kernel. Aborts rather
+// than drop the rows when it cannot run: nothing else knows which rows are the host's.
 static void moe_host_scatter_submit_flagged(const pending_cpu_scatter &      slot,
                                             const std::vector<sycl::event> & deps,
                                             std::vector<sycl::event> &       events) {
-    const pending_cpu_scatter::flagged_rows & f           = slot.flagged;
-    sycl::queue &                             queue       = *slot.stream;
-    const int                                 device      = slot.device_id;
-    const size_t                              n_rows      = slot.pool_count;
-    const size_t                              row_bytes   = static_cast<size_t>(slot.row_n) * sizeof(float);
-    const size_t                              rows_bytes  = n_rows * row_bytes;
-    const size_t                              flags_bytes = n_rows * sizeof(int32_t);
+    const pending_cpu_scatter::flagged_rows & f         = slot.flagged;
+    sycl::queue &                             queue     = *slot.stream;
+    const int                                 device    = slot.device_id;
+    const size_t                              n_rows    = slot.pool_count;
+    const size_t                              row_bytes = static_cast<size_t>(slot.row_n) * sizeof(float);
     if (n_rows == 0 || slot.row_n <= 0 || n_rows * static_cast<size_t>(slot.row_n) > UINT32_MAX) {
         GGML_ABORT(
             "[CPU-TG] flagged scatter has %zu rows of %lld floats; its host-expert rows would be dropped "
@@ -38562,50 +38562,60 @@ static void moe_host_scatter_submit_flagged(const pending_cpu_scatter &      slo
     const ggml_sycl::resolved_ptr scratch =
         slot.scatter_scratch.valid() ? slot.scatter_scratch.resolve(device) : ggml_sycl::resolved_ptr{};
     const ggml_sycl::resolved_ptr dst = f.dst_handle.valid() ? f.dst_handle.resolve(device) : ggml_sycl::resolved_ptr{};
-    const size_t                  dst_end = f.dst_offset + (n_rows - 1) * f.dst_row_stride + row_bytes;
-    if (!scratch.ptr || !scratch.on_device || scratch.extent < rows_bytes + flags_bytes || !dst.ptr || !dst.on_device ||
+    const size_t                  dst_end    = f.dst_offset + (n_rows - 1) * f.dst_row_stride + row_bytes;
+    // One row and its flag is the least a chunk needs; the planned scratch holds one token's rows.
+    const size_t                  slot_bytes = row_bytes + sizeof(int32_t);
+    if (!scratch.ptr || !scratch.on_device || scratch.extent < slot_bytes || !dst.ptr || !dst.on_device ||
         dst.extent < dst_end || !slot.out_handle.valid() || !f.flags_handle.valid()) {
         GGML_ABORT(
-            "[CPU-TG] flagged scatter on device %d cannot resolve its scratch (%zu of %zu bytes) or "
+            "[CPU-TG] flagged scatter on device %d cannot resolve its scratch (%zu of %zu bytes a row) or "
             "destination (%zu of %zu bytes); its host-expert rows would be dropped (llama.cpp-7pvo)",
-            device, scratch.extent, rows_bytes + flags_bytes, dst.extent, dst_end);
+            device, scratch.extent, slot_bytes, dst.extent, dst_end);
     }
 
-    const sycl::event rows_copied  = ggml_sycl::mem_copy_async(slot.scatter_scratch, 0, slot.out_handle,
-                                                               slot.pool_first * row_bytes, rows_bytes, queue, deps);
-    const sycl::event flags_copied = ggml_sycl::mem_copy_async(
-        slot.scatter_scratch, rows_bytes, f.flags_handle, slot.pool_first * sizeof(int32_t), flags_bytes, queue, deps);
-    const float *   rows       = static_cast<const float *>(scratch.ptr);
-    const int32_t * flags      = reinterpret_cast<const int32_t *>(static_cast<const char *>(scratch.ptr) + rows_bytes);
-    char *          dst_rows   = static_cast<char *>(dst.ptr) + f.dst_offset;
-    const size_t    dst_stride = f.dst_row_stride;
-    const uint32_t  row_elems  = static_cast<uint32_t>(slot.row_n);
-    const uint32_t  n_elems    = static_cast<uint32_t>(n_rows) * row_elems;
-    ggml_sycl_profile_label label{};
-    label.name         = "moe.host_scatter";
-    label.category     = "moe.host_scatter";
-    label.queue_kind   = "compute";
-    label.metadata     = "role=host_expert_result_scatter";
-    label.device       = device;
-    label.bytes        = rows_bytes;
-    sycl::event placed = ggml_sycl_profile_submit(queue, label, [&](sycl::queue & profiled_queue) {
-        return profiled_queue.submit([&](sycl::handler & cgh) {
-            cgh.depends_on({ rows_copied, flags_copied });
-            cgh.parallel_for(sycl::range<1>(n_elems), [=](sycl::id<1> idx) {
-                const uint32_t i = static_cast<uint32_t>(idx[0]);
-                const uint32_t r = i / row_elems;
-                if (flags[r] != 0) {
-                    reinterpret_cast<float *>(dst_rows + r * dst_stride)[i - r * row_elems] = rows[i];
-                }
+    const size_t   chunk_rows = std::min(n_rows, scratch.extent / slot_bytes);
+    const size_t   dst_stride = f.dst_row_stride;
+    const uint32_t row_elems  = static_cast<uint32_t>(slot.row_n);
+    const float *  rows       = static_cast<const float *>(scratch.ptr);
+    sycl::event    placed;
+    for (size_t start = 0; start < n_rows; start += chunk_rows) {
+        const size_t      n            = std::min(chunk_rows, n_rows - start);
+        const size_t      first        = slot.pool_first + start;
+        const size_t      rows_bytes   = n * row_bytes;
+        const size_t      flags_bytes  = n * sizeof(int32_t);
+        const sycl::event rows_copied  = ggml_sycl::mem_copy_async(slot.scatter_scratch, 0, slot.out_handle,
+                                                                   first * row_bytes, rows_bytes, queue, deps);
+        const sycl::event flags_copied = ggml_sycl::mem_copy_async(slot.scatter_scratch, rows_bytes, f.flags_handle,
+                                                                   first * sizeof(int32_t), flags_bytes, queue, deps);
+        const int32_t * flags = reinterpret_cast<const int32_t *>(static_cast<const char *>(scratch.ptr) + rows_bytes);
+        char *          dst_rows = static_cast<char *>(dst.ptr) + f.dst_offset + start * dst_stride;
+        const uint32_t  n_elems  = static_cast<uint32_t>(n) * row_elems;
+        ggml_sycl_profile_label label{};
+        label.name       = "moe.host_scatter";
+        label.category   = "moe.host_scatter";
+        label.queue_kind = "compute";
+        label.metadata   = "role=host_expert_result_scatter";
+        label.device     = device;
+        label.bytes      = rows_bytes;
+        placed           = ggml_sycl_profile_submit(queue, label, [&](sycl::queue & profiled_queue) {
+            return profiled_queue.submit([&](sycl::handler & cgh) {
+                cgh.depends_on({ rows_copied, flags_copied });
+                cgh.parallel_for(sycl::range<1>(n_elems), [=](sycl::id<1> idx) {
+                    const uint32_t i = static_cast<uint32_t>(idx[0]);
+                    const uint32_t r = i / row_elems;
+                    if (flags[r] != 0) {
+                        reinterpret_cast<float *>(dst_rows + r * dst_stride)[i - r * row_elems] = rows[i];
+                    }
+                });
             });
         });
-    });
-    events.push_back(rows_copied);
-    events.push_back(flags_copied);
-    events.push_back(placed);
+        events.push_back(rows_copied);
+        events.push_back(flags_copied);
+        events.push_back(placed);
+    }
     ggml_sycl::retain_handles_until_event({ f.dst_handle, slot.scatter_scratch }, placed);
     if (slot.scatter_stats) {
-        slot.scatter_stats->note_use(rows_bytes + flags_bytes);
+        slot.scatter_stats->note_use(chunk_rows * slot_bytes);
     }
 }
 
@@ -77452,11 +77462,12 @@ static ggml_sycl::moe_decode_direct_outcome ggml_sycl_moe_decode_direct_decide(g
                                    ggml_sycl::MOE_DECODE_DIRECT_OUTCOME_REFUSED;
 }
 
-// llama.cpp-yx28: the batch-1 decode direct route. When every expert of src0
+// llama.cpp-yx28: the decode direct route. When every expert of src0
 // is resident on ctx.device, decode dispatches from the full-coverage table
 // built here plus the device ids tensor: no ids readback, no table upload and
 // no host batch-ids upload per op. Eligibility and layout are decided once per
-// (replan epoch, expert storage generation, selected rows) and cached in the
+// (replan epoch, expert storage generation, selected rows of one token: the
+// top-K, so a check batch shares the one-token decision) and cached in the
 // tensor's weight extension; the steady state is the memoized
 // moe_fusion_full_local_ptr_table() query. The layout is the one expert 0 is
 // materialized in on the device, and the table build refuses unless every
@@ -96113,7 +96124,8 @@ static bool ggml_sycl_moe_hybrid_decode_record_current(ggml_backend_sycl_context
 
 // llama.cpp-7pvo: the event-chained hybrid decode route, ahead of the retained route's expert-id readback.
 //
-// A batch-1 decode op with host experts, split between this device and the host or all on the host, used to read
+// A decode op with host experts, split between this device and the host or all on the host, is one token or a
+// marked check batch of 2 to 4 (moe_check_batch_max_rows); its slots are tokens x top-K. It used to read
 // its expert ids back on the submitting thread (the B1 wait, ~0.36 ms per layer on Qwen3.8), because the host
 // partitioned the slots before it could submit either half. Here nothing partitions on the host:
 //  - for a split record, the device kernel reads the device ids tensor and the record's table, indexed by expert id,
@@ -96133,6 +96145,9 @@ static bool ggml_sycl_moe_hybrid_decode_record_current(ggml_backend_sycl_context
 // segment reads before recording it.
 // Placement is unchanged: device experts run on this device from their materialized layout and host experts on the
 // CPU from host memory. No weight is streamed and the GPU reads no host memory; the table is copied to the device.
+// A check batch submits one CPU job for all its slots, ordered by expert, so the slots that picked one expert are
+// adjacent; how many of those the CPU kernel computes in one pass over the weight depends on the weight type
+// (ggml_sycl_cpu_expert_mul_mat_batched).
 // Pool entries: the job writes its entries (host rows, flags) only after its ids copy completed, and that copy is
 // enqueued after this op's flushes on the in-order queue, so every scatter that read those entries earlier has run;
 // a pending job kept beside this op holds disjoint entries (moe_sibling_pending_keep). So unlike the retained route
@@ -96160,7 +96175,11 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     request.layout_override = ggml_sycl_layout_override_active(override_layout);
     request.dedicated_decode_route =
         src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_Q1_0 || src0->type == GGML_TYPE_NVFP4;
+    request.check_batch = ctx.check_batch.load(std::memory_order_relaxed);
     const int64_t n_ids = ids->ne[0];
+    // One token, or the 2 to 4 of a marked check batch. T routed slots: slot i belongs to token i / n_ids.
+    const int64_t rows  = src1->ne[2];
+    const int64_t T     = n_ids * rows;
     const int64_t n_as  = src0->ne[2];
     const int64_t K     = src0->ne[0];
     const int64_t N     = src0->ne[1];
@@ -96168,8 +96187,16 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     // n_ids <= 32: the expert observations take at most 32 ids per op, as the retained route records them.
     if (!ggml_sycl::moe_decode_direct_request_admissible(request) || src1->type != GGML_TYPE_F32 ||
         dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || n_ids > 32 ||
-        n_as <= 0 || ne11 <= 0 || dst->ne[1] != n_ids || ggml_backend_buffer_is_sycl_split(src0->buffer) ||
+        n_as <= 0 || ne11 <= 0 || dst->ne[1] != n_ids || dst->ne[2] != rows ||
+        ggml_backend_buffer_is_sycl_split(src0->buffer) ||
         !ctx.stream()->has_property<sycl::property::queue::in_order>()) {
+        return false;
+    }
+    // Several tokens are copied and placed as one run: contiguous ids, one row stride over all T rows of dst and,
+    // when the slots of a token share its activation row, adjacent activation rows.
+    if (rows > 1 && (ids->nb[1] != static_cast<size_t>(n_ids) * sizeof(int32_t) ||
+                     dst->nb[2] != static_cast<size_t>(n_ids) * dst->nb[1] ||
+                     (ne11 == 1 && src1->nb[2] != static_cast<size_t>(K) * sizeof(float)))) {
         return false;
     }
     // Modes in which the retained route does more per op than this route reproduces.
@@ -96186,8 +96213,9 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     auto &       cpu_pool    = g_cpu_expert_pools[device];
     const size_t row_bytes   = static_cast<size_t>(N) * sizeof(float);
     const size_t table_bytes = record->all_host ? 0 : record->n_as * sizeof(const void *);
-    const size_t ids_bytes   = static_cast<size_t>(n_ids) * sizeof(int32_t);
-    if (!pool.can_serve(static_cast<size_t>(n_ids)) || !pool.has_ids() || !cpu_pool.is_active() ||
+    const size_t ids_bytes   = static_cast<size_t>(T) * sizeof(int32_t);
+    // The scratch holds one token's rows and flags: the flagged scatter places more in chunks.
+    if (!pool.can_serve(static_cast<size_t>(T)) || !pool.has_ids() || !cpu_pool.is_active() ||
         ctx.moe_host_scatter_scratch.capacity(device) <
             std::max(table_bytes, static_cast<size_t>(n_ids) * (row_bytes + sizeof(int32_t)))) {
         return false;
@@ -96219,9 +96247,10 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
 
     // Gate and up read src1's one row (ne11 == 1), so up may reuse gate's copy of it, and a pending gate job may be
     // kept beside up's, exactly as in the retained hybrid block (llama.cpp-yx28, llama.cpp-3bww).
-    const bool   shares_row = ne11 == 1;
-    const size_t act_bytes  = static_cast<size_t>(K) * sizeof(float);
-    auto         reusable   = [&]() {
+    const bool   shares_row    = ne11 == 1;
+    const size_t act_row_bytes = static_cast<size_t>(K) * sizeof(float);
+    const size_t act_bytes     = static_cast<size_t>(rows) * act_row_bytes;  // the shared staging: one row per token
+    auto         reusable      = [&]() {
         if (!shares_row || !g_moe_shared_act.source.valid()) {
             return false;
         }
@@ -96253,7 +96282,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         query.scatter_serial           = g_cpu_scatter_serial;
         query.view_offset              = ids_storage.view_offset;
         query.bytes                    = ids_bytes;
-        query.count                    = static_cast<int>(n_ids);
+        query.count                    = static_cast<int>(T);
         query.device                   = device;
         query.own_input_after_scatters = own_input;
         return ggml_sycl::moe_shared_ids_reusable(g_moe_shared_ids.record, query);
@@ -96276,8 +96305,8 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         keep.op_from_pool       = true;
         keep.pending_first      = pending.pool_first;
         keep.pending_count      = pending.pool_count;
-        keep.op_first           = pool.reserve_peek(static_cast<size_t>(n_ids));
-        keep.op_count           = static_cast<size_t>(n_ids);
+        keep.op_first           = pool.reserve_peek(static_cast<size_t>(T));
+        keep.op_count           = static_cast<size_t>(T);
         keep.same_row_geometry  = pending.row_k == K && pending.row_n == N;
         kept                    = ggml_sycl::moe_sibling_pending_keep(keep);
         kept_first              = keep.op_first;
@@ -96290,9 +96319,9 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         flush_pending_cpu_scatter();
         reuse = reusable();  // a flush that enqueued a scatter voids the copy
     }
-    const size_t first = pool.reserve(static_cast<size_t>(n_ids));
+    const size_t first = pool.reserve(static_cast<size_t>(T));
     GGML_ASSERT((!kept || first == kept_first) && "hybrid decode route: kept pending job's pool span moved");
-    const auto    pool_base = pool.acquire(static_cast<size_t>(n_ids));
+    const auto    pool_base = pool.acquire(static_cast<size_t>(T));
     float * const act_rows  = pool_base.act + first * static_cast<size_t>(K);
     float * const out_rows  = pool_base.out + first * static_cast<size_t>(N);
 
@@ -96300,7 +96329,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     if (moe_hostpath_trace_level() >= 4) {
         gate = ggml_sycl::moe_gate_probe::begin(ctx, *stream, src0);
     }
-    // The activations the job reads: the shared staging row (gate/up), a copy of it in the pool when the staging
+    // The activations the job reads: the shared staging rows (gate/up), a copy of them in the pool when the staging
     // cannot be had, or one pool row per slot (down). The job's prologue waits for the copies.
     moe_cpu_job_inputs    job_inputs;
     const float *         act_host = act_rows;
@@ -96340,18 +96369,19 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         } else {
             g_moe_shared_act = {};  // the staging may have been released
             act_handle       = pool.act_handle();
-            job_inputs.events.push_back(ggml_sycl::mem_copy_async(act_handle, first * act_bytes, src1_storage.handle,
-                                                                  src1_storage.view_offset, act_bytes, *stream));
+            job_inputs.events.push_back(ggml_sycl::mem_copy_async(
+                act_handle, first * act_row_bytes, src1_storage.handle, src1_storage.view_offset, act_bytes, *stream));
         }
     } else {
         act_handle = pool.act_handle();
-        std::vector<size_t> src_offsets(static_cast<size_t>(n_ids));
-        for (int64_t r = 0; r < n_ids; ++r) {
-            src_offsets[static_cast<size_t>(r)] =
-                src1_storage.view_offset + static_cast<size_t>(r % ne11) * src1->nb[1];
+        std::vector<size_t> src_offsets(static_cast<size_t>(T));
+        for (int64_t r = 0; r < T; ++r) {
+            src_offsets[static_cast<size_t>(r)] = src1_storage.view_offset +
+                                                  static_cast<size_t>(r / n_ids) * src1->nb[2] +
+                                                  static_cast<size_t>((r % n_ids) % ne11) * src1->nb[1];
         }
         std::vector<ggml_sycl::moe_gather_run> runs;
-        ggml_sycl::moe_gather_runs_build(src_offsets, first * act_bytes, act_bytes, runs);
+        ggml_sycl::moe_gather_runs_build(src_offsets, first * act_row_bytes, act_row_bytes, runs);
         for (const ggml_sycl::moe_gather_run & run : runs) {
             job_inputs.events.push_back(ggml_sycl::mem_copy_async(act_handle, run.dst_offset, src1_storage.handle,
                                                                   run.src_offset, run.bytes, *stream));
@@ -96371,7 +96401,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         ids_stage     = g_moe_shared_ids_staging.as<int32_t>();
         job_inputs.events.push_back(g_moe_shared_ids.d2h);
         moe_ids_trace_end(ids_begin_ns, ids, src0, "reuse", device, ids_storage.owner);
-    } else if (g_moe_shared_ids_staging.ensure(*stream, device, 32 * sizeof(int32_t),
+    } else if (g_moe_shared_ids_staging.ensure(*stream, device, std::max<size_t>(32, T) * sizeof(int32_t),
                                                ggml_sycl::alloc_role::EXPERT_STAGING,
                                                ggml_sycl::runtime_category::HOST_COMPUTE, "moe_shared_ids_host")) {
         ids_keepalive             = g_moe_shared_ids_staging.as_mem_handle();
@@ -96388,7 +96418,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         ids_record.scatter_serial = g_cpu_scatter_serial;
         ids_record.view_offset    = ids_storage.view_offset;
         ids_record.bytes          = ids_bytes;
-        ids_record.count          = static_cast<int>(n_ids);
+        ids_record.count          = static_cast<int>(T);
         ids_record.device         = device;
         ids_record.valid          = true;
         g_moe_shared_ids.record   = ids_record;
@@ -96429,9 +96459,9 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
             kernel_deps.push_back(record->ready);
         }
         if (!mmvq_moe_batched_dispatch(ctx, src0, src1, dst, static_cast<const void * const *>(scratch_dev.ptr),
-                                       nullptr, nullptr, nullptr, static_cast<int>(n_ids), static_cast<int>(n_as),
-                                       n_ids, record->layout, ids_dev, ids->nb[0], ids->nb[1], nullptr, 0, nullptr,
-                                       nullptr, &kernel_deps)) {
+                                       nullptr, nullptr, nullptr, static_cast<int>(T), static_cast<int>(n_as), n_ids,
+                                       record->layout, ids_dev, ids->nb[0], ids->nb[1], nullptr, 0, nullptr, nullptr,
+                                       &kernel_deps)) {
             // The retained route computes the same result. The copies land in this op's own pool entries, and the
             // staging record names what the staging now holds. A flush made here is one that route makes at entry or
             // defers to its dispatch-time keep, so flushing early costs overlap, not the result. A kept job is placed
@@ -96466,25 +96496,28 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     const ggml_type type     = src0->type;
 
     // Runs on the pool worker after the prologue: the ids have landed and nothing else writes these entries.
-    // n_ids is bounded by 32 above; pack it beside shares_row to leave room for just the numeric trace id.
-    auto resolve = [record, ids_rows, ids_stage, act_host, out_rows, shares_row, n_ids = static_cast<int>(n_ids), K, N,
-                    type, seq_layer, predictor, stats, ids_trace_id](std::vector<cpu_expert_task> & tasks) {
+    // n_ids is bounded by 32 above and rows by 4; pack them beside shares_row.
+    auto resolve = [record, ids_rows, ids_stage, act_host, out_rows, shares_row, n_ids = static_cast<int>(n_ids),
+                    n_slots = static_cast<int>(T), K, N, type, seq_layer, predictor, stats,
+                    ids_trace_id](std::vector<cpu_expert_task> & tasks) {
         // Upper bound only: the prologue joins all job inputs, not just the ids.
         if (ids_trace_id) {
             fprintf(stderr, "[Q4R-READY] id=%llu ns=%lld\n", (unsigned long long) ids_trace_id,
                     (long long) ggml_sycl::cpu_expert_pool_trace_now_ns());
         }
         if (ids_stage) {
-            std::memcpy(ids_rows, ids_stage, static_cast<size_t>(n_ids) * sizeof(int32_t));
+            std::memcpy(ids_rows, ids_stage, static_cast<size_t>(n_slots) * sizeof(int32_t));
         }
         if (predictor) {
-            predictor->record_actual(seq_layer, std::vector<int>(ids_rows, ids_rows + n_ids));
+            for (int t = 0; t < n_slots; t += n_ids) {  // one observation per token
+                predictor->record_actual(seq_layer, std::vector<int>(ids_rows + t, ids_rows + t + n_ids));
+            }
         }
         // The routed experts of this block, counted on the gate op only and before moe_host_slots_from_ids below,
         // which overwrites ids_rows with its flags. An id outside the record's experts is left for that call to
         // abort on.
         if (record->route_counts && record->route_block >= 0) {
-            for (int64_t k = 0; k < n_ids; ++k) {
+            for (int64_t k = 0; k < n_slots; ++k) {
                 const int32_t e = ids_rows[k];
                 if (e >= 0 && static_cast<size_t>(e) < record->n_as) {
                     record->route_counts->add_decode(record->route_block, e,
@@ -96495,7 +96528,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
 #if defined(GGML_SYCL_PRIVATE_TESTING)
         // Witness the actual decode job, after its inputs landed but before the ids turn into scatter flags.
         if (type == GGML_TYPE_IQ4_NL && ggml_sycl_moe_hybrid_record_trace_level() >= 2) {
-            for (int64_t i = 0; i < n_ids; ++i) {
+            for (int64_t i = 0; i < n_slots; ++i) {
                 const int e = ids_rows[i];
                 if (e >= 0 && static_cast<size_t>(e) < record->n_as) {
                     GGML_LOG_INFO("[IQ4-CONSUME] slot=%d expert=%d host=%d\n", int(i), e,
@@ -96505,8 +96538,8 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         }
 #endif
         std::vector<ggml_sycl::moe_host_slot> host_slots;
-        host_slots.reserve(static_cast<size_t>(n_ids));
-        if (!ggml_sycl::moe_host_slots_from_ids(ids_rows, static_cast<size_t>(n_ids), record->host_weight.data(),
+        host_slots.reserve(static_cast<size_t>(n_slots));
+        if (!ggml_sycl::moe_host_slots_from_ids(ids_rows, static_cast<size_t>(n_slots), record->host_weight.data(),
                                                 record->n_as, ids_rows, host_slots)) {
             GGML_ABORT(
                 "[CPU-TG] hybrid decode route read an expert id outside [0, %zu); that slot has no expert to "
@@ -96515,17 +96548,22 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         }
         if (stats) {
             const int n_host = static_cast<int>(host_slots.size());
-            stats->record_route_residency(static_cast<int>(n_ids) - n_host, 0, n_host, 0, 0, 0);
+            stats->record_route_residency(n_slots - n_host, 0, n_host, 0, 0, 0);
+        }
+        // Several tokens can pick one expert: its slots are adjacent in the job, which computes them as one group.
+        if (n_slots > n_ids) {
+            ggml_sycl::moe_host_slots_group_by_expert(host_slots);
         }
         tasks.reserve(host_slots.size());
         for (const ggml_sycl::moe_host_slot & hs : host_slots) {
             cpu_expert_task task;
             task.weight_host = record->host_weight[static_cast<size_t>(hs.expert)];
-            task.act_host    = shares_row ? act_host : act_host + static_cast<size_t>(hs.slot) * static_cast<size_t>(K);
-            task.output_host = out_rows + static_cast<size_t>(hs.slot) * static_cast<size_t>(N);
-            task.type        = type;
-            task.K           = static_cast<int>(K);
-            task.N           = static_cast<int>(N);
+            task.act_host =
+                act_host + static_cast<size_t>(shares_row ? hs.slot / n_ids : hs.slot) * static_cast<size_t>(K);
+            task.output_host  = out_rows + static_cast<size_t>(hs.slot) * static_cast<size_t>(N);
+            task.type         = type;
+            task.K            = static_cast<int>(K);
+            task.N            = static_cast<int>(N);
             task.weight_lease = record->lease[static_cast<size_t>(hs.expert)];
             tasks.push_back(std::move(task));
         }
@@ -96542,9 +96580,18 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     }
     if (stats) {
         if (seq_layer >= 0 && seq_layer <= g_moe_cputg_last_seq_layer) {
-            stats->tick_token();
+            for (int64_t t = 0; t < rows; ++t) {
+                stats->tick_token();
+            }
         }
         g_moe_cputg_last_seq_layer = seq_layer;
+    }
+    if (rows > 1 && ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
+        static std::atomic<int> batch_log{ 0 };
+        if (batch_log.fetch_add(1, std::memory_order_relaxed) < 64) {
+            GGML_LOG_INFO("[MOE-ROUTE] check batch tensor=%s device=%d route=hybrid rows=%lld tokens=%lld\n",
+                          src0->name, ctx.device, (long long) T, (long long) rows);
+        }
     }
 
     // One pending slot: a scatter still held here would be overwritten and its host-expert rows never placed; the
@@ -96569,7 +96616,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     slot.dst_tensor            = dst;
     slot.entries.clear();
     slot.pool_first             = first;
-    slot.pool_count             = static_cast<size_t>(n_ids);
+    slot.pool_count             = static_cast<size_t>(T);
     slot.row_k                  = K;
     slot.row_n                  = N;
     slot.shares_activation      = staging;
@@ -97469,8 +97516,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         return;
     }
 
-    // llama.cpp-yx28: batch-1 decode with every expert resident on this
-    // device. Dispatch straight from the cached full-coverage pointer table and
+    // llama.cpp-yx28: decode (one token, or a marked check batch) with every
+    // expert resident on this device. Dispatch straight from the cached full-coverage pointer table and
     // the device ids tensor, ahead of the retained decode admission, whose ids
     // readback, per-op table upload, host batch-ids upload, prefetch await and
     // planner lookups this op does not need. It also runs ahead of
@@ -97492,13 +97539,16 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         direct_request.layout_override = ggml_sycl_layout_override_active(direct_override);
         direct_request.dedicated_decode_route =
             src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_Q1_0 || src0->type == GGML_TYPE_NVFP4;
+        direct_request.check_batch = ctx.check_batch.load(std::memory_order_relaxed);
         if (ggml_sycl::moe_decode_direct_request_admissible(direct_request) && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 &&
             !ggml_backend_buffer_is_sycl_split(src0->buffer)) {
             const int64_t        selected_rows = ids->ne[0] * ids->ne[1];
             layout_mode          direct_layout = GGML_LAYOUT_AOS;
+            // The stamp is keyed by the top-K, not the rows: a check batch then shares one decision and table with the
+            // one-row op, where keying by rows would decide again each time the row count changed.
             const void * const * direct_table =
-                ggml_sycl_moe_decode_direct_table(ctx, src0, selected_rows, &direct_layout);
+                ggml_sycl_moe_decode_direct_table(ctx, src0, ids->ne[0], &direct_layout);
             const int32_t * direct_ids = direct_table ? ggml_sycl_moe_ids_device_resident_ptr(ctx, ids) : nullptr;
             if (g_moe_decode_census_cur != nullptr) {
                 g_moe_decode_census_cur->ids_probed     = direct_table != nullptr;
@@ -97531,9 +97581,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     if (ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
                         static std::atomic<int> direct_log{ 0 };
                         if (direct_log.fetch_add(1, std::memory_order_relaxed) < 64) {
-                            GGML_LOG_INFO("[MOE-ROUTE] decode direct tensor=%s device=%d layout=%s rows=%lld\n",
-                                          src0->name, ctx.device, ggml_sycl_layout_mode_name(direct_layout),
-                                          (long long) selected_rows);
+                            GGML_LOG_INFO(
+                                "[MOE-ROUTE] decode direct tensor=%s device=%d layout=%s rows=%lld tokens=%lld\n",
+                                src0->name, ctx.device, ggml_sycl_layout_mode_name(direct_layout),
+                                (long long) selected_rows, (long long) ids->ne[1]);
                         }
                     }
                     moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_DIRECT_RESIDENT);
@@ -97555,6 +97606,14 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         // llama.cpp-1tjn (B3 rework census v2, temporary): decode share of
         // mul_mat_id_calls.
         g_moe_decode_route_census.ne12_eq1_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    // A marked check batch of 2 to 4 tokens is decode work: it takes the event-chained hybrid route ahead of the
+    // prompt admission below, which reads the ids back on this thread. A one-token op reaches that route further
+    // down, and a check batch it declines takes the prompt path as before.
+    if (ne12 > 1 && ctx.check_batch.load(std::memory_order_relaxed) &&
+        ggml_sycl_moe_hybrid_decode_event_chained(ctx, src0, src1, dst)) {
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_HYBRID_CHAINED);
+        return;
     }
     const void * src0_host_storage = ggml_sycl_host_data(src0);
     const void * src1_host_storage = ggml_sycl_host_data(src1);
@@ -117960,11 +118019,11 @@ static void ggml_sycl_block_exec_dense_drop_graphs(ggml_backend_sycl_context * c
 
 static uint64_t ggml_sycl_graph_signature(const ggml_cgraph * cgraph);
 
-// A decode graph: its first matmul, dense or routed, carries a single row. A
+// A decode graph: llama marked it as a check batch, or its first matmul, dense or routed, carries a single row. A
 // split with no matmul keeps the context's previous phase (graph-phase.hpp says
 // why). The scan stops at the first matmul, so it is O(1) in practice.
-static bool ggml_sycl_graph_is_decode(const ggml_cgraph * cgraph, bool previous_is_decode) {
-    return ggml_sycl::graph_phase_is_decode(cgraph->nodes, cgraph->n_nodes, previous_is_decode);
+static bool ggml_sycl_graph_is_decode(const ggml_cgraph * cgraph, bool previous_is_decode, bool check_batch) {
+    return ggml_sycl::graph_phase_is_decode(cgraph->nodes, cgraph->n_nodes, previous_is_decode, check_batch);
 }
 
 #ifdef GGML_SYCL_GRAPH
@@ -118388,7 +118447,8 @@ class ggml_sycl_block_exec_dense_run {
         const bool previous_is_decode = ctx_.graph_phase_is_decode.load(std::memory_order_relaxed);
 
         ggml_sycl::dense_graph_facts f{};
-        f.is_decode     = ggml_sycl_graph_is_decode(cgraph_, previous_is_decode);
+        f.is_decode =
+            ggml_sycl_graph_is_decode(cgraph_, previous_is_decode, ctx_.check_batch.load(std::memory_order_relaxed));
         f.enabled       = ggml_sycl_block_exec_dense_graph_enabled();
         f.disable_graph = g_ggml_sycl_disable_graph != 0;
         // The diagnostics that wait on or read back from the queue inside the
@@ -122800,14 +122860,15 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     const bool   group_projections =
         fusion_site_on(8) && sycl_ctx->graph_recording_dispatch && ggml_sycl_graph_recording_this_thread() &&
         ggml_sycl::graph_retention_token() != 0 && !dense_run.ranges_active() && !cpu_offload_active &&
-        ggml_sycl_graph_is_decode(cgraph, false) && !sycl_ctx->moe_graph_rerecord && !host_compute_enabled &&
-        !g_sycl_tp_config.enabled && !g_sycl_tp_config.is_multiprocess && ggml_sycl_info().total_gpu_count == 1 &&
-        WARP_SIZE == 32 && GGML_SYCL_MMV_Y == 1 && !do_nan_check && !timeline_spans_enabled &&
-        !ggml_sycl_op_timing_mode() && !ggml_sycl_debug_sync_any_enabled() && !ggml_sycl_tensor_trace_pattern() &&
-        !g_sycl_tg_trace_hash && !g_sycl_tg_dump_matmul && !ggml_sycl_kernel_profile_enabled() &&
-        !ggml_sycl_mul_mat_route_trace_enabled() && !std::getenv("GGML_SYCL_MMVQ_STAGE_TIMING") &&
-        !std::getenv("GGML_SYCL_MMVQ_STAGE_TRACE") && (!fast || std::atoi(fast) != 0) &&
-        !std::getenv("GGML_SYCL_FORCE_KERNEL") && !std::getenv("GGML_SYCL_FFN_FUSION") &&
+        ggml_sycl_graph_is_decode(cgraph, false, sycl_ctx->check_batch.load(std::memory_order_relaxed)) &&
+        !sycl_ctx->moe_graph_rerecord && !host_compute_enabled && !g_sycl_tp_config.enabled &&
+        !g_sycl_tp_config.is_multiprocess && ggml_sycl_info().total_gpu_count == 1 && WARP_SIZE == 32 &&
+        GGML_SYCL_MMV_Y == 1 && !do_nan_check && !timeline_spans_enabled && !ggml_sycl_op_timing_mode() &&
+        !ggml_sycl_debug_sync_any_enabled() && !ggml_sycl_tensor_trace_pattern() && !g_sycl_tg_trace_hash &&
+        !g_sycl_tg_dump_matmul && !ggml_sycl_kernel_profile_enabled() && !ggml_sycl_mul_mat_route_trace_enabled() &&
+        !std::getenv("GGML_SYCL_MMVQ_STAGE_TIMING") && !std::getenv("GGML_SYCL_MMVQ_STAGE_TRACE") &&
+        (!fast || std::atoi(fast) != 0) && !std::getenv("GGML_SYCL_FORCE_KERNEL") &&
+        !std::getenv("GGML_SYCL_FFN_FUSION") &&
         ggml_sycl::family_from_device(sycl_ctx->stream()->get_device()) == ggml_sycl::sycl_gpu_family::ARC_BATTLEMAGE;
 #endif
     for (int range_idx = 0; dense_run.enter_range(range_idx); ++range_idx) {
@@ -131011,54 +131072,7 @@ static uint64_t ggml_sycl_graph_signature(const ggml_cgraph * cgraph) {
         GGML_SYCL_DEBUG("[DEBUG-GRAPH-SIG] ERROR: cgraph->n_nodes looks corrupted: %d\n", cgraph->n_nodes);
         return 0;
     }
-    uint64_t h   = 1469598103934665603ULL;  // FNV-1a offset basis
-    auto     mix = [&h](uint64_t v) {
-        h ^= v;
-        h *= 1099511628211ULL;
-    };
-    auto hash_shape = [&mix](const ggml_tensor * t) {
-        if (!t) {
-            mix(0);
-            return;
-        }
-        // DEBUG: Validate pointer looks reasonable before dereferencing
-        uintptr_t ptr_val = reinterpret_cast<uintptr_t>(t);
-        if (ptr_val < 0x1000 || ptr_val > 0x7FFFFFFFFFFF) {
-            GGML_SYCL_DEBUG("[DEBUG-GRAPH-SIG] ERROR: tensor ptr looks invalid: %p\n", (void *) t);
-            mix(0);
-            return;
-        }
-        mix(static_cast<uint64_t>(t->type));
-        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-            mix(static_cast<uint64_t>(t->ne[i]));
-            mix(static_cast<uint64_t>(t->nb[i]));
-        }
-    };
-    mix(static_cast<uint64_t>(cgraph->n_nodes));
-
-    mix(static_cast<uint64_t>(cgraph->n_leafs));
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const ggml_tensor * node = cgraph->nodes[i];
-        if (!node) {
-            mix(0);
-            continue;
-        }
-        mix(static_cast<uint64_t>(node->op));
-        mix(static_cast<uint64_t>(node->type));
-        mix(static_cast<uint64_t>(node->flags));
-        mix(static_cast<uint64_t>(node->view_offs));
-        for (int j = 0; j < GGML_MAX_DIMS; ++j) {
-            mix(static_cast<uint64_t>(node->ne[j]));
-            mix(static_cast<uint64_t>(node->nb[j]));
-        }
-        for (int j = 0; j < GGML_MAX_OP_PARAMS / (int) sizeof(node->op_params[0]); ++j) {
-            mix(static_cast<uint64_t>(node->op_params[j]));
-        }
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            hash_shape(node->src[j]);
-        }
-    }
-    return h;
+    return ggml_sycl::graph_structure_signature(cgraph->nodes, cgraph->n_nodes, cgraph->n_leafs);
 }
 
 // Which nodes a graph computes: n_nodes and every node's GGML_TENSOR_FLAG_COMPUTE bit, folded. Two selections of one
@@ -131532,6 +131546,16 @@ static void ggml_sycl_release_graph_leases_for_owner(ggml_sycl::lifecycle::Model
         // Teardown effects report failure through their caller's result; a
         // throwing lease release must not escape into a noexcept unload path.
     }
+}
+
+// llama marks the graphs of a check batch before it computes them and takes the mark off after
+// (src/llama-check-batch.h). Backend-private: llama finds it by name.
+static void ggml_backend_sycl_set_check_batch(ggml_backend_t backend, bool check_batch) {
+    if (!backend || !ggml_backend_is_sycl(backend)) {
+        return;
+    }
+    static_cast<ggml_backend_sycl_context *>(backend->context)
+        ->check_batch.store(check_batch, std::memory_order_relaxed);
 }
 
 // A re-plan's invalidation of ONE context's own recorded graph state.  Runs on the
@@ -137552,7 +137576,8 @@ static void q4r_split_enter(ggml_backend_sycl_context * ctx, ggml_cgraph * cgrap
         plan.nodes[i] = reinterpret_cast<uintptr_t>(full.nodes[i]);
     }
     // The plain run classified, keyed and planned the whole split, with its own previous phase.
-    plan.decode = ggml_sycl::graph_phase_is_decode(full.nodes, full.n_nodes, g_q4r_split_previous_decode);
+    plan.decode =
+        ggml_sycl_graph_is_decode(&full, g_q4r_split_previous_decode, ctx->check_batch.load(std::memory_order_relaxed));
     g_q4r_split_previous_decode = plan.decode;
     // A split under the graph minimum never reached a slot in the plain run, whatever its runs are worth.
     plan.profitable =
@@ -137795,7 +137820,8 @@ static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t back
     // returns stale PP phase during TG, causing graph replay with wrong shapes.
     // Computed BEFORE arena reset so per-PP profiling can include reset cost.
     const bool cached_is_decode =
-        ggml_sycl_graph_is_decode(cgraph, sycl_ctx->graph_phase_is_decode.load(std::memory_order_relaxed));
+        ggml_sycl_graph_is_decode(cgraph, sycl_ctx->graph_phase_is_decode.load(std::memory_order_relaxed),
+                                  sycl_ctx->check_batch.load(std::memory_order_relaxed));
     sycl_ctx->graph_phase_is_decode.store(cached_is_decode, std::memory_order_relaxed);
     if (cached_is_decode && sycl_ctx->moe_stream) {
         sycl_ctx->moe_stream->end_prompt();  // the prompt's ring and stage table go at its first decode graph
@@ -144120,6 +144146,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_measure_backend_init") == 0) {
         return (void *) ggml_backend_sycl_measure_backend_init;
+    }
+    if (strcmp(name, "ggml_backend_sycl_set_check_batch") == 0) {
+        return (void *) ggml_backend_sycl_set_check_batch;
     }
     if (strcmp(name, "ggml_backend_sycl_graph_invalidate") == 0) {
         return (void *) ggml_backend_sycl_graph_invalidate;

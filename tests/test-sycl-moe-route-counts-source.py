@@ -79,7 +79,9 @@ INSTALL_FN = "std::shared_ptr<moe_route_counts> moe_route_counts_install("
 COUNT_GUARD = "if (record->route_counts && record->route_block >= 0) {"
 BUILD_GATE_TEST = "if (ggml_sycl_moe_route_counts_tensor(src0->name)) {"
 PREDICATE_FN = "static bool ggml_sycl_moe_route_counts_tensor(const char * name) {"
-COUNT_FOR = "for (int64_t k = 0; k < n_ids; ++k) {"
+COUNT_FOR = "for (int64_t k = 0; k < n_slots; ++k) {"
+# The job counts every routed slot: one token's top-K, or those of all 2 to 4 tokens of a check batch.
+COUNT_SLOTS = "n_slots = static_cast<int>(T)"
 COUNT_IDS = "const int32_t e = ids_rows[k];"
 COUNT_RANGE = "if (e >= 0 && static_cast<size_t>(e) < record->n_as) {"
 COUNT_SENSE = "record->host_weight[static_cast<size_t>(e)] == nullptr);"
@@ -519,6 +521,8 @@ def check_counting_tensor(s: Sources, count_block: str, build: str) -> None:
     for part in (COUNT_FOR, COUNT_IDS, COUNT_RANGE):
         if squash(part) not in count_block:
             raise ContractError(f"FAIL [pin P14]: the count loop lost `{part}`")
+    if COUNT_SLOTS not in squash(be.code):
+        raise ContractError(f"FAIL [pin P14]: the job does not take the batch's slot count (`{COUNT_SLOTS}`)")
     if squash(COUNT_SENSE) not in count_block or "== nullptr" not in count_block or "!= nullptr" in count_block:
         raise ContractError("FAIL [pin P14]: a hit is not an expert whose host weight is null")
 
@@ -765,8 +769,8 @@ def self_test(raws: dict[str, str]) -> int:
     expect_fail("count-sense-flipped", "P14", B,
                 [("record->host_weight[static_cast<size_t>(e)] == nullptr);",
                   "record->host_weight[static_cast<size_t>(e)] != nullptr);")])
-    expect_fail("count-loop-one-too-far", "P14", B, [(COUNT_FOR, "for (int64_t k = 0; k < n_ids + 1; ++k) {")])
-    expect_fail("count-loop-starts-at-one", "P14", B, [(COUNT_FOR, "for (int64_t k = 1; k < n_ids; ++k) {")])
+    expect_fail("count-loop-one-too-far", "P14", B, [(COUNT_FOR, "for (int64_t k = 0; k < n_slots + 1; ++k) {")])
+    expect_fail("count-loop-starts-at-one", "P14", B, [(COUNT_FOR, "for (int64_t k = 1; k < n_slots; ++k) {")])
     # A test-only trace repeats the range test, so the anchor takes the counted call under it.
     counted = "\n                    record->route_counts->add_decode("
     expect_fail("count-range-test-dropped", "P14", B, [(COUNT_RANGE + counted, "if (e >= 0) {" + counted)])

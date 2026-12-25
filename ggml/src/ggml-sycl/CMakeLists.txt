@@ -9684,6 +9684,27 @@ if (BUILD_TESTING AND NOT GGML_BACKEND_DL)
         ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;GGML_SYCL_OP_TIMEOUT_MS=110000"
         TIMEOUT 120)
 
+    # A marked check batch of 1 to 4 tokens through the decode routes, experts split between the card
+    # and the host by the device expert group cap. It loads a planned model onto the card, so it carries "cache" and
+    # runs by name or in the serial cache pass. --plant-wrong-row-order is its own negative control, run by hand.
+    add_executable(test-moe-check-batch-device
+        tests/test-moe-check-batch-device.cpp)
+    target_include_directories(test-moe-check-batch-device PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
+    target_link_libraries(test-moe-check-batch-device PRIVATE
+        ggml-sycl-private-fixtures)
+    set_target_properties(test-moe-check-batch-device PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME sycl-moe-check-batch-device COMMAND test-moe-check-batch-device)
+    set_tests_properties(sycl-moe-check-batch-device PROPERTIES
+        LABELS "sycl;moe;device;cache;production-route"
+        SKIP_RETURN_CODE 77
+        RUN_SERIAL TRUE
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;GGML_SYCL_OP_TIMEOUT_MS=110000"
+        TIMEOUT 180)
+
     # llama.cpp-moua L4 step 3c: a context's held host-tier reservation and the claim scope, through the public
     # entry points on a real backend.  Megabyte-scale allocations only.
     add_executable(test-sycl-host-tenant-claim

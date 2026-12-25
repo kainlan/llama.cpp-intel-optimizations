@@ -7343,6 +7343,10 @@ struct ggml_backend_sycl_context {
     // (graph-phase.hpp). Atomic because the classification runs before graph_mutex is taken.
     std::atomic<bool> graph_phase_is_decode{ false };
 
+    // llama's mark for the graphs of a check batch (ggml_backend_sycl_set_check_batch): 2 to 4 rows of one sequence
+    // that take the decode route (graph-phase.hpp). Read on the thread that computes the graph.
+    std::atomic<bool> check_batch{ false };
+
     // Set per graph_compute call under graph_mutex, before the graph-entry walks: this split may go into a command
     // graph (ggml_sycl_split_may_be_recorded). A product of few Q8_0 rows then keeps MMVQ (llama.cpp-jn7l).
     bool graph_may_be_recorded = false;

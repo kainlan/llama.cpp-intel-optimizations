@@ -843,10 +843,18 @@ def check(backend_raw: str, header_raw: str, docs_raw: str, common_raw: str, log
     if "if (!on) { return; }" not in squash(guard) or squash(guard).count("g_moe_decode_census.record(e);") != 1:
         raise ContractError("FAIL [pin T16]: the guard's destructor does not return at once when off, or does not "
                             "record the entry exactly once")
-    for path in ("PRECOMPUTED_SKIP", "BF16", "NVFP4_RESIDENT", "DEVICE_SCHED", "DIRECT_RESIDENT", "HYBRID_CHAINED",
-                 "RETAINED", "PAIR_GLU"):
+    for path in ("PRECOMPUTED_SKIP", "BF16", "NVFP4_RESIDENT", "DEVICE_SCHED", "DIRECT_RESIDENT", "RETAINED",
+                 "PAIR_GLU"):
         if sq.count(f"moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_{path});") != 1:
             raise ContractError(f"FAIL [pin T16]: the {path} route is not marked at exactly one site")
+    # The hybrid route has two call sites, each marking its path only when it takes the op and returning at once:
+    # the early one is for the 2 to 4 tokens of a marked check batch alone, the late one for one.
+    hybrid_mark = "moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_HYBRID_CHAINED);"
+    hybrid_call = "ggml_sycl_moe_hybrid_decode_event_chained(ctx, src0, src1, dst)) { " + hybrid_mark + " return; }"
+    hybrid_early = "if (ne12 > 1 && ctx.check_batch.load(std::memory_order_relaxed) && " + hybrid_call
+    if sq.count(hybrid_mark) != 2 or sq.count(hybrid_call) != 2 or sq.count(hybrid_early) != 1:
+        raise ContractError("FAIL [pin T16]: the HYBRID_CHAINED route is not marked at exactly its two call sites, "
+                            "or the early one is not limited to a marked check batch")
     entry = squash(body(code, "static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend", "T16"))
     if sq.count("moe_decode_census_note_graph(cgraph);") != 1 or "moe_decode_census_note_graph(cgraph);" not in entry:
         raise ContractError("FAIL [pin T16]: the graph entry does not count each graph's MUL_MAT_ID nodes exactly once")
@@ -1324,8 +1332,12 @@ def self_test(raws: dict[str, str]) -> int:
                   "    moe_decode_census_guard census_guard(ctx, dst, mmid_second_pass);\n")])
     expect_fail("census-direct-route-unmarked", "T16", B,
                 [("                    moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_DIRECT_RESIDENT);\n", "")])
-    expect_fail("census-hybrid-route-unmarked", "T16", B,
-                [("        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_HYBRID_CHAINED);\n", "")])
+    mark = "        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_HYBRID_CHAINED);\n"
+    call = "ggml_sycl_moe_hybrid_decode_event_chained(ctx, src0, src1, dst)) {\n"
+    expect_fail("census-hybrid-early-unmarked", "T16", B, [("        " + call + mark, "        " + call)])
+    expect_fail("census-hybrid-late-unmarked", "T16", B, [("    if (" + call + mark, "    if (" + call)])
+    expect_fail("census-hybrid-early-ungated", "T16", B,
+                [("    if (ne12 > 1 && ctx.check_batch.load(std::memory_order_relaxed) &&\n", "    if (ne12 > 1 &&\n")])
     expect_fail("census-replay-uncounted", "T16", B,
                 [("    moe_decode_census_note_replay();\n    GGML_SYCL_DEBUG", "    GGML_SYCL_DEBUG")])
     expect_fail("census-graph-nodes-uncounted", "T16", B, [("    moe_decode_census_note_graph(cgraph);\n", "")])

@@ -8,6 +8,7 @@
 #include "llama-arch.h"
 #include "llama-auto-ubatch.h"
 #include "llama-batch.h"
+#include "llama-check-batch.h"
 #include "llama-context-tenant.h"
 #include "llama-ext.h"
 #include "llama-fused-landing.h"
@@ -1950,6 +1951,11 @@ llama_context::llama_context(
                 auto ggml_backend_set_n_threads_fn = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
                 if (ggml_backend_set_n_threads_fn) {
                     set_n_threads_fns.emplace_back(backend.get(), ggml_backend_set_n_threads_fn);
+                }
+                auto set_check_batch_fn =
+                    (set_check_batch_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_set_check_batch");
+                if (set_check_batch_fn) {
+                    set_check_batch_fns.emplace_back(backend.get(), set_check_batch_fn);
                 }
             }
         }
@@ -6313,6 +6319,12 @@ void llama_context::reserve_kv_room(llama_kv_room * room, const char * why) {
     LLAMA_LOG_WARN("llama_kv_room: %s: graph reserved at %u cells%s\n", why, room->get_n_cells(), sizes.c_str());
 }
 
+void llama_context::set_check_batch(bool check_batch) {
+    for (const auto & [backend, set_fn] : set_check_batch_fns) {
+        set_fn(backend, check_batch);
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     llama_kv_room * room_before      = llama_context_kv_room(memory.get());
     const bool      room_was_running = room_before != nullptr && room_before->get_stay().is_running();
@@ -6982,7 +6994,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        // marked for this ubatch's graph, unmarked again once it has been computed or has failed
+        const bool check_batch = llama_is_check_batch(n_tokens_all, n_outputs_all, ubatch.n_tokens, ubatch.n_seqs_unq,
+                                                      cparams.causal_attn, cparams.embeddings);
+        set_check_batch(check_batch);
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+
+        set_check_batch(false);
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module

@@ -1,6 +1,6 @@
 #pragma once
 
-// Host-side decisions of the batch-1 (decode) MUL_MAT_ID path (llama.cpp-yx28).
+// Host-side decisions of the decode MUL_MAT_ID path (llama.cpp-yx28): one token, or a check batch of 2 to 4.
 //
 // A decode op whose experts are all resident on the executing device can run
 // from a device-resident full-coverage expert pointer table and the device ids
@@ -17,6 +17,7 @@
 
 #include "ggml.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -128,11 +129,18 @@ struct moe_decode_direct_request {
     bool    graph_recording        = false;
     bool    layout_override        = false;  // diagnostic GGML_SYCL layout override active
     bool    dedicated_decode_route = false;  // MXFP4 / Q1_0 / NVFP4 own their decode executors
+    bool    check_batch            = false;  // the caller marked this graph as a check batch
 };
 
+// Both decode routes take one token, or the 2 to 4 tokens of a marked check batch: every routed slot then reads its
+// own token's activation row. An unmarked multi-row op is a prompt, whatever its size.
+constexpr int64_t moe_check_batch_max_rows = 4;
+
 inline bool moe_decode_direct_request_admissible(const moe_decode_direct_request & r) {
-    return r.src1_tokens == 1 && r.ids_tokens == 1 && r.ids_selected > 0 && !r.graph_recording && !r.layout_override &&
-           !r.dedicated_decode_route;
+    const bool rows_admitted =
+        r.src1_tokens == r.ids_tokens &&
+        (r.ids_tokens == 1 || (r.check_batch && r.ids_tokens >= 2 && r.ids_tokens <= moe_check_batch_max_rows));
+    return rows_admitted && r.ids_selected > 0 && !r.graph_recording && !r.layout_override && !r.dedicated_decode_route;
 }
 
 // ---------------------------------------------------------------------------
@@ -553,6 +561,14 @@ inline bool moe_host_slots_from_ids(const int32_t *              ids,
         }
     }
     return in_range;
+}
+
+// A check batch routes several tokens, so one host expert can hold several slots. Grouped by expert, the rows that
+// share an expert are adjacent in the CPU job's task list and reach it as one group (one job, weights read once where
+// the CPU path groups them). Slot order holds within an expert.
+inline void moe_host_slots_group_by_expert(std::vector<moe_host_slot> & host_slots) {
+    std::stable_sort(host_slots.begin(), host_slots.end(),
+                     [](const moe_host_slot & a, const moe_host_slot & b) { return a.expert < b.expert; });
 }
 
 }  // namespace ggml_sycl

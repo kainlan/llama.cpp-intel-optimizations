@@ -199,7 +199,7 @@ DEVICE_BUFFER_ROLE = ("const ggml_sycl::alloc_role alloc_role = is_compute_buft 
                       "(is_kv_buft ? ggml_sycl::alloc_role::KV : ggml_sycl::alloc_role::WEIGHT);")
 
 ROUTE_ENTRY_FLUSH = "flush_pending_cpu_scatter_if_consumed(dst, device);"
-ROUTE_RESERVE = "const size_t first = pool.reserve(static_cast<size_t>(n_ids));"
+ROUTE_RESERVE = "const size_t first = pool.reserve(static_cast<size_t>(T));"  # T: the op's routed slots
 ROUTE_KEEP = "kept = ggml_sycl::moe_sibling_pending_keep(keep);"
 ROUTE_KEEP_OR_FLUSH = "if (kept) { move_pending_cpu_scatter_to_sibling(); } else { flush_pending_cpu_scatter(); }"
 ROUTE_FLUSH = "} else { flush_pending_cpu_scatter(); reuse = reusable();"
@@ -210,7 +210,7 @@ ROUTE_IDS_WAIT = "job_inputs.events.push_back(ids_d2h);"
 # of the three ways an op gets its ids hands the copy's event to the job: the reuse of the recorded copy, a fresh copy
 # into the staging, and, when no staging can be had, a copy into the op's own pool entries (ROUTE_IDS_D2H).
 ROUTE_IDS_REUSE = "if (ids_reusable(!(shares_row && reuse))) {"
-ROUTE_IDS_STAGE = ("} else if (g_moe_shared_ids_staging.ensure(*stream, device, 32 * sizeof(int32_t), "
+ROUTE_IDS_STAGE = ("} else if (g_moe_shared_ids_staging.ensure(*stream, device, std::max<size_t>(32, T) * sizeof(int32_t), "
                    "ggml_sycl::alloc_role::EXPERT_STAGING, ggml_sycl::runtime_category::HOST_COMPUTE, "
                    '"moe_shared_ids_host")) {')
 ROUTE_IDS_POOL = "} else { g_moe_shared_ids = {};"
@@ -232,7 +232,7 @@ ROUTE_IDS_POOL_STEPS = (
     (ROUTE_IDS_WAIT, "does not wait its ids copy"),
 )
 # The job's resolve step, which the worker runs after the prologue's waits, moves the staged ids into its entries.
-ROUTE_IDS_RESOLVE = ("if (ids_stage) { std::memcpy(ids_rows, ids_stage, static_cast<size_t>(n_ids) * "
+ROUTE_IDS_RESOLVE = ("if (ids_stage) { std::memcpy(ids_rows, ids_stage, static_cast<size_t>(n_slots) * "
                      "sizeof(int32_t)); }")
 ROUTE_IDS_KEEPALIVE = "slot.flagged.ids_keepalive = std::move(ids_keepalive);"
 # The route hands the prologue its gate observer too (trace level 4): the observer only reads the events the prologue
@@ -475,9 +475,10 @@ def check_flagged(s: dict) -> None:
     scatter = flat_body(s["backend"], SCATTER_SIG, "F")
     for text, what in (
         ("sycl::queue & queue = *slot.stream;", "the flagged scatter does not copy on the slot's stream"),
-        ("ggml_sycl::mem_copy_async(slot.scatter_scratch, 0, slot.out_handle, slot.pool_first * row_bytes, rows_bytes, "
-         "queue, deps);", "the flagged rows are not copied from slot.out_handle behind the deps"),
-        ("ggml_sycl::mem_copy_async(slot.scatter_scratch, rows_bytes, f.flags_handle, slot.pool_first * sizeof(int32_t), "
+        ("const size_t first = slot.pool_first + start;", "a chunk does not start at its own entries of the slot's span"),
+        ("ggml_sycl::mem_copy_async(slot.scatter_scratch, 0, slot.out_handle, first * row_bytes, rows_bytes, queue, "
+         "deps);", "the flagged rows are not copied from slot.out_handle behind the deps"),
+        ("ggml_sycl::mem_copy_async(slot.scatter_scratch, rows_bytes, f.flags_handle, first * sizeof(int32_t), "
          "flags_bytes, queue, deps);", "the flags are not copied from f.flags_handle behind the deps"),
     ):
         if text not in scatter:
@@ -787,6 +788,8 @@ def self_test(s: dict) -> int:
          sub(r"slot\.flagged\.flags_handle(\s*)= pool\.ids_handle\(\);",
              r"slot.flagged.flags_handle\1= ggml_sycl::mem_handle::from_direct(pool.ids_pool(), GGML_LAYOUT_AOS, "
              r"false, ggml_sycl::mem_handle::HOST_DEVICE, 0);")),
+        ("F", "backend", "every flagged chunk starts at the slot's first entry",
+         sub(r"const size_t(\s+)first(\s+)= slot\.pool_first \+ start;", r"const size_t\1first\2= slot.pool_first;")),
         ("F", "backend", "flagged rows copied from another handle",
          sub(r"(mem_copy_async\(slot\.scatter_scratch, 0, )slot\.out_handle,", r"\1slot.act_handle,")),
         ("F", "backend", "flagged scatter copies on another queue",
