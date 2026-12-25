@@ -687,6 +687,13 @@ bool zone_moe_mmvq_scratch_bytes(const std::vector<zone_moe_mmvq_operand> & ops,
     return exact;
 }
 
+size_t zone_nonfa_outside_reserve_bytes(size_t reserve_bytes, size_t scratch_capacity_bytes) {
+    const size_t short_bytes = scratch_capacity_bytes < k_zone_nonfa_fit_scratch_bytes ?
+                                   k_zone_nonfa_fit_scratch_bytes - scratch_capacity_bytes :
+                                   0;
+    return reserve_bytes > SIZE_MAX - short_bytes ? SIZE_MAX : reserve_bytes + short_bytes;
+}
+
 size_t zone_scratch_required_bytes(size_t default_bytes, size_t nonfa_bytes) {
     return std::max(default_bytes, nonfa_bytes);
 }
@@ -698,6 +705,7 @@ zone_scratch_plan zone_scratch_zone_plan(size_t default_bytes,
                                          size_t room_bytes,
                                          size_t moe_headroom_bytes) {
     zone_scratch_plan plan;
+    plan.floor            = default_bytes;
     plan.required         = zone_scratch_required_bytes(default_bytes, nonfa_bytes);
     // The room is on top of what the zone must hold; SIZE_MAX, no limit, saturates.
     const size_t room_cap = room_bytes > SIZE_MAX - plan.required ? SIZE_MAX : plan.required + room_bytes;
@@ -715,7 +723,7 @@ zone_scratch_plan zone_scratch_zone_plan(size_t default_bytes,
 }
 
 size_t zone_scratch_kept_bytes(const zone_scratch_plan & plan, size_t capacity_bytes) {
-    if (capacity_bytes >= plan.wanted || capacity_bytes < plan.required) {
+    if (capacity_bytes >= plan.wanted || capacity_bytes < plan.floor) {
         return plan.wanted;
     }
     return capacity_bytes;
@@ -1492,11 +1500,18 @@ std::string zone_use_text(const zone_use & use, const char * zone, int device, s
     return line + who(use.largest_miss_name);
 }
 
-size_t zone_scratch_planned_next(size_t held_bytes, size_t required_bytes, size_t capacity_bytes, bool rebuilt) {
+size_t zone_scratch_planned_next(size_t held_bytes,
+                                 size_t required_bytes,
+                                 size_t floor_bytes,
+                                 size_t capacity_bytes,
+                                 bool   rebuilt) {
     if (rebuilt) {
         return required_bytes;
     }
-    return required_bytes <= capacity_bytes ? std::max(held_bytes, required_bytes) : held_bytes;
+    if (required_bytes <= capacity_bytes || capacity_bytes < floor_bytes) {
+        return std::max(held_bytes, required_bytes);
+    }
+    return capacity_bytes;
 }
 
 zone_scratch_start zone_scratch_graph_start(size_t planned_bytes, size_t capacity_bytes, size_t available_bytes) {

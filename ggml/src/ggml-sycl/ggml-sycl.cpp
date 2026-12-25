@@ -20443,12 +20443,17 @@ static bool ggml_sycl_check_nonfa_attn_scratch(int                              
                                                                                    hold_query->rung_live) :
                                          free_mem;
 
-    if (ggml_sycl::unified_cache_nonfa_attn_scratch_fits_headroom(nonfa_demand, free_cmp)) {
+    // llama.cpp-ni7y: the reserve depends on the SCRATCH zone the arena has, which holds part of the staging.
+    ggml_sycl::unified_cache * zone_cache = ggml_sycl::get_existing_unified_cache_for_device(device);
+    const size_t               scratch_zone_bytes =
+        zone_cache != nullptr ? zone_cache->zone_capacity(ggml_sycl::vram_zone_id::SCRATCH) : 0;
+    if (ggml_sycl::unified_cache_nonfa_attn_scratch_fits_headroom(nonfa_demand, free_cmp, scratch_zone_bytes)) {
         return true;
     }
 
     const double   mb             = 1024.0 * 1024.0;
-    const size_t   reserve        = ggml_sycl::unified_cache_nonfa_attn_outside_arena_reserve_bytes();
+    const size_t   reserve        = ggml_sycl::zone_nonfa_outside_reserve_bytes(
+        ggml_sycl::unified_cache_nonfa_attn_outside_arena_reserve_bytes(), scratch_zone_bytes);
     // Computed in double precision, not by summing nonfa_demand + reserve as
     // size_t first -- unified_cache_nonfa_attn_scratch_fits_headroom() above
     // already made the refuse/fits decision with its own overflow guard;
@@ -20465,7 +20470,8 @@ static bool ggml_sycl_check_nonfa_attn_scratch(int                              
     // unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(), the
     // inverse of fits_headroom()'s own comparison above, rather than
     // re-subtracting the reserve by hand here -- the two must not drift.
-    const size_t   capacity_bytes = ggml_sycl::unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(free_cmp);
+    const size_t   capacity_bytes =
+        ggml_sycl::unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(free_cmp, scratch_zone_bytes);
     const uint32_t fits_headroom_ctx =
         ggml_sycl::unified_cache_largest_fitting_n_ctx_for_nonfa_attn_scratch(capacity_bytes, n_head, n_ubatch);
     GGML_SYCL_RUNTIME_TXN_REFUSAL(
@@ -22235,9 +22241,11 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // `free` LIVE device free memory read at guard time (not the arena's
     // stored external_headroom(), so a budget-pct override or another
     // tenant on the card -- e.g. ComfyUI holding VRAM on the B70 -- changes
-    // the answer honestly) and `reserve` the EMPIRICAL 928 MiB constant
+    // the answer honestly) and `reserve` the EMPIRICAL 928 MiB constant R
     // (unified_cache_nonfa_attn_outside_arena_reserve_bytes(),
-    // unified-cache.cpp) bracketed from hardware: B50 859 < R <= 955 MiB,
+    // unified-cache.cpp) plus what the SCRATCH zone holds less than the 512
+    // MiB zone R was fitted with (zone_nonfa_outside_reserve_bytes(),
+    // llama.cpp-ni7y). R is bracketed from hardware: B50 859 < R <= 955 MiB,
     // B70 893 < R <= 989 MiB, intersection 893 < R <= 955 MiB. See that
     // constant's own derivation comment for the exact measured points and
     // arithmetic, and docs/backend/sycl-memory-design.md's "A non-tensor

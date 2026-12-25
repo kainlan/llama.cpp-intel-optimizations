@@ -5025,8 +5025,10 @@ size_t unified_cache_nonfa_attn_outside_arena_reserve_bytes() {
     return static_cast<size_t>(kNonfaAttnOutsideArenaReserveBytes);
 }
 
-bool unified_cache_nonfa_attn_scratch_fits_headroom(size_t demand_bytes, size_t free_bytes) {
-    const size_t reserve_bytes = unified_cache_nonfa_attn_outside_arena_reserve_bytes();
+bool unified_cache_nonfa_attn_scratch_fits_headroom(size_t demand_bytes, size_t free_bytes, size_t scratch_zone_bytes) {
+    // llama.cpp-ni7y: R was fitted with a 512 MiB SCRATCH zone; what a smaller zone does not hold comes on top.
+    const size_t reserve_bytes =
+        zone_nonfa_outside_reserve_bytes(unified_cache_nonfa_attn_outside_arena_reserve_bytes(), scratch_zone_bytes);
     // A demand this close to SIZE_MAX cannot happen from the real formula
     // (it is bounded by n_head/n_ubatch/n_ctx each fitting in a uint32_t),
     // but this is a pure function a test can call with any value -- guard
@@ -5038,7 +5040,7 @@ bool unified_cache_nonfa_attn_scratch_fits_headroom(size_t demand_bytes, size_t 
     return (demand_bytes + reserve_bytes) <= free_bytes;
 }
 
-size_t unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(size_t free_bytes) {
+size_t unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(size_t free_bytes, size_t scratch_zone_bytes) {
     // The inverse of fits_headroom()'s own comparison: fits_headroom(d, free)
     // is true iff d + reserve <= free, i.e. iff d <= (free - reserve) when
     // free >= reserve, and never (for any d >= 0) when free < reserve. This
@@ -5046,7 +5048,8 @@ size_t unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(size_t free_byte
     // a caller who wants "the largest demand still refused/allowed" must
     // derive it from THIS function, not re-subtract the reserve by hand, so
     // the two can never drift against each other.
-    const size_t reserve_bytes = unified_cache_nonfa_attn_outside_arena_reserve_bytes();
+    const size_t reserve_bytes =
+        zone_nonfa_outside_reserve_bytes(unified_cache_nonfa_attn_outside_arena_reserve_bytes(), scratch_zone_bytes);
     return free_bytes > reserve_bytes ? free_bytes - reserve_bytes : 0;
 }
 
@@ -8608,6 +8611,15 @@ void unified_cache::scratch_zone_kept_warn(int dev_id, const zone_scratch_plan &
     if (!scratch_zone_warn_latch(scratch_zone_kept_warn_bytes_, plan.wanted)) {
         return;
     }
+    if (kept_bytes < plan.required) {
+        GGML_LOG_WARN(
+            "[VRAM-ARENA] device %d keeps its SCRATCH zone of %.1f MB: the non-flash-attention staging estimate asks "
+            "for %.1f MB (the plan for %.1f MB), and live allocations block the rebuild. Staging beyond the zone takes "
+            "device memory outside the arena while the card has room, which the context's non-flash-attention check "
+            "counts\n",
+            dev_id, kept_bytes / (1024.0 * 1024.0), plan.required / (1024.0 * 1024.0), plan.wanted / (1024.0 * 1024.0));
+        return;
+    }
     GGML_LOG_WARN(
         "[VRAM-ARENA] device %d keeps its SCRATCH zone of %.1f MB: the MoE batched MMVQ scratch bound asks for a "
         "%.1f MB zone (the zone must hold %.1f MB without it), and live allocations block the rebuild. %s. The zone's "
@@ -8942,7 +8954,7 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     const auto store_scratch_planned = [&](bool rebuilt) {
         scratch_zone_planned_bytes_.store(
             zone_scratch_planned_next(scratch_zone_planned_bytes_.load(std::memory_order_acquire), scratch_required,
-                                      zone_capacity(vram_zone_id::SCRATCH), rebuilt),
+                                      scratch_plan.floor, zone_capacity(vram_zone_id::SCRATCH), rebuilt),
             std::memory_order_release);
     };
 
@@ -9051,10 +9063,10 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
             runtime_zone                 = sizes.runtime;
             giving_back                  = true;
         }
-        // A rebuild that something live blocks keeps a SCRATCH zone that holds what it must and is short of the MoE
-        // batched MMVQ bound alone (zone_scratch_kept_bytes), so the zones are asked for no more SCRATCH than they
-        // hold. When the other zones hold their plan the arena is kept as it is; otherwise the keep of a short ONEDNN
-        // zone below decides. A ring that alone holds the arena keeps nothing yet (see
+        // A rebuild that something live blocks keeps a SCRATCH zone that holds the default, although it is short of the
+        // non-FA estimate or of the MoE batched MMVQ bound (zone_scratch_kept_bytes), so the zones are asked for no
+        // more SCRATCH than they hold. When the other zones hold their plan the arena is kept as it is; otherwise the
+        // keep of a short ONEDNN zone below decides. A ring that alone holds the arena keeps nothing yet (see
         // zone_arena_ensure_options::ring_release_first): the call refuses with keep_deferred set, the caller releases
         // the ring, and the rebuild that follows sizes the zone whole.
         const size_t scratch_kept = zone_scratch_kept_bytes(scratch_plan, arena_zones.scratch);

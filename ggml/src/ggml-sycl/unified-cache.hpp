@@ -3666,12 +3666,13 @@ size_t unified_cache_nonfa_attn_outside_arena_reserve_bytes();
 
 // The guard's own fit/refuse predicate, pulled out as a pure function (no
 // device access) so a host-only test can pin it directly: fits iff
-// demand_bytes + unified_cache_nonfa_attn_outside_arena_reserve_bytes() <=
-// free_bytes, computed without overflowing size_t (a demand_bytes so large
+// demand_bytes + the reserve <= free_bytes, where the reserve is
+// zone_nonfa_outside_reserve_bytes() of the figure above and of the SCRATCH
+// zone's capacity (llama.cpp-ni7y), computed without overflowing size_t (a demand_bytes so large
 // that adding the reserve would wrap is treated as "does not fit" rather
 // than silently wrapping to a small sum that would otherwise read as
 // fitting).
-bool unified_cache_nonfa_attn_scratch_fits_headroom(size_t demand_bytes, size_t free_bytes);
+bool unified_cache_nonfa_attn_scratch_fits_headroom(size_t demand_bytes, size_t free_bytes, size_t scratch_zone_bytes);
 
 // The inverse of unified_cache_nonfa_attn_scratch_fits_headroom()'s
 // own comparison: returns (free_bytes - reserve), clamped to 0, i.e.
@@ -3686,7 +3687,7 @@ bool unified_cache_nonfa_attn_scratch_fits_headroom(size_t demand_bytes, size_t 
 // of calling this function risks drifting from fits_headroom() if the
 // reserve or the comparison ever changes; this function exists so there
 // is exactly one place that can drift.
-size_t unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(size_t free_bytes);
+size_t unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(size_t free_bytes, size_t scratch_zone_bytes);
 
 // True when GGML_SYCL_NONFA_ATTN_SCRATCH_MB=0 is set -- an explicit,
 // deliberate "disable this guard entirely" request, distinct from an unset

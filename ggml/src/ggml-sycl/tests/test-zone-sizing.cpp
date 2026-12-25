@@ -5031,8 +5031,8 @@ int main() {
         CHECK(plan.required == 16 * MiB && plan.wanted == 16 * MiB, "a zone with no raise is not its default");
         CHECK(plan_of(0, 40 * layer_row * 2048).clamp == zone_scratch_clamp::NONE, "no limit clamped the bound");
 
-        // A rebuild something live blocks keeps a zone short of the bound alone, and asks the whole plan of one short
-        // of what it must hold, or of one that holds it all.
+        // A rebuild something live blocks keeps a zone that holds the default, and asks the whole plan of one short of
+        // the default, or of one that holds it all.
         plan = plan_of(0, 40 * layer_row * 2048);
         CHECK(zone_scratch_kept_bytes(plan, 1024 * MiB) == plan.wanted, "a zone that holds the bound was kept short");
         CHECK(zone_scratch_kept_bytes(plan, plan.wanted) == plan.wanted, "a zone of exactly the bound was kept short");
@@ -5042,7 +5042,9 @@ int main() {
         CHECK(zone_scratch_kept_bytes(plan, 256 * MiB) == plan.wanted,
               "a zone short of what it must hold was kept as if only the bound were short");
         plan = plan_of(640 * MiB, 700 * MiB);
-        CHECK(zone_scratch_kept_bytes(plan, 600 * MiB) == 700 * MiB, "a zone short of the non-FA raise was kept");
+        CHECK(zone_scratch_kept_bytes(plan, 600 * MiB) == 600 * MiB,
+              "a zone holding the default was refused for the non-FA raise");
+        CHECK(zone_scratch_kept_bytes(plan, 256 * MiB) == 700 * MiB, "a zone short of the default was kept");
         CHECK(zone_scratch_kept_bytes(plan, 660 * MiB) == 660 * MiB, "a zone that holds the non-FA raise was not kept");
 
         // A SCRATCH WARN that latches on a figure: once per figure, again only for a larger one.
@@ -5946,16 +5948,26 @@ int main() {
               "the excess over the plan was demanded");
 
         // A rebuilt zone takes this plan's figure, whatever an earlier one asked.
-        CHECK(zone_scratch_planned_next(800 * MiB, 64 * MiB, 64 * MiB, true) == 64 * MiB,
+        CHECK(zone_scratch_planned_next(800 * MiB, 64 * MiB, 64 * MiB, 64 * MiB, true) == 64 * MiB,
               "a rebuild kept the earlier figure");
         // A kept zone still holds the earlier, larger plan's consumers.
-        CHECK(zone_scratch_planned_next(800 * MiB, 64 * MiB, 900 * MiB, false) == 800 * MiB,
+        CHECK(zone_scratch_planned_next(800 * MiB, 64 * MiB, 64 * MiB, 900 * MiB, false) == 800 * MiB,
               "a smaller plan shrank the kept zone's figure");
-        CHECK(zone_scratch_planned_next(64 * MiB, 800 * MiB, 900 * MiB, false) == 800 * MiB,
+        CHECK(zone_scratch_planned_next(64 * MiB, 800 * MiB, 64 * MiB, 900 * MiB, false) == 800 * MiB,
               "a larger plan did not raise the figure");
-        // A zone kept below this plan (a give-back that asks for another zone's room) keeps what it was held to.
-        CHECK(zone_scratch_planned_next(64 * MiB, 800 * MiB, 64 * MiB, false) == 64 * MiB,
+        // A zone kept above the default and below this plan is held to all of itself (llama.cpp-ni7y).
+        CHECK(zone_scratch_planned_next(128 * MiB, 384 * MiB, 128 * MiB, 359 * MiB, false) == 359 * MiB,
+              "a zone kept short of the plan was not held to its capacity");
+        // A kept zone of exactly the floor is held to its capacity.
+        CHECK(zone_scratch_planned_next(64 * MiB, 800 * MiB, 64 * MiB, 64 * MiB, false) == 64 * MiB,
               "a zone that cannot hold the plan was held to it");
+        // A zone below the floor keeps the plan's figure, so the graph start refuses it: a give-back keep stores
+        // without having compared the zone with anything.
+        CHECK(zone_scratch_planned_next(64 * MiB, 384 * MiB, 128 * MiB, 64 * MiB, false) == 384 * MiB,
+              "a zone below the floor was held to its capacity");
+        CHECK(zone_scratch_graph_start(zone_scratch_planned_next(0, 128 * MiB, 128 * MiB, 64 * MiB, false), 64 * MiB,
+                                       64 * MiB) == zone_scratch_start::UNDER_PLANNED,
+              "a graph start accepted a zone below the floor");
     }
 
     // ---- Case 58: the default SCRATCH floor, and the room it leaves beside the MoE bound (llama.cpp-ni7y) ----------
@@ -6003,6 +6015,48 @@ int main() {
         // No headroom (GGML_SYCL_COMPUTE_ARENA_MB names the zone): the plan is the larger of the two, as before.
         plan = zone_scratch_zone_plan(1024 * MiB, 0, 231 * MiB, SIZE_MAX, SIZE_MAX, 0);
         CHECK(plan.wanted == 1024 * MiB, "a named zone size grew by the MoE bound");
+    }
+
+    // ---- Case 60: the non-FA guard's reserve over the SCRATCH zone the arena has (llama.cpp-ni7y) -------------------
+    // The reserve was fitted with a 512 MiB zone holding part of the staging: what a smaller zone does not hold has to
+    // come from outside the arena too.
+    {
+        constexpr size_t MiB = 1024ull * 1024ull;
+        using ggml_sycl::zone_nonfa_outside_reserve_bytes;
+        CHECK(ggml_sycl::k_zone_nonfa_fit_scratch_bytes == 512 * MiB, "the reserve was fitted with a 512 MiB zone");
+        CHECK(zone_nonfa_outside_reserve_bytes(928 * MiB, 128 * MiB) == 1312 * MiB,
+              "a 128 MiB zone did not add the 384 MiB it no longer holds");
+        CHECK(zone_nonfa_outside_reserve_bytes(928 * MiB, 0) == 1440 * MiB, "no zone did not add all 512 MiB");
+        CHECK(zone_nonfa_outside_reserve_bytes(928 * MiB, 512 * MiB) == 928 * MiB, "the fitted zone moved the reserve");
+        CHECK(zone_nonfa_outside_reserve_bytes(928 * MiB, 900 * MiB) == 928 * MiB, "a larger zone lowered the reserve");
+        CHECK(zone_nonfa_outside_reserve_bytes(SIZE_MAX - 1, 0) == SIZE_MAX, "the reserve wrapped");
+    }
+
+    // ---- Case 59: what a blocked rebuild keeps a SCRATCH zone at (llama.cpp-ni7y) ---------------------------------
+    // Above the default floor nothing the plan asks refuses a zone that something live holds: the non-FA consumer and
+    // the expert ops take device memory outside the arena for what it does not hold. Below the floor it refuses.
+    {
+        constexpr size_t MiB = 1024ull * 1024ull;
+        using ggml_sycl::zone_scratch_kept_bytes;
+        using ggml_sycl::zone_scratch_plan;
+        using ggml_sycl::zone_scratch_zone_plan;
+
+        constexpr size_t  floor = ggml_sycl::k_zone_scratch_unplanned_bytes;
+        // A second load over a zone of the floor's size, with an accepted context's non-FA shape still recorded.
+        zone_scratch_plan plan  = zone_scratch_zone_plan(floor, 384 * MiB, 0, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(plan.wanted == 384 * MiB, "a rebuild no longer targets the non-FA estimate");
+        CHECK(zone_scratch_kept_bytes(plan, floor) == floor, "a zone holding the floor was refused for the estimate");
+        CHECK(zone_scratch_kept_bytes(plan, 256 * MiB) == 256 * MiB, "a zone above the floor was not kept");
+        CHECK(zone_scratch_kept_bytes(plan, 384 * MiB) == 384 * MiB, "a zone holding the estimate was not kept");
+        // With a MoE bound beside the estimate the floor still decides.
+        plan = zone_scratch_zone_plan(floor, 384 * MiB, 700 * MiB, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(zone_scratch_kept_bytes(plan, floor) == floor, "a zone holding the floor was refused for the bound");
+        // Below the floor the zone is short of what every consumer without a plan was promised.
+        plan = zone_scratch_zone_plan(floor, 384 * MiB, 0, SIZE_MAX, SIZE_MAX, floor);
+        CHECK(zone_scratch_kept_bytes(plan, floor - 1) == plan.wanted, "a zone below the floor was kept");
+        // A named size is the floor: a zone short of it is refused.
+        plan = zone_scratch_zone_plan(1024 * MiB, 384 * MiB, 0, SIZE_MAX, SIZE_MAX, 0);
+        CHECK(zone_scratch_kept_bytes(plan, 512 * MiB) == plan.wanted, "a zone below a named size was kept");
     }
 
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");

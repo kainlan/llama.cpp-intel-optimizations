@@ -306,7 +306,8 @@ The zone plan says what the SCRATCH zone must hold: the larger of its default (`
 128 MiB, or `GGML_SYCL_COMPUTE_ARENA_MB`) and the non-FA attention raise, without the MoE batched MMVQ bound, whose
 requests have a miss path. That one figure
 sizes the zone and is what a graph start demands: the ensure stores it on every exit that leaves a zone holding it
-(`zone_scratch_planned_next`: a rebuilt zone takes the plan's figure, a kept one the larger of the two), and
+(`zone_scratch_planned_next`: a rebuilt zone takes the plan's figure; a kept one the larger of the two, or its
+capacity when the plan's figure is above it, as for a zone kept short of the non-FA estimate), and
 `ggml_sycl_check_graph_scratch_headroom` aborts when the zone is built short of it or does not have it free
 (`zone_scratch_graph_start`). Until 2026-12-25 the check demanded a constant 512 MB, so any smaller zone aborted the
 first graph.
@@ -320,7 +321,9 @@ used zone at teardown. `llama-cli` drops WARN, so read it from a run with `-v` o
 
 The default is the room for the consumers no plan sizes: 128 MiB since 2026-12-25, 512 MiB before. Measured then, the
 zone's high-water was 0.01 MB or less with no miss (Muse Glimmer 30B Q8_0 with and without its drafter on the B70,
-Mistral 7B Q4_0 and the GPT-OSS 20B count gate on the B50). The non-FA attention consumer has no measured peak. A plan
+Mistral 7B Q4_0 and the GPT-OSS 20B count gate on the B50). None of those runs is a MoE model on the batched MMVQ
+experts. The non-FA attention consumer fills the zone: on the B50, Mistral with `-fa off -p 2048` reached 512 of 512 MB
+with 22 live at the old size and 128 of 128 MB with 9 live at the new one (llama.cpp-auq8, c-gxxh). A plan
 with a consumer holds at least that consumer's bytes: the non-FA estimate by `max`, the MoE bound plus the default, so
 that the unplanned consumers keep their room while the expert ops hold theirs. A size `GGML_SYCL_COMPUTE_ARENA_MB`
 names is used as the default and gets nothing added beside the bound.
@@ -335,11 +338,12 @@ Each now takes less of the zone:
 - **A MoE bound re-sized for a context's larger micro-batch.** The zone keeps the load's size, and an expert op whose
   scratch does not fit takes the miss path ("The SCRATCH zone and the MoE batched MMVQ scratch bound").
 - **The non-FA attention need of a context.** The load does not know the context or flash attention. The part the zone
-  does not hold is device memory outside the arena, which the runtime-context guard budgets (`d + R > free`). On a
-  card whose arena fills the budget, that path has 384 MiB less than before.
-- **A second model's load.** The zone keeps the first model's size. Its MoE bound takes the miss path for what does
-  not fit. A second model whose own non-FA estimate at load is above the zone (86 heads or more at a 512 micro-batch)
-  is refused by name.
+  does not hold is device memory outside the arena. The runtime-context guard counts it: its reserve is `R` plus
+  512 MiB less the zone's capacity ("A non-tensor consumer").
+- **A second model's load, or any later ensure while the arena is in use.** The zone is kept when it holds the
+  default. A MoE bound takes the miss path for what does not fit, and a non-FA estimate above the zone, from the new
+  model or from a context already accepted, does not refuse the load: the graph start then expects the capacity the
+  zone holds, and one WARN names both figures. A zone below the default still refuses.
 
 ## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
 
@@ -3956,7 +3960,12 @@ that wants that context to run should not silently get a
 perf-degraded one instead) gives `893 < R <= 989` MiB; the intersection
 is `893 < R <= 955` MiB, and `R = 928 MiB` was chosen near its middle —
 margins at the four measured bracket points are 27–69 MB, i.e. at the
-sweep's own 1024-token resolution, not exact. `R` absorbs the oneDNN
+sweep's own 1024-token resolution, not exact. The sweep ran with a
+512 MiB SCRATCH zone that held part of the staging, and the zone's floor is
+now 128 MiB, so `reserve` is `R` plus 512 MiB less the zone's capacity
+(`zone_nonfa_outside_reserve_bytes()`, llama.cpp-ni7y; a larger zone earns
+nothing). No new sweep was run: on the B50 the non-flash-attention 2048 and
+4096 token prompts already fail on master (llama.cpp-auq8). `R` absorbs the oneDNN
 overflow, the `src1` staging buffer, and the B50's residual k1ev
 consumption, all **only over the measured range**; a shape well beyond it
 is refused conservatively rather than extrapolated.

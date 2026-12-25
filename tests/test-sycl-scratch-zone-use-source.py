@@ -217,7 +217,7 @@ REQUIRED = "const size_t scratch_required = zone_scratch_required_bytes(scratch_
 STORE = "const auto store_scratch_planned = [&](bool rebuilt) {"
 NEXT = ("scratch_zone_planned_bytes_.store( "
         "zone_scratch_planned_next(scratch_zone_planned_bytes_.load(std::memory_order_acquire), scratch_required, "
-        "zone_capacity(vram_zone_id::SCRATCH), rebuilt), std::memory_order_release); };")
+        "scratch_plan.floor, zone_capacity(vram_zone_id::SCRATCH), rebuilt), std::memory_order_release); };")
 KEEP = "const auto keep_arena_as_built = [&]() {"
 
 

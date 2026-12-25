@@ -65,6 +65,14 @@ Re-keyed, same handlers (written with `--write-debt --allow-growth`, two out and
 inflight-unpin walk's handler, still in the function body, was `#2` and is now `#0`, so the entries `#1` and `#2` went. The handlers'
 bodies did not change.
 
+Re-keyed and reclassified (llama.cpp-ni7y; written with `--write-debt --allow-growth`, two out and three in). Both
+requests gained a write, which changes a node key. `unified_cache_zone_allocate_owner` now passes its caller's
+`zone_purpose` on: the same D-ZONE (the zone is the caller's argument) under a new key. The device fallback in
+`ggml_sycl_pool_leg::alloc` now says `must_device`, without which `unified_select_tier` may answer HOST for a request
+larger than the cache has available. That ends its B-TIER and shows what the undecided tier hid: the request names no
+zone and does not forbid a spill, because it runs after the SCRATCH zone had no room and takes device memory outside the
+arena (D-ZONE and D-FORBID).
+
 Clause (q), libc allocation primitives (S3-0): `mmap`, `mmap64`, `mremap`, `posix_memalign`, `memalign`, `aligned_alloc`, `valloc`,
 `pvalloc`, `malloc`, `calloc`, `realloc`, `reallocarray`, `strdup`, `strndup` and `VirtualAlloc`, called bare or through `std::` / `::` (or taken as a value, or spelled in a `#define` body), are E-LIBC findings. A member
 (`pool.realloc`), a name qualified by another scope (`sycl::malloc` stays clause (e)'s) and a declaration are not. Seven allowlist entries

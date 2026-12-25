@@ -180,16 +180,15 @@ void test_largest_fitting_n_ctx() {
     const uint32_t fits_exact   = unified_cache_largest_fitting_n_ctx_for_nonfa_attn_scratch(repro_demand, 32, 512);
     check(fits_exact == 8192, "a zone sized exactly for n_ctx=8192's demand reports 8192 back");
 
-    // The default 512 MiB SCRATCH zone (ensure_planned_arena_zones()'s
-    // pre-existing floor) at the repro's n_head/n_ubatch fits LESS than
-    // 8192 -- the concrete case the RETIRED zone-capacity predicate
-    // (llama.cpp-oyfl round 3) refused. The current headroom guard
-    // (llama.cpp-pvjr) never consults the zone, so this row now pins only
-    // the inverse's own arithmetic. Exact value: 512 MiB / (32 * 512 * 6)
+    // A 512 MiB SCRATCH zone (the default until llama.cpp-ni7y made the
+    // floor 128 MiB) at the repro's n_head/n_ubatch fits LESS than 8192 --
+    // the concrete case the RETIRED zone-capacity predicate
+    // (llama.cpp-oyfl round 3) refused. This row pins only the inverse's own
+    // arithmetic. Exact value: 512 MiB / (32 * 512 * 6)
     // = 5461.33, rounded down to the nearest 256 = 5376.
     const uint32_t fits_default_zone = unified_cache_largest_fitting_n_ctx_for_nonfa_attn_scratch(512 * kMiB, 32, 512);
     check(fits_default_zone == 5376,
-          "the default 512 MiB SCRATCH zone fits exactly n_ctx=5376 at n_head=32/n_ubatch=512, below the "
+          "a 512 MiB SCRATCH zone fits exactly n_ctx=5376 at n_head=32/n_ubatch=512, below the "
           "repro's n_ctx=8192");
 
     // A capacity of 0 fits nothing.
@@ -253,6 +252,8 @@ void test_headroom_predicate() {
 
     const size_t reserve = unified_cache_nonfa_attn_outside_arena_reserve_bytes();
     check(reserve == 928 * kMiB, "the outside-arena reserve is exactly 928 MiB");
+    // The SCRATCH zone the reserve was fitted with; a smaller one adds what it no longer holds (llama.cpp-ni7y).
+    const size_t fit_zone = 512 * kMiB;
 
     // Measured live device free bytes at guard time (task c-1hv7/c-gnyc),
     // in the same "MB" == MiB convention the [SYCL-BUDGET] free= log line
@@ -266,9 +267,9 @@ void test_headroom_predicate() {
     const size_t d_b50_8192 = unified_cache_nonfa_attn_scratch_demand_bytes(32, 512, 8192);
     check(d_b50_7168 == 672 * kMiB, "sanity: demand(32, 512, 7168) is 672 MiB");
     check(d_b50_8192 == 768 * kMiB, "sanity: demand(32, 512, 8192) is 768 MiB");
-    check(unified_cache_nonfa_attn_scratch_fits_headroom(d_b50_7168, h_b50),
+    check(unified_cache_nonfa_attn_scratch_fits_headroom(d_b50_7168, h_b50, fit_zone),
           "B50: n_ctx=7168 (d=672 MiB) fits the measured 1627.3 MB headroom at R=928 MiB");
-    check(!unified_cache_nonfa_attn_scratch_fits_headroom(d_b50_8192, h_b50),
+    check(!unified_cache_nonfa_attn_scratch_fits_headroom(d_b50_8192, h_b50, fit_zone),
           "B50: n_ctx=8192 (d=768 MiB) does NOT fit -- this is the shape that aborted on hardware");
 
     // B70: p11264 (d=1056 MiB) ran clean; p12288 (d=1152 MiB) exhausted
@@ -278,9 +279,9 @@ void test_headroom_predicate() {
     const size_t d_b70_12288 = unified_cache_nonfa_attn_scratch_demand_bytes(32, 512, 12288);
     check(d_b70_11264 == 1056 * kMiB, "sanity: demand(32, 512, 11264) is 1056 MiB");
     check(d_b70_12288 == 1152 * kMiB, "sanity: demand(32, 512, 12288) is 1152 MiB");
-    check(unified_cache_nonfa_attn_scratch_fits_headroom(d_b70_11264, h_b70),
+    check(unified_cache_nonfa_attn_scratch_fits_headroom(d_b70_11264, h_b70, fit_zone),
           "B70: n_ctx=11264 (d=1056 MiB) fits the measured 2045.2 MB headroom at R=928 MiB");
-    check(!unified_cache_nonfa_attn_scratch_fits_headroom(d_b70_12288, h_b70),
+    check(!unified_cache_nonfa_attn_scratch_fits_headroom(d_b70_12288, h_b70, fit_zone),
           "B70: n_ctx=12288 (d=1152 MiB) does NOT fit -- degraded on hardware (scalar fallback), "
           "treated as refuse");
 
@@ -288,32 +289,32 @@ void test_headroom_predicate() {
     // above that, the helper must treat the sum as refuse rather than wrap
     // to a small value that would read as "fits".
     check(!unified_cache_nonfa_attn_scratch_fits_headroom(std::numeric_limits<size_t>::max(),
-                                                          std::numeric_limits<size_t>::max()),
+                                                          std::numeric_limits<size_t>::max(), fit_zone),
           "demand == SIZE_MAX refuses even against a SIZE_MAX free_bytes (demand + reserve would overflow)");
     check(!unified_cache_nonfa_attn_scratch_fits_headroom(std::numeric_limits<size_t>::max() - reserve + 1,
-                                                          std::numeric_limits<size_t>::max()),
+                                                          std::numeric_limits<size_t>::max(), fit_zone),
           "demand one byte past the exact overflow boundary (SIZE_MAX - reserve + 1) refuses even against "
           "a SIZE_MAX free_bytes");
     check(unified_cache_nonfa_attn_scratch_fits_headroom(std::numeric_limits<size_t>::max() - reserve,
-                                                         std::numeric_limits<size_t>::max()),
+                                                         std::numeric_limits<size_t>::max(), fit_zone),
           "demand exactly at the overflow boundary (SIZE_MAX - reserve) does not overflow and fits a "
           "SIZE_MAX free_bytes");
 
     // A card with less free memory than the reserve alone refuses any
     // positive demand, however small.
-    check(!unified_cache_nonfa_attn_scratch_fits_headroom(1, reserve - 1),
+    check(!unified_cache_nonfa_attn_scratch_fits_headroom(1, reserve - 1, fit_zone),
           "free_bytes below the reserve alone refuses even a 1-byte demand");
-    check(unified_cache_nonfa_attn_scratch_fits_headroom(0, reserve),
+    check(unified_cache_nonfa_attn_scratch_fits_headroom(0, reserve, fit_zone),
           "free_bytes exactly equal to the reserve fits a zero demand");
 
-    // unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(): the
+    // unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(, fit_zone): the
     // inverse of fits_headroom()'s own comparison (free - reserve, clamped
     // to 0). Boundary rows first, independent of any hardware figure.
-    check(unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(reserve) == 0,
+    check(unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(reserve, fit_zone) == 0,
           "capacity at free == reserve is exactly 0 (nothing above the reserve to spend)");
-    check(unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(reserve + 1) == 1,
+    check(unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(reserve + 1, fit_zone) == 1,
           "capacity at free == reserve + 1 is exactly 1 byte");
-    check(unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(0) == 0,
+    check(unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(0, fit_zone) == 0,
           "capacity at free == 0 is 0, not an underflowed huge value (free <= reserve is clamped)");
 
     // Largest-fitting n_ctx at capacity = headroom_capacity_bytes(H) on both
@@ -324,16 +325,32 @@ void test_headroom_predicate() {
     //   B50: H=1627.3 MiB, R=928 MiB -> capacity ~= 733,269,196 B
     //        (~699.3 MiB); 733269196 / 98304 = 7459.86..., rounded down to
     //        the nearest multiple of 256 (7459 / 256 = 29.14...) -> 7424.
-    const size_t capacity_b50 = unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(h_b50);
+    const size_t capacity_b50 = unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(h_b50, fit_zone);
     check(unified_cache_largest_fitting_n_ctx_for_nonfa_attn_scratch(capacity_b50, 32, 512) == 7424,
           "B50 headroom-limited largest fitting n_ctx at R=928 MiB is 7424");
 
     //   B70: H=2045.2 MiB, R=928 MiB -> capacity ~= 1,171,469,107 B
     //        (~1117.2 MiB); 1171469107 / 98304 = 11916.4..., rounded down
     //        to the nearest multiple of 256 (11916 / 256 = 46.5...) -> 11776.
-    const size_t capacity_b70 = unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(h_b70);
+    const size_t capacity_b70 = unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(h_b70, fit_zone);
     check(unified_cache_largest_fitting_n_ctx_for_nonfa_attn_scratch(capacity_b70, 32, 512) == 11776,
           "B70 headroom-limited largest fitting n_ctx at R=928 MiB is 11776");
+
+    // llama.cpp-ni7y, B50 -c 7168: admitted with the fitted 512 MiB zone, refused with the 128 MiB floor.
+    check(!unified_cache_nonfa_attn_scratch_fits_headroom(d_b50_7168, h_b50, 128 * kMiB),
+          "B50: n_ctx=7168 is refused with a 128 MiB SCRATCH zone, whose missing 384 MiB come out of the headroom");
+
+    // Both directions agree at every zone size: the capacity fits and one byte more does not. A zone larger than the
+    // fitted one earns nothing.
+    for (const size_t zone_mib : { size_t{ 0 }, size_t{ 128 }, size_t{ 512 }, size_t{ 900 } }) {
+        const size_t zone     = zone_mib * kMiB;
+        const size_t short_by = zone < fit_zone ? fit_zone - zone : 0;
+        const size_t cap      = unified_cache_nonfa_attn_scratch_headroom_capacity_bytes(h_b70, zone);
+        printf("  SCRATCH zone %zu MiB:\n", zone_mib);
+        check(cap == h_b70 - reserve - short_by, "the capacity is free - R - what the zone is short of 512 MiB");
+        check(unified_cache_nonfa_attn_scratch_fits_headroom(cap, h_b70, zone), "the capacity fits");
+        check(!unified_cache_nonfa_attn_scratch_fits_headroom(cap + 1, h_b70, zone), "one byte more does not");
+    }
 }
 
 }  // namespace

@@ -25,10 +25,11 @@ functions the room is built from, so the bound never makes the reserve refuse a 
 it. It sums its tail once, after rounding the three zones and before any check reads it, with the wrap-checked sum the
 room's tails are summed with, and refuses a sum that wraps with one ERROR line.
 
-A rebuild that something live blocks keeps a SCRATCH zone short of the bound alone when the ONEDNN and RUNTIME zones
-hold their plan, binds the compute arena and keeps the ONEDNN plan, says so through the latched WARN and returns true
-before any teardown of the arena; it is never a new refusal. A ring that alone holds the arena defers that keep with a
-REBUILD_HELD refusal that names the holders, and the load's entry ensure recovers by releasing the ring or asking again.
+A rebuild that something live blocks keeps a SCRATCH zone that holds the default, short of what its plan wants, when
+the ONEDNN and RUNTIME zones hold their plan, binds the compute arena and keeps the ONEDNN plan, says so through the
+latched WARN and returns true before any teardown of the arena; it is never a new refusal. A ring that alone holds the
+arena defers that keep with a REBUILD_HELD refusal that names the holders, and the load's entry ensure recovers by
+releasing the ring or asking again.
 
 The runtime context transaction re-sizes the bound at the context's micro-batch after the oneDNN Graph check, never
 below the plan's figure, raises the published bound (never stores it plainly) only outside a probe, and the raise
@@ -609,9 +610,9 @@ def claim_blocked_rebuild_keeps_the_zone(uc: str) -> bool:
 
 def test_a_blocked_rebuild_keeps_the_zone_and_says_so_once():
     assert claim_blocked_rebuild_keeps_the_zone(UC), (
-        "a rebuild that live allocations block must keep a SCRATCH zone short of the MoE batched MMVQ bound alone when "
-        "the ONEDNN and RUNTIME zones hold their plan, bind the compute arena, keep the ONEDNN plan, warn once per "
-        "wanted size naming the miss path, and return true before any arena teardown")
+        "a rebuild that live allocations block must keep a SCRATCH zone short of what its plan wants when the ONEDNN "
+        "and RUNTIME zones hold their plan, bind the compute arena, keep the ONEDNN plan, warn once per wanted size "
+        "(naming the miss path for the MoE bound), and return true before any arena teardown")
 
 
 def test_witness_blocked_keep_refuses():
