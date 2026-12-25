@@ -1022,6 +1022,17 @@ bool zone_runtime_alloc_held_back(bool   runtime_zone,
 // two are equal. The MoE batched MMVQ bound rounds each buffer up to it, as the allocator places a request.
 constexpr size_t k_zone_arena_alignment = 256;
 
+// `bytes` as a zone's allocator places a request: rounded up to its block grain, into *out. A plan term the zone is
+// sized from is this figure, not the request's. False, with *out untouched, for a size within one grain of SIZE_MAX,
+// which tlsf_allocator::round_request refuses too.
+inline bool zone_block_bytes(size_t bytes, size_t * out) {
+    if (bytes > SIZE_MAX - k_zone_arena_alignment) {
+        return false;
+    }
+    *out = (bytes + k_zone_arena_alignment - 1) & ~(k_zone_arena_alignment - 1);
+    return true;
+}
+
 // The RUNTIME zone the arena reserves for a plan into *out: the larger of `floor_bytes` and `requirement`, rounded up
 // to k_zone_arena_alignment. False, leaving *out untouched, when the rounding would overflow. The arena's reserve, the
 // zone the cache plans, the room an explicit micro-batch plans against, and the check for a zone an earlier load grew

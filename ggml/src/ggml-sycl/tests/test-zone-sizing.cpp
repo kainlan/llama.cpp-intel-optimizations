@@ -22,6 +22,7 @@
 //
 
 #include "compute-alloc-scope.hpp"
+#include "moe-host-scatter.hpp"
 #include "tlsf-allocator.hpp"
 #include "unified-types.hpp"
 #include "zone-raw-gate.hpp"
@@ -5702,6 +5703,65 @@ int main() {
                                                      512, &plan0, &plan1) &&
                   plan0 == 0 && plan1 == 2880 * F16_BYTES * 512,
               "no weight copy is reserved, the activation rows are");
+    }
+
+    // Case 55: the draft's compute buffer beside the target's, two contexts and an MTP draft, with the sizes a B70
+    // load of Qwen3.8-Flash-Next logged. The zone allocator draws whole 256-byte blocks, so the zone has to be planned
+    // from what each request takes in it: with the draft allocated, exactly the dequant hold is left.
+    {
+        constexpr size_t control = 301312;
+        constexpr size_t ring    = 441450496;
+        constexpr size_t state   = 73190144;
+        constexpr size_t target  = 992797440;
+        constexpr size_t draft   = 979353600;
+
+        std::vector<ggml_sycl::moe_host_scatter_tensor> moe(2);
+        moe[0].device = 0, moe[0].row_elems = 2048, moe[0].has_host_experts = true, moe[0].n_experts = 256;
+        moe[1].device = 0, moe[1].row_elems = 512, moe[1].split_gate_up = true, moe[1].has_host_experts = true;
+
+        size_t scatter = 0;
+        size_t mmq     = 0;
+        size_t src0    = 0;
+        size_t src1    = 0;
+        CHECK(ggml_sycl::moe_host_scatter_scratch_bytes_for_device(moe, 0, 8, &scatter), "scatter plan");
+        CHECK(ggml_sycl::zone_mmq_src1_scratch_bytes(9216, 512, &mmq) && mmq == 4718848, "the log's Q8_1 src1");
+        CHECK(ggml_sycl::zone_dequant_f16_plan_bytes(32u << 20, 16384, 512, &src0, &src1) && src0 == 33554432 &&
+                  src1 == 8388608,
+              "the log's f16 buffers");
+
+        ggml_sycl::zone_runtime_terms terms;
+        terms.base             = ring + control;
+        terms.moe_host_scatter = scatter;
+        terms.mmq_src1         = mmq;
+        terms.dequant_f16      = src0 + src1;
+        terms.compute          = target + draft;
+        terms.state            = state;
+        terms.contexts         = 2;
+
+        size_t requirement = 0;
+        size_t reserved    = 0;
+        CHECK(ggml_sycl::zone_runtime_requirement(terms, &requirement), "requirement");
+        CHECK(ggml_sycl::zone_runtime_reserved_bytes(0, requirement, &reserved), "reserved");
+
+        // What the zone holds when the draft context asks for its compute buffer.
+        ggml_sycl::tlsf_allocator zone(reserved);
+        for (const size_t bytes : { control, ring, state, target, mmq, mmq, scatter, scatter, src1 }) {
+            CHECK(zone.allocate(bytes) != SIZE_MAX, "a buffer the plan counts did not fit");
+        }
+        const ggml_sycl::zone_planned_buffer planned[] = {
+            { 2 * src0, 0 },
+            { src1,     0 }
+        };
+        size_t hold = 0;
+        CHECK(ggml_sycl::zone_planned_scratch_hold_bytes(planned, 2, &hold) && hold == 75497472, "the log's hold");
+
+        if (ggml_sycl::zone_runtime_alloc_held_back(true, false, zone.available(), hold, draft)) {
+            std::printf("draft held back: available=%zu hold=%zu draft=%zu short=%zu\n", zone.available(), hold, draft,
+                        hold + draft - zone.available());
+            CHECK(false, "the draft's compute buffer spills");
+        }
+        CHECK(zone.allocate(draft) != SIZE_MAX, "draft");
+        CHECK(zone.available() == hold, "the plan leaves the hold and not a byte more");
     }
 
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");
