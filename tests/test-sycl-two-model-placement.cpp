@@ -456,7 +456,9 @@ void test_layer_map_follows_its_model() {
     CHECK(map.on_cpu.size() == 30 && map.on_cpu[25] && map.plan_forced[25], "a host layer past the inventory's count");
 }
 
-// A token embedding the plan keeps on the host is read by its GET_ROWS on the CPU backend; a device one stays on SYCL.
+// A token embedding its own model's plan keeps on the host is read by its GET_ROWS on the CPU backend; a device one
+// stays on SYCL. A draft loaded after it, whose plan does not name the table, changes neither: llama-context asks
+// supports_op this for a draft that reads its target's table (llama.cpp-c6g7).
 void test_get_rows_follows_its_table() {
     for (bool on_host : { true, false }) {
         test_model       model(71001);
@@ -470,6 +472,8 @@ void test_get_rows_follows_its_table() {
         plan.entries.push_back(e);
         plan.build_index();
         models.load(model.id, std::move(plan));
+        test_model draft(71004);
+        models.load(draft.id, all_on_device(5));
 
         ggml_tensor * table = model.weight("token_embd.weight");
         ggml_tensor * ids   = ggml_new_tensor_1d(model.ctx, GGML_TYPE_I32, 4);

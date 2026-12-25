@@ -4268,11 +4268,16 @@ static bool run_gather_only_table_goes_to_host_first_test() {
             return ggml_sycl::compute_placement_plan(inv, budget, 0, kv_order_case::kv_info(4096), nullptr,
                                                      kv_order_case::n_experts, ggml_sycl::host_ledger_budget());
         };
-        const auto marked_fits = moe_plan(moe_marked, dense_part + 3 * kv_order_case::triplet_bytes + 1);
-        if (!on_device(marked_fits, "token_embd.weight") ||
-            !same_placement(marked_fits, moe_plan(moe_plain, dense_part + 3 * kv_order_case::triplet_bytes + 1))) {
-            printf("FAIL: a MoE model whose dense part fits must be planned as before\n");
-            ok = false;
+        // The second budget holds three triplets only without the table, so a table placed after the experts would
+        // lose its place to the third.
+        for (const size_t budget : { dense_part + 3 * kv_order_case::triplet_bytes + 1,
+                                     dense_part + 3 * kv_order_case::triplet_bytes + 1 - kv_order_case::dense_bytes }) {
+            const auto marked_fits = moe_plan(moe_marked, budget);
+            if (!on_device(marked_fits, "token_embd.weight") ||
+                !same_placement(marked_fits, moe_plan(moe_plain, budget))) {
+                printf("FAIL: a MoE model whose dense part fits must be planned as before (budget %zu)\n", budget);
+                ok = false;
+            }
         }
         const auto marked_short = moe_plan(moe_marked, dense_part - kv_order_case::dense_bytes);
         if (!on_host(marked_short, "token_embd.weight") || marked_short.get_layer_device(0) != 0 ||

@@ -60,6 +60,8 @@ DENSE_TYPE_FN = "ggml_sycl_plan_cpu_work_is_dense_type"
 COPY_ENTRY_FN = "copy_tensor_info_to_entry"
 CTX_PRED = "llama_context_sycl_plan_has_cpu_work"
 CTX_SELECT = "llama_context_cpu_compute_buft"
+# Whether the CPU backend runs the token table's GET_ROWS (llama.cpp-c6g7), asked by the selection.
+CTX_TABLE = "llama_context_token_table_read_on_cpu"
 NEW_CALL = "ggml_backend_sched_new(backend_ptrs"
 # Since the 19bc41dbb merge the one NEW_CALL lives in llama_context::sched_new, and each reserve builds its scheduler
 # by calling it on its state: SCHED_CALL is the construction point inside a reserve.
@@ -128,6 +130,9 @@ texts = {
         ctx_cpp, "static ggml_backend_buffer_type_t " + CTX_SELECT + "(", window=4000),
     "ctx_pred_fn": function_window(
         ctx_cpp, "static bool " + CTX_PRED + "(ggml_backend_dev_t dev) {", window=3000),
+    "ctx_table_fn": function_window(
+        ctx_cpp, "static bool " + CTX_TABLE + "(const llama_model & model, const llama_context * ctx_other) {",
+        window=3000),
     "sched_reserve_fn": function_window(
         ctx_cpp, "sched_reserve_result llama_context::sched_reserve_impl(sched_reserve_mode mode, sched_reserve_state & state) {",
         window=40000),
@@ -331,6 +336,27 @@ def witness_viii_order(t):
     return t
 
 
+# --- (viii-c) the selection also asks where the token table's GET_ROWS runs: the scheduler's rule (buffer type and op)
+# on the table the graph reads, which is ctx_other's when the model has none. RED at 27344bbcea: the plan alone
+# decided, and it names neither a CPU-owned table of a load that maps no file nor a draft's target's table.
+def check_viii_token_table(t):
+    sel = strip_comments(t["ctx_select_fn"])
+    fn = strip_comments(t["ctx_table_fn"])
+    gate = sel.split("llama_context_sycl_cpu_activation_buft(", 1)[0]
+    return (bool(fn)
+            and CTX_TABLE + "(model, ctx_other)" in gate
+            and "|| token_table_cpu)" in gate
+            and "ctx_other->get_model().tok_embd" in fn
+            and "ggml_get_rows(" in fn
+            and "ggml_backend_dev_supports_buft(" in fn
+            and "ggml_backend_dev_supports_op(" in fn)
+
+
+def witness_viii_token_table(t):
+    t["ctx_select_fn"] = t["ctx_select_fn"].replace(" || token_table_cpu)", ")")
+    return t
+
+
 # --- (ix) the selection is the LAST thing that can see a stale plan: the only
 # scheduler constructions are the reserves' sched_new calls, no plan-mutating call
 # sits between the selection and the first one, and the narrow flash-attn recheck
@@ -419,6 +445,8 @@ checks = [
      check_viii_selection_is_gated, witness_viii_gate),
     ("viii-b: the selection is re-made before each reserve's sched_new() (its ggml_backend_sched_new)",
      check_viii_selection_is_gated, witness_viii_order),
+    ("viii-c: the buft selection also asks where the token table's GET_ROWS runs, ctx_other's table included",
+     check_viii_token_table, witness_viii_token_table),
     ("ix: the selection follows the last plan mutation (before each reserve's sched_new call)",
      check_ix_selection_follows_last_plan_mutation, witness_ix),
     ("ix-b: the one ggml_backend_sched_new is in sched_new, called only from the ALLOC and MEASURE reserves",
