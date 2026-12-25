@@ -940,9 +940,30 @@ def _definition_body(source, signature):
     return _balanced_body(active, active.find("{", start)) if start >= 0 else ""
 
 
-kv_room_queue_body = _definition_body(backend, "static sycl::queue * ggml_sycl_kv_room_queue(")
-kv_room_copy_body = _definition_body(backend, "bool ggml_backend_sycl_kv_room_copy(")
-kv_room_wait_body = _definition_body(backend, "bool ggml_backend_sycl_kv_room_wait(")
+def kv_room_copies_ok(source):
+    queue_body = _definition_body(source, "static sycl::queue * ggml_sycl_kv_room_queue(int device)")
+    copy_body = _definition_body(source, "bool ggml_backend_sycl_kv_room_copy(")
+    wait_body = _definition_body(source, "bool ggml_backend_sycl_kv_room_wait(")
+    failed_since = "ggml_sycl_async_failure_since(ctx->room_cursor)"
+    # a copy is refused, not queued, once a command on the device has failed
+    refusal = re.search(r"if \([^{;]*" + re.escape(failed_since) + r"[^{;]*\) \{\s*return false;", copy_body)
+    return (
+        "ggml_sycl_execution_queue_for_device(device)" in queue_body
+        and "is_in_order()" in queue_body
+        and "queue_state::recording" in queue_body
+        and refusal is not None
+        and 0 <= copy_body.find("lock(g_sycl_graph_compute_mutex)")
+        < copy_body.find("ggml_sycl_kv_room_queue(ctx->device)")
+        < refusal.start()
+        < copy_body.find("size, *queue)")
+        # the wait's own answer is the failure latch, read after the wait
+        and 0 <= wait_body.find("ggml_sycl_kv_room_queue(ctx->device)")
+        < wait_body.find("ext_oneapi_submit_barrier()")
+        < wait_body.find("wait_and_throw()")
+        < wait_body.find("return !" + failed_since + ";")
+    )
+
+
 context_class_body = _definition_body((root / "src/llama-context.h").read_text(), "struct llama_context {")
 context_cpp = _strip_cpp_comments((root / "src/llama-context.cpp").read_text())
 context_memory_creates = list(re.finditer(r"(?<![A-Za-z0-9_])memory\.reset\(model\.create_memory\([^;]*;", context_cpp))
@@ -1899,17 +1920,8 @@ checks = {
     and "submit_quarantined_invocation(" in execution
     and "M7_SUBMIT_RELEASES_DEVICES_EARLY" in execution,
     # The room buffers' own stream is not ordered with the graphs, so the copy and its wait go on the graphs' queue,
-    # asked for and submitted under the graph mutex.
-    "decode KV room copies keep their place among the graphs":
-        "ggml_sycl_execution_queue_for_device(device)" in kv_room_queue_body
-        and "is_in_order()" in kv_room_queue_body
-        and "queue_state::recording" in kv_room_queue_body
-        and 0 <= kv_room_copy_body.find("lock(g_sycl_graph_compute_mutex)")
-        < kv_room_copy_body.find("ggml_sycl_kv_room_queue(ctx->device)")
-        < kv_room_copy_body.find("size, *queue)")
-        and 0 <= kv_room_wait_body.find("ggml_sycl_kv_room_queue(ctx->device)")
-        < kv_room_wait_body.find("ext_oneapi_submit_barrier()")
-        < kv_room_wait_body.find("wait_and_throw()"),
+    # asked for and submitted under the graph mutex, and both refuse once a command on the device has failed.
+    "decode KV room copies keep their place among the graphs": kv_room_copies_ok(backend),
     # The room's hook calls into the context's backends, so the guard that runs it has to be destroyed before them:
     # members go in reverse order of declaration. No test without a model reaches this wiring.
     "the context releases the decode KV room while its backends live":
@@ -2024,6 +2036,23 @@ for name, kind, mutated in snapshot_access_mutants:
     ok = (raw_snapshot_reader_allowlist_ok(sources, mutated) if kind == "reader"
           else raw_snapshot_writer_allowlist_ok(sources, mutated))
     if ok:
+        mutant_failures.append(name + ": bypass was not detected")
+
+# Negative controls for the decode KV room's failure checks: a copy that queues after a failed command, or a wait that
+# answers true regardless, would let a step leave the room with bytes that were never written.
+kv_room_mutants = (
+    ("the room copy queues after a failed command",
+     "        if (!queue || ggml_sycl_async_failure_since(ctx->room_cursor)) {",
+     "        if (!queue) {"),
+    ("the room wait reports success after a failed command",
+     "    return !ggml_sycl_async_failure_since(ctx->room_cursor);",
+     "    return true;"),
+)
+for name, anchor, replacement in kv_room_mutants:
+    if anchor not in backend:
+        mutant_failures.append(name + ": anchor missing")
+        continue
+    if kv_room_copies_ok(backend.replace(anchor, replacement, 1)):
         mutant_failures.append(name + ": bypass was not detected")
 
 # Negative controls for "cache exit path makes no device lookup": each restores one lookup on the exit path in an

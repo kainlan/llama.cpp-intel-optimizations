@@ -140475,6 +140475,67 @@ bool ggml_backend_sycl_kv_room_wait(ggml_backend_buffer_t buffer) {
     return !ggml_sycl_async_failure_since(ctx->room_cursor);
 }
 
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+// The decode KV room on a real device, for a test that has no model to plan one from.  The room is held under a context
+// id no execution has, its one slot made by the production slot allocation.
+static constexpr ggml_sycl::kv_context_id KV_ROOM_TEST_CONTEXT = UINT64_MAX;
+
+bool ggml_backend_sycl_test_kv_room_open(ggml_backend_t backend, size_t slot_bytes) {
+    if (!ggml_backend_is_sycl(backend) || slot_bytes == 0) {
+        return false;
+    }
+    const int                 device = static_cast<ggml_backend_sycl_context *>(backend->context)->device;
+    ggml_sycl::kv_decode_room room;
+    room.n_cells = ggml_sycl::KV_DECODE_ROOM_CELL_STEP;
+    room.slots   = {
+        { /*slot=*/0, /*k_bytes=*/slot_bytes, /*v_bytes=*/0, /*idx_bytes=*/0 }
+    };
+    room.bytes   = slot_bytes;
+    room.refusal = ggml_sycl::kv_decode_room_refusal::NONE;
+    auto table = ggml_sycl::kv_decode_room_table::reserve(room, [device](const ggml_sycl::kv_decode_room_slot & slot) {
+        return ggml_sycl_kv_decode_room_slot_alloc(device, slot);
+    });
+    return table && ggml_sycl_kv_decode_room_hold(device).install(KV_ROOM_TEST_CONTEXT, std::move(table));
+}
+
+void ggml_backend_sycl_test_kv_room_close(ggml_backend_t backend) {
+    if (ggml_backend_is_sycl(backend)) {
+        ggml_sycl_kv_decode_room_drop(static_cast<ggml_backend_sycl_context *>(backend->context)->device,
+                                      KV_ROOM_TEST_CONTEXT);
+    }
+}
+
+// A graph step writing a room tensor, as a copy queued behind it sees it: on the graphs' queue, a host task that sleeps
+// `delay_ms` (and then throws, with `fail`), and after it the write of `size` bytes at `data`.  `data` outlives the
+// next wait on the queue.
+bool ggml_backend_sycl_test_kv_room_delayed_write(ggml_tensor * dst,
+                                                  const void *  data,
+                                                  size_t        size,
+                                                  int           delay_ms,
+                                                  bool          fail) {
+    if (!dst || !dst->buffer || !ggml_sycl_is_kv_room_buffer(dst->buffer) || !data || size > ggml_nbytes(dst)) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_sycl_buffer_context *>(dst->buffer->context);
+
+    std::lock_guard<std::mutex> lock(g_sycl_graph_compute_mutex);
+    sycl::queue *               queue = ggml_sycl_kv_room_queue(ctx->device);
+    if (!queue) {
+        return false;
+    }
+    queue->submit([&](sycl::handler & cgh) {
+        cgh.host_task([delay_ms, fail]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            if (fail) {
+                throw std::runtime_error("test: a command of the decode step failed");
+            }
+        });
+    });
+    (void) ggml_sycl::mem_copy_ptr_async(dst->data, data, size, *queue);
+    return true;
+}
+#endif
+
 // Whether layer `il`'s KV currently lives on-device per the active placement
 // plan (llama.cpp-uize c-qjb5 registry hook). No active plan preserves
 // today's behavior: every layer reports on-device (the tiered device buft).
