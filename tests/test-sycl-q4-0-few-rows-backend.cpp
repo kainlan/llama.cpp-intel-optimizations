@@ -533,6 +533,7 @@ int main(int, char ** argv) {
         { 3,  1, false },
         { 4,  1, false },
         { 5,  1, false },
+        { 6,  1, false },
         { 7,  1, false },
         { 8,  1, false },
         { 9,  1, false },
