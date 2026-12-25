@@ -655,15 +655,22 @@ none of these rows is a win.
 
 | Device KV, ten attention layers unless stated | Triplets lost | CPU expert rate that repays the loss |
 | --- | ---: | --- |
-| Fills 512–1,792 in the 85.9 MiB the planner left free for KV | 0 | None needed |
+| Fills 512–1,792, the KV itself taking the 85.9 MiB shown free for KV | 0 | None needed (see the limit below) |
 | The same fills with no free room at all | 6–18 | About 0.27 GB/s in the prompt, 0.13 in decode |
 | The same, plus 64 MiB of graph reserve per layer | up to 219 | About 3.0 GB/s in the prompt, 1.4 in decode |
 | All 1,048,576 cells | About 8,000, of 6,604 resident | Does not fit |
 | All cells on 1, 2 or 5 layers | 777–4,016 | About 106–110 GB/s in the prompt, above DDR peak; 49–50 in decode |
 
-- **The free room is real.** Both logs of the 6,604-triplet placement print 85.9 MB free for KV. The 1.2 MB in
-  `ple-replay` is what triplet packing left in the weight budget, a different figure. At 2,560 B per cell
-  and layer, 85.9 MiB holds 3,328 cells on all ten layers, which is the planner's own `-c 3328`.
+- **The 85.9 MiB is live free zone, not spare room.** Both logs of the 6,604-triplet placement print 85.9 MB free
+  for KV. It is 72.25 MiB of window ring room (allocated at every prompt), 12.5 MiB of device KV charged at the
+  planning `n_ctx` of 512 (not allocated at the full context), and the 1.2 MB triplet packing left
+  (`llama.cpp-67su`, [memory design](../sycl-memory-design.md)). At 2,560 B per cell and layer, 85.9 MiB holds
+  3,328 cells on all ten layers, which is the planner's own `-c 3328`.
+- **The limit of the 0 rows.** They hold only when the KV itself takes that room at run time. KV has priority over
+  the ring, so a KV above the 13.7 MiB that is not ring room takes ring slots: the prompt's ring reserve is then
+  refused and only a loan can fund it. That cost is not in the table. A room the planner takes before it places
+  experts (the decode KV room) gets none of this free figure: the pack pays for it, 62 triplets for 200 MiB in the
+  `f69e79844f` run.
 - **So displacement does not decide K4 for shallow fills.** GPU attention cost, any extra graph reserve, and a
   safe way back to host KV as the fill grows do. The Q8_0 rate stays unmeasured (`llama.cpp-073y`).
 - Each layer is credited an equal share of the K1/K2 ceiling above, which is itself an upper bound.

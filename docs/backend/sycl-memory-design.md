@@ -480,6 +480,16 @@ sized over is the type half of the executor's staged claim: the mask and the
 claim ask one helper, `ggml_sycl_moe_pp_batched_claims_staged_type`, and the
 backend fills the mask, with the group cap, where it copies the inventory in.
 
+**What "free for KV" holds at context open (llama.cpp-67su).** The figure in the KV re-placement line is the shared
+zone's live free bytes, less a decode KV room that no context holds yet. It is not spare room. With Qwen4-35B Q8_0
+on the B70 at the full context (run of `f69e79844f`, no decode room), its 87.2 MiB were three load-plan terms: the
+72.25 MiB ring room above (68 slots of 1,114,112 B, allocated at each prompt), the 12.5 MiB of device KV charged at
+the planning `n_ctx` of 512 (10 layers of 1,310,720 B, never allocated because this context's KV went to host), and
+the 2.5 MiB the triplet pack left, less than one 3,342,336 B triplet. The same sum gives the 84.9 MiB of the decode
+room run and the 85.9 MiB of the older 6,604-triplet run, with remainders of 0.1 and 1.2 MiB. The pack may not count
+the ring room: the prompt's reserve would then be refused. It does not count the 12.5 MiB either, because the plan
+is made before the context's shape is known.
+
 **The loan and the refill.** A loan lends resident expert triplets to the ring
 when the planned room is not held or falls short.
 `moe_expert_loan_select` picks whole (gate, up, down) triplets from the
