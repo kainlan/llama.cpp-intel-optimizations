@@ -6006,6 +6006,15 @@ int main() {
                                                  &wide) &&
                   per == tiled_tail && wide == tiled_head,
               "the PLE convolution weight is planned with both rows");
+        const int64_t in_file[4] = { 4, 8192, 1, 1 };
+        per = wide = 0;
+        CHECK(ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ple_conv1d.weight", true, in_file, &per,
+                                                 &wide) &&
+                  per == tiled_tail && wide == tiled_head,
+              "the file's 2-D shape of the PLE convolution weight is planned too");
+        CHECK(!ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ffn_down.weight", true, in_file, &per,
+                                                  &wide),
+              "another 2-D F16 weight is not the convolution");
         CHECK(
             ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::off, "blk.3.ple_conv1d.weight", true, ple, &per, &wide) &&
                 per == 65536 && wide == 65536,

@@ -60,20 +60,23 @@ inline size_t f16_dot4_src1_row_bytes(f16_dot4_mode mode, int64_t channels, int6
     return 4 * sizeof(uint16_t) * static_cast<size_t>(f16_dot4_batch(mode, channels, rows));
 }
 
-// Whether a weight is Qwen4's PLE convolution, an F16 {4, 1, channels} kernel multiplied as MUL_MAT, and if so the two
+// Whether a weight is Qwen4's PLE convolution, an F16 kernel of 4 taps multiplied as MUL_MAT, and if so the two
 // activation rows the load plans for it (zone_tensor_desc::dequant_f16_src1_bytes_per_token and its head). Every route
 // converts the activations into the planned src1 scratch; only the dot4 modes differ in how many channels at once.
+// The file names the shape {4, channels}, which the early plan reads; the model tensor is {4, 1, channels}.
 inline bool f16_dot4_conv_plan_rows(f16_dot4_mode   mode,
                                     const char *    name,
                                     bool            is_f16,
                                     const int64_t * ne,
                                     size_t *        per_token,
                                     size_t *        head) {
-    if (!name || !is_f16 || ne[0] != 4 || ne[1] > 1 || ne[2] <= 1 || ne[3] > 1 || !std::strstr(name, "ple_conv1d")) {
+    if (!name || !is_f16 || ne[0] != 4 || (ne[1] > 1 && ne[2] > 1) || ne[1] * ne[2] <= 1 || ne[3] > 1 ||
+        !std::strstr(name, "ple_conv1d")) {
         return false;
     }
-    *per_token = f16_dot4_src1_row_bytes(mode, ne[2], f16_dot4_untiled_rows + 1);
-    *head      = f16_dot4_src1_row_bytes(mode, ne[2], 1);
+    const int64_t channels = ne[1] * ne[2];
+    *per_token             = f16_dot4_src1_row_bytes(mode, channels, f16_dot4_untiled_rows + 1);
+    *head                  = f16_dot4_src1_row_bytes(mode, channels, 1);
     return true;
 }
 

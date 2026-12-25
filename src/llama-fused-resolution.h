@@ -81,41 +81,9 @@ struct fused_resolution_line {
     std::string            text;  // no trailing newline
 };
 
-// Whether a probe leaves its fused op on: a landing on another device that is not the CPU turns it off, and so does a
-// capability gap (a CPU landing the layer's device could not have executed) for an op that has a decomposed graph
-// every backend runs (llama.cpp-u1qn).
-inline bool fused_resolution_keeps_op(const fused_resolution_entry_data & e, bool off_on_cpu_gap) {
-    return !e.mismatch && !(off_on_cpu_gap && e.n_cpu_gaps > 0);
-}
-
-// LLAMA_QWEN4_PLE_IM2COL. Unset or empty: the direct convolution unless the layer's device cannot execute it.
-// "1": im2col + mul_mat. "0": the direct convolution, gap or not.
-enum class ple_conv_choice { by_support, im2col, direct };
-
-struct ple_conv_setting {
-    ple_conv_choice choice  = ple_conv_choice::by_support;
-    bool            unknown = false;  // another value: the default applies and the caller warns
-};
-
 // LLAMA_QWEN4_PLE_OVERLAP: on unless the value is exactly "0".
 inline bool ple_overlap_enabled(const char * value) {
     return !(value != nullptr && std::string(value) == "0");
-}
-
-inline ple_conv_setting ple_conv_parse(const char * value) {
-    ple_conv_setting s;
-    if (value == nullptr || value[0] == '\0') {
-        return s;
-    }
-    const std::string v = value;
-    if (v == "0") {
-        s.choice = ple_conv_choice::direct;
-    } else if (v == "1") {
-        s.choice = ple_conv_choice::im2col;
-    } else {
-        s.unknown = true;
-    }
-    return s;
 }
 
 // The lines of one present entry, at upstream's text and levels. `prefix` stands where upstream's
@@ -137,12 +105,6 @@ inline std::vector<fused_resolution_line> fused_resolution_render(const fused_re
     }
 
     if (!e.enabled) {
-        if (!e.mismatch && e.n_cpu_gaps > 0) {
-            lines.push_back({ FUSED_RESOLUTION_LEVEL_WARN, prefix + ": " + e.cpu_gap_dev + " does not support " +
-                                                               e.probe_name + " (" + std::to_string(e.n_cpu_gaps) +
-                                                               " layer(s), e.g. layer " +
-                                                               std::to_string(e.cpu_gap_layer) + ")" });
-        }
         lines.push_back(
             { FUSED_RESOLUTION_LEVEL_WARN, prefix + ": " + e.probe_name + " not supported, set to disabled" });
         return lines;

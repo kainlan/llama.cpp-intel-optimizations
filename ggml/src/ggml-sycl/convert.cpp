@@ -2,8 +2,8 @@
 
 #include "common.hpp"
 #include "convert-esimd.hpp"
-#include "dense-f16-profile.hpp"
 #include "dequant-q8-soa-plan.hpp"
+#include "dense-f16-profile.hpp"
 #include "dequantize.hpp"
 #include "dmmv-coalesced-q4-0-layout.hpp"
 #include "env-default-on.hpp"
@@ -17,9 +17,10 @@
 #include "sycl-kernel-profiler.hpp"
 #include "zone-sizing.hpp"
 
+#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
+
 #include <limits>
 #include <string>
-#include <sycl/ext/oneapi/experimental/group_load_store.hpp>
 #include <type_traits>
 #include <utility>
 #include <vector>

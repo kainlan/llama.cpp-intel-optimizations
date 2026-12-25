@@ -891,7 +891,7 @@ logits byte-identical. Same ten host KV layers, 52 ring / 18 CPU, 5268 MiB,
 
 ### Overlap PLE reads and graph allocation (`a16n`)
 
-`af73846e55`, `LLAMA_QWEN4_PLE_OVERLAP=1` (off by default). After the KV update
+`af73846e55`, `LLAMA_QWEN4_PLE_OVERLAP=1` (off by default then, on since llama.cpp-u1qn). After the KV update
 and graph build, prepare the STORAGE rows in the input's host scratch while
 the scheduler allocates the graph on the calling thread. Join even on allocation
 failure. Only the caller publishes the tensor, and a failed read is consumed
