@@ -15,9 +15,10 @@ static void print_usage(int, char ** argv) {
     LOG("\n");
 }
 
-// The cost of one decode pass by its width, with the logits of every row asked for: one prompt, then rounds of one pass
-// of each width in turn, the added rows removed from the memory after each pass. The first two rounds are not counted:
-// the first pass of a graph runs direct and the second records it (SYCL graph replay).
+// The cost of one decode pass by its width, with the logits of every row asked for: one prompt, then one block of
+// consecutive passes of each width, forward over the widths and then backward, the added rows removed from the memory
+// after each pass. A loop of constant width, so no pass pays for a graph rebuild. The first two passes of each block are
+// not counted: the first pass of a graph runs direct and the second records it (SYCL graph replay).
 static bool run_pass_widths(llama_context * ctx, const std::vector<int> & widths, int n_prompt) {
     const int n_skip    = 2;
     const int n_counted = 10;
@@ -53,8 +54,11 @@ static bool run_pass_widths(llama_context * ctx, const std::vector<int> & widths
 
     std::vector<std::vector<double>> t_ms(widths.size());
 
-    for (int round = 0; round < n_skip + n_counted; ++round) {
-        for (size_t w = 0; w < widths.size(); ++w) {
+    // the second half of the blocks runs the widths backward, so a drift over the run does not favour a width
+    for (size_t block = 0; block < 2 * widths.size(); ++block) {
+        const size_t w = block < widths.size() ? block : 2 * widths.size() - 1 - block;
+
+        for (int pass = 0; pass < n_skip + n_counted; ++pass) {
             batch.clear();
             for (int i = 0; i < widths[w]; ++i) {
                 batch.add(std::rand() % n_vocab, n_prompt + i, 0, true);
@@ -68,7 +72,7 @@ static bool run_pass_widths(llama_context * ctx, const std::vector<int> & widths
             llama_synchronize(ctx);
             const int64_t t_end = ggml_time_us();
 
-            if (round >= n_skip) {
+            if (pass >= n_skip) {
                 t_ms[w].push_back((t_end - t_start) / 1000.0);
             }
 
@@ -79,7 +83,8 @@ static bool run_pass_widths(llama_context * ctx, const std::vector<int> & widths
         }
     }
 
-    LOG("\n%s: prompt of %d tokens, n_ubatch = %u, %d counted passes of each width in turn, after %d that are not\n\n",
+    LOG("\n%s: prompt of %d tokens, n_ubatch = %u, two blocks of consecutive passes of each width, %d counted passes "
+        "in each after %d that are not\n\n",
         __func__, n_prompt, llama_n_ubatch(ctx), n_counted, n_skip);
     LOG("|%6s | %9s | %9s | %9s |\n", "rows", "median ms", "min ms", "max ms");
     LOG("|%6s-|-%9s-|-%9s-|-%9s-|\n", "------", "---------", "---------", "---------");
