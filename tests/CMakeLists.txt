@@ -892,6 +892,20 @@ if (GGML_SYCL AND GGML_SYCL_GRAPH AND NOT GGML_BACKEND_DL)
         SKIP_RETURN_CODE 77)
 endif()
 
+# The fused ranges of a resident Qwen4 recurrent layer (ggml-sycl/qwen4-decode-gdn.cpp) on a device against the separate
+# kernels and the CPU backend. Synthetic weights in the shipped shapes, no model load. The --swap mode must fail.
+if (GGML_SYCL AND GGML_SYCL_GRAPH AND NOT GGML_BACKEND_DL)
+    llama_build_and_test(test-sycl-qwen4-decode-gdn.cpp LABEL "sycl gpu-serial" LINK ggml-sycl ggml-cpu ggml-base)
+    target_include_directories(test-sycl-qwen4-decode-gdn PRIVATE ${CMAKE_SOURCE_DIR}/ggml/include)
+    target_compile_definitions(test-sycl-qwen4-decode-gdn PRIVATE GGML_SYCL_GRAPH GGML_SYCL_WARP_SIZE=32)
+    target_compile_options(test-sycl-qwen4-decode-gdn PRIVATE "-fsycl")
+    target_link_options(test-sycl-qwen4-decode-gdn PRIVATE "-fsycl")
+    set_tests_properties(test-sycl-qwen4-decode-gdn PROPERTIES
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77)
+endif()
+
 # Exercise the real Q4_K AOS converter, including its aligned Xe2 path and scalar-reference checks.
 if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     llama_build_and_test(test-sycl-q4-k-f16.cpp LABEL "sycl quant gpu-serial" LINK ggml-sycl)
