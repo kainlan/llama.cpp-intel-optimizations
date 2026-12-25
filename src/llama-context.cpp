@@ -19,6 +19,7 @@
 #include "llama-kv-cache.h"
 #include "llama-load-measure.h"
 #include "llama-measure-plan.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -180,6 +181,51 @@ static void * llama_context_sycl_proc_addr(ggml_backend_dev_t dev, const char * 
         return nullptr;
     }
     return ggml_backend_reg_get_proc_address(reg, name);
+}
+
+// the decode room of the KV, only the hybrid memory with the indexer has one
+static llama_kv_room * llama_context_kv_room(llama_memory_t memory) {
+    const auto * mem = dynamic_cast<const llama_memory_hybrid_idx *>(memory);
+    return mem != nullptr ? mem->get_room() : nullptr;
+}
+
+// The graph recordings of the SYCL backends name the decode room's tensors: its release drops them.
+static void llama_context_wire_kv_room(llama_memory_t memory, const std::vector<ggml_backend_ptr> & backends) {
+    llama_kv_room * room = llama_context_kv_room(memory);
+    if (room == nullptr) {
+        return;
+    }
+    using invalidate_t = void (*)(ggml_backend_t, const char *);
+    std::vector<std::pair<ggml_backend_t, invalidate_t>> recorders;
+    for (const auto & backend : backends) {
+        auto invalidate = reinterpret_cast<invalidate_t>(
+            llama_context_sycl_proc_addr(ggml_backend_get_device(backend.get()), "ggml_backend_sycl_graph_invalidate"));
+        if (invalidate != nullptr) {
+            recorders.emplace_back(backend.get(), invalidate);
+        }
+    }
+    room->set_drop_recordings([recorders]() {
+        for (const auto & [backend, invalidate] : recorders) {
+            invalidate(backend, "kv-decode-room-release");
+        }
+    });
+
+    // the count of one library, for the graphs that the thread of the decode submits
+    using submits_t = uint64_t (*)();
+    for (const auto & backend : backends) {
+        auto submits = reinterpret_cast<submits_t>(llama_context_sycl_proc_addr(
+            ggml_backend_get_device(backend.get()), "ggml_backend_sycl_graph_exec_submits"));
+        if (submits != nullptr) {
+            room->set_replay_count(submits);
+            break;
+        }
+    }
+}
+
+llama_context::kv_room_release::~kv_room_release() {
+    if (llama_kv_room * room = llama_context_kv_room(memory.get())) {
+        room->drop_recordings();
+    }
 }
 
 static bool llama_context_backend_is_sycl(ggml_backend_t backend) {
@@ -2138,6 +2184,7 @@ llama_context::llama_context(
                                                  memory->memory_breakdown(), cparams.n_seq_max);
         }
 #endif
+        llama_context_wire_kv_room(memory.get(), backends);
     }
 
     // the measure-only context's one MEASURE, on a scheduler of its own: no ALLOC, no ladder, no publish
@@ -4293,6 +4340,7 @@ sched_reserve_result llama_context::sched_reserve_impl(sched_reserve_mode mode, 
         mctx.reset();
         memory.reset();
         memory.reset(model.create_memory(params_mem, state.cparams));
+        llama_context_wire_kv_room(memory.get(), backends);
         mctx = memory->init_full();
         if (!mctx) {
             return { sched_reserve_status::FAILED, "failed to initialize memory with transposed V" };
@@ -6141,11 +6189,68 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+void llama_context::reserve_kv_room(llama_kv_room * room, const char * why) {
+    auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    GGML_ASSERT(mem != nullptr);
+
+    sched_sync_family();
+
+    std::vector<size_t> sizes_prev;
+    for (ggml_backend_t backend : backend_ptrs) {
+        sizes_prev.push_back(ggml_backend_sched_get_buffer_size(sched.get(), backend));
+    }
+
+    const llama_kv_form form = room->get_form();
+
+    bool reserved = false;
+    try {
+        const llama_memory_context_ptr mctx = mem->init_reserve_room();
+        room->set_form(LLAMA_KV_FORM_ROOM);
+        reserved = graph_reserve(1, 1, 1, mctx.get()) != nullptr;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+    }
+    // the reserve context left the host form behind
+    room->set_form(form);
+
+    if (!reserved) {
+        // the step still allocates its own graph, the next decode reserves the host worst case again
+        LLAMA_LOG_ERROR("%s: failed to reserve the graph of the decode room\n", __func__);
+        sched_need_reserve = true;
+        return;
+    }
+    kv_room_planned = true;
+
+    std::string sizes;
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        const size_t size = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+        if (size > sizes_prev[i]) {
+            backend_buf_exp_size[i] = size;
+        }
+        sizes += format(", %s compute %.2f -> %.2f MiB", ggml_backend_buft_name(backend_buft[i]),
+                        sizes_prev[i] / 1024.0 / 1024.0, size / 1024.0 / 1024.0);
+    }
+    LLAMA_LOG_WARN("llama_kv_room: %s: graph reserved at %u cells%s\n", why, room->get_n_cells(), sizes.c_str());
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    llama_kv_room * room_before      = llama_context_kv_room(memory.get());
+    const bool      room_was_running = room_before != nullptr && room_before->get_stay().is_running();
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    llama_kv_room * room = llama_context_kv_room(memory.get());
+
+    // apply() has chosen the form of this ubatch: a stay that begins, or a reserve since the last one, plans the room
+    if (room != nullptr && mctx != nullptr && room->get_form() == LLAMA_KV_FORM_ROOM) {
+        const bool entered = !room_was_running;
+        if (entered || !kv_room_planned) {
+            reserve_kv_room(room, entered ? "move in" : "reserve again");
+        }
     }
 
     auto * res = get_gf_res_prev();
@@ -6184,6 +6289,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        std::vector<const ggml_tensor *> sources;
+        if (room != nullptr) {
+            sources = llama_sched_copies_sources(gf);
+        }
+
         if (!res->allocate_with_inputs(&ubatch, [&] { return sched_alloc_graph(gf); })) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
@@ -6192,6 +6302,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
+        }
+
+        if (room != nullptr) {
+            gf_prev_copies = llama_sched_copies_count(gf, sources);
         }
 
         gf_res_prev_active = res;
@@ -6213,11 +6327,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
+    const bool     count_step   = room != nullptr && ubatch.n_tokens == 1;
+    const uint64_t replays_from = count_step ? room->count_replays() : 0;
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    if (count_step) {
+        room->note_step(ggml_backend_sched_get_n_splits(sched.get()), gf_prev_copies,
+                        room->count_replays() - replays_from);
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -7459,6 +7581,11 @@ ggml_cgraph * llama_context::graph_reserve(sched_reserve_state &          state,
     }
 
     ggml_backend_sched_reset(state.sched.get());
+
+    // this reserve replaces the plan of the decode room, if there was one
+    if (!state.measure) {
+        kv_room_planned = false;
+    }
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & res : state.gf_res_prev) {

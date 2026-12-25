@@ -42128,6 +42128,8 @@ struct ggml_backend_sycl_buffer_context {
     // A buffer lent one slot of the decode KV room: the table it came from and the slot it gives back. Null otherwise.
     std::shared_ptr<ggml_sycl::kv_decode_room_table>               room_table;
     int                                                            room_slot = -1;
+    // The room device's failures when the slot was lent: one recorded since fails the room's copies and waits.
+    ggml_sycl_async_failure_cursor                                 room_cursor;
 
     ggml_backend_sycl_buffer_context(int                         device,
                                      void *                      dev_ptr,
@@ -55848,6 +55850,7 @@ static ggml_backend_buffer_t ggml_backend_sycl_kv_room_buffer_type_alloc_buffer(
     ctx->managed_meta.tier   = ggml_sycl::alloc_tier::DEVICE_VRAM;
     ctx->room_table          = std::move(table);
     ctx->room_slot           = slot;
+    ctx->room_cursor         = ggml_sycl_async_failure_snapshot(device);
     return ggml_backend_buffer_init(buft, ggml_backend_sycl_buffer_interface, ctx, size);
 } catch (const sycl::exception & exc) {
     std::cerr << exc.what() << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
@@ -140299,6 +140302,95 @@ ggml_backend_buffer_type_t ggml_backend_sycl_kv_room_buffer_type_from_dev(ggml_b
     return ggml_backend_sycl_kv_room_buffer_type(device);
 }
 
+static bool ggml_sycl_is_kv_room_buffer(ggml_backend_buffer_t buffer) {
+    return buffer->buft->iface.alloc_buffer == ggml_backend_sycl_kv_room_buffer_type_alloc_buffer;
+}
+
+// The queue the graphs of `device` run on.  Null when a command on it would not keep its place among them: no queue, a
+// queue that is not in order, or one a command graph is being recorded from, which would take the command instead of
+// running it.  Ask and submit under g_sycl_graph_compute_mutex, so no recording made under it starts in between.
+static sycl::queue * ggml_sycl_kv_room_queue(int device) {
+    sycl::queue * queue = ggml_sycl_execution_queue_for_device(device);
+    if (!queue || !queue->is_in_order() ||
+        queue->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) {
+        return nullptr;
+    }
+    return queue;
+}
+
+// Command graphs this thread has submitted.  llama.cpp reads it before and after a decode step, to count the step's
+// replays.
+uint64_t ggml_backend_sycl_graph_exec_submits(void) {
+    return ggml_sycl::graph_exec_submits();
+}
+
+// The decode KV room's copy.  The room buffers' own stream is not the graphs' queue, and neither set_tensor nor
+// get_tensor waits for graphs, so the copy is queued on the graphs' queue, after the graphs and copies before it and
+// before those after it.  No host wait: ggml_backend_sycl_kv_room_wait() is the wait, and it comes before either buffer
+// is freed or the host reads a copy back.
+bool ggml_backend_sycl_kv_room_copy(const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
+    sycl_module_mutation_guard module_guard;
+    if (!module_guard || !src || !dst || !src->data || !dst->data || !src->buffer || !dst->buffer ||
+        !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) || offset > ggml_nbytes(src) ||
+        size > ggml_nbytes(src) - offset || offset > ggml_nbytes(dst) || size > ggml_nbytes(dst) - offset) {
+        return false;
+    }
+    // one side in the room, the other on the host
+    const bool src_room = ggml_sycl_is_kv_room_buffer(src->buffer);
+    if (src_room == ggml_sycl_is_kv_room_buffer(dst->buffer) ||
+        !ggml_backend_buffer_is_host(src_room ? dst->buffer : src->buffer)) {
+        return false;
+    }
+    const auto * ctx =
+        static_cast<const ggml_backend_sycl_buffer_context *>(src_room ? src->buffer->context : dst->buffer->context);
+
+    try {
+        std::lock_guard<std::mutex> lock(g_sycl_graph_compute_mutex);
+        sycl::queue *               queue = ggml_sycl_kv_room_queue(ctx->device);
+        if (!queue || ggml_sycl_async_failure_since(ctx->room_cursor)) {
+            return false;
+        }
+        if (size > 0) {
+            (void) ggml_sycl::mem_copy_ptr_async(static_cast<char *>(dst->data) + offset,
+                                                 static_cast<const char *>(src->data) + offset, size, *queue);
+        }
+        return true;
+    } catch (const ggml_sycl_fallback_error &) {
+        throw;
+    } catch (const std::exception & e) {
+        GGML_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return false;
+    }
+}
+
+// Waits for the copies and graphs queued on the graphs' queue of a room buffer's device.  False: some may not have run.
+bool ggml_backend_sycl_kv_room_wait(ggml_backend_buffer_t buffer) {
+    sycl_module_mutation_guard module_guard;
+    if (!module_guard || !buffer || !ggml_sycl_is_kv_room_buffer(buffer)) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_sycl_buffer_context *>(buffer->context);
+    try {
+        sycl::event tail;
+        {
+            std::lock_guard<std::mutex> lock(g_sycl_graph_compute_mutex);
+            sycl::queue *               queue = ggml_sycl_kv_room_queue(ctx->device);
+            if (!queue) {
+                return false;
+            }
+            tail = queue->ext_oneapi_submit_barrier();
+        }
+        // no wait under a lock; errors reach the queue's handler, which records them
+        tail.wait_and_throw();
+    } catch (const ggml_sycl_fallback_error &) {
+        throw;
+    } catch (const std::exception & e) {
+        ggml_sycl_async_failure_record_stage(ctx->device, "decode KV room wait", e.what());
+        return false;
+    }
+    return !ggml_sycl_async_failure_since(ctx->room_cursor);
+}
+
 // Whether layer `il`'s KV currently lives on-device per the active placement
 // plan (llama.cpp-uize c-qjb5 registry hook). No active plan preserves
 // today's behavior: every layer reports on-device (the tiered device buft).
@@ -143071,6 +143163,15 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_kv_room_buffer_type_from_dev") == 0) {
         return (void *) ggml_backend_sycl_kv_room_buffer_type_from_dev;
+    }
+    if (strcmp(name, "ggml_backend_sycl_kv_room_copy") == 0) {
+        return (void *) ggml_backend_sycl_kv_room_copy;
+    }
+    if (strcmp(name, "ggml_backend_sycl_kv_room_wait") == 0) {
+        return (void *) ggml_backend_sycl_kv_room_wait;
+    }
+    if (strcmp(name, "ggml_backend_sycl_graph_exec_submits") == 0) {
+        return (void *) ggml_backend_sycl_graph_exec_submits;
     }
     if (strcmp(name, "ggml_backend_sycl_push_kv_layer_mask_from_dev") == 0) {
         return (void *) ggml_backend_sycl_push_kv_layer_mask_from_dev;

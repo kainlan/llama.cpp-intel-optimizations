@@ -80,6 +80,25 @@ GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_buffer_type_fro
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_room_buffer_type_from_dev(ggml_backend_dev_t dev,
                                                                                            uint32_t *         n_cells);
 
+// Copies size bytes at offset of src to the same offset of dst.  One tensor is in a buffer of the room type above, the
+// other in a host buffer.  Queued on the queue the room device's graphs run on, after the work queued before it, with no
+// host wait; both buffers have to outlive it.  False: nothing was queued, among other causes when the device has latched
+// a failure since the room's slot was lent.
+// Proc name: "ggml_backend_sycl_kv_room_copy".
+GGML_BACKEND_API bool ggml_backend_sycl_kv_room_copy(const ggml_tensor * src,
+                                                     ggml_tensor *       dst,
+                                                     size_t              offset,
+                                                     size_t              size);
+
+// Waits for the copies and graphs queued on the queue of the room buffer's device.  False: some of them may not have
+// run, so neither side of a copy can be trusted to hold the other's bytes.
+// Proc name: "ggml_backend_sycl_kv_room_wait".
+GGML_BACKEND_API bool ggml_backend_sycl_kv_room_wait(ggml_backend_buffer_t buffer);
+
+// The command graphs the calling thread has submitted so far, replays included.
+// Proc name: "ggml_backend_sycl_graph_exec_submits".
+GGML_BACKEND_API uint64_t ggml_backend_sycl_graph_exec_submits(void);
+
 // Whether layer `il`'s KV currently lives on-device per the active placement
 // plan. Returns true (today's tiered-device behavior) when no plan is active.
 GGML_BACKEND_API bool ggml_backend_sycl_kv_layer_on_device_from_dev(ggml_backend_dev_t dev, int32_t il);

@@ -13,6 +13,7 @@
 #include "llama-measure-plan.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-sched-copies.h"
 #include "llama.h"
 
 #include <array>
@@ -28,6 +29,7 @@ class llama_moe_cache;
 
 class llama_io_read_i;
 class llama_io_write_i;
+class llama_kv_room;
 
 // "memory" as in abstract memory for the context
 struct llama_memory_i;
@@ -333,6 +335,13 @@ struct llama_context {
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
                        ggml_status & ret);
+
+    // Reserves the graph of a one-token step at the decode room's cell count, which bounds the cells a step of a
+    // stay spans. It synchronizes the scheduler and reports the compute buffer before and after.
+    void reserve_kv_room(llama_kv_room * room, const char * why);
+
+    // the scheduler's plan is the room's: false after a reserve of another graph
+    bool kv_room_planned = false;
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
@@ -887,6 +896,15 @@ private:
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
+    // Releases the memory's decode room while the backends, which hold the graph recordings that name the room's
+    // tensors, are still alive: declared after them, so it goes before them.
+    struct kv_room_release {
+        llama_memory_ptr & memory;
+        ~kv_room_release();
+    };
+
+    kv_room_release room_release{ memory };
+
     // training
     ggml_opt_context_t opt_ctx = nullptr;
 
@@ -910,6 +928,7 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+    llama_sched_copies gf_prev_copies;  // the copies the scheduler makes in the graph of gf_res_prev_active
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

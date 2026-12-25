@@ -45,6 +45,9 @@ saveable_mutating_procs = {
     "ggml_backend_split_buffer_type": "ggml_backend_sycl_split_buffer_type",
     "ggml_backend_tp_buffer_type": "ggml_backend_sycl_tp_buffer_type",
     "ggml_backend_sycl_kv_buffer_type_from_dev": "ggml_backend_sycl_kv_buffer_type_from_dev",
+    "ggml_backend_sycl_kv_room_buffer_type_from_dev": "ggml_backend_sycl_kv_room_buffer_type_from_dev",
+    "ggml_backend_sycl_kv_room_copy": "ggml_backend_sycl_kv_room_copy",
+    "ggml_backend_sycl_kv_room_wait": "ggml_backend_sycl_kv_room_wait",
     "ggml_backend_sycl_push_kv_layer_mask_from_dev": "ggml_backend_sycl_push_kv_layer_mask_from_dev",
     "ggml_backend_sycl_cancel_kv_layer_mask_from_dev": "ggml_backend_sycl_cancel_kv_layer_mask_from_dev",
     "ggml_backend_sycl_kv_host_buffer_type": "ggml_backend_sycl_kv_host_buffer_type",
@@ -928,6 +931,26 @@ def _wrapper_sites():
 # and ends at the next column-0 brace a few lines on, so a check of the preload would read none of its body.
 _preload_match = re.search(r"static void ggml_sycl_preload_model_weights\(\)\s*\{.*?\n\}", backend, re.S)
 preload_body = _preload_match.group(0) if _preload_match else ""
+
+
+def _definition_body(source, signature):
+    """The brace body of the definition starting with signature, comments stripped; empty when absent."""
+    active = _strip_cpp_comments(source)
+    start = active.find(signature)
+    return _balanced_body(active, active.find("{", start)) if start >= 0 else ""
+
+
+kv_room_queue_body = _definition_body(backend, "static sycl::queue * ggml_sycl_kv_room_queue(")
+kv_room_copy_body = _definition_body(backend, "bool ggml_backend_sycl_kv_room_copy(")
+kv_room_wait_body = _definition_body(backend, "bool ggml_backend_sycl_kv_room_wait(")
+context_class_body = _definition_body((root / "src/llama-context.h").read_text(), "struct llama_context {")
+context_cpp = _strip_cpp_comments((root / "src/llama-context.cpp").read_text())
+context_memory_creates = list(re.finditer(r"(?<![A-Za-z0-9_])memory\.reset\(model\.create_memory\([^;]*;", context_cpp))
+# Only the state-excess comparison may come between a create and its wiring: test-sycl-load-measure-source keeps
+# that comparison right after the memory.
+context_memory_wire = re.compile(
+    r"\s*(?:#if[^\n]*\n\s*if \([^\n]*\)\s*\{\s*llama_context_sycl_warn_state_excess\([^;]*;\s*\}\s*#endif\s*)?"
+    r"llama_context_wire_kv_room\(memory\.get\(\), backends\);")
 
 checks = {
     "full slot token": re.search(r"struct SlotToken\s*\{\s*uint32_t\s+slot", hpp) is not None
@@ -1875,6 +1898,26 @@ checks = {
     and "M7b" in (root / "ggml/src/ggml-sycl/tests/test-sycl-lifecycle-event-lease.cpp").read_text()
     and "submit_quarantined_invocation(" in execution
     and "M7_SUBMIT_RELEASES_DEVICES_EARLY" in execution,
+    # The room buffers' own stream is not ordered with the graphs, so the copy and its wait go on the graphs' queue,
+    # asked for and submitted under the graph mutex.
+    "decode KV room copies keep their place among the graphs":
+        "ggml_sycl_execution_queue_for_device(device)" in kv_room_queue_body
+        and "is_in_order()" in kv_room_queue_body
+        and "queue_state::recording" in kv_room_queue_body
+        and 0 <= kv_room_copy_body.find("lock(g_sycl_graph_compute_mutex)")
+        < kv_room_copy_body.find("ggml_sycl_kv_room_queue(ctx->device)")
+        < kv_room_copy_body.find("size, *queue)")
+        and 0 <= kv_room_wait_body.find("ggml_sycl_kv_room_queue(ctx->device)")
+        < kv_room_wait_body.find("ext_oneapi_submit_barrier()")
+        < kv_room_wait_body.find("wait_and_throw()"),
+    # The room's hook calls into the context's backends, so the guard that runs it has to be destroyed before them:
+    # members go in reverse order of declaration. No test without a model reaches this wiring.
+    "the context releases the decode KV room while its backends live":
+        0 <= context_class_body.find("std::vector<ggml_backend_ptr> backends;")
+        < context_class_body.find("kv_room_release room_release")
+        and "room->drop_recordings()" in _definition_body(context_cpp, "llama_context::kv_room_release::~kv_room_release()")
+        and len(context_memory_creates) > 0
+        and all(context_memory_wire.match(context_cpp, m.end()) for m in context_memory_creates),
 }
 failed = [name for name, ok in checks.items() if not ok]
 

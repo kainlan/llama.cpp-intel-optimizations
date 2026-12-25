@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
+#include "llama-sched-copies.h"
 
 #include <functional>
 #include <memory>
@@ -119,25 +120,68 @@ enum llama_kv_intent {
     LLAMA_KV_INTENT_GRAPH,       // the tensor of the current form, for a graph; copies nothing
 };
 
+// What the one-token steps of one form did.
+struct llama_kv_room_steps {
+    uint32_t n_steps     = 0;
+    int      max_splits  = 0;
+    size_t   max_input   = 0;  // copies of one step, by kind (llama_sched_copies)
+    size_t   max_kv      = 0;
+    size_t   max_other   = 0;
+    uint64_t n_replays   = 0;
+    uint64_t max_replays = 0;
+};
+
+// The stay rule (docs/design/sycl-kv-commits-with-fill.md 8.6). A stay is the time the room has the authority, from its
+// first step to the next move back. A move there and back in the middle of decode costs many steps of gain, so after a
+// stay shorter than MIN_STAY steps the next move in waits for MIN_STAY one-token batches in a row. Otherwise the first
+// one-token batch moves in.
+struct llama_kv_room_stay {
+    static constexpr uint32_t MIN_STAY = 32;
+
+    // counts the batch of an apply, one token or not; true if it may run in the room
+    bool count_batch(bool one_token);
+
+    // a step runs in the room
+    void count_step();
+
+    // the authority is back with the host
+    void end();
+
+    bool is_running() const { return n_steps > 0; }
+
+  private:
+    uint32_t n_steps = 0;  // steps of the stay in progress, 0 outside one, counted up to MIN_STAY
+    uint32_t n_run   = 0;  // one-token batches in a row, counted up to MIN_STAY
+    uint32_t n_need  = 1;  // the run the next move in asks for
+};
+
 // A second set of K and V tensors, with fewer cells, for the layers of one memory whose KV is in host memory. A
 // one-token decode step can run on it (LLAMA_KV_FORM_ROOM). Each side records the cells it wrote that the other one
 // does not have, and is brought up to date before it is used. llama_kv_cache reaches its K and V only through an
 // accessor that takes the room's cells back first.
 class llama_kv_room {
 public:
-    // copies size bytes at offset of src to the same offset of dst; false if it could not
+    // Copies size bytes at offset of src to the same offset of dst; false if it could not. The copy may be queued: it
+    // then runs after the graphs and copies queued before it and before those queued after it, and wait_t returns once
+    // they have all run.
     using copy_t = std::function<bool(const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size)>;
+    using wait_t = std::function<bool()>;
 
     // Copies of the host K and V of `caches`, one buffer of buft per model layer, n_cells cells each. All layers or
     // none: null if no layer has host KV, a cache cannot have a room, or a buffer is refused.
     static std::unique_ptr<llama_kv_room> create(
             ggml_backend_buffer_type_t buft, uint32_t n_cells, const std::vector<llama_kv_cache *> & caches);
 
+    // drop_recordings(), then the buffers go
     ~llama_kv_room();
 
     uint32_t      get_n_cells() const { return n_cells; }
     llama_kv_form get_form()    const { return form; }
     void          set_form(llama_kv_form value) { form = value; }
+
+    // GGML_SYCL_KV_DECODE_ROOM_HOST=1, read when the room is made: the room is held, but every step runs in host
+    // form. The control that separates what the room's memory changes from what its decode attention changes.
+    bool is_host_only() const { return host_only; }
 
     // false once a second cache shares the host tensors: its writes cannot be recorded
     bool is_usable() const { return !retired; }
@@ -146,10 +190,15 @@ public:
     // The room has cells the host does not.
     bool is_ahead() const { return !room_marks.empty(); }
 
+    llama_kv_room_stay & get_stay() { return stay; }
+
     // Bring the room up to date. False: a copy failed, the host still holds everything and the call can be repeated.
     bool move_in();
     // Bring the host up to date. False: a copy failed, the room still holds everything and the call can be repeated.
     bool take_back();
+
+    // Waits for the queued copies and room graphs. False: they may not have run.
+    bool sync();
 
     // Records a cell the side `side` is about to write. Call it before the write runs.
     void mark(llama_kv_form side, uint32_t cell);
@@ -157,9 +206,30 @@ public:
     // The host holds everything: the room's records are dropped and every cell is new for it.
     void reset_host();
 
-    void set_copy(copy_t value) { copy = std::move(value); }
+    // no value_wait: the copies and the room's graphs run at once
+    void set_copy(copy_t value, wait_t value_wait = {}) {
+        copy = std::move(value);
+        wait = std::move(value_wait);
+    }
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // `value` drops the graph recordings that name the room's tensors
+    void set_drop_recordings(std::function<void()> value) { drop = std::move(value); }
+
+    // `value` counts the command graphs submitted so far. Unset, the replays of a step are not counted.
+    void set_replay_count(std::function<uint64_t()> value) { replay_count = std::move(value); }
+
+    uint64_t count_replays() const { return replay_count ? replay_count() : 0; }
+
+    // Counts a one-token step of the current form. Says so at the first step in the room, and at the first one there
+    // that copied KV.
+    void note_step(int n_splits, const llama_sched_copies & copies, uint64_t replays);
+
+    const llama_kv_room_steps & get_steps(llama_kv_form value) const { return steps[value]; }
+
+    // Waits for the queued steps and copies, then runs the hook above, once. A release copies nothing back.
+    void drop_recordings();
 
 private:
     llama_kv_room(uint32_t n_cells);
@@ -170,12 +240,14 @@ private:
     };
 
     // copy the cells of `marks` of every twin to the room or back to the host
-    bool move(const std::set<uint32_t> & marks, bool to_room) const;
+    bool move(const std::set<uint32_t> & marks, bool to_room);
 
     const uint32_t n_cells;
 
-    llama_kv_form form    = LLAMA_KV_FORM_HOST;
-    bool          retired = false;
+    llama_kv_form      form      = LLAMA_KV_FORM_HOST;
+    bool               retired   = false;
+    bool               host_only = false;
+    llama_kv_room_stay stay;
 
     std::vector<twin> twins;
     llama_memory_bufs bufs;
@@ -184,6 +256,13 @@ private:
     std::set<uint32_t> room_marks;  // the room wrote them, the host lacks them
 
     copy_t copy;
+    wait_t wait;
+    bool   queued = false;  // copies or room graphs may not have run yet
+
+    std::function<void()> drop;
+
+    std::function<uint64_t()> replay_count;
+    llama_kv_room_steps       steps[2];  // indexed by llama_kv_form
 };
 
 class llama_kv_cache : public llama_memory_i {
@@ -642,6 +721,9 @@ public:
     llama_kv_cache_context(
             llama_kv_cache * kv,
             uint32_t n_streams);
+
+    // a worst-case context whose graph spans at most n_cells cells
+    void cap_reserve(uint32_t n_cells);
 
     // used to create an update context
     llama_kv_cache_context(

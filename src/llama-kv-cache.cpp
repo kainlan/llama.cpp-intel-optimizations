@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -206,6 +207,30 @@ ggml_tensor * llama_kv_cache::kv_layer::get(ggml_tensor * host, ggml_tensor * co
 }
 
 //
+// llama_kv_room_stay
+//
+
+bool llama_kv_room_stay::count_batch(bool one_token) {
+    n_run = one_token ? std::min(n_run + 1, MIN_STAY) : 0;
+
+    return one_token && (n_steps > 0 || n_run >= n_need);
+}
+
+void llama_kv_room_stay::count_step() {
+    n_steps = std::min(n_steps + 1, MIN_STAY);
+}
+
+void llama_kv_room_stay::end() {
+    if (n_steps == 0) {
+        return;
+    }
+
+    n_need  = n_steps < MIN_STAY ? MIN_STAY : 1;
+    n_run   = 0;
+    n_steps = 0;
+}
+
+//
 // llama_kv_room
 //
 
@@ -226,8 +251,95 @@ llama_kv_room::llama_kv_room(uint32_t n_cells) : n_cells(n_cells), bufs(/* no_al
     };
 }
 
-// TODO: graph recordings that name the room's tensors have to be dropped before its buffers go
-llama_kv_room::~llama_kv_room() = default;
+llama_kv_room::~llama_kv_room() {
+    drop_recordings();
+
+    // what the run's one-token steps did, a line per form that had any
+    for (const llama_kv_form value : { LLAMA_KV_FORM_ROOM, LLAMA_KV_FORM_HOST }) {
+        const llama_kv_room_steps & s = steps[value];
+        if (s.n_steps == 0) {
+            continue;
+        }
+        const std::string replays =
+            replay_count ? std::to_string(s.n_replays) + ", max " + std::to_string(s.max_replays) + " a step" :
+                           "not counted";
+        LLAMA_LOG_WARN(
+            "llama_kv_room: decode steps in %s form: %u, max splits %d, max copies a step input %zu kv %zu other %zu, "
+            "replays %s\n",
+            value == LLAMA_KV_FORM_ROOM ? "room" : "host", s.n_steps, s.max_splits, s.max_input, s.max_kv, s.max_other,
+            replays.c_str());
+    }
+}
+
+void llama_kv_room::note_step(int n_splits, const llama_sched_copies & copies, uint64_t replays) {
+    llama_kv_room_steps & s = steps[form];
+
+    const bool first    = form == LLAMA_KV_FORM_ROOM && s.n_steps == 0;
+    const bool first_kv = form == LLAMA_KV_FORM_ROOM && s.max_kv == 0 && copies.n_kv > 0;
+
+    s.n_steps++;
+    s.max_splits = std::max(s.max_splits, n_splits);
+    s.max_input  = std::max(s.max_input, copies.n_input);
+    s.max_kv     = std::max(s.max_kv, copies.n_kv);
+    s.max_other  = std::max(s.max_other, copies.n_other);
+    s.n_replays += replays;
+    s.max_replays = std::max(s.max_replays, replays);
+
+    if (first || first_kv) {
+        const std::string n_replays = replay_count ? std::to_string(replays) : "not counted";
+        LLAMA_LOG_WARN(
+            "llama_kv_room: a decode step in the room: splits %d, copies input %zu kv %zu other %zu, replays %s, "
+            "copied:%s\n",
+            n_splits, copies.n_input, copies.n_kv, copies.n_other, n_replays.c_str(),
+            copies.names.empty() ? " nothing" : copies.names.c_str());
+    }
+}
+
+void llama_kv_room::drop_recordings() {
+    // the queued steps and copies still use the buffers
+    try {
+        if (!sync()) {
+            LLAMA_LOG_ERROR("%s: the queued steps and copies of the decode room may not have run\n", __func__);
+        }
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: waiting for the decode room failed: %s\n", __func__, err.what());
+    }
+    // once: the hook is taken before it runs, so a second release finds none
+    std::function<void()> hook;
+    hook.swap(drop);
+    if (!hook) {
+        return;
+    }
+    try {
+        hook();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: dropping the graph recordings failed: %s\n", __func__, err.what());
+    }
+}
+
+// A SYCL room copies on the device queue its steps run on, and waits for that queue. False: the buffer is SYCL's but
+// the backend lacks these procs, and a copy that is not ordered with the steps could race them. `buffer` is one of the
+// room's and names it to the backend.
+static bool llama_kv_room_use_queue(llama_kv_room & room, ggml_backend_buffer_t buffer) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer));
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg || std::strcmp(ggml_backend_reg_name(reg), "SYCL") != 0) {
+        return true;
+    }
+
+    using copy_fn_t = bool (*)(const ggml_tensor *, ggml_tensor *, size_t, size_t);
+    using wait_fn_t = bool (*)(ggml_backend_buffer_t);
+
+    auto copy = reinterpret_cast<copy_fn_t>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_kv_room_copy"));
+    auto wait = reinterpret_cast<wait_fn_t>(ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_kv_room_wait"));
+    if (!copy || !wait) {
+        return false;
+    }
+
+    room.set_copy(copy, [wait, buffer]() { return wait(buffer); });
+
+    return true;
+}
 
 std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t            buft,
                                                      uint32_t                              n_cells,
@@ -308,6 +420,11 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
         }
     }
 
+    if (!llama_kv_room_use_queue(*res, layers.front().k->buffer)) {
+        LLAMA_LOG_WARN("%s: the backend cannot order the room's copies with its graphs\n", __func__);
+        return nullptr;
+    }
+
     // attach only once every layer has its buffer
     for (const attached & a : layers) {
         a.layer->room   = res.get();
@@ -316,6 +433,13 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
     }
     for (llama_kv_cache * cache : caches) {
         cache->room = res.get();
+    }
+
+    const char * host_env = std::getenv("GGML_SYCL_KV_DECODE_ROOM_HOST");
+    if (host_env != nullptr && std::strcmp(host_env, "1") == 0) {
+        res->host_only = true;
+        LLAMA_LOG_WARN("%s: GGML_SYCL_KV_DECODE_ROOM_HOST=1: the decode room is held, every step runs in host form\n",
+                       __func__);
     }
 
     res->reset_host();
@@ -330,9 +454,9 @@ void llama_kv_room::retire() {
     retired = true;
 }
 
-bool llama_kv_room::move(const std::set<uint32_t> & marks, bool to_room) const {
-    // TODO: the slot claims go around these copies, and a move back first waits for the queued steps. Plain copies
-    // on the CPU buffer of the tests need neither.
+bool llama_kv_room::move(const std::set<uint32_t> & marks, bool to_room) {
+    // The copies run in order after the steps and copies queued before them, so neither direction waits first. The
+    // room's slots stay claimed while its buffers live.
 
     // one copy for each run of cells and tensor
     for (auto it = marks.begin(); it != marks.end();) {
@@ -347,6 +471,7 @@ bool llama_kv_room::move(const std::set<uint32_t> & marks, bool to_room) const {
             const ggml_tensor * src = to_room ? t.host : t.room;
             ggml_tensor *       dst = to_room ? t.room : t.host;
 
+            queued = true;
             if (!copy(src, dst, first * t.host->nb[1], n * t.host->nb[1])) {
                 return false;
             }
@@ -364,15 +489,30 @@ bool llama_kv_room::move_in() {
     return true;
 }
 
+bool llama_kv_room::sync() {
+    if (queued && wait && !wait()) {
+        return false;
+    }
+    queued = false;
+    return true;
+}
+
 bool llama_kv_room::take_back() {
-    if (!move(room_marks, /* to_room */ false)) {
+    // a move back that failed still waits: the copies it queued must not write the host later
+    const bool moved  = move(room_marks, /* to_room */ false);
+    const bool synced = sync();
+    if (!moved || !synced) {
         return false;
     }
     room_marks.clear();
+    stay.end();
     return true;
 }
 
 void llama_kv_room::mark(llama_kv_form side, uint32_t cell) {
+    // a step in the room is queued: the host and the buffers wait for it
+    queued = queued || side == LLAMA_KV_FORM_ROOM;
+
     // the room never holds a cell past its size
     if (cell < n_cells) {
         // a side writes only after the other side's newer cells have moved, so no cell is newer on both
@@ -383,6 +523,7 @@ void llama_kv_room::mark(llama_kv_form side, uint32_t cell) {
 
 void llama_kv_room::reset_host() {
     room_marks.clear();
+    stay.end();
     for (uint32_t i = 0; i < n_cells; ++i) {
         host_marks.insert(i);
     }
@@ -3813,6 +3954,11 @@ const llama_ubatch & llama_kv_cache_context::get_ubatch() const {
 
 uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
+}
+
+void llama_kv_cache_context::cap_reserve(uint32_t n_cells) {
+    n_kv      = std::min(n_kv, (int32_t) std::min<uint32_t>(n_cells, INT32_MAX));
+    n_kv_rows = std::min(n_kv_rows, n_cells);
 }
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {

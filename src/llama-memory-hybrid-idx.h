@@ -58,6 +58,9 @@ public:
 
     llama_memory_context_ptr init_reserve(uint32_t n_streams) override;
 
+    // The worst case of a step in the room: one stream, the room's cells. Only with a room.
+    llama_memory_context_ptr init_reserve_room();
+
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     void clear(bool data) override;
@@ -213,6 +216,9 @@ public:
 
     bool next()  override;
     bool apply() override;
+
+    // of a worst-case context: its graph spans at most n_cells cells of the K and V of both parts
+    void cap_reserve(uint32_t n_cells);
 
     // The K and V tensors the graph of the current ubatch names: the host ones, or the decode room's.
     llama_kv_form get_kv_form() const;
