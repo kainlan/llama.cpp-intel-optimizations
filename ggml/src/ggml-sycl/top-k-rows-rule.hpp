@@ -6,7 +6,7 @@
 // kernel writes.
 //
 // Pure ggml on purpose -- no SYCL, no backend header -- so tests/test-sycl-top-k-rows runs the SAME predicate and the
-// SAME per-item rule the kernel runs, on a host, against the CPU op.
+// SAME per-entry rule the kernel runs, on a host, against the CPU op.
 //
 //   picks = top_k[:, i] sorted ascending (top_k's order is unspecified)
 //   entry e < n_top*n_blk:  p = picks[e / n_blk], live when 0 <= p < n_pick and score[p, i] > -inf;
@@ -154,10 +154,10 @@ inline top_k_rows_args top_k_rows_shape(const ggml_tensor * op) {
     return a;
 }
 
-// The work items of one row: one per pick, then one per entry past the picks' blocks.
-inline int64_t top_k_rows_items_per_row(const top_k_rows_args & a) {
+// The entries of one row past the picks' blocks: its extra cells, then padding.
+inline int64_t top_k_rows_tail(const top_k_rows_args & a) {
     const int64_t n_tail = a.n_res - a.n_top * a.n_blk;
-    return a.n_top + (n_tail > 0 ? n_tail : 0);
+    return n_tail > 0 ? n_tail : 0;
 }
 
 // score > -inf without floating point, so no fp-model of the device compiler can fold it: false for -inf and NaN.
@@ -178,40 +178,47 @@ inline void top_k_rows_put(const top_k_rows_args & a, int64_t row_offset, int64_
     }
 }
 
-// Work item w of row ir. The items of a row write disjoint entries and together write all n_res of them.
-inline void top_k_rows_item(const top_k_rows_args & a, int64_t ir, int64_t w) {
-    const int64_t i1 = ir % a.ne1;
-    const int64_t i2 = (ir / a.ne1) % a.ne2;
-    const int64_t i3 = ir / (a.ne1 * a.ne2);
+// The coordinates of row ir.
+struct top_k_rows_row {
+    int64_t i1;
+    int64_t i2;
+    int64_t i3;
+};
 
-    const int64_t row_offset = i1 * a.sd1 + i2 * a.sd2 + i3 * a.sd3;
+inline top_k_rows_row top_k_rows_row_at(const top_k_rows_args & a, int64_t ir) {
+    return { ir % a.ne1, (ir / a.ne1) % a.ne2, ir / (a.ne1 * a.ne2) };
+}
 
-    if (w >= a.n_top) {
-        const int64_t t = w - a.n_top;  // the t-th entry past the picks' blocks
-        const int32_t c = t < a.n_extra ? a.extra[t * a.se0 + i1 * a.se1 + i2 * a.se2 + i3 * a.se3] : -1;
-        top_k_rows_put(a, row_offset, a.n_top * a.n_blk + t, c);
+inline int32_t top_k_rows_pick(const top_k_rows_args & a, const top_k_rows_row & r, int64_t w) {
+    return a.top_k[w * a.sk0 + r.i1 * a.sk1 + r.i2 * a.sk2 + r.i3 * a.sk3];
+}
+
+// Whether pick j (value q) lands before pick w (value p) in the ascending order. Equal picks, which have equal blocks,
+// keep their index order. The rank of pick w is the number of picks before it.
+inline bool top_k_rows_before(int32_t q, int64_t j, int32_t p, int64_t w) {
+    return q < p || (q == p && j < w);
+}
+
+// Writes cell k of the block of pick w (value p), whose rank is `rank`. Over all w and k these and the tail entries
+// write each of a row's n_res entries once.
+inline void top_k_rows_put_cell(const top_k_rows_args & a,
+                                const top_k_rows_row &  r,
+                                int32_t                 p,
+                                int64_t                 rank,
+                                int64_t                 k) {
+    const int64_t e = rank * a.n_blk + k;
+    if (e >= a.n_res) {
         return;
     }
+    const bool live = p >= 0 && p < a.n_pick &&
+                      top_k_rows_score_live(a.score + p * a.ss0 + r.i1 * a.ss1 + r.i2 * a.ss2 + r.i3 * a.ss3);
+    top_k_rows_put(a, r.i1 * a.sd1 + r.i2 * a.sd2 + r.i3 * a.sd3, e, live ? a.blocks[k * a.sb0 + p * a.sb1] : -1);
+}
 
-    const int32_t * picks = a.top_k + i1 * a.sk1 + i2 * a.sk2 + i3 * a.sk3;
-    const int32_t   p     = picks[w * a.sk0];
-
-    // where pick w lands in the ascending order; equal picks, which have equal blocks, keep their index order
-    int64_t rank = 0;
-    for (int64_t j = 0; j < a.n_top; ++j) {
-        const int32_t q = picks[j * a.sk0];
-        rank += q < p || (q == p && j < w);
-    }
-
-    const bool live =
-        p >= 0 && p < a.n_pick && top_k_rows_score_live(a.score + p * a.ss0 + i1 * a.ss1 + i2 * a.ss2 + i3 * a.ss3);
-    for (int64_t k = 0; k < a.n_blk; ++k) {
-        const int64_t e = rank * a.n_blk + k;
-        if (e >= a.n_res) {
-            break;
-        }
-        top_k_rows_put(a, row_offset, e, live ? a.blocks[k * a.sb0 + p * a.sb1] : -1);
-    }
+// Writes entry t past the picks' blocks.
+inline void top_k_rows_put_tail(const top_k_rows_args & a, const top_k_rows_row & r, int64_t t) {
+    const int32_t c = t < a.n_extra ? a.extra[t * a.se0 + r.i1 * a.se1 + r.i2 * a.se2 + r.i3 * a.se3] : -1;
+    top_k_rows_put(a, r.i1 * a.sd1 + r.i2 * a.sd2 + r.i3 * a.sd3, a.n_top * a.n_blk + t, c);
 }
 
 }  // namespace ggml_sycl_top_k_rows

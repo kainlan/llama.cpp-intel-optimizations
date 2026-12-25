@@ -2,7 +2,7 @@
 // dead picks (-inf, NaN, out of range), duplicate picks, cells outside the KV, the missing tail, padding, a short dst
 // and strided operands, for I32 and F16 and for 1 to 4 rows.
 //
-//   test-sycl-top-k-rows --rule   the per-item rule of top-k-rows-rule.hpp, run by a host loop. No SYCL object is
+//   test-sycl-top-k-rows --rule   the per-entry rule of top-k-rows-rule.hpp, run by a host loop. No SYCL object is
 //                                 created, so no device is touched.
 //   test-sycl-top-k-rows          the kernel of top-k-rows-kernel.hpp on the opencl:cpu device
 //   test-sycl-top-k-rows --gpu    the same kernel on the selected GPU
@@ -161,8 +161,19 @@ void test_shape(sycl::queue * q, void * arena, void * out, const shape & s, int 
     memset(out, 0x5A, nbytes);
     if (q == nullptr) {
         for (int64_t ir = 0; ir < a.ne1 * a.ne2 * a.ne3; ++ir) {
-            for (int64_t w = top_k_rows_items_per_row(a) - 1; w >= 0; --w) {
-                top_k_rows_item(a, ir, w);
+            const top_k_rows_row r = top_k_rows_row_at(a, ir);
+            for (int64_t t = top_k_rows_tail(a) - 1; t >= 0; --t) {
+                top_k_rows_put_tail(a, r, t);
+            }
+            for (int64_t w = a.n_top - 1; w >= 0; --w) {
+                const int32_t p    = top_k_rows_pick(a, r, w);
+                int64_t       rank = 0;
+                for (int64_t j = 0; j < a.n_top; ++j) {
+                    rank += top_k_rows_before(top_k_rows_pick(a, r, j), j, p, w);
+                }
+                for (int64_t k = a.n_blk - 1; k >= 0; --k) {
+                    top_k_rows_put_cell(a, r, p, rank, k);
+                }
             }
         }
     } else {
@@ -186,6 +197,9 @@ void test_cells(sycl::queue * q, void * arena, void * out) {
             for (bool strided : { false, true }) {
                 // kpool 64 and top_k/kpool picks, as Qwen3.8 builds it: n_res past the picks' blocks and the tail
                 test_shape(q, arena, out, { type, 32, 96, 64, 63, 2112 + 64, 8192, rows, 1, strided }, n_dead);
+                // more picks than one sub-group ranks at once, blocks that do not fill one
+                test_shape(q, arena, out, { type, 77, 90, 4, 3, 320, 360, rows, 1, strided }, n_dead);
+                test_shape(q, arena, out, { type, 33, 40, 37, 5, 1280, 1500, rows, 1, strided }, n_dead);
                 // small pool: duplicate picks, padding after the tail
                 test_shape(q, arena, out, { type, 5, 5, 4, 3, 32, 100, rows, 1, strided }, n_dead);
                 // no padding at all
