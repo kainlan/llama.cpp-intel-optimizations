@@ -72,7 +72,8 @@ static common_speculative_output_limits server_output_limits(const common_params
 
 // lower the longest ngram-copy to what one micro-batch holds for every slot, before the context is created:
 // the output reservation is sized from it, one row of logits per token. common_speculative_init() lowers it
-// again if the context gets a smaller micro-batch than the one asked for here
+// again if the context gets a smaller micro-batch than the one asked for here. If the automatic choice raises it,
+// the cap stays at this value, because the reservation is already made: -ub sets both
 static void server_fit_ngram_copy(common_params & params) {
     const auto & types = params.speculative.types;
     if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY) == types.end()) {
