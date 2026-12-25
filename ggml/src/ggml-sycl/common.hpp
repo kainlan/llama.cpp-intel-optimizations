@@ -6661,9 +6661,9 @@ inline void * ggml_sycl_runtime_scratch_ensure(ggml_sycl::mem_handle & backing,
     req.intent.category                           = ggml_sycl::runtime_category::STAGING;
     req.intent.cohort_id                          = cohort;
     req.intent.constraints.must_device            = true;
+    req.intent.constraints.cascade_step           = cascade_step;
     req.intent.constraints.prefer_vram_zone       = ggml_sycl::vram_zone_id::RUNTIME;
     req.intent.constraints.forbid_vram_zone_spill = true;
-    req.intent.constraints.cascade_step           = cascade_step;
     ggml_sycl::allocation_result allocation       = ggml_sycl::unified_allocate_owner(req);
     if (!allocation) {
         return nullptr;

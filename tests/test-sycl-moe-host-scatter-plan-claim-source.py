@@ -268,7 +268,7 @@ def claim_scratch_allocates_in_the_runtime_zone(common: str) -> bool:
     ensure = body(t, ENSURE_SIG)
     return (bool(struct) and bool(ensure) and t.count(MOE_SCRATCH) == 1
             and "ggml_sycl_runtime_scratch_ensure<RetireMarkerKernel>(s.backing_handle, s.backing_capacity, "
-                "required_size, device, queue, cohort_id, &grew);" in struct
+                "required_size, device, queue, cohort_id, &grew, cascade_step);" in struct
             and code_only(struct).count("ggml_sycl_runtime_scratch_ensure<") == 1
             and RAW_ALLOC_RE.search(code_only(struct)) is None
             and "ggml_sycl::unified_allocate_owner(req)" in ensure
