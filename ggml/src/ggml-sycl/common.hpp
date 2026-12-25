@@ -8566,6 +8566,12 @@ struct ggml_backend_sycl_context {
             // resolution via the shared graph-input-staging mechanism in fattn.cpp), verified individually
             // rather than inherited from D<=256's clearance.
             D512_TILE,
+            // The row-list kernel (FLASH_ATTN_EXT with src[5], fattn-qsa-rows.cpp), llama.cpp-i7kf. It meets the
+            // same conditions: one submit with no wait() or allocation, operands (the list and its mask included) at
+            // fixed addresses or in pre-staged input copies, and graph_fa_ptrs_match compares their pointers and
+            // shapes, so a moved or resized one is recorded again. A list or mask that a device op writes keeps its
+            // address and is read in place; the recorded op that writes it runs first in every replay.
+            QSA_ROWS,
             // Anything else (oneDNN SDPA, VEC safe-decode, XMX, ...): unverified, keeps auto-engagement
             // disabled.
             OTHER,
@@ -8573,6 +8579,7 @@ struct ggml_backend_sycl_context {
 
         uint64_t esimd_partitioned_count = 0;
         uint64_t d512_tile_count         = 0;
+        uint64_t qsa_rows_count          = 0;
         uint64_t other_kernel_count      = 0;
 
         static kernel_family classify(const char * kernel) {
@@ -8581,6 +8588,9 @@ struct ggml_backend_sycl_context {
             }
             if (std::strcmp(kernel, "d512_tile") == 0) {
                 return kernel_family::D512_TILE;
+            }
+            if (std::strcmp(kernel, "qsa_rows") == 0) {
+                return kernel_family::QSA_ROWS;
             }
             return kernel_family::OTHER;
         }
@@ -8596,6 +8606,9 @@ struct ggml_backend_sycl_context {
                 case kernel_family::D512_TILE:
                     d512_tile_count++;
                     break;
+                case kernel_family::QSA_ROWS:
+                    qsa_rows_count++;
+                    break;
                 case kernel_family::OTHER:
                     other_kernel_count++;
                     break;
@@ -8606,7 +8619,7 @@ struct ggml_backend_sycl_context {
         // and every one of them reached a kernel in the verified-safe
         // allowlist above.
         bool all_verified_safe() const {
-            return (esimd_partitioned_count + d512_tile_count) > 0 && other_kernel_count == 0;
+            return (esimd_partitioned_count + d512_tile_count + qsa_rows_count) > 0 && other_kernel_count == 0;
         }
     };
     fa_decode_kernel_observation fa_decode_kernel_obs;

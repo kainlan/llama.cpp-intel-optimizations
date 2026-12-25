@@ -110,6 +110,9 @@ FILES = [
     # top_k_mask_submit, called by ggml_sycl_op_top_k_mask (top-k-mask.cpp) for TOP_K_MASK (the qwen4exp graph's
     # ggml_top_k_mask, built when the fused top-k mask resolves to the backend)
     "top-k-mask-kernel.hpp",
+    # top_k_rows_launch, called by ggml_sycl_op_top_k_rows (top-k-rows.cpp) for CUSTOM ggml_internal_top_k_rows, the
+    # qwen4exp graph's qsa_top_k_rows; the graph pins that node to the CPU when the K cache is in host memory
+    "top-k-rows-kernel.hpp",
     # ggml_sycl_submit_marker: the window's timing marks (moe-stream-plan.cpp) and the GEMM span marks of the executor
     "common.hpp",
     "binbcast.cpp",  # ADD, MUL, SUB, DIV, REPEAT
@@ -543,6 +546,7 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:sycl-q4-heads.hpp:ggml_sycl_q4_prepare_heads": (
         1, "recording-only Q/K normalization; disabled with kernel profiling and direct window execution"),
     "shortcut:top-k-mask-kernel.hpp:top_k_mask_submit": (1, shortcut("the top-k sparse attention mask kernel")),
+    "shortcut:top-k-rows-kernel.hpp:top_k_rows_launch": (1, shortcut("the top-k sparse attention row-list kernel")),
     "shortcut:unary-op-kernels.hpp:unary_op_launch_generic": (1, shortcut("UNARY (the generic table), strided operands")),
     "shortcut:unary-op-kernels.hpp:unary_op_launch_linear": (1, shortcut("UNARY (the generic table), contiguous operands")),
     "shortcut:unified-kernel.cpp:UnifiedKernel::execute_deferred_copies":

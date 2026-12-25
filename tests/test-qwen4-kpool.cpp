@@ -2,6 +2,7 @@
 #include "../ggml/src/ggml-impl.h"
 #include "../src/llama-sched-copies.h"
 #include "../src/models/qwen4-kpool.h"
+#include "../src/models/qwen4-qsa-rows.h"
 #include "dummy-sched-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
@@ -1374,7 +1375,80 @@ static void check_edge_census_room() {
     }
 }
 
+static void check_qsa_sel_group() {
+    // no lists: the mask, in either form
+    GGML_ASSERT(qwen4_qsa_sel_group(false, false, 1, 1) == 0);
+    GGML_ASSERT(qwen4_qsa_sel_group(false, true, 1, 1) == 0);
+    // the decode room: a list per token for a step of up to 4 tokens, the mask past that
+    GGML_ASSERT(qwen4_qsa_sel_group(true, true, 1, 1) == 1);
+    GGML_ASSERT(qwen4_qsa_sel_group(true, true, 4, 4) == 1);
+    GGML_ASSERT(qwen4_qsa_sel_group(true, true, 5, 5) == 0);
+    GGML_ASSERT(qwen4_qsa_sel_group(true, true, 8, 1) == 0);
+    // the host K and V: a list per token at few tokens per sequence, per 8 tokens for a prompt
+    GGML_ASSERT(qwen4_qsa_sel_group(true, false, 1, 1) == 1);
+    GGML_ASSERT(qwen4_qsa_sel_group(true, false, 8, 1) == 1);
+    GGML_ASSERT(qwen4_qsa_sel_group(true, false, 9, 1) == 8);
+    GGML_ASSERT(qwen4_qsa_sel_group(true, false, 64, 8) == 1);
+    GGML_ASSERT(qwen4_qsa_sel_group(true, false, 72, 9) == 8);
+    GGML_ASSERT(qwen4_qsa_sel_group(true, false, 512, 1) == 8);
+}
+
+// the scores come from the GPU: the list and mask ops follow them there unless the K they index is host memory
+static void check_qsa_rows_pin() {
+    enum { HOST_K_UNPINNED, HOST_K, DEVICE_K };
+
+    for (int mode : { HOST_K_UNPINNED, HOST_K, DEVICE_K }) {
+        auto gpu                   = dummy_sched_backend::make(1 << 27);
+        auto cpu                   = dummy_sched_backend::make(1 << 27);
+        gpu->device.iface.get_type = [](ggml_backend_dev_t) {
+            return GGML_BACKEND_DEVICE_TYPE_GPU;
+        };
+        gpu->buffer_type.iface.is_host = [](ggml_backend_buffer_type_t) {
+            return false;
+        };
+        ggml_backend_t             backends[] = { &gpu->backend, &cpu->backend };
+        ggml_backend_buffer_type_t types[]    = { &gpu->buffer_type, &cpu->buffer_type };
+
+        ggml_context_ptr        k_ctx(ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true }));
+        auto *                  cache = ggml_new_tensor_2d(k_ctx.get(), GGML_TYPE_F16, width, 64);
+        ggml_backend_buffer_ptr k_buf(ggml_backend_alloc_ctx_tensors_from_buft(
+            k_ctx.get(), mode == DEVICE_K ? &gpu->buffer_type : &cpu->buffer_type));
+        GGML_ASSERT(k_buf);
+
+        ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, types, 2, 64, false, false));
+        ggml_context_ptr       ctx(ggml_init({ 1 << 20, nullptr, true }));
+        auto *                 graph  = ggml_new_graph_custom(ctx.get(), 64, false);
+        auto *                 logits = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 16, 1);
+        auto *                 blocks = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 4, 16);
+        auto *                 extra  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 3, 1);
+        ggml_set_input(blocks);
+        ggml_set_input(extra);
+        auto * score    = ggml_scale(ctx.get(), logits, 1.0f);
+        auto * top_k    = ggml_top_k(ctx.get(), score, 4);
+        auto * sel_rows = sim_top_k_rows(ctx.get(), top_k, score, blocks, extra, 64, 32, GGML_TYPE_I32);
+        auto * sel      = sim_top_k_rows(ctx.get(), top_k, score, blocks, extra, 64, 32, GGML_TYPE_F16);
+        ggml_build_forward_expand(graph, sel_rows);
+        ggml_build_forward_expand(graph, sel);
+        ggml_backend_sched_set_tensor_backend(sched.get(), score, backends[0]);
+
+        auto * k = ggml_view_2d(ctx.get(), cache, width, 8, cache->nb[1], 0);
+        if (mode != HOST_K_UNPINNED) {
+            qwen4_qsa_rows_pin(k, sel_rows, sel, [&](ggml_tensor * t) {
+                ggml_backend_sched_set_tensor_backend(sched.get(), t, backends[1]);
+            });
+        }
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+        for (auto * t : { sel_rows, sel }) {
+            const bool on_cpu = ggml_backend_sched_get_tensor_backend(sched.get(), t) == backends[1];
+            std::fprintf(stderr, "qsa rows pin mode=%d on_cpu=%d\n", mode, on_cpu);
+            GGML_ASSERT(on_cpu == (mode == HOST_K));
+        }
+    }
+}
+
 int main() {
+    check_qsa_sel_group();
+    check_qsa_rows_pin();
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         for (int count : { 1, 7, 130 }) {
             check_kpool_cpu_math(type, count, 4);

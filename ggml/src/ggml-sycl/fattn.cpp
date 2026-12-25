@@ -3948,8 +3948,10 @@ static void ggml_sycl_fattn_rows(ggml_backend_sycl_context & ctx, ggml_sycl::syc
         }
         ctx.fa_graph_ptrs.push_back(snap);
     }
-    // Not a verified-safe decode kernel, so a graph holding it is not recorded by default.
-    ctx.fa_decode_kernel_obs.observe("qsa_rows");
+    // Verified replay-safe (fa_decode_kernel_observation); like every family there, counted on a decode shape only.
+    if (q.raw()->ne[1] <= 1) {
+        ctx.fa_decode_kernel_obs.observe("qsa_rows");
+    }
 
     qsa::launch(*stream, plan, args);
 }

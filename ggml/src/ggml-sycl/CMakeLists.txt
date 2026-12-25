@@ -2665,6 +2665,35 @@ set_tests_properties(sycl-dsv4-hc-kernels PROPERTIES
     TIMEOUT 300
 )
 
+# llama.cpp-i7kf: the SYCL "ggml_internal_top_k_rows" (the row lists of the Qwen4 decode room) against the CPU op, bit
+# for bit. --rule runs the per-item rule by a host loop and creates no SYCL object; without it the kernel runs on the
+# opencl:cpu device. Same link-only options as the test above.
+add_executable(test-sycl-top-k-rows
+    tests/test-sycl-top-k-rows.cpp
+)
+target_include_directories(test-sycl-top-k-rows PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+target_compile_options(test-sycl-top-k-rows PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+target_link_options(test-sycl-top-k-rows PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+target_link_libraries(test-sycl-top-k-rows PRIVATE ggml-base ggml-cpu)
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-top-k-rows PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+set_target_properties(test-sycl-top-k-rows PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME sycl-top-k-rows-rule COMMAND test-sycl-top-k-rows --rule)
+add_test(NAME sycl-top-k-rows COMMAND test-sycl-top-k-rows)
+set_tests_properties(sycl-top-k-rows-rule sycl-top-k-rows PROPERTIES
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    # the kernel run exits 77 when no opencl:cpu device is visible
+    SKIP_RETURN_CODE 77
+    LABELS "sycl;hostonly"
+    TIMEOUT 300
+)
+
 # llama.cpp-f04t: the linear kernel ggml_sycl_op_unary uses for a contiguous src and dst gives the same bits as the
 # strided generic kernel, for every op that goes through it, F32 and F16. The kernels and functors are header-only
 # (unary-op-kernels.hpp), so the test compiles the SAME code element_wise.cpp launches. It allocates a few MB of USM on

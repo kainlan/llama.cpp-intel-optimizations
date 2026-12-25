@@ -1,5 +1,6 @@
 #include "models.h"
 #include "qwen4-kpool.h"
+#include "qwen4-qsa-rows.h"
 #include "llama-impl.h"
 #include "llama-lazy-storage.h"
 #include "llama-memory-hybrid-idx.h"
@@ -915,12 +916,10 @@ public:
     // the query tile of the flash attention kernels
     // every graph of the host K and V takes the lists, at any cache size: a graph of another shape replaces the
     // reserved allocation, and the growing graphs of a prompt then re-plan it at every ubatch
-    // the K and V of the decode room take the mask: no SYCL kernel reads a row list
+    // a step of the decode room with up to 4 tokens takes the lists too, a larger one there keeps the mask
     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch, llama_kv_form form) {
-        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask || form == LLAMA_KV_FORM_ROOM) {
-            return 0;
-        }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        const bool lists_on = cparams.flash_attn && cparams.fused_kv_rows && cparams.fused_top_k_mask;
+        return qwen4_qsa_sel_group(lists_on, form == LLAMA_KV_FORM_ROOM, ubatch.n_tokens, ubatch.n_seqs_unq);
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
@@ -1314,6 +1313,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         const int64_t n_group  = sel->ne[1]/sel_rows->ne[1];
         const int64_t n_tokens = q->ne[2];
         GGML_ASSERT(k->ne[3] == 1 && sel->ne[1] == n_group*sel_rows->ne[1]);
+        // before the reshape: a view takes the backend of its source
+        if (sched != nullptr && backend_cpu != nullptr) {
+            qwen4_qsa_rows_pin(k, sel_rows, sel,
+                               [&](ggml_tensor * t) { ggml_backend_sched_set_tensor_backend(sched, t, backend_cpu); });
+        }
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], n_group, 1, sel_rows->ne[1]);
         cb(sel, "kq_mask_qsa", il);
 
