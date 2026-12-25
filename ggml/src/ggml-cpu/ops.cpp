@@ -9060,21 +9060,28 @@ static bool ggml_flash_attn_f16_rows_enabled() {
 
 // Interleave adjacent queries of one head without changing any row's online softmax order.
 // Unlike the tiled kernel, no KV block maximum or partial sum changes the rounding.
+// With row lists (ggml_flash_attn_ext_rows) each q slice reads the K and V rows its list names; without them there is
+// one slice, which reads every row.
 static void ggml_flash_attn_f16_rows_256(ggml_tensor * dst, int64_t first, int64_t last) {
-    const ggml_tensor * q     = dst->src[0];
-    const ggml_tensor * k     = dst->src[1];
-    const ggml_tensor * v     = dst->src[2];
-    const ggml_tensor * mask  = dst->src[3];
-    const float         scale = ggml_get_op_params_f32(dst, 0);
+    const ggml_tensor * q       = dst->src[0];
+    const ggml_tensor * k       = dst->src[1];
+    const ggml_tensor * v       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+    const float         scale   = ggml_get_op_params_f32(dst, 0);
+    const int64_t       n_cols  = kv_rows ? kv_rows->ne[0] : k->ne[1];
 
     constexpr int D = 256;
     constexpr int B = 4;
     while (first < last) {
-        const int64_t       head  = first / q->ne[1];
+        const int64_t       slice = first / (q->ne[1] * q->ne[2]);
+        const int64_t       head  = first / q->ne[1] % q->ne[2];
         const int64_t       row   = first % q->ne[1];
         const int           count = std::min<int64_t>({ B, last - first, q->ne[1] - row });
         const int64_t       kh    = head / (q->ne[2] / k->ne[2]);
         const int64_t       vh    = head / (q->ne[2] / v->ne[2]);
+        const int32_t *     cells =
+            kv_rows ? (const int32_t *) ((const char *) kv_rows->data + slice * kv_rows->nb[1]) : nullptr;
         alignas(64) float   query[B][D];
         alignas(64) float   acc[B][D] = {};
         float               sum[B]    = {};
@@ -9082,13 +9089,16 @@ static void ggml_flash_attn_f16_rows_256(ggml_tensor * dst, int64_t first, int64
         const ggml_fp16_t * masks[B];
         for (int b = 0; b < count; ++b) {
             maximum[b]        = -INFINITY;
-            const char * data = (const char *) q->data + head * q->nb[2] + (row + b) * q->nb[1];
+            const char * data = (const char *) q->data + slice * q->nb[3] + head * q->nb[2] + (row + b) * q->nb[1];
             ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) data, query[b], D);
-            masks[b] = (const ggml_fp16_t *) ((const char *) mask->data + (row + b) * mask->nb[1]);
+            masks[b] = (const ggml_fp16_t *) ((const char *) mask->data + slice % mask->ne[3] * mask->nb[3] +
+                                              (row + b) * mask->nb[1]);
         }
-        for (int64_t i = 0; i < k->ne[1]; ++i) {
-            const char * key = (const char *) k->data + kh * k->nb[2] + i * k->nb[1];
-            const char * val = (const char *) v->data + vh * v->nb[2] + i * v->nb[1];
+        for (int64_t i = 0; i < n_cols; ++i) {
+            // a padding entry (-1) is masked, name row 0 for it
+            const int64_t cell = cells ? std::max<int32_t>(cells[i], 0) : i;
+            const char *  key  = (const char *) k->data + kh * k->nb[2] + cell * k->nb[1];
+            const char *  val  = (const char *) v->data + vh * v->nb[2] + cell * v->nb[1];
             for (int b = 0; b < count; ++b) {
                 const float mv = GGML_CPU_FP16_TO_FP32(masks[b][i]);
                 if (mv == -INFINITY) {
@@ -9114,7 +9124,8 @@ static void ggml_flash_attn_f16_rows_256(ggml_tensor * dst, int64_t first, int64
         }
         for (int b = 0; b < count; ++b) {
             ggml_vec_scale_f32(D, acc[b], sum[b] == 0.0f ? 0.0f : 1.0f / sum[b]);
-            memcpy((char *) dst->data + (row + b) * dst->nb[2] + head * dst->nb[1], acc[b], sizeof(acc[b]));
+            memcpy((char *) dst->data + slice * dst->nb[3] + (row + b) * dst->nb[2] + head * dst->nb[1], acc[b],
+                   sizeof(acc[b]));
         }
         first += count;
     }
@@ -9923,9 +9934,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const bool disable_chunking = ggml_is_numa();
 
         const ggml_tensor * mask     = dst->src[3];
-        const bool          use_rows = !use_ref && neq1 >= 64 && neq3 == 1 && DK == 256 && DV == 256 &&
+        const bool use_rows = !use_ref && neq1 * neq3 >= 64 && (neq3 == 1 || kv_rows) && DK == 256 && DV == 256 &&
                               q->type == GGML_TYPE_F16 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
-                              mask && mask->ne[2] == 1 && !dst->src[4] && !kv_rows && !dst->src[6] && !dst->src[7] &&
+                              mask && mask->ne[2] == 1 && !dst->src[4] && !dst->src[6] && !dst->src[7] &&
                               ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
                               ggml_is_contiguous(dst) && ggml_flash_attn_f16_rows_enabled();
         // Smaller chunks balance causal rows with different numbers of visible columns.
