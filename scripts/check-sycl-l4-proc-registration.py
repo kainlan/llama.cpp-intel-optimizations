@@ -284,6 +284,36 @@ def function_body(text, signature_re):
     return None
 
 
+# check() runs once per mutant over all the sources as one text, so a pin must let `re` skip to a literal: a pattern
+# that starts with \b, \n or an alternation is tried at every position.  The next three do what such a prefix did.
+
+def word_matches(pattern, text):
+    """The matches of `pattern` (it starts with a name) that do not start inside a longer name."""
+    for m in re.finditer(pattern, text):
+        if m.start() == 0 or not (text[m.start() - 1].isalnum() or text[m.start() - 1] == "_"):
+            yield m
+
+
+def code_end(text, at):
+    """Where the whitespace that ends at `at` starts."""
+    while at > 0 and text[at - 1].isspace():
+        at -= 1
+    return at
+
+
+def defines(text, name):
+    """Whether a line of `text` holds only type words before `name`, followed by its parameters and a body."""
+    rest = re.compile(re.escape(name) + r"\s*\([^;{]*\)\s*\{")
+    at = text.find(name)
+    while at >= 0:
+        line = text.rfind("\n", 0, at)
+        if (line >= 0 and re.fullmatch(r"[A-Za-z0-9_ *]*(?<![A-Za-z0-9_])", text[line + 1:at])
+                and rest.match(text, at)):
+            return True
+        at = text.find(name, at + 1)
+    return False
+
+
 def min_depth(text):
     """The lowest running brace depth reached while reading `text` from depth 0: a `}` that closes a block the text
     did not open takes it below 0.  String and character literals are skipped."""
@@ -761,9 +791,11 @@ def probe_pins(source, fails):
     # the llama side: one table entry through the reg, one door
     fill = ("procs.probe_residency = reinterpret_cast<decltype(procs.probe_residency)>("
             "llama_context_sycl_proc_addr(dev, GGML_SYCL_PROC_PROBE_RESIDENCY));")
-    if re.sub(r"\s+", "", source).count(re.sub(r"\s+", "", fill)) != 1:
+    spaced_fill = r"\s*".join(map(re.escape, re.sub(r"\s+", "", fill)))  # the fill with any whitespace, or none
+    if len(re.findall(spaced_fill, source)) != 1:
         fails.append("L4 probe: the llama table does not resolve the probe through the reg by its macro, once")
-    calls = re.findall(r"(?:\.|->)\s*probe_residency\s*\)?\s*\(", source)
+    calls = [m for m in re.finditer(r"probe_residency\s*\)?\s*\(", source)
+             if source.endswith((".", "->"), 0, code_end(source, m.start()))]
     if len(calls) != 1:
         fails.append("L4 probe: the proc pointer is called %d times in the sources the gate reads (the door has one call)"
                      % len(calls))
@@ -805,11 +837,14 @@ def load_term_pins(header_raw, source, fails):
         call = rec.find("return ggml_sycl_load_record_compute_term(txn.id, device, bytes, n_ctx);")
         if not (0 <= g < chk < call) or "ggml_sycl_load_ledger" in rec:
             fails.append("L4 load terms: the record export does not reach the writer under the module guard")
+    definition_tail = re.compile(r"[^;{]*\)\s*\{")
     spans = [function_span(source, SIG_RECORD_EXPORT), function_span(source, SIG_RECORD_HOOK)]
     spans = [sp for sp in spans if sp is not None]
     stray = 0
-    for m in re.finditer(r"\bggml_sycl_load_record_compute_term\s*\(", source):
-        if re.match(r"[^;{]*\)\s*\{", source[m.end():]) and re.search(r"\bbool\s+$", source[:m.start()]):
+    for m in word_matches(r"ggml_sycl_load_record_compute_term\s*\(", source):
+        end = code_end(source, m.start())
+        returns_bool = end < m.start() and source.endswith("bool", 0, end) and not re.match(r"\w", source[end - 5:end - 4])
+        if returns_bool and definition_tail.match(source, m.end()):
             continue  # the writer's own definition
         if not any(a <= m.start() < b for a, b in spans):
             stray += 1
@@ -832,8 +867,10 @@ def load_term_pins(header_raw, source, fails):
             fails.append("L4 state term: the record export does not reach the state writer under the module guard")
     state_spans = [sp for sp in (function_span(source, SIG_RECORD_STATE_EXPORT),) if sp is not None]
     stray = 0
-    for m in re.finditer(r"\bggml_sycl_load_record_state_term\s*\(", source):
-        if re.match(r"[^;{]*\)\s*\{", source[m.end():]) and re.search(r"\bbool\s+$", source[:m.start()]):
+    for m in word_matches(r"ggml_sycl_load_record_state_term\s*\(", source):
+        end = code_end(source, m.start())
+        returns_bool = end < m.start() and source.endswith("bool", 0, end) and not re.match(r"\w", source[end - 5:end - 4])
+        if returns_bool and definition_tail.match(source, m.end()):
             continue  # the writer's own definition
         if not any(a <= m.start() < b for a, b in state_spans):
             stray += 1
@@ -908,7 +945,7 @@ def check(header_raw, source):
             opened = len(re.findall(r"^\s*#\s*if", before, re.M)) - len(re.findall(r"^\s*#\s*endif", before, re.M))
             if opened != 0:
                 fails.append("L4 proc: the arm of %s sits under a build switch" % name)
-        if not re.search(r"\n[A-Za-z0-9_ *]*\b" + re.escape(name) + r"\s*\([^;{]*\)\s*\{", source):
+        if not defines(source, name):
             fails.append("L4 proc: %s is declared in the header and defined nowhere in %s" % (name, SOURCE))
 
     # one writer
@@ -954,8 +991,9 @@ def check(header_raw, source):
             continue
         spans[name] = span
     stray = set()
-    for m in re.finditer(r"\bggml_sycl_load_ledger\s*\(\s*\)", source):
-        if re.match(r"\s*\{", source[m.end():]):
+    accessor_body = re.compile(r"\s*\{")
+    for m in word_matches(r"ggml_sycl_load_ledger\s*\(\s*\)", source):
+        if accessor_body.match(source, m.end()):
             continue  # the accessor's own definition
         if not any(a <= m.start() < b for a, b in spans.values()):
             stray.add(m.start())
