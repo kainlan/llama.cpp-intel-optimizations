@@ -378,7 +378,9 @@ p05 timings are unreliable). Keep the `S > ~1.2x` bar for deciding whether to wi
 
 ## Qwen4-35B-A3B-Unbound v1.2 Q8_0: the head inside the file (llama.cpp-1cvc)
 
-Status: **not measured yet.** This section holds the method. No figure here comes from a run.
+Status: measured on 2026-12-24 and 2026-12-25. **On the B70, MTP makes decode slower at every draft length: 0.49x to 0.74x
+of plain decode.** Acceptance is high; the cost of a check batch of 2 to 4 tokens is what loses. The plan's bar of 1.1x is
+missed, so package 7 (`llama.cpp-1yvn`) waits for the owner.
 
 ### How the head is loaded
 
@@ -445,12 +447,42 @@ Host experts are those of the default placement: layer 25 from id 204, and the l
 prompt text, one text of one kind. Generated text, chat and reasoning were not counted. The table counts weights
 that are read, not time: the CPU still computes eight experts a row.
 
-### Results: not measured yet
+### Results: acceptance (CPU-only build)
 
-| n_max | prompt | offered | accepted | tok/round | check ms | draft ms | plain ms | speedup |
-|---|---|---|---|---|---|---|---|---|
-| 1 | code, chat, reasoning | | | | | | | |
-| 2 | code, chat, reasoning | | | | | | | |
-| 3 | code, chat, reasoning | | | | | | | |
+12 arms, 256 tokens each, one run an arm. Other builds ran on the host at the same time, so only the counts are valid; the
+times and the speedups that the parser prints for these arms are not.
 
-B70 run of today's path (not measured yet): head loads; draft context card memory; check batch cost.
+| n_max | prompt | offered | accepted | accepted by position | tokens a round |
+|---|---|---|---|---|---|
+| 1 | code | 132 | 126 | 0.95 | 1.95 |
+| 1 | chat | 154 | 103 | 0.67 | 1.67 |
+| 1 | reasoning | 133 | 125 | 0.94 | 1.94 |
+| 2 | code | 186 | 166 | 0.92, 0.86 | 2.78 |
+| 2 | chat | 256 | 129 | 0.64, 0.37 | 2.01 |
+| 2 | reasoning | 184 | 167 | 0.96, 0.86 | 2.82 |
+| 3 | code | 219 | 187 | 0.93, 0.85, 0.78 | 3.56 |
+| 3 | chat | 348 | 141 | 0.63, 0.36, 0.22 | 2.22 |
+| 3 | reasoning | 219 | 186 | 0.95, 0.85, 0.75 | 3.55 |
+
+### Results: speed on the B70
+
+Tree `9fa93ad48f`, default context (1,048,576), code prompt of 58 tokens, 256 tokens, one load an arm, KV room off, kernel log
+clean. Two plain arms, first and last: 28.91 and 28.84 ms a token.
+
+| n_max | tokens a round | check ms | draft ms | plain ms | speedup |
+|---|---|---|---|---|---|
+| 1 | 1.97 | 110.7 | 4.6 | 28.9 | 0.49x |
+| 2 | 2.88 | 120.1 | 8.2 | 28.9 | 0.65x |
+| 3 | 3.71 | 133.8 | 12.2 | 28.9 | 0.74x |
+
+An earlier run of the same arms at `c38360c86b` gave 0.54x, 0.69x and 0.76x. Chat and reasoning were not run on the B70; chat
+accepts fewer drafts, so it would lose more.
+
+Where the time goes: a check batch of two tokens costs 3.8 plain tokens, and each further token adds 10 to 14 ms. The loss is
+mostly the step from one token to two. Read in the code, not profiled: the hybrid decode route takes exactly one token
+(`moe-decode-hostpath.hpp`), and recorded segments are kept for decode steps only. So a check batch runs on the prompt path.
+
+Memory of the draft context at the default context: 934 MiB of compute buffer on the card, and 2,560 MiB of KV in host memory
+(2,048 for K and V, 512 for the indexer). The head itself loads with the model, once.
+
+Raw logs, not in git: `.codescout/measurements/q4i-1cvc-cpu` and `.codescout/measurements/q4i-1cvc-b70-kpool-9fa93ad48f` in the main checkout.
