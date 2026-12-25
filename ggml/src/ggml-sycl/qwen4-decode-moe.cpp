@@ -28,7 +28,7 @@
 bool ggml_sycl_qwen4_decode_moe_enabled() {
     static const bool on = [] {
         const char * value = std::getenv("GGML_SYCL_QWEN4_FUSED_DECODE");
-        return value != nullptr && std::strcmp(value, "1") == 0;
+        return value == nullptr || std::strcmp(value, "0") != 0;
     }();
     return on;
 }

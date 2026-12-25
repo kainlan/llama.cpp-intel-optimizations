@@ -7396,7 +7396,9 @@ struct ggml_backend_sycl_context {
         std::vector<int>                   boundary_nodes;  // dispatched directly between segments
         std::vector<int32_t>               input_refs;      // graph inputs: leaf i as i, node n src j as -(n*S+j)-1
         int                                graphed_segments = 0;
-        uint64_t                           plan_epoch       = 0;  // moe_segment_slot_plan_epoch() at the plan
+        uint64_t                           plan_epoch        = 0;  // replan epoch at the plan
+        // The graph holds a Qwen4 MoE block, whose place in the plan follows its experts: a replan retires the slot.
+        bool                               plan_by_residency = false;
     };
 
     struct moe_graph_moe_dispatch {
