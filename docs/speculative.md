@@ -265,6 +265,25 @@ Example Video:
 - ngram-map-k looks for a previous matching n-gram and inserts the following m-gram but uses an internal hash-map of n-grams in the current context window.
 - ngram-mod uses a hash pool which is shared across all server slots. The hash pool is a map from n-gram hash to the next token (not the next m-gram as in ngram-map).
 
+### Copy lookup (`ngram-copy`)
+
+For editing a file or quoting the prompt, where long runs of the output repeat tokens that are already in the context. It finds the longest earlier match of the last tokens and offers what followed it. A round it has nothing for goes to the next type in the list, so it is meant to run beside a draft model:
+
+```bash
+llama-server -m target.gguf -md draft.gguf --spec-type ngram-copy,draft-dflash2 --spec-draft-n-max 7
+```
+
+The policy:
+
+- The match must be at least 8 tokens, or 4 within a streak (the round before was a copy that the target took at least 5 tokens of, or all of).
+- A source with fewer than 6 tokens after it is not used. A copy is shorter than that only when the request has room for fewer.
+- The first copy of a streak offers 15 tokens. Each copy taken in full doubles the length and adds one (31, 63, ...) up to `--spec-ngram-copy-n-max`. A copy taken in part starts over at 15.
+- A copy of which fewer than 5 tokens were taken is followed by two rounds without a copy, in which the next type drafts.
+
+The cap is independent of `--spec-draft-n-max`: it does not widen the draft model's block, and the draft model's limit does not shorten a copy. The target checks a copy in one pass, so the cap is also limited to `n_ubatch / n_parallel - 1`. The output is checked token by token by the target, as with every draft.
+
+With `ngram-copy` selected, the statistics show at the info log level (the default of `llama-server`; `llama-cli` needs `-lv 3`), for each type, the rounds it drafted, the tokens it offered and the tokens accepted.
+
 ## Command-Line Options
 
 If a draft model is combined with a draftless decoding the draftless decoding has higher precedence.
@@ -287,7 +306,7 @@ Use exactly one of these options:
 ### General Speculative Parameters
 
 ```
---spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod]
+--spec-type [none|draft-simple|draft-eagle3|draft-dflash|draft-dflash2|draft-dspark|draft-lilicorr|draft-mtp|ngram-cache|ngram-simple|ngram-map-k|ngram-map-k4v|ngram-mod|ngram-copy]
                                         comma-separated list of types of speculative decoding to use
                                         (default: none)
                                         (env: LLAMA_ARG_SPEC_TYPE)
@@ -388,6 +407,13 @@ Use exactly one of these options:
                                         maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64)
 ```
 
+### Copy lookup Parameters
+
+```
+--spec-ngram-copy-n-max                 N
+                                        longest copy offered by ngram-copy speculative decoding (default: 63)
+```
+
 ### n-gram Simple Parameters
 
 ```
@@ -440,6 +466,7 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `ngram-map-k` | Use n-gram pattern matching with n-gram-keys |
 | `ngram-map-k4v` | Use n-gram pattern matching with n-gram-keys and up to four m-gram values (experimental) |
 | `ngram-mod` | Use basic ngram hasher for speculative decoding with shared pool |
+| `ngram-copy` | Copy lookup for edits and quotes, leaving other rounds to the next type |
 
 **Example:** Server-instance used to refactor source code.
 ```bash

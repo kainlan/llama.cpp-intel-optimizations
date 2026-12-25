@@ -192,6 +192,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_NGRAM_COPY,     // copy lookup for edits and quotes, leaves other rounds to the next type
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -395,6 +396,10 @@ struct common_params_speculative_ngram_map {
     uint16_t min_hits = 1;  // minimum hits at ngram/mgram lookup for mgram to be proposed
 };
 
+struct common_params_speculative_ngram_copy {
+    int32_t n_max = 63; // longest copy offered in one round, one more row than this is one target pass
+};
+
 struct common_params_speculative_ngram_cache {
     std::string lookup_cache_static;  // path of static ngram cache file for lookup decoding
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
@@ -413,6 +418,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_simple;
     common_params_speculative_ngram_map ngram_map_k;
     common_params_speculative_ngram_map ngram_map_k4v;
+    common_params_speculative_ngram_copy ngram_copy;
 
     common_params_speculative_ngram_cache ngram_cache;
 
