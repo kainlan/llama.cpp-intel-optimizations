@@ -630,7 +630,6 @@ int main() {
     setenv("GGML_NO_BACKTRACE", "1", 1);
     // the death cases fork, so they must run before any CPU compute starts threads
     test_api();
-    setenv("GGML_CPU_FA_F16_ROWS", "1", 1);
     test_cpu_kernel();
     std::printf("%s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;

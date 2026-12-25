@@ -14,8 +14,7 @@
 //   attn                    GGML_OP_FLASH_ATTN_EXT, F16 K/V as strided views of the cache, D 256, 16:2 heads, F32 Q
 //   downstream              GGML_OP_MUL_MAT of the attention output with an F16 weight (the next op)
 //
-// EXECUTORS. cpu_today = the CPU backend as the model runs it (no use_ref, GGML_CPU_FA_F16_ROWS=1, the
-// ple-replay thread counts); cpu_ref = the CPU in reference mode; gpu = the SYCL backend; gpu2 = a second
+// EXECUTORS. cpu_today = the CPU backend as the model runs it (no use_ref, the ple-replay thread counts); cpu_ref = the CPU in reference mode; gpu = the SYCL backend; gpu2 = a second
 // identical gpu run (is the GPU deterministic?). Pairs: gpu~cpu_today is the question; gpu~cpu_ref says
 // whether the GPU matches the reference when it does not match today's CPU; cpu_today~cpu_ref says whether
 // today's CPU is itself the reference; gpu~gpu2 is the GPU's own repeatability.
@@ -1292,9 +1291,6 @@ static bool run_shape(const executors & ex, const shape & s) {
 }
 
 static void usage_env() {
-    if (!std::getenv("GGML_CPU_FA_F16_ROWS")) {
-        setenv("GGML_CPU_FA_F16_ROWS", "1", 1);
-    }
     for (const char * n : { "GGML_CPU_FA_F16_ROWS", "LLAMA_KV_ROWS_DISABLE", "ONEAPI_DEVICE_SELECTOR" }) {
         const char * v = std::getenv(n);
         std::printf("env %s=%s\n", n, v ? v : "(unset)");
@@ -1608,8 +1604,8 @@ static int run_time_shape(ggml_backend_t                cpu,
 
 static int run_time_decode() {
     const char * rows = std::getenv("GGML_CPU_FA_F16_ROWS");
-    if (!rows || std::strcmp(rows, "1") != 0) {
-        std::printf("FAIL: the cpu arm is today's executor only with GGML_CPU_FA_F16_ROWS=1\n");
+    if (rows && std::strcmp(rows, "0") == 0) {
+        std::printf("FAIL: the cpu arm is not today's executor with GGML_CPU_FA_F16_ROWS=0\n");
         return 1;
     }
     const size_t llc = llc_bytes();
