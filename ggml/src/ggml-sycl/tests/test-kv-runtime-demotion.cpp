@@ -4235,8 +4235,9 @@ int main() {
                  "case 37: GPT-OSS SWA, 4 streams");
         // Gemma 4 E4B (n_swa 512): PAD(min(1024, 512 + 512), 256) = 1024 a stream.
         CHECK_EQ(kv_layer_cells(KV_CELLS_SWA, 4096, 512, 4, false, false, 512), 4096, "case 37: Gemma SWA, 4 streams");
-        // kv_unified: one stream whose window scales with n_seq_max, 512 * 4 + 512 = 2560.
-        CHECK_EQ(kv_layer_cells(KV_CELLS_SWA, 4096, 512, 4, true, false, 512), 2560, "case 37: unified SWA window");
+        // kv_unified: one stream whose window scales with n_seq_max, and 64 drafted rows a sequence are held with it:
+        // (512 + 64) * 4 + 512 = 2816.
+        CHECK_EQ(kv_layer_cells(KV_CELLS_SWA, 4096, 512, 4, true, false, 512), 2816, "case 37: unified SWA window");
         // swa_full: an SWA layer holds the whole window, like a FULL one.
         CHECK_EQ(kv_layer_cells(KV_CELLS_SWA, 4096, 512, 4, false, true, 128), 4096, "case 37: swa_full is n_ctx");
         CHECK_EQ(kv_layer_cells(KV_CELLS_SWA, 4096, 512, 4, true, false, 0), 0, "case 37: no window, no cells");

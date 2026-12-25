@@ -603,14 +603,17 @@ enum class multi_gpu_mode : uint8_t {
 //     ALREADY-ADJUSTED n_ctx this function receives, which
 //     llama_context::llama_context() guarantees equals n_ctx_seq * n_seq_max
 //     exactly by construction, in that same constructor). Each stream's
-//     SWA window is capped independently: n_swa * 1 + n_ubatch (the
-//     "unified ? n_seq_max : 1" term in llama_kv_cache_iswa::llama_kv_cache_iswa()'s
-//     size_swa is 1 here). Total SWA cells across all streams = n_seq_max *
+//     SWA window is capped independently: n_swa + max(n_ubatch, 64) (one
+//     sequence a stream). Total SWA cells across all streams = n_seq_max *
 //     that per-stream cap.
 //   - kv_unified == true: one stream of n_ctx_seq == n_ctx cells; ITS window
-//     scales with n_seq_max (n_swa * n_seq_max + n_ubatch) -- the formula
-//     this function already had before this fix, and the one the NAS box's
-//     server (llama.cpp-3aos's original report) actually exercised.
+//     scales with n_seq_max -- the case the NAS box's server
+//     (llama.cpp-3aos's original report) exercised. Each sequence also holds
+//     the drafted rows it can take back (llama.cpp-t2kv), so the cap is
+//     (n_swa + 64) * n_seq_max + n_ubatch; with n_seq_max == 1 it is the
+//     per-stream cap above.
+// llama_kv_cache_iswa_size_swa() (src/llama-kv-cache-iswa.h) is the original
+// of this arithmetic and test-kv-size-mirror compares the two.
 // Verified against the lead's GPU run (-c 4096 -np 4 -ub 512, kv_unified=
 // false, n_ctx_seq=1024 printed by llama itself): Gemma 4 E4B (n_swa=512)
 // size_swa_per_stream = PAD(min(1024, 512+512=1024), 256) = 1024,
@@ -718,10 +721,10 @@ struct placement_kv_info {
     uint32_t              n_ubatch     = 512;  // Physical batch size (for SWA KV sizing)
     // llama.cpp-3aos: max active sequences (llama_context's n_seq_max /
     // --parallel). Scales the SWA cell count in kv_bytes_per_swa_layer()/
-    // kv_bytes_for_layer() -- llama_kv_cache_iswa allocates
-    // n_swa * n_seq_max + n_ubatch cells, not n_swa + n_ubatch; the latter
-    // is only correct at n_seq_max == 1. Default 1 preserves that
-    // single-sequence behavior when a caller never sets this field.
+    // kv_bytes_for_layer() -- in a unified stream llama_kv_cache_iswa holds
+    // a window for each of the n_seq_max sequences (kv_layer_cells() has the
+    // formula). Default 1 preserves the single-sequence behavior when a
+    // caller never sets this field.
     uint32_t              n_seq_max    = 1;
     // llama.cpp-3aos: mirrors llama_cparams::kv_unified (src/llama-context.cpp;
     // default false, matching llama's own default). Selects which of the
@@ -950,12 +953,11 @@ struct placement_kv_info {
         if (!valid() || ctx == 0 || n_swa == 0) {
             return 0;
         }
-        // Must match the actual SWA KV size from llama_kv_cache_iswa:
-        //   size_swa = GGML_PAD(min(kv_size, n_swa * n_seq_max + n_ubatch), 256)
-        //   if (swa_full) size_swa = kv_size            (llama.cpp-uajm)
-        // n_seq_max scales the window -- see the field comment above; it
-        // used to be hardcoded to 1 here, which under-sized every SWA layer
-        // for any --parallel > 1 context (llama.cpp-3aos). Uses the GLOBAL
+        // Must match the actual SWA KV size from llama_kv_cache_iswa, which is
+        // kv_layer_cells() (llama.cpp-3aos, llama.cpp-uajm, llama.cpp-t2kv).
+        // n_seq_max scales the window of a unified stream; it used to be
+        // hardcoded to 1 here, which under-sized every SWA layer for any
+        // --parallel > 1 context (llama.cpp-3aos). Uses the GLOBAL
         // fallback width (n_embd_k_gqa/n_embd_v_gqa, the model's
         // FULL-attention width): a model with a genuinely narrower SWA
         // width (Gemma 4 E4B) is instead sized per-layer by

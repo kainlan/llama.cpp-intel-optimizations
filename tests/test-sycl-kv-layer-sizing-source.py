@@ -21,7 +21,8 @@ Three bugs, one root, described in the ticket:
   (n_swa + n_ubatch, not n_swa * n_seq_max + n_ubatch), and there are
   n_seq_max such streams. The Bug-1 fix alone assumed the OPPOSITE (a single
   shared stream whose window scales with n_seq_max) -- correct only when
-  kv_unified==true.
+  kv_unified==true. (Since llama.cpp-t2kv a stream also has room for the
+  drafted rows a sequence can take back; kv_layer_cells() has the formula.)
 
   Bug 4 (llama.cpp-uajm, found by a raw-API harness): llama_context_default_
   params() sets swa_full=true while common/common.h defaults it false, so no
@@ -167,8 +168,10 @@ def kv_layer_cells_violations(source: str) -> list[str]:
         found.append("pad256 is not (x + 255u) & ~255u")
     # The per-stream cap and the stream multiplication must both survive
     # into the final formula, in EITHER mode.
-    if not re.search(r"n_swa\s*\*\s*window_seqs\s*\+\s*n_ubatch", body):
-        found.append("does not multiply n_swa by window_seqs in the per-stream window formula")
+    if not re.search(r"\(n_swa\s*\+\s*KV_DRAFT_ROWS_MAX\)\s*\*\s*window_seqs", body):
+        found.append("does not multiply the window and its held draft rows by window_seqs")
+    if not re.search(r"pad256\(std::min\(n_ctx_seq,\s*n_live\s*\+\s*n_room\)\)", body):
+        found.append("does not cap a stream's window plus one micro-batch at n_ctx_seq")
     if not re.search(r"swa_cells\s*=\s*swa_cells_per_stream\s*\*\s*n_stream", body):
         found.append("does not multiply the per-stream cell count by n_stream")
 
@@ -664,8 +667,8 @@ def test_mutation_kv_size_for_layer_stops_forwarding_planner_swa_full_is_witness
 def test_mutation_stale_comment_reappears_is_witnessed() -> None:
     hpp = UNIFIED_CACHE_HPP.read_text()
     mutated = hpp.replace(
-        "// n_seq_max scales the window -- see the field comment above; it\n",
-        "// with n_seq_max=1. n_seq_max scales the window -- see the field comment above; it\n", 1)
+        "// n_seq_max scales the window of a unified stream; it used to be\n",
+        "// with n_seq_max=1. n_seq_max scales the window of a unified stream; it used to be\n", 1)
     _assert_witnessed(hpp, mutated, lambda s: stale_comment_violations(s, ""),
                       "stale 'with n_seq_max=1' comment", "stale comment reappears")
 

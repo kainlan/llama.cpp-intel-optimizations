@@ -264,9 +264,9 @@ static void test_gemma4_unified_n_seq_max_4() {
     placement_kv_info kv = make_gemma4_e4b(4096, 512, 4, /*kv_unified=*/true);
 
     // n_ctx_seq = n_ctx = 4096, n_stream = 1, window_seqs = 4.
-    // l0 (SWA): cells = pad256(min(4096, 512*4 + 512)) = pad256(min(4096, 2560)) = 2560.
-    // bytes = 2560 * (512+512) * 2 = 5,242,880.
-    check_eq("l0 (SWA)", kv.kv_bytes_for_layer(0), 5242880u);
+    // l0 (SWA): cells = pad256(min(4096, (512+64)*4 + 512)) = pad256(min(4096, 2816)) = 2816.
+    // bytes = 2816 * (512+512) * 2 = 5,767,168.
+    check_eq("l0 (SWA)", kv.kv_bytes_for_layer(0), 5767168u);
     // l5 (FULL): unaffected by kv_unified -- same 16,777,216 as (a1).
     check_eq("l5 (FULL)", kv.kv_bytes_for_layer(5), 16777216u);
 }
@@ -319,22 +319,22 @@ static void test_gptoss_unified_np4() {
     placement_kv_info kv = make_gptoss_20b(4096, 512, 4, /*kv_unified=*/true);
 
     // n_ctx_seq = n_ctx = 4096, n_stream = 1, window_seqs = 4.
-    // cells = pad256(min(4096, 128*4 + 512)) = pad256(1024) = 1024.
-    // bytes = 1024 * (512+512) * 2 = 2,097,152.
-    check_eq("l0 (SWA)", kv.kv_bytes_for_layer(0), 2097152u);
+    // cells = pad256(min(4096, (128+64)*4 + 512)) = pad256(1280) = 1280.
+    // bytes = 1280 * (512+512) * 2 = 2,621,440.
+    check_eq("l0 (SWA)", kv.kv_bytes_for_layer(0), 2621440u);
     check_eq("l1 (FULL)", kv.kv_bytes_for_layer(1), 8388608u);
 }
 
 // ---------------------------------------------------------------------------
 // (d) n_ctx SMALLER than the SWA window, so min() binds on n_ctx instead
 //     of the window. kv_unified=true (matches the original derivation);
-//     window = 512*4 + 512 = 2560 > n_ctx=2048.
+//     window = (512+64)*4 + 512 = 2816 > n_ctx=2048.
 // ---------------------------------------------------------------------------
 static void test_min_binds_on_small_n_ctx() {
-    printf("(d) gemma4 E4B, kv_unified=true, n_ctx=2048 < window (2560) -- min() binds on n_ctx\n");
+    printf("(d) gemma4 E4B, kv_unified=true, n_ctx=2048 < window (2816) -- min() binds on n_ctx\n");
     placement_kv_info kv = make_gemma4_e4b(2048, 512, 4, /*kv_unified=*/true);
 
-    // n_ctx_seq = n_ctx = 2048; cells = pad256(min(2048, 2560)) = pad256(2048) = 2048 (already aligned).
+    // n_ctx_seq = n_ctx = 2048; cells = pad256(min(2048, 2816)) = pad256(2048) = 2048 (already aligned).
     check_eq("l0 (SWA), n_ctx-bound", kv.kv_bytes_for_layer(0), 2048ull * 1024 * 2);
     // FULL layer scales with n_ctx directly, same as always.
     check_eq("l5 (FULL), n_ctx-bound", kv.kv_bytes_for_layer(5), 2048ull * 2048 * 2);
@@ -365,7 +365,7 @@ static void test_aggregate_uses_n_seq_max_and_kv_unified() {
     kv.kv_unified = false;
     check_eq("aggregate @ n_seq_max=4, kv_unified=false", kv.kv_bytes_per_swa_layer(), 8388608u);
     kv.kv_unified = true;
-    check_eq("aggregate @ n_seq_max=4, kv_unified=true", kv.kv_bytes_per_swa_layer(), 5242880u);
+    check_eq("aggregate @ n_seq_max=4, kv_unified=true", kv.kv_bytes_per_swa_layer(), 5767168u);
 }
 
 // ---------------------------------------------------------------------------
@@ -800,8 +800,8 @@ static void test_tier_manager_swa_full_false_unchanged() {
 
 // kv_layer_bytes_for_kind() as it stood before it was routed through the one
 // byte function (kv_layer_cells() and kv_layer_tensor_bytes(),
-// kv-runtime-demotion.hpp), copied verbatim: the delegation must keep every
-// result of it.
+// kv-runtime-demotion.hpp): the delegation must keep every result of it. The one
+// change since is the held draft rows of llama.cpp-t2kv in the SWA window.
 static size_t legacy_kv_layer_bytes_for_kind(uint8_t  kind,
                                              uint32_t k_width,
                                              uint32_t v_width,
@@ -831,7 +831,10 @@ static size_t legacy_kv_layer_bytes_for_kind(uint8_t  kind,
             n_stream    = seqs;
             window_seqs = 1;
         }
-        const uint32_t swa_cells_per_stream = GGML_PAD(std::min(n_ctx_seq, n_swa * window_seqs + n_ubatch), 256);
+        const bool     shared               = kv_unified && seqs > 1;
+        const uint32_t n_live               = shared ? (n_swa + 64) * window_seqs : n_swa;
+        const uint32_t n_room               = shared ? n_ubatch : std::max(n_ubatch, 64u);
+        const uint32_t swa_cells_per_stream = GGML_PAD(std::min(n_ctx_seq, n_live + n_room), 256);
         const uint32_t swa_cells            = swa_cells_per_stream * n_stream;
         return static_cast<size_t>(swa_cells) * static_cast<size_t>(k_width + v_width) * sizeof(ggml_fp16_t);
     }
