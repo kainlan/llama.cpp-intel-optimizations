@@ -324,7 +324,7 @@ def claim_table_carries_the_dense_terms_all_or_nothing(table: str) -> bool:
             and "constexpr int planned_load_term_dequant_f16_pair_count = 4;" in t
             and all(a in t for a in pair_arrays)
             and "size_t values[planned_load_term_count] = {};" in t
-            and re.search(r"\bDENSE_SCRATCH_CONTEXTS, COUNT, \}", enum) is not None
+            and re.search(r"\bDENSE_SCRATCH_CONTEXTS, NEXTN_DEV_BYTES, COUNT, \}", enum) is not None
             and "constexpr int planned_load_term_count = static_cast<int>(planned_load_term::COUNT);" in t
             and ordered(s, "for (int i = 0; i < n_values; ++i) { "
                            "if (!term_in_range(values[i].term)) { return false; } }",
