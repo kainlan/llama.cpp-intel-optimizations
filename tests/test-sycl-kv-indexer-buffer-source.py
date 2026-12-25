@@ -136,7 +136,7 @@ FIELD = ("uint32_t n_ctx_context; const uint32_t * kv_idx_k_width_per_layer; boo
          "bool use_mmap_resolved; bool use_mlock_resolved; uint8_t host_weight_layout; uint32_t n_ubatch_context; "
          "const struct ggml_sycl_lazy_table_info * lazy_tables; uint32_t lazy_table_count; "
          "uint32_t n_ubatch_measure; const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; "
-         "bool kv_decode_room_arch; };")
+         "bool kv_decode_room_arch; uint8_t kv_decode_room_hints; };")
 # The backend copies the inventory into its KV inputs through the one KV intake the plan dry run also uses
 # (llama.cpp-4zup), written over the KV inputs it is handed; the stage hands it g_placement_kv_info.
 STAGE_SIG = ("static void populate_inventory_globals(ggml_backend_sycl_context * ctx, "

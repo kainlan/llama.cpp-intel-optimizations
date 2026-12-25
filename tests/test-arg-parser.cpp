@@ -534,6 +534,19 @@ static void test(const char * executable) {
         batch_params.n_parallel = 4;
         assert(common_model_params_to_llama(batch_params).n_batch_hint == 4096);
         assert(common_model_params_to_llama(batch_params).n_seq_max_hint == 4);
+
+        // the KV facts the load cannot read from the model
+        common_params kv_params;
+        assert(common_model_params_to_llama(kv_params).kv_hint == 0);
+        kv_params.n_parallel = 4;
+        assert(common_model_params_to_llama(kv_params).kv_hint == LLAMA_KV_HINT_SPLIT_STREAMS);
+        kv_params.kv_unified = true;
+        assert(common_model_params_to_llama(kv_params).kv_hint == 0);
+        kv_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        assert(common_model_params_to_llama(kv_params).kv_hint == LLAMA_KV_HINT_NO_FLASH_ATTN);
+        kv_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        kv_params.cache_type_v    = GGML_TYPE_Q8_0;
+        assert(common_model_params_to_llama(kv_params).kv_hint == LLAMA_KV_HINT_NOT_F16);
         batch_params.n_ctx = 1024;
         assert(common_model_params_to_llama(batch_params).n_batch_hint == 1024);
     }

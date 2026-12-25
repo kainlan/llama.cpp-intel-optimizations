@@ -333,6 +333,11 @@ extern "C" {
         ggml_backend_buffer_type_t buft;
     };
 
+    // llama_model_params::kv_hint
+#define LLAMA_KV_HINT_SPLIT_STREAMS 1  // the context will have more than one KV stream (not kv_unified)
+#define LLAMA_KV_HINT_NO_FLASH_ATTN 2  // flash attention is off, so the V cache is transposed
+#define LLAMA_KV_HINT_NOT_F16       4  // the K or the V cache type is not F16
+
     struct llama_model_params {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
@@ -396,6 +401,11 @@ extern "C" {
         // with any other values.
         uint32_t n_batch_hint;
         uint32_t n_seq_max_hint;
+
+        // LLAMA_KV_HINT_* bits: what the caller already knows about the KV cache of the context it is about to create
+        // that a backend's load-time placement cannot read from the model. A clear bit is "not known". A placement
+        // hint: the context may still be created any other way.
+        uint32_t kv_hint;
     };
 
     struct llama_sampler_seq_config {

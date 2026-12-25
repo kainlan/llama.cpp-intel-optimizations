@@ -13520,12 +13520,13 @@ kv_zone_model unified_cache::kv_zone_snapshot(const std::vector<const void *> & 
     return model;
 }
 
-size_t unified_cache::kv_layers_allocatable(const std::vector<size_t> & layer_bytes) {
+size_t unified_cache::kv_layers_allocatable(const std::vector<size_t> & layer_bytes,
+                                            const std::vector<size_t> & ahead) {
     // Without an arena KV is not carved from a zone, so no zone limits it.
     if (!arena_base_) {
         return layer_bytes.size();
     }
-    return ggml_sycl::kv_layers_allocatable(kv_zone_snapshot({}, nullptr), layer_bytes);
+    return ggml_sycl::kv_layers_allocatable(kv_zone_snapshot({}, nullptr), layer_bytes, ahead);
 }
 
 optional_layout_release unified_cache::yield_optional_layouts_begin(
@@ -13622,7 +13623,7 @@ optional_layout_yield_result unified_cache::yield_optional_layouts_finish(option
         finish_optional_layout_release(release, result);
     }
     // Read from the live zone, after the frees: what the KV can have now.
-    result.kv_layers = kv_layers_allocatable(layer_bytes);
+    result.kv_layers = kv_layers_allocatable(layer_bytes, release.ahead);
     return result;
 }
 
