@@ -6561,6 +6561,33 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
+const char * llama_context::token_tree_refusal() const {
+    const auto & hparams = model.hparams;
+
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
+        return "this is a draft context";
+    }
+    if (!cparams.causal_attn) {
+        return "attention is not causal";
+    }
+    if (cparams.embeddings && cparams.pooling_type != LLAMA_POOLING_TYPE_NONE) {
+        return "pooled embeddings would mix the branches of the tree";
+    }
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return "tensor split mode builds its own attention mask";
+    }
+    if (hparams.ple_ngram_size > 0 || hparams.indexer_kpool > 0) {
+        return "this model reads the cache by position, where the branches of a tree overlap";
+    }
+
+    return nullptr;
+}
+
+bool llama_context::supports_token_tree() const {
+    // M-RoPE: the positions of a token are its own, a tree repeats them
+    return memory && memory->get_can_tree() && model.hparams.n_pos_per_embd() == 1 && !token_tree_refusal();
+}
+
 // the refusals of a batch with parent links that depend on the context, see llama_batch_ext_set_parent()
 bool llama_context::check_token_trees(const llama_batch_allocr & balloc) const {
     const std::vector<int32_t> & parents = balloc.get_parents();
@@ -6569,24 +6596,9 @@ bool llama_context::check_token_trees(const llama_batch_allocr & balloc) const {
         return true;
     }
 
-    const llama_batch & batch   = balloc.get_batch();
-    const auto        & hparams = model.hparams;
+    const llama_batch & batch = balloc.get_batch();
 
-    const char * reason = nullptr;
-
-    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT) {
-        reason = "this is a draft context";
-    } else if (!cparams.causal_attn) {
-        reason = "attention is not causal";
-    } else if (cparams.embeddings && cparams.pooling_type != LLAMA_POOLING_TYPE_NONE) {
-        reason = "pooled embeddings would mix the branches of the tree";
-    } else if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-        reason = "tensor split mode builds its own attention mask";
-    } else if (hparams.ple_ngram_size > 0 || hparams.indexer_kpool > 0) {
-        reason = "this model reads the cache by position, where the branches of a tree overlap";
-    }
-
-    if (reason) {
+    if (const char * reason = token_tree_refusal()) {
         LLAMA_LOG_ERROR("%s: a token tree is refused: %s\n", __func__, reason);
         return false;
     }
@@ -9496,6 +9508,10 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
 
 bool llama_supports_embd_row(const llama_context * ctx) {
     return ctx->supports_embd_row();
+}
+
+bool llama_supports_token_tree(const llama_context * ctx) {
+    return ctx->supports_token_tree();
 }
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {

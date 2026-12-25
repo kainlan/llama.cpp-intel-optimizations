@@ -302,6 +302,9 @@ struct llama_context {
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
 
+    // see llama_supports_token_tree()
+    bool supports_token_tree() const;
+
     // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
     bool set_embeddings_nextn_dev(bool value);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
@@ -754,6 +757,9 @@ private:
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
+
+    // why this context refuses any token tree, NULL if it does not
+    const char * token_tree_refusal() const;
 
     // the refusals of a batch with parent links that depend on the context
     bool check_token_trees(const llama_batch_allocr & balloc) const;

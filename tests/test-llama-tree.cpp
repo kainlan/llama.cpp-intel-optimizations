@@ -736,7 +736,10 @@ static void test_refusals(llama_model * model) {
         refused("a tree larger than one micro-batch", entries, "does not fit in one micro-batch");
     }
 
+    CHECK(llama_supports_token_tree(ctx.get()), "a tree is not supported by an ordinary context");
+
     llama_set_causal_attn(ctx.get(), false);
+    CHECK(!llama_supports_token_tree(ctx.get()), "a tree is supported without causal attention");
     refused("non-causal attention", { { 0, 1, 4, -1 }, { 0, 2, 5, 0 } }, "attention is not causal");
     llama_set_causal_attn(ctx.get(), true);
 
@@ -804,6 +807,7 @@ static void test_refusals(llama_model * model) {
         cp.pooling_type = LLAMA_POOLING_TYPE_MEAN;
 
         llama_context_ptr pooled = make_context(model, cp);
+        CHECK(!llama_supports_token_tree(pooled.get()), "a tree is supported with pooled embeddings");
         errors.clear();
         CHECK(decode(pooled.get(), small_tree) < 0, "accepted: a tree with pooled embeddings");
         check_refused_by("a tree with pooled embeddings", "pooled embeddings");
@@ -874,6 +878,7 @@ static void test_recurrent() {
     CHECK(decode(ctx.get(), { { 0, 1, 0, -1 }, { 0, 2, 1, 0 }, { 0, 3, 1, 0 } }) < 0,
           "accepted: a tree in a recurrent memory");
     check_refused_by("a tree in a recurrent memory", "cannot hold a token tree");
+    CHECK(!llama_supports_token_tree(ctx.get()), "a tree is supported by a recurrent memory");
     CHECK(decode(ctx.get(), { { 0, 1, 0, -1 }, { 0, 2, 1, -1 } }) == 0, "ordinary decode failed");
     CHECK(!llama_memory_seq_commit_path(ctx.get(), 0, 1, 0), "committed a tree in a recurrent memory");
 }
@@ -886,6 +891,7 @@ static void test_mrope() {
     errors.clear();
     CHECK(decode(ctx.get(), { { 0, 1, 0, -1 }, { 0, 2, 1, 0 }, { 0, 3, 1, 0 } }) < 0, "accepted: a tree with M-RoPE");
     check_refused_by("a tree with M-RoPE", "not supported with M-RoPE");
+    CHECK(!llama_supports_token_tree(ctx.get()), "a tree is supported with M-RoPE");
     CHECK(decode(ctx.get(), { { 0, 1, 0, -1 }, { 0, 2, 1, -1 } }) == 0, "ordinary decode failed");
 }
 

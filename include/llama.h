@@ -1183,6 +1183,11 @@ extern "C" {
                                                int32_t   idx,
                                                int32_t   parent);
 
+    // Whether decode can accept a token tree from this context at all (see llama_batch_ext_set_parent()).
+    // A decode can still refuse a tree for what its batch holds: the rules for the sequences and the micro-batches,
+    // and a backend sampler on the sequence of the tree.
+    LLAMA_API bool llama_supports_token_tree(const struct llama_context * ctx);
+
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 
     // Return values are the same as llama_decode()
