@@ -1,3 +1,5 @@
+// The following notes concern the no-argument GPT-OSS test only. The separate --qwen4
+// diagnostic below compares fresh switch-off/on processes, including a real indexed gate.
 // llama.cpp-iikr (device-routing pivot, owner ruling on task llama.cpp-iikr,
 // 2026-08-23, task comment c-cgta): correctness oracle for stage (i) of fix
 // (B) from the design doc (c-ymuc) -- moving the MoE router forward chain
@@ -122,6 +124,7 @@
 // exactly the tooling needed to correctly classify whatever the fixed
 // readback now shows.
 
+#include "../ggml/src/ggml-sycl/tests/moe-planned-model-fixture.hpp"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-sycl.h"
@@ -133,9 +136,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <random>
+#include <string>
 #include <vector>
 
 // Set BEFORE any SYCL backend init/graph_compute call in this process --
@@ -491,7 +497,392 @@ static void print_structural_hypothesis(int                          trial,
     }
 }
 
-int main() {
+namespace qwen4 {
+using moe_planned_fixture::require;
+constexpr int          experts = 256, slots = 8, hidden = 2048, rows = 16;
+constexpr const char * names[] = { "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight",
+                                   "blk.0.ffn_down_exps.weight" };
+
+// Synthetic Q8_0 gate, not a whole FFN. A spare 127 in the block makes the quantization scale exactly one.
+// Each output identifies the consumed expert, independently of the router readback and of the MMID executor.
+static void signatures(std::vector<uint8_t> & bytes) {
+    std::vector<float> data(size_t(experts) * rows * hidden);
+    for (int e = 0; e < experts; ++e) {
+        for (int r = 0; r < rows; ++r) {
+            float * w = data.data() + (e * rows + r) * hidden;
+            w[1024]   = 1 + ((e >> (r % 8)) & 1);
+            w[1025]   = 127;
+        }
+    }
+    require(ggml_quantize_chunk(GGML_TYPE_Q8_0, data.data(), bytes.data(), 0, experts * rows, hidden, nullptr) ==
+                bytes.size(),
+            "short expert quantization");
+}
+
+// Temporary load backends also print final graph counters. Exclude setup and readbacks, but never
+// discard an unexpected report between the beginning and end of a graph compute.
+static void begin_trace(std::ifstream & trace) {
+    require(std::fflush(stderr) == 0, "trace flush failed");
+    trace.clear();
+    trace.seekg(0, std::ios::end);
+    require(trace.good(), "trace seek failed");
+}
+
+// Read only this compute's stderr, including both the branch diagnostics and the executor's ggml_log records.
+// A CPU decision, missing branch, replay with no witness, or fallback must not be counted as a device test.
+static void check_trace(std::ifstream & trace, int tokens, bool on, int iteration) {
+    require(iteration >= 0 && iteration < (tokens == 1 ? 4 : 3), "invalid routing iteration");
+    require(std::fflush(stderr) == 0, "trace write failed");
+    trace.clear();
+    std::string  line;
+    int          branches    = 0;
+    int          snapshots   = 0;
+    int          device_ids  = 0;
+    int          batched     = 0;
+    int          direct      = 0;
+    bool         recorded    = false;
+    bool         reported    = false;
+    const bool   replay      = tokens == 1 && iteration >= 2;
+    const char * producers[] = { "ffn_moe_logits-0", "ffn_moe_probs-0", "ffn_moe_argsort-0" };
+    const char * ops[]       = { "MUL_MAT", "SOFT_MAX", "ARGSORT" };
+    bool         seen[3]{};
+    bool         device_decision = false;
+    while (std::getline(trace, line)) {
+        auto has = [&](const std::string & s) {
+            return line.find(s) != std::string::npos;
+        };
+        // A fresh decode-only process warms up on A, records on B and replays both A and B.
+        // Replay submits the recorded router as one graph, but still dispatches the indexed gate directly.
+        // Require the full split and per-call counter progression, never infer a replay from missing branches.
+        if (has("[SYCL-SEG-SLOT] recorded split:")) {
+            require(tokens == 1 && iteration == 1 && !recorded && direct == 1 &&
+                        has("recorded split: 1 segment graphs + 1 direct boundaries + 0 direct segments (11/12 nodes "
+                            "in graphs, "),
+                    line);
+            recorded = true;
+        }
+        if (tokens == 1 && has("[GRAPH-DIAG] phase=")) {
+            const char * expected[] = {
+                " seg_record=0/0 fail=0 seg_replay=0 seg_graphs=0 seg_direct=0 seg_moe=0 ",
+                " seg_record=1/1 fail=0 seg_replay=0 seg_graphs=1 seg_direct=0 seg_moe=0 ",
+                " seg_record=1/1 fail=0 seg_replay=1 seg_graphs=1 seg_direct=0 seg_moe=1 ",
+                " seg_record=1/1 fail=0 seg_replay=2 seg_graphs=1 seg_direct=0 seg_moe=2 ",
+            };
+            const char * calls[] = { " calls=1 pp=0 tg=1 ", " calls=2 pp=0 tg=2 ", " calls=3 pp=0 tg=3 ",
+                                     " calls=4 pp=0 tg=4 " };
+            require(!reported && direct == 1 && recorded == (iteration == 1) &&
+                        line.find("[GRAPH-DIAG] phase=TG ") == 0 && line.rfind("[GRAPH-DIAG]") == 0 &&
+                        has(calls[iteration]) && has(expected[iteration]),
+                    line);
+            reported = true;
+        }
+        if (has("[MOE-ROUTING-DEVICE-TRACE]")) {
+            require(!replay, line);
+            for (int i = 0; i < 3; ++i) {
+                if (has(std::string(" dst=") + producers[i] + " ")) {
+                    require(has(std::string(" op=") + ops[i] + " ne1=" + std::to_string(tokens) + " gate_enabled=" +
+                                std::to_string(on) + " ne1_ok=" + std::to_string(tokens > 1) + " hint_match=1 "),
+                            line);
+                    seen[i] = true;
+                }
+            }
+        }
+        if (has("[MOE-ROUTING-DEVICE-TRACE-BRANCH]")) {
+            require(branches < 3 && seen[branches], line);
+            const std::string dst = std::string(" dst=") + producers[branches];
+            if (has(" dispatch_to_cpu=")) {
+                const std::string decision = dst + " op=" + ops[branches] + " dispatch_to_cpu=0";
+                require(!device_decision && line.size() >= decision.size() &&
+                            line.compare(line.size() - decision.size(), decision.size(), decision) == 0,
+                        line);
+                device_decision = true;
+            } else {
+                require(device_decision && line == "[MOE-ROUTING-DEVICE-TRACE-BRANCH]" + dst + " branch=GPU-DIRECT",
+                        line);
+                device_decision = false;
+                ++branches;
+            }
+        }
+        if (has("[Q4R-IDS]") && tokens == 1) {
+            require(branches == (replay ? 0 : 3) && !direct && !device_ids &&
+                        has(" layer=0 owner=SYCL0 tensor=ffn_moe_topk-0 consumer=blk.0.ffn_gate_exps.weight "
+                            "mode=device bytes=32 "),
+                    line);
+            ++device_ids;
+        } else if (has("[Q4R-IDS]")) {
+            require(branches == 3 && batched == 0 &&
+                        has(" layer=0 owner=SYCL0 tensor=ffn_moe_topk-0 consumer=blk.0.ffn_gate_exps.weight "
+                            "mode=refresh bytes=" +
+                            std::to_string(tokens * slots * sizeof(int32_t)) + " "),
+                    line);
+            ++snapshots;
+        }
+        if (has("[MOE-PP-ONEDNN-F16-BATCHED]")) {
+            require(snapshots == 1 &&
+                        has("[MOE-PP-ONEDNN-F16-BATCHED] tensor=blk.0.ffn_gate_exps.weight device=0 layout=soa ") &&
+                        has(" rows=" + std::to_string(tokens * slots) + " "),
+                    line);
+            ++batched;
+        }
+        // A fully resident decode returns immediately after dispatching MMVQ with device IDs. The later
+        // [MOE-PATH] mmvq_soa probe is a different route and cannot witness this direct-table dispatch.
+        if (has("[MOE-ROUTE] decode direct")) {
+            require(
+                device_ids == 1 && branches == (replay ? 0 : 3) &&
+                    line == "[MOE-ROUTE] decode direct tensor=blk.0.ffn_gate_exps.weight device=0 layout=soa rows=8",
+                line);
+            ++direct;
+        }
+        require(!has("[MOE-PATH]") && !has("[PP-MOE] refused") && !has("[MOE-PROMPT-REFUSAL]"), line);
+    }
+    require(trace.eof() && !trace.bad() && branches == (replay ? 0 : 3), "incomplete routing producer trace");
+    require(tokens != 1 || (reported && recorded == (iteration == 1)), "incomplete decode record/replay evidence");
+    require(snapshots == (tokens > 1) && batched == (tokens > 1) && direct == (tokens == 1),
+            tokens == 1 ? "expected direct decode MMVQ without host ID refresh" :
+                          "expected PP ID refresh and batched gate");
+}
+
+// Reference is the stock switch-off SYCL graph, not CPU std::sort (no specified tie order). Also validate
+// ranks independently, including the tied cutoff. Replays and the on arm must preserve even tied slots bitwise.
+static std::vector<float> router_matrix() {
+    // Alternate tied ranks 7/8/9 and a close but distinct 8/9 boundary.
+    // The second half rotates every expert by 128, so the selected sets are disjoint.
+    std::vector<float> matrix(hidden * experts);
+    for (int col = 0; col < 1024; ++col) {
+        for (int rank = 0; rank < 9; ++rank) {
+            const int   e            = (col * 17 + (col / 512) * 128 + rank * 7) % experts;
+            const float score        = rank == 8 ? 2.0f - 1.0f / 1024 : 9 - rank;
+            matrix[e * hidden + col] = col % 2 == 0 && rank >= 6 ? 3.0f : score;
+        }
+    }
+    return matrix;
+}
+
+static void run_shape(moe_planned_fixture::planned_model & model,
+                      const std::vector<float> &           matrix,
+                      int                                  tokens,
+                      bool                                 on,
+                      FILE *                               ref,
+                      std::ifstream &                      trace) {
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> owner(ggml_init({ 2 * 1024 * 1024, nullptr, true }),
+                                                              &ggml_free);
+    auto *                                              ctx = owner.get();
+    require(ctx != nullptr, "graph context");
+    auto * w = model.router;
+    require(w && w->ne[0] == hidden && w->ne[1] == experts && ggml_is_matrix(w), "missing dense router");
+    auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, tokens);
+    ggml_set_name(x, "ffn_inp-0");
+    ggml_set_input(x);
+    auto * logits = ggml_set_name(ggml_mul_mat(ctx, w, x), "ffn_moe_logits-0");
+    auto * probs  = ggml_set_name(ggml_soft_max(ctx, logits), "ffn_moe_probs-0");
+    auto * ids    = ggml_set_name(ggml_argsort_top_k(ctx, probs, slots), "ffn_moe_topk-0");
+    auto * sort   = ggml_set_name(ids->src[0], "ffn_moe_argsort-0");
+    require(sort->op == GGML_OP_ARGSORT && ids->op == GGML_OP_VIEW && ids->nb[1] == experts * sizeof(int32_t),
+            "not the strided argsort view");
+    auto * scores = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, experts, tokens), ids);
+    ggml_set_name(scores, "ffn_moe_weights-0");
+    auto * weights = ggml_reshape_2d(ctx, scores, slots, tokens);
+    auto * norm    = ggml_div(ctx, weights, ggml_clamp(ctx, ggml_sum_rows(ctx, weights), 6.103515625e-5f, INFINITY));
+    auto * gate    = ggml_mul_mat_id(ctx, model.gate, ggml_reshape_3d(ctx, x, hidden, 1, tokens), ids);
+    ggml_set_name(gate, "ffn_moe_gate-0");
+    auto * graph = ggml_new_graph(ctx);
+    for (auto * out : { logits, probs, sort, scores, norm, gate }) {
+        ggml_set_output(out);
+        ggml_build_forward_expand(graph, out);
+    }
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buffer(
+        ggml_backend_alloc_ctx_tensors(ctx, model.backend), &ggml_backend_buffer_free);
+    require(buffer && ids->data && ids->data == sort->data, "graph allocation or ID alias");
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto * op = ggml_graph_node(graph, i);
+        require(ggml_backend_supports_op(model.backend, op), std::string("unsupported ") + ggml_op_name(op->op));
+    }
+    const void *         address = ids->data;
+    std::vector<int32_t> previous;
+    std::vector<uint8_t> first[2];
+    for (int iteration = 0; iteration < (tokens == 1 ? 4 : 3); ++iteration) {
+        const int          pass = iteration % 2;
+        std::vector<float> input(tokens * hidden);
+        for (int t = 0; t < tokens; ++t) {
+            input[t * hidden + pass * 512 + t + (tokens == 1 ? pass : 0)] = 1;
+            input[t * hidden + 1024]                                      = 127;
+        }
+        ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+        begin_trace(trace);
+        std::fprintf(stderr, "[Q4R] tokens=%d pass=%d ids=%p\n", tokens, pass, ids->data);
+        require(ggml_backend_graph_compute(model.backend, graph) == GGML_STATUS_SUCCESS, "graph compute failed");
+        ggml_backend_synchronize(model.backend);
+        require(ids->data == address && sort->data == address, "ID address changed");
+        check_trace(trace, tokens, on, iteration);
+        std::vector<int32_t> order(tokens * experts);
+        std::vector<float>   l(tokens * experts), p(tokens * experts), s(tokens * slots), n(tokens * slots),
+            g(tokens * slots * rows);
+        std::vector<uint8_t> record;
+        auto                 read = [&](ggml_tensor * out, auto & data) {
+            const size_t bytes = data.size() * sizeof(data[0]);
+            require(ggml_is_contiguous(out) && ggml_nbytes(out) == bytes, "wrong output shape");
+            ggml_backend_tensor_get(out, data.data(), 0, bytes);
+            auto * raw = reinterpret_cast<const uint8_t *>(data.data());
+            record.insert(record.end(), raw, raw + bytes);
+        };
+        read(logits, l);
+        read(probs, p);
+        read(sort, order);
+        read(scores, s);
+        read(norm, n);
+        read(gate, g);
+        for (int t = 0; t < tokens; ++t) {
+            const int base = t * experts, col = pass * 512 + t + (tokens == 1 ? pass : 0);
+            bool      used[experts]{};
+            for (int k = 0; k < experts; ++k) {
+                const int e = order[base + k];
+                require(e >= 0 && e < experts && !used[e], "invalid argsort");
+                used[e]       = true;
+                const int idx = base + e;
+                require(l[idx] == matrix[e * hidden + col] && std::isfinite(p[idx]) && p[idx] > 0, "logit/score");
+                if (k) {
+                    const int prev = base + order[base + k - 1];
+                    require(l[prev] >= l[idx] && (l[prev] == l[idx] ? p[prev] == p[idx] : p[prev] > p[idx]),
+                            "wrong rank or collapsed near tie");
+                }
+                if (k >= slots) {
+                    continue;
+                }
+                const int i = t * slots + k;
+                require(s[i] == p[idx] && std::isfinite(n[i]) && n[i] > 0, "gather or normalization");
+                require(previous.empty() || previous[base + k] != e, "stale ID");
+                for (int r = 0; r < rows; ++r) {
+                    require(g[i * rows + r] == 127 * (1 + ((e >> (r % 8)) & 1)), "stale or wrong gate row");
+                }
+            }
+        }
+        previous = order;
+        if (iteration >= 2) {
+            require(record == first[pass], "routing replay drift");
+        } else if (!pass || tokens == 1) {
+            first[pass] = record;
+        }
+        if (on) {
+            std::vector<uint8_t> expected(record.size());
+            require(std::fread(expected.data(), 1, expected.size(), ref) == expected.size(), "short reference");
+            auto diff = std::mismatch(record.begin(), record.end(), expected.begin());
+            require(diff.first == record.end(),
+                    "switch drift at record byte " + std::to_string(diff.first - record.begin()));
+        } else {
+            require(std::fwrite(record.data(), 1, record.size(), ref) == record.size(), "reference write");
+        }
+    }
+}
+
+static int run(const char * phase, const char * arm, const char * path, const char * log) {
+    try {
+        const bool decode = std::strcmp(phase, "decode") == 0;
+        require(decode || std::strcmp(phase, "prompt") == 0, "expected prompt or decode");
+        const bool   on  = std::strcmp(arm, "on") == 0;
+        const char * env = std::getenv("GGML_SYCL_MOE_ROUTING_DEVICE");
+        require((on || std::strcmp(arm, "off") == 0) && env && std::strcmp(env, on ? "1" : "0") == 0,
+                "arm must match GGML_SYCL_MOE_ROUTING_DEVICE=0/1");
+        std::unique_ptr<FILE, decltype(&std::fclose)> ref(std::fopen(path, on ? "rb" : "wbx"), &std::fclose);
+        require(ref != nullptr, "cannot open reference");
+        if (on) {
+            // Check the phase before device initialization. Each record contains logits, probabilities,
+            // full sort indices, gathered and normalized scores, and one indexed gate output per slot.
+            constexpr long token_bytes =
+                2 * experts * sizeof(float) + experts * sizeof(int32_t) + slots * (2 + rows) * sizeof(float);
+            const long expected = (decode ? 4 : 3 * (512 + 230)) * token_bytes;
+            require(std::fseek(ref.get(), 0, SEEK_END) == 0 && std::ftell(ref.get()) == expected &&
+                        std::fseek(ref.get(), 0, SEEK_SET) == 0,
+                    "wrong phase or incomplete reference");
+        }
+        require(std::freopen(log, "wx", stderr) != nullptr, "cannot create trace");
+        std::ifstream trace(log);
+        require(trace.good(), "cannot read trace");
+        for (auto name : { "GGML_SYCL_MOE_ROUTING_DEVICE_TRACE", "GGML_SYCL_MOE_PATH_TRACE", "GGML_SYCL_MOE_ROUTE_LOG",
+                           "GGML_SYCL_MOE_PP_ONEDNN_F16_BATCHED_TRACE" }) {
+#if defined(_WIN32)
+            require(_putenv_s(name, "1") == 0, name);
+#else
+            require(setenv(name, "1", 1) == 0, name);
+#endif
+        }
+#if defined(_WIN32)
+        require(!decode || _putenv_s("GGML_SYCL_GRAPH_DIAG", "1") == 0, "decode graph trace");
+        require(_putenv_s("GGML_SYCL_MOE_IDS_COPY_TRACE", "5") == 0, "ID trace");
+#else
+        require(!decode || setenv("GGML_SYCL_GRAPH_DIAG", "1", 1) == 0, "decode graph trace");
+        require(setenv("GGML_SYCL_MOE_IDS_COPY_TRACE", "5", 1) == 0, "ID trace");
+#endif
+        ggml_backend_load_all();
+        require(ggml_backend_sycl_get_device_count() == 1 && ggml_backend_sycl_weights_evictable() &&
+                    !ggml_backend_sycl_cpu_offload_available(),
+                "need one GPU, evictable weights, CPU offload off");
+        std::mt19937                       rng(42);
+        moe_planned_fixture::planned_shape shape{ GGML_TYPE_Q8_0, experts, slots, hidden, rows, names, 3, 512, 512 };
+        shape.router_name = "blk.0.ffn_gate_inp.weight";
+        if (decode) {
+            shape.n_ubatch    = 1;
+            shape.decode_only = true;
+        }
+        const auto                         matrix = router_matrix();
+        const char *                       split  = decode ? "q4r-decode-only.gguf" : "q4r-dense-router.gguf";
+        moe_planned_fixture::planned_model model(shape, split, rng, signatures, matrix);
+        if (decode) {
+            run_shape(model, matrix, 1, on, ref.get(), trace);
+        } else {
+            for (int tokens : { 512, 230 }) {
+                run_shape(model, matrix, tokens, on, ref.get(), trace);
+            }
+        }
+        if (on) {
+            require(std::fgetc(ref.get()) == EOF && !std::ferror(ref.get()), "trailing reference or read error");
+        }
+        require(model.cleanup(), "execution drain or model unload failed");
+        require(std::fflush(stderr) == 0, "teardown trace flush");
+        trace.clear();
+        // The model slot and the arena report separately. Slot release alone can succeed even
+        // when a scratch or weight lease prevents the last model from returning its arena.
+        bool reclaimed = false;
+        bool emptied   = false;
+        for (std::string line; std::getline(trace, line);) {
+            require(line.find("weight_snapshot(copy)=") == std::string::npos &&
+                        line.find("reclaim_weight_entries(model-teardown) preserved") == std::string::npos &&
+                        line.find("[SYCL] the release of the last model") == std::string::npos,
+                    line);
+            if (line.find("[SYCL] model slot 0 released:") != std::string::npos) {
+                require(line == "[SYCL] model slot 0 released: 4 registry rows, 769 cache entries reclaimed", line);
+                reclaimed = true;
+            }
+            if (line.find("[VRAM-ARENA] last release on device") != std::string::npos) {
+                require(reclaimed && line ==
+                                         "[VRAM-ARENA] last release on device 0 (model-release): no model is live; "
+                                         "the arena and the scratch sized for the last model are released, and the "
+                                         "next load reserves the early arena again",
+                        line);
+                emptied = true;
+            }
+        }
+        require(trace.eof() && !trace.bad() && reclaimed && emptied, "incomplete model reclamation");
+        require(std::fclose(ref.release()) == 0, "reference close");
+        std::printf("Q4R %s %s: %s; %s (not model placement)\n", phase, arm,
+                    decode ? "TG router warmup/record/replay + direct MMVQ" :
+                             "GPU-DIRECT x3, PP host ID refresh + batched gate",
+                    on ? "exact match" : "reference written");
+        return 0;
+    } catch (const std::exception & e) {
+        std::printf("Q4R FAIL: %s; see %s\n", e.what(), log);
+        return 1;
+    }
+}
+}  // namespace qwen4
+
+int main(int argc, char ** argv) {
+    if (argc == 6 && std::strcmp(argv[1], "--qwen4") == 0) {
+        return qwen4::run(argv[2], argv[3], argv[4], argv[5]);
+    }
+    if (argc != 1) {
+        std::fprintf(stderr, "usage: %s [--qwen4 prompt|decode off|on REF.bin TRACE]\n", argv[0]);
+        return 1;
+    }
     // GPT-OSS 20B's confirmed MoE shape: 32 experts, top-4 selected per
     // token (see the file header comment for the citation). hidden_dim and
     // n_tokens are less load-bearing for routing correctness specifically

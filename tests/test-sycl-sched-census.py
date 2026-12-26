@@ -402,12 +402,33 @@ def check_transfers(tmp: Path) -> None:
           'async input without transfer')
     check(run([line.replace('begin_ns=120030', 'begin_ns=0') for line in log]).returncode == 2,
           'damaged wait treated as a host input marker')
+    # The event-chained route copies a layer's IDs once, on gate, and up and down reuse that copy: a reuse is
+    # matched by a chain copy as well as by a refresh.
+    shared = [line.replace('mode=refresh', 'mode=chain') for line in log[:-2]]
+    shared += [f'[Q4R-READY] id={3*layer+1} ns=295000' for layer in range(40)] + log[-2:]
+    check(run(shared).returncode == 0, f'reuse of a chained ID copy rejected: {run(shared).stderr}')
+    unmatched = [line.replace('tensor=ids-1 ', 'tensor=ids-x ', 1)
+                 if ' id=5 ' in line else line for line in shared]
+    check(run(unmatched).returncode == 2, 'reuse matched a copy of other IDs')
     decode = [re.sub(r'(ns=| id=)(\d+)', lambda m: m[1] + str(int(m[2]) + (120 if m[1] == ' id=' else 200000)),
                      line.replace('generation=7', 'generation=8').replace('bytes=64', 'bytes=32'))
               for line in log[:-2]]
     manifest.write_text(json.dumps(dict(json.loads(original), targets=[5, 6], greedy=[5, 6], elapsed_us=[200, 400])))
     totals = [line.replace('calls=40', 'calls=80').replace('2528', '3808') for line in log[-2:]]
     check(run(log[:-2] + decode + totals).returncode == 0, 'valid decode coverage rejected')
+    # Direct MMVQ consumes device IDs, not a host snapshot. Require a witness for every role.
+    direct = [re.sub('mode=(refresh|reuse)', 'mode=device', line) if ' layer=0 ' in line else line
+              for line in decode]
+    check(run(log[:-2] + direct + totals).returncode == 2, 'accepted DMA under device-only consume')
+    direct = [line for line in direct if ' ns=320020 ' not in line]
+    fewer = [line.replace('calls=80', 'calls=79').replace('3808', '3776') for line in totals]
+    mixed = run(log[:-2] + direct + fewer)
+    check(mixed.returncode == 0 and json.loads(mixed.stdout)['id_copy_bytes'] == 3776,
+          'resident direct IDs miscounted as transfers')
+    check(run(log[:-2] + [line for line in direct if ' id=121 ' not in line] + fewer).returncode == 2,
+          'missing direct consumer accepted')
+    check(run(log[:-2] + [line.replace('mode=device', 'mode=reuse') if ' id=122 ' in line else line
+                          for line in direct] + fewer).returncode == 2, 'device consumption seeded a host snapshot')
     check(run(log[:-2] + [line for line in decode if 'Q4R-WAIT' not in line] + totals).returncode == 2,
           'prompt masked missing decode waits')
     manifest.write_text(original)

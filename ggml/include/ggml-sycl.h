@@ -108,6 +108,31 @@ GGML_BACKEND_API void ggml_backend_sycl_record_draft_measure(const struct ggml_s
 // KV buffer type for a backend device (falls back to default buffer type if not SYCL)
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_buffer_type_from_dev(ggml_backend_dev_t device);
 
+// The buffer type over the device room of the decode KV that `dev` holds (GGML_SYCL_KV_DECODE_ROOM), with the cells
+// each layer's slot takes in *n_cells.  Null and 0 when no room is held. One buffer takes one layer's whole slot and
+// holds that layer's K, V and indexer rows; a request no free slot fits is refused, never served from elsewhere.
+GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_sycl_kv_room_buffer_type_from_dev(ggml_backend_dev_t dev,
+                                                                                           uint32_t *         n_cells);
+
+// Copies size bytes at offset of src to the same offset of dst.  One tensor is in a buffer of the room type above, the
+// other in a host buffer.  Queued on the queue the room device's graphs run on, after the work queued before it, with no
+// host wait; both buffers have to outlive it.  False: nothing was queued, among other causes when the device has latched
+// a failure since the room's slot was lent.
+// Proc name: "ggml_backend_sycl_kv_room_copy".
+GGML_BACKEND_API bool ggml_backend_sycl_kv_room_copy(const ggml_tensor * src,
+                                                     ggml_tensor *       dst,
+                                                     size_t              offset,
+                                                     size_t              size);
+
+// Waits for the copies and graphs queued on the queue of the room buffer's device.  False: some of them may not have
+// run, so neither side of a copy can be trusted to hold the other's bytes.
+// Proc name: "ggml_backend_sycl_kv_room_wait".
+GGML_BACKEND_API bool ggml_backend_sycl_kv_room_wait(ggml_backend_buffer_t buffer);
+
+// The command graphs the calling thread has submitted so far, replays included.
+// Proc name: "ggml_backend_sycl_graph_exec_submits".
+GGML_BACKEND_API uint64_t ggml_backend_sycl_graph_exec_submits(void);
+
 // Whether layer `il`'s KV currently lives on-device per the active placement
 // plan. Returns true (today's tiered-device behavior) when no plan is active.
 GGML_BACKEND_API bool ggml_backend_sycl_kv_layer_on_device_from_dev(ggml_backend_dev_t dev, int32_t il);
@@ -322,10 +347,15 @@ struct ggml_sycl_tensor_info {
     // the byte has always implied. Kept in the 4 bytes of padding after `type` so the array stride libllama and
     // libggml-sycl both index by does not move; rebuild both together all the same.
     bool           get_rows_only;
+    // llama.cpp-1bx9: activation rows one token feeds this weight's MUL_MAT. A draft-state projection gets one row
+    // per stream (the loader knows: n_embd_nextn / n_embd), and the planner's per-token activation figures count
+    // them. 0 (a producer that never writes it) and 1 mean one row. It takes the padding byte left after
+    // get_rows_only, so the stride stays.
+    uint8_t        rows_per_token;
     // llama.cpp-5ozz: how many weights of this type and shape the whole model holds. The planner sizes its zones
     // from per-layer families, counted by shape, and the late inventory carries the GPU's tensors alone: blocks on
     // the CPU would otherwise shrink a family under the threshold and turn its weights into standing RUNTIME
-    // copies. 0 (a producer that never writes it) leaves the planner counting the inventory. It takes the other two
+    // copies. 0 (a producer that never writes it) leaves the planner counting the inventory. It takes the last two
     // bytes of the same padding, so the stride stays.
     uint16_t       model_shape_count;
     int64_t        ne[GGML_MAX_DIMS];
@@ -373,6 +403,11 @@ enum ggml_sycl_host_weight_layout {
     GGML_SYCL_HOST_WEIGHT_LAYOUT_CPU   = 1,  // a CPU-owned buffer, repacked where ggml-cpu repacks (the default)
     GGML_SYCL_HOST_WEIGHT_LAYOUT_PLAIN = 2,  // a CPU-owned buffer in the file layout
 };
+
+// ggml_sycl_tensor_inventory::kv_decode_room_hints
+#define GGML_SYCL_KV_HINT_SPLIT_STREAMS 1  // more than one KV stream
+#define GGML_SYCL_KV_HINT_NO_FLASH_ATTN 2  // flash attention off
+#define GGML_SYCL_KV_HINT_NOT_F16       4  // K or V is not F16
 
 struct ggml_sycl_tensor_inventory {
     struct ggml_sycl_tensor_info * tensors;
@@ -552,6 +587,15 @@ struct ggml_sycl_tensor_inventory {
     // together.
     const int32_t *                          kv_layer_phys;
     uint32_t                                 kv_layer_phys_count;
+    // The model's architecture builds a decode KV room (llama_kv_room_arch), so the backend may reserve device memory
+    // for one unless GGML_SYCL_KV_DECODE_ROOM=0. It sits in the padding after kv_layer_phys_count, so it added no bytes
+    // and nothing at run time tells an older libllama apart: libllama and libggml-sycl must be rebuilt together. false
+    // asks for no room.
+    bool                                     kv_decode_room_arch;
+    // GGML_SYCL_KV_HINT_* bits of the context the model opens with (llama_model_params::kv_hint, and flash attention off
+    // from flash_attn_type_hint): each names why that context builds no KV room, so the planner holds none. In the
+    // padding too, under the same rebuild rule. A clear bit is "not known".
+    uint8_t                                  kv_decode_room_hints;
 };
 
 #if defined(__cplusplus) && UINTPTR_MAX == UINT64_MAX
@@ -565,6 +609,9 @@ static_assert(offsetof(ggml_sycl_tensor_inventory, lazy_table_count) == 200, "la
 static_assert(offsetof(ggml_sycl_tensor_inventory, n_ubatch_measure) == 204, "n_ubatch_measure moved");
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys) == 208, "kv_layer_phys moved");
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys_count) == 216, "kv_layer_phys_count moved");
+static_assert(offsetof(ggml_sycl_tensor_inventory, kv_decode_room_arch) == 220, "kv_decode_room_arch left the padding");
+static_assert(offsetof(ggml_sycl_tensor_inventory, kv_decode_room_hints) == 221,
+              "kv_decode_room_hints left the padding");
 static_assert(sizeof(ggml_sycl_lazy_table_info) == 88, "ggml_sycl_lazy_table_info layout changed");
 static_assert(offsetof(ggml_sycl_lazy_table_info, name) == 0, "lazy table name moved");
 static_assert(offsetof(ggml_sycl_lazy_table_info, type) == 8, "lazy table type moved");
@@ -802,6 +849,12 @@ GGML_BACKEND_API void ggml_backend_sycl_planned_hold_epoch_refresh(ggml_backend_
 // not compute buffers, however late they are made. Scopes nest; a close with none open is ignored. Changes only a
 // thread-local depth.
 GGML_BACKEND_API void ggml_backend_sycl_compute_alloc_scope(bool enter);
+
+// llama.cpp-9gah: brackets the allocation of the device next-n rows (h_nextn_dev, the target context of a load that
+// announces an MTP head). A load reserves RUNTIME room for them (ggml_backend_sycl_load_reserve_compute_term's
+// nextn_bytes) and the backend keeps it from other requests; the buffer allocated inside this scope takes that room.
+// Scopes nest; a close with none open is ignored. Changes only a thread-local depth.
+GGML_BACKEND_API void ggml_backend_sycl_planned_nextn_alloc_scope(bool enter);
 
 // llama.cpp-nphx: whether the SYCL auto micro-batch selection trial
 // (llama_context::sycl_select_auto_ubatch(), llama.cpp-xojq Task 4b) is
@@ -2023,7 +2076,10 @@ GGML_BACKEND_API bool ggml_backend_sycl_load_record_compute_term(struct ggml_syc
 // The load's compute reservation (llama.cpp-p6i0): the probe measure's compute term for device, handed to the
 // planner before the weight pack.  chunk_bytes[0..n_chunks) are the measure's per-chunk peaks (one allocation each);
 // the backend sizes a planned RUNTIME term from them at its allocator's grain, with no headroom, so the weight pack
-// leaves room for the scheduler's compute buffer.  It never touches the ledger the record writes.  False, reserving
+// leaves room for the scheduler's compute buffer.  n_contexts is how many contexts those peaks cover on the device
+// (one, or two with the draft of an MTP head): each draws its own dense scratch from RUNTIME, so the plan holds that
+// many shares of it.  nextn_bytes is the h_nextn device buffer of an MTP head on that device (0 for none), planned as
+// its own term and held until the buffer is allocated.  It never touches the ledger the record writes.  False, reserving
 // nothing, when txn is not the open load transaction, when n_ctx is 0, when device is out of range or has no VRAM
 // arena, when chunk_bytes is null with n_chunks > 0 or the sum overflows, or while the backend admits no mutation;
 // the load then goes on with its compute buffer unplanned.
@@ -2032,7 +2088,9 @@ GGML_BACKEND_API bool ggml_backend_sycl_load_reserve_compute_term(struct ggml_sy
                                                                   int32_t                   device,
                                                                   const uint64_t *          chunk_bytes,
                                                                   uint32_t                  n_chunks,
-                                                                  uint32_t                  n_ctx);
+                                                                  uint32_t                  n_ctx,
+                                                                  uint32_t                  n_contexts,
+                                                                  uint64_t                  nextn_bytes);
 
 // The reservation's units (llama.cpp-p6i0): the bytes ggml_backend_sycl_load_reserve_compute_term would size from
 // chunk_bytes[0..n_chunks), written to *out, with no state read or written.  The loader's admitted check sizes the
@@ -2624,6 +2682,16 @@ GGML_BACKEND_API size_t                     ggml_backend_sycl_plan_caps_freeze_c
 GGML_BACKEND_API size_t ggml_backend_sycl_test_park_tenant_staging(ggml_backend_t backend, size_t nbytes);
 GGML_BACKEND_API size_t ggml_backend_sycl_test_tenant_staging_count(ggml_backend_t backend);
 GGML_BACKEND_API bool   ggml_backend_sycl_test_graph_exit(ggml_backend_t backend, bool recorded, bool replayed);
+// The decode KV room on a real device without a model: open holds a room of one slot of `slot_bytes` on the backend's
+// device and close drops it.  delayed_write queues on the graphs' queue a host task that sleeps `delay_ms` (and then
+// throws, with `fail`) and after it a write of `size` bytes at `data` into the room tensor `dst`.
+GGML_BACKEND_API bool   ggml_backend_sycl_test_kv_room_open(ggml_backend_t backend, size_t slot_bytes);
+GGML_BACKEND_API void   ggml_backend_sycl_test_kv_room_close(ggml_backend_t backend);
+GGML_BACKEND_API bool   ggml_backend_sycl_test_kv_room_delayed_write(ggml_tensor * dst,
+                                                                     const void *  data,
+                                                                     size_t        size,
+                                                                     int           delay_ms,
+                                                                     bool          fail);
 GGML_BACKEND_API uint32_t                   ggml_backend_sycl_plan_caps_freeze_count(ggml_backend_sycl_plan_caps_t caps,
                                                                                      ggml_backend_buffer_type_t    buft);
 GGML_BACKEND_API int                        ggml_backend_sycl_plan_caps_live(void);

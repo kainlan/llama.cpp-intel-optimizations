@@ -22,6 +22,8 @@
 //
 
 #include "compute-alloc-scope.hpp"
+#include "f16-dot4.hpp"
+#include "moe-host-scatter.hpp"
 #include "tlsf-allocator.hpp"
 #include "unified-types.hpp"
 #include "zone-raw-gate.hpp"
@@ -93,6 +95,37 @@ desc(const std::string & name, size_t size, int type, int64_t ne0, int64_t ne1, 
     d.reorder_size = static_cast<size_t>(ne0) * static_cast<size_t>(ne1) * static_cast<size_t>(ne2) *
                      static_cast<size_t>(ne3) * F16_BYTES;
     return d;
+}
+
+// The dense scratch of one model with one context, from the figures its buffers are planned from.
+static bool dense_scratch_total(size_t   mmq_bytes_per_token,
+                                size_t   f16_weight_bytes,
+                                size_t   f16_src1_bytes_per_token,
+                                uint32_t n_ubatch,
+                                size_t * out,
+                                size_t   f16_src1_head_bytes_per_token = 0) {
+    ggml_sycl::zone_dense_model_inputs model;
+    model.mmq_src1_bytes_per_token      = mmq_bytes_per_token;
+    model.f16.weight_bytes              = f16_weight_bytes;
+    model.f16.src1_bytes_per_token      = f16_src1_bytes_per_token;
+    model.f16.src1_head_bytes_per_token = f16_src1_head_bytes_per_token;
+    return ggml_sycl::zone_dense_scratch_bytes_at(&model, 1, {}, n_ubatch, out);
+}
+
+// The largest rung of `count` models with one context each and the same Q8_1 row.
+static uint32_t dense_scratch_largest_ubatch(size_t                                      mmq_bytes_per_token,
+                                             const ggml_sycl::zone_dequant_f16_inputs *  f16,
+                                             size_t                                      count,
+                                             const ggml_sycl::zone_onednn_pp_admission & admission,
+                                             size_t                                      other_runtime_bytes,
+                                             size_t                                      capacity_bytes,
+                                             uint32_t                                    search_max) {
+    std::vector<ggml_sycl::zone_dense_model_inputs> models;
+    for (size_t i = 0; i < count; ++i) {
+        models.push_back({ mmq_bytes_per_token, f16[i], 1 });
+    }
+    return ggml_sycl::zone_dense_scratch_largest_ubatch(models.data(), models.size(), admission, other_runtime_bytes,
+                                                        capacity_bytes, search_max);
 }
 
 // An entry the inventory could not give a shape to. ne stays {0,0,0,0}, which
@@ -1761,26 +1794,21 @@ int main() {
         // is 1568: 16128 x 1568 + 112 MiB + 28672 x 1568 = 179.0 MiB, and 1600 rows take 180.4 MiB.
         {
             const ggml_sycl::zone_dequant_f16_inputs in = inputs_of(mm);
-            CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, &in, 1, ma, 0, 180 * mib,
-                                                               4096) == 1568,
+            CHECK(dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, &in, 1, ma, 0, 180 * mib, 4096) == 1568,
                   "a 180 MiB zone holds 1568 rows once a rung counts the f16 copies the scratch refuses");
-            CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, &in, 1,
-                                                               ggml_sycl::zone_onednn_pp_admission{}, 0, 180 * mib,
-                                                               4096) == 4096,
+            CHECK(dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, &in, 1,
+                                               ggml_sycl::zone_onednn_pp_admission{}, 0, 180 * mib, 4096) == 4096,
                   "with no arena the scratch is not zone-bound and supplies every op: only the Q8_1 buffer counts");
-            CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, &in, 1, ma, 0, 100 * mib,
-                                                               4096) == 512,
+            CHECK(dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, &in, 1, ma, 0, 100 * mib, 4096) == 512,
                   "a zone too small for the 112 MiB copy keeps the rungs the scratch supplies");
-            const uint32_t ub = ggml_sycl::zone_dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, &in, 1, ma, 0,
-                                                                             180 * mib, 4096);
+            const uint32_t ub =
+                dense_scratch_largest_ubatch(mm.mmq_src1_bytes_per_token, &in, 1, ma, 0, 180 * mib, 4096);
             size_t         w = 0, r = 0, fits = 0, over = 0;
             ggml_sycl::zone_dequant_f16_planned_at(in, ma, ub, &w, &r);
-            CHECK(ggml_sycl::zone_dense_scratch_total_bytes(mm.mmq_src1_bytes_per_token, w, r, ub, &fits) &&
-                      fits <= 180 * mib,
+            CHECK(dense_scratch_total(mm.mmq_src1_bytes_per_token, w, r, ub, &fits) && fits <= 180 * mib,
                   "the rung the search names fits with the copies it draws");
             ggml_sycl::zone_dequant_f16_planned_at(in, ma, ub + 32, &w, &r);
-            CHECK(ggml_sycl::zone_dense_scratch_total_bytes(mm.mmq_src1_bytes_per_token, w, r, ub + 32, &over) &&
-                      over > 180 * mib,
+            CHECK(dense_scratch_total(mm.mmq_src1_bytes_per_token, w, r, ub + 32, &over) && over > 180 * mib,
                   "and the next row group does not");
         }
         for (const size_t bound_floor : { 1024 * mib, mistral_zone - 128 * mib + 1 }) {
@@ -2329,9 +2357,9 @@ int main() {
         }
         // The fit's search plans each rung the same way. In a 100 MiB zone the merged plan is empty up to 1024 rows
         // and holds B's 120 MiB copy past them; the folded pair would hold it from 640 rows.
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(0, models, 2, adm, 0, 100 * mib, 2048) == 1024,
+        CHECK(dense_scratch_largest_ubatch(0, models, 2, adm, 0, 100 * mib, 2048) == 1024,
               "the largest rung of the two models is 1024, where B's heavy op is still supplied");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(0, &added, 1, adm, 0, 100 * mib, 2048) == 608,
+        CHECK(dense_scratch_largest_ubatch(0, &added, 1, adm, 0, 100 * mib, 2048) == 608,
               "the case discriminates: the folded pair would refuse every rung from 640 rows");
         {
             // No models plan nothing; one model's merged plan is its own; the always-counted figures merge too.
@@ -2513,20 +2541,19 @@ int main() {
     {
         // The plan is a function of n_ubatch: the same figure the three buffers' own helpers give, summed.
         size_t q8 = 0, src0 = 0, src1 = 0, total = 0;
-        CHECK(ggml_sycl::zone_dense_scratch_total_bytes(19584, 0, 0, 512, &total) && total == 10027264,
+        CHECK(dense_scratch_total(19584, 0, 0, 512, &total) && total == 10027264,
               "the incident's load-time plan: 512 rows of K=17408");
-        CHECK(ggml_sycl::zone_dense_scratch_total_bytes(19584, 0, 0, 2048, &total) && total == 40108288,
+        CHECK(dense_scratch_total(19584, 0, 0, 2048, &total) && total == 40108288,
               "the runtime rung the incident chose plans 4x the load-time figure");
         CHECK(ggml_sycl::zone_mmq_src1_scratch_bytes(19584, 2048, &q8) &&
                   ggml_sycl::zone_dequant_f16_plan_bytes(104857600, 20480, 2048, &src0, &src1) &&
-                  ggml_sycl::zone_dense_scratch_total_bytes(19584, 104857600, 20480, 2048, &total) &&
-                  total == q8 + src0 + src1,
+                  dense_scratch_total(19584, 104857600, 20480, 2048, &total) && total == q8 + src0 + src1,
               "the total is exactly the three buffers' own plan figures");
-        CHECK(ggml_sycl::zone_dense_scratch_total_bytes(0, 0, 0, 2048, &total) && total == 0,
+        CHECK(dense_scratch_total(0, 0, 0, 2048, &total) && total == 0,
               "a model with no dense candidate plans nothing at any n_ubatch");
-        CHECK(!ggml_sycl::zone_dense_scratch_total_bytes(SIZE_MAX / 2, 0, 0, 2048, &total),
+        CHECK(!dense_scratch_total(SIZE_MAX / 2, 0, 0, 2048, &total),
               "an overflowing total is refused, not wrapped into a small size");
-        CHECK(!ggml_sycl::zone_dense_scratch_total_bytes(19584, 0, 0, 512, nullptr), "a null out is refused");
+        CHECK(!dense_scratch_total(19584, 0, 0, 512, nullptr), "a null out is refused");
 
         // The runtime-context transaction refuses a rung the zone cannot hold, and names the largest that fits. These
         // f16 figures count at every micro-batch (no pairs; Cases 14o and 14q cover those).
@@ -2540,30 +2567,28 @@ int main() {
         const ggml_sycl::zone_dequant_f16_inputs  no_f16  = f16_always(0, 0);
         const ggml_sycl::zone_dequant_f16_inputs  big_f16 = f16_always(104857600, 20480);
         const ggml_sycl::zone_onednn_pp_admission no_arena;
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 512 * MiB, 4096) == 4096,
+        CHECK(dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 512 * MiB, 4096) == 4096,
               "a 512 MiB RUNTIME zone holds every rung the ladder can try");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 36 * MiB, 4096) == 1920,
+        CHECK(dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 36 * MiB, 4096) == 1920,
               "a 36 MiB zone holds 1920 rows of K=17408, a multiple of 32");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 36 * MiB, 1000) == 992,
+        CHECK(dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 36 * MiB, 1000) == 992,
               "the search bound is honoured and rounded down to a multiple of 32");
-        CHECK(
-            ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 20 * MiB, 36 * MiB, 4096) == 832,
-            "other planned RUNTIME consumers come off the capacity first");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &big_f16, 1, no_arena, 0, 100 * MiB, 4096) == 0,
+        CHECK(dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 20 * MiB, 36 * MiB, 4096) == 832,
+              "other planned RUNTIME consumers come off the capacity first");
+        CHECK(dense_scratch_largest_ubatch(19584, &big_f16, 1, no_arena, 0, 100 * MiB, 4096) == 0,
               "a weight copy larger than the zone fits no n_ubatch at all");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 40 * MiB, 36 * MiB, 4096) == 0,
+        CHECK(dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 40 * MiB, 36 * MiB, 4096) == 0,
               "other consumers larger than the zone leave nothing");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 512 * MiB, 31) == 0,
+        CHECK(dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 512 * MiB, 31) == 0,
               "a search bound under one row group finds nothing");
-        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(0, &no_f16, 1, no_arena, 0, 512 * MiB, 4096) == 4096,
+        CHECK(dense_scratch_largest_ubatch(0, &no_f16, 1, no_arena, 0, 512 * MiB, 4096) == 4096,
               "with nothing planned every searched rung fits");
         {
             // The answer is a fixed point of the total: it fits, and the next row group does not.
-            const uint32_t ub =
-                ggml_sycl::zone_dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 36 * MiB, 4096);
+            const uint32_t ub   = dense_scratch_largest_ubatch(19584, &no_f16, 1, no_arena, 0, 36 * MiB, 4096);
             size_t         fits = 0, over = 0;
-            CHECK(ggml_sycl::zone_dense_scratch_total_bytes(19584, 0, 0, ub, &fits) && fits <= 36 * MiB &&
-                      ggml_sycl::zone_dense_scratch_total_bytes(19584, 0, 0, ub + 32, &over) && over > 36 * MiB,
+            CHECK(dense_scratch_total(19584, 0, 0, ub, &fits) && fits <= 36 * MiB &&
+                      dense_scratch_total(19584, 0, 0, ub + 32, &over) && over > 36 * MiB,
                   "the largest rung fits and the next row group does not");
         }
 
@@ -2861,7 +2886,7 @@ int main() {
     {
         constexpr size_t MiB  = 1024 * 1024;
         size_t           plan = 0;
-        CHECK(ggml_sycl::zone_dense_scratch_total_bytes(22464, 6656ull * 202048 * 2, 39936, 64, &plan),
+        CHECK(dense_scratch_total(22464, 6656ull * 202048 * 2, 39936, 64, &plan),
               "Q8_1 activations together with the all-logits f16 head and widest f16 input");
         ggml_sycl::zone_hold_fit_inputs in;
         in.plan_of = [](void * p, uint32_t) {
@@ -2907,7 +2932,7 @@ int main() {
         models[1].src1_bytes_per_token = 39936 + 4096;
         size_t w = 0, row = 0, merged = 0;
         ggml_sycl::zone_dequant_f16_planned_at_merged(models, 2, {}, 64, &w, &row);
-        CHECK(ggml_sycl::zone_dense_scratch_total_bytes(22464, w, row, 64, &merged) && merged == plan + 64 * 4096,
+        CHECK(dense_scratch_total(22464, w, row, 64, &merged) && merged == plan + 64 * 4096,
               "the second owner's wider row is counted once");
         CHECK(ggml_sycl::zone_dense_hold_room(merged, ggml_sycl::zone_hold_free_before(in.free_before, MiB)) ==
                   reserve + 64 * 4096 + MiB,
@@ -4106,7 +4131,7 @@ int main() {
         zone_runtime_terms probe   = planning;
         size_t * const     terms[] = { &probe.base,     &probe.moe_host_scatter, &probe.moe_mmid_device_pool,
                                        &probe.mmq_src1, &probe.dequant_f16,      &probe.compute,
-                                       &probe.state };
+                                       &probe.state,    &probe.qwen4_gdn };
         for (size_t * term : terms) {
             const size_t kept = *term;
             size_t       sum  = 0;
@@ -4117,6 +4142,156 @@ int main() {
             *term = kept;
         }
         CHECK(!zone_runtime_requirement(probe, nullptr), "a requirement with nowhere to write it was answered");
+    }
+
+    // ---- Case 37b: the scratch each context claims is planned for every context of every model ----------------------
+    // Two models can be live on one device, and a model whose MTP head runs a draft context has two contexts. Each
+    // context claims its own model's Q8_1 src1, f16 dequant, host scatter and Qwen4 recurrent-layer scratch.
+    {
+        using ggml_sycl::zone_dense_halves;
+        using ggml_sycl::zone_model_scratch;
+        using ggml_sycl::zone_model_scratch_drawn;
+        using ggml_sycl::zone_model_scratch_totals;
+        using ggml_sycl::zone_requirement_dense_halves;
+        using ggml_sycl::zone_scratch_set;
+        using ggml_sycl::zone_scratch_totals;
+
+        // Qwen4 Q8_0 at 512 rows, and the Glimmer Q8_0 target beside it. The second has the larger dense buffers and
+        // none of the other two scratches, so a figure taken from the wrong model is a different one.
+        const zone_scratch_set   qwen4{ 4718848, 33554432, 8388608, 65792, 74752 };
+        const zone_scratch_set   glimmer{ 11501568, 265814016, 20447232, 0, 0 };
+        const size_t             qwen4_dense   = 4718848 + 33554432 + 8388608;
+        const size_t             glimmer_dense = 11501568 + 265814016 + 20447232;
+        // Each as a model with the contexts its load counted, an MTP target's being itself and its draft context.
+        const zone_model_scratch qwen4_one{ qwen4, 1 };
+        const zone_model_scratch qwen4_mtp{ qwen4, 2 };
+        const zone_model_scratch qwen4_three{ qwen4, 3 };
+        const zone_model_scratch qwen4_unsaid{ qwen4, 0 };
+        const zone_model_scratch glimmer_one{ glimmer, 1 };
+        const zone_model_scratch glimmer_two{ glimmer, 2 };
+
+        struct layout {
+            const char *                    what;
+            std::vector<zone_model_scratch> models;
+            size_t                          dense;
+            size_t                          host_scatter;
+            size_t                          qwen4_gdn;
+        };
+
+        const std::vector<layout> layouts = {
+            { "one model with one context",              { qwen4_one },    qwen4_dense,     65792,     74752     },
+            { "one model with two contexts",             { qwen4_mtp },    2 * qwen4_dense, 2 * 65792, 2 * 74752 },
+            { "two models with one context each",
+             { qwen4_one, glimmer_one },
+             qwen4_dense + glimmer_dense,
+             65792,                                                                                    74752     },
+            { "two models, the first with two contexts",
+             { qwen4_mtp, glimmer_one },
+             2 * qwen4_dense + glimmer_dense,
+             2 * 65792,
+             2 * 74752                                                                                           },
+            { "two models, the other with two contexts",
+             { qwen4_one, glimmer_two },
+             qwen4_dense + 2 * glimmer_dense,
+             65792,                                                                                    74752     },
+            { "a load that has not said how many",       { qwen4_unsaid }, qwen4_dense,     65792,     74752     },
+            { "no model",                                {},               0,               0,         0         },
+        };
+
+        for (const auto & l : layouts) {
+            const zone_scratch_totals t = zone_model_scratch_totals(l.models.data(), l.models.size());
+            CHECK(t.dense == l.dense, l.what);
+            CHECK(t.host_scatter == l.host_scatter, l.what);
+            CHECK(t.qwen4_gdn == l.qwen4_gdn, l.what);
+        }
+
+        // The requirement's dense halves: every context of the model that asks most, never less than the device's set.
+        // With one model the halves are the whole sum, and the zone sizing has nothing to add.
+        const auto halves_of = [](const std::vector<zone_model_scratch> & models, const zone_dense_halves & set) {
+            return zone_requirement_dense_halves(models.data(), models.size(), set);
+        };
+        const zone_dense_halves qwen4_set{ 4718848, 33554432 + 8388608 };
+        const zone_dense_halves both_set{ 11501568, 265814016 + 20447232 };
+        zone_dense_halves       h = halves_of({ qwen4_one }, qwen4_set);
+        CHECK(h.mmq_src1 == qwen4_set.mmq_src1 && h.dequant_f16 == qwen4_set.dequant_f16, "one context, one set");
+        h = halves_of({ qwen4_mtp }, qwen4_set);
+        CHECK(h.mmq_src1 + h.dequant_f16 == 2 * qwen4_dense, "one model's two contexts are in the requirement whole");
+        h = halves_of({ qwen4_one, glimmer_one }, both_set);
+        CHECK(h.mmq_src1 == both_set.mmq_src1 && h.dequant_f16 == both_set.dequant_f16,
+              "two models with one context each keep the device's set");
+        h = halves_of({ qwen4_three, glimmer_one }, both_set);
+        CHECK(h.mmq_src1 == size_t{ 3 } * 4718848 && h.dequant_f16 == both_set.dequant_f16,
+              "each half counts the model that asks most of it");
+
+        // The zone sizing then grows the zone to the sum where the compute term does not cover the difference.
+        size_t       unspillable = 0;
+        const size_t compute     = 100;
+        const size_t other       = 1000;
+        const auto   needs       = [&](const std::vector<zone_model_scratch> & models, const zone_dense_halves & set) {
+            const zone_dense_halves counted = halves_of(models, set);
+            const size_t            dense   = counted.mmq_src1 + counted.dequant_f16;
+            return ggml_sycl::zone_runtime_unspillable_bytes(
+                other + compute + dense, compute, dense, zone_model_scratch_totals(models.data(), models.size()).dense,
+                &unspillable);
+        };
+        CHECK(needs({ qwen4_mtp }, qwen4_set) && unspillable == other + 2 * qwen4_dense,
+              "one model's second context is not counted twice");
+        CHECK(needs({ qwen4_mtp, glimmer_one }, both_set) && unspillable == other + 2 * qwen4_dense + glimmer_dense,
+              "the zone holds every context of both models");
+
+        // A figure that does not fit is one no zone holds, never a wrapped small one.
+        const zone_scratch_set    huge_set{ SIZE_MAX / 2 + 1, 0, 0, SIZE_MAX / 2 + 1, SIZE_MAX };
+        const zone_model_scratch  huge{ huge_set, 2 };
+        const zone_scratch_totals saturated = zone_model_scratch_totals(&huge, 1);
+        CHECK(saturated.dense == SIZE_MAX && saturated.host_scatter == SIZE_MAX && saturated.qwen4_gdn == SIZE_MAX,
+              "a total that wraps saturates");
+        ggml_sycl::zone_runtime_terms load;
+        load.base             = 1;
+        load.moe_host_scatter = saturated.host_scatter;
+        size_t wrapped        = 0;
+        CHECK(!ggml_sycl::zone_runtime_requirement(load, &wrapped), "a requirement with a saturated term was answered");
+        load.base = 0;
+        CHECK(!ggml_sycl::zone_runtime_requirement(load, &wrapped), "a saturated term alone was answered");
+
+        // What the contexts have drawn: a backing at or above its model's plan drew its share, a shorter one owes all.
+        const zone_scratch_set held[] = {
+            { 4718848, 33554432, 8388608 - 1, 65792, 0     },
+            { 4718848, 0,        9000000,     65792, 74752 },
+        };
+        zone_scratch_totals drawn = zone_model_scratch_drawn(qwen4, held, 1, 2);
+        CHECK(drawn.dense == 4718848 + 33554432 && drawn.host_scatter == 65792 && drawn.qwen4_gdn == 0,
+              "one context's full buffers, and none of its short ones");
+        drawn = zone_model_scratch_drawn(qwen4, held, 2, 2);
+        CHECK(drawn.dense == 2 * 4718848 + 33554432 + 8388608 && drawn.host_scatter == 2 * 65792 &&
+                  drawn.qwen4_gdn == 74752,
+              "two contexts' full buffers, a larger one as one share of the plan");
+        drawn = zone_model_scratch_drawn(qwen4, held, 2, 1);
+        CHECK(drawn.dense == 4718848 + 33554432 + 8388608 && drawn.host_scatter == 65792 && drawn.qwen4_gdn == 74752,
+              "no more shares are drawn than were counted");
+        drawn = zone_model_scratch_drawn(qwen4, nullptr, 0, 2);
+        CHECK(drawn.dense == 0 && drawn.host_scatter == 0 && drawn.qwen4_gdn == 0, "no holder drew a share");
+
+        // The same rule at a micro-batch: one model for its contexts, the device's set for models side by side.
+        ggml_sycl::zone_dense_model_inputs one;
+        one.mmq_src1_bytes_per_token = 9216;
+        one.f16.weight_bytes         = 33554432;
+        one.f16.src1_bytes_per_token = 16384;
+        size_t once = 0, twice = 0, pair = 0, uncounted = 0;
+        CHECK(ggml_sycl::zone_dense_scratch_bytes_at(&one, 1, {}, 512, &once), "one context's plan");
+        CHECK(once == qwen4_dense, "is its three buffers");
+        one.contexts = 0;
+        CHECK(ggml_sycl::zone_dense_scratch_bytes_at(&one, 1, {}, 512, &uncounted) && uncounted == once,
+              "no context count means one context");
+        one.contexts = 2;
+        CHECK(ggml_sycl::zone_dense_scratch_bytes_at(&one, 1, {}, 512, &twice) && twice == 2 * once,
+              "a second context takes the whole plan again");
+        ggml_sycl::zone_dense_model_inputs two[] = { one, one };
+        two[0].contexts = two[1].contexts = 1;
+        CHECK(ggml_sycl::zone_dense_scratch_bytes_at(two, 2, {}, 512, &pair) && pair == once,
+              "two models with one context each ask the device's set");
+        CHECK(ggml_sycl::zone_dense_scratch_largest_ubatch(&one, 1, {}, 0, 2 * once, 4096) == 512 &&
+                  ggml_sycl::zone_dense_scratch_largest_ubatch(&one, 1, {}, 0, 2 * once - 1, 4096) == 480,
+              "the largest rung counts both contexts");
     }
 
     // ---- Case 37a: the MoE MMID workspace's device pool is a RUNTIME term -----------------------------------------
@@ -5814,6 +5989,238 @@ int main() {
                                                      512, &plan0, &plan1) &&
                   plan0 == 0 && plan1 == 2880 * F16_BYTES * 512,
               "no weight copy is reserved, the activation rows are");
+    }
+
+    // Case 55: the draft's compute buffer beside the target's, two contexts and an MTP draft, with the sizes a B70
+    // load of Qwen3.8-Flash-Next logged. The zone allocator draws whole 256-byte blocks, so the zone has to be planned
+    // from what each request takes in it: with the draft allocated, exactly the dequant hold is left.
+    {
+        constexpr size_t control = 301312;
+        constexpr size_t ring    = 441450496;
+        constexpr size_t state   = 73190144;
+        constexpr size_t target  = 992797440;
+        constexpr size_t draft   = 979353600;
+
+        std::vector<ggml_sycl::moe_host_scatter_tensor> moe(2);
+        moe[0].device = 0, moe[0].row_elems = 2048, moe[0].has_host_experts = true, moe[0].n_experts = 256;
+        moe[1].device = 0, moe[1].row_elems = 512, moe[1].split_gate_up = true, moe[1].has_host_experts = true;
+
+        size_t scatter = 0;
+        size_t mmq     = 0;
+        size_t src0    = 0;
+        size_t src1    = 0;
+        CHECK(ggml_sycl::moe_host_scatter_scratch_bytes_for_device(moe, 0, 8, &scatter), "scatter plan");
+        CHECK(ggml_sycl::zone_mmq_src1_scratch_bytes(9216, 512, &mmq) && mmq == 4718848, "the log's Q8_1 src1");
+        CHECK(ggml_sycl::zone_dequant_f16_plan_bytes(32u << 20, 16384, 512, &src0, &src1) && src0 == 33554432 &&
+                  src1 == 8388608,
+              "the log's f16 buffers");
+
+        // The model's own set for each of its two contexts, as the cache reads it from the owner table.
+        const ggml_sycl::zone_scratch_set   set{ mmq, src0, src1, scatter, 0 };
+        const ggml_sycl::zone_model_scratch model{ set, 2 };
+        const ggml_sycl::zone_dense_halves  halves =
+            ggml_sycl::zone_requirement_dense_halves(&model, 1, { mmq, src0 + src1 });
+        ggml_sycl::zone_runtime_terms terms;
+        terms.base             = ring + control;
+        terms.moe_host_scatter = ggml_sycl::zone_model_scratch_totals(&model, 1).host_scatter;
+        terms.mmq_src1         = halves.mmq_src1;
+        terms.dequant_f16      = halves.dequant_f16;
+        terms.compute          = target + draft;
+        terms.state            = state;
+
+        size_t requirement = 0;
+        size_t reserved    = 0;
+        CHECK(ggml_sycl::zone_runtime_requirement(terms, &requirement), "requirement");
+        CHECK(ggml_sycl::zone_runtime_reserved_bytes(0, requirement, &reserved), "reserved");
+
+        // What the zone holds when the draft context asks for its compute buffer.
+        ggml_sycl::tlsf_allocator zone(reserved);
+        for (const size_t bytes : { control, ring, state, target, mmq, mmq, scatter, scatter, src1 }) {
+            CHECK(zone.allocate(bytes) != SIZE_MAX, "a buffer the plan counts did not fit");
+        }
+        const ggml_sycl::zone_planned_buffer planned[] = {
+            { 2 * src0, 0 },
+            { src1,     0 }
+        };
+        size_t hold = 0;
+        CHECK(ggml_sycl::zone_planned_scratch_hold_bytes(planned, 2, &hold) && hold == 75497472, "the log's hold");
+
+        if (ggml_sycl::zone_runtime_alloc_held_back(true, false, zone.available(), hold, draft)) {
+            std::printf("draft held back: available=%zu hold=%zu draft=%zu short=%zu\n", zone.available(), hold, draft,
+                        hold + draft - zone.available());
+            CHECK(false, "the draft's compute buffer spills");
+        }
+        CHECK(zone.allocate(draft) != SIZE_MAX, "draft");
+        CHECK(zone.available() == hold, "the plan leaves the hold and not a byte more");
+    }
+
+    // Case 56: the same load, where the target also takes its next-n rows (8192 wide, one for each batch row and
+    // sequence) from the RUNTIME zone before the draft asks for its compute buffer.
+    {
+        constexpr size_t control = 301312;
+        constexpr size_t ring    = 441450496;
+        constexpr size_t scatter = 65792;
+        constexpr size_t mmq     = 4718848;
+        constexpr size_t src0    = 33554432;
+        constexpr size_t src1    = 8388608;
+        constexpr size_t state   = 73190144;
+        constexpr size_t target  = 992797440;
+        constexpr size_t draft   = 979353600;
+        constexpr size_t nextn   = 67141632;
+
+        const ggml_sycl::zone_scratch_set   set{ mmq, src0, src1, scatter, 0 };
+        const ggml_sycl::zone_model_scratch model{ set, 2 };
+        const ggml_sycl::zone_dense_halves  halves =
+            ggml_sycl::zone_requirement_dense_halves(&model, 1, { mmq, src0 + src1 });
+        ggml_sycl::zone_runtime_terms terms;
+        terms.base             = ring + control;
+        terms.moe_host_scatter = ggml_sycl::zone_model_scratch_totals(&model, 1).host_scatter;
+        terms.mmq_src1         = halves.mmq_src1;
+        terms.dequant_f16      = halves.dequant_f16;
+        terms.compute          = target + draft;
+        terms.state            = state;
+        terms.nextn_dev        = nextn;
+
+        size_t requirement = 0;
+        size_t reserved    = 0;
+        CHECK(ggml_sycl::zone_runtime_requirement(terms, &requirement), "requirement");
+        CHECK(ggml_sycl::zone_runtime_reserved_bytes(0, requirement, &reserved), "reserved");
+
+        ggml_sycl::tlsf_allocator zone(reserved);
+        for (const size_t bytes : { control, ring, state, target, mmq, mmq, scatter, scatter, src1, nextn }) {
+            CHECK(zone.allocate(bytes) != SIZE_MAX, "a buffer the plan counts did not fit");
+        }
+        const ggml_sycl::zone_planned_buffer planned[] = {
+            { 2 * src0, 0     },
+            { src1,     0     },
+            { nextn,    nextn }
+        };
+        size_t hold = 0;
+        CHECK(ggml_sycl::zone_planned_scratch_hold_bytes(planned, 3, &hold) && hold == 75497472,
+              "an allocated share of the next-n rows is not held");
+
+        if (ggml_sycl::zone_runtime_alloc_held_back(true, false, zone.available(), hold, draft)) {
+            std::printf("draft held back: available=%zu hold=%zu draft=%zu short=%zu\n", zone.available(), hold, draft,
+                        hold + draft - zone.available());
+            CHECK(false, "the draft's compute buffer spills");
+        }
+        CHECK(zone.allocate(draft) != SIZE_MAX, "draft");
+        CHECK(zone.available() == hold, "the plan leaves the hold and not a byte more");
+
+        // A load with two contexts and no MTP head plans no next-n rows: its zone is the other terms' exactly.
+        ggml_sycl::zone_runtime_terms plain = terms;
+        plain.nextn_dev                     = 0;
+        size_t plain_requirement            = 0;
+        CHECK(ggml_sycl::zone_runtime_requirement(plain, &plain_requirement) &&
+                  plain_requirement == ring + control + 2 * (scatter + mmq + src0 + src1) + target + draft + state,
+              "no next-n rows planned, none in the requirement");
+    }
+
+    // ---- Case 57: the f16 dot4 activation scratch is planned at or above what any row count asks (llama.cpp-u1qn) --
+    // Qwen4's PLE convolution, 8192 kernels. Above f16_dot4_untiled_rows rows the tiled mode converts a quarter of
+    // the channels at once, so a micro-batch just above the threshold asks for less than one at it: the plan needs
+    // the untiled row as a second term.
+    {
+        using ggml_sycl::f16_dot4_mode;
+        const size_t C = 8192;
+        for (const char * value : { static_cast<const char *>(nullptr), "", "tiled" }) {
+            const ggml_sycl::f16_dot4_setting s = ggml_sycl::f16_dot4_parse(value);
+            CHECK(s.mode == f16_dot4_mode::tiled && !s.unknown, "unset, empty and tiled are the default");
+        }
+        CHECK(ggml_sycl::f16_dot4_parse("0").mode == f16_dot4_mode::off, "0 is off");
+        CHECK(ggml_sycl::f16_dot4_parse("1").mode == f16_dot4_mode::decode, "1 is decode");
+        CHECK(ggml_sycl::f16_dot4_parse("scalar").mode == f16_dot4_mode::scalar, "scalar");
+        CHECK(ggml_sycl::f16_dot4_parse("batched").mode == f16_dot4_mode::batched, "batched");
+        CHECK(ggml_sycl::f16_dot4_parse("capture").mode == f16_dot4_mode::capture, "capture");
+        const ggml_sycl::f16_dot4_setting odd = ggml_sycl::f16_dot4_parse("off");
+        CHECK(odd.mode == f16_dot4_mode::tiled && odd.unknown, "an unknown value takes the default and is reported");
+
+        CHECK(ggml_sycl::f16_dot4_batch(f16_dot4_mode::tiled, C, 128) == 8192, "128 rows take every channel");
+        CHECK(ggml_sycl::f16_dot4_batch(f16_dot4_mode::tiled, C, 129) == 2048, "129 rows tile");
+        CHECK(ggml_sycl::f16_dot4_batch(f16_dot4_mode::tiled, C, 2048) == 2048, "tiling has no upper row count");
+        CHECK(ggml_sycl::f16_dot4_batch(f16_dot4_mode::tiled, 4096, 512) == 4096, "only 8192 channels tile");
+        CHECK(ggml_sycl::f16_dot4_batch(f16_dot4_mode::batched, C, 512) == 8192, "only tiled tiles");
+
+        const f16_dot4_mode modes[]    = { f16_dot4_mode::off,     f16_dot4_mode::decode,  f16_dot4_mode::scalar,
+                                           f16_dot4_mode::batched, f16_dot4_mode::capture, f16_dot4_mode::tiled };
+        const uint32_t      rows_set[] = { 1, 8, 128, 129, 512, 1024, 2048 };
+        for (const f16_dot4_mode mode : modes) {
+            const size_t per_token = ggml_sycl::f16_dot4_src1_row_bytes(mode, C, ggml_sycl::f16_dot4_untiled_rows + 1);
+            const size_t head      = ggml_sycl::f16_dot4_src1_row_bytes(mode, C, 1);
+            for (const uint32_t n_ubatch : rows_set) {
+                size_t src0 = 0, src1 = 0, total = 0;
+                CHECK(ggml_sycl::zone_dequant_f16_plan_bytes(0, per_token, n_ubatch, &src0, &src1, head), "plan");
+                for (const uint32_t rows : rows_set) {
+                    if (rows <= n_ubatch) {
+                        CHECK(src1 >= rows * ggml_sycl::f16_dot4_src1_row_bytes(mode, C, rows),
+                              "a graph of at most n_ubatch rows asks for no more than the plan");
+                    }
+                }
+                CHECK(dense_scratch_total(0, 0, per_token, n_ubatch, &total, head) && total == src1,
+                      "the total carries the head term");
+            }
+        }
+
+        const size_t tiled_tail = ggml_sycl::f16_dot4_src1_row_bytes(f16_dot4_mode::tiled, C, 129);
+        const size_t tiled_head = ggml_sycl::f16_dot4_src1_row_bytes(f16_dot4_mode::tiled, C, 1);
+        CHECK(tiled_tail == 16384 && tiled_head == 65536, "a tiled row is 16 KiB, an untiled one 64 KiB");
+        size_t src0 = 0, src1 = 0;
+        for (const uint32_t n_ubatch : { 128u, 129u, 512u }) {
+            CHECK(ggml_sycl::zone_dequant_f16_plan_bytes(0, tiled_tail, n_ubatch, &src0, &src1, tiled_head) &&
+                      src1 == 8u * 1024 * 1024,
+                  "8 MiB from -ub 128 to -ub 512");
+        }
+        CHECK(
+            ggml_sycl::zone_dequant_f16_plan_bytes(0, tiled_tail, 32, &src0, &src1, tiled_head) && src1 == 32u * 65536,
+            "the head applies to no more rows than the micro-batch has");
+        CHECK(!ggml_sycl::zone_dequant_f16_plan_bytes(0, 0, 512, &src0, &src1, SIZE_MAX / 2),
+              "an overflowing head is refused");
+
+        const int64_t ple[4] = { 4, 1, 8192, 1 };
+        size_t        per = 0, wide = 0;
+        CHECK(ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ple_conv1d.weight", true, ple, &per,
+                                                 &wide) &&
+                  per == tiled_tail && wide == tiled_head,
+              "the PLE convolution weight is planned with both rows");
+        const int64_t in_file[4] = { 4, 8192, 1, 1 };
+        per = wide = 0;
+        CHECK(ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ple_conv1d.weight", true, in_file, &per,
+                                                 &wide) &&
+                  per == tiled_tail && wide == tiled_head,
+              "the file's 2-D shape of the PLE convolution weight is planned too");
+        CHECK(!ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ffn_down.weight", true, in_file, &per,
+                                                  &wide),
+              "another 2-D F16 weight is not the convolution");
+        CHECK(
+            ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::off, "blk.3.ple_conv1d.weight", true, ple, &per, &wide) &&
+                per == 65536 && wide == 65536,
+            "with the dot4 kernel off every row is untiled");
+        CHECK(!ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ple_conv1d.weight", false, ple, &per,
+                                                  &wide),
+              "only an F16 weight");
+        CHECK(
+            !ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ffn_down.weight", true, ple, &per, &wide),
+            "only the PLE convolution");
+        const int64_t dense[4] = { 4096, 1, 8192, 1 };
+        CHECK(!ggml_sycl::f16_dot4_conv_plan_rows(f16_dot4_mode::tiled, "blk.3.ple_conv1d.weight", true, dense, &per,
+                                                  &wide),
+              "only a four-term kernel");
+
+        zone_tensor_desc conv                         = desc("per_layer_token_conv", 65536, TYPE_Q4_0, 4, 1, 8192, 1);
+        conv.dequant_f16_src1_bytes_per_token         = tiled_tail;
+        conv.dequant_f16_src1_head_bytes_per_token    = tiled_head;
+        const std::vector<zone_tensor_desc> inventory = { conv };
+        CHECK(zone_scoped_maxima(inventory).dequant_f16_src1_head_bytes_per_token == tiled_head,
+              "the scoped maxima carry the head row");
+
+        ggml_sycl::zone_dequant_f16_inputs in;
+        in.src1_bytes_per_token      = tiled_tail;
+        in.src1_head_bytes_per_token = tiled_head;
+        const ggml_sycl::zone_onednn_pp_admission no_arena;
+        CHECK(dense_scratch_largest_ubatch(0, &in, 1, no_arena, 0, 8u * 1024 * 1024, 4096) == 512,
+              "the ladder bound counts the head row");
+        CHECK(dense_scratch_largest_ubatch(0, &in, 1, no_arena, 0, 4u * 1024 * 1024, 4096) == 64,
+              "a zone under the head figure holds only the rows the head fits");
     }
 
     // Chunked f16 products (llama.cpp-wr5u). A dense Q4_0 weight whose f16 copy does not fit the planned oneDNN PP

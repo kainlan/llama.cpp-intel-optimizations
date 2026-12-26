@@ -1,0 +1,11 @@
+run boundaries equal to the route capture: 52 of 52
+fit on 48 layer-batches: a 0.01378 ms/cpu row, b 0.1602 ms/gpu expert, g 0.00469 ms/gpu row, residual 3.23 ms
+held-out layer mean absolute error: 2.49 ms at 512 tokens, 1.52 ms at 230
+best boundary per layer-batch: gain mean 0.65 ms, max 2.13 ms, at 60-71% of the rows
+oracle total over the 52 host-backed layer-batches: 33.6 ms (left-out-layer fits 28.2 to 37.0)
+fixed 60%: -124.5 ms saved in total (-146.9 to -105.6)
+fixed 64%: -35.7 ms saved in total (-50.5 to -30.0)
+fixed 70%: -28.2 ms saved in total (-40.4 to -10.5)
+fixed 72%: -66.5 ms saved in total (-81.3 to -41.1)
+fixed 74%: -104.1 ms saved in total (-121.4 to -73.5)
+fixed 76%: -143.9 ms saved in total (-163.6 to -108.0)

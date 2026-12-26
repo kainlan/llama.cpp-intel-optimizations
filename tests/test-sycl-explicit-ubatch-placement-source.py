@@ -323,7 +323,7 @@ ROOM_ZONE_CALL = ("return zone_runtime_reserved_bytes(in.runtime_floor_bytes, "
 # The planner: a named hold on the expert budget, after the KV context room and before the pack's stats (where a
 # second hold term composes); the pack predicate is the budget less the hold; what it moved is the difference between
 # the pack with the hold added back and the real one, as the KV context room counts its cost.
-KV_ROOM = "room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining);"
+KV_ROOM = "room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining, [&]() { return planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope, tensor_inventory); });"
 HOLD_CALL = "const size_t ubatch_hold_bytes = hold_explicit_ubatch_room(plan, kv_info, remaining);"
 STATS_DECL = "moe_triplet_pack_stats stats;"
 WITHOUT_ROOM = "size_t without_ubatch_room = remaining + ubatch_hold_bytes;"
@@ -380,12 +380,14 @@ PRE_GATE = ("if (" + PRE_DECIDE + " && !ggml_sycl_publish_load_ubatch_scratch(ct
             "(void) ggml_sycl_publish_load_ubatch_scratch(ctx->device, g_placement_kv_info.n_ubatch); }")
 
 # The transport.
-PARAM_FIELD = "uint32_t n_ctx_hint; uint32_t n_ubatch_hint; enum llama_flash_attn_type flash_attn_type_hint; };"
+PARAM_FIELD = "uint32_t n_ctx_hint; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; uint32_t kv_hint; enum llama_flash_attn_type flash_attn_type_hint; enum llama_context_type ctx_type_hint; };"
 # The default is the last positional initializer, labelled by a comment, so it is matched on the raw text.
-MODEL_DEFAULT_RE = re.compile(r"/\*\.n_ctx_hint\s*=\*/\s*0,\s*/\*\.n_ubatch_hint\s*=\*/\s*0,"
-                              r"\s*/\*\.flash_attn_type_hint\s*=\*/\s*LLAMA_FLASH_ATTN_TYPE_AUTO,\s*\};")
+MODEL_DEFAULT_RE = re.compile(r"/\*\.n_ctx_hint\s*=\*/\s*0,\s*/\*\.n_ubatch_hint\s*=\*/\s*0,\s*"
+                              r"/\*\.n_rs_seq_hint\s*=\*/\s*0,\s*/\*\.n_batch_hint\s*=\*/\s*0,\s*"
+                              r"/\*\.n_seq_max_hint\s*=\*/\s*0,\s*/\*\.kv_hint\s*=\*/\s*0,\s*/\*\.flash_attn_type_hint\s*=\*/\s*LLAMA_FLASH_ATTN_TYPE_AUTO,\s*"
+                              r"/\*\.ctx_type_hint\s*=\*/\s*LLAMA_CONTEXT_TYPE_DEFAULT,\s*\};")
 INVENTORY_SET = "inventory.n_ubatch_context = n_ubatch_hint;"
-CALLER_PASSES = "hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint());"
+CALLER_PASSES = "hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint(), llama_model_sycl_kv_hints(model));"
 # The backend copies the inventory into its KV inputs through the one KV intake the plan dry run also uses
 # (llama.cpp-4zup), written over the KV inputs it is handed; the stage hands it g_placement_kv_info.
 STAGE_SIG = ("static void populate_inventory_globals(ggml_backend_sycl_context * ctx, "
@@ -1533,10 +1535,10 @@ def test_mutant_default_hint_dropped_fails():
 def test_mutant_one_loader_stage_drops_the_hint_fails():
     """Mutated on the raw text: the default's initializer labels are comments, which normalizing strips, so a mutant
     built from normalized text fails the claim whether or not the caller passes the hint."""
-    anchor = "model.get_n_ctx_hint(), model.get_n_ubatch_hint());"
-    assert MODEL_CPP.count(anchor) == 2
+    anchor = r"model\.get_n_ubatch_hint\(\),(\s*llama_model_sycl_kv_hints\(model\)\);)"
+    assert len(re.findall(anchor, MODEL_CPP)) == 2
     assert claim_transport_names_no_micro_batch_for_auto(LLAMA_H, MODEL_CPP, SYCL_CPP, COMMON_CPP, BENCH_CPP)
-    dropped = MODEL_CPP.replace(anchor, "model.get_n_ctx_hint());", 1)
+    dropped = re.sub(anchor, r"0,\1", MODEL_CPP, count=1)
     assert not claim_transport_names_no_micro_batch_for_auto(LLAMA_H, dropped, SYCL_CPP, COMMON_CPP, BENCH_CPP)
 
 

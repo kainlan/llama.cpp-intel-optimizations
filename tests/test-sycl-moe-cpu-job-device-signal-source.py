@@ -98,7 +98,8 @@ THE CONTRACT.  With comments blanked:
      the CPU-expert flush and before both stream-wait branches, and no site but the
      synchronize and the graph code's queue wait (B9) calls ggml_sycl_cpu_job_gates_sleep;
      the statement right after the drain (a try block around both waits, and its catch
-     clauses) clears what it slept on; the sleep asks the device's list (unified_cache_cpu_job_gates) and
+     clauses, which neither return nor throw and nest a block only inside the private-testing
+     #if) clears what it slept on; the sleep asks the device's list (unified_cache_cpu_job_gates) and
      waits all of it; that lookup reads the device's existing ring
      (existing_cpu_job_signal_ring) and never get_cpu_job_signal_ring, which would make one.
   J3. Clears: the synchronize clears up to the newest gate it slept on before the trace
@@ -604,6 +605,7 @@ DRAIN_COUNT_BODY = ("const moe_hostpath_clock::time_point t_waited = moe_hostpat
                     "if (!moe_hostpath_waits_enabled()) { return; } moe_hostpath_wait_census & w = g_moe_hostpath_waits; "
                     "w.drain_gate_waits += gate_waits; "
                     "w.drain_gate_sleep_us += std::chrono::duration<double, std::micro>(t_slept - t_begin).count(); "
+                    "moe_decode_census_note_gate_sleep(t_slept - t_begin); "  # the decode census's share (llama.cpp-idae)
                     "w.drain_driver_us += std::chrono::duration<double, std::micro>(t_waited - t_slept).count();")
 DRAIN_LOOKUP = ("if (const std::shared_ptr<ggml_sycl::cpu_job_gate_list> gates = "
                 "ggml_sycl::cpu_job_signal_gates(slot.prev_scatter.signal_mark)) {")
@@ -630,6 +632,7 @@ QUEUE_CLEAR_BODY = ("const moe_hostpath_clock::time_point t_waited = moe_hostpat
                     "w.queue_gate_waits += sleep.waited; "
                     "w.queue_gate_sleep_us += std::chrono::duration<double, std::micro>(sleep.t_slept - sleep.t_begin)"
                     ".count(); "
+                    "moe_decode_census_note_gate_sleep(sleep.t_slept - sleep.t_begin); "
                     "w.queue_driver_us += std::chrono::duration<double, std::micro>(t_waited - sleep.t_slept).count(); "
                     "moe_hostpath_wait_end(MOE_WAIT_B9, sleep.t_begin);")
 QUEUE_SEQ = ("const ggml_sycl_cpu_job_gate_sleep gate_sleep = ggml_sycl_cpu_job_gates_sleep(*q); q->wait(); "
@@ -682,13 +685,27 @@ def check_gates(s: dict[str, str]) -> None:
         fail("J2", "the synchronize's gate sleep is under a condition")
     # The drain is a try block whose first statement is the test-only device-loss injection, then both waits
     # (synchronize must not abort on a throwing drain or on the injected loss), and the clear is the first statement
-    # after its catch clauses, so a throw from the injection or from either wait cannot skip it.
-    if not re.search(r"try \{ ggml_sycl_test_inject_device_lost\(\"sync\"\); if \(use_deferred_decode_event\) \{ "
-                     r"sycl_ctx->last_graph_event->wait_and_throw\(\); \} "
-                     r"else \{ stream->wait_and_throw\(\); \} "
-                     r"if \(sycl_ctx->gate_probe\) \{ sycl_ctx->gate_probe->observer\.throw_asynchronous\(\); \} "
-                     r"\}(?: catch \([^()]*\) \{[^{}]*\})+ "
-                     r"ggml_sycl_cpu_job_gates_clear\(gate_sleep\);", sf):
+    # after its catch clauses, so a throw from the injection or from either wait cannot skip it.  A catch body may
+    # hold only straight-line statements plus the private-testing block (the one place a nested block is allowed);
+    # none may leave the function, or the clear would be skipped.
+    drain = re.search(r"try \{ ggml_sycl_test_inject_device_lost\(\"sync\"\); if \(use_deferred_decode_event\) \{ "
+                      r"sycl_ctx->last_graph_event->wait_and_throw\(\); \} "
+                      r"else \{ stream->wait_and_throw\(\); \} "
+                      r"if \(sycl_ctx->gate_probe\) \{ sycl_ctx->gate_probe->observer\.throw_asynchronous\(\); \} "
+                      r"\}", sf)
+    tail, catches = (sf[drain.end():] if drain else ""), 0
+    while True:
+        cm = re.match(r" catch \([^()]*\) \{", tail)
+        if not cm:
+            break
+        inner, off = block_at(tail, cm.end() - 1, "J2")
+        # The block the private-testing build adds: an #if ... #endif region, one nested block deep.
+        straight = re.sub(r" ?#if defined\(GGML_SYCL_PRIVATE_TESTING\) (?:[^{}#]|\{[^{}]*\})*#endif", "", inner)
+        if re.search(r"[{}]", straight) or re.search(r"\b(?:return|throw|goto|break|continue)\b", inner):
+            fail("J2", "a catch clause of the synchronize's drain holds a nested block outside the private-testing "
+                       "block, or leaves the function before the clear")
+        tail, catches = tail[off + len(inner) + 1:], catches + 1
+    if not drain or not catches or not tail.startswith(" ggml_sycl_cpu_job_gates_clear(gate_sleep);"):
         fail("J2", "the statement after the synchronize's drain does not clear the gates it slept on")
     gs, _ = body_of(code, GATES_SLEEP_SIG, "J2")
     if "sleep.gates = ggml_sycl::unified_cache_cpu_job_gates(stream);" not in flat(gs) or \
@@ -1081,9 +1098,26 @@ def self_test(s: dict[str, str], siblings: dict[str, str]) -> int:
                           re.sub(r"\n\s*const ggml_sycl_cpu_job_gate_sleep gate_sleep = ggml_sycl_cpu_job_gates_sleep\(\*stream\);",
                                  "", t, count=1), count=1)),
         ("J2", "backend", "the synchronize clears inside its drain's try",
-         lambda t: re.sub(r"(\n\s*\} catch \(const std::exception & e\) \{\n\s*drain_error = e\.what\(\);)",
+         lambda t: re.sub(r"(\n\s*\} catch \(const std::exception & e\) \{)",
                           r"\n            ggml_sycl_cpu_job_gates_clear(gate_sleep);\1",
                           re.sub(r"\n\s*ggml_sycl_cpu_job_gates_clear\(gate_sleep\);", "", t, count=1), count=1)),
+        ("J2", "backend", "the synchronize clears only inside a catch clause",
+         lambda t: re.sub(r"(\n\s*drain_error = \"unknown exception\";)",
+                          r"\1\n        ggml_sycl_cpu_job_gates_clear(gate_sleep);",
+                          re.sub(r"\n\s*ggml_sycl_cpu_job_gates_clear\(gate_sleep\);", "", t, count=1), count=1)),
+        ("J2", "backend", "a statement comes between the catch clauses and the clear",
+         sub(r"(\n(\s*))(ggml_sycl_cpu_job_gates_clear\(gate_sleep\);)", r"\1drain_error.shrink_to_fit();\1\3")),
+        ("J2", "backend", "a catch clause of the drain returns before the clear",
+         sub(r"(drain_error = \"unknown exception\";)", r"\1\n            return;")),
+        ("J2", "backend", "a catch clause of the drain rethrows before the clear",
+         sub(r"(drain_error = e\.what\(\);)", r"\1\n            throw;")),
+        ("J2", "backend", "a catch clause of the drain holds a block outside the private-testing one",
+         sub(r"(\n\s*)(drain_error = e\.what\(\);)", r"\1if (drain_error.empty()) {\1    \2\1}")),
+        ("J2", "backend", "the private-testing block of the drain's catch leaves the function",
+         sub(r"(q4r::probe\.fail\(\);)(\n#endif\n\s*drain_error = e\.what\(\);)", r"\1\n            return;\2")),
+        ("J2", "backend", "the drain has no catch clause",
+         lambda t: re.sub(r"\} catch \(const std::exception & e\) \{\n#if defined\(GGML_SYCL_PRIVATE_TESTING\)\n.*?"
+                          r"drain_error = \"unknown exception\";\n        \}", "}", t, count=1, flags=re.S)),
         ("J2", "backend", "the synchronize sleeps before its flush",
          lambda t: re.sub(r"(\n(\s*)if \(!ggml_sycl_cpu_tg_synchronize_flush_skipped_for_test\(\)\) \{)",
                           r"\n\2const ggml_sycl_cpu_job_gate_sleep gate_sleep = ggml_sycl_cpu_job_gates_sleep(*stream);\1",

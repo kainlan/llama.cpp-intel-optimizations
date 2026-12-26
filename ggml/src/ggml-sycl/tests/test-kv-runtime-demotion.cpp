@@ -1,4 +1,5 @@
 #include "../../../../tests/test-skip.h"  // LLAMA_TEST_EXIT_SKIP: the one definition of "77 means skip"
+#include "../kv-decode-room.hpp"
 #include "../kv-runtime-demotion.hpp"
 #include "../tlsf-allocator.hpp"
 #include "kv-loan-preflight.hpp"
@@ -9,6 +10,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -3533,6 +3535,600 @@ static int case_kv_loan_preflight() {
     return 0;
 }
 
+// llama.cpp-0f3w: the planner's device room for the decode KV (design section 8). Ten host-tier layers with Qwen4's
+// row widths on device 0, under an 8 GiB budget the routed experts fill up to 90,072,678 free bytes.
+namespace decode_room_fixture {
+
+static constexpr size_t   K_ROW = 1024, V_ROW = 1024, IDX_ROW = 512;  // bytes per cell of one layer
+static constexpr size_t   LAYER_ROW = K_ROW + V_ROW + IDX_ROW;
+static constexpr size_t   FREE      = 90072678;
+static constexpr size_t   TRIPLET   = 3342336;  // one routed expert's three tensors
+static constexpr uint32_t N_CTX     = 100096;
+
+static ggml_sycl::kv_decode_room_slot_input layer_slot(uint32_t n_ctx) {
+    ggml_sycl::kv_decode_room_slot_input s;
+    s.executes_on_device = true;
+    s.kv_bytes           = LAYER_ROW * n_ctx;
+    s.kv_device          = -1;
+    s.k_row              = K_ROW;
+    s.v_row              = V_ROW;
+    s.idx_row            = IDX_ROW;
+    return s;
+}
+
+static ggml_sycl::kv_decode_room_input ten_layers(uint32_t n_ctx = N_CTX) {
+    ggml_sycl::kv_decode_room_input in;
+    in.wanted_cells  = ggml_sycl::KV_DECODE_ROOM_CELLS;
+    in.n_ctx_context = n_ctx;
+    in.device        = 0;
+    in.remaining     = 8ull << 30;
+    in.pack_bound    = in.remaining - FREE;
+    in.slots.assign(10, layer_slot(n_ctx));
+    return in;
+}
+
+}  // namespace decode_room_fixture
+
+static int case_decode_room_cost() {
+    using namespace decode_room_fixture;
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(ten_layers());
+    CHECK(room.held(), "host-tier KV gets a room");
+    CHECK_EQ(room.n_cells, 8192, "the room holds 8,192 cells a layer");
+    CHECK_EQ(room.slots.size(), 10, "one slot a layer");
+    CHECK_EQ(room.bytes, 209715200, "ten layers of 25,600 bytes a cell in all");
+    CHECK_EQ(room.slots[9].slot, 9, "the slot names its layer");
+    CHECK_EQ(room.slots[9].bytes(), 8192 * LAYER_ROW, "a layer's K, V and indexer rows");
+    const size_t displaced = (room.bytes - FREE + TRIPLET - 1) / TRIPLET;
+    CHECK_EQ(displaced, 36, "36 expert triplets give way to the room");
+    case_figure("%u cells, %zu B, %zu triplets displaced", room.n_cells, room.bytes, displaced);
+    return 0;
+}
+
+static int case_decode_room_switch_off() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room_input in   = ten_layers();
+    in.wanted_cells                      = 0;
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
+    CHECK_EQ(room.refusal, ggml_sycl::kv_decode_room_refusal::OFF, "nobody asked");
+    CHECK(room.bytes == 0 && room.n_cells == 0 && room.slots.empty(), "the switch off takes nothing from the plan");
+
+    // with the switch on, a model whose architecture builds no room asks for the switch-off plan
+    using ggml_sycl::kv_decode_room_wanted_cells;
+    in.wanted_cells = kv_decode_room_wanted_cells("1", false);
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(in).refusal, ggml_sycl::kv_decode_room_refusal::OFF, "no room for it");
+    CHECK_EQ(kv_decode_room_wanted_cells("1", true), ggml_sycl::KV_DECODE_ROOM_CELLS, "the switch asks");
+    CHECK_EQ(kv_decode_room_wanted_cells(nullptr, true), ggml_sycl::KV_DECODE_ROOM_CELLS, "on when unset");
+    CHECK_EQ(kv_decode_room_wanted_cells("0", true), 0, "only 0 turns it off");
+    CHECK_EQ(kv_decode_room_wanted_cells(nullptr, false), 0, "unset asks for nothing where no room is built");
+    return 0;
+}
+
+static int case_decode_room_kv_on_device() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room_input in = ten_layers();
+    for (auto & s : in.slots) {
+        s.kv_device = 0;
+    }
+    in.kv_capacity                       = 10 * LAYER_ROW * N_CTX + ggml_sycl::KV_DECODE_ROOM_CELLS * 10 * LAYER_ROW;
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
+    CHECK_EQ(room.refusal, ggml_sycl::kv_decode_room_refusal::KV_ON_DEVICE, "KV that stays on device needs none");
+    CHECK(room.bytes == 0 && room.slots.empty(), "and nothing is taken");
+    return 0;
+}
+
+static int case_decode_room_small_context() {
+    using namespace decode_room_fixture;
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(ten_layers(2048)).n_cells, 2048, "a small context gets its own cells");
+    const ggml_sycl::kv_decode_room odd = ggml_sycl::kv_decode_room_plan(ten_layers(1000));
+    CHECK_EQ(odd.n_cells, 768, "rounded down to a multiple of 256");
+    CHECK_EQ(odd.bytes, 10 * 768 * LAYER_ROW, "and costs those cells only");
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(ten_layers(200)).refusal, ggml_sycl::kv_decode_room_refusal::NO_CONTEXT,
+             "under one step there is no room");
+    return 0;
+}
+
+// The room takes budget from the KV fit, so a layer the plan kept on device can move to the host: it needs a slot too.
+static int case_decode_room_covers_the_layers_it_demotes() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room_input in = ten_layers();
+    in.slots.resize(2);
+    in.slots[0].kv_device = 0;
+    in.pack_bound         = in.remaining - LAYER_ROW * N_CTX;  // the experts leave layer 0's KV free, no more
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
+    CHECK(room.held(), "the room is held");
+    CHECK_EQ(room.slots.size(), 2, "both layers get a slot");
+    CHECK_EQ(room.bytes, 2 * 8192 * LAYER_ROW, "and both are charged");
+    return 0;
+}
+
+// The context opens before the room is allocated, so the free figure its KV fit reads still holds the room's bytes.
+// Counted as KV room, they put a layer the planner moved for the room back on the card.
+static int case_decode_room_is_not_free_kv() {
+    using namespace decode_room_fixture;
+    using ggml_sycl::kv_decode_room_unheld_bytes;
+    ggml_sycl::kv_decode_room_input in = ten_layers();
+    in.slots.resize(2);
+    in.slots[0].kv_device = 0;
+    const size_t free     = LAYER_ROW * N_CTX + ggml_sycl::kv_alloc_slack_per_layer;  // the experts leave this free
+    in.pack_bound         = in.remaining - free;
+    const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
+    CHECK(room.held() && room.slots.size() == 2, "the planner moved layer 0 to the host for the room");
+
+    ggml_sycl::kv_residency_input open;
+    open.load_kv_device = { 0, -1 };
+    open.layer_kv_bytes = { LAYER_ROW * N_CTX, LAYER_ROW * N_CTX };
+    open.swa_layer_mask = { 0, 0 };
+    open.devices        = { 0 };
+    open.available      = { free - kv_decode_room_unheld_bytes(room, 0, 0, false, true) };
+    CHECK_EQ(ggml_sycl::plan_runtime_kv_residency(open).kv_device[0], -1, "and the context keeps it there");
+
+    CHECK_EQ(kv_decode_room_unheld_bytes(room, 0, 0, true, true), 0, "held slots are allocated, not free");
+    CHECK_EQ(kv_decode_room_unheld_bytes(room, 0, 1, false, true), 0, "another device loses nothing");
+    CHECK_EQ(kv_decode_room_unheld_bytes(room, 0, 0, false, false), 0, "a context the room does not serve");
+    CHECK_EQ(kv_decode_room_unheld_bytes(ggml_sycl::kv_decode_room(), 0, 0, false, true), 0, "no room planned");
+    CHECK(ggml_sycl::kv_decode_room_serves(false, 1) && ggml_sycl::kv_decode_room_serves(true, 4), "one stream");
+    CHECK(!ggml_sycl::kv_decode_room_serves(false, 4), "four streams");
+    return 0;
+}
+
+static int case_decode_room_refusals() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room_input swa = ten_layers();
+    swa.slots[3].swa                    = true;
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(swa).refusal, ggml_sycl::kv_decode_room_refusal::SWA_LAYER,
+             "a sliding-window layer refuses the whole room");
+
+    ggml_sycl::kv_decode_room_input full = ten_layers();
+    full.remaining                       = 209715200 - 1;
+    full.pack_bound                      = SIZE_MAX;
+    const ggml_sycl::kv_decode_room none = ggml_sycl::kv_decode_room_plan(full);
+    CHECK_EQ(none.refusal, ggml_sycl::kv_decode_room_refusal::DOES_NOT_FIT, "one byte short is no room");
+    CHECK(none.bytes == 0 && none.slots.empty(), "and never part of one");
+
+    ggml_sycl::kv_decode_room_input other = ten_layers();
+    other.slots[0].executes_on_device     = false;
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(other).slots.size(), 9, "a layer another processor runs needs no slot");
+    return 0;
+}
+
+// The load already knows the context cannot take a room: no byte of it is charged.
+static int case_decode_room_hints() {
+    using namespace decode_room_fixture;
+    using ggml_sycl::kv_decode_room_refusal;
+
+    const struct {
+        uint8_t                hint;
+        kv_decode_room_refusal why;
+    } refused[] = {
+        { ggml_sycl::KV_DECODE_ROOM_HINT_SPLIT_STREAMS, kv_decode_room_refusal::SPLIT_STREAMS },
+        { ggml_sycl::KV_DECODE_ROOM_HINT_NO_FLASH_ATTN, kv_decode_room_refusal::NO_FLASH_ATTN },
+        { ggml_sycl::KV_DECODE_ROOM_HINT_NOT_F16,       kv_decode_room_refusal::NOT_F16       },
+    };
+
+    for (const auto & r : refused) {
+        ggml_sycl::kv_decode_room_input in   = ten_layers();
+        in.hints                             = r.hint;
+        const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(in);
+        CHECK_EQ(room.refusal, r.why, "a known blocker names itself");
+        CHECK(room.bytes == 0 && room.n_cells == 0 && room.slots.empty(), "and the plan loses nothing to it");
+    }
+    ggml_sycl::kv_decode_room_input off = ten_layers();
+    off.wanted_cells                    = 0;
+    off.hints                           = ggml_sycl::KV_DECODE_ROOM_HINT_SPLIT_STREAMS;
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(off).refusal, kv_decode_room_refusal::OFF, "the switch off says nothing");
+    CHECK_EQ(ggml_sycl::kv_decode_room_plan(ten_layers()).bytes, 209715200, "no hint, the room as before");
+    return 0;
+}
+
+// Slots not yet held are allocated in the KV zone before the KV layers, so the yield plan counts them there.
+static int case_decode_room_slots_in_the_zone_model() {
+    using namespace decode_room_fixture;
+    ggml_sycl::kv_decode_room room  = ggml_sycl::kv_decode_room_plan(ten_layers());
+    const std::vector<size_t> slots = ggml_sycl::kv_decode_room_unheld_slot_bytes(room, 0, 0, false, true);
+    CHECK_EQ(slots.size(), 10, "one allocation a slot");
+    CHECK_EQ(slots.empty() ? 0 : slots[0], 8192 * LAYER_ROW, "of the slot's bytes");
+    CHECK(ggml_sycl::kv_decode_room_unheld_slot_bytes(room, 0, 0, true, true).empty(), "held slots are in the zone");
+    CHECK(ggml_sycl::kv_decode_room_unheld_slot_bytes(room, 0, 1, false, true).empty(), "another device takes none");
+    CHECK(ggml_sycl::kv_decode_room_unheld_slot_bytes(room, 0, 0, false, false).empty(), "no room for the context");
+
+    const size_t              mb     = 1024 * 1024;
+    kv_optional_layouts       copies = interleaved_copies();
+    const std::vector<size_t> small(13, 8 * mb);
+    copies.ahead = { 8 * mb };
+    CHECK_EQ(ggml_sycl::kv_layers_allocatable(copies.zone, small, copies.ahead), 0, "the slot takes the free 8 MB");
+    ggml_sycl::kv_optional_layout_yield y = plan_optional_layout_yield(copies, small);
+    CHECK_EQ(y.groups.size(), 3, "the slot takes a layer's room, so a third copy goes");
+    CHECK_EQ(y.kv_layers, 13, "and all thirteen still land");
+
+    copies.ahead = { 128 * mb };  // no hole takes it: the room is refused, and its bytes stay the layers'
+    y            = plan_optional_layout_yield(copies, small);
+    CHECK_EQ(y.groups.size(), 2, "a room that cannot be allocated costs the layers nothing");
+    CHECK_EQ(y.kv_layers, 13, "and all thirteen land");
+    return 0;
+}
+
+// llama.cpp-5n7k: the device room model. 2 layers of 64 cells, a room of 32 cells, reads padded to 8 cells, pools of 4.
+namespace room_fixture {
+
+using kv_loan_test::room;
+using kv_loan_test::room_step;
+
+static constexpr uint32_t LAYERS = 2;
+static constexpr size_t   CELLS  = 64;
+static constexpr size_t   CAP    = 32;
+static constexpr size_t   PAD    = 8;
+static constexpr size_t   POOL   = 4;
+
+// The room under test and a reference that has no slots, so it runs every step in host form.
+struct fixture {
+    ggml_sycl::kv_tenant_slots slots;
+    ggml_sycl::kv_tenant_slots no_slots;
+    std::unique_ptr<room>      r;
+    std::unique_ptr<room>      ref;
+    size_t                     next = 0;  // the next free cell
+
+    explicit fixture(uint32_t slot_layers = LAYERS) {
+        for (uint32_t l = 0; l < slot_layers; ++l) {
+            (void) slots.add("kv_room", l, std::make_shared<int>(0), CAP * room::ROW);
+        }
+        r   = std::make_unique<room>(slots, LAYERS, CELLS);
+        ref = std::make_unique<room>(no_slots, LAYERS, CELLS);
+        // KRT_ROOM_OFF=<rule number> switches one rule off, to capture the RED line of its case.
+        if (const char * off = std::getenv("KRT_ROOM_OFF")) {
+            r->disabled_rule = std::atoi(off);
+        }
+    }
+
+    // The step of a batch of `tokens` at the next cells. A batch that completes no pool rewrites the pooled half of
+    // cell 0, as the padded entry of the real graph does. Unused pool reads name the first cell of the batch.
+    room_step step(size_t tokens, uint8_t value) const {
+        room_step s;
+        s.value = value;
+        for (size_t c = next; c < next + tokens; ++c) {
+            s.rows.push_back(c);
+            if (c % POOL == POOL - 1) {
+                s.pool_rows.push_back(c);
+            }
+        }
+        if (s.pool_rows.empty()) {
+            s.pool_rows.push_back(0);
+        }
+        for (size_t c = POOL - 1; c < next + tokens; c += POOL) {
+            s.pool_reads.push_back(c);
+        }
+        s.pool_reads.push_back(next);
+        s.read_extent = (next + tokens + PAD - 1) / PAD * PAD;
+        return s;
+    }
+
+    // Both runs take the step. False when the two disagree on whether it worked.
+    bool run(const room_step & s) { return r->decode(s) == ref->decode(s); }
+
+    bool batch(size_t tokens, uint8_t value) {
+        const room_step s = step(tokens, value);
+        next += tokens;
+        return run(s);
+    }
+
+    // Everything a caller can see is what the host-only run shows: the host bytes and what every step read.
+    bool same() {
+        for (uint32_t l = 0; l < LAYERS; ++l) {
+            const std::vector<uint8_t> * bytes = r->host(l);
+            if (!bytes || *bytes != *ref->host(l)) {
+                return false;
+            }
+        }
+        r->drain();
+        return r->results() == ref->results() && r->escaped() == 0;
+    }
+};
+
+}  // namespace room_fixture
+
+// A: a reader nobody taught about the room (state save, K-shift) asks for the host bytes in the middle of decode.
+static int case_room_a_host_access() {
+    using namespace room_fixture;
+    fixture f;
+    CHECK(f.batch(10, 20) && f.batch(1, 40) && f.batch(1, 50), "a prompt and two decode steps");
+    CHECK(f.r->on_device(), "decode runs in the room");
+    const std::vector<uint8_t> * bytes = f.r->host(1);
+    f.r->drain();
+    CHECK(bytes && *bytes == *f.ref->host(1), "the reader sees the rows the device wrote");
+    CHECK(!f.r->on_device(), "the access took the authority back");
+    CHECK(f.same(), "the run equals the host-only run");
+    case_figure("%zu B handed back for one read", f.r->copied_bytes() - 10 * LAYERS * f.r->ROW);
+    return 0;
+}
+
+// B: decode steps rewrite the pooled half of cells below their own: a re-pooled block and the padded entry.
+static int case_room_b_pool_row() {
+    using namespace room_fixture;
+    fixture f;
+    CHECK(f.batch(10, 20) && f.batch(1, 40), "a prompt and a decode step");
+    room_step s = f.step(1, 50);
+    s.pool_rows = { 5 };
+    CHECK(f.run(s), "a step that re-pools into cell 5");
+    CHECK(f.same(), "the pooled rows below the frontier come back");
+    case_figure("cells 0 and 5 come back beside cells %d and %d", 10, 11);
+    return 0;
+}
+
+// C: the graph fails after its writes. The cells it wrote below the frontier are live.
+static int case_room_c_failed_step() {
+    using namespace room_fixture;
+    fixture f;
+    CHECK(f.batch(10, 20) && f.batch(1, 40), "a prompt and a decode step");
+    room_step s = f.step(1, 50);
+    s.pool_rows = { 5 };
+    s.fails     = true;
+    CHECK(f.run(s), "the step fails in both runs");
+    CHECK(f.same(), "the rows of the failed step come back");
+    case_figure("the rows of the failed step come back");
+    return 0;
+}
+
+// D: each of the four accesses of a step at the first cell past the cap, and the same access at the last cell.
+static int case_room_d_past_room() {
+    using namespace room_fixture;
+    for (int access = 0; access < 4; ++access) {
+        for (size_t cell : { CAP - 1, CAP }) {
+            fixture f;
+            CHECK(f.batch(10, 20) && f.batch(1, 40), "a prompt and a decode step");
+            room_step s = f.step(1, 50);
+            switch (access) {
+                case 0:
+                    s.rows = { cell };
+                    break;
+                case 1:
+                    s.pool_rows = { cell };
+                    break;
+                case 2:
+                    s.pool_reads = { cell };
+                    break;
+                default:
+                    s.read_extent = cell + 1;
+                    break;
+            }
+            CHECK(f.run(s), "the step runs in one of the two forms");
+            CHECK_EQ(f.r->on_device(), cell < CAP, "the form follows the cap");
+            f.r->drain();
+            CHECK_EQ(f.r->escaped(), 0, "no access leaves the room");
+            CHECK(f.same(), "the run equals the host-only run");
+        }
+    }
+    case_figure("4 accesses: cell %zu runs in the room, cell %zu on the host", CAP - 1, CAP);
+    return 0;
+}
+
+// E: a prompt batch after decode runs in host form, whatever room is left.
+static int case_room_e_batch_shape() {
+    using namespace room_fixture;
+    fixture f;
+    CHECK(f.batch(6, 20), "a prompt");
+    CHECK(!f.r->on_device(), "a prompt stays in host form");
+    for (size_t i = 0; i < room::MIN_STAY; ++i) {
+        CHECK(f.batch(1, 40), "a decode step");
+        CHECK(f.r->on_device(), "decode runs in the room");
+    }
+    CHECK(f.batch(2, 60), "a second prompt");
+    CHECK(!f.r->on_device(), "a batch of two tokens takes the authority back");
+    CHECK(f.same(), "the run equals the host-only run");
+    case_figure("1 token in the room, 2 tokens on the host");
+    return 0;
+}
+
+// F: between two stays the host rewrites cells below the frontier: a removal and a new prompt, then a restore.
+static int case_room_f_host_mark() {
+    using namespace room_fixture;
+    fixture f;
+    CHECK(f.batch(12, 20), "a prompt");
+    for (size_t i = 0; i < room::MIN_STAY; ++i) {
+        CHECK(f.batch(1, 40), "a decode step");
+    }
+    f.next = 4;
+    CHECK(f.batch(6, 90), "a new prompt over the removed cells");
+    for (size_t i = 0; i < room::MIN_STAY; ++i) {
+        CHECK(f.batch(1, 100), "a decode step");
+    }
+    CHECK(f.r->on_device(), "decode is back in the room");
+    CHECK(f.r->edit_host(1, 2, 7) && f.ref->edit_host(1, 2, 7), "a restore writes cells 1 and 2");
+    CHECK(f.batch(1, 120), "a decode step");
+    CHECK(f.r->on_device(), "decode is back in the room");
+    CHECK(f.same(), "decode reads what the host wrote");
+    case_figure("a prompt over cells 4 to 9 and a restore of cells 1 and 2 reach the room");
+    return 0;
+}
+
+// G: every single copy of both moves fails once. The side that held the authority keeps it, and the move is repeated.
+static int case_room_g_partial_move() {
+    using namespace room_fixture;
+    size_t faults = 0;
+    for (size_t n = 1;; ++n) {
+        fixture f;
+        CHECK(f.batch(10, 20), "a prompt");
+        f.r->fail_copy = n;
+        CHECK(f.batch(1, 40), "the step runs, in host form when the move in failed");
+        CHECK_EQ(f.r->on_device(), f.r->fail_copy != 0, "a failed move in leaves the authority with the host");
+        CHECK(f.batch(1, 50), "the next step");
+        const bool pending = f.r->fail_copy != 0;
+        const bool back    = f.r->leave();
+        CHECK_EQ(back, !pending || f.r->fail_copy != 0, "a failed copy is reported");
+        CHECK_EQ(f.r->on_device(), !back, "a failed move back leaves the authority with the room");
+        CHECK(f.batch(1, 60) && f.batch(2, 70), "decode goes on");
+        const bool armed = f.r->fail_copy != 0;
+        CHECK(f.same(), "no fault loses a row");
+        if (armed) {
+            break;
+        }
+        ++faults;
+    }
+    CHECK(faults >= 2 * 3 * LAYERS, "both moves saw a fault at each of their copies");
+    case_figure("%zu faults, no row lost", faults);
+    return 0;
+}
+
+// H: a graph has the shape of the step but was built for the other form.
+static int case_room_h_graph_form() {
+    using namespace room_fixture;
+    fixture f;
+    CHECK(f.batch(10, 20), "a prompt");
+    f.r->fail_copy = 1;
+    CHECK(f.batch(1, 40), "the first decode step stays in host form");
+    CHECK(f.batch(1, 50), "the next step has the same shape");
+    CHECK(f.r->on_device(), "it runs in the room");
+    CHECK(f.same(), "it ran on the bytes of the room");
+    case_figure("%zu graphs built for a prompt and one shape in two forms", f.r->plans());
+    return 0;
+}
+
+// I: steps are still queued when the authority goes back.
+static int case_room_i_queued_work() {
+    using namespace room_fixture;
+    fixture f;
+    CHECK(f.batch(10, 20), "a prompt");
+    for (size_t i = 0; i < room::MIN_STAY; ++i) {
+        CHECK(f.batch(1, 40), "a decode step");
+    }
+    CHECK_EQ(f.r->results().size(), 1, "the decode steps are queued, not run");
+    CHECK_EQ(f.r->waits(), 0, "the move in and the decode steps wait for nothing");
+    CHECK(f.batch(2, 60), "a prompt");
+    CHECK_EQ(f.r->waits(), 1, "the move back waits once");
+    CHECK(f.same(), "the queued rows came back");
+    case_figure("%zu steps queued, 1 wait", room::MIN_STAY);
+    return 0;
+}
+
+// J: the context goes away with steps queued and a recording that names the room.
+static int case_room_j_release() {
+    using namespace room_fixture;
+    fixture f;
+    CHECK(f.batch(10, 20) && f.batch(1, 40) && f.batch(1, 50), "a prompt and two decode steps");
+    const size_t copied = f.r->copied_bytes();
+    f.r->release();
+    f.r->drain();
+    CHECK_EQ(f.r->escaped(), 0, "no queued step runs after the release");
+    CHECK(!f.r->recorded(), "no recording names the released room");
+    CHECK(!f.slots.any_claimed(), "no claim is left");
+    CHECK_EQ(f.r->copied_bytes(), copied, "a release copies nothing back");
+    case_figure("%zu B copied back at the release", f.r->copied_bytes() - copied);
+    return 0;
+}
+
+// K: the second layer has no slot, so no layer moves.
+static int case_room_k_all_layers() {
+    using namespace room_fixture;
+    fixture f(1);
+    CHECK(f.batch(10, 20) && f.batch(1, 40) && f.batch(1, 50), "a prompt and two decode steps");
+    CHECK(!f.r->on_device(), "decode stays in host form");
+    CHECK(!f.slots.any_claimed(), "the refused move leaves no claim");
+    CHECK_EQ(f.r->copied_bytes(), 0, "the refused move copies nothing");
+    CHECK(f.same(), "the run equals the host-only run");
+    case_figure("1 of %d slots, no move", (int) LAYERS);
+    return 0;
+}
+
+// L: one-token batches alternate with batches of two, as with a draft model.
+static int case_room_l_short_stay() {
+    using namespace room_fixture;
+    fixture f;
+    CHECK(f.batch(4, 20), "a prompt");
+    for (size_t i = 0; i < 6; ++i) {
+        CHECK(f.batch(1, 40) && f.batch(2, 60), "a decode step and a batch of two");
+    }
+    CHECK_EQ(f.r->moves(), 2, "one stay, then none until decode is steady");
+    f.next = 4;
+    for (size_t i = 0; i < room::MIN_STAY; ++i) {
+        CHECK(!f.r->on_device(), "not yet steady");
+        CHECK(f.batch(1, 80), "a decode step");
+    }
+    CHECK(f.r->on_device(), "steady decode is back in the room");
+    CHECK(f.same(), "the run equals the host-only run");
+    case_figure("2 moves in 6 rounds, back after %zu one-token batches", room::MIN_STAY);
+    return 0;
+}
+
+// Three turns and a state save in the middle of the last one, with the price of each move.
+static int case_room_turns() {
+    using namespace room_fixture;
+    fixture      f;
+    const size_t cell = LAYERS * room::ROW;
+    CHECK(f.batch(9, 20), "prompt 1");
+    CHECK(f.batch(1, 30), "decode 1");
+    CHECK_EQ(f.r->copied_bytes(), 9 * cell, "the first move in copies the prompt");
+    CHECK_EQ(f.r->copies(), 3 * LAYERS, "in one copy for each tenant");
+    for (size_t i = 1; i < room::MIN_STAY; ++i) {
+        CHECK(f.batch(1, 30), "decode 1");
+    }
+    size_t bytes = f.r->copied_bytes();
+    CHECK_EQ(bytes, 9 * cell, "decode copies nothing");
+    CHECK(f.batch(3, 50), "prompt 2");
+    CHECK_EQ(f.r->copied_bytes() - bytes, (room::MIN_STAY + 1) * cell, "the way back copies the steps and cell 0");
+    bytes = f.r->copied_bytes();
+    CHECK(f.batch(1, 60), "decode 2");
+    CHECK_EQ(f.r->copied_bytes() - bytes, 3 * cell, "the second move in copies the new prompt only");
+    bytes = f.r->copied_bytes();
+
+    const size_t plans = f.r->plans();
+    CHECK(f.r->host(0) != nullptr, "a state save");
+    CHECK_EQ(f.r->copied_bytes() - bytes, 2 * cell, "the save copies the one step since, and cell 0");
+    bytes = f.r->copied_bytes();
+    CHECK_EQ(f.r->waits(), 2, "one wait for each way back");
+    CHECK(f.batch(1, 60), "decode goes on");
+    CHECK(!f.r->on_device(), "in host form, because the stay was short");
+    CHECK_EQ(f.r->copied_bytes(), bytes, "which copies nothing");
+    CHECK(f.r->plans() > plans, "and builds a host graph");
+    CHECK(f.same(), "the run equals the host-only run");
+    case_figure("in 9 cells, back %zu, in 3, back 2; no copy in decode", room::MIN_STAY + 1);
+    return 0;
+}
+
+// 400 runs of 60 random operations against the host-only run. The seed is fixed.
+static int case_room_random() {
+    using namespace room_fixture;
+    uint32_t   seed = 12345;
+    const auto pick = [&](uint32_t n) {
+        seed = seed * 1103515245u + 12345u;
+        return (seed >> 16) % n;
+    };
+    size_t moves = 0;
+    size_t steps = 0;
+    for (int run = 0; run < 400; ++run) {
+        fixture f;
+        for (int op = 0; op < 60; ++op) {
+            const uint8_t value = static_cast<uint8_t>(pick(200) + 1);
+            const size_t  kind  = pick(20);
+            if (kind == 0 && f.next > 1) {
+                f.next = 1 + pick(static_cast<uint32_t>(f.next - 1));  // a removal: metadata only
+            } else if (kind == 1) {
+                const size_t first = pick(CELLS - 4);
+                CHECK(f.r->edit_host(first, 3, value) && f.ref->edit_host(first, 3, value), "an edit");
+            } else if (kind == 2) {
+                CHECK(f.r->host(0) != nullptr, "a state save");
+            } else if (kind == 3) {
+                f.r->drain();
+            } else {
+                const size_t tokens = kind == 4 ? 2 + pick(6) : 1;
+                if (f.next + tokens > CELLS) {
+                    f.next = 1 + pick(20);
+                }
+                room_step s = f.step(tokens, value);
+                if (pick(8) == 0) {
+                    s.pool_rows.push_back(pick(static_cast<uint32_t>(f.next + tokens)));
+                }
+                s.fails = pick(16) == 0;
+                CHECK(f.run(s), "both runs report the same");
+                f.next += s.fails ? 0 : tokens;
+                steps += f.r->on_device();
+            }
+        }
+        CHECK(f.same(), "the run equals the host-only run");
+        moves += f.r->moves();
+    }
+    CHECK(moves > 400 && steps > 4000, "the room was in use");
+    case_figure("%zu moves, %zu steps in the room", moves, steps);
+    return 0;
+}
+
 // Runs a case unless KRT_ONLY names another one (a RED capture runs one case alone).
 static int run_case(const char * name, int (*fn)()) {
     const char * only = std::getenv("KRT_ONLY");
@@ -4543,6 +5139,75 @@ int main() {
         return rc;
     }
     if (int rc = run_case("kv_loan_preflight", case_kv_loan_preflight)) {
+        return rc;
+    }
+    if (int rc = run_case("room_a_host_access", case_room_a_host_access)) {
+        return rc;
+    }
+    if (int rc = run_case("room_b_pool_row", case_room_b_pool_row)) {
+        return rc;
+    }
+    if (int rc = run_case("room_c_failed_step", case_room_c_failed_step)) {
+        return rc;
+    }
+    if (int rc = run_case("room_d_past_room", case_room_d_past_room)) {
+        return rc;
+    }
+    if (int rc = run_case("room_e_batch_shape", case_room_e_batch_shape)) {
+        return rc;
+    }
+    if (int rc = run_case("room_f_host_mark", case_room_f_host_mark)) {
+        return rc;
+    }
+    if (int rc = run_case("room_g_partial_move", case_room_g_partial_move)) {
+        return rc;
+    }
+    if (int rc = run_case("room_h_graph_form", case_room_h_graph_form)) {
+        return rc;
+    }
+    if (int rc = run_case("room_i_queued_work", case_room_i_queued_work)) {
+        return rc;
+    }
+    if (int rc = run_case("room_j_release", case_room_j_release)) {
+        return rc;
+    }
+    if (int rc = run_case("room_k_all_layers", case_room_k_all_layers)) {
+        return rc;
+    }
+    if (int rc = run_case("room_l_short_stay", case_room_l_short_stay)) {
+        return rc;
+    }
+    if (int rc = run_case("room_turns", case_room_turns)) {
+        return rc;
+    }
+    if (int rc = run_case("room_random", case_room_random)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_cost", case_decode_room_cost)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_switch_off", case_decode_room_switch_off)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_kv_on_device", case_decode_room_kv_on_device)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_small_context", case_decode_room_small_context)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_covers_the_layers_it_demotes", case_decode_room_covers_the_layers_it_demotes)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_is_not_free_kv", case_decode_room_is_not_free_kv)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_refusals", case_decode_room_refusals)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_hints", case_decode_room_hints)) {
+        return rc;
+    }
+    if (int rc = run_case("decode_room_slots_in_the_zone_model", case_decode_room_slots_in_the_zone_model)) {
         return rc;
     }
     if (int rc = run_case("t31b_host_room_refusal_device", case_t31b_host_room_refusal_device)) {

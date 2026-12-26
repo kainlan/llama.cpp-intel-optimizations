@@ -28,6 +28,7 @@
 #include "../lightning-indexer-predicate.hpp"
 #include "../top-k-mask-kernel.hpp"
 #include "../top-k-mask-predicate.hpp"
+#include "sycl-kernel-profiler-off.hpp"
 #include "sycl-test-skip.hpp"
 
 #include <algorithm>

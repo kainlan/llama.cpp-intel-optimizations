@@ -3,13 +3,17 @@ from __future__ import annotations
 import json
 import pathlib
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
 from typing import Any
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PARSER = ROOT / "scripts" / "parse-sycl-profile-ledger.py"
+BASELINE = runpy.run_path(str(ROOT / "docs" / "backend" / "data" / "qwen4-b70-baseline.py"))
 
 
 def run_parser(timeline: pathlib.Path, kernels: pathlib.Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -464,6 +468,30 @@ def test_transfer_ledger_exposes_uncensused_copies(tmp_path: pathlib.Path) -> No
         assert report["device_event_union_ns"] == 83000 and report["censused_copy_union_ns"] == 81000
 
 
+def test_transfer_ledger_graph_safe_labels_are_not_extra_dma(tmp_path: pathlib.Path) -> None:
+    events = transfer_capture(tmp_path)
+    events[0].update(device_submit_ns=8999000, node_step=-1, node_idx=25, node_count=471,
+                     node_op="CPY", node_tensor="cache_r_l0", category="memory")
+    wrapper = dict(events[0], name="sycl.memcpy.graph_safe", queue_kind="compute", event_id=43,
+                   metadata="graph_recording=0", host_submit_begin_us=0, host_submit_end_us=0)
+    recorded = dict(wrapper, event_id=44, metadata="graph_recording=1", timestamp_status="query_failed",
+                    device_submit_ns=0, device_start_ns=0, device_end_ns=0, duration_ns=0)
+    result = transfer_result(tmp_path, [*events, wrapper, recorded])
+    assert result.returncode == 0, result.stdout[:400]
+    report = json.loads(result.stdout)
+    assert report["graph_safe_labels"] == {"verified_wrappers": 1, "unplaced_recordings": 1}
+    assert report["coverage_status"] == "unknown" and report["device_copy_union_ns"] is None
+    assert report["copy_events"] == 41 and report["censused_copy_union_ns"] == 81000
+    assert report["physical_bytes"] == {"H2D": 256, "D2H": 2560}
+    for extra in ([wrapper, dict(wrapper, event_id=45)], [dict(wrapper, bytes=64)],
+                  [dict(wrapper, node_idx=26)], [dict(wrapper, device_submit_ns=8999001)],
+                  [dict(wrapper, host_submit_end_us=1)], [dict(wrapper, metadata="other")],
+                  [dict(recorded, device_start_ns=1)], [dict(recorded, queue_kind="copy")],
+                  [dict(recorded, device=1)], [dict(recorded, graph_recorded=1)],
+                  [wrapper, dict(events[0], event_id=46, host_submit_begin_us=12, host_submit_end_us=13)]):
+        assert transfer_result(tmp_path, [*events, *extra]).returncode == 2
+
+
 def test_transfer_ledger_separates_prompt_and_decode(tmp_path: pathlib.Path) -> None:
     events = transfer_capture(tmp_path)
     manifest = tmp_path / "manifest.json"
@@ -492,6 +520,19 @@ def test_transfer_ledger_separates_prompt_and_decode(tmp_path: pathlib.Path) -> 
     assert report["windows"][39]["end_ns"] == 600000
     assert report["windows"][40]["phase"] == "decode" and report["windows"][-1]["end_ns"] == 1100000
     assert report["host_wait_union_ns"] == 8000 and report["device_copy_union_ns"] == 162000
+    # Layer 0 decode reads the three ID views in place, with no device copy or host snapshot.
+    direct = [re.sub('mode=(refresh|reuse)', 'mode=device', line) if ' layer=0 ' in line else line
+              for line in decode if ' ns=620001 ' not in line]
+    fewer = [line.replace('calls=82', 'calls=81').replace('4352', '4320')
+             .replace('calls=80 bytes=3840', 'calls=79 bytes=3808') for line in totals]
+    log.write_text("\n".join(lines[:-3] + direct + fewer))
+    events = [e for e in events if e['event_id'] != 44]
+    result = transfer_result(tmp_path, events)
+    assert result.returncode == 0, result.stderr
+    mixed = json.loads(result.stdout)
+    assert mixed['logical_bytes'] == {'H2D': 512, 'D2H': 11424, 'D2D': 96}
+    assert mixed['physical_bytes'] == {'H2D': 512, 'D2H': 3808}
+    assert mixed['windows'][40]['status'] == 'unknown'
     events[-1]["host_submit_begin_us"] = events[-1]["host_submit_end_us"] + 1
     assert transfer_result(tmp_path, events).returncode == 2
 
@@ -555,5 +596,144 @@ def test_ledger_reports_malformed_kernel_profile_without_traceback() -> None:
         assert "Traceback" not in result.stdout
 
 
+def baseline_graphs(prompt: int = 4, decode: int = 127) -> list[dict[str, Any]]:
+    graphs = []
+    for i in range(prompt + decode):
+        t = 1000 * i
+        cpu = {"backend": "CPU", "split": 0, "begin_ns": t, "compute_ns": t + 100, "end_ns": t + 300}
+        gpu = {"backend": "SYCL0", "split": 1, "begin_ns": t + 310, "compute_ns": t + 400, "end_ns": t + 900}
+        graphs.append({"phase": "prompt" if i < prompt else "decode", "splits": [cpu, gpu]})
+    return graphs
+
+
+def test_baseline_refuses_missing_phase_and_reordered_intervals() -> None:
+    windows = BASELINE["windows"]
+    assert windows(baseline_graphs()) == {"prompt": (0, 3900), "decode": (4000, 130900)}
+    for graphs in (baseline_graphs(decode=0), baseline_graphs(prompt=0), baseline_graphs(decode=126)):
+        with pytest.raises(ValueError, match="missing or incomplete phase"):
+            windows(graphs)
+    graphs = baseline_graphs()
+    graphs[5]["splits"][0]["begin_ns"] -= 200
+    with pytest.raises(ValueError, match="overlap or run backwards"):
+        windows(graphs)
+    graphs = baseline_graphs()
+    graphs[5]["splits"][1]["compute_ns"] = graphs[5]["splits"][1]["end_ns"] + 1
+    with pytest.raises(ValueError, match="overlap or run backwards"):
+        windows(graphs)
+    graphs = baseline_graphs()
+    for i, g in enumerate(graphs):
+        g["phase"] = "decode" if i < 127 else "prompt"
+    with pytest.raises(ValueError, match="missing or incomplete phase"):
+        windows(graphs)
+
+
+def test_baseline_refuses_another_archive() -> None:
+    with tempfile.TemporaryDirectory() as tmp_raw:
+        tmp = pathlib.Path(tmp_raw)
+        (tmp / "stderr").write_text("plain run\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="wrong archive"):
+            BASELINE["pinned"](tmp, "stderr")
+
+
+def test_baseline_partition_counts_overlap_once() -> None:
+    state = BASELINE["main_thread"](baseline_graphs())
+    assert (900, 1000) in state["between graphs"] and (3900, 4000) not in state["between graphs"]
+    busy = {"wait": [(420, 450), (430, 460)], "device": [(440, 1100)], "expert": [], "submit": []}
+    cells = BASELINE["partition"](state, busy, 0, 3900)
+    assert sum(cells.values()) == 3900
+    assert cells["SYCL0 compute", frozenset({"wait"})] == 20
+    assert cells["SYCL0 compute", frozenset({"wait", "device"})] == 20
+    assert cells["SYCL0 compute", frozenset({"device"})] == 440
+    assert cells["between graphs", frozenset({"device"})] == 100
+    assert cells["CPU inputs", frozenset({"device"})] == 100
+    assert BASELINE["union"]([(0, 10), (5, 7), (8, 12), (20, 21)]) == 13
+    # A hole in the main-thread states is refused, not reported as idle.
+    gap = state["between splits"].pop(0)
+    with pytest.raises(ValueError, match="exactly once"):
+        BASELINE["partition"](state, busy, 0, 3900)
+    state["between splits"] += [gap, gap]
+    assert sum(BASELINE["partition"](state, busy, 0, 3900).values()) == 3900
+    state["CPU compute"].append(gap)
+    with pytest.raises(ValueError, match="exactly once"):
+        BASELINE["partition"](state, busy, 0, 3900)
+
+
+def test_baseline_counts_waits_outside_every_split() -> None:
+    def wait(a: int, b: int) -> dict[str, Any]:
+        return {"begin_ns": a, "end_ns": b, "site": "x"}
+
+    graphs = [{"splits": [{"waits": [wait(1, 2)]}, {"waits": []}]}]
+    waits = BASELINE["recorded_waits"]({"graphs": graphs, "outside_split_waits": [wait(5, 9)]})
+    assert waits == [(1, 2, "x"), (5, 9, "x")]
+
+
+def test_baseline_maps_device_stamps_per_graph() -> None:
+    def event(us: int, start: int, status: str = "ok", kind: str = "compute", name: str = "k") -> dict[str, Any]:
+        return {"host_submit_begin_us": us, "host_submit_end_us": us + 1, "queue_kind": kind, "name": name,
+                "timestamp_status": status, "device_start_ns": start, "device_end_ns": start + 500}
+
+    graphs = [{"phase": "prompt", "splits": [{"begin_ns": 10000}]}, {"phase": "decode", "splits": [{"begin_ns": 90000}]}]
+    events = [event(1, 1), event(10, 1010000), event(20, 1020700), event(95, 1096000), event(96, 0, "query_failed"),
+              event(97, 0, "host_span_only", "host", "moe.pp.island.scatter_wait"),
+              event(98, 0, "host_span_only", "host", "moe.pp.island.setup"),
+              event(99, 0, "host_span_only", "host", "other_wait")]
+    device, failed, submits, blocks, offsets = BASELINE["device_events"](events, graphs)
+    assert [d[:2] for d in device] == [(10000, 10500), (20700, 21200), (95000, 95500)]
+    assert offsets == (1000000, 1001000) and dict(failed) == {("decode", "compute"): 1}
+    assert len(submits) == 4 and blocks == [(97000, 98000)]
+
+
+def test_baseline_reads_the_log_records() -> None:
+    job = "[CPU-EXPERT-POOL-JOB] token={} job=0 layer={} submit=2us compute_start=5us compute_end=9us"
+    log = "\n".join([job.format(1, 26) + " host_submit_ns=12000", job.format(1, -1)])
+    assert BASELINE["expert_jobs"](log) == [(15000, 19000, 26), (15000, 19000, -1)]
+
+    lines = []
+    for _ in range(2):
+        for role in ("gate", "up", "down"):
+            lines += [f"[SYCL-Q4R-PLAN] expert layer={i} role={role} index=0 resident={int(i < 26)}" for i in range(40)]
+    warmup = [f"[MOE-EXEC-TRACE] dev 0 layer {i}: cpu (p=0.06)" for i in (25, 26)]
+    prompt = ["[MOE-EXEC-TRACE] dev 0 layer 25: cpu (p=1.00)", "[MOE-EXEC-TRACE] dev 0 layer 26: ring (p=1.00)"]
+    resident, order, arms = BASELINE["layer_plan"]("\n".join(lines + warmup + prompt))
+    assert sum(resident.values()) == 26 and order == [26]
+    assert dict(arms[25]) == {"cpu": 1} and dict(arms[26]) == {"ring": 1}
+    with pytest.raises(ValueError, match="incomplete placement"):
+        BASELINE["layer_plan"]("\n".join(lines[1:] + warmup + prompt))
+
+    split = {"backend": "CPU", "edges": [{"consumer": "cache_k_l7_(view)"}, {"consumer": "node_1"}]}
+    assert BASELINE["host_attention"]([{"splits": [split]}]) == {7}
+    with pytest.raises(ValueError, match="outside the CPU"):
+        BASELINE["host_attention"]([{"splits": [split, dict(split, backend="SYCL0")]}])
+
+
+def test_baseline_layer_regions_need_every_refresh_once() -> None:
+    row = "[Q4R-IDS] layer={0} consumer=blk.{0}.ffn_gate_exps.weight mode=refresh bytes=1 begin_ns=1 end_ns={1}"
+    lines = [row.format(0, 5)] + [row.format(i, 1000 + i) for i in range(39)]
+    splits = [{"split": 0, "begin_ns": 900, "end_ns": 950}, {"split": 90, "begin_ns": 960, "end_ns": 2000}]
+    graphs = [{"phase": "prompt", "splits": splits}, {"phase": "decode", "splits": []}]
+    regions = BASELINE["layer_regions"]("\n".join(lines), graphs)
+    assert list(regions.values()) == [[(900, 1000)], [(1000, 1025)], [(1025, 1026)], [(1026, 2000)]]
+    assert BASELINE["within"]([(990, 1010), (1030, 1040)], [(1000, 1025), (1026, 2000)]) == [(1000, 1010), (1030, 1040)]
+    with pytest.raises(ValueError, match="once each"):
+        BASELINE["layer_regions"]("\n".join(lines[:-1]), graphs)
+
+
+def test_baseline_suffix_jobs_must_match_their_layer_batch() -> None:
+    label = BASELINE["label_suffix"]
+    dots = [(100, 26), (110, 26), (500, 27)]
+    jobs = [(120, 130, -1), (140, 150, -1), (160, 170, -1), (520, 530, -1), (540, 550, -1), (560, 570, -1)]
+    assert [j[2] for j in label(jobs, [26, 27], dots)] == [26] * 3 + [27] * 3
+    with pytest.raises(ValueError, match="do not match"):
+        label(jobs[:-1], [26, 27], dots)
+    with pytest.raises(ValueError, match="do not match"):
+        label(jobs, [27, 26], dots)
+    late = jobs[:2] + [(505, 510, -1)] + jobs[3:]
+    with pytest.raises(ValueError, match="outside its layer-batch"):
+        label(late, [26, 27], dots)
+    early = [(80, 85, -1), (86, 87, -1), (90, 95, -1)] + jobs[3:]
+    with pytest.raises(ValueError, match="outside its layer-batch"):
+        label(early, [26, 27], dots)
+
+
 if __name__ == "__main__":
-    sys.exit(subprocess.call([sys.executable, "-m", "pytest", __file__, "-q"]))
+    sys.exit(pytest.main([__file__, "-q"]))

@@ -265,7 +265,10 @@ struct kv_zone_block {
 // How many of `layer_bytes`, allocated in order one allocation a layer (each
 // from the first allocator with room, as the tiered KV allocator does), land
 // before the first that does not. Works on its own copy of `zone`.
-size_t kv_layers_allocatable(kv_zone_model zone, const std::vector<size_t> & layer_bytes);
+// `ahead` are allocations made before the layers (the decode room's slots); they are made all together or not at all.
+size_t kv_layers_allocatable(kv_zone_model               zone,
+                             const std::vector<size_t> & layer_bytes,
+                             const std::vector<size_t> & ahead = {});
 
 // The optional layout copies a device could release for its KV (an optional
 // copy yields to runtime KV, unified_cache_entry::optional_layout), as its fit
@@ -277,6 +280,7 @@ struct kv_optional_layouts {
     kv_zone_model              zone;
     std::vector<kv_zone_block> copies;
     std::vector<size_t>        bytes;  // same indexing as copies
+    std::vector<size_t>        ahead;  // allocations the zone takes before the KV layers: unheld decode room slots
 };
 
 // Which copies to release so more of `layer_bytes` land, as groups: a group is

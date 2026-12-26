@@ -129,6 +129,10 @@ bool                      test_moe_admission_entry_reusable(bool     valid,
                                                             bool     names_staged_ring,
                                                             uint64_t entry_graph_seq,
                                                             uint64_t graph_seq);
+// The graph-local ID snapshot a layer's roles share: test_moe_ids_snapshot returns what a role's call is handed for `ids`
+// (a copy on the graph's first call, the held copy after), and test_moe_ids_snapshot_new_graph is the graph boundary.
+bool                      test_moe_ids_snapshot(ggml_backend_t backend, const ggml_tensor * ids, std::vector<int32_t> * out);
+void                      test_moe_ids_snapshot_new_graph();
 // A staged slot's lifetime (llama.cpp-o9uw). reserve_ring gives the backend's phase (making it when it has none) a ring
 // of n_slots slots of slot_bytes, in two regions, its barriers on the backend's queue, as the first claimed layer's
 // ring_ready() reserves one; acquire_slot takes a slot of it as stage_window() does; staged_ring_upload uploads

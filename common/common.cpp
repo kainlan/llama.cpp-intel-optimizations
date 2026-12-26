@@ -1256,9 +1256,11 @@ struct common_draft_model {
         mparams(common_model_params_to_llama(params)),
         cparams(common_context_params_to_llama(params)) {
         if (spec_mtp) {
-            cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            cparams.ctx_type      = LLAMA_CONTEXT_TYPE_MTP;
+            mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP;
         }
-        cparams.n_rs_seq = 0;
+        cparams.n_rs_seq      = 0;
+        mparams.n_rs_seq_hint = 0;  // as the draft's own load says (common_speculative_init_result)
     }
 
     common_draft_model(const common_draft_model &)             = delete;
@@ -2362,6 +2364,26 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         const uint32_t n_batch =
             params.n_ctx > 0 ? std::min((uint32_t) params.n_batch, (uint32_t) params.n_ctx) : (uint32_t) params.n_batch;
         mparams.n_ubatch_hint = params.n_ubatch > 0 ? std::min(n_batch, (uint32_t) params.n_ubatch) : n_batch;
+    }
+
+    // the rollback sequences common_context_params_to_llama gives the context
+    mparams.n_rs_seq_hint = params.speculative.need_n_rs_seq();
+
+    // the logical batch, clamped to a named context as llama_context clamps it, and the sequences
+    mparams.n_batch_hint = 0;
+    if (params.n_batch > 0) {
+        mparams.n_batch_hint =
+            params.n_ctx > 0 ? std::min((uint32_t) params.n_batch, (uint32_t) params.n_ctx) : (uint32_t) params.n_batch;
+    }
+    mparams.n_seq_max_hint = params.n_parallel > 0 ? (uint32_t) params.n_parallel : 0;
+
+    // what makes the context's KV cache refuse a decode KV room, beside flash attention off (flash_attn_type_hint)
+    mparams.kv_hint = 0;
+    if (!params.kv_unified && params.n_parallel > 1) {
+        mparams.kv_hint |= LLAMA_KV_HINT_SPLIT_STREAMS;
+    }
+    if (params.cache_type_k != GGML_TYPE_F16 || params.cache_type_v != GGML_TYPE_F16) {
+        mparams.kv_hint |= LLAMA_KV_HINT_NOT_F16;
     }
 
     return mparams;

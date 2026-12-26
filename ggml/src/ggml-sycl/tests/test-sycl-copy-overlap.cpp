@@ -257,11 +257,17 @@ static std::string drm_delta_fields(const char * prefix, const drm_snapshot & be
 }
 
 // Which of the cache's queue objects `q` is. Compute first: the DMA accessor itself falls back to the compute queue.
+// Compared by address and by value: two queue objects can wrap one queue, and then a copy "on the BCS queue" is a copy
+// on the compute queue.
+static bool is_same_queue(const sycl::queue & a, const sycl::queue & b) {
+    return &a == &b || a == b;
+}
+
 static const char * queue_identity(const sycl::queue * q, ggml_sycl::unified_cache & cache) {
-    if (q == &cache.get_queue()) {
+    if (is_same_queue(*q, cache.get_queue())) {
         return "compute";
     }
-    if (q == &cache.get_dma_queue()) {
+    if (is_same_queue(*q, cache.get_dma_queue())) {
         return "dma";
     }
     return "bcs";

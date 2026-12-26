@@ -535,6 +535,40 @@ static void test(const char * executable) {
                (default_params.n_ubatch_auto ? 0u : (uint32_t) default_params.n_ubatch));
     }
 
+    // A draft that rolls the target's recurrent state back reaches the load as the n_rs_seq the context is created with
+    {
+        common_params rs_params;
+        assert(common_model_params_to_llama(rs_params).n_rs_seq_hint == 0);
+        rs_params.speculative.types       = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        rs_params.speculative.draft.n_max = 3;
+        assert(common_model_params_to_llama(rs_params).n_rs_seq_hint == 3);
+        assert(common_context_params_to_llama(rs_params).n_rs_seq == 3);
+    }
+
+    // The batch and the sequences reach the load as the context will have them, the batch within a named context
+    {
+        common_params batch_params;
+        batch_params.n_batch    = 4096;
+        batch_params.n_parallel = 4;
+        assert(common_model_params_to_llama(batch_params).n_batch_hint == 4096);
+        assert(common_model_params_to_llama(batch_params).n_seq_max_hint == 4);
+
+        // the KV facts the load cannot read from the model
+        common_params kv_params;
+        assert(common_model_params_to_llama(kv_params).kv_hint == 0);
+        kv_params.n_parallel = 4;
+        assert(common_model_params_to_llama(kv_params).kv_hint == LLAMA_KV_HINT_SPLIT_STREAMS);
+        kv_params.kv_unified = true;
+        assert(common_model_params_to_llama(kv_params).kv_hint == 0);
+        kv_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        assert(common_model_params_to_llama(kv_params).kv_hint == 0);  // flash attention has its own hint
+        kv_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        kv_params.cache_type_v    = GGML_TYPE_Q8_0;
+        assert(common_model_params_to_llama(kv_params).kv_hint == LLAMA_KV_HINT_NOT_F16);
+        batch_params.n_ctx = 1024;
+        assert(common_model_params_to_llama(batch_params).n_batch_hint == 1024);
+    }
+
     // -fa reaches the model load as llama_model_params::flash_attn_type_hint, so a load without flash attention plans
     // room for attention without it.
     {

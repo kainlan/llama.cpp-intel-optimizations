@@ -1135,9 +1135,12 @@ static void get_rows_q6_k_aos_sycl(ggml_backend_sycl_context & ctx,
     const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, blocks_per_row, block_dims[2]);
     for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
         const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), blocks_per_row);
-        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-            k_get_rows_q6_k_aos<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03, s10,
-                                       s11, s12, i10_0, item_ct1);
+        ggml_sycl_profile_op(*stream, "sycl.getrows", [&] {
+            return stream->parallel_for(
+                sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+                    k_get_rows_q6_k_aos<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03,
+                                               s10, s11, s12, i10_0, item_ct1);
+                });
         });
     }
 
@@ -1212,9 +1215,12 @@ static void get_rows_q4_k_aos_sycl(ggml_backend_sycl_context & ctx,
     const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
     for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
         const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
-        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-            k_get_rows_q4_k_aos<float>(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2, s3, nb01, nb02, nb03, s10, s11,
-                                       s12, i10_0, item_ct1);
+        ggml_sycl_profile_op(*stream, "sycl.getrows", [&] {
+            return stream->parallel_for(
+                sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+                    k_get_rows_q4_k_aos<float>(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2, s3, nb01, nb02, nb03, s10,
+                                               s11, s12, i10_0, item_ct1);
+                });
         });
     }
 
@@ -1328,11 +1334,13 @@ static void get_rows_q6_k_soa_sycl(ggml_backend_sycl_context & ctx,
     const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, blocks_per_row, block_dims[2]);
     for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
         const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), blocks_per_row);
-        evt = stream->parallel_for(
-            sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-                k_get_rows_q6_k_soa<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03,
-                                           s10, s11, s12, row_offset, total_nrows, i10_0, item_ct1);
-            });
+        evt = ggml_sycl_profile_op(*stream, "sycl.getrows", [&] {
+            return stream->parallel_for(
+                sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+                    k_get_rows_q6_k_soa<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03,
+                                               s10, s11, s12, row_offset, total_nrows, i10_0, item_ct1);
+                });
+        });
     }
     if (ggml_sycl_wait_after_get_rows_q6_k_soa()) {
         evt.wait_and_throw();
@@ -1516,9 +1524,13 @@ static void get_rows_q6_k_coalesced_sycl(ggml_backend_sycl_context & ctx,
     const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, blocks_per_row, block_dims[2]);
     for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
         const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), blocks_per_row);
-        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-            k_get_rows_q6_k_coalesced<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03,
-                                             s10, s11, s12, row_offset, d_offset, row_quants_bytes, i10_0, item_ct1);
+        ggml_sycl_profile_op(*stream, "sycl.getrows", [&] {
+            return stream->parallel_for(
+                sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+                    k_get_rows_q6_k_coalesced<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02,
+                                                     nb03, s10, s11, s12, row_offset, d_offset, row_quants_bytes, i10_0,
+                                                     item_ct1);
+                });
         });
     }
 
@@ -1685,9 +1697,11 @@ static void get_rows_q6_k_coalesced_variable_sycl(ggml_backend_sycl_context & ct
     sycl::range<3> grid(1, blocks_per_row, nrows);
     sycl::range<3> block(1, 1, 64);
 
-    stream->parallel_for(sycl::nd_range<3>(grid * block, block), [=](sycl::nd_item<3> item) {
-        k_get_rows_q6_k_coalesced_variable<dst_t>(src0_dd, src1_dd, dst_dd, blocks_per_row, row_quants_bytes,
-                                                  total_nrows, row_offset, item);
+    ggml_sycl_profile_op(*stream, "sycl.getrows", [&] {
+        return stream->parallel_for(sycl::nd_range<3>(grid * block, block), [=](sycl::nd_item<3> item) {
+            k_get_rows_q6_k_coalesced_variable<dst_t>(src0_dd, src1_dd, dst_dd, blocks_per_row, row_quants_bytes,
+                                                      total_nrows, row_offset, item);
+        });
     });
 
     GGML_UNUSED(dst);
@@ -1809,9 +1823,12 @@ static void get_rows_q4_0_coalesced_sycl(ggml_backend_sycl_context & ctx,
     const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
     for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
         const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
-        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-            k_get_rows_q4_0_coalesced<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03,
-                                             s10, s11, s12, row_offset, d_offset, i10_0, item_ct1);
+        ggml_sycl_profile_op(*stream, "sycl.getrows", [&] {
+            return stream->parallel_for(
+                sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+                    k_get_rows_q4_0_coalesced<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02,
+                                                     nb03, s10, s11, s12, row_offset, d_offset, i10_0, item_ct1);
+                });
         });
     }
 
@@ -1898,9 +1915,12 @@ static void get_rows_q8_0_aos_sycl(ggml_backend_sycl_context & ctx,
     const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
     for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
         const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
-        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-            k_get_rows_q8_0_aos<float>(src0_dd, src1_dd, dst_dd, ne00, ne10, ne11, ne01, ne12, s1, s2, s3, nb01, nb02,
-                                       nb03, s10, s11, s12, i10_0, item_ct1);
+        ggml_sycl_profile_op(*stream, "sycl.getrows", [&] {
+            return stream->parallel_for(
+                sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+                    k_get_rows_q8_0_aos<float>(src0_dd, src1_dd, dst_dd, ne00, ne10, ne11, ne01, ne12, s1, s2, s3, nb01,
+                                               nb02, nb03, s10, s11, s12, i10_0, item_ct1);
+                });
         });
     }
 
@@ -2012,9 +2032,12 @@ static void get_rows_q8_0_aos_pair_sycl(ggml_backend_sycl_context & ctx,
     const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
     for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
         const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
-        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-            k_get_rows_q8_0_aos_pair(src0_dd, src1_dd, dst_dd, ne00, ne10, ne11, ne01, ne12, s1, s2, s3, nb01, nb02,
-                                     nb03, s10, s11, s12, i10_0, item_ct1);
+        ggml_sycl_profile_op(*stream, "sycl.getrows", [&] {
+            return stream->parallel_for(
+                sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+                    k_get_rows_q8_0_aos_pair(src0_dd, src1_dd, dst_dd, ne00, ne10, ne11, ne01, ne12, s1, s2, s3, nb01,
+                                             nb02, nb03, s10, s11, s12, i10_0, item_ct1);
+                });
         });
     }
 
@@ -2133,9 +2156,12 @@ static void get_rows_q8_0_coalesced_sycl(ggml_backend_sycl_context & ctx,
     const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
     for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
         const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
-        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-            k_get_rows_q8_0_coalesced<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02, nb03,
-                                             s10, s11, s12, row_offset, d_offset, i10_0, item_ct1);
+        ggml_sycl_profile_op(*stream, "sycl.getrows", [&] {
+            return stream->parallel_for(
+                sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+                    k_get_rows_q8_0_coalesced<float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02,
+                                                     nb03, s10, s11, s12, row_offset, d_offset, i10_0, item_ct1);
+                });
         });
     }
 
@@ -2180,10 +2206,13 @@ static void get_rows_sycl_reorder(ggml_backend_sycl_context & ctx,
     const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
     for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
         const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
-        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-            k_get_rows_reorder<qk, qr, kbn_plane, dq_reorder, float>(src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2,
-                                                                     s3, nb01, nb02, nb03, s10, s11, s12, row_offset,
-                                                                     d_offset, plane_rows, i10_0, item_ct1);
+        ggml_sycl_profile_op(*stream, "sycl.getrows", [&] {
+            return stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                                        [=](sycl::nd_item<3> item_ct1) {
+                                            k_get_rows_reorder<qk, qr, kbn_plane, dq_reorder, float>(
+                                                src0_dd, src1_dd, dst_dd, ne00, ne01, ne12, s1, s2, s3, nb01, nb02,
+                                                nb03, s10, s11, s12, row_offset, d_offset, plane_rows, i10_0, item_ct1);
+                                        });
         });
     }
 
@@ -2255,9 +2284,12 @@ static void get_rows_sycl(ggml_backend_sycl_context & ctx,
     const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
     for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
         const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
-        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-            k_get_rows<qk, qr, dq>(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2, s3, nb01, nb02, nb03, s10, s11, s12,
-                                   i10_0, item_ct1);
+        ggml_sycl_profile_op(*stream, "sycl.getrows", [&] {
+            return stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                                        [=](sycl::nd_item<3> item_ct1) {
+                                            k_get_rows<qk, qr, dq>(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2, s3,
+                                                                   nb01, nb02, nb03, s10, s11, s12, i10_0, item_ct1);
+                                        });
         });
     }
 
@@ -2296,11 +2328,13 @@ static void get_rows_sycl_float(ggml_backend_sycl_context & ctx,
         const int64_t rows_per_launch = get_rows_rows_per_launch(ne11 * ne12, block_num_x, block_dims[2]);
         for (int64_t i10_0 = 0; i10_0 < ne10; i10_0 += rows_per_launch) {
             const sycl::range<3> block_nums(ne11 * ne12, std::min(rows_per_launch, ne10 - i10_0), block_num_x);
-            stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
-                                 [=](sycl::nd_item<3> item_ct1) {
-                                     k_get_rows_float(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2, s3, nb01, nb02,
-                                                      nb03, s10, s11, s12, i10_0, item_ct1);
-                                 });
+            ggml_sycl_profile_op(*stream, "sycl.getrows", [&] {
+                return stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                                            [=](sycl::nd_item<3> item_ct1) {
+                                                k_get_rows_float(src0_dd, src1_dd, dst_dd, ne00, ne12, s1, s2, s3, nb01,
+                                                                 nb02, nb03, s10, s11, s12, i10_0, item_ct1);
+                                            });
+            });
         }
     }
 

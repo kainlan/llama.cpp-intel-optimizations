@@ -135,18 +135,24 @@ static int                   g_reserve_calls  = 0;
 static uint64_t              g_reserve_txn    = 0;
 static int32_t               g_reserve_dev    = -2;
 static std::vector<uint64_t> g_reserve_chunks;
-static uint32_t              g_reserve_n_ctx = 0;
+static uint32_t              g_reserve_n_ctx      = 0;
+static uint32_t              g_reserve_n_contexts = 0;
+static uint64_t              g_reserve_nextn      = 0;
 
 static bool fake_reserve(struct ggml_sycl_load_txn txn,
                          int32_t                   device,
                          const uint64_t *          chunk_bytes,
                          uint32_t                  n_chunks,
-                         uint32_t                  n_ctx) {
+                         uint32_t                  n_ctx,
+                         uint32_t                  n_contexts,
+                         uint64_t                  nextn_bytes) {
     g_reserve_calls++;
+    g_reserve_nextn = nextn_bytes;
     g_reserve_txn = txn.id;
     g_reserve_dev = device;
     g_reserve_chunks.assign(chunk_bytes, chunk_bytes + n_chunks);
-    g_reserve_n_ctx = n_ctx;
+    g_reserve_n_ctx      = n_ctx;
+    g_reserve_n_contexts = n_contexts;
     return g_reserve_answer;
 }
 
@@ -448,7 +454,7 @@ int main() {
         // a null proc reserves nothing and says so
         llama_sycl_l4_procs none;
         g_reserve_calls = 0;
-        CHECK(!llama_sycl_l4_reserve_compute_term(none, ggml_sycl_load_txn{ 9 }, 0, { 100 }, 4096),
+        CHECK(!llama_sycl_l4_reserve_compute_term(none, ggml_sycl_load_txn{ 9 }, 0, { 100 }, 4096, 1),
               "a null reserve proc was read as reserved");
         CHECK(g_reserve_calls == 0, "a null reserve proc was called");
         CHECK(!none.load_terms_available(), "an empty table reports the load terms");
@@ -457,17 +463,23 @@ int main() {
         llama_sycl_l4_procs procs;
         procs.reserve_term = &fake_reserve;
         g_reserve_answer   = true;
-        CHECK(llama_sycl_l4_reserve_compute_term(procs, ggml_sycl_load_txn{ 44 }, 1, { 1618052864, 536870912 }, 262144),
+        CHECK(llama_sycl_l4_reserve_compute_term(procs, ggml_sycl_load_txn{ 44 }, 1, { 1618052864, 536870912 }, 262144,
+                                                 2),
               "a reserved term was read as not reserved");
         CHECK(g_reserve_calls == 1 && g_reserve_txn == 44 && g_reserve_dev == 1 && g_reserve_n_ctx == 262144 &&
+                  g_reserve_n_contexts == 2 && g_reserve_nextn == 0 &&
                   g_reserve_chunks == std::vector<uint64_t>({ 1618052864ull, 536870912ull }),
               "the reserve arguments were not forwarded");
         // an empty list is forwarded as an empty list (the backend decides), not dropped here
-        CHECK(llama_sycl_l4_reserve_compute_term(procs, ggml_sycl_load_txn{ 44 }, 0, {}, 262144) &&
+        CHECK(llama_sycl_l4_reserve_compute_term(procs, ggml_sycl_load_txn{ 44 }, 0, {}, 262144, 1) &&
                   g_reserve_calls == 2 && g_reserve_chunks.empty(),
               "an empty chunk list was not forwarded");
+        // the h_nextn device bytes of an MTP head go with the term
+        CHECK(llama_sycl_l4_reserve_compute_term(procs, ggml_sycl_load_txn{ 44 }, 0, { 1 }, 262144, 2, 67141632) &&
+                  g_reserve_nextn == 67141632,
+              "the next-n bytes were not forwarded");
         g_reserve_answer = false;
-        CHECK(!llama_sycl_l4_reserve_compute_term(procs, ggml_sycl_load_txn{ 44 }, 1, { 1 }, 262144),
+        CHECK(!llama_sycl_l4_reserve_compute_term(procs, ggml_sycl_load_txn{ 44 }, 1, { 1 }, 262144, 1),
               "a refused reservation was read as reserved");
         g_reserve_answer = true;
 

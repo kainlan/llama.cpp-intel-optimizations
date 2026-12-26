@@ -3685,10 +3685,18 @@ common_speculative_init_result::common_speculative_init_result(
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
 
+    // the draft model's load sizes its context state for the rollback sequences of the draft context, not the target's
+    mparams.n_rs_seq_hint = cparams.n_rs_seq;
+
     std::string model_path;
     if (has_draft) {
         model_path = params.speculative.draft.mparams.path;
         LOG_INF("%s: loading draft model '%s'\n", __func__, model_path.c_str());
+
+        // the one context this model gets is the draft context, so its load measures that one alone
+        if (spec_mtp) {
+            mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP;
+        }
 
         llama_model * model_dft = common_model_load(params.speculative.draft.mparams.get_paths(), mparams);
         if (model_dft == NULL) {

@@ -104,7 +104,8 @@ _REFUSAL = (
 _PARAMS = "inline llama_context_params llama_load_measure_context_params(const llama_load_measure_shape & shape)"
 _SHAPE = (
     "inline llama_load_measure_shape llama_load_measure_shape_resolve(uint32_t n_ctx_hint, uint32_t n_ubatch_hint, "
-    "uint32_t n_ctx_train)"
+    "uint32_t n_ctx_train, uint32_t n_rs_seq_hint = 0, enum llama_context_type ctx_type_hint = "
+    "LLAMA_CONTEXT_TYPE_DEFAULT)"
 )
 _SHAPE_FALLBACK = "const uint32_t n_ubatch = n_ubatch_hint != 0 ? n_ubatch_hint : llama_auto_ubatch_ladder[0];"
 _SHAPE_N_CTX = "const uint32_t n_ctx = llama_load_measure_n_ctx(named ? n_ctx_hint : 0, n_ctx_train);"
@@ -229,6 +230,9 @@ def params_ok(code: str) -> bool:
         z("params.n_ubatch = shape.n_ubatch;") in b
         and z("params.n_ctx = shape.n_ctx;") in b
         and z("params.n_batch = std::max(params.n_batch, params.n_ubatch);") in b
+        and z("params.n_rs_seq = shape.n_rs_seq;") in b
+        and z("shape.n_rs_seq = n_rs_seq_hint;") in s
+        and z("shape.ctx_type = ctx_type_hint;") in s
         and "512" not in b
         and z(_SHAPE_FALLBACK) in s
         and "512" not in s
@@ -261,6 +265,8 @@ def stage_measure_ok(code: str) -> bool:
         "if (dummies.failed())",
         'out.refusal = llama_load_measure_refusal_text(stage, -1, "a weight stand-in buffer was refused"); return out;',
         "llama_load_measure_result measured = llama_load_measure(model, shape, load_txn, stage);",
+        "llama_load_measure_count_draft(measured, model.get_load_mtp(), model.hparams.n_layer_nextn, shape,",
+        "return llama_load_measure(model, draft_shape, load_txn, stage);",
         "llama_load_measure_log_trace(measured);",
         "return measured;",
     ]
@@ -718,6 +724,9 @@ def test_the_measure_shape_comes_from_the_ladder():
     # the caller's micro-batch dropped for the fixed rung the measure ran at before the shape reached it
     assert not params_ok(code.replace(b, mutate(b, "params.n_ubatch = shape.n_ubatch;",
                                                 "params.n_ubatch = llama_auto_ubatch_ladder[0];"), 1))
+    # the caller's rollback sequences dropped on the way to the measure context
+    assert not params_ok(code.replace(b, mutate(b, "params.n_rs_seq = shape.n_rs_seq;", ""), 1))
+    assert not params_ok(code.replace(s, mutate(s, "shape.n_rs_seq = n_rs_seq_hint;", ""), 1))
 
 
 def test_one_per_chunk_peak():
@@ -742,6 +751,8 @@ def test_stage_measure_mutants():
         ("a refused stand-in ignored", "if (dummies.failed()) {", "if (false) {"),
         ("the measure at a fixed stage", "llama_load_measure(model, shape, load_txn, stage);", "llama_load_measure(model, shape, load_txn, GGML_SYCL_MEASURE_STAGE_PROBE);"),
         ("the trace not logged", "llama_load_measure_log_trace(measured);", ""),
+        ("the draft measured at the target's shape", "return llama_load_measure(model, draft_shape, load_txn, stage);",
+         "return llama_load_measure(model, shape, load_txn, stage);"),
     ]:
         assert not stage_measure_ok(code.replace(b, mutate(b, old, new), 1)), f"mutant {name!r} slipped through"
     f = function_body(code, _STAGE_FAIL)
@@ -1220,7 +1231,7 @@ def inventory_shape_ok(model_code: str) -> bool:
           "hparams.n_ctx_train).n_ubatch;") in model_code
         and model_code.count(z("inventory.n_ubatch_measure =")) == 1
         and helper.endswith(z("{ return llama_load_measure_shape_resolve(model.get_n_ctx_hint(), "
-                              "model.get_n_ubatch_hint(), model.hparams.n_ctx_train); }"))
+                              "model.get_n_ubatch_hint(), model.hparams.n_ctx_train, model.get_n_rs_seq_hint(), model.get_ctx_type_hint()); }"))
     )
 
 
@@ -1236,6 +1247,9 @@ def test_the_inventory_carries_the_measured_micro_batch():
         assert not inventory_shape_ok(mutate(code, sent, new)), f"mutant {name!r} slipped through"
     helper = function_body(code, _MODEL_SHAPE)
     assert not inventory_shape_ok(code.replace(helper, mutate(helper, "model.get_n_ubatch_hint()", "0"), 1))
+    assert not inventory_shape_ok(code.replace(helper, mutate(helper, "model.get_n_rs_seq_hint()", "0"), 1))
+    assert not inventory_shape_ok(
+        code.replace(helper, mutate(helper, "model.get_ctx_type_hint()", "LLAMA_CONTEXT_TYPE_DEFAULT"), 1))
 
 
 def test_mutant_measure_rides_the_envelope_again_fails():
@@ -1256,6 +1270,40 @@ def test_mutant_measure_rides_the_envelope_again_fails():
     assert not stage_order_ok(
         code.replace(z(request), z(envelope_shape), 1)
     ), "the requested shape read from the envelope slipped through"
+
+
+# A draft model in a file of its own is loaded in three places, the fit's params, the speculative init and imatrix, and
+# all say that the MTP context is the one the load's caller creates (llama_model_params::ctx_type_hint). Without it
+# qwen4exp refuses a file that has only a head.
+_FIT_DRAFT_HINT = (
+    "if (spec_mtp) { cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP; mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP; }"
+    " cparams.n_rs_seq = 0; mparams.n_rs_seq_hint = 0;"
+)
+_INIT_DRAFT_HINT = "if (spec_mtp) { mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP; }"
+_INIT_DRAFT_LOAD = "llama_model * model_dft = common_model_load("
+_IMATRIX_DRAFT_LOAD = (
+    "mparams_sidecar.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP; model_draft.reset(llama_model_load_from_file("
+)
+
+
+def draft_hint_ok(common_code: str, speculative_code: str, imatrix_code: str) -> bool:
+    return (z(_FIT_DRAFT_HINT) in common_code
+            and z(_INIT_DRAFT_HINT + " " + _INIT_DRAFT_LOAD) in speculative_code
+            and z(_IMATRIX_DRAFT_LOAD) in imatrix_code)
+
+
+def test_every_draft_load_hints_the_mtp_context():
+    common = code_of((ROOT / "common/common.cpp").read_text())
+    speculative = code_of((ROOT / "common/speculative.cpp").read_text())
+    imatrix = code_of((ROOT / "tools/imatrix/imatrix.cpp").read_text())
+    assert draft_hint_ok(common, speculative, imatrix)
+    hint = "mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP;"
+    assert not draft_hint_ok(mutate(common, hint, ""), speculative, imatrix), "the fit's draft params lost the hint"
+    rs_hint = "mparams.n_rs_seq_hint = 0;"
+    assert not draft_hint_ok(mutate(common, rs_hint, ""), speculative, imatrix), "the fit counts the target's rollback"
+    assert not draft_hint_ok(common, mutate(speculative, hint, ""), imatrix), "the draft's load lost the hint"
+    sidecar_hint = "mparams_sidecar.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP;"
+    assert not draft_hint_ok(common, speculative, mutate(imatrix, sidecar_hint, "")), "imatrix's draft lost the hint"
 
 
 if __name__ == "__main__":

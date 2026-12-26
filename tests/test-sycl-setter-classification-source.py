@@ -61,6 +61,7 @@ CLASSIFICATION = {
     "set_nextn_layer_offset": MEASURED,
     "set_n_threads": NONE,
     "set_abort_callback": NONE,
+    "set_check_batch": NONE,
     "set_h_nextn_rows": NONE,
 }
 
@@ -176,8 +177,8 @@ def test_every_setter_is_classified():
     )
 
 
-def test_classification_has_fifteen_setters():
-    assert len(CLASSIFICATION) == 15
+def test_classification_has_sixteen_setters():
+    assert len(CLASSIFICATION) == 16
 
 
 def test_each_row_holds_its_contract():

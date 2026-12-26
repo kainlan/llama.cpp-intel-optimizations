@@ -30,6 +30,15 @@
 //      runs in is the one the previous split established, so it keeps it.
 // Matmuls rank first so a split that has one is classified exactly as before.
 //
+// One thing outranks all of it. llama marks the graph of a check batch: a llama_decode call of 2 to 4 tokens of one
+// sequence that asks for every token's output, which speculative decoding sends to check a draft, on a model with
+// experts (src/llama-check-batch.h holds the rule). Such a graph is classified as decode at any row count: its splits
+// are keyed as decode splits and its routed matmuls try the decode routes. A dense model's stays on the prompt path, as
+// the last rows of a prompt do. A row count alone cannot tell those apart, so the mark is the caller's. The calls of
+// an MTP draft context that carry 1 to 4 tokens have the mark too, a draft step and the catch-up on a checked batch: the
+// first matmul can have several rows per token (qwen4exp projects a row per hyper-connection stream), which rule 1 would
+// read as a prompt.
+//
 // SYCL-free on purpose so tests/test-sycl-graph-phase.cpp can run it on
 // synthetic ggml graphs without a device.
 
@@ -44,7 +53,13 @@ inline bool graph_phase_is_token_lookup(const ggml_tensor * node) {
            table->ne[2] == 1 && table->ne[3] == 1 && rows->ne[1] == 1 && rows->ne[2] == 1 && rows->ne[3] == 1;
 }
 
-inline bool graph_phase_is_decode(ggml_tensor * const * nodes, int n_nodes, bool previous_is_decode) {
+inline bool graph_phase_is_decode(ggml_tensor * const * nodes,
+                                  int                   n_nodes,
+                                  bool                  previous_is_decode,
+                                  bool                  check_batch = false) {
+    if (check_batch) {
+        return true;
+    }
     const ggml_tensor * lookup = nullptr;
     for (int i = 0; i < n_nodes; i++) {
         const ggml_tensor * node = nodes[i];

@@ -13,6 +13,7 @@
 #include "ggml.h"
 
 #include "concat.hpp"
+#include "sycl-kernel-profiler.hpp"
 
 static inline size_t elem_size(ggml_type t) {
     return ggml_type_size(t) / ggml_blck_size(t);
@@ -98,20 +99,29 @@ static void concat_T_sycl(const T *x, const T *y, T *dst,
   sycl::range<3> gridDim(ne2, ne1, num_blocks);
   switch (dim) {
   case 0:
-      stream->parallel_for(sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE),
-                                          sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE)),
-                        [=](sycl::nd_item<3> item_ct1) { concat_T_dim0<T>(x, y, dst, ne0, ne00, item_ct1); });
+      ggml_sycl_profile_op(*stream, "sycl.concat", [&] {
+          return stream->parallel_for(
+              sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE),
+                                sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE)),
+              [=](sycl::nd_item<3> item_ct1) { concat_T_dim0<T>(x, y, dst, ne0, ne00, item_ct1); });
+      });
       break;
   case 1:
-      stream->parallel_for(sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE),
-                                          sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE)),
-                        [=](sycl::nd_item<3> item_ct1) { concat_T_dim1<T>(x, y, dst, ne0, ne01, item_ct1); });
+      ggml_sycl_profile_op(*stream, "sycl.concat", [&] {
+          return stream->parallel_for(
+              sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE),
+                                sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE)),
+              [=](sycl::nd_item<3> item_ct1) { concat_T_dim1<T>(x, y, dst, ne0, ne01, item_ct1); });
+      });
       break;
   // dim >=2 will be dispatched to the default path
   default:
-      stream->parallel_for(sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE),
-                                          sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE)),
-                        [=](sycl::nd_item<3> item_ct1) { concat_T_dim2<T>(x, y, dst, ne0, ne02, item_ct1); });
+      ggml_sycl_profile_op(*stream, "sycl.concat", [&] {
+          return stream->parallel_for(
+              sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE),
+                                sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE)),
+              [=](sycl::nd_item<3> item_ct1) { concat_T_dim2<T>(x, y, dst, ne0, ne02, item_ct1); });
+      });
       break;
   }
 }
@@ -129,31 +139,33 @@ static void concat_T_sycl_non_cont(
   sycl::range<3> gridDim(ne3, ne2, ne1);
   // One work-group of SYCL_CONCAT_BLOCK_SIZE lanes per (i3, i2, i1) row; the kernel strides i0 by the local range.
   // (1,1,1) ran every row on a single lane.
-  stream->parallel_for(
-      sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE),
-                        sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE)),
-      [=](sycl::nd_item<3> item_ct1) {
-      int64_t i3 = item_ct1.get_group(0);
-      int64_t i2 = item_ct1.get_group(1);
-      int64_t i1 = item_ct1.get_group(2);
+  ggml_sycl_profile_op(*stream, "sycl.concat", [&] {
+      return stream->parallel_for(
+          sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE),
+                            sycl::range<3>(1, 1, SYCL_CONCAT_BLOCK_SIZE)),
+          [=](sycl::nd_item<3> item_ct1) {
+              int64_t i3 = item_ct1.get_group(0);
+              int64_t i2 = item_ct1.get_group(1);
+              int64_t i1 = item_ct1.get_group(2);
 
-      int64_t o[4] = { 0, 0, 0, 0 };
-      o[dim]       = dim == 0 ? ne00 : (dim == 1 ? ne01 : (dim == 2 ? ne02 : ne03));
+              int64_t o[4] = { 0, 0, 0, 0 };
+              o[dim]       = dim == 0 ? ne00 : (dim == 1 ? ne01 : (dim == 2 ? ne02 : ne03));
 
-      const T * x;
+              const T * x;
 
-      for (int i0 = item_ct1.get_local_id(2); i0 < ne0; i0 += item_ct1.get_local_range(2)) {
-          if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
-              x = (const T *) (src0 + (i3) *nb03 + (i2) *nb02 + (i1) *nb01 + (i0) *nb00);
-          } else {
-              x = (const T *) (src1 + (i3 - o[3]) * nb13 + (i2 - o[2]) * nb12 + (i1 - o[1]) * nb11 +
-                                   (i0 - o[0]) * nb10);
-          }
+              for (int i0 = item_ct1.get_local_id(2); i0 < ne0; i0 += item_ct1.get_local_range(2)) {
+                  if (i0 < ne00 && i1 < ne01 && i2 < ne02 && i3 < ne03) {
+                      x = (const T *) (src0 + (i3) *nb03 + (i2) *nb02 + (i1) *nb01 + (i0) *nb00);
+                  } else {
+                      x = (const T *) (src1 + (i3 - o[3]) * nb13 + (i2 - o[2]) * nb12 + (i1 - o[1]) * nb11 +
+                                       (i0 - o[0]) * nb10);
+                  }
 
-          T *y = (T *)(dst + i3 * nb3 + i2 * nb2 + i1 * nb1 + i0 * nb0);
+                  T * y = (T *) (dst + i3 * nb3 + i2 * nb2 + i1 * nb1 + i0 * nb0);
 
-          *y = *x;
-      }
+                  *y = *x;
+              }
+          });
   });
 }
 

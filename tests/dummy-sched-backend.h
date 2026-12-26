@@ -103,6 +103,10 @@ struct dummy_sched_backend {
 
         b->device.context             = b.get();
         b->device.iface.get_type      = dev_type;
+        b->device.iface.get_props     = [](ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
+            *props = {};
+            props->type = dev->iface.get_type(dev);
+        };
         b->device.iface.supports_op   = dev_supports_op;
         b->device.iface.supports_buft = dev_supports_buft;
 

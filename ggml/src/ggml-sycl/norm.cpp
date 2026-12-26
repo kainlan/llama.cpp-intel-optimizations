@@ -4,6 +4,7 @@
 #include "ggml-sycl/gpu-arch.hpp"
 #include "ggml-sycl/mem-ops.hpp"
 #include "ggml-sycl/presets.hpp"
+#include "sycl-kernel-profiler.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -1466,11 +1467,13 @@ static void l2_norm_f32_sycl(const float * x,
     // ggml_l2_norm in llama_model_inkling2::graph::clip), which is not a multiple of WARP_SIZE.
     if (ncols < 1024) {
         const sycl::range<3> block_dims(1, 1, WARP_SIZE);
-        stream->submit([&](sycl::handler & cgh) {
-            cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nrows) * block_dims, block_dims),
-                             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                                 l2_norm_f32(x, dst, ncols, eps, item_ct1, nullptr, WARP_SIZE);
-                             });
+        ggml_sycl_profile_op(*stream, "sycl.norm", [&] {
+            return stream->submit([&](sycl::handler & cgh) {
+                cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nrows) * block_dims, block_dims),
+                                 [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                     l2_norm_f32(x, dst, ncols, eps, item_ct1, nullptr, WARP_SIZE);
+                                 });
+            });
         });
     } else {
         const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
@@ -1481,12 +1484,15 @@ static void l2_norm_f32_sycl(const float * x,
         the limit. To get the device limit, query
         info::device::max_work_group_size. Adjust the work-group size if needed.
         */
-        stream->submit([&](sycl::handler & cgh) {
-            sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
-            cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nrows) * block_dims, block_dims),
-                             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                                 l2_norm_f32(x, dst, ncols, eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size);
-                             });
+        ggml_sycl_profile_op(*stream, "sycl.norm", [&] {
+            return stream->submit([&](sycl::handler & cgh) {
+                sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
+                cgh.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nrows) * block_dims, block_dims),
+                                 [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                     l2_norm_f32(x, dst, ncols, eps, item_ct1, get_pointer(s_sum_acc_ct1),
+                                                 work_group_size);
+                                 });
+            });
         });
     }
 }
@@ -1811,37 +1817,38 @@ void ggml_sycl_op_rms_norm_back(ggml_backend_sycl_context & ctx, ggml_sycl::sycl
     int WG = std::max(WARP_SIZE, std::min(roundup((int) std::min<int64_t>(D, wg_cap), WARP_SIZE), wg_cap));
 
     // FP32 path: per-thread compensated accumulation + hierarchical reduction
-    q->submit([&](sycl::handler & cgh) {
-        const int nwarps_loc = std::max(1, WG / WARP_SIZE);
-        // store one partial value per warp (xx and xg) for cross-warp reduction
-        auto      l_xx       = sycl::local_accessor<sycl::float2, 1>(sycl::range<1>(nwarps_loc), cgh);
-        auto      l_xg       = sycl::local_accessor<sycl::float2, 1>(sycl::range<1>(nwarps_loc), cgh);
+    ggml_sycl_profile_op(*q, "sycl.norm", [&] {
+        return q->submit([&](sycl::handler & cgh) {
+            const int nwarps_loc = std::max(1, WG / WARP_SIZE);
+            // store one partial value per warp (xx and xg) for cross-warp reduction
+            auto      l_xx       = sycl::local_accessor<sycl::float2, 1>(sycl::range<1>(nwarps_loc), cgh);
+            auto      l_xg       = sycl::local_accessor<sycl::float2, 1>(sycl::range<1>(nwarps_loc), cgh);
 
-        cgh.parallel_for(
-            sycl::nd_range<3>(sycl::range<3>(1, 1, N) * sycl::range<3>(1, 1, WG), sycl::range<3>(1, 1, WG)),
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                const int row = item_ct1.get_group(2);
-                const int tid = item_ct1.get_local_id(2);
+            cgh.parallel_for(
+                sycl::nd_range<3>(sycl::range<3>(1, 1, N) * sycl::range<3>(1, 1, WG), sycl::range<3>(1, 1, WG)),
+                [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const int row = item_ct1.get_group(2);
+                    const int tid = item_ct1.get_local_id(2);
 
-                const int64_t i1 = row % n1;
-                const int64_t i2 = (row / n1) % n2;
-                const int64_t i3 = row / (n1 * n2);
+                    const int64_t i1 = row % n1;
+                    const int64_t i2 = (row / n1) % n2;
+                    const int64_t i3 = row / (n1 * n2);
 
-                const float * __restrict x_row = x_base + i3 * xs3 + i2 * xs2 + i1 * xs1;
-                const float * __restrict g_row = g_base + i3 * gs3 + i2 * gs2 + i1 * gs1;
-                float * __restrict d_row       = dx_base + i3 * ds3 + i2 * ds2 + i1 * ds1;
+                    const float * __restrict x_row = x_base + i3 * xs3 + i2 * xs2 + i1 * xs1;
+                    const float * __restrict g_row = g_base + i3 * gs3 + i2 * gs2 + i1 * gs1;
+                    float * __restrict d_row       = dx_base + i3 * ds3 + i2 * ds2 + i1 * ds1;
 
-                // per-thread accumulation (compensated by default)
-                float sum_xx = 0.f, sum_xg = 0.f;
+                    // per-thread accumulation (compensated by default)
+                    float sum_xx = 0.f, sum_xg = 0.f;
 #ifndef GGML_SYCL_RMS_BACK_FAST
-                float c_xx = 0.f, c_xg = 0.f;
+                    float c_xx = 0.f, c_xg = 0.f;
 #endif
-                for (int64_t col = tid; col < D; col += WG) {
-                    const float xv = x_row[col];
-                    const float gv = g_row[col];
+                    for (int64_t col = tid; col < D; col += WG) {
+                        const float xv = x_row[col];
+                        const float gv = g_row[col];
 #ifdef GGML_SYCL_RMS_BACK_FAST
-                    sum_xx += xv * xv;
-                    sum_xg += xv * gv;
+                        sum_xx += xv * xv;
+                        sum_xg += xv * gv;
 #else
                     float y1 = xv * xv - c_xx;
                     float t1 = sum_xx + y1;
@@ -1853,76 +1860,77 @@ void ggml_sycl_op_rms_norm_back(ggml_backend_sycl_context & ctx, ggml_sycl::sycl
                     c_xg     = (t2 - sum_xg) - y2;
                     sum_xg   = t2;
 #endif
-                }
+                    }
 
-                // warp-level reduction
-                sycl::float2 xx = sycl::float2(sum_xx,
+                    // warp-level reduction
+                    sycl::float2 xx = sycl::float2(sum_xx,
 #ifndef GGML_SYCL_RMS_BACK_FAST
-                                               c_xx
+                                                   c_xx
 #else
                                                0.f
 #endif
-                );
-                sycl::float2 xg = sycl::float2(sum_xg,
+                    );
+                    sycl::float2 xg = sycl::float2(sum_xg,
 #ifndef GGML_SYCL_RMS_BACK_FAST
-                                               c_xg
+                                                   c_xg
 #else
                                                0.f
 #endif
-                );
-                xx = warp_reduce_sum(xx, item_ct1);
-                xg = warp_reduce_sum(xg, item_ct1);
+                    );
+                    xx = warp_reduce_sum(xx, item_ct1);
+                    xg = warp_reduce_sum(xg, item_ct1);
 
-                // cross-warp reduction using local memory (single barrier)
-                const auto sub_group = item_ct1.get_sub_group();
-                const auto sg_id     = sub_group.get_group_linear_id();
-                const auto wi_in_sg  = sub_group.get_local_linear_id();
-                const int  nthreads  = item_ct1.get_local_range(2);
-                const int  nwarps    = nthreads / WARP_SIZE;
+                    // cross-warp reduction using local memory (single barrier)
+                    const auto sub_group = item_ct1.get_sub_group();
+                    const auto sg_id     = sub_group.get_group_linear_id();
+                    const auto wi_in_sg  = sub_group.get_local_linear_id();
+                    const int  nthreads  = item_ct1.get_local_range(2);
+                    const int  nwarps    = nthreads / WARP_SIZE;
 
-                sycl::float2 xx_total = xx;
-                sycl::float2 xg_total = xg;
-                if (nwarps > 1) {
-                    if (wi_in_sg == 0) {
-                        l_xx[sg_id] = xx;
-                        l_xg[sg_id] = xg;
+                    sycl::float2 xx_total = xx;
+                    sycl::float2 xg_total = xg;
+                    if (nwarps > 1) {
+                        if (wi_in_sg == 0) {
+                            l_xx[sg_id] = xx;
+                            l_xg[sg_id] = xg;
+                        }
+                        item_ct1.barrier(sycl::access::fence_space::local_space);
+
+                        if (sg_id == 0) {
+                            const unsigned wi_u = wi_in_sg;
+                            sycl::float2   xx_first =
+                                (wi_u < static_cast<unsigned>(nwarps)) ? l_xx[wi_u] : sycl::float2(0.f, 0.f);
+                            sycl::float2 xg_first =
+                                (wi_u < static_cast<unsigned>(nwarps)) ? l_xg[wi_u] : sycl::float2(0.f, 0.f);
+                            xx_total = warp_reduce_sum(xx_first, item_ct1);
+                            xg_total = warp_reduce_sum(xg_first, item_ct1);
+                        } else {
+                            // other subgroups keep their local totals; they'll be ignored
+                            xx_total = xx;
+                            xg_total = xg;
+                        }
+                        // ensure all threads see the first-subgroup result via broadcast below
                     }
-                    item_ct1.barrier(sycl::access::fence_space::local_space);
 
-                    if (sg_id == 0) {
-                        const unsigned wi_u = wi_in_sg;
-                        sycl::float2   xx_first =
-                            (wi_u < static_cast<unsigned>(nwarps)) ? l_xx[wi_u] : sycl::float2(0.f, 0.f);
-                        sycl::float2 xg_first =
-                            (wi_u < static_cast<unsigned>(nwarps)) ? l_xg[wi_u] : sycl::float2(0.f, 0.f);
-                        xx_total = warp_reduce_sum(xx_first, item_ct1);
-                        xg_total = warp_reduce_sum(xg_first, item_ct1);
-                    } else {
-                        // other subgroups keep their local totals; they'll be ignored
-                        xx_total = xx;
-                        xg_total = xg;
+                    // compute inv_r and coeff once per row and broadcast to the whole work-group
+                    float inv_r = 0.f;
+                    float coeff = 0.f;
+                    if (tid == 0) {
+                        const float sum_xx_f  = xx_total.x() + xx_total.y();
+                        const float sum_xdz_f = xg_total.x() + xg_total.y();
+                        const float mean_eps  = sum_xx_f / (float) D + eps;
+                        const float sum_eps   = sum_xx_f + eps * (float) D;
+                        inv_r                 = sycl::rsqrt(mean_eps);
+                        coeff                 = -sum_xdz_f / sum_eps;
                     }
-                    // ensure all threads see the first-subgroup result via broadcast below
-                }
+                    inv_r = sycl::group_broadcast(item_ct1.get_group(), inv_r);
+                    coeff = sycl::group_broadcast(item_ct1.get_group(), coeff);
 
-                // compute inv_r and coeff once per row and broadcast to the whole work-group
-                float inv_r = 0.f;
-                float coeff = 0.f;
-                if (tid == 0) {
-                    const float sum_xx_f  = xx_total.x() + xx_total.y();
-                    const float sum_xdz_f = xg_total.x() + xg_total.y();
-                    const float mean_eps  = sum_xx_f / (float) D + eps;
-                    const float sum_eps   = sum_xx_f + eps * (float) D;
-                    inv_r                 = sycl::rsqrt(mean_eps);
-                    coeff                 = -sum_xdz_f / sum_eps;
-                }
-                inv_r = sycl::group_broadcast(item_ct1.get_group(), inv_r);
-                coeff = sycl::group_broadcast(item_ct1.get_group(), coeff);
-
-                for (int64_t col = tid; col < D; col += WG) {
-                    d_row[col] = (g_row[col] + coeff * x_row[col]) * inv_r;
-                }
-            });
+                    for (int64_t col = tid; col < D; col += WG) {
+                        d_row[col] = (g_row[col] + coeff * x_row[col]) * inv_r;
+                    }
+                });
+        });
     });
 }
 

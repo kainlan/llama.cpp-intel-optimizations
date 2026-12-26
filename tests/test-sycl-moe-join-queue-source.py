@@ -55,7 +55,8 @@ THE CONTRACT.  With comments blanked:
      unified_cache_note_host_task(queue, joined).  So is the scale epilogue's host task
      (ggml_sycl_mul_mat_scale_epilogue, which scales a scaled MUL_MAT or MUL_MAT_ID dst that
      is in host memory, on the node's stream): `done = ggml_sycl_profile_submit(*stream, ...)`,
-     then unified_cache_note_host_task(*stream, done).  A later CPU expert job's inputs can
+     then unified_cache_note_host_task(*stream, done).  So is the step of the private
+     decode-room test (ggml_backend_sycl_test_kv_room_delayed_write), on the graphs' queue.  A later CPU expert job's inputs can
      wait on that host task, and a join posted before it would hold the host-task thread it
      needs.  The test programs under ggml-sycl/tests are not backend code and are not censused.
   L. (unified-cache.cpp) the latch: a host task or a join on a queue that is not a
@@ -315,6 +316,8 @@ def classify_host_task(name: str, heads: list[str]) -> str | None:
             return "q1-direct-host-join"
         if any(re.search(r"\bggml_sycl_mul_mat_scale_epilogue\s*\(", h) for h in heads):
             return "scale-epilogue"
+        if any(re.search(r"\bggml_backend_sycl_test_kv_room_delayed_write\s*\(", h) for h in heads):
+            return "test-room-step"
     if name == "cpu-dispatch.cpp":
         if any(re.search(r"cpu_submit_async\s*\(\s*gpu_q\b", h) for h in heads):
             return "cpu-submit-async"
@@ -347,6 +350,11 @@ def check_q1_host_join_recorded(code: str, host_task_pos: int) -> None:
 def check_scale_epilogue_recorded(code: str, host_task_pos: int) -> None:
     """The scale epilogue's host task at `host_task_pos` is recorded right after its submit returns."""
     check_recorded_after_submit(code, host_task_pos, SCALE_EPILOGUE_SUBMIT, "*stream", "scale epilogue host task")
+
+
+def check_test_room_step_recorded(code: str, host_task_pos: int) -> None:
+    """The decode-room test's sleeping step at `host_task_pos` is recorded right after its submit returns."""
+    check_recorded_after_submit(code, host_task_pos, "queue->submit(", "*queue", "decode-room test step")
 
 
 def check_recorded_after_submit(code: str, host_task_pos: int, submit: str, queue: str, what: str,
@@ -397,6 +405,8 @@ def check_census(sources: dict) -> None:
                 check_q1_host_join_recorded(code, m.start())
             if kind == "scale-epilogue":
                 check_scale_epilogue_recorded(code, m.start())
+            if kind == "test-room-step":
+                check_test_room_step_recorded(code, m.start())
             if kind is None:
                 fail("G", f"host_task at {name}:{line_of(code, m.start())} is not recorded for the join queue's guard; "
                      "submit it through cpu_submit_async or record its event with unified_cache_note_host_task")

@@ -511,10 +511,42 @@ void test_a_device_names_its_owners_and_their_live_contexts() {
     check(t.set_context_n_ubatch(0, kA, kCtx1, 1024), "a context of A publishes 1024 on device 0");
     check(t.context_live(0, kA) && !t.context_live(0, kB), "A has a live context on device 0, B none");
     check(!t.context_live(1, kA), "a context on device 0 is not live on device 1");
+    check(t.contexts_live(0, kA) == 1 && t.contexts_live(0, kB) == 0 && t.contexts_live(1, kA) == 0,
+          "counted likewise");
+    check(t.set_context_n_ubatch(0, kA, kCtx1, 512) && t.contexts_live(0, kA) == 1, "a later publish is the same one");
+    check(t.set_context_n_ubatch(0, kA, kCtx1 + 100, 512) && t.contexts_live(0, kA) == 2,
+          "a draft context is a second");
+    check(t.drop_context(0, kCtx1 + 100, nullptr) && t.contexts_live(0, kA) == 1, "and leaves the first");
+    check(t.contexts_live(-1, kA) == 0 && t.contexts_live(GGML_SYCL_MAX_DEVICES, kA) == 0, "out of range counts none");
     const SlotToken a_next{ kA.slot, kA.generation + 1 };
     check(!t.context_live(0, a_next), "another generation of A's slot is another owner");
     check(t.drop_context(0, kCtx1, nullptr) && !t.context_live(0, kA), "its context destroyed, A has none live");
     check(t.drop(kB) && owners_on(0).size() == 1, "B unloads: device 0 names A alone");
+}
+
+void test_a_pause_is_its_owners_and_leaves_with_it() {
+    printf("a pause of the unopened contexts is counted per owner and device, and leaves with the owner\n");
+    planned_load_terms t;
+    check(!t.pause_unopened(0, kA, true) && !t.unopened_paused(0, kA), "an owner that holds nothing is not paused");
+    check(t.set(0, kA, planned_load_term::COMPUTE, kMiB) && t.set(1, kA, planned_load_term::COMPUTE, kMiB) &&
+              t.set(0, kB, planned_load_term::COMPUTE, kMiB),
+          "two owners");
+    check(t.pause_unopened(0, kA, true) && t.unopened_paused(0, kA), "paused");
+    check(!t.unopened_paused(0, kB) && !t.unopened_paused(1, kA), "no other owner, no other device");
+    check(t.set(0, kA, planned_load_term::COMPUTE, 2 * kMiB) && t.unopened_paused(0, kA), "a re-store keeps it");
+    check(t.pause_unopened(0, kA, true) && t.pause_unopened(0, kA, false) && t.unopened_paused(0, kA),
+          "one of two ends: still paused");
+    check(t.pause_unopened(0, kA, false) && !t.unopened_paused(0, kA), "the last ends");
+    check(!t.pause_unopened(0, kA, false) && !t.unopened_paused(0, kA), "an end with none open changes nothing");
+    check(t.pause_unopened(0, kA, true) && t.drop(kA) && !t.unopened_paused(0, kA), "the owner takes it along");
+    constexpr SlotToken next{ kA.slot, kA.generation + 1 };
+    check(t.set(0, next, planned_load_term::COMPUTE, kMiB) && !t.unopened_paused(0, next),
+          "the slot's next owner is not paused");
+    check(!t.pause_unopened(0, kA, false) && t.pause_unopened(0, next, true) && !t.pause_unopened(0, kA, false) &&
+              t.unopened_paused(0, next),
+          "and the late end of the old one's does not end its pause");
+    check(!t.pause_unopened(-1, next, true) && !t.pause_unopened(GGML_SYCL_MAX_DEVICES, next, true),
+          "out of range pauses none");
 }
 
 }  // namespace
@@ -544,6 +576,7 @@ int main() {
     test_context_entries_are_bounded_and_owned();
     test_the_term_count_is_the_enum_count();
     test_a_device_names_its_owners_and_their_live_contexts();
+    test_a_pause_is_its_owners_and_leaves_with_it();
 
     printf("%s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

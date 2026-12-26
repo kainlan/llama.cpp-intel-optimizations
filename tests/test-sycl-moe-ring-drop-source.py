@@ -218,8 +218,8 @@ ENSURE_CALL = "unified_cache_ensure_planned_arena_zones("
 ENSURE_IF = "if (!ggml_sycl::unified_cache_ensure_planned_arena_zones("
 PUBLISHED_STRUCT = "struct ggml_sycl_stage_ring_published {"
 PUBLISHED_SNAPSHOT = ("{ ggml_sycl_stage_ring_published published; published.terms = "
-                      "ggml_sycl::load_published_terms::snapshot(device); published.inventory_weight_slot_bytes = "
-                      "g_tensor_inventory_pp_moe_onednn_weight_slot_bytes; published.inventory_activation_slot_bytes = "
+                      "ggml_sycl::load_published_terms::snapshot(device, g_placement_kv_info.load_owner); "
+                      "published.inventory_weight_slot_bytes = g_tensor_inventory_pp_moe_onednn_weight_slot_bytes; published.inventory_activation_slot_bytes = "
                       "g_tensor_inventory_pp_moe_onednn_activation_slot_bytes; published.inventory_output_slot_bytes = "
                       "g_tensor_inventory_pp_moe_onednn_output_slot_bytes; published.inventory_ring_depth = "
                       "g_tensor_inventory_pp_moe_onednn_ring_depth; return published; }")
@@ -235,7 +235,8 @@ TERMS_FN = ("static void ggml_sycl_put_back_ring_terms(int device, const ggml_sy
 TERMS_BODY = ("{ with_ring.restore(device, ggml_sycl::LOAD_PUBLISHED_GROUP_RING | "
               "ggml_sycl::LOAD_PUBLISHED_GROUP_GRAPH | ggml_sycl::LOAD_PUBLISHED_GROUP_NONFA | "
               "ggml_sycl::LOAD_PUBLISHED_GROUP_CONTROL | ggml_sycl::LOAD_PUBLISHED_GROUP_SCATTER | "
-              "ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMVQ | ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMID); }")
+              "ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMVQ | ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMID | "
+              "ggml_sycl::LOAD_PUBLISHED_GROUP_QWEN4_GDN); }")
 TERMS_CALL = "ggml_sycl_put_back_ring_terms("
 PLANNING = "const uint32_t planning_n_ubatch = ggml_sycl::placement_load_n_ubatch(g_placement_kv_info.n_ubatch);"
 NO_RING_FN = "static void ggml_sycl_publish_no_pp_moe_onednn_ring(int device) {"
@@ -247,8 +248,8 @@ MULTI_LAMBDA = ("auto plan_multi_device = [&]() { const std::vector<ggml_sycl::d
                 "ggml_sycl_plan_device_budgets(budget_pct, cache_device_ready); return "
                 "ggml_sycl::compute_multi_device_plan(budgets,")
 MULTI_SITE = ("const ggml_sycl::planner_published_terms terms_before_plan = "
-              "ggml_sycl::planner_published_terms::snapshot(ctx->device); plan_candidate = plan_multi_device(); "
-              "switch (ggml_sycl_stage_drop_displacing_ring(ctx->device, plan_candidate, terms_before_plan)) { case "
+              "ggml_sycl::planner_published_terms::snapshot(ctx->device, g_placement_kv_info.load_owner); "
+              "plan_candidate = plan_multi_device(); switch (ggml_sycl_stage_drop_displacing_ring(ctx->device, plan_candidate, terms_before_plan)) { case "
               "ggml_sycl_stage_ring_drop::KEPT: break; case ggml_sycl_stage_ring_drop::KEPT_PLAN_AGAIN: case "
               "ggml_sycl_stage_ring_drop::DROPPED: plan_candidate = plan_multi_device(); break; case "
               "ggml_sycl_stage_ring_drop::REFUSED: return false; }")

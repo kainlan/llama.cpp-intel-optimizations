@@ -110,6 +110,9 @@ FILES = [
     # top_k_mask_submit, called by ggml_sycl_op_top_k_mask (top-k-mask.cpp) for TOP_K_MASK (the qwen4exp graph's
     # ggml_top_k_mask, built when the fused top-k mask resolves to the backend)
     "top-k-mask-kernel.hpp",
+    # top_k_rows_launch, called by ggml_sycl_op_top_k_rows (top-k-rows.cpp) for CUSTOM ggml_internal_top_k_rows, the
+    # qwen4exp graph's qsa_top_k_rows; the graph pins that node to the CPU when the K cache is in host memory
+    "top-k-rows-kernel.hpp",
     # ggml_sycl_submit_marker: the window's timing marks (moe-stream-plan.cpp) and the GEMM span marks of the executor
     "common.hpp",
     "binbcast.cpp",  # ADD, MUL, SUB, DIV, REPEAT
@@ -134,6 +137,9 @@ FILES = [
     "fattn.cpp",
     "fattn-onednn.cpp",  # ggml_sycl_flash_attn_ext_onednn, the default prompt route
     "fattn-dpas.cpp",
+    # flash attention over a K/V row list: ggml_sycl_fattn_rows (fattn.cpp) -> qsa_rows::launch, for the qwen4exp
+    # graph's ggml_flash_attn_ext_rows of up to 4 query rows (the plan declines more)
+    "fattn-qsa-rows.cpp",
     "fattn-tile.cpp",
     "fattn-esimd-f16.hpp",
     "fattn-mma.hpp",
@@ -211,6 +217,12 @@ FILES = [
     # opt-in, and the ops of a CPU-bound layer, to ggml_sycl_compute_forward_cpu; its submits to the device queue are
     # host_task bodies (a host_task on the device queue counts, see the docstring)
     "cpu-dispatch.cpp",
+    # the fused decode MoE block (router, gate and up, down): ggml_sycl_qwen4_decode_moe_dispatch (ggml-sycl.cpp) calls
+    # ggml_sycl_qwen4_decode_moe_try for 1 to 4 rows of a resident Qwen4 layer; on unless GGML_SYCL_QWEN4_FUSED_DECODE=0
+    "qwen4-decode-moe.cpp",
+    # the two ends of the resident recurrent layer: ggml_sycl_qwen4_decode_gdn_dispatch (ggml-sycl.cpp) calls
+    # ggml_sycl_qwen4_decode_gdn_try for 1 to 4 rows; opt-in with GGML_SYCL_QWEN4_FUSED_DECODE=2
+    "qwen4-decode-gdn.cpp",
 ]
 
 # Every other source under ggml/src/ggml-sycl that holds a launch-like call (either class, before any receiver or
@@ -390,8 +402,6 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:convert.cpp:dequantize_row_q6_K_sycl_reorder_event": (1, shortcut(DEQUANT)),
     "shortcut:convert.cpp:dequantize_row_q8_0_coalesced_rowmajor": (1, shortcut(DEQUANT)),
     "shortcut:convert.cpp:dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor": (1, shortcut(DEQUANT)),
-    "shortcut:convert.cpp:ggml_sycl_dequant_q8_0_window_to_fp16":
-        (1, "the Q8_0 SOA window helper records its own dense_f16_record_conversion event; " + TEST_ENTRY),
     "shortcut:convert.cpp:reorder_mxfp4_aos_to_soa_sycl":
         (1, "an AOS to SOA weight reorder (reorder_aos_to_soa_device); " + WEIGHT_LAYOUT),
     "shortcut:convert.cpp:reorder_q4_0_aos_to_soa_sycl":
@@ -550,6 +560,7 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:sycl-q4-heads.hpp:ggml_sycl_q4_prepare_heads": (
         1, "recording-only Q/K normalization; disabled with kernel profiling and direct window execution"),
     "shortcut:top-k-mask-kernel.hpp:top_k_mask_submit": (1, shortcut("the top-k sparse attention mask kernel")),
+    "shortcut:top-k-rows-kernel.hpp:top_k_rows_launch": (1, shortcut("the top-k sparse attention row-list kernel")),
     "shortcut:unary-op-kernels.hpp:unary_op_launch_generic": (1, shortcut("UNARY (the generic table), strided operands")),
     "shortcut:unary-op-kernels.hpp:unary_op_launch_linear": (1, shortcut("UNARY (the generic table), contiguous operands")),
     "shortcut:unified-kernel.cpp:UnifiedKernel::execute_deferred_copies":
@@ -573,6 +584,7 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:convert.cpp:launch_dequant_elem_grid": (1, DEQUANT_HELPER),
     "submit:convert.cpp:launch_dequant_nvfp4_grid": (1, DEQUANT_HELPER),
     "submit:convert.cpp:launch_dequant_q4_k_grid": (1, DEQUANT_HELPER),
+    "submit:convert.cpp:launch_q8_soa_block": (1, DEQUANT_HELPER),
     "submit:convert.cpp:reorder_mxfp4_aos_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
     "submit:convert.cpp:reorder_q4_0_aos_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
     "submit:convert.cpp:reorder_q6_k_aos_to_coalesced_sycl": (1, WEIGHT_LAYOUT),
@@ -605,6 +617,8 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:ggml-sycl.cpp:argsort_f32_i32_sycl": (2, kernel("ARGSORT, one launch per sort order")),
     "submit:ggml-sycl.cpp:dispatch_experts_secondary_gpu_impl":
         (1, kernel("the secondary GPU's expert-output reduce (reduce_event)")),
+    "submit:ggml-sycl.cpp:ggml_backend_sycl_test_kv_room_delayed_write": (
+        1, "a host task of a private test hook that sleeps in front of a decode-room write: no kernel, no window path"),
     "submit:ggml-sycl.cpp:ggml_sycl_add_f32": (1, kernel("an in-place f32 add (dst += src), waited on at once")),
     "submit:ggml-sycl.cpp:ggml_sycl_copy_ids_to_host":
         (1, kernel("packs the MUL_MAT_ID ids for their copy to the host")),

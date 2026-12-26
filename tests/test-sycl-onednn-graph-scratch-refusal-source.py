@@ -68,7 +68,10 @@ CHECK_NAME = "ggml_sycl_check_onednn_graph_scratch"
 CHECK_SIG = f"static bool {CHECK_NAME}("
 CHECK_CALL = f"if (!{CHECK_NAME}(ctx->device, next_plan, flash_attn_enabled, probe_mode, hold_query)) {{"
 NONFA_CALL = "if (!ggml_sycl_check_nonfa_attn_scratch("
-NONFA_REFUSE ='return refuse("non-FA attention scratch exceeds the device\'s outside-arena headroom");'
+# With flash attention on, the same check asks only the dense scratch hold's spill, and the reason names that.
+NONFA_REFUSE = ('return refuse(flash_attn_enabled ? '
+                '"the planned dense scratch\'s worst-case spill exceeds the device\'s outside-arena headroom" : '
+                '"non-FA attention scratch exceeds the device\'s outside-arena headroom");')
 # The first state the transaction restores on a refusal: the dense scratch's transaction guard.
 FIRST_GUARDED_STATE = "ggml_sycl_dense_scratch_txn_guard dense_guard("
 EARLY_RETURN_RE = re.compile(r"^ #if GGML_SYCL_DNNL if \(([^{]*)\) \{ return true; \}")

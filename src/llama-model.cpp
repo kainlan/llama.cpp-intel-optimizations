@@ -274,24 +274,38 @@ static bool llama_model_buft_backend_is_sycl(ggml_backend_buffer_type_t buft) {
     return llama_model_dev_is_sycl(dev);
 }
 
-// The shape every load-time measure of this model runs at: the context and micro-batch the caller told the load
-// (llama_model_params::n_ctx_hint, n_ubatch_hint). The measures and the inventory's n_ubatch_measure read the same
-// resolver over the same hints, so the backend credits the term at the micro-batch it was measured at.
+// The shape every load-time measure of this model runs at: the context, micro-batch, rollback sequences and context
+// type the caller told the load (llama_model_params::n_ctx_hint, n_ubatch_hint, n_rs_seq_hint, ctx_type_hint). The
+// measures and the inventory's n_ubatch_measure read the same resolver over the context and micro-batch hints, so
+// the backend credits the term at the micro-batch it was measured at.
 static llama_load_measure_shape llama_model_load_measure_shape(const llama_model & model) {
     return llama_load_measure_shape_resolve(model.get_n_ctx_hint(), model.get_n_ubatch_hint(),
-                                            model.hparams.n_ctx_train);
+                                            model.hparams.n_ctx_train, model.get_n_rs_seq_hint(),
+                                            model.get_ctx_type_hint());
 }
 
-// The capacity inputs the placement planner is told ahead of the context. Only the flash attention is known: the
-// caller's hint (llama_model_params::flash_attn_type_hint), or DISABLED where the architecture forces it off. The
+// The flash attention the load plans for: the caller's hint (llama_model_params::flash_attn_type_hint), or DISABLED
+// where the architecture forces it off.
+static llama_flash_attn_type llama_model_sycl_planned_flash_attn(const llama_model & model) {
+    return llm_arch_forces_flash_attn_off(model.arch) ? LLAMA_FLASH_ATTN_TYPE_DISABLED :
+                                                        model.get_flash_attn_type_hint();
+}
+
+// The inventory's GGML_SYCL_KV_HINT_* bits: the caller's llama_model_params::kv_hint, and flash attention off, which
+// has a hint of its own.
+static uint32_t llama_model_sycl_kv_hints(const llama_model & model) {
+    const bool no_flash_attn = llama_model_sycl_planned_flash_attn(model) == LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    return model.get_kv_hint() | (no_flash_attn ? GGML_SYCL_KV_HINT_NO_FLASH_ATTN : 0);
+}
+
+// The capacity inputs the placement planner is told ahead of the context. Only the flash attention is known. The
 // envelope's flash_attn_type uses llama_flash_attn_type's values.
 static ggml_sycl_placement_envelope llama_model_sycl_make_placement_envelope(const llama_model & model) {
     ggml_sycl_placement_envelope envelope = {};
     envelope.n_ctx                        = 0;
     envelope.n_ubatch                     = 0;
     envelope.n_seq_max                    = 1;
-    envelope.flash_attn_type =
-        llm_arch_forces_flash_attn_off(model.arch) ? LLAMA_FLASH_ATTN_TYPE_DISABLED : model.get_flash_attn_type_hint();
+    envelope.flash_attn_type              = llama_model_sycl_planned_flash_attn(model);
     return envelope;
 }
 
@@ -459,6 +473,7 @@ static std::unique_ptr<bool[]> llama_model_sycl_attn_sinks_layers(const llama_mo
 }
 
 static void llama_model_sycl_populate_inventory(ggml_sycl_tensor_inventory &         inventory,
+                                                llm_arch                             arch,
                                                 std::vector<ggml_sycl_tensor_info> & tensors,
                                                 const bool *                         swa_layer_mask,
                                                 const bool *                         sinks_layer_mask,
@@ -471,7 +486,8 @@ static void llama_model_sycl_populate_inventory(ggml_sycl_tensor_inventory &    
                                                 size_t                               max_pp_pipeline_weight_bytes,
                                                 const llama_hparams &                hparams,
                                                 uint32_t                             n_ctx_hint,
-                                                uint32_t                             n_ubatch_hint) {
+                                                uint32_t                             n_ubatch_hint,
+                                                uint32_t                             kv_hint) {
     const uint32_t n_layer             = hparams.n_layer();
     inventory                         = {};
     inventory.tensors                 = tensors.data();
@@ -665,6 +681,12 @@ static void llama_model_sycl_populate_inventory(ggml_sycl_tensor_inventory &    
     // The weight layer that executes each KV slot (llama_model_sycl_build_kv_layer_arrays), one entry per slot.
     inventory.kv_layer_phys       = kv_layer_phys;
     inventory.kv_layer_phys_count = kv_layer_phys != nullptr ? n_layer : 0;
+    // whether the planner may reserve device memory for this model's decode KV room
+    inventory.kv_decode_room_arch = llama_kv_room_arch(arch);
+    static_assert(LLAMA_KV_HINT_SPLIT_STREAMS == GGML_SYCL_KV_HINT_SPLIT_STREAMS &&
+                      LLAMA_KV_HINT_NOT_F16 == GGML_SYCL_KV_HINT_NOT_F16,
+                  "llama_model_params::kv_hint bits are the inventory's");
+    inventory.kv_decode_room_hints = static_cast<uint8_t>(kv_hint);
 
     uint32_t    n_head_ctx_max        = 0;
     uint32_t    n_head_swa_max        = 0;
@@ -794,6 +816,38 @@ static void llama_model_sycl_mark_get_rows_only(std::vector<ggml_sycl_tensor_inf
     }
 }
 
+// The MTP heads of qwen4exp and deepseek4 multiply nextn.eh_proj over every one of a token's hyper-connection
+// streams, so the planner's per-token figures for that weight count them all
+// (placement_tensor_info::rows_per_token). Marked only when the load asked for the MTP layers.
+static void llama_model_sycl_mark_rows_per_token(std::vector<ggml_sycl_tensor_info> & tensors,
+                                                 const llama_model_loader &           ml,
+                                                 const llama_model &                  model) {
+    const llama_hparams & hparams = model.hparams;
+    for (ggml_sycl_tensor_info & tensor : tensors) {
+        tensor.rows_per_token = 1;
+    }
+    if (!model.get_load_mtp() || hparams.n_embd_nextn_impl == 0) {
+        return;
+    }
+    const uint32_t rows = hparams.n_embd_nextn_impl / hparams.n_embd;
+    GGML_ASSERT(rows > 0 && rows <= UINT8_MAX);
+    const LLM_TN tn(ml.get_arch());
+    uint32_t     n_marked = 0;
+    for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
+        const std::string name = tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", il).str();
+        for (ggml_sycl_tensor_info & tensor : tensors) {
+            if (tensor.name != nullptr && name == tensor.name) {
+                tensor.rows_per_token = static_cast<uint8_t>(rows);
+                n_marked++;
+            }
+        }
+    }
+    if (n_marked > 0) {
+        LLAMA_LOG_INFO("%s: [SYCL] %u MTP projection weight(s) planned at %u activation rows per token\n", __func__,
+                       n_marked, rows);
+    }
+}
+
 // Both inventories carry libllama's resolved storage inputs (design 5efe §4.3): use_mmap after the caps
 // loop, the load mode's mlock, and the host weight layout. The staging proc derives the host-backing fact from them
 // and keeps it on the plan, which every later reader asks; libllama never derives it.
@@ -873,6 +927,7 @@ static bool llama_model_sycl_build_early_inventory(llama_model_loader &         
     }
 
     llama_model_sycl_mark_get_rows_only(out.tensors, ml);
+    llama_model_sycl_mark_rows_per_token(out.tensors, ml, model);
     llama_model_sycl_set_shape_counts(out.tensors, ml);
 
     const uint32_t n_layer = hparams.n_layer();
@@ -885,11 +940,12 @@ static bool llama_model_sycl_build_early_inventory(llama_model_loader &         
     const std::unique_ptr<bool[]> sinks_layer_mask = llama_model_sycl_attn_sinks_layers(model, ml, n_layer);
 
     ggml_sycl_tensor_inventory & inventory = out.inventory;
-    llama_model_sycl_populate_inventory(inventory, out.tensors, out.swa_layer_mask.get(), sinks_layer_mask.get(),
-                                        out.kv_layer_arrays.k_width.get(), out.kv_layer_arrays.v_width.get(),
-                                        out.kv_layer_arrays.kind.get(), out.kv_layer_arrays.idx_k_width.get(),
-                                        out.kv_layer_arrays.phys.get(), out.total_size, max_pp_pipeline_weight_bytes,
-                                        hparams, model.get_n_ctx_hint(), model.get_n_ubatch_hint());
+    llama_model_sycl_populate_inventory(inventory, model.arch, out.tensors, out.swa_layer_mask.get(),
+                                        sinks_layer_mask.get(), out.kv_layer_arrays.k_width.get(),
+                                        out.kv_layer_arrays.v_width.get(), out.kv_layer_arrays.kind.get(),
+                                        out.kv_layer_arrays.idx_k_width.get(), out.kv_layer_arrays.phys.get(),
+                                        out.total_size, max_pp_pipeline_weight_bytes, hparams, model.get_n_ctx_hint(),
+                                        model.get_n_ubatch_hint(), llama_model_sycl_kv_hints(model));
     llama_model_sycl_set_inventory_host_backing(inventory, ml, use_mlock);
     llama_model_sycl_set_inventory_lazy_tables(inventory, ml, out.lazy);
     return true;
@@ -976,6 +1032,7 @@ static void llama_model_sycl_set_late_inventory(llama_model_loader & ml,
     }
 
     llama_model_sycl_mark_get_rows_only(tensors, ml);
+    llama_model_sycl_mark_rows_per_token(tensors, ml, model);
     llama_model_sycl_set_shape_counts(tensors, ml);
 
     const uint32_t n_layer = hparams.n_layer();
@@ -988,11 +1045,11 @@ static void llama_model_sycl_set_late_inventory(llama_model_loader & ml,
     const std::unique_ptr<bool[]> sinks_layer_mask = llama_model_sycl_attn_sinks_layers(model, ml, n_layer);
 
     ggml_sycl_tensor_inventory inventory = {};
-    llama_model_sycl_populate_inventory(inventory, tensors, swa_layer_mask.get(), sinks_layer_mask.get(),
-                                        kv_layer_arrays.k_width.get(), kv_layer_arrays.v_width.get(),
-                                        kv_layer_arrays.kind.get(), kv_layer_arrays.idx_k_width.get(),
-                                        kv_layer_arrays.phys.get(), total_size, max_pp_pipeline_weight_bytes, hparams,
-                                        model.get_n_ctx_hint(), model.get_n_ubatch_hint());
+    llama_model_sycl_populate_inventory(
+        inventory, model.arch, tensors, swa_layer_mask.get(), sinks_layer_mask.get(), kv_layer_arrays.k_width.get(),
+        kv_layer_arrays.v_width.get(), kv_layer_arrays.kind.get(), kv_layer_arrays.idx_k_width.get(),
+        kv_layer_arrays.phys.get(), total_size, max_pp_pipeline_weight_bytes, hparams, model.get_n_ctx_hint(),
+        model.get_n_ubatch_hint(), llama_model_sycl_kv_hints(model));
     llama_model_sycl_set_inventory_host_backing(inventory, ml, use_mlock);
     llama_model_sycl_lazy_tables lazy;
     llama_model_sycl_set_inventory_lazy_tables(inventory, ml, lazy);
@@ -5181,7 +5238,12 @@ llama_model_params llama_model_default_params() {
         /*.load_mtp                    =*/ false,
         /*.n_ctx_hint                  =*/ 0,
         /*.n_ubatch_hint               =*/ 0,
+        /*.n_rs_seq_hint               =*/ 0,
+        /*.n_batch_hint                =*/ 0,
+        /*.n_seq_max_hint              =*/ 0,
+        /*.kv_hint                     =*/ 0,
         /*.flash_attn_type_hint        =*/ LLAMA_FLASH_ATTN_TYPE_AUTO,
+        /*.ctx_type_hint               =*/ LLAMA_CONTEXT_TYPE_DEFAULT,
     };
     // clang-format on
 

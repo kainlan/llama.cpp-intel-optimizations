@@ -135,30 +135,6 @@ add_library(${TARGET}
     jinja/caps.h
     )
 
-set_target_properties(${TARGET} PROPERTIES
-    VERSION ${LLAMA_VERSION_BASE}
-    SOVERSION ${LLAMA_VERSION_MAJOR}
-    MACHO_CURRENT_VERSION 0 # keep macOS linker from seeing oversized version number
-)
-
-target_include_directories(${TARGET} PUBLIC .)
-target_link_libraries     (${TARGET} PUBLIC vendor::nlohmann vendor::sheredom)
-target_compile_features   (${TARGET} PUBLIC cxx_std_17)
-
-if (LLAMA_SUBPROCESS)
-    target_compile_definitions(${TARGET} PUBLIC LLAMA_SUBPROCESS)
-endif()
-
-if (BUILD_SHARED_LIBS)
-    set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
-
-    # TODO: make fine-grained exports in the future
-    set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
-endif()
-
-target_link_libraries(${TARGET} PUBLIC  llama-common-base)
-target_link_libraries(${TARGET} PRIVATE cpp-httplib)
-
 if (LLAMA_LLGUIDANCE)
     include(ExternalProject)
     set(LLGUIDANCE_SRC ${CMAKE_BINARY_DIR}/llguidance/source)
@@ -178,25 +154,60 @@ if (LLAMA_LLGUIDANCE)
         BUILD_BYPRODUCTS ${LLGUIDANCE_PATH}/${LLGUIDANCE_LIB_NAME} ${LLGUIDANCE_SRC}/parser/llguidance.h
         UPDATE_COMMAND ""
     )
-    target_compile_definitions(${TARGET} PUBLIC LLAMA_USE_LLGUIDANCE)
-
     add_library(llguidance STATIC IMPORTED)
     set_target_properties(llguidance PROPERTIES IMPORTED_LOCATION ${LLGUIDANCE_PATH}/${LLGUIDANCE_LIB_NAME})
     add_dependencies(llguidance llguidance_ext)
-
-    target_include_directories(${TARGET} PRIVATE ${LLGUIDANCE_SRC}/parser)
-    target_link_libraries(${TARGET} PRIVATE llguidance)
-    if (WIN32)
-        target_link_libraries(${TARGET} PRIVATE ws2_32 userenv ntdll bcrypt)
-    endif()
 endif()
 
-target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
+function(llama_configure_common TARGET llama_target)
+    set_target_properties(${TARGET} PROPERTIES
+        VERSION ${LLAMA_VERSION_BASE}
+        SOVERSION ${LLAMA_VERSION_MAJOR}
+        MACHO_CURRENT_VERSION 0 # keep macOS linker from seeing oversized version number
+    )
 
-if (CMAKE_SYSTEM_NAME MATCHES "AIX")
-    # AIX's flock() function comes from libbsd.a
-    target_link_libraries(${TARGET} PRIVATE -lbsd)
-elseif (CMAKE_SYSTEM_NAME MATCHES "OS400")
-    # IBM i PASE provides flock() in libutil.
-    target_link_libraries(${TARGET} PRIVATE util)
+    target_include_directories(${TARGET} PUBLIC .)
+    target_link_libraries     (${TARGET} PUBLIC vendor::nlohmann vendor::sheredom)
+    target_compile_features   (${TARGET} PUBLIC cxx_std_17)
+
+    if (LLAMA_SUBPROCESS)
+        target_compile_definitions(${TARGET} PUBLIC LLAMA_SUBPROCESS)
+    endif()
+
+    if (BUILD_SHARED_LIBS)
+        set_target_properties(${TARGET} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+        # TODO: make fine-grained exports in the future
+        set_target_properties(${TARGET} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    endif()
+
+    target_link_libraries(${TARGET} PUBLIC  llama-common-base)
+    target_link_libraries(${TARGET} PRIVATE cpp-httplib)
+
+    if (LLAMA_LLGUIDANCE)
+        target_compile_definitions(${TARGET} PUBLIC LLAMA_USE_LLGUIDANCE)
+        target_include_directories(${TARGET} PRIVATE ${LLGUIDANCE_SRC}/parser)
+        target_link_libraries(${TARGET} PRIVATE llguidance)
+        if (WIN32)
+            target_link_libraries(${TARGET} PRIVATE ws2_32 userenv ntdll bcrypt)
+        endif()
+    endif()
+
+    target_link_libraries(${TARGET} PUBLIC ${llama_target} Threads::Threads)
+
+    if (CMAKE_SYSTEM_NAME MATCHES "AIX")
+        # AIX's flock() function comes from libbsd.a
+        target_link_libraries(${TARGET} PRIVATE -lbsd)
+    elseif (CMAKE_SYSTEM_NAME MATCHES "OS400")
+        # IBM i PASE provides flock() in libutil.
+        target_link_libraries(${TARGET} PRIVATE util)
+    endif()
+endfunction()
+
+llama_configure_common(llama-common llama)
+
+if (TARGET llama-q4r)
+    get_target_property(_common_sources llama-common SOURCES)
+    add_library(llama-common-q4r STATIC EXCLUDE_FROM_ALL ${_common_sources})
+    llama_configure_common(llama-common-q4r llama-q4r)
 endif()

@@ -1161,8 +1161,24 @@ struct llama_model {
     // llama_model_params::n_ubatch_hint, for the same builders.
     uint32_t get_n_ubatch_hint() const { return params.n_ubatch_hint; }
 
+    // llama_model_params::n_rs_seq_hint, for the load-time measures.
+    uint32_t get_n_rs_seq_hint() const { return params.n_rs_seq_hint; }
+
+    // llama_model_params::n_batch_hint and n_seq_max_hint, for the MTP head's device rows in the load plan.
+    uint32_t get_n_batch_hint() const { return params.n_batch_hint; }
+
+    uint32_t get_n_seq_max_hint() const { return params.n_seq_max_hint; }
+
+    uint32_t get_kv_hint() const { return params.kv_hint; }
+
+    // llama_model_params::load_mtp: a draft context will run beside the target.
+    bool get_load_mtp() const { return params.load_mtp; }
+
     // llama_model_params::flash_attn_type_hint, for the SYCL placement envelope.
     llama_flash_attn_type get_flash_attn_type_hint() const { return params.flash_attn_type_hint; }
+
+    // llama_model_params::ctx_type_hint, for the load-time measures.
+    llama_context_type get_ctx_type_hint() const { return params.ctx_type_hint; }
 
 protected:
     llama_memory_i::layer_filter_cb memory_attn_filter(const llama_memory_params & params, const memory_layers & layers) const;

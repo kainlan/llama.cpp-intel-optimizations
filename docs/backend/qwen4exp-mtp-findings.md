@@ -375,3 +375,134 @@ for chat unexplained; the speedups still compare two different texts. If (2) com
 working recommendation for a first SYCL attempt is the Q4_0 head and n-max 2. `--spec-draft-p-min 0.5` is worth
 trying for chat-like workloads, but that rests on acceptance alone: its effect on decode t/s was not measured (the
 p05 timings are unreliable). Keep the `S > ~1.2x` bar for deciding whether to wire it.
+
+## Qwen4-35B-A3B-Unbound v1.2 Q8_0: the head inside the file (llama.cpp-1cvc)
+
+Status: measured on 2026-12-24 and 2026-12-25. **On the B70, MTP with three drafted tokens runs at 1.08x of plain decode at
+`fae10baf3e`.** Before check batches took the decode route it was slower at every draft length (0.49x to 0.74x). Acceptance is
+high; the cost of a check batch of 2 to 4 tokens is what limits it. The plan's bar of 1.1x is missed, so the second part of
+package 7 (`llama.cpp-1yvn`: the KV room and GPU attention for check batches) waits for the owner.
+
+### How the head is loaded
+
+The file carries the MTP layer as `blk.40.nextn.*` (`nextn_predict_layers` = 1). Pass `--spec-type draft-mtp`
+and no `-md`. `common_speculative_init_result` then builds the draft context with
+`llama_init_from_model(model_tgt, ...)` (`common/speculative.cpp`), so the weights are loaded once. What is
+added is a second context on the same model: the KV for the nextn layer at the target's `n_ctx`, and compute
+buffers. `common_model_params_to_llama` sets `load_mtp` for `draft-mtp`, which keeps the nextn tensors.
+
+### Arms
+
+    HEADS=emb N_MAX="1 2 3" SETS=base TARGET=<first split> BIN=<...> BASE_BIN=<...> OUT=<dir> \
+        scripts/qwen4exp-mtp-acceptance.sh [--dry-run]
+
+12 model loads, one at a time: draft lengths 1, 2, 3 on the code, chat and reasoning prompts, and one
+`base_<prompt>` arm a prompt without speculation. CPU-only build, `-c 4096`, 256 tokens, greedy, seed 42. The MTP
+arms log at `-lv 5` and the baseline arms at `-lv 4`.
+
+### What the parser reads
+
+Qwen4 with `draft-mtp` takes the bounded rollback, as the Qwen3.8 runs above did: `need_n_rs_seq()` sets `n_rs_seq` to
+the draft length, and a rejected tail is dropped with `seq_rm`, without a second target batch. The log then says
+`the context supports bounded partial sequence removal`. Check for that line first.
+
+A context without that support uses checkpoints instead. It replays the accepted tokens, and the closing summary
+counts the replay, so it overstates acceptance. The parser rebuilds each round from the `-lv 5` lines, which is right
+in both cases, and rejects a log whose lines do not add up to the summary.
+
+| figure | source |
+|---|---|
+| drafts offered and accepted, by position | round lines |
+| rounds (one draft each), tokens a round | round lines, `n_predict` |
+| check batch sizes | round lines |
+| draft time | `dur(b,g,a)`, second value: `draft()` only |
+| check time | decode time less draft time |
+
+The logs do not time the check batch alone. "Check time" also holds the draft context's catch-up decode, the rollback
+and sampling. The target's `prompt eval time` mixes the prompt with the
+check batches.
+
+### The figure that picks the draft length
+
+    speedup = T / (C + D) * P
+
+`T` tokens a round, `C` check time a round, `D` draft time a round, `P` time of one token in the baseline arm of
+the same prompt (`draft_length_speedup()` in the parser). The parser prints it for each draft length. The plan's
+rule: if the best length is under 1.1x, stop and ask the owner before the check-batch work.
+
+### Experts a check batch reads
+
+No live instrument reports it: no log line lists the experts of a batch, and `llama-eval-callback` cuts
+`ffn_moe_topk` to three values at each end. An archived capture answers it without a run. It holds the expert ids
+of all 1,766 positions of the code prompt, layers 0 to 38
+([script](data/qwen4-check-batch-experts.py), input `tp42-fayu/probe/prompt-routes.bin`):
+
+| tokens in the batch | distinct experts, all layers | against one token | distinct host experts | against one token |
+|---|---|---|---|---|
+| 1 | 312.0 | 1.00x | 105.4 | 1.00x |
+| 2 | 497.9 | 1.60x | 165.2 | 1.57x |
+| 3 | 657.2 | 2.11x | 216.3 | 2.05x |
+| 4 | 799.1 | 2.56x | 261.9 | 2.48x |
+
+Host experts are those of the default placement: layer 25 from id 204, and the layers after it. The positions are
+prompt text, one text of one kind. Generated text, chat and reasoning were not counted. The table counts weights
+that are read, not time: the CPU still computes eight experts a row.
+
+### Results: acceptance (CPU-only build)
+
+12 arms, 256 tokens each, one run an arm. Other builds ran on the host at the same time, so only the counts are valid; the
+times and the speedups that the parser prints for these arms are not.
+
+| n_max | prompt | offered | accepted | accepted by position | tokens a round |
+|---|---|---|---|---|---|
+| 1 | code | 132 | 126 | 0.95 | 1.95 |
+| 1 | chat | 154 | 103 | 0.67 | 1.67 |
+| 1 | reasoning | 133 | 125 | 0.94 | 1.94 |
+| 2 | code | 186 | 166 | 0.92, 0.86 | 2.78 |
+| 2 | chat | 256 | 129 | 0.64, 0.37 | 2.01 |
+| 2 | reasoning | 184 | 167 | 0.96, 0.86 | 2.82 |
+| 3 | code | 219 | 187 | 0.93, 0.85, 0.78 | 3.56 |
+| 3 | chat | 348 | 141 | 0.63, 0.36, 0.22 | 2.22 |
+| 3 | reasoning | 219 | 186 | 0.95, 0.85, 0.75 | 3.55 |
+
+### Results: speed on the B70
+
+Tree `9fa93ad48f`, default context (1,048,576), code prompt of 58 tokens, 256 tokens, one load an arm, KV room off, kernel log
+clean. Two plain arms, first and last: 28.91 and 28.84 ms a token.
+
+| n_max | tokens a round | check ms | draft ms | plain ms | speedup |
+|---|---|---|---|---|---|
+| 1 | 1.97 | 110.7 | 4.6 | 28.9 | 0.49x |
+| 2 | 2.88 | 120.1 | 8.2 | 28.9 | 0.65x |
+| 3 | 3.71 | 133.8 | 12.2 | 28.9 | 0.74x |
+
+An earlier run of the same arms at `c38360c86b` gave 0.54x, 0.69x and 0.76x. Chat and reasoning were not run on the B70; chat
+accepts fewer drafts, so it would lose more.
+
+Where the time goes: a check batch of two tokens costs 3.8 plain tokens, and each further token adds 10 to 14 ms. The loss is
+mostly the step from one token to two. Read in the code, not profiled: the hybrid decode route takes exactly one token
+(`moe-decode-hostpath.hpp`), and recorded segments are kept for decode steps only. So a check batch runs on the prompt path.
+
+That describes the build measured there. Since 2026-12-25 llama marks a check batch of a model with experts
+(`src/llama-check-batch.h`): its graph is classified as decode, both decode routes accept its 2 to 4 tokens, and its recorded
+segments are replayed. A dense model's check batch keeps the prompt path (llama.cpp-8873). The draft graph also drops the rows
+without an output before its FFN, so the catch-up on a checked batch reads no experts.
+
+Measured again at `fae10baf3e` (B70, full context, code prompt, 256 tokens, KV room on for plain decode; order plain, 1, 2, 3,
+3, 2, 1, plain; one load an arm, no build running). Both passes are given:
+
+| draft length | tokens a round | check batch, ms | drafting, ms | plain token, ms | speedup |
+|---|---|---|---|---|---|
+| 1 | 1.97 | 45.7 / 46.3 | 4.1 / 4.1 | 22.8 / 22.8 | 0.90x / 0.89x |
+| 2 | 2.91 | 57.0 / 57.8 | 7.5 / 7.6 | 22.8 / 22.8 | 1.03x / 1.01x |
+| 3 | 3.65 | 66.0 / 65.9 | 10.9 / 11.0 | 22.8 / 22.8 | 1.08x / 1.08x |
+
+The best length is 3, just under the plan's 1.1x. In that build a check batch ran its attention on the CPU from the KV in
+host memory; only one-token steps used the KV room. Check batches use the room since llama.cpp-1yvn part B, which is not in
+these figures. Not measured: other prompts, and a long context, where that attention costs more.
+
+Memory of the draft context at the default context: 934 MiB of compute buffer on the card, and 2,560 MiB of KV in host memory
+(2,048 for K and V, 512 for the indexer). The head itself loads with the model, once.
+
+Raw logs, not in git: `.codescout/measurements/q4i-1cvc-cpu`, `.codescout/measurements/q4i-1cvc-b70-kpool-9fa93ad48f` and
+`.codescout/measurements/q4i-1yvn-a-arms5-fae10baf3e` in the main checkout.

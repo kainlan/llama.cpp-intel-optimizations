@@ -1,0 +1,214 @@
+Device comparison of the Q8_0 SOA dequant variants, test-moe-pp-batched-dequant --dequant-variants at 3e3c44a81c,
+2026-12-23, one run per card. The variants other than sg16_block existed only at that commit.
+
+== Arc Pro B70, level_zero:0
+PASS: production-34x1M aligned sg16_block variant
+PASS: production-34x1M aligned sg32_block variant
+PASS: production-34x1M aligned sg16_block_x2 variant
+PASS: production-34x1M aligned sg32_block_x2 variant
+PASS: production-34x1M aligned sg16_vec variant
+PASS: production-34x1M off2 sg16_block fallback
+PASS: production-34x1M off2 sg32_block fallback
+PASS: production-34x1M off2 sg16_block_x2 fallback
+PASS: production-34x1M off2 sg32_block_x2 fallback
+PASS: production-34x1M off2 sg16_vec fallback
+PASS: thin-8x1M aligned sg16_block variant
+PASS: thin-8x1M aligned sg32_block variant
+PASS: thin-8x1M aligned sg16_block_x2 variant
+PASS: thin-8x1M aligned sg32_block_x2 variant
+PASS: thin-8x1M aligned sg16_vec variant
+PASS: thin-8x1M off2 sg16_block fallback
+PASS: thin-8x1M off2 sg32_block fallback
+PASS: thin-8x1M off2 sg16_block_x2 fallback
+PASS: thin-8x1M off2 sg32_block_x2 fallback
+PASS: thin-8x1M off2 sg16_vec fallback
+PASS: one-1x1M aligned sg16_block variant
+PASS: one-1x1M aligned sg32_block variant
+PASS: one-1x1M aligned sg16_block_x2 variant
+PASS: one-1x1M aligned sg32_block_x2 variant
+PASS: one-1x1M aligned sg16_vec variant
+PASS: one-1x1M off2 sg16_block fallback
+PASS: one-1x1M off2 sg32_block fallback
+PASS: one-1x1M off2 sg16_block_x2 fallback
+PASS: one-1x1M off2 sg32_block_x2 fallback
+PASS: one-1x1M off2 sg16_vec fallback
+PASS: tail-5x3840 aligned sg16_block variant
+PASS: tail-5x3840 aligned sg32_block variant
+PASS: tail-5x3840 aligned sg16_block_x2 variant
+PASS: tail-5x3840 aligned sg32_block_x2 variant
+PASS: tail-5x3840 aligned sg16_vec variant
+PASS: tail-5x3840 off2 sg16_block fallback
+PASS: tail-5x3840 off2 sg32_block fallback
+PASS: tail-5x3840 off2 sg16_block_x2 fallback
+PASS: tail-5x3840 off2 sg32_block_x2 fallback
+PASS: tail-5x3840 off2 sg16_vec fallback
+PASS: tail-3x544 aligned sg16_block variant
+PASS: tail-3x544 aligned sg32_block variant
+PASS: tail-3x544 aligned sg16_block_x2 variant
+PASS: tail-3x544 aligned sg32_block_x2 variant
+PASS: tail-3x544 aligned sg16_vec variant
+PASS: tail-3x544 off2 sg16_block fallback
+PASS: tail-3x544 off2 sg32_block fallback
+PASS: tail-3x544 off2 sg16_block_x2 fallback
+PASS: tail-3x544 off2 sg32_block_x2 fallback
+PASS: tail-3x544 off2 sg16_vec fallback
+PASS: tail-2x96 aligned sg16_block variant
+PASS: tail-2x96 aligned sg32_block variant
+PASS: tail-2x96 aligned sg16_block_x2 variant
+PASS: tail-2x96 aligned sg32_block_x2 variant
+PASS: tail-2x96 aligned sg16_vec variant
+PASS: tail-2x96 off2 sg16_block fallback
+PASS: tail-2x96 off2 sg32_block fallback
+PASS: tail-2x96 off2 sg16_block_x2 fallback
+PASS: tail-2x96 off2 sg32_block_x2 fallback
+PASS: tail-2x96 off2 sg16_vec fallback
+parity covered 65536 of 65536 scale patterns
+SHAPE production-34x1M: 34 experts x 1048576 weights, 109.2 MB moved per launch (read 1114112 B + write 2097152 B per weight set)
+  reference         0.476 ms    229.2 GB/s
+  sg16_block        0.254 ms    429.3 GB/s
+    ratio to reference 0.534
+  sg32_block        0.266 ms    411.0 GB/s
+    ratio to reference 0.558
+  sg16_block_x2     0.280 ms    390.6 GB/s
+    ratio to reference 0.587
+  sg32_block_x2     0.280 ms    389.3 GB/s
+    ratio to reference 0.589
+  sg16_vec          0.343 ms    318.8 GB/s
+    ratio to reference 0.719
+  device-copy       0.269 ms    529.2 GB/s
+  read-only         0.046 ms    815.8 GB/s
+SHAPE thin-8x1M: 8 experts x 1048576 weights, 25.7 MB moved per launch (read 1114112 B + write 2097152 B per weight set)
+  reference         0.113 ms    227.0 GB/s
+  sg16_block        0.031 ms    835.7 GB/s
+    ratio to reference 0.272
+  sg32_block        0.029 ms    891.2 GB/s
+    ratio to reference 0.255
+  sg16_block_x2     0.031 ms    833.1 GB/s
+    ratio to reference 0.272
+  sg32_block_x2     0.031 ms    826.7 GB/s
+    ratio to reference 0.275
+  sg16_vec          0.033 ms    771.9 GB/s
+    ratio to reference 0.294
+  device-copy       0.055 ms    609.3 GB/s
+                 not run (sub-group size missing)
+SHAPE one-1x1M: 1 experts x 1048576 weights, 3.2 MB moved per launch (read 1114112 B + write 2097152 B per weight set)
+  reference         0.015 ms    217.9 GB/s
+  sg16_block        0.005 ms    618.8 GB/s
+    ratio to reference 0.352
+  sg32_block        0.005 ms    672.8 GB/s
+    ratio to reference 0.324
+  sg16_block_x2     0.005 ms    649.0 GB/s
+    ratio to reference 0.336
+  sg32_block_x2     0.004 ms    743.7 GB/s
+    ratio to reference 0.293
+  sg16_vec          0.005 ms    694.0 GB/s
+    ratio to reference 0.314
+  device-copy       0.003 ms   1354.6 GB/s
+  read-only         0.002 ms    652.7 GB/s
+VERDICT: adopt sg16_block (worst-shape time 0.534 of the reference, rule: at most 0.85 on every shape); production constant is sg16_block_x2; 0.9 s
+
+== Arc Pro B50, level_zero:1
+PASS: production-34x1M aligned sg16_block variant
+PASS: production-34x1M aligned sg32_block variant
+PASS: production-34x1M aligned sg16_block_x2 variant
+PASS: production-34x1M aligned sg32_block_x2 variant
+PASS: production-34x1M aligned sg16_vec variant
+PASS: production-34x1M off2 sg16_block fallback
+PASS: production-34x1M off2 sg32_block fallback
+PASS: production-34x1M off2 sg16_block_x2 fallback
+PASS: production-34x1M off2 sg32_block_x2 fallback
+PASS: production-34x1M off2 sg16_vec fallback
+PASS: thin-8x1M aligned sg16_block variant
+PASS: thin-8x1M aligned sg32_block variant
+PASS: thin-8x1M aligned sg16_block_x2 variant
+PASS: thin-8x1M aligned sg32_block_x2 variant
+PASS: thin-8x1M aligned sg16_vec variant
+PASS: thin-8x1M off2 sg16_block fallback
+PASS: thin-8x1M off2 sg32_block fallback
+PASS: thin-8x1M off2 sg16_block_x2 fallback
+PASS: thin-8x1M off2 sg32_block_x2 fallback
+PASS: thin-8x1M off2 sg16_vec fallback
+PASS: one-1x1M aligned sg16_block variant
+PASS: one-1x1M aligned sg32_block variant
+PASS: one-1x1M aligned sg16_block_x2 variant
+PASS: one-1x1M aligned sg32_block_x2 variant
+PASS: one-1x1M aligned sg16_vec variant
+PASS: one-1x1M off2 sg16_block fallback
+PASS: one-1x1M off2 sg32_block fallback
+PASS: one-1x1M off2 sg16_block_x2 fallback
+PASS: one-1x1M off2 sg32_block_x2 fallback
+PASS: one-1x1M off2 sg16_vec fallback
+PASS: tail-5x3840 aligned sg16_block variant
+PASS: tail-5x3840 aligned sg32_block variant
+PASS: tail-5x3840 aligned sg16_block_x2 variant
+PASS: tail-5x3840 aligned sg32_block_x2 variant
+PASS: tail-5x3840 aligned sg16_vec variant
+PASS: tail-5x3840 off2 sg16_block fallback
+PASS: tail-5x3840 off2 sg32_block fallback
+PASS: tail-5x3840 off2 sg16_block_x2 fallback
+PASS: tail-5x3840 off2 sg32_block_x2 fallback
+PASS: tail-5x3840 off2 sg16_vec fallback
+PASS: tail-3x544 aligned sg16_block variant
+PASS: tail-3x544 aligned sg32_block variant
+PASS: tail-3x544 aligned sg16_block_x2 variant
+PASS: tail-3x544 aligned sg32_block_x2 variant
+PASS: tail-3x544 aligned sg16_vec variant
+PASS: tail-3x544 off2 sg16_block fallback
+PASS: tail-3x544 off2 sg32_block fallback
+PASS: tail-3x544 off2 sg16_block_x2 fallback
+PASS: tail-3x544 off2 sg32_block_x2 fallback
+PASS: tail-3x544 off2 sg16_vec fallback
+PASS: tail-2x96 aligned sg16_block variant
+PASS: tail-2x96 aligned sg32_block variant
+PASS: tail-2x96 aligned sg16_block_x2 variant
+PASS: tail-2x96 aligned sg32_block_x2 variant
+PASS: tail-2x96 aligned sg16_vec variant
+PASS: tail-2x96 off2 sg16_block fallback
+PASS: tail-2x96 off2 sg32_block fallback
+PASS: tail-2x96 off2 sg16_block_x2 fallback
+PASS: tail-2x96 off2 sg32_block_x2 fallback
+PASS: tail-2x96 off2 sg16_vec fallback
+parity covered 65536 of 65536 scale patterns
+SHAPE production-34x1M: 34 experts x 1048576 weights, 109.2 MB moved per launch (read 1114112 B + write 2097152 B per weight set)
+  reference         1.094 ms     99.8 GB/s
+  sg16_block        0.633 ms    172.6 GB/s
+    ratio to reference 0.579
+  sg32_block        0.649 ms    168.3 GB/s
+    ratio to reference 0.593
+  sg16_block_x2     0.705 ms    154.9 GB/s
+    ratio to reference 0.645
+  sg32_block_x2     0.690 ms    158.3 GB/s
+    ratio to reference 0.631
+  sg16_vec          0.921 ms    118.6 GB/s
+    ratio to reference 0.842
+  device-copy       0.729 ms    195.7 GB/s
+  read-only         0.147 ms    257.8 GB/s
+SHAPE thin-8x1M: 8 experts x 1048576 weights, 25.7 MB moved per launch (read 1114112 B + write 2097152 B per weight set)
+  reference         0.251 ms    102.4 GB/s
+  sg16_block        0.127 ms    202.8 GB/s
+    ratio to reference 0.505
+  sg32_block        0.134 ms    191.2 GB/s
+    ratio to reference 0.535
+  sg16_block_x2     0.144 ms    178.3 GB/s
+    ratio to reference 0.574
+  sg32_block_x2     0.142 ms    181.2 GB/s
+    ratio to reference 0.565
+  sg16_vec          0.186 ms    138.2 GB/s
+    ratio to reference 0.741
+  device-copy       0.163 ms    205.8 GB/s
+                 not run (sub-group size missing)
+SHAPE one-1x1M: 1 experts x 1048576 weights, 3.2 MB moved per launch (read 1114112 B + write 2097152 B per weight set)
+  reference         0.031 ms    104.8 GB/s
+  sg16_block        0.010 ms    335.4 GB/s
+    ratio to reference 0.313
+  sg32_block        0.009 ms    375.4 GB/s
+    ratio to reference 0.279
+  sg16_block_x2     0.009 ms    355.9 GB/s
+    ratio to reference 0.295
+  sg32_block_x2     0.009 ms    346.4 GB/s
+    ratio to reference 0.303
+  sg16_vec          0.008 ms    411.9 GB/s
+    ratio to reference 0.255
+  device-copy       0.004 ms    943.8 GB/s
+  read-only         0.002 ms    674.1 GB/s
+VERDICT: adopt sg16_block (worst-shape time 0.579 of the reference, rule: at most 0.85 on every shape); production constant is sg16_block_x2; 1.3 s

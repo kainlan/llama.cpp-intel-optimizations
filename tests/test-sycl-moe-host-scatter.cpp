@@ -563,6 +563,11 @@ static int test_decline_reported_once_per_reason() {
 
 // The scratch is planned only for a device whose layers keep experts on the host: an all-VRAM placement plans
 // nothing, so nothing is claimed and nothing warns.
+// The zone's allocator hands out whole 256-byte blocks, and the planned figure is what the scratch takes in them.
+static constexpr size_t k_blocks(size_t bytes) {
+    return (bytes + 255) / 256 * 256;
+}
+
 static int test_scratch_bytes_for_device() {
     using ggml_sycl::moe_host_scatter_tensor;
     moe_host_scatter_tensor gate;
@@ -579,24 +584,24 @@ static int test_scratch_bytes_for_device() {
 
     down.has_host_experts = true;
     CHECK(ggml_sycl::moe_host_scatter_scratch_bytes_for_device({ gate, down }, 0, 10, &bytes) &&
-              bytes == 10 * k_row_bytes(2560),
+              bytes == k_blocks(10 * k_row_bytes(2560)),
           "host experts on device 0: the scratch covers their rows");
 
     down.device = 1;
     CHECK(ggml_sycl::moe_host_scatter_scratch_bytes_for_device({ gate, down }, 0, 10, &bytes) && bytes == 0,
           "host experts scattered by device 1 plan nothing on device 0");
     CHECK(ggml_sycl::moe_host_scatter_scratch_bytes_for_device({ gate, down }, 1, 10, &bytes) &&
-              bytes == 10 * k_row_bytes(2560),
+              bytes == k_blocks(10 * k_row_bytes(2560)),
           "they plan on device 1");
 
     gate.has_host_experts = true;
     gate.device           = -1;
-    CHECK(
-        ggml_sycl::moe_host_scatter_scratch_bytes_for_device({ gate }, 0, 10, &bytes) && bytes == 20 * k_row_bytes(640),
-        "a tensor whose layer has no planned device plans on every device (device 0)");
-    CHECK(
-        ggml_sycl::moe_host_scatter_scratch_bytes_for_device({ gate }, 1, 10, &bytes) && bytes == 20 * k_row_bytes(640),
-        "a tensor whose layer has no planned device plans on every device (device 1)");
+    CHECK(ggml_sycl::moe_host_scatter_scratch_bytes_for_device({ gate }, 0, 10, &bytes) &&
+              bytes == k_blocks(20 * k_row_bytes(640)),
+          "a tensor whose layer has no planned device plans on every device (device 0)");
+    CHECK(ggml_sycl::moe_host_scatter_scratch_bytes_for_device({ gate }, 1, 10, &bytes) &&
+              bytes == k_blocks(20 * k_row_bytes(640)),
+          "a tensor whose layer has no planned device plans on every device (device 1)");
 
     // The event-chained decode route uploads its n_experts-entry pointer table into the same scratch before its
     // kernel (llama.cpp-7pvo). The table and a flush's rows never share it at once, so it holds the larger.
@@ -608,7 +613,8 @@ static int test_scratch_bytes_for_device() {
               bytes == 512 * sizeof(const void *),
           "many experts with short rows: the pointer table sets the size");
     many.n_experts = 4;
-    CHECK(ggml_sycl::moe_host_scatter_scratch_bytes_for_device({ many }, 0, 2, &bytes) && bytes == 2 * k_row_bytes(16),
+    CHECK(ggml_sycl::moe_host_scatter_scratch_bytes_for_device({ many }, 0, 2, &bytes) &&
+              bytes == k_blocks(2 * k_row_bytes(16)),
           "few experts: the rows set the size");
     many.has_host_experts = false;
     many.n_experts        = 512;

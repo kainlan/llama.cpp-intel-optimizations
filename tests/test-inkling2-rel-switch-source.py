@@ -49,7 +49,7 @@ DENSE_INPUTS = ('"attn_inp_rel_pos"', '"attn_inp_rel_pos_swa"')
 
 def s1(inkling: str) -> bool:
     layer = block_after(inkling, LAYER)
-    return bool(layer) and "ggml_get_rows" not in layer and "self_rel_pos" not in layer and "table, sinks" in layer
+    return bool(layer) and "ggml_get_rows" not in layer and "self_rel_pos" not in layer and "Vcur, table, sinks," in layer
 
 
 def s2(graph: str) -> bool:
@@ -106,7 +106,7 @@ def test_s4():
 def test_mutants():
     gather = 'cb(table, "rel_table", il); ggml_get_rows(ctx0, table, rel_pos);'
     assert not s1(INKLING.replace('cb(table, "rel_table", il);', gather, 1))
-    assert not s1(INKLING.replace("table, sinks", "kq_b, sinks", 1))
+    assert not s1(INKLING.replace("Vcur, table, sinks,", "Vcur, kq_b, sinks,", 1))
     fa = block_after(block_after(GRAPH, REL_OVERLOAD), "if (cparams.flash_attn)")
     assert not s2(GRAPH.replace(fa, fa.replace("&rel", "nullptr"), 1))
     assert not s3(GRAPH.replace("ggml_flash_attn_ext_set_rel_bias(cur,", "(void)(cur,", 1))

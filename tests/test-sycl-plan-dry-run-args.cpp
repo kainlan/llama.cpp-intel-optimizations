@@ -78,6 +78,7 @@ struct header_seen {
     std::string first_name;
     size_t      first_size = 0;
     int32_t     flash_attn = -2;  // the envelope's flash_attn_type; -2 when no envelope came
+    int         kv_hints   = -1;  // the inventory's kv_decode_room_hints; -1 when no inventory came
 };
 
 void record_inventory(const ggml_sycl_tensor_inventory *   inventory,
@@ -86,7 +87,8 @@ void record_inventory(const ggml_sycl_tensor_inventory *   inventory,
     header_seen & seen = *static_cast<header_seen *>(user_data);
     ++seen.calls;
     seen.flash_attn = envelope != nullptr ? envelope->flash_attn_type : -2;
-    seen.count = inventory != nullptr ? inventory->count : 0;
+    seen.count      = inventory != nullptr ? inventory->count : 0;
+    seen.kv_hints   = inventory != nullptr ? inventory->kv_decode_room_hints : -1;
     if (seen.count > 0 && inventory->tensors != nullptr) {
         seen.first_name = inventory->tensors[0].name != nullptr ? inventory->tensors[0].name : "";
         seen.first_size = inventory->tensors[0].size;
@@ -201,6 +203,7 @@ void header_read_builds_the_inventory_of_a_known_architecture() {
 
 // The envelope tells the planner whether the context runs without flash attention: the caller's hint
 // (llama_model_params::flash_attn_type_hint), and DISABLED for an architecture that llama_init_from_model forces off.
+// The inventory's GGML_SYCL_KV_HINT_NO_FLASH_ATTN bit says the same, so the planner holds no decode KV room for it.
 void header_read_envelope_carries_the_flash_attention_hint() {
     struct envelope_case {
         const char *          arch;
@@ -226,6 +229,10 @@ void header_read_envelope_carries_the_flash_attention_hint() {
                                                      ": the envelope's flash_attn_type is " +
                                                      std::to_string(seen.flash_attn) + ", want " +
                                                      std::to_string(c.want));
+        const int want_hints = c.want == LLAMA_FLASH_ATTN_TYPE_DISABLED ? GGML_SYCL_KV_HINT_NO_FLASH_ATTN : 0;
+        check(read && seen.kv_hints == want_hints,
+              std::string(c.arch) + " with hint " + std::to_string((int) c.hint) + ": the inventory's KV hints are " +
+                  std::to_string(seen.kv_hints) + ", want " + std::to_string(want_hints));
     }
 }
 

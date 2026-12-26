@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <csignal>
@@ -541,10 +542,73 @@ static void test_f16_prompt() {
     }
 }
 
+// The same kernel over K/V row lists (ggml_flash_attn_ext_rows), one list per slice of n_q queries: 8 as a prompt builds
+// them, 1 as a wide step of many sequences does. A list holds cells in no order, one of them twice, and padding (-1).
+static void test_f16_prompt_rows() {
+    for (const int64_t n_q : { 8, 1 }) {
+        const int64_t   n_slice = 128 / n_q;
+        const int64_t   n_res   = 90;
+        const int64_t   n_pad   = 7;
+        const rel_shape s       = { 256, n_q, 8, 2, 256, n_slice, 1 };
+        const rel_case  c       = { "F16 prompt rows", s.n_kv, n_q, 1, false, 100, 0.0f, 0.0f };
+        const host_data h       = make_data({ s.D, n_q * n_slice, s.n_head, s.n_head_kv, s.n_kv, 1, 1 }, c, false, 219);
+        std::vector<ggml_fp16_t> q(h.q.size());
+        ggml_fp32_to_fp16_row(h.q.data(), q.data(), q.size());
+
+        std::mt19937             rng(220);
+        std::vector<int32_t>     cells(n_res * n_slice, -1);
+        std::vector<ggml_fp16_t> mask(n_res * n_q * n_slice, ggml_fp32_to_fp16(-INFINITY));
+        for (int64_t is = 0; is < n_slice; ++is) {
+            std::vector<int32_t> all(s.n_kv);
+            for (int32_t i = 0; i < s.n_kv; ++i) {
+                all[i] = i;
+            }
+            std::shuffle(all.begin(), all.end(), rng);
+            all[1] = all[0];
+            std::copy(all.begin(), all.begin() + n_res - n_pad, cells.begin() + is * n_res);
+            for (int64_t iq = 0; iq < n_q; ++iq) {
+                // the last query of the last slice completes it: every entry of its row is -inf
+                for (int64_t i = 0; i < n_res - n_pad && is * n_q + iq + 1 < n_q * n_slice; ++i) {
+                    const float m                     = rng() % 4 == 0 ? -INFINITY : rng() % 4 == 0 ? -0.125f : 0.0f;
+                    mask[(is * n_q + iq) * n_res + i] = ggml_fp32_to_fp16(m);
+                }
+            }
+        }
+        auto compute = [&](bool ref) {
+            ggml_backend_cpu_set_use_ref(g_cpu, ref);
+            return run(
+                [&](ggml_context * cin, ggml_context * cg) {
+                    auto input = [&](const char * name, int64_t n, int64_t heads, int64_t slices) {
+                        auto * x = ggml_new_tensor_4d(cin, GGML_TYPE_F16, s.D, heads, n, slices);
+                        ggml_set_name(x, name);
+                        return ggml_permute(cg, x, 0, 2, 1, 3);
+                    };
+                    auto * m = ggml_new_tensor_4d(cin, GGML_TYPE_F16, n_res, n_q, 1, n_slice);
+                    auto * r = ggml_new_tensor_2d(cin, GGML_TYPE_I32, n_res, n_slice);
+                    return ggml_flash_attn_ext_rows(cg, input("q16", n_q, s.n_head, n_slice),
+                                                    input("k", s.n_kv, s.n_head_kv, 1),
+                                                    input("v", s.n_kv, s.n_head_kv, 1), ggml_set_name(m, "rows-mask"),
+                                                    ggml_set_name(r, "rows"), 0.0625f, 0.0f, 0.0f);
+                },
+                [&](ggml_context * cin) {
+                    upload_all(cin, h);
+                    set_named(cin, "q16", q.data());
+                    set_named(cin, "rows", cells.data());
+                    set_named(cin, "rows-mask", mask.data());
+                });
+        };
+        const auto ref = compute(true);
+        const auto got = compute(false);
+        CHECK(!ref.empty() && ref.size() == got.size() &&
+              memcmp(ref.data(), got.data(), ref.size() * sizeof(float)) == 0);
+    }
+}
+
 static void test_cpu_kernel() {
     g_cpu = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(g_cpu, 4);
     test_f16_prompt();
+    test_f16_prompt_rows();
     for (const rel_case & c : CASES) {
         const rel_shape s = { 128, c.n_q, 24, 8, c.n_kv, c.ne3, 1025 };
         const host_data h = make_data(s, c, false, 1234);
@@ -566,7 +630,6 @@ int main() {
     setenv("GGML_NO_BACKTRACE", "1", 1);
     // the death cases fork, so they must run before any CPU compute starts threads
     test_api();
-    setenv("GGML_CPU_FA_F16_ROWS", "1", 1);
     test_cpu_kernel();
     std::printf("%s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;

@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <bitset>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace ggml_sycl {
 
@@ -219,15 +221,18 @@ struct kv_room_cost_inputs {
     double   host_split_us   = 0.0;
     double   cpu_expert_gbps = 0.0;   // kv_room_expert_rate::gbps
     bool     priced          = true;  // kv_room_expert_rate::priced
+    // llama.cpp-idar: the room is certified to displace no expert (kv_room_credit_certified), so B is 0. Never set by
+    // the weighing itself.
+    bool     zero_displacement = false;
 };
 
 struct kv_room_cost_terms {
     double fill_us      = 0.0;  // A's read of the layer's KV at the expected fill
     double host_attn_us = 0.0;  // A: fill_us plus the splits, each host_split_us
-    double expert_us    = 0.0;  // B. It counts every room byte as a displaced expert byte, even where the experts
-                                // fit beside the room and none is displaced; weighing min(room, displaced) is a
-                                // follow-up (llama.cpp-idar).
+    double expert_us    = 0.0;  // B. It counts every room byte as a displaced expert byte, unless the room is
+                                // certified to displace none (kv_room_credit_certified), when it is 0.
     bool   held         = false;
+    bool   certified    = false;  // B was priced 0 by the certificate (llama.cpp-idar)
 };
 
 // One layer's room, weighed per decode token:
@@ -245,9 +250,182 @@ static inline kv_room_cost_terms kv_room_weigh(const kv_room_cost_inputs & in) {
     kv_room_cost_terms cost;
     cost.fill_us      = static_cast<double>(in.host_read_bytes) / (in.host_attn_gbps * 1e3);
     cost.host_attn_us = cost.fill_us + static_cast<double>(in.n_host_splits) * in.host_split_us;
-    cost.expert_us    = static_cast<double>(in.room_bytes) * p_hit / (in.cpu_expert_gbps * 1e3);
+    cost.expert_us =
+        in.zero_displacement ? 0.0 : static_cast<double>(in.room_bytes) * p_hit / (in.cpu_expert_gbps * 1e3);
+    cost.certified    = in.zero_displacement;
     cost.held         = !moe || (in.priced && cost.host_attn_us > cost.expert_us);
     return cost;
+}
+
+// llama.cpp-idar: the certified all-fit zero-cost case. B prices every room byte as a displaced expert byte, which
+// is wrong when the device has slack and nothing is displaced. It is priced 0 only when that is CERTAIN: an upper bound
+// on everything the later pack can charge (the final layouts and slot recharges, the PP alternate charges, the
+// micro-batch hold; the window ring's hold is 0 once every expert fits, since a ring is sized over host experts) plus
+// every accepted room fits the budget, so the first-fit pack places every expert whatever the rooms. That is the
+// whole certificate: a room that fits only in part is priced as before (no partial-slack pricing: 100 budget, an
+// 80-byte group, a 30-byte room displaces the group). A term with no bound, or a sum that overflows, gives no credit.
+struct kv_room_pack_bound {
+    bool   known = false;  // false: some term has no sound upper bound, so no room is credited
+    size_t bytes = 0;      // the upper bound
+};
+
+static inline bool kv_room_checked_add(size_t a, size_t b, size_t * out) {
+    if (a > std::numeric_limits<size_t>::max() - b) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+}
+
+// True iff bound + accepted + extra <= budget, every sum checked: `accepted` is the rooms already accepted, `extra`
+// the room asked for.
+static inline bool kv_room_certified_fit(const kv_room_pack_bound & bound,
+                                         size_t                     accepted,
+                                         size_t                     extra,
+                                         size_t                     budget) {
+    size_t sum = 0;
+    return bound.known && kv_room_checked_add(bound.bytes, accepted, &sum) && kv_room_checked_add(sum, extra, &sum) &&
+           sum <= budget;
+}
+
+// One layer's room as the planner weighed it, in the runtime's demotion order.
+struct kv_room_layer_decision {
+    size_t              extra = 0;  // the layer's room in bytes
+    kv_room_cost_inputs in;
+    kv_room_cost_terms  cost;       // today's price; replaced by the certified one when credited
+};
+
+// Credits the layers today's price refuses and the certificate covers, in order, and returns how many. Slack is spent
+// once and by accepted rooms only: the rooms today's price holds count first, whatever their place in the order (a
+// later one must not break an earlier credit), then each refused room in order is credited iff the bound and every
+// accepted room, itself included, fit `budget`. A refused room consumes nothing. A room that is not priced (the
+// unmeasured guard), or a dense model's, is never credited: those decisions do not move. With no known bound nothing
+// changes.
+static inline size_t kv_room_credit_certified(std::vector<kv_room_layer_decision> & layers,
+                                              const kv_room_pack_bound &            bound,
+                                              size_t                                budget) {
+    if (!bound.known) {
+        return 0;
+    }
+    size_t accepted = 0;
+    for (const kv_room_layer_decision & layer : layers) {
+        if (layer.cost.held && !kv_room_checked_add(accepted, layer.extra, &accepted)) {
+            return 0;
+        }
+    }
+    size_t credited = 0;
+    for (kv_room_layer_decision & layer : layers) {
+        if (layer.cost.held || !layer.in.priced || !(layer.in.n_experts > 0 && layer.in.n_expert_used > 0)) {
+            continue;
+        }
+        if (!kv_room_certified_fit(bound, accepted, layer.extra, budget)) {
+            continue;
+        }
+        kv_room_cost_inputs zero      = layer.in;
+        zero.zero_displacement        = true;
+        const kv_room_cost_terms cost = kv_room_weigh(zero);
+        if (!cost.held) {
+            continue;
+        }
+        layer.cost = cost;
+        accepted += layer.extra;  // cannot overflow: kv_room_certified_fit checked it
+        credited++;
+    }
+    return credited;
+}
+
+// llama.cpp-llci: what a device KV region would cost in whole routed triplets, and the rates at which that loss is worth
+// it. Bounds only: no rate here is measured, and none enters placement_cpu_expert_rate_measured (llama.cpp-073y owns it).
+struct kv_room_device_geometry {
+    uint32_t capacity_cells = 0;  // the context's cells; a padded read never covers more
+    uint32_t pad_cells      = 1;  // cells a padded read covers: a multiple of this
+    size_t   k_row_bytes    = 0;  // per cell; K, V and the indexer key cache are separate tensors on their own pitch
+    size_t   v_row_bytes    = 0;
+    size_t   idx_row_bytes  = 0;
+    size_t   extent_align   = 1;  // each tensor's extent, and the scratch, round up to this (the TLSF grain)
+};
+
+static inline size_t kv_room_round_up(size_t x, size_t multiple) {
+    return multiple <= 1 ? x : (x + multiple - 1) / multiple * multiple;
+}
+
+// One layer's device extent for a fill: the cells the next write set and a padded read cover, capped at the capacity,
+// each tensor rounded to the grain, plus the layer's graph reserve and scratch.
+static inline size_t kv_room_device_layer_bytes(const kv_room_device_geometry & g,
+                                                uint32_t                        fill_cells,
+                                                uint32_t                        next_write_cells,
+                                                size_t                          scratch_bytes) {
+    const size_t cells = std::min<size_t>(
+        g.capacity_cells, kv_room_round_up(static_cast<size_t>(fill_cells) + next_write_cells, g.pad_cells));
+    return kv_room_round_up(cells * g.k_row_bytes, g.extent_align) +
+           kv_room_round_up(cells * g.v_row_bytes, g.extent_align) +
+           kv_room_round_up(cells * g.idx_row_bytes, g.extent_align) + kv_room_round_up(scratch_bytes, g.extent_align);
+}
+
+// Whole triplets a need displaces after `slack_bytes` of free room: a triplet is moved whole or not at all.
+static inline size_t kv_room_triplets_lost(size_t need_bytes, size_t slack_bytes, size_t triplet_bytes) {
+    if (need_bytes <= slack_bytes || triplet_bytes == 0) {
+        return 0;
+    }
+    return (need_bytes - slack_bytes + triplet_bytes - 1) / triplet_bytes;
+}
+
+// The rate, in GB/s, at or above which moving `triplets_lost` triplets to the CPU costs no more than `gain_ms`: each
+// is read with probability p_hit in each of n_events (tokens or micro-batches). 0 when nothing is lost (no
+// loss to repay); infinity when there is no gain to pay with. GB/s is bytes per nanosecond.
+static inline double kv_room_break_even_gbps(size_t triplets_lost,
+                                             size_t triplet_bytes,
+                                             double p_hit,
+                                             double n_events,
+                                             double gain_ms) {
+    if (triplets_lost == 0) {
+        return 0.0;
+    }
+    if (!(gain_ms > 0.0)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return static_cast<double>(triplets_lost) * static_cast<double>(triplet_bytes) * p_hit * n_events / (gain_ms * 1e6);
+}
+
+// A candidate CPU expert rate is evidence only when it names the workers that ran and every copy completed: a rate
+// from a run with no worker count, or with a copy missing, is a different measurement than it reads as.
+enum class kv_room_evidence_verdict { ACCEPTED, NO_WORKERS, NO_COPIES, INCOMPLETE_COPIES, NO_WALL, BAD_HIT_RATE };
+
+struct kv_room_rate_evidence {
+    uint32_t n_workers         = 0;  // CPU threads that ran the expert jobs
+    uint32_t copies_expected   = 0;
+    uint32_t copies_done       = 0;
+    double   completed_wall_ms = 0;  // wall of the completed jobs
+    double   p_hit             = 0;  // probability a displaced expert is read per event
+    size_t   displaced_bytes   = 0;
+};
+
+static inline kv_room_evidence_verdict kv_room_rate_evidence_check(const kv_room_rate_evidence & e) {
+    if (e.n_workers == 0) {
+        return kv_room_evidence_verdict::NO_WORKERS;
+    }
+    if (e.copies_expected == 0) {
+        return kv_room_evidence_verdict::NO_COPIES;
+    }
+    if (e.copies_done != e.copies_expected) {
+        return kv_room_evidence_verdict::INCOMPLETE_COPIES;
+    }
+    if (!(e.completed_wall_ms > 0.0) || !std::isfinite(e.completed_wall_ms) || e.displaced_bytes == 0) {
+        return kv_room_evidence_verdict::NO_WALL;
+    }
+    if (!(e.p_hit > 0.0 && e.p_hit <= 1.0)) {
+        return kv_room_evidence_verdict::BAD_HIT_RATE;
+    }
+    return kv_room_evidence_verdict::ACCEPTED;
+}
+
+// The effective rate in GB/s the accepted evidence implies: displaced bytes times p_hit over the completed wall. 0 for
+// evidence that is not accepted.
+static inline double kv_room_rate_evidence_gbps(const kv_room_rate_evidence & e) {
+    if (kv_room_rate_evidence_check(e) != kv_room_evidence_verdict::ACCEPTED) {
+        return 0.0;
+    }
+    return static_cast<double>(e.displaced_bytes) * e.p_hit / (e.completed_wall_ms * 1e6);
 }
 
 }  // namespace ggml_sycl

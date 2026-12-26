@@ -839,7 +839,7 @@ def test_q4_prefix_requires_both_norm_sites_and_live_bindings() -> None:
                   "!g_pending_scatter.active", "!g_pending_scatter_sibling.active", "!g_pending_secondary_scatter.active",
                   "!g_pending_attn_dispatch[sycl_ctx->device].active"):
         assert guard in guards
-    assert "ggml_sycl_graph_is_decode(cgraph,false)" in dispatch
+    assert "ggml_sycl_graph_is_decode(cgraph,false,sycl_ctx->check_batch.load(std::memory_order_relaxed))" in dispatch
     assert "ggml_sycl_q4_norm_prefix(cgraph,i,prefix)&&ggml_sycl_try_fuse_q4_projections(*sycl_ctx,cgraph,i+5,count,&prefix)" in dispatch
     assert "i+=5+count-1;" in dispatch
 

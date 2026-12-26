@@ -17,6 +17,7 @@ root    = Path(__file__).resolve().parents[1]
 backend = (root / "ggml/src/ggml-sycl/ggml-sycl.cpp").read_text()
 public  = (root / "ggml/include/ggml-sycl.h").read_text()
 context = (root / "src/llama-context.cpp").read_text()
+fixture = (root / "ggml/src/ggml-sycl/tests/moe-planned-model-fixture.hpp").read_text()
 
 
 def body_of(source, signature_prefix):
@@ -86,7 +87,14 @@ checks = {
     "an unprovable terminal quarantines instead of releasing":
         "ggml_sycl_execution_abort_and_release_graph(" in drain_terminal_impl,
     "the recorded exec graph is invalidated before control allocs are retired":
-        "sycl_exec_graph_clear_active(" in drain_terminal_impl,
+        ordered(drain_terminal_abi, "ggml_sycl_execution_drain_context_terminal_events(context.value);",
+                "ggml_sycl_execution_for_each_bound_backend(", "sycl_exec_graph_clear_active(backend_ctx,",
+                "return GGML_SYCL_EXECUTION_OK;"),
+    # A sibling context's begin runs the same wait to take the device over. Dropping the recordings there kept an MTP
+    # target from ever replaying: its draft context takes the device after every check batch (llama.cpp-1yvn).
+    "the terminal wait a hand-off shares keeps the recorded graphs":
+        bool(drain_terminal_impl) and "sycl_exec_graph_clear" not in drain_terminal_impl
+        and "invalidate_moe_segments" not in drain_terminal_impl,
     "an unknown or closed context is a typed no-op, not a sweep":
         ordered(drain_terminal_abi, "global_registry().extract(", "return ggml_sycl_execution_c_result(rc);",
                 "ggml_sycl_execution_drain_context_terminal_events("),
@@ -113,6 +121,20 @@ checks = {
     "owner iteration releases the binding lock before its callback":
         ordered(owned_by_impl, "std::lock_guard<std::mutex> lock(g_execution_backend_binding_mutex);",
                 "}", "for (auto & pin : snapshot)", "fn(pin.backend);"),
+
+    # Device tests bind a real execution context. Its backend retains both the
+    # segmented graph's weight leases and the last prompt scratch slot.
+    "planned MoE fixture quiesces the context before and under the drain ticket":
+        ordered(fixture, "cleanup() noexcept", "ggml_backend_sycl_execution_context_drain_terminal_events(context)",
+                "ggml_backend_sycl_execution_context_begin_drain(context, &ticket)",
+                "ggml_backend_sycl_execution_context_drain_terminal_events(context)",
+                "ggml_backend_sycl_execution_context_extract_control_host_allocs(&ticket, &batch)",
+                "ggml_backend_sycl_execution_context_release_control_host_allocs(ticket, &batch)",
+                "ggml_backend_sycl_execution_context_finish_drain(ticket, &batch)"),
+    "planned MoE fixture destroys backend owners before model weights and slot":
+        ordered(fixture, "cleanup() noexcept", "ggml_backend_sycl_execution_context_finish_drain(ticket, &batch)",
+                "ggml_backend_free(backend)", "ggml_backend_buffer_free(weight_buffer)", "ggml_free(weight_ctx)",
+                "ggml_backend_sycl_model_unloaded_token(model)"),
 
     # The caller performs the mandated order.
     "teardown caller runs quiesce -> begin_drain -> wait -> extract -> release -> finish":

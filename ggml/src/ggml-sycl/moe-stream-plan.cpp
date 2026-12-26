@@ -766,6 +766,13 @@ bool moe_stream_phase::ring_ready(const moe_stream_loan_sizer * sizer) {
         }
         return false;
     }
+    // Record the actual reservation, not the sizing request or a partial loan.
+    const char * trace = std::getenv("GGML_SYCL_Q4R_PLACEMENT");
+    if (trace && std::strcmp(trace, "1") == 0) {
+        const auto & held = ring->geometry();
+        std::fprintf(stderr, "[SYCL-Q4R-PLAN] ring device=%d slots=%u region=%u slot_bytes=%zu bytes=%zu\n", device_,
+                     held.n_slots, held.region_slots, held.slot_bytes, held.bytes);
+    }
     ring_engaged_ = true;
     ring_         = std::move(ring);
     reset_regions();

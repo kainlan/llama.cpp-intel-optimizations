@@ -734,13 +734,16 @@ static bool fake_reserve_compute(struct ggml_sycl_load_txn,
                                  int32_t          device,
                                  const uint64_t * chunks,
                                  uint32_t         n,
-                                 uint32_t         n_ctx) {
+                                 uint32_t         n_ctx,
+                                 uint32_t         n_contexts,
+                                 uint64_t         nextn_bytes) {
     uint64_t sum = 0;
     for (uint32_t i = 0; i < n; ++i) {
         sum += chunks[i];
     }
     g_reserve_seq.push_back("compute " + std::to_string(device) + " " + std::to_string(sum) + " " +
-                            std::to_string(n_ctx));
+                            std::to_string(n_ctx) + " x" + std::to_string(n_contexts) +
+                            (nextn_bytes != 0 ? " nextn " + std::to_string(nextn_bytes) : ""));
     return std::find(g_reserve_decline_compute.begin(), g_reserve_decline_compute.end(), device) ==
            g_reserve_decline_compute.end();
 }
@@ -768,15 +771,16 @@ static void test_probe_reserve() {
         g_reserve_seq.clear();
         g_reserve_decline_state.clear();
         g_reserve_decline_compute.clear();
-        const std::vector<llama_load_measure_device> devs = {
+        std::vector<llama_load_measure_device> devs = {
             with_state(chunked(0, false, { 1618052864, 536870912 }), 118038528), chunked(1, false, { 100 }),
             with_state(chunked(-1, true, { 900 }), 77)
         };
+        devs[0].contexts                      = 2;  // a target and the draft of an MTP head
         const llama_load_probe_reservations r = llama_load_probe_reserve(procs, ggml_sycl_load_txn{ 5 }, devs, 262144);
         CHECK(r.compute_declined.empty(), "a device was declined");
         CHECK(r.state_reserved == std::vector<int32_t>({ 0 }), "the reserved state was not listed");
-        CHECK(g_reserve_seq == std::vector<std::string>({ "state 0 118038528 txn 5", "compute 0 2154923776 262144",
-                                                          "compute 1 100 262144" }),
+        CHECK(g_reserve_seq == std::vector<std::string>({ "state 0 118038528 txn 5", "compute 0 2154923776 262144 x2",
+                                                          "compute 1 100 262144 x1" }),
               "the reservations were not state-then-compute per device: %zu call(s)", g_reserve_seq.size());
     }
     // a declined state declines the device, and its compute term is not offered
@@ -789,9 +793,9 @@ static void test_probe_reserve() {
         const llama_load_probe_reservations r = llama_load_probe_reserve(procs, ggml_sycl_load_txn{ 5 }, devs, 4096);
         CHECK(r.compute_declined == std::vector<int32_t>({ 0 }), "a declined state did not decline its device");
         CHECK(r.state_reserved == std::vector<int32_t>({ 1 }), "a declined state was listed as reserved");
-        CHECK(
-            g_reserve_seq == std::vector<std::string>({ "state 0 64 txn 5", "state 1 32 txn 5", "compute 1 300 4096" }),
-            "a device whose state was declined was offered its compute term");
+        CHECK(g_reserve_seq ==
+                  std::vector<std::string>({ "state 0 64 txn 5", "state 1 32 txn 5", "compute 1 300 4096 x1" }),
+              "a device whose state was declined was offered its compute term");
     }
     // a declined compute term declines the device; its state, already reserved, stays (the memory is real)
     {
@@ -979,6 +983,144 @@ static void test_measure_kv_shape() {
           "the default shape is %u/%d/%d", d.n_ctx, (int) d.kv_unified, (int) d.swa_full);
 }
 
+static llama_load_measure_device draft_case_device(int32_t device, size_t compute, size_t state) {
+    llama_load_measure_device d;
+    d.device      = device;
+    d.host        = device < 0;
+    d.chunk_bytes = { compute };
+    d.total       = compute;
+    d.cap         = 2 * compute;
+    d.state_bytes = state;
+    return d;
+}
+
+static void test_draft_context_counted_with_the_head_only() {
+    llama_load_measure_result target;
+    target.ok       = true;
+    target.devices  = { draft_case_device(0, 1000, 10), draft_case_device(-1, 300, 0) };
+    target.n_splits = 3;
+    target.trace    = { "target" };
+
+    std::vector<llama_load_measure_shape> asked;
+    const auto                            draft_of = [&](const llama_load_measure_shape & s) {
+        asked.push_back(s);
+        llama_load_measure_result draft;
+        draft.ok = true;
+        draft.devices = { draft_case_device(0, 400, 5), draft_case_device(1, 70, 0), draft_case_device(-1, 20, 0) };
+        draft.n_splits = 5;
+        draft.trace    = { "draft" };
+        return draft;
+    };
+    llama_load_measure_shape shape;
+    shape.n_ctx    = 4096;
+    shape.n_ubatch = 1024;
+    shape.n_rs_seq = 3;
+
+    // no head asked for, or a model with none: nothing is measured and nothing changes
+    for (const auto & c : { std::make_pair(false, 1u), std::make_pair(true, 0u) }) {
+        llama_load_measure_result r = target;
+        llama_load_measure_count_draft(r, c.first, c.second, shape, draft_of);
+        CHECK(asked.empty() && r.devices.size() == 2 && r.devices[0].total == 1000 &&
+                  r.devices[0].chunk_bytes.size() == 1 && r.devices[0].contexts == 1 && r.devices[1].total == 300 &&
+                  r.n_splits == 3 && r.trace.size() == 1 && r.draft_uncounted.empty(),
+              "load_mtp %d, nextn %u", (int) c.first, c.second);
+    }
+
+    llama_load_measure_result r = target;
+    llama_load_measure_count_draft(r, true, 1, shape, draft_of);
+    CHECK(asked.size() == 1 && asked[0].n_ctx == 4096 && asked[0].n_ubatch == 1024 &&
+              llama_load_measure_context_params(asked[0]).ctx_type == LLAMA_CONTEXT_TYPE_MTP,
+          "the draft is measured once, at the target's shape, as an MTP context");
+    CHECK(!asked.empty() && llama_load_measure_context_params(asked[0]).n_rs_seq == 0,
+          "the draft context is created with no rollback sequence");
+    CHECK(r.devices.size() == 3, "%zu devices", r.devices.size());
+    if (r.devices.size() == 3) {
+        const auto & d0 = r.devices[0];
+        CHECK(d0.total == 1400 && d0.chunk_bytes == (std::vector<size_t>{ 1000, 400 }) && d0.state_bytes == 15 &&
+                  d0.cap == 2000,
+              "device 0: %zu bytes, %zu chunks, %zu state, cap %zu", d0.total, d0.chunk_bytes.size(), d0.state_bytes,
+              d0.cap);
+        CHECK(r.devices[1].host && r.devices[1].total == 320, "host: %zu", r.devices[1].total);
+        CHECK(r.devices[2].device == 1 && r.devices[2].total == 70, "a device only the draft computes on");
+        CHECK(d0.contexts == 2 && r.devices[2].contexts == 1, "device 0 carries %u context(s), device 1 %u",
+              d0.contexts, r.devices[2].contexts);
+        CHECK(d0.nextn_dev_bytes == 0, "no output device named, no next-n rows: %zu", d0.nextn_dev_bytes);
+    }
+    CHECK(r.n_splits == 5 && r.trace == (std::vector<std::string>{ "target", "draft" }), "splits %d, %zu trace lines",
+          r.n_splits, r.trace.size());
+
+    // a draft the measure cannot take keeps the target's term and says why
+    r = target;
+    llama_load_measure_count_draft(r, true, 1, shape, [](const llama_load_measure_shape &) {
+        llama_load_measure_result draft;
+        draft.refusal = "no draft";
+        return draft;
+    });
+    CHECK(r.ok && r.devices.size() == 2 && r.devices[0].total == 1000 && r.draft_uncounted == "no draft",
+          "uncounted draft: '%s'", r.draft_uncounted.c_str());
+
+    // a counted draft puts the next-n rows on the output device only
+    r = target;
+    llama_load_measure_count_draft(r, true, 1, shape, draft_of, 0, 67141632);
+    CHECK(r.devices.size() == 3 && r.devices[0].nextn_dev_bytes == 67141632 && r.devices[1].nextn_dev_bytes == 0 &&
+              r.devices[2].nextn_dev_bytes == 0,
+          "the next-n rows of a counted draft");
+    // and a load of two contexts with no head plans none
+    r                     = target;
+    r.devices[0].contexts = 2;
+    llama_load_measure_count_draft(r, false, 1, shape, draft_of, 0, 67141632);
+    CHECK(r.devices[0].nextn_dev_bytes == 0, "no head asked for, yet %zu next-n bytes", r.devices[0].nextn_dev_bytes);
+
+    // the rows are the context's batch and sequences: 8192 wide for a batch of 2048 and one sequence, the context
+    // default, is the log's buffer; a named batch, context and sequence count move it
+    CHECK(llama_load_measure_nextn_dev_bytes(8192, 0, 0, 262144, 64) == 67141632, "the default batch and sequence");
+    CHECK(llama_load_measure_nextn_dev_bytes(8192, 4096, 4, 262144, 64) == size_t(8192) * 4100 * 4, "4096 and 4");
+    CHECK(llama_load_measure_nextn_dev_bytes(8192, 4096, 1, 1024, 64) == size_t(8192) * 1025 * 4, "within n_ctx");
+    CHECK(llama_load_measure_nextn_dev_bytes(1, 2, 1, 0, 64) == 64, "padded to the buffer type's alignment");
+    asked.clear();
+
+    // a target that measured nothing is not followed by a draft measure
+    asked.clear();
+    llama_load_measure_result failed;
+    llama_load_measure_count_draft(failed, true, 1, shape, draft_of);
+    CHECK(asked.empty(), "a failed target measure");
+}
+
+// The contexts a load counts per device are the ones that will be opened (llama_model_params::ctx_type_hint).
+static void test_load_counts_the_contexts_that_will_be_opened() {
+    struct load_case {
+        const char *            name;
+        enum llama_context_type hint;
+        uint32_t                n_layer_nextn;
+        uint32_t                contexts;
+    };
+
+    const load_case cases[] = {
+        { "a draft file with a trunk and a head",             LLAMA_CONTEXT_TYPE_MTP,     1, 1 },
+        { "a target with its own head and no separate draft", LLAMA_CONTEXT_TYPE_DEFAULT, 1, 2 },
+        { "a draft without a head",                           LLAMA_CONTEXT_TYPE_MTP,     0, 1 },
+    };
+    for (const auto & c : cases) {
+        std::vector<enum llama_context_type> asked;
+        const auto                           measure = [&](const llama_load_measure_shape & s) {
+            asked.push_back(llama_load_measure_context_params(s).ctx_type);
+            llama_load_measure_result r;
+            r.ok      = true;
+            r.devices = { draft_case_device(0, 400, 5) };
+            return r;
+        };
+        const llama_load_measure_shape shape = llama_load_measure_shape_resolve(4096, 512, 262144, 0, c.hint);
+        llama_load_measure_result      r     = measure(shape);  // the stage's own measure
+        llama_load_measure_count_draft(r, true, c.n_layer_nextn, shape, measure, 0, 128);
+        CHECK(!asked.empty() && asked[0] == c.hint, "%s: the stage measures the hinted context type", c.name);
+        CHECK(r.devices.size() == 1 && r.devices[0].contexts == c.contexts && asked.size() == c.contexts,
+              "%s: %u context(s), %zu measure(s), want %u", c.name, r.devices[0].contexts, asked.size(), c.contexts);
+        // the next-n rows are charged by a load with a head, whether or not a second context was measured
+        CHECK(r.devices[0].nextn_dev_bytes == (c.n_layer_nextn != 0 ? 128u : 0u), "%s: %zu next-n bytes", c.name,
+              r.devices[0].nextn_dev_bytes);
+    }
+}
+
 static void test_refusal_text() {
     CHECK(llama_load_measure_refusal_text(GGML_SYCL_MEASURE_STAGE_PROBE, 2, "r") ==
               "[LOAD-PLAN] compute-slot measure failed at probe on device 2: r (refused)",
@@ -999,6 +1141,9 @@ static void test_measure_params_tie_to_the_ladder() {
           llama_auto_ubatch_ladder[0]);
     CHECK(p.n_batch >= p.n_ubatch, "n_batch %u below n_ubatch %u", p.n_batch, p.n_ubatch);
     CHECK(p.n_ctx == 4096, "n_ctx 0 did not become the training context: %u", p.n_ctx);
+    CHECK(p.n_rs_seq == 0, "no hint, no rollback sequence: %u", p.n_rs_seq);
+    CHECK(llama_load_measure_context_params(llama_load_measure_shape_resolve(0, 0, 4096, 3)).n_rs_seq == 3,
+          "the caller's rollback sequences reach the measure context");
     CHECK(llama_load_measure_context_params(llama_load_measure_shape_resolve(1234, 0, 4096)).n_ctx == 1280,
           "the caller's n_ctx, padded as the context pads it");
     const llama_context_params wide =
@@ -1266,6 +1411,8 @@ int main() {
     test_refusal_text();
     test_measure_params_tie_to_the_ladder();
     test_measure_kv_shape();
+    test_draft_context_counted_with_the_head_only();
+    test_load_counts_the_contexts_that_will_be_opened();
     test_measure_n_ctx();
     test_measure_requested_context();
     test_measure_shape_resolve();

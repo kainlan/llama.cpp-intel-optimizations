@@ -485,6 +485,100 @@ static void window_offsets_cover_the_glimmer_vocab_tiles() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// The readers of the plane: the batched dequant (per weight, and its sub-group steps) and the window dequant
+// compute their scale element with these functions, so reading the produced plane through them must give each
+// block the scale plain Q8_0 dequantization takes from the block's own record.
+// ---------------------------------------------------------------------------------------------------------
+
+// Rows of 96, 352 and 416 weights (none a multiple of the 256 weights one sub-group step covers), so a step
+// starts and ends inside rows.
+static const shape STEP_SHAPES[] = {
+    { 5,  3,  1 },
+    { 6,  11, 1 },
+    { 40, 13, 1 },
+};
+
+static void per_weight_readers_read_each_blocks_own_scale() {
+    for (const shape & s : STEP_SHAPES) {
+        const auto aos = make_aos(s);
+        const auto soa = make_soa(s, aos);
+        int64_t    bad = 0;
+        for (int64_t block = 0; block < total_blocks(s); ++block) {
+            const uint32_t element = ggml_sycl_q8_0_soa_scale_kbn_index_of_block(
+                static_cast<uint32_t>(block), static_cast<uint32_t>(s.blocks_per_row),
+                static_cast<uint32_t>(s.matrix_rows));
+            bad += element >= total_blocks(s) || soa_scale_at(soa, s, element) != aos_scale(aos, block);
+        }
+        CHECK(bad == 0, "shape (%lld,%lld): %lld blocks read another block's scale", (long long) s.matrix_rows,
+              (long long) s.blocks_per_row, (long long) bad);
+    }
+}
+
+static void sub_group_steps_read_each_blocks_own_scale() {
+    for (const shape & s : STEP_SHAPES) {
+        const auto aos = make_aos(s);
+        const auto soa = make_soa(s, aos);
+        int64_t    bad = 0;
+        for (int64_t first = 0; first + 8 <= total_blocks(s); first += 8) {
+            uint32_t element[8];
+            ggml_sycl_q8_0_soa_scale_kbn_run_indices(static_cast<uint32_t>(first),
+                                                     static_cast<uint32_t>(s.blocks_per_row),
+                                                     static_cast<uint32_t>(s.matrix_rows), element);
+            for (int b = 0; b < 8; ++b) {
+                bad += element[b] >= total_blocks(s) || soa_scale_at(soa, s, element[b]) != aos_scale(aos, first + b);
+            }
+        }
+        CHECK(bad == 0, "shape (%lld,%lld): %lld step blocks read another block's scale", (long long) s.matrix_rows,
+              (long long) s.blocks_per_row, (long long) bad);
+    }
+}
+
+static void window_reader_reads_each_window_blocks_own_scale() {
+    for (const shape & s : STEP_SHAPES) {
+        const auto aos = make_aos(s);
+        const auto soa = make_soa(s, aos);
+        int64_t    bad = 0;
+        for (int64_t first = 0; first < s.matrix_rows; ++first) {
+            size_t qs_offset = 0, d_plane_offset = 0;
+            if (!ggml_sycl_q8_0_soa_kbn_window_offsets(s.matrix_rows, s.blocks_per_row, first, soa.size(), qs_offset,
+                                                       d_plane_offset)) {
+                ++bad;
+                continue;
+            }
+            for (int64_t wb = 0; wb < (s.matrix_rows - first) * s.blocks_per_row; ++wb) {
+                const int64_t element = ggml_sycl_q8_0_soa_scale_kbn_window_index(
+                    static_cast<uint32_t>(wb), static_cast<uint32_t>(s.blocks_per_row), first, s.matrix_rows);
+                uint16_t scale = 0;
+                if (element >= 0 && element < total_blocks(s)) {
+                    std::memcpy(&scale, soa.data() + d_plane_offset + static_cast<size_t>(element) * SCALE_BYTES,
+                                SCALE_BYTES);
+                }
+                bad += scale != aos_scale(aos, first * s.blocks_per_row + wb);
+            }
+        }
+        CHECK(bad == 0, "shape (%lld,%lld): %lld window blocks read another block's scale", (long long) s.matrix_rows,
+              (long long) s.blocks_per_row, (long long) bad);
+    }
+}
+
+static void block_index_follows_the_layout_across_matrices() {
+    for (const shape & s : SHAPES) {
+        for (int64_t buffer_row = 0; buffer_row < total_rows(s); ++buffer_row) {
+            for (int64_t kb = 0; kb < s.blocks_per_row; ++kb) {
+                const int64_t expected =
+                    layout_scale_element(s, buffer_row / s.matrix_rows, buffer_row % s.matrix_rows, kb);
+                const uint32_t got = ggml_sycl_q8_0_soa_scale_kbn_index_of_block(
+                    static_cast<uint32_t>(buffer_row * s.blocks_per_row + kb), static_cast<uint32_t>(s.blocks_per_row),
+                    static_cast<uint32_t>(s.matrix_rows));
+                CHECK(got == expected, "shape (%lld,%lld,%lld): buffer_row=%lld kb=%lld index %u, expected %lld",
+                      (long long) s.matrix_rows, (long long) s.blocks_per_row, (long long) s.matrices,
+                      (long long) buffer_row, (long long) kb, got, (long long) expected);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // The old-order control: the plane used to be stored [row][kb], one element per block in block order. A test
 // that cannot tell that order from the new one would pass against a stale layout.
 // ---------------------------------------------------------------------------------------------------------
@@ -679,6 +773,10 @@ static const test_case TESTS[] = {
     { "window_offsets_address_the_window_quants_and_scales_of_the_produced_buffer",
      window_offsets_address_the_window_quants_and_scales_of_the_produced_buffer                                                         },
     { "window_offsets_cover_the_glimmer_vocab_tiles",                               window_offsets_cover_the_glimmer_vocab_tiles        },
+    { "per_weight_readers_read_each_blocks_own_scale",                              per_weight_readers_read_each_blocks_own_scale       },
+    { "sub_group_steps_read_each_blocks_own_scale",                                 sub_group_steps_read_each_blocks_own_scale          },
+    { "window_reader_reads_each_window_blocks_own_scale",                           window_reader_reads_each_window_blocks_own_scale    },
+    { "block_index_follows_the_layout_across_matrices",                             block_index_follows_the_layout_across_matrices      },
     { "old_order_read_gives_another_scale_when_rows_and_blocks_are_both_plural",
      old_order_read_gives_another_scale_when_rows_and_blocks_are_both_plural                                                            },
     { "old_order_read_gives_the_same_scale_when_a_dimension_is_one",

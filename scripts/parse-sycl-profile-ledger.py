@@ -419,6 +419,50 @@ def check_copy_population(legs: list[Span], submissions: list[Span]) -> None:
             raise ValueError("copy submission outside leg or consumer bounds")
 
 
+def graph_safe_labels(events: list[dict[str, Any]]) -> dict[str, int]:
+    """Reconcile the graph-safe helper's second label on a returned mem_ops event, before windowing."""
+    # Outside recording common.hpp labels the same event twice. During recording it labels a
+    # parallel_for, not a submitted DMA. Neither label has a host anchor or can price a replay.
+    wrappers: Counter[tuple[Any, ...]] = Counter()
+    physical: Counter[tuple[Any, ...]] = Counter()
+    recordings = 0
+    for event in events:
+        if event["name"] not in ("sycl.memcpy.graph_safe", "sycl.memcpy.mem_ops"):
+            continue
+        wrapper = event["name"] == "sycl.memcpy.graph_safe"
+        begin = unsigned(event["host_submit_begin_us"], "begin")
+        if wrapper and begin:
+            continue  # Anchored private copies remain unmatched in the main ledger.
+        if not wrapper and (not begin or event["timestamp_status"] != "ok" or not event.get("device_submit_ns") or
+                            event["queue_kind"] != "copy" or "node_idx" not in event):
+            continue
+        if (event.get("category") != "memory" or unsigned(event["device"], "device") != 0 or
+                unsigned(event.get("graph_recorded"), "graph_recorded") != 0 or not unsigned(event["bytes"], "bytes") or
+                event.get("device_clock", "sycl_event_profiling_ns") != "sycl_event_profiling_ns" or
+                event.get("host_clock", "steady") != "steady" or
+                (wrapper and (unsigned(event["host_submit_end_us"], "end") or event["queue_kind"] != "compute"))):
+            raise ValueError("invalid graph-safe label or counterpart")
+        stamps = tuple(unsigned(event.get(k), k) for k in
+                       ("device_submit_ns", "device_start_ns", "device_end_ns", "duration_ns"))
+        if wrapper and event.get("metadata") == "graph_recording=1":
+            if event["timestamp_status"] != "query_failed" or any(stamps):
+                raise ValueError("unexpected graph recording timestamps")
+            recordings += 1
+            continue
+        submit, start, stop, duration = stamps
+        if wrapper and (event.get("metadata") != "graph_recording=0" or event["timestamp_status"] != "ok" or
+                        not 0 < submit <= start < stop or stop - start != duration):
+            raise ValueError("invalid graph-safe wrapper")
+        node = tuple(event.get(k) for k in ("node_step", "node_idx", "node_count", "node_op", "node_tensor"))
+        if not all(type(v) is int for v in node[:3]) or not all(isinstance(v, str) for v in node[3:]):
+            raise ValueError("missing graph-safe node identity")
+        key = (event["device"], event["bytes"], stamps, node)
+        (wrappers if wrapper else physical)[key] += 1
+    if any(count != 1 or physical[key] != 1 for key, count in wrappers.items()):
+        raise ValueError("missing or ambiguous graph-safe copy counterpart")
+    return {"verified_wrappers": len(wrappers), "unplaced_recordings": recordings}
+
+
 def transfer_coverage(manifest: dict[str, Any], profile: dict[str, Any], log: pathlib.Path,
                       placement: str) -> dict[str, Any]:
     # Reuse the aggregate/raw identity checks and A1's actual site reconciliation, not a caller's summary.
@@ -447,7 +491,8 @@ def transfer_coverage(manifest: dict[str, Any], profile: dict[str, Any], log: pa
                 owner = owners.get(("id", leg.get("id"))) or owners.get(("input_index", leg.get("input_index")))
                 deadlines[key] = (owner or split)["end_ns"]
             for r in split["edges"] + split["requests"]:
-                src, dst = r["owner"], "CPU" if "id" in r else split["backend"]
+                host_request = "id" in r and r["mode"] != "device"
+                src, dst = r["owner"], "CPU" if host_request else split["backend"]
                 if src not in ("CPU", "SYCL0") or dst not in ("CPU", "SYCL0"):
                     raise ValueError("unknown transfer backend")
                 direction = ("H" if src == "CPU" else "D") + "2" + ("H" if dst == "CPU" else "D")
@@ -474,6 +519,7 @@ def transfer_coverage(manifest: dict[str, Any], profile: dict[str, Any], log: pa
     dma: list[Span] = []
     failed = failed_copies = unanchored = unmatched_bytes = 0
     unmatched: Counter[str] = Counter()
+    graph_labels = graph_safe_labels(profile["raw_events"])
     for event in profile["raw_events"]:
         name = event["name"]
         other_copy = (name not in COPY_PATHS and name != "sycl.memcpy.mem_fill" and
@@ -481,7 +527,7 @@ def transfer_coverage(manifest: dict[str, Any], profile: dict[str, Any], log: pa
         a, b = (unsigned(event[f"host_submit_{key}_us"], key) * 1000 for key in ("begin", "end"))
         if not a:
             unanchored += 1
-            if name in COPY_PATHS or other_copy:
+            if name != "sycl.memcpy.graph_safe" and (name in COPY_PATHS or other_copy):
                 raise ValueError("unanchored memcpy")
             continue
         if a >= end or (a < start and b <= start):
@@ -543,7 +589,9 @@ def transfer_coverage(manifest: dict[str, Any], profile: dict[str, Any], log: pa
             "host_submit_union_ns": union_duration(submissions), "observed_host_union_ns": observed,
             "unknown_host_ns": end - start - observed, "failed_samples": failed, "unanchored_events": unanchored,
             "device_event_union_ns": union_duration(device) if device else None,
-            "device_copy_union_ns": None if unmatched else censused, "censused_copy_union_ns": censused,
+            "graph_safe_labels": graph_labels,
+            "device_copy_union_ns": None if unmatched or graph_labels["unplaced_recordings"] else censused,
+            "censused_copy_union_ns": censused,
             "unmatched_copy_events": unmatched, "unmatched_copy_bytes": unmatched_bytes,
             "copy_events": sum(map(len, copies.values())), "failed_copy_samples": failed_copies,
             "consumer_device_attribution": "unknown", "cpu_scatter_completion_ns": None}

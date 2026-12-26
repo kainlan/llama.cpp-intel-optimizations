@@ -1,4 +1,7 @@
-// Host-only contract tests for the retained MoE route-batch foundation.
+// Retained MoE route-batch contracts. The allocator and execution cases require a device.
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "ggml-sycl.h"
 #include "ggml-sycl/cpu-traits-support.hpp"
 #include "ggml-sycl/ggml-sycl-test.hpp"
 #include "ggml-sycl/moe-resolved-batch.hpp"
@@ -68,6 +71,8 @@ mem_handle test_make_stable_weight_lease(const ggml_sycl_cache_id & key_id,
     h.cached_                  = { ptr, sizeof(int), layout, on_device, false, sycl::event{} };
 #ifdef GGML_SYCL_RETENTION_IDENTITY_TESTING
     h.set_canonical_identity_for_test(key_id.aux_id, h.gen_, 4096, 64, 256);
+#else
+    h.size_ = sizeof(int);
 #endif
     h.leased_storage_owner_    = std::move(storage_owner);
     return h;
@@ -263,6 +268,111 @@ static bool test_identity_sharing_and_ready_event() {
     return true;
 }
 
+static bool check_lease_lookup(const std::vector<ggml_sycl::moe_batch_route> & routes,
+                               ggml_sycl::moe_batch_reject_reason expected = ggml_sycl::moe_batch_reject_reason::NONE) {
+    using namespace ggml_sycl;
+    // Interleave memo hits: the first operand index is not the unique-expert ordinal.
+    std::vector<int32_t> ids;
+    for (size_t i = 0; i < routes.size(); ++i) {
+        ids.push_back(static_cast<int32_t>(i));
+        ids.push_back(0);
+    }
+    size_t calls   = 0;
+    auto   counted = [&](int32_t id) {
+        ++calls;
+        return routes.at(id);
+    };
+    auto result = build_moe_resolved_batch(ids.data(), ids.size(), 2, 0, counted);
+    CHECK(result.reject == expected && result.batch.expert_ids == ids);
+    if (!result) {
+        CHECK(result.batch.operands.empty());
+        CHECK(result.expert_id == ids[result.occurrence]);
+        // Unique experts are resolved in order; every repeat is a memo hit.
+        CHECK(calls == result.occurrence / 2 + 1);
+        return true;
+    }
+    CHECK(calls == routes.size());
+    CHECK(result.batch.operands.size() == ids.size());
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const auto & b = result.batch.operands[i];
+        CHECK(b.occurrence == i && b.token_index == i / 2 && b.slot_index == i % 2 && b.expert_id == ids[i]);
+        CHECK(b.canonical == result.batch.operands[2 * ids[i]].canonical);
+        CHECK(make_moe_admitted_recipe_ticket(b).valid());
+        const auto & route = routes[ids[i]];
+        CHECK(b.residency() == route.residency && b.owning_device() == route.owning_device);
+        CHECK(b.plan_found() == route.plan_found && b.planned_device() == route.planned_device);
+        CHECK(b.requested_layout() == route.requested_layout && b.actual_layout() == route.actual_layout);
+        CHECK(b.byte_offset() == route.byte_offset && b.has_ready_event() == route.has_ready_event);
+        CHECK(!route.has_ready_event || b.ready_event() == route.ready_event);
+        CHECK(b.lease().stable_identity_equal(route.lease));
+        // The retained lease is the first route with the same stable identity, so its address can differ from this
+        // route's own ("different-backing" below).
+        auto first = std::find_if(routes.begin(), routes.end(), [&](const moe_batch_route & prior) {
+            return prior.lease.stable_identity_equal(route.lease);
+        });
+        CHECK(first != routes.end() && b.lease().debug_info().owner_tag == first->lease.debug_info().owner_tag);
+        CHECK(b.lease().resolve().ptr == first->transient_ptr);
+    }
+    return true;
+}
+
+static bool test_stable_lease_lookup_contract() {
+    using namespace ggml_sycl;
+    alignas(64) int storage[8]{};
+    std::vector<moe_batch_route> routes;
+    auto append = [&](mem_handle lease, const char * tag) {
+        auto route = route_for(lease.resolve().ptr, 0, moe_batch_residency::PRIMARY_DEVICE,
+                               GGML_LAYOUT_AOS, GGML_LAYOUT_AOS, 1);
+        lease.set_debug_owner(tag);
+        route.lease = std::move(lease);
+        route.byte_offset = routes.size();
+        route.has_ready_event = routes.size() % 2 != 0;
+        routes.push_back(std::move(route));
+    };
+    auto weight = weight_handle(storage, 0, GGML_LAYOUT_AOS, 1, true);
+    append(weight, "first");
+    append(weight_handle(storage, 0, GGML_LAYOUT_AOS, 2, true), "same-address");
+    append(weight.slice(0, 2), "weight-slice");
+    append(weight.slice(2, 2), "sibling");
+    append(weight.slice(0, 2), "weight-alias");
+    append(weight_handle(storage + 1, 0, GGML_LAYOUT_AOS, 1, true), "different-backing");
+    std::shared_ptr<arena_authority> authority;
+    mem_handle previous;
+    for (uint64_t generation : { 11, 12 }) {
+        authority = std::make_shared<arena_authority>();
+        authority->generation = generation;
+        authority->zone_id = static_cast<int>(vram_zone_id::RUNTIME);
+        authority->chunks = { { storage, sizeof(storage) } };
+        authority->allowed_ranges = { { 0, sizeof(storage) } };
+        CHECK(authority->register_allocation(authority->zone_id, 101, 0, sizeof(storage)));
+        auto arena = mem_handle::from_arena_zone(authority->zone_id, 0, sizeof(storage), 0, generation, 101,
+                                                 sizeof(storage), authority);
+        // Same address, allocation ID and range, but a new generation.
+        if (generation == 12) {
+            CHECK(!arena.stable_identity_equal(previous));
+        }
+        previous = arena;
+        append(arena, generation == 11 ? "old" : "new");
+        append(arena.slice(4, 8), "arena-slice");
+        append(arena.slice(2, 12).slice(2, 8), "nested");
+    }
+    CHECK(check_lease_lookup(routes));
+    auto invalid = routes;
+    invalid[5].source_reason = 17;
+    invalid[5].recipe.valid = false;
+    invalid[6].transient_ptr = nullptr;
+    CHECK(check_lease_lookup(invalid, moe_batch_reject_reason::RECIPE_MISSING));
+    invalid[5].transient_ptr = storage;
+    CHECK(check_lease_lookup(invalid, moe_batch_reject_reason::POINTER_MISMATCH));
+    invalid[5].lease = {};
+    CHECK(check_lease_lookup(invalid, moe_batch_reject_reason::MISSING_HANDLE));
+    invalid[5].lease = mem_handle::from_direct(storage, GGML_LAYOUT_AOS, true);
+    CHECK(check_lease_lookup(invalid, moe_batch_reject_reason::RAW_COMPAT_HANDLE));
+    authority->close_and_invalidate(13);
+    CHECK(check_lease_lookup(routes, moe_batch_reject_reason::STALE_HANDLE));
+    return true;
+}
+
 static bool test_executor_choice_is_residency_and_capability_driven() {
     int  value = 12;
     auto host  = route_for(&value, -1, ggml_sycl::moe_batch_residency::HOST, GGML_LAYOUT_AOS, GGML_LAYOUT_AOS, 12);
@@ -366,6 +476,45 @@ static bool test_owned_direct_slice_route_acceptance() {
     auto accepted = ggml_sycl::build_moe_resolved_batch(ids, 1, 1, 0, [&](int32_t) { return route; });
     CHECK(accepted);
     CHECK(accepted.batch.operands[0].lease().stable_identity_equal(slice));
+
+    // A pool-backed host allocation exercises actual chunk lease acquisition
+    // and release. Keep the exact allocation alive through all borrowed views.
+    ggml_sycl::alloc_request host_req{};
+    host_req.queue                               = &q;
+    host_req.device                              = 0;
+    host_req.size                                = 512;
+    host_req.intent.role                         = ggml_sycl::alloc_role::WEIGHT;
+    host_req.intent.constraints.must_host_pinned = true;
+    host_req.intent.constraints.use_pinned_pool  = true;
+    auto host = ggml_sycl::unified_allocate(host_req);
+    const auto pinned = host.resolve();
+    CHECK(pinned.ptr && !pinned.on_device);
+    auto chunk = ggml_sycl::mem_handle::from_chunk_ptr(pinned.ptr, 0, GGML_LAYOUT_AOS, false);
+    CHECK(chunk.kind() == ggml_sycl::mem_handle_kind::CHUNK_LEASE);
+    CHECK(chunk.resolve().extent >= host_req.size);
+
+    std::vector<ggml_sycl::moe_batch_route> routes;
+    auto add = [&](ggml_sycl::mem_handle view, const char * tag) {
+        const auto r = view.resolve();
+        auto entry = route_for(r.ptr, r.on_device ? 0 : ggml_sycl::mem_handle::HOST_DEVICE,
+                               r.on_device ? ggml_sycl::moe_batch_residency::PRIMARY_DEVICE :
+                                             ggml_sycl::moe_batch_residency::HOST,
+                               GGML_LAYOUT_AOS, GGML_LAYOUT_AOS, 1);
+        view.set_debug_owner(tag);
+        entry.lease = std::move(view);
+        routes.push_back(std::move(entry));
+    };
+    add(slice, "direct");
+    add(nested_slice, "first-direct");
+    add(owner.slice(160, 32), "shorter");
+    add(owner.slice(192, 64), "sibling");
+    add(owner.slice(160, 64), "alias-direct");
+    add(chunk, "chunk");
+    add(chunk.slice(0, 64), "shorter-chunk");
+    add(chunk.slice(64, 64), "first-chunk");
+    add(chunk.slice(0, 128).slice(64, 64), "alias-chunk");
+    CHECK(check_lease_lookup(routes));
+    std::puts("PASS: stable lease DIRECT and CHUNK_LEASE controls");
 
     int raw = 0;
     auto ownerless = ggml_sycl::mem_handle::from_direct(&raw, GGML_LAYOUT_AOS, false);
@@ -1507,9 +1656,91 @@ static bool test_admission_entry_reuse_is_graph_keyed_for_staged_bundles() {
     return true;
 }
 
+// The graph-local ID snapshot a layer's roles share (g_moe_ids_d2h_cache). Its key is the ids tensor's identity, device
+// and view offset, and a held entry answers when the element count matches; shape, stride, contents, the replan epoch,
+// the queue and a replay are not in the key, so the graph boundary is what drops a snapshot. A copy is counted by what
+// the snapshot reads back: the host ids buffer is rewritten between calls, so a call handed the old values was handed a
+// reused snapshot, and one handed the new values copied. The replan epoch, the queue and a replay have no host seam
+// here: the snapshot waits for its copy before it returns and holds no queue or event past the call.
+static bool test_ids_snapshot_is_shared_by_roles_and_dropped_at_the_graph_boundary() {
+    ggml_backend_t backend = ggml_backend_sycl_init(0);
+    if (!backend) {
+        std::fprintf(stderr, "SKIP: no SYCL device for the ID snapshot case\n");
+        return true;
+    }
+    ggml_init_params params{};
+    params.mem_size   = 1 << 16;
+    params.no_alloc   = true;
+    ggml_context * ctx = ggml_init(params);
+    ggml_tensor *  ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 3);
+    ggml_tensor *  other = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 3);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_cpu_buffer_type());
+    if (!buf) {
+        ggml_free(ctx);
+        ggml_backend_free(backend);
+        return false;
+    }
+    auto put = [](ggml_tensor * t, int32_t base) {
+        auto * d = static_cast<int32_t *>(t->data);
+        for (int i = 0; i < 12; ++i) {
+            d[i] = base + i;
+        }
+    };
+    auto first = [&](ggml_tensor * t) {
+        std::vector<int32_t> v;
+        return ggml_sycl::test_moe_ids_snapshot(backend, t, &v) ? v : std::vector<int32_t>{ -1 };
+    };
+    auto seq = [](int32_t base, int n) {
+        std::vector<int32_t> v;
+        for (int i = 0; i < n; ++i) {
+            v.push_back(base + i);
+        }
+        return v;
+    };
+    // Two ids per token in a packed [2 x 3] view of a [4 x 3] buffer, so a stride change can keep the element count.
+    for (ggml_tensor * t : { ids, other }) {
+        t->ne[0] = 2;
+        t->nb[1] = 2 * sizeof(int32_t);
+    }
+    ggml_sycl::test_moe_ids_snapshot_new_graph();
+    put(ids, 10);
+    put(other, 50);
+
+    bool ok = true;
+    // Role reuse: gate copies, up and down are handed the same snapshot even though the buffer changed under it.
+    ok = ok && first(ids) == seq(10, 6);
+    put(ids, 20);
+    ok = ok && first(ids) == seq(10, 6) && first(ids) == seq(10, 6);
+    // A different ids tensor has its own key and its own copy; the first one's snapshot is untouched.
+    ok = ok && first(other) == seq(50, 6) && first(ids) == seq(10, 6);
+    // Changed shape under the same identity: the element count differs, so the held snapshot is dropped and copied again.
+    ids->ne[1] = 2;
+    ok = ok && first(ids) == seq(20, 4);
+    ids->ne[1] = 3;
+    // The graph boundary (a prompt to decode switch, a replan or the next graph) drops every snapshot: new contents at
+    // the same address are read back, and so is a stride change that keeps the element count.
+    ggml_sycl::test_moe_ids_snapshot_new_graph();
+    put(ids, 30);
+    ok = ok && first(ids) == seq(30, 6);
+    ggml_sycl::test_moe_ids_snapshot_new_graph();
+    ids->ne[1] = 1;
+    ok = ok && first(ids) == seq(30, 2);
+    ggml_sycl::test_moe_ids_snapshot_new_graph();
+    ids->ne[1] = 3;
+    ids->nb[1] = 4 * sizeof(int32_t);
+    ok = ok && first(ids) == std::vector<int32_t>({ 30, 31, 34, 35, 38, 39 });
+    ggml_sycl::test_moe_ids_snapshot_new_graph();
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
+    CHECK(ok);
+    return true;
+}
+
 int main() {
     if (!test_host_primary_secondary_mixed_and_occurrences() || !test_explicit_planned_alternate_on_submit_device() ||
-        !test_canonical_bind_is_zero_based_and_exact() || !test_identity_sharing_and_ready_event() || !test_executor_choice_is_residency_and_capability_driven() ||
+        !test_canonical_bind_is_zero_based_and_exact() || !test_identity_sharing_and_ready_event() ||
+        !test_executor_choice_is_residency_and_capability_driven() || !test_stable_lease_lookup_contract() ||
         !test_owned_direct_slice_route_acceptance() || !test_fail_closed_contract() ||
         !test_prompt_local_view_uses_exact_retained_handles() ||
         !test_planned_prompt_hybrid_identity_readiness_and_layout_miss() ||
@@ -1518,7 +1749,8 @@ int main() {
         !test_host_aos_execute_batch() || !test_decode_admission_is_route_mode_independent()) {
         return 1;
     }
-    if (!test_staged_ring_route_contract() || !test_admission_entry_reuse_is_graph_keyed_for_staged_bundles()) {
+    if (!test_staged_ring_route_contract() || !test_admission_entry_reuse_is_graph_keyed_for_staged_bundles() ||
+        !test_ids_snapshot_is_shared_by_roles_and_dropped_at_the_graph_boundary()) {
         return 1;
     }
     std::puts("PASS: retained MoE route-batch host contract");

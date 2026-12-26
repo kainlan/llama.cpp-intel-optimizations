@@ -2590,7 +2590,8 @@ int main(int argc, char ** argv) {
     llama_model_ptr model_draft;
     if (use_draft) {
         auto mparams_sidecar = common_model_params_to_llama(params);
-        mparams_sidecar.load_mtp = true;
+        mparams_sidecar.load_mtp      = true;
+        mparams_sidecar.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP;  // a file with only a head loads as a draft alone
         model_draft.reset(llama_model_load_from_file(params.speculative.draft.mparams.path.c_str(), mparams_sidecar));
         if (model_draft == nullptr) {
             LOG_ERR("%s: failed to load the draft model '%s'\n", __func__, params.speculative.draft.mparams.path.c_str());

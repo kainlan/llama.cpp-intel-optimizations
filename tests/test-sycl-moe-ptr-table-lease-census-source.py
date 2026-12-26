@@ -129,13 +129,13 @@ LIMITS (named, not pinned):
     after each of its kernels that reads the table was read in mmvq.cpp, and is not pinned. Nor is R5a's in
     moe-bf16-direct.cpp: each token chunk's launch depends on the one before it and the last one's event is the one
     handed out, and a refused submit enqueues nothing and leaves the event default.
-  - R2's, R5a's and R8-R10's windows, and R1's from its hold to its hand-off, are read for braces and exit words, not as
-    control flow: a `?:` that picks another event inside the hold statement is not seen. In R1's window only `return
-    false;`, `return true;`, `throw`, `goto` and `co_return` are read: a `return` of anything else, such as those of the
-    environment-reading lambdas of the validation block, is not counted, and neither is a new exit that returns a
-    computed value. A call that throws between a dispatch and its hold statement, or anywhere in R1's window, or inside
-    the dispatch statement itself (a launch after the first one fails, the profiler's record of the event), leaves
-    through the holds' destructors, which `bundle-hold` pins: a throw is covered, not traced.
+  - R2's, R5a's, R8-R10's and R14's windows, and R1's from its hold to its hand-off, are read for braces and exit
+    words, not as control flow: a `?:` that picks another event inside the hold statement is not seen. In R1's window
+    only `return false;`, `return true;`, `throw`, `goto` and `co_return` are read: a `return` of anything else, such
+    as those of the environment-reading lambdas of the validation block, is not counted, and neither is a new exit that
+    returns a computed value. A call that throws between a dispatch and its hold statement, or anywhere in R1's window,
+    or inside the dispatch statement itself (a launch after the first one fails, the profiler's record of the event),
+    leaves through the holds' destructors, which `bundle-hold` pins: a throw is covered, not traced.
   - That R1's hand-off follows every submission that reads the table is pinned only through its window: the five
     refusals the window must hold include the three in the kernel switch, and the hand-off is in the body's own block,
     so it follows the switch. A submission that reads the table, added after the hand-off and before `return true;`, is
@@ -210,14 +210,15 @@ LIMITS (named, not pinned):
     and a new throwing call is not seen.
   - R13's pins say that each retain is there, not that the leases are still held when it runs: a clear or reset of a
     lease before it (`active_experts.front().lease = {};`, or `active_experts.clear();` before `done`) is not seen.
-  - The held readers' pins (R1, R2, R5a and R8-R10) say that each hold is declared and handed its event, not that it
-    still holds the bundle when it is handed it: a write of a hold's members in the window (`table_hold.held = true;`,
-    `table_hold.bundle.reset();`) is not seen.
-  - `moe_ptr_table_bundle_hold`, R1's, R2's, R5a's and R8-R10's cover, is pinned by `bundle-hold`. Any other cover that
-    runs as the destructor of an object of a type other than R5b's guard is not seen when that type is defined outside
-    the reader, nor when a type defined inside it waits or retains without a catch or a call of a name R13_WORDS counts
-    (`~guard() { stream->wait(); }`). In R8-R10's dispatcher bodies, a cover other than a `retain_handles_until_event`
-    call or a snapshot (a wait, a guard of another type, a `local_temps.add` of handles no snapshot took) is not seen.
+  - The held readers' pins (R1, R2, R5a, R8-R10 and R14) say that each hold is declared and handed its event, not
+    that it still holds the bundle when it is handed it: a write of a hold's members in the window
+    (`table_hold.held = true;`, `table_hold.bundle.reset();`) is not seen.
+  - `moe_ptr_table_bundle_hold`, R1's, R2's, R5a's, R8-R10's and R14's cover, is pinned by `bundle-hold`. Any other
+    cover that runs as the destructor of an object of a type other than R5b's guard is not seen when that type is
+    defined outside the reader, nor when a type defined inside it waits or retains without a catch or a call of a
+    name R13_WORDS counts (`~guard() { stream->wait(); }`). In R8-R10's dispatcher bodies, a cover other than a
+    `retain_handles_until_event` call or a snapshot (a wait, a guard of another type, a `local_temps.add` of handles
+    no snapshot took) is not seen.
   - An assignment to the update function's stream through an alias (`std::swap`, a pointer to it) is not seen.
   - The R5d pin and the snapshot window read braces, not the preprocessor: an `#if` around the inner `if` is not
     seen. An `#if`/`#else` pair of openers after a snapshot in a nested block carries the window past that block, to
@@ -555,6 +556,9 @@ TABLE_TAKERS = {
     "repack_nvfp4_to_woq_nk_batched": 1,
     "repack_mxfp4_xmx_tiled_to_woq_coalesced_batched": 1,
     "repack_mxfp4_soa_to_woq_coalesced_batched": 1,
+    # The Q8_0 SOA dequant's host-side launch check (dequant-q8-soa-plan.hpp): reads the pointer values for their
+    # alignment only, dereferences none, and has no caller in ggml-sycl.cpp.
+    "q8_soa_dequant_variant_usable": 0,
     # The secondary card's ring table (`ring.dev_ptrs`, on the opt-in multi-GPU route): outside the census.
     "mmvq_submit_mxfp4_soa_batched": 1,
     # R3's fused XMX kernels, fed the extra's table that R3 reads, cast to their typed pointee.
@@ -899,6 +903,16 @@ DECODE_READERS = [
      "glu_event", None, True),
     ("R10", R10_DISPATCH, flex("if (ok_down) {"), [("down_hold", "pair.down_weight")], "down_event", None, True),
 ]
+# R14, the Qwen4 fused decode launch, is a held reader in the fused kernel's own source. Its launch returns the last
+# launch's event and reports no result, so its window ends at the statement that retains the other operands to it.
+FUSED_KEY = SOURCE + "ggml/src/ggml-sycl/qwen4-decode-moe.cpp"
+FUSED_READERS = [
+    ("R14", flex("const sycl::event done = launch("),
+     flex("ggml_sycl::retain_handles_until_event_or_keep(owners, done);"),
+     [("hold_gate", "b.weights[W_GATE_EXPS]"), ("hold_up", "b.weights[W_UP_EXPS]"),
+      ("hold_down", "b.weights[W_DOWN_EXPS]")],
+     "done", flex("const sycl::event done = launch(args);"), False),
+]
 RETAIN_SHARED = "retain_shared_handles_until_event_or_keep"
 # A word that leaves the block before the hold statement runs, so the holds fall back to their destructors' barrier
 # instead of the dispatch's event. A call that throws is not one of them (LIMITS).
@@ -927,61 +941,63 @@ def decode_hold_statement(event: str, holds, has_set: bool) -> re.Pattern:
     return re.compile(r"\s*".join(parts))
 
 
-def check_held_readers(src, readers):
-    """Each of `readers` (rows as DECODE_READERS lays them out) holds its tables' bundles as DECODE_READERS says."""
-    bare = bare_of(src["gs"])
+def check_held_readers(src, readers, source="gs"):
+    """Each of `readers` (rows as DECODE_READERS lays them out), in `source`, holds its tables' bundles as
+    DECODE_READERS says."""
+    bare = bare_of(src[source])
+    where = "gs" if source == "gs" else path_of(source)
     for row, dispatch, end, holds, event, handed, has_set in readers:
         hits = [m for m in re.finditer(dispatch, bare)]
-        assert len(hits) == 1, "gs: %s's dispatch occurs %d times, want 1" % (row, len(hits))
+        assert len(hits) == 1, "%s: %s's dispatch occurs %d times, want 1" % (where, row, len(hits))
         # The statement ends at the `;` after the call's closing parenthesis: a lambda argument holds `;` of its own.
         call_close = match_close(bare, hits[0].end() - 1)
-        assert call_close > 0, "gs: %s's dispatch call has no closing parenthesis" % row
+        assert call_close > 0, "%s: %s's dispatch call has no closing parenthesis" % (where, row)
         statement_end = bare.find(";", call_close) + 1
         statement = bare[hits[0].start():statement_end]
         # Comments are blanked to whitespace, so strip it before bounding the look-back: a long comment between the
         # holds and the dispatch must not push the declarations out of the window.
         head = bare[:hits[0].start()].rstrip()[-2000:]
-        assert decode_holds_before(holds).search(head), "gs: %s: the dispatch is not directly preceded by %s, so a " \
+        assert decode_holds_before(holds).search(head), "%s: %s: the dispatch is not directly preceded by %s, so a " \
             "bundle is taken after work is queued, on another weight or stream, or not at all" % (
-                row, " ".join(HOLD_DECL % hold for hold in holds))
+                where, row, " ".join(HOLD_DECL % hold for hold in holds))
         if has_set:
             assert re.search(flex(SET_PAIR % (event, event)) + r"(?!\w)", statement), \
-                "gs: %s's dispatch is no longer handed %s, the event pair table_done reads" % (
-                    row, SET_PAIR % (event, event))
+                "%s: %s's dispatch is no longer handed %s, the event pair table_done reads" % (
+                    where, row, SET_PAIR % (event, event))
         else:
-            assert re.search(handed, statement), "gs: %s's submit statement no longer hands the submitter &last and " \
-                "returns last, so %s may not be the event of its last launch" % (row, event)
+            assert re.search(handed, statement), "%s: %s's submit statement no longer hands the submitter &last and " \
+                "returns last, so %s may not be the event of its last launch" % (where, row, event)
         close = re.compile(end).search(bare, statement_end)
-        assert close, "gs: %s has no `if` on its dispatch's result after the dispatch" % row
+        assert close, "%s: %s: the statement that ends its window does not follow the dispatch" % (where, row)
         window = bare[statement_end:close.start()]
         block = decode_hold_statement(event, holds, has_set).search(window)
-        assert block, "gs: %s: no statement between the dispatch and `%s` (line %d) that hands %s to %s; one under " \
-            "that `if` or after it does not run on every path" % (
-                row, re.sub(r"\s+", " ", close.group(0)), line_of(bare, close.start()),
+        assert block, "%s: %s: no statement between the dispatch and `%s` (line %d) that hands %s to %s; one under " \
+            "that statement or after it does not run on every path" % (
+                where, row, re.sub(r"\s+", " ", close.group(0)), line_of(bare, close.start()),
                 "table_done (its event, or a barrier on ctx.stream())" if has_set else event,
                 " and ".join(name for name, _ in holds))
-        assert not window[block.end():].strip(), "gs: %s: the hold statement is not the last statement before the " \
-            "`if` on the dispatch's result" % row
+        assert not window[block.end():].strip(), "%s: %s: the hold statement is not the last statement before the " \
+            "statement that ends the window" % (where, row)
         before = window[:block.start()]
-        assert not before.rstrip() or before.rstrip()[-1] in ";}", "gs: %s: the hold statement is opened by a " \
+        assert not before.rstrip() or before.rstrip()[-1] in ";}", "%s: %s: the hold statement is opened by a " \
             "condition or a loop (%r), so it does not run on every path from the dispatch" % (
-                row, before.rstrip()[-40:])
+                where, row, before.rstrip()[-40:])
         depth = 0
         for at, ch in enumerate(before):
             depth += (ch == "{") - (ch == "}")
-            assert depth >= 0, "gs: %s: a brace between the dispatch and the hold statement closes the dispatch's " \
-                "block (line %d)" % (row, line_of(bare, statement_end + at))
-        assert depth == 0, "gs: %s: %d brace(s) opened between the dispatch and the hold statement are still open " \
-            "there, so the block runs under a condition or a loop" % (row, depth)
+            assert depth >= 0, "%s: %s: a brace between the dispatch and the hold statement closes the dispatch's " \
+                "block (line %d)" % (where, row, line_of(bare, statement_end + at))
+        assert depth == 0, "%s: %s: %d brace(s) opened between the dispatch and the hold statement are still open " \
+            "there, so the block runs under a condition or a loop" % (where, row, depth)
         exits = [line_of(bare, statement_end + m.start()) for m in EXIT_WORDS.finditer(before)]
-        assert not exits, "gs: %s: an exit between the dispatch and the hold statement (line(s) %s) leaves before " \
+        assert not exits, "%s: %s: an exit between the dispatch and the hold statement (line(s) %s) leaves before " \
             "the holds are handed the dispatch's event, so their destructors submit a barrier the returning path " \
-            "does not need" % (row, exits)
+            "does not need" % (where, row, exits)
         got = tuple(count(calls(name), window) for name in (CACHED_SNAP, RETAIN_SHARED, SNAP,
                                                              "retain_handles_until_event", "hold_until"))
         want = (0, 0, 0, 0, len(holds))
-        assert got == want, "gs: %s's window calls the cached bundle getter, the shared retain, the snapshot, the " \
-            "vector retain and hold_until %s times, want %s" % (row, got, want)
+        assert got == want, "%s: %s's window calls the cached bundle getter, the shared retain, the snapshot, the " \
+            "vector retain and hold_until %s times, want %s" % (where, row, got, want)
 
 
 def check_decode_readers(src):
@@ -1000,6 +1016,10 @@ PROMPT_READERS = [
 
 def check_prompt_readers(src):
     check_held_readers(src, PROMPT_READERS)
+
+
+def check_fused_readers(src):
+    check_held_readers(src, FUSED_READERS, FUSED_KEY)
 
 
 # R1, the prompt MMVQ entry. Its compact-list build and its kernels read the caller's table, so the table's cached
@@ -1441,7 +1461,8 @@ def check_retention_guards(src):
 # none in any other source or header there.
 HOLD_DEF = flex("struct moe_ptr_table_bundle_hold {")
 HOLD_SITES = {("gs", "ggml_sycl_mul_mat_id_bf16_direct"): 1, ("gs", "ggml_sycl_mul_mat_id"): 2,
-              ("gs", "ggml_sycl_moe_decode_pair_dispatch"): 3, ("mmvq", "ggml_sycl_mul_mat_id_vec_q"): 1}
+              ("gs", "ggml_sycl_moe_decode_pair_dispatch"): 3, ("mmvq", "ggml_sycl_mul_mat_id_vec_q"): 1,
+              (FUSED_KEY, "ggml_sycl_qwen4_decode_moe_try"): 3}
 CACHED_SNAP_DECL = flex("std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> "
                         "ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(const ggml_tensor_extra_gpu * extra, "
                         "int device);")
@@ -1688,6 +1709,8 @@ CHECKS = [
     ("prompt-readers", "R2 takes its table's cached dispatch bundle into a hold declared directly before its dispatch, "
      "and hands it the dispatch's event or a barrier on ctx.stream() in a statement that every path from the dispatch "
      "reaches", check_prompt_readers),
+    ("fused-reader", "R14, the Qwen4 fused decode launch, holds its three tables' cached dispatch bundles from "
+     "directly before the launch to the launch's last event", check_fused_readers),
     ("bundle-slots", "the cached dispatch bundle holds every slot handle with identity beside the bag's leases and the "
      "table's handle", check_bundle_slots),
     ("slot-writers", "the slots' code sites per file are the census, none is in another header, and every production "
@@ -2026,12 +2049,13 @@ MUTANTS = [
      [("gs", "        if (moe_hybrid_with_plan) {\n            // Not recordable:",
        "        if (moe_hybrid_with_plan && ne12 == 1) {\n            // Not recordable:")], "r5d-nesting"),
     ("new-no-retain-query-reader",
-     [("gs", "ggml_sycl_moe_decode_direct_table(ctx, src0, selected_rows, &direct_layout);\n",
-       "ggml_sycl_moe_decode_direct_table(ctx, src0, selected_rows, &direct_layout);\n"
+     [("gs", "ggml_sycl_moe_decode_direct_table(ctx, src0, ids->ne[0], &direct_layout);\n",
+       "ggml_sycl_moe_decode_direct_table(ctx, src0, ids->ne[0], &direct_layout);\n"
        "            const void * const * gate_table =\n"
        "                moe_fusion_full_local_ptr_table(src0, ctx.device, direct_layout);\n")],
      "table-sources"),
     # R8's hold_until deleted: the hold then holds to a barrier from its destructor, after the `if` on the result.
+    ("r14-down-hold-until-removed", [(FUSED_KEY, "    hold_down.hold_until(done);\n", "")], "fused-reader"),
     ("r8-hold-until-removed", [("gs", R8_HOLD_UNTIL, "")], "decode-readers"),
     # R8 back on a per-dispatch clone of the bag and the table's handle: the slots the bag does not cover go unheld.
     ("r8-back-on-the-clone", [("gs", R8_HOLD_UNTIL, R8_CLONE)], "decode-readers"),

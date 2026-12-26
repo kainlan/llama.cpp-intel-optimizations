@@ -50,6 +50,53 @@ constexpr int64_t ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer(int64_t buffer_ro
            ggml_sycl_q8_0_soa_scale_kbn_index(buffer_row - matrix * matrix_rows, kb, matrix_rows);
 }
 
+// Element index, counted from the first plane, of `block`, where blocks count over the whole buffer in row order.
+// 32-bit arithmetic: kernels call this per lane, where a 64-bit division is emulated, so callers keep the
+// buffer's block count within uint32_t.
+constexpr uint32_t ggml_sycl_q8_0_soa_scale_kbn_index_of_block(uint32_t block,
+                                                               uint32_t blocks_per_row,
+                                                               uint32_t matrix_rows) {
+    const uint32_t row    = block / blocks_per_row;
+    const uint32_t kb     = block - row * blocks_per_row;
+    const uint32_t matrix = row / matrix_rows;
+    return (matrix * blocks_per_row + kb) * matrix_rows + (row - matrix * matrix_rows);
+}
+
+static_assert(ggml_sycl_q8_0_soa_scale_kbn_index_of_block(2 * 3 * 4 + 1 * 4 + 3, 4, 3) ==
+                  ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer(2 * 3 + 1, 3, 3, 4),
+              "the 32-bit block index must match ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer");
+static_assert(ggml_sycl_q8_0_soa_scale_kbn_index_of_block(5 * 8 + 6, 8, 7) ==
+                  ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer(5, 6, 7, 8),
+              "the 32-bit block index must match ggml_sycl_q8_0_soa_scale_kbn_index_in_buffer");
+
+// The elements of `n` consecutive blocks of a one-matrix plane, from first_block. A step of the batched dequant
+// covers several blocks and a row may end inside it, so the next block is not always matrix_rows further on.
+template <int n>
+constexpr void ggml_sycl_q8_0_soa_scale_kbn_run_indices(uint32_t first_block,
+                                                        uint32_t blocks_per_row,
+                                                        uint32_t matrix_rows,
+                                                        uint32_t (&index)[n]) {
+    uint32_t row = first_block / blocks_per_row;
+    uint32_t kb  = first_block - row * blocks_per_row;
+    for (int b = 0; b < n; ++b) {
+        index[b] = kb * matrix_rows + row;
+        if (++kb == blocks_per_row) {
+            kb = 0;
+            ++row;
+        }
+    }
+}
+
+// The plane element of block `window_block` of a window that starts at row first_row of a one-matrix source.
+constexpr int64_t ggml_sycl_q8_0_soa_scale_kbn_window_index(uint32_t window_block,
+                                                            uint32_t blocks_per_row,
+                                                            int64_t  first_row,
+                                                            int64_t  matrix_rows) {
+    const uint32_t r  = window_block / blocks_per_row;
+    const uint32_t kb = window_block - r * blocks_per_row;
+    return ggml_sycl_q8_0_soa_scale_kbn_index(first_row + r, kb, matrix_rows);
+}
+
 // Byte distance between the scales of two consecutive blocks of one row.
 constexpr size_t ggml_sycl_q8_0_soa_scale_kbn_row_stride_bytes(int64_t matrix_rows) {
     return static_cast<size_t>(matrix_rows) * sizeof(uint16_t);

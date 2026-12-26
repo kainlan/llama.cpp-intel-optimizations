@@ -8,6 +8,7 @@
 
 #include "zone-sizing.hpp"
 
+#include "f16-dot4.hpp"
 #include "tlsf-allocator.hpp"
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 // This TU deliberately depends on nothing: that is what lets the host-only
 // test target link it without libggml-sycl and build in seconds. The
@@ -227,6 +229,8 @@ path_scoped_maxima zone_scoped_maxima(const std::vector<zone_tensor_desc> & inve
         maxima.dequant_f16_weight_bytes = std::max(maxima.dequant_f16_weight_bytes, tensor.dequant_f16_weight_bytes);
         maxima.dequant_f16_src1_bytes_per_token =
             std::max(maxima.dequant_f16_src1_bytes_per_token, tensor.dequant_f16_src1_bytes_per_token);
+        maxima.dequant_f16_src1_head_bytes_per_token =
+            std::max(maxima.dequant_f16_src1_head_bytes_per_token, tensor.dequant_f16_src1_head_bytes_per_token);
         // A weight the scratch is planned to supply goes to the pairs, by its row width, and counts only at a
         // micro-batch where the scratch refuses its pair; every other marked weight counts at every micro-batch.
         if (tensor.dequant_f16_if_unsupplied_weight_bytes != 0) {
@@ -591,16 +595,6 @@ bool zone_mmq_src1_scratch_bytes(size_t bytes_per_token, uint32_t n_ubatch, size
     return true;
 }
 
-// `bytes` as the SCRATCH zone's allocator places them, into *out: rounded up to its block grain. False, with *out
-// untouched, for a size within one grain of SIZE_MAX, which tlsf_allocator::round_request refuses too.
-static bool zone_scratch_block_bytes(size_t bytes, size_t * out) {
-    if (bytes > SIZE_MAX - k_zone_arena_alignment) {
-        return false;
-    }
-    *out = (bytes + k_zone_arena_alignment - 1) & ~(k_zone_arena_alignment - 1);
-    return true;
-}
-
 bool zone_moe_mmvq_op_bytes(const zone_moe_mmvq_operand & op, int64_t n_tokens, int64_t n_expert_used, size_t * out) {
     if (!out) {
         return false;
@@ -630,7 +624,7 @@ bool zone_moe_mmvq_op_bytes(const zone_moe_mmvq_operand & op, int64_t n_tokens, 
     size_t     total = 0;
     const auto place = [&](size_t bytes) {
         size_t placed = 0;
-        if (!zone_scratch_block_bytes(bytes, &placed) || placed > SIZE_MAX - total) {
+        if (!zone_block_bytes(bytes, &placed) || placed > SIZE_MAX - total) {
             return false;
         }
         total += placed;
@@ -853,7 +847,8 @@ bool zone_dequant_f16_plan_bytes(size_t   max_weight_bytes,
                                  size_t   src1_bytes_per_token,
                                  uint32_t n_ubatch,
                                  size_t * src0_bytes,
-                                 size_t * src1_bytes) {
+                                 size_t * src1_bytes,
+                                 size_t   src1_head_bytes_per_token) {
     if (!src0_bytes || !src1_bytes) {
         return false;
     }
@@ -864,7 +859,12 @@ bool zone_dequant_f16_plan_bytes(size_t   max_weight_bytes,
     if (src1_bytes_per_token != 0 && n_ubatch != 0 && src1_bytes_per_token > (SIZE_MAX - (align - 1)) / n_ubatch) {
         return false;
     }
-    const size_t acts_raw = src1_bytes_per_token * n_ubatch;
+    const uint32_t head_rows = static_cast<uint32_t>(std::min<int64_t>(n_ubatch, f16_dot4_untiled_rows));
+    if (src1_head_bytes_per_token != 0 && head_rows != 0 &&
+        src1_head_bytes_per_token > (SIZE_MAX - (align - 1)) / head_rows) {
+        return false;
+    }
+    const size_t acts_raw = std::max(src1_bytes_per_token * n_ubatch, src1_head_bytes_per_token * head_rows);
     *src0_bytes           = (max_weight_bytes + align - 1) / align * align;
     *src1_bytes           = (acts_raw + align - 1) / align * align;
     return true;
@@ -996,31 +996,111 @@ bool zone_walk_f16_node_draws(bool prec_default, bool legacy_route_draws, bool u
     return (prec_default && legacy_route_draws) || unified_route_draws;
 }
 
-bool zone_dense_scratch_total_bytes(size_t   mmq_bytes_per_token,
-                                    size_t   f16_weight_bytes,
-                                    size_t   f16_src1_bytes_per_token,
-                                    uint32_t n_ubatch,
-                                    size_t * out) {
-    if (!out) {
+static size_t zone_saturating_shares(size_t bytes, uint32_t shares) {
+    return shares != 0 && bytes > SIZE_MAX / shares ? SIZE_MAX : bytes * shares;
+}
+
+static uint32_t zone_counted_contexts(uint32_t contexts) {
+    return contexts != 0 ? contexts : 1;
+}
+
+zone_scratch_totals zone_model_scratch_totals(const zone_model_scratch * models, size_t count) {
+    zone_scratch_totals total;
+    for (size_t i = 0; models && i < count; ++i) {
+        const zone_scratch_set & set      = models[i].set;
+        const uint32_t           contexts = zone_counted_contexts(models[i].contexts);
+        for (const size_t bytes : { set.mmq_src1, set.dequant_f16_src0, set.dequant_f16_src1 }) {
+            total.dense = zone_saturating_add(total.dense, zone_saturating_shares(bytes, contexts));
+        }
+        total.host_scatter =
+            zone_saturating_add(total.host_scatter, zone_saturating_shares(set.host_scatter, contexts));
+        total.qwen4_gdn = zone_saturating_add(total.qwen4_gdn, zone_saturating_shares(set.qwen4_gdn, contexts));
+    }
+    return total;
+}
+
+zone_scratch_totals zone_model_scratch_drawn(const zone_scratch_set & model,
+                                             const zone_scratch_set * held,
+                                             size_t                   count,
+                                             uint32_t                 contexts) {
+    const auto drawn = [&](size_t zone_scratch_set::* buffer) {
+        uint32_t shares = 0;
+        for (size_t i = 0; held && i < count && shares < contexts; ++i) {
+            shares += held[i].*buffer >= model.*buffer ? 1 : 0;
+        }
+        return zone_saturating_shares(model.*buffer, shares);
+    };
+    zone_scratch_totals total;
+    total.dense = zone_saturating_add(
+        drawn(&zone_scratch_set::mmq_src1),
+        zone_saturating_add(drawn(&zone_scratch_set::dequant_f16_src0), drawn(&zone_scratch_set::dequant_f16_src1)));
+    total.host_scatter = drawn(&zone_scratch_set::host_scatter);
+    total.qwen4_gdn    = drawn(&zone_scratch_set::qwen4_gdn);
+    return total;
+}
+
+zone_dense_halves zone_requirement_dense_halves(const zone_model_scratch * models,
+                                                size_t                     count,
+                                                const zone_dense_halves &  device_set) {
+    zone_dense_halves halves = device_set;
+    for (size_t i = 0; models && i < count; ++i) {
+        const zone_scratch_set & set      = models[i].set;
+        const uint32_t           contexts = zone_counted_contexts(models[i].contexts);
+        const size_t             f16      = zone_saturating_add(set.dequant_f16_src0, set.dequant_f16_src1);
+        halves.mmq_src1                   = std::max(halves.mmq_src1, zone_saturating_shares(set.mmq_src1, contexts));
+        halves.dequant_f16                = std::max(halves.dequant_f16, zone_saturating_shares(f16, contexts));
+    }
+    return halves;
+}
+
+bool zone_dense_scratch_bytes_at(const zone_dense_model_inputs *  models,
+                                 size_t                           count,
+                                 const zone_onednn_pp_admission & admission,
+                                 uint32_t                         n_ubatch,
+                                 size_t *                         out) {
+    if (out == nullptr) {
         return false;
     }
-    size_t q8   = 0;
-    size_t src0 = 0;
-    size_t src1 = 0;
-    if (!zone_mmq_src1_scratch_bytes(mmq_bytes_per_token, n_ubatch, &q8) ||
-        !zone_dequant_f16_plan_bytes(f16_weight_bytes, f16_src1_bytes_per_token, n_ubatch, &src0, &src1)) {
+    // One set of buffers for a Q8_1 row and the f16 inputs of `n` models, the largest of each over them.
+    const auto set_of = [&](size_t q8_row, const zone_dequant_f16_inputs * f16, size_t n, zone_scratch_set * set) {
+        size_t weight = 0;
+        size_t row    = 0;
+        size_t head   = 0;
+        zone_dequant_f16_planned_at_merged(f16, n, admission, n_ubatch, &weight, &row);
+        for (size_t i = 0; i < n; ++i) {
+            head = std::max(head, f16[i].src1_head_bytes_per_token);
+        }
+        return zone_mmq_src1_scratch_bytes(q8_row, n_ubatch, &set->mmq_src1) &&
+               zone_dequant_f16_plan_bytes(weight, row, n_ubatch, &set->dequant_f16_src0, &set->dequant_f16_src1, head);
+    };
+    std::vector<zone_model_scratch>      scratch(models ? count : 0);
+    std::vector<zone_dequant_f16_inputs> f16(scratch.size());
+    size_t                               q8_row = 0;
+    for (size_t i = 0; i < scratch.size(); ++i) {
+        if (!set_of(models[i].mmq_src1_bytes_per_token, &models[i].f16, 1, &scratch[i].set)) {
+            return false;
+        }
+        scratch[i].contexts = models[i].contexts;
+        f16[i]              = models[i].f16;
+        q8_row              = std::max(q8_row, models[i].mmq_src1_bytes_per_token);
+    }
+    zone_scratch_set device_set;
+    if (!set_of(q8_row, f16.data(), f16.size(), &device_set)) {
         return false;
     }
-    if (q8 > SIZE_MAX - src0 || q8 + src0 > SIZE_MAX - src1) {
+    const zone_dense_halves halves = zone_requirement_dense_halves(
+        scratch.data(), scratch.size(),
+        { device_set.mmq_src1, zone_saturating_add(device_set.dequant_f16_src0, device_set.dequant_f16_src1) });
+    const size_t total = zone_saturating_add(halves.mmq_src1, halves.dequant_f16);
+    if (total == SIZE_MAX) {
         return false;
     }
-    *out = q8 + src0 + src1;
+    *out = total;
     return true;
 }
 
-uint32_t zone_dense_scratch_largest_ubatch(size_t                           mmq_bytes_per_token,
-                                           const zone_dequant_f16_inputs *  f16,
-                                           size_t                           f16_count,
+uint32_t zone_dense_scratch_largest_ubatch(const zone_dense_model_inputs *  models,
+                                           size_t                           count,
                                            const zone_onednn_pp_admission & admission,
                                            size_t                           other_runtime_bytes,
                                            size_t                           capacity_bytes,
@@ -1030,17 +1110,12 @@ uint32_t zone_dense_scratch_largest_ubatch(size_t                           mmq_
         return 0;
     }
     const size_t avail = capacity_bytes - other_runtime_bytes;
-    uint32_t     ub    = search_max / k_row_group * k_row_group;
     // The total is monotonic in n_ubatch (a pair, once refused, stays refused at every wider micro-batch), so
     // step down from the bound until it fits. A hopeless zone (the weight copy alone is too big) walks the whole range,
     // at most search_max / 32 cheap steps, once per transaction.
-    for (; ub >= k_row_group; ub -= k_row_group) {
-        size_t f16_weights = 0;
-        size_t f16_per_tok = 0;
-        size_t total       = 0;
-        zone_dequant_f16_planned_at_merged(f16, f16_count, admission, ub, &f16_weights, &f16_per_tok);
-        if (zone_dense_scratch_total_bytes(mmq_bytes_per_token, f16_weights, f16_per_tok, ub, &total) &&
-            total <= avail) {
+    for (uint32_t ub = search_max / k_row_group * k_row_group; ub >= k_row_group; ub -= k_row_group) {
+        size_t total = 0;
+        if (zone_dense_scratch_bytes_at(models, count, admission, ub, &total) && total <= avail) {
             return ub;
         }
     }
@@ -1201,11 +1276,13 @@ bool zone_runtime_requirement(const zone_runtime_terms & terms, size_t * out) {
     if (out == nullptr) {
         return false;
     }
-    const size_t added[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16,
-                             terms.compute,          terms.state,    terms.moe_mmid_device_pool };
+    const size_t added[] = { terms.moe_host_scatter,     terms.qwen4_gdn, terms.mmq_src1,
+                             terms.dequant_f16,          terms.compute,   terms.state,
+                             terms.moe_mmid_device_pool, terms.nextn_dev };
     size_t       total   = terms.base;
     for (const size_t term : added) {
-        if (term > SIZE_MAX - total) {
+        // SIZE_MAX is a term that did not fit (zone_model_scratch_totals), not one a zone could hold.
+        if (term == SIZE_MAX || term > SIZE_MAX - total) {
             return false;
         }
         total += term;

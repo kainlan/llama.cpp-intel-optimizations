@@ -51,12 +51,16 @@ def test_process_ubatch_stops_on_a_failed_input():
         read_code(CONTEXT_CPP),
         r"llm_graph_result\s*\*\s*llama_context::process_ubatch\s*\((?:[^()]|\([^()]*\))*\)",
     )
-    i_set = body.find("set_inputs(")
-    i_fail = body.find("inputs_failed()")
-    i_compute = body.find("graph_compute(")
-    assert 0 <= i_set < i_fail < i_compute, (
-        "a failed input must stop the ubatch between set_inputs and graph_compute"
-    )
+    # The room shadow's extra passes set inputs of their own before the step does: every one is checked.
+    sets = [m.start() for m in re.finditer(r"set_inputs\(", body)]
+    assert sets, "process_ubatch sets no inputs"
+    for i_set in sets:
+        i_fail = body.find("inputs_failed()", i_set)
+        i_compute = body.find("graph_compute(", i_set)
+        assert 0 <= i_set < i_fail < i_compute, (
+            "a failed input must stop the ubatch between set_inputs and graph_compute"
+        )
+    # the step's own, the last one
     seg = body[i_fail:i_compute]
     assert "GGML_STATUS_FAILED" in seg and "return nullptr" in seg, (
         "the inputs_failed() check must stop the ubatch: return FAILED and no graph, not log and carry on"

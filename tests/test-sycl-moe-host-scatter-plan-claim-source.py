@@ -127,7 +127,12 @@ PAYS_SIG = "inline bool moe_scatter_compact_pays(size_t n_runs, const moe_scatte
 MAY_PAY_SIG = "inline bool moe_scatter_compact_may_pay(size_t n_runs)"
 BIND_SIG = "static void pending_cpu_scatter_bind_scratch(pending_cpu_scatter & slot, ggml_backend_sycl_context & ctx)"
 
-PUBLISH_CALL = "publish_moe_host_scatter_term(plan, tensor_inventory, n_experts, kv_info.n_expert_used);"
+PUBLISH_CALL = ("publish_moe_host_scatter_term(plan, tensor_inventory, n_experts, kv_info.n_expert_used, "
+                "kv_info.load_owner);")
+# The scratch's totals over the models: each model's own set once for each context its load counted (llama.cpp-8873).
+TOTALS_SIG = "static planned_scratch_totals planned_scratch_totals_locked(int device_id)"
+MODEL_SCRATCH_SIG = "static zone_model_scratch planned_model_scratch_locked(int device_id, lifecycle::SlotToken owner)"
+PURE_TOTALS_SIG = "zone_scratch_totals zone_model_scratch_totals(const zone_model_scratch * models, size_t count)"
 MOE_SCRATCH = 'planned_runtime_scratch_t<ggml_sycl_moe_host_scatter_retire_marker_kernel> moe_host_scatter_scratch{ "moe-host-scatter" };'
 
 # A by-value std::vector declaration (a container the function owns, so it allocates); references are not matched.
@@ -143,8 +148,8 @@ RAW_ALLOC_RE = re.compile(r"\b(unified_allocate\w*|unified_alloc|allocate_manage
 
 def claim_term_is_published_at_plan_time(cache: str, hdr: str = HDR) -> bool:
     """publish_moe_host_scatter_term() sizes the scratch per device with moe_host_scatter_scratch_bytes_for_device()
-    and publishes it for every device of the plan (or the plan's one device). Both planners call it right after
-    build_index(), so the plan's indexed queries answer it."""
+    and publishes it for every device of the plan (or the plan's one device), as the term of the model the plan is
+    made for. Both planners call it right after build_index(), so the plan's indexed queries answer it."""
     t = norm(cache)
     publish = body(t, PUBLISH_SIG)
     if not publish:
@@ -152,7 +157,8 @@ def claim_term_is_published_at_plan_time(cache: str, hdr: str = HDR) -> bool:
     devices = publish.find("std::vector<int> devices = plan.devices; if (devices.empty()) { devices.push_back(plan.device_id); }")
     sized = publish.find("if (!moe_host_scatter_scratch_bytes_for_device(scattered, device, static_cast<size_t>(n_expert_used), "
                          "&moe_host_scatter_bytes)) {", devices)
-    each = publish.find("unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, moe_host_scatter_bytes);", sized)
+    each = publish.find("unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, moe_host_scatter_bytes, owner);",
+                        sized)
     return (min(devices, sized, each) >= 0 and bool(body(norm(hdr), FOR_DEVICE_SIG))
             and t.count("plan.build_index(); " + PUBLISH_CALL) == 2 and t.count(PUBLISH_CALL) == 2)
 
@@ -171,32 +177,55 @@ def claim_term_counts_only_host_experts(cache: str, hdr: str = HDR) -> bool:
             and "if (!t.has_host_experts || (t.device >= 0 && t.device != device)) { continue; }" in for_device)
 
 
+def _totals_count_each_models_contexts(cache: str, zone: str) -> bool:
+    """The totals count the term each model planned once for each context that model's load counted, never one model's
+    term for another's contexts, and the Qwen4 recurrent-layer scratch the same way."""
+    t = norm(cache)
+    model = body(t, MODEL_SCRATCH_SIG)
+    totals = body(t, TOTALS_SIG)
+    pure = body(norm(zone), PURE_TOTALS_SIG)
+    return ("value(planned_load_term::HOST_SCATTER_BYTES), value(planned_load_term::QWEN4_GDN_BYTES) };" in model
+            and "model.contexts = std::max<uint32_t>(1, static_cast<uint32_t>(value(planned_load_term::"
+                "DENSE_SCRATCH_CONTEXTS)));" in model
+            and "const zone_scratch_totals sums = zone_model_scratch_totals(models.model, models.count);" in totals
+            and "totals.host_scatter = zone_saturating_add(sums.host_scatter," in totals
+            and "totals.qwen4_gdn = zone_saturating_add(sums.qwen4_gdn," in totals
+            and "zone_saturating_add(total.host_scatter, zone_saturating_shares(set.host_scatter, contexts));" in pure
+            and "zone_saturating_add(total.qwen4_gdn, zone_saturating_shares(set.qwen4_gdn, contexts));" in pure)
+
+
 def claim_zone_requirement_folds_in_the_term(cache: str, zone: str = ZONE) -> bool:
-    """The RUNTIME zone requirement reads the term and hands it to the pure sum, which adds it (checked) before the
-    dense plans, and the zone sizing reads the requirement."""
+    """The RUNTIME zone requirement reads the term's total over every model's contexts, as each context holds its own
+    scratch, and hands it to the pure sum, which adds it (checked), and the zone sizing reads the requirement."""
     t = norm(cache)
     req = body(t, REQ_SIG)
     pure = body(norm(zone), ZONE_REQ_SIG)
-    read_at = req.find("const size_t moe_host_scatter = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device_id);")
-    field_at = req.find("terms.moe_host_scatter = moe_host_scatter;", read_at)
+    read_at = req.find("const planned_scratch_totals scratch = unified_cache_get_planned_scratch_totals(device_id);")
+    field_at = req.find("terms.moe_host_scatter = scratch.host_scatter;", read_at)
     out_at = req.find("return zone_runtime_requirement(terms, out);", field_at)
-    added_at = pure.find("const size_t added[] = { terms.moe_host_scatter, terms.mmq_src1, terms.dequant_f16")
-    check_at = pure.find("if (term > SIZE_MAX - total) { return false; }", added_at)
+    added_at = pure.find("const size_t added[] = { terms.moe_host_scatter, terms.qwen4_gdn, terms.mmq_src1, "
+                         "terms.dequant_f16")
+    check_at = pure.find("if (term == SIZE_MAX || term > SIZE_MAX - total) { return false; }", added_at)
     add_at = pure.find("total += term;", check_at)
     return (min(read_at, field_at, out_at, added_at, check_at, add_at) >= 0
+            and _totals_count_each_models_contexts(cache, zone)
             and re.search(r"unified_cache_get_planned_runtime_zone_requirement\(dev_id, &planned_runtime_scratch\).*?"
                           r"zone_runtime_reserved_bytes\(runtime_floor, planned_runtime_scratch, "
                           r"&runtime_zone\)", t) is not None)
 
 
 def claim_fit_counts_the_term(cache: str) -> bool:
-    """The dense-scratch fit check counts the term among the RUNTIME consumers that do not follow n_ubatch, so a
-    rung is not admitted into room the scratch already owns."""
-    fit = body(norm(cache), FIT_SIG)
-    read_at = fit.find("const size_t moe_host_scatter = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device_id);")
-    add_at = fit.find("other = moe_host_scatter > SIZE_MAX - other ? SIZE_MAX : other + moe_host_scatter;", read_at)
+    """The dense-scratch fit check counts the term's total over every model's contexts among the RUNTIME consumers
+    that do not follow n_ubatch, so a rung is not admitted into room the scratch already owns. The fused Qwen4
+    recurrent-layer scratch is counted by the same statement, and both come from the snapshot the check takes."""
+    t = norm(cache)
+    fit = body(t, FIT_SIG)
+    snapshot = body(t, "static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of(")
+    add_at = fit.find("other = zone_saturating_add(other, zone_saturating_add(snapshot.totals.host_scatter, "
+                      "snapshot.totals.qwen4_gdn));")
     fits_at = fit.find("const bool fits = other <= zone_bytes && need <= zone_bytes - other;", add_at)
-    return min(read_at, add_at, fits_at) >= 0
+    return (min(add_at, fits_at) >= 0 and "snapshot.totals = planned_scratch_totals_locked(device_id);" in snapshot
+            and _totals_count_each_models_contexts(cache, ZONE))
 
 
 # ---- (b) the claim at publish -------------------------------------------------------------------------------------
@@ -219,14 +248,27 @@ def claim_transaction_claims_after_commit_before_hold(sycl: str) -> bool:
             and txn.count("ggml_sycl_moe_host_scatter_claim_plan(") == 1)
 
 
+def claim_transaction_claims_qwen4_gdn_scratch(sycl: str) -> bool:
+    """llama.cpp-p1ia: the publish path claims the planned Qwen4 recurrent-layer scratch too, once, as the statement
+    right after the scatter claim, at its whole plan."""
+    text = norm(sycl)
+    txn = body(text, TXN_SIG)
+    helper = body(text, "static void ggml_sycl_qwen4_gdn_claim_plan(ggml_backend_sycl_context & ctx)")
+    claims = "ggml_sycl_moe_host_scatter_claim_plan(*ctx); ggml_sycl_qwen4_gdn_claim_plan(*ctx);"
+    return (claims in txn and txn.count("ggml_sycl_qwen4_gdn_claim_plan(") == 1
+            and "planned = ggml_sycl::unified_cache_get_planned_context_scratch(d, ctx.planned_scratch_owner)"
+                ".qwen4_gdn;" in helper
+            and "ctx.qwen4_gdn_scratch.ensure_buffer(planned, d, *ctx.stream(d, 0))" in helper)
+
+
 def claim_helper_claims_the_whole_plan(sycl: str) -> bool:
-    """The helper sizes the claim from the published plan, skips a scratch already at plan, claims through the
-    context's own scratch on its in-order stream, and reports a failed claim instead of aborting."""
+    """The helper sizes the claim from the plan of the context's own model, skips a scratch already at plan, claims
+    through the context's own scratch on its in-order stream, and reports a failed claim instead of aborting."""
     helper = body(norm(sycl), CLAIM_SIG)
     if not helper:
         return False
-    m = re.search(r"const size_t (\w+) = ggml_sycl::unified_cache_get_planned_moe_host_scatter_scratch_bytes\((\w+)\);",
-                  helper)
+    m = re.search(r"const size_t (\w+) = ggml_sycl::unified_cache_get_planned_context_scratch\((\w+), "
+                  r"ctx\.planned_scratch_owner\)\.host_scatter;", helper)
     if not m:
         return False
     planned, dev = m.group(1), m.group(2)
@@ -250,7 +292,7 @@ def claim_scratch_allocates_in_the_runtime_zone(common: str) -> bool:
     ensure = body(t, ENSURE_SIG)
     return (bool(struct) and bool(ensure) and t.count(MOE_SCRATCH) == 1
             and "ggml_sycl_runtime_scratch_ensure<RetireMarkerKernel>(s.backing_handle, s.backing_capacity, "
-                "required_size, device, queue, cohort_id, &grew);" in struct
+                "required_size, device, queue, cohort_id, &grew, cascade_step);" in struct
             and code_only(struct).count("ggml_sycl_runtime_scratch_ensure<") == 1
             and RAW_ALLOC_RE.search(code_only(struct)) is None
             and "ggml_sycl::unified_allocate_owner(req)" in ensure
@@ -259,16 +301,25 @@ def claim_scratch_allocates_in_the_runtime_zone(common: str) -> bool:
 
 
 def claim_ring_is_charged_the_unheld_scratch(sycl: str) -> bool:
-    """The ring re-plan, which runs before the claim, leaves the RUNTIME zone room for the part not yet held."""
+    """The ring re-plan, which runs before the claim, leaves the RUNTIME zone room for what every context's planned
+    scratch still has to take: the total over the models, less what the other contexts have drawn of their own models'
+    plans, less what this context holds of its own model's."""
     txn = body(norm(sycl), TXN_SIG)
-    planned = txn.find("const size_t moe_host_scatter_planned = "
-                       "ggml_sycl::unified_cache_get_planned_moe_host_scatter_scratch_bytes(ctx->device);")
-    held = txn.find("const size_t moe_host_scatter_held = ctx->moe_host_scatter_scratch.capacity(ctx->device);", planned)
-    charged = txn.find("ring_kv_zone.runtime_pending_bytes += moe_host_scatter_planned > moe_host_scatter_held ? "
-                       "moe_host_scatter_planned - moe_host_scatter_held : 0;", held)
+    planned = txn.find("const ggml_sycl::planned_scratch_totals scratch_planned = "
+                       "ggml_sycl::unified_cache_get_planned_scratch_totals(ctx->device);")
+    drawn = txn.find("const ggml_sycl::zone_scratch_totals scratch_drawn = ggml_sycl_scratch_drawn_by_others("
+                     "ctx->device, *ctx, current_token.owner);", planned)
+    own = txn.find("const ggml_sycl::zone_scratch_set own = ggml_sycl::unified_cache_get_planned_model_scratch("
+                   "ctx->device, current_token.owner).set;", drawn)
+    unheld = txn.find("return planned - std::min(planned, ggml_sycl::zone_saturating_add(drawn, "
+                      "std::min(own_plan, own_held)));", own)
+    held = txn.find("ring_kv_zone.pending_terms.host_scatter_bytes = unheld(scratch_planned.host_scatter, "
+                    "scratch_drawn.host_scatter, own.host_scatter, "
+                    "ctx->moe_host_scatter_scratch.capacity(ctx->device));", unheld)
+    charged = txn.find("ring_kv_zone.runtime_pending_bytes += ring_kv_zone.pending_terms.host_scatter_bytes;", held)
     ring = txn.find("ggml_sycl_replan_pp_moe_onednn_ring(ctx->device, ring_n_ubatch, probe_mode, &ring_kv_zone, &ring_draft_left)",
                     charged)
-    return min(planned, held, charged, ring) >= 0
+    return min(planned, drawn, own, unheld, held, charged, ring) >= 0
 
 
 # ---- (c) no spill, no estimate: the scatter draws only what was claimed ------------------------------------------
@@ -458,13 +509,21 @@ def _once(raw: str, old: str, new: str, within: str = "") -> str:
 
 _CLAIM_CALL = "ggml_sycl_moe_host_scatter_claim_plan(*ctx);"
 _HOLD_CALL = "ggml_sycl_planned_scratch_hold_refresh(*ctx);"
-_FIRST_PUBLISH = ("plan.build_index(); " + PUBLISH_CALL
+_QWEN4_PUBLISH = "publish_qwen4_gdn_scratch_term(plan, tensor_inventory, kv_info.load_owner);"
+_FIRST_PUBLISH = ("plan.build_index(); " + PUBLISH_CALL + " " + _QWEN4_PUBLISH
                   + ' log_moe_placement_diagnostics("PLACEMENT-MOE", plan, n_experts); static const char * priority_names[]')
 
 
 def test_mutant_term_not_published_fails():
     assert not claim_term_is_published_at_plan_time(
-        _once(CACHE, "unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, moe_host_scatter_bytes);", ";"))
+        _once(CACHE, "unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, moe_host_scatter_bytes, owner);",
+              ";"))
+
+
+def test_mutant_term_published_under_no_owner_fails():
+    assert not claim_term_is_published_at_plan_time(
+        _once(CACHE, "unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, moe_host_scatter_bytes, owner);",
+              "unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, moe_host_scatter_bytes);"))
 
 
 def test_mutant_term_not_sized_from_the_formula_fails():
@@ -475,13 +534,13 @@ def test_mutant_term_not_sized_from_the_formula_fails():
 
 def test_mutant_term_published_before_the_index_fails():
     assert not claim_term_is_published_at_plan_time(
-        _once(CACHE, _FIRST_PUBLISH, PUBLISH_CALL + " plan.build_index();"
+        _once(CACHE, _FIRST_PUBLISH, PUBLISH_CALL + " plan.build_index(); " + _QWEN4_PUBLISH
               + ' log_moe_placement_diagnostics("PLACEMENT-MOE", plan, n_experts); static const char * priority_names[]'))
 
 
 def test_mutant_one_planner_never_publishes_fails():
     assert not claim_term_is_published_at_plan_time(
-        _once(CACHE, _FIRST_PUBLISH, "plan.build_index();"
+        _once(CACHE, _FIRST_PUBLISH, "plan.build_index(); " + _QWEN4_PUBLISH
               + ' log_moe_placement_diagnostics("PLACEMENT-MOE", plan, n_experts); static const char * priority_names[]'))
 
 
@@ -506,7 +565,7 @@ def test_mutant_term_ignores_host_residency_fails():
 def test_mutant_term_ignores_the_layer_device_fails():
     assert not claim_term_counts_only_host_experts(
         _once(CACHE, "plan.devices.empty() ? plan.device_id : plan.get_layer_device(layer);",
-              "plan.devices.empty() ? plan.device_id : -1;"))
+              "plan.devices.empty() ? plan.device_id : -1;", within=PUBLISH_SIG))
 
 
 def test_mutant_claim_warns_when_nothing_is_planned_fails():
@@ -619,25 +678,67 @@ def test_mutant_workspace_not_thread_local_fails():
 
 def test_mutant_zone_requirement_without_the_term_fails():
     assert not claim_zone_requirement_folds_in_the_term(
-        CACHE, _once(ZONE, "{ terms.moe_host_scatter, terms.mmq_src1", "{ terms.mmq_src1"))
+        CACHE, _once(ZONE, "{ terms.moe_host_scatter, terms.qwen4_gdn,", "{ terms.qwen4_gdn,"))
 
 
 def test_mutant_zone_requirement_never_hands_over_the_term_fails():
     assert not claim_zone_requirement_folds_in_the_term(
-        _once(CACHE, "terms.moe_host_scatter = moe_host_scatter;", ""), ZONE)
+        _once(CACHE, "terms.moe_host_scatter = scratch.host_scatter;", ""), ZONE)
 
 
 def test_mutant_zone_requirement_unchecked_add_fails():
     assert not claim_zone_requirement_folds_in_the_term(
-        CACHE, _once(ZONE, "if (term > SIZE_MAX - total) { return false; }", ""))
+        CACHE, _once(ZONE, "if (term == SIZE_MAX || term > SIZE_MAX - total) { return false; }", "",
+                     within=ZONE_REQ_SIG))
 
 
 def test_mutant_fit_without_the_term_fails():
-    assert not claim_fit_counts_the_term(_once(CACHE, "other + moe_host_scatter;", "other;"))
+    assert not claim_fit_counts_the_term(
+        _once(CACHE, "zone_saturating_add(snapshot.totals.host_scatter, snapshot.totals.qwen4_gdn)",
+              "snapshot.totals.qwen4_gdn", within=FIT_SIG))
+
+
+def test_mutant_fit_counting_one_models_term_fails():
+    assert not claim_fit_counts_the_term(
+        _once(CACHE, "snapshot.totals.host_scatter",
+              "unified_cache_get_planned_context_scratch(device_id, 0).host_scatter", within=FIT_SIG))
+
+
+def test_mutant_fit_without_the_qwen4_scratch_fails():
+    assert not claim_fit_counts_the_term(
+        _once(CACHE, "zone_saturating_add(snapshot.totals.host_scatter, snapshot.totals.qwen4_gdn)",
+              "snapshot.totals.host_scatter", within=FIT_SIG))
+
+
+def test_mutant_zone_requirement_counting_one_context_fails():
+    assert not claim_zone_requirement_folds_in_the_term(
+        CACHE, _once(ZONE, "zone_saturating_shares(set.host_scatter, contexts)", "set.host_scatter",
+                     within=PURE_TOTALS_SIG))
+
+
+def test_mutant_zone_requirement_counting_the_devices_contexts_for_each_model_fails():
+    assert not claim_zone_requirement_folds_in_the_term(
+        _once(CACHE, "static_cast<uint32_t>(value(planned_load_term::DENSE_SCRATCH_CONTEXTS))",
+              "planned_scratch_totals_locked(device_id).contexts", within=MODEL_SCRATCH_SIG), ZONE)
 
 
 def test_mutant_no_claim_fails():
     assert not claim_transaction_claims_after_commit_before_hold(_once(SYCL, _CLAIM_CALL, "", within=TXN_SIG))
+
+
+def test_qwen4_gdn_scratch_is_claimed_at_publish():
+    assert claim_transaction_claims_qwen4_gdn_scratch(SYCL)
+
+
+def test_mutant_claim_of_the_devices_plan_fails():
+    assert not claim_helper_claims_the_whole_plan(
+        _once(SYCL, "ggml_sycl::unified_cache_get_planned_context_scratch(d, ctx.planned_scratch_owner).host_scatter",
+              "ggml_sycl::unified_cache_get_planned_scratch_totals(d).host_scatter", within=CLAIM_SIG))
+
+
+def test_mutant_no_qwen4_gdn_claim_fails():
+    assert not claim_transaction_claims_qwen4_gdn_scratch(
+        _once(SYCL, "ggml_sycl_qwen4_gdn_claim_plan(*ctx);", "", within=TXN_SIG))
 
 
 def test_mutant_claim_after_the_hold_refresh_fails():
@@ -696,8 +797,13 @@ def test_mutant_scatter_scratch_off_the_shared_type_fails():
 
 def test_mutant_ring_not_charged_fails():
     assert not claim_ring_is_charged_the_unheld_scratch(
-        _once(SYCL, "ring_kv_zone.runtime_pending_bytes += moe_host_scatter_planned >",
-              "(void) moe_host_scatter_planned >", within=TXN_SIG))
+        _once(SYCL, "ring_kv_zone.runtime_pending_bytes += ring_kv_zone.pending_terms.host_scatter_bytes;", "",
+              within=TXN_SIG))
+
+
+def test_mutant_ring_charged_what_the_other_contexts_hold_fails():
+    assert not claim_ring_is_charged_the_unheld_scratch(
+        _once(SYCL, "scratch_drawn.host_scatter, own.host_scatter,", "0, own.host_scatter,", within=TXN_SIG))
 
 
 def test_mutant_one_producer_unbound_fails():

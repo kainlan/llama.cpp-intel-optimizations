@@ -18,6 +18,7 @@
 #include "host-reserve-env.hpp"
 #include "host-zone-kinds.hpp"
 #include "host-zone-plan.hpp"
+#include "kv-decode-room.hpp"
 #include "kv-room-cost.hpp"
 #include "kv-runtime-demotion.hpp"
 #include "lazy-io-pool.hpp"
@@ -514,6 +515,9 @@ struct placement_tensor_info {
     // The model loader's role for the tensor: consumed only by a row gather (GET_ROWS), so no MUL_MAT scratch is
     // planned for it (ggml_sycl_tensor_info::get_rows_only).
     bool        get_rows_only     = false;
+    // Activation rows one token feeds the weight's MUL_MAT (ggml_sycl_tensor_info::rows_per_token); the zone
+    // adapter multiplies the weight's per-token activation figures by it.
+    uint32_t    rows_per_token    = 1;
     // Weights of this type and shape in the whole model (ggml_sycl_tensor_info::model_shape_count); 0 unknown.
     uint16_t    model_shape_count = 0;
 
@@ -841,6 +845,11 @@ struct placement_kv_info {
     // do not all fit; a multi-device plan ignores it and keeps the layer-first order. The backend fills it where it
     // copies the inventory in; a test sets it directly.
     bool                  moe_spread               = false;
+    // The cells a layer the device room of the decode KV asks for (kv-decode-room.hpp); 0 = no room. The backend fills
+    // it from GGML_SYCL_KV_DECODE_ROOM where it copies the inventory in; a test sets it directly.
+    uint32_t                     decode_room_cells        = 0;
+    // KV_DECODE_ROOM_HINT_* bits of the context the model opens with, copied from the inventory.
+    uint8_t                      decode_room_hints        = 0;
     // MoE hyperparameters (0 for dense models)
     int               n_expert_used    = 0;  // Top-k experts selected per token
     // SWA (Sliding Window Attention) — 0 means all layers use full attention
@@ -908,6 +917,9 @@ struct placement_kv_info {
     // line names and which keys it, one line per table and load (§3.3, §10); 0 for a plan made outside a load, a dry
     // run's or a direct fixture's, which prints every decline.
     uint64_t                               lazy_load_txn           = 0;
+    // That load's owner (g_sycl_plan_load_effect_owner), which the plan's per-context scratch terms are stored under;
+    // empty for a plan made outside a load, whose terms no model owns.
+    lifecycle::SlotToken                   load_owner{};
     // llama.cpp-wr5u: set by a planner that plans again with no room for the announced draft model, because the host
     // could not take the tables it had moved for that room.
     bool                                   no_draft_room           = false;
@@ -1403,6 +1415,12 @@ struct placement_plan {
     // when the runtime context transaction re-derives the KV totals, because the ring is reserved again at every
     // prompt. 0 when the plan stages nothing, has no host expert, or is a multi-device plan.
     size_t                                     moe_stream_ring_reserve_bytes = 0;
+    // The device room of the decode KV (kv-decode-room.hpp), held before the routed experts, in vram_bytes and kept
+    // there when the runtime context transaction re-derives the KV totals. No room unless the load asked for one.
+    kv_decode_room                             decode_room;
+    // Routed-expert triplets the decode room moved off the device: what the same first-fit pack with the room added
+    // back puts there, less what the real pack put there.
+    size_t                                     decode_room_displaced_triplets = 0;
     // The order the routed-expert pack walked the triplets in: true for the spread order, rank-major over every block,
     // which GGML_SYCL_MOE_SPREAD_PLACEMENT asks for and the single-device planner takes only when the experts do not
     // all fit; false for the layer-first order, which a multi-device plan always keeps. moe_block_device_slots is each
@@ -1958,8 +1976,10 @@ struct placement_plan {
         vram_bytes               = weight_vram_bytes + kv_vram_bytes;
         // Mapped weights are placed on host but not charged: the page cache is not ours until it is locked.
         host_bytes = weight_host_bytes + host_cpu_owned_bytes + kv_host_bytes + locked_mapped_weight_bytes();
-        // The window ring's room is not KV: it stays held, since the ring is reserved again at every prompt.
+        // The window ring's room is not KV: it stays held, since the ring is reserved again at every prompt. The decode
+        // room's slots stay allocated whatever the context's shape.
         vram_bytes += moe_stream_ring_reserve_bytes;
+        vram_bytes += decode_room.bytes;
         // Host-tier KV is not in the pinned KV zone (Inkling Task 31a): SYCL_KV_Host allocates it on HOST_CPU, which
         // the host ledger charges when the buffer is allocated, so kv_host_bytes and host_bytes carry it, like
         // host_cpu_owned_bytes, and host_zone_kv_bytes (the load's floor, placement_plan_host_zone_kv_size()) and the
@@ -2571,6 +2591,43 @@ struct placement_plan {
     std::map<std::string, expert_residency_group, std::less<>> expert_fallback_groups_;
     std::unordered_set<size_t>                                 expert_fallback_entries_;  // entries counted there
 };
+
+// The input of kv_decode_room_plan() for `plan` on `device_id`, after the KV phase and the KV context room: `remaining`
+// is what the routed experts would get, `pack_bound` at most what they charge (SIZE_MAX = unknown). Rows are f16, the
+// load-time KV estimate's type.
+inline kv_decode_room_input placement_kv_decode_room_input(const placement_plan &    plan,
+                                                           const placement_kv_info & kv_info,
+                                                           int                       device_id,
+                                                           size_t                    remaining,
+                                                           size_t                    pack_bound) {
+    kv_decode_room_input in;
+    in.wanted_cells  = kv_info.decode_room_cells;
+    in.hints         = kv_info.decode_room_hints;
+    in.n_ctx_context = kv_info.n_ctx_context != 0 ? kv_info.n_ctx_context : kv_info.n_ctx;
+    in.device        = device_id;
+    in.kv_capacity   = plan.kv_vram_bytes + plan.kv_context_reserve_bytes;
+    in.remaining     = remaining;
+    in.pack_bound    = pack_bound;
+    in.slots.resize(kv_info.layer_phys.empty() ? kv_info.n_layer : kv_info.layer_phys.size());
+    for (size_t i = 0; i < in.slots.size(); ++i) {
+        const int slot = static_cast<int>(i);
+        if (plan.kv_device.count(slot) == 0) {
+            continue;  // the KV phase placed no KV for this slot
+        }
+        kv_decode_room_slot_input & s     = in.slots[i];
+        const bool                  shape = kv_info.has_per_layer_kv_truth(static_cast<uint32_t>(i));
+        const int                   layer = kv_info.layer_phys.empty() ? slot : kv_info.layer_phys[i];
+        s.executes_on_device              = plan.get_layer_device(layer) == device_id;
+        s.swa                             = kv_info.is_swa_layer(slot);
+        s.kv_bytes =
+            kv_info.kv_bytes_for_layer_at(static_cast<uint32_t>(i), in.n_ctx_context, kv_info.kv_context_n_ubatch);
+        s.kv_device                       = plan.get_kv_device(slot);
+        s.k_row   = (shape ? kv_info.layer_k_width[i] : kv_info.n_embd_k_gqa) * sizeof(ggml_fp16_t);
+        s.v_row   = (shape ? kv_info.layer_v_width[i] : kv_info.n_embd_v_gqa) * sizeof(ggml_fp16_t);
+        s.idx_row = (shape ? kv_info.idx_k_width(static_cast<uint32_t>(i)) : 0) * sizeof(ggml_fp16_t);
+    }
+    return in;
+}
 
 // The host WEIGHT zone's size, term by term: the bytes the cache materializes for every host weight the zone holds,
 // plus one named term for each real extra, never a ratio over the weights. A ratio is slack nobody can name, a second
@@ -3398,9 +3455,42 @@ struct planned_dense_scratch_plan {
 // n_ubatch. The device's figures for a context the table does not know, and on a device with one model, where the two
 // are the same.
 planned_dense_scratch_plan unified_cache_get_planned_context_dense_scratch(int device_id, uint64_t context);
-// Every model's own plan on `device_id`, both halves, summed: one set per model, which is what the RUNTIME zone is
-// sized for. A second context of one model draws a set this does not count.
-size_t                     unified_cache_get_planned_dense_scratch_models_bytes(int device_id);
+
+// The scratch every context of a model draws for itself on `device_id`, over all the contexts the loads counted: each
+// model's own plan times its contexts, summed over the models. The RUNTIME zone holds that sum. The requirement counts
+// the dense buffers by halves (zone_requirement_dense_halves), `dense_models` is their whole sum, which the zone sizing
+// grows the zone for where it is more, and the other two are sums.
+struct planned_scratch_totals {
+    size_t   mmq_src1     = 0;
+    size_t   dequant_f16  = 0;
+    size_t   dense_models = 0;
+    size_t   host_scatter = 0;
+    size_t   qwen4_gdn    = 0;
+    uint32_t contexts     = 0;
+};
+
+// One read of the owner table: it takes the table's leaf mutex. What a plan made outside a load stored for the host
+// scatter and the recurrent-layer scratch counts once.
+planned_scratch_totals unified_cache_get_planned_scratch_totals(int device_id);
+// The set each context of `model` draws on `device_id`, and the contexts its load counted.
+zone_model_scratch     unified_cache_get_planned_model_scratch(int device_id, lifecycle::SlotToken model);
+// The set backend context `context` draws, its own model's. The dense buffers are 0 for a context the table does not
+// know, which draws the device's figures (unified_cache_get_planned_context_dense_scratch).
+zone_scratch_set       unified_cache_get_planned_context_scratch(int device_id, uint64_t context);
+
+// What one backend context's scratch backings hold now.
+struct planned_scratch_held {
+    uint64_t         context = 0;
+    zone_scratch_set set;
+};
+
+// What of those sums the `count` contexts in `held` have drawn from the zone, each context's backings against its own
+// model's plan (zone_model_scratch_drawn). `held` leaves out the context that asks, one of `model`'s, so its model's
+// other contexts account for one share less than the load counted.
+zone_scratch_totals unified_cache_planned_scratch_drawn(int                          device_id,
+                                                        lifecycle::SlotToken         model,
+                                                        const planned_scratch_held * held,
+                                                        size_t                       count);
 // llama.cpp-kpjw: re-derive both dense scratch plans when backend context `context` (its minted planned-scratch id)
 // publishes `n_ubatch`. The runtime-context transaction calls it with the runtime n_ubatch (auto-ubatch picks it after
 // load). llama.cpp-45qo: from `owner`'s own inputs, at the owner's planned n_ubatch, the largest of the values its live
@@ -3442,10 +3532,17 @@ bool     unified_cache_planned_dense_scratch_owner_rejected(int                 
                                                             bool *               f16_rejected);
 // The plan's total bytes at `n_ubatch` without changing the published plan (a probe asks this): the f16 half is each
 // model's plan at `n_ubatch`, its pairs counted where the admission the table holds for the device refuses them there,
-// merged as the publish merges the models' figures. It reads the held admission alone, not the ones open zone sizings
-// will store, so it matches the re-plan's figures at the same n_ubatch only while no sizing is open. Takes the owner
-// table's leaf mutex, never the cache lock.
-bool     unified_cache_planned_dense_scratch_bytes_at(int device_id, uint32_t n_ubatch, size_t * out);
+// merged as the publish merges the models' figures, for every context the loads counted, as the RUNTIME requirement
+// counts it (zone_requirement_dense_halves). With `model`, that model's plan alone, for its contexts; one the table
+// does not hold answers the device's. It reads the held admission alone, not the ones open zone sizings will store, so
+// it matches the re-plan's figures at the same n_ubatch only while no sizing is open. Takes the owner table's leaf
+// mutex, never the cache lock.
+bool     unified_cache_planned_dense_scratch_bytes_at(int                  device_id,
+                                                      uint32_t             n_ubatch,
+                                                      size_t *             out,
+                                                      lifecycle::SlotToken model = lifecycle::SlotToken());
+// The model backend context `context` published for on `device_id`, empty when it has not.
+lifecycle::SlotToken unified_cache_get_planned_context_model(int device_id, uint64_t context);
 // llama.cpp-p6i0: the load's planned compute term, the bytes the scheduler's compute buffer occupies in the RUNTIME
 // zone (zone_compute_term_bytes over the probe measure's chunks), a named RUNTIME consumer folded into
 // unified_cache_get_planned_runtime_zone_requirement() so the zone is sized for the buffer before the weight pack.
@@ -3457,8 +3554,30 @@ bool     unified_cache_planned_dense_scratch_bytes_at(int device_id, uint32_t n_
 // term of the owners on the device. False, storing nothing, for a device out of range, an owner that is not a model
 // slot (buffer_owner_slot, no_model_slot), generation 0, or an owner older than the slot's current one
 // (planned_load_terms::set).
-bool             unified_cache_set_planned_compute_term(int device_id, lifecycle::SlotToken owner, size_t bytes);
-size_t           unified_cache_get_planned_compute_term_bytes(int device_id);
+// `contexts` is how many contexts the load measured the term over (the target, and an MTP head's draft when counted).
+// Each draws its own scratch, so the requirement, the hold and the rung readers hold one set of the model's for each.
+// Beside an announced draft with terms on the device it is stored as 1: the draft model has the speculative context, so
+// the head's never opens (common_speculative_init_result).
+bool     unified_cache_set_planned_compute_term(int                  device_id,
+                                                lifecycle::SlotToken owner,
+                                                size_t               bytes,
+                                                uint32_t             contexts    = 1,
+                                                size_t               nextn_bytes = 0);
+// llama.cpp-9gah: the device next-n rows of a load that announces an MTP head, at the zone's block grain, merged over
+// the owners like the compute term. The target context draws them after both compute buffers, so the zone is sized for
+// them and, while no such buffer exists, unified_cache_note_runtime_request() adds them to the hold it answers. 0 with
+// none. The held figure is the planned one until a buffer is noted allocated, and again once each is noted freed.
+size_t   unified_cache_get_planned_nextn_dev_bytes(int device_id);
+size_t   unified_cache_get_planned_nextn_dev_held_bytes(int device_id);
+void     unified_cache_note_planned_nextn_dev(int device_id, bool allocated);
+// The scratch the models live on the device plan for the contexts their loads counted and nobody has opened yet, an MTP
+// head's draft context among them. Held the same way: a context's own hold covers what it has not drawn itself, and
+// this covers the contexts that have no hold of their own yet, at each publish and release of a context. While a
+// runtime-context transaction of `model` pauses it, to place its pools in the zone as it drops its own context's hold,
+// `model`'s share is left out and every other model's stays held. Each pause is ended by one call with `pause` false.
+size_t   unified_cache_get_planned_unopened_held_bytes(int device_id);
+void     unified_cache_pause_planned_unopened_hold(int device_id, lifecycle::SlotToken model, bool pause);
+size_t   unified_cache_get_planned_compute_term_bytes(int device_id);
 // The micro-batch the planned compute term was measured at on the device, for the hold-spill fit to credit the term
 // at that rung and below (placement_plan_compute_room), and to bound the credit of a rung without a record of its own
 // under a placed micro-batch (zone_hold_fit_inputs::compute_room_measured_n_ubatch). Each load records the micro-batch
@@ -3491,9 +3610,9 @@ bool             unified_cache_drop_planned_load_terms(lifecycle::SlotToken owne
 // looks the device's cache up, which takes g_cache_rw_mutex shared, or exclusive to create the cache. So the caller
 // holds neither: not the leaf, and not g_cache_rw_mutex in either mode (taking a std::shared_mutex again on a thread
 // that holds it is undefined, shared included).
-// `owner` is the model of the context asking. What must fit is its own plan at `n_ubatch` and, beside it, the set each
-// other model on the device holds at that model's planned n_ubatch (llama.cpp-5ozz). An owner the table does not hold
-// asks for the device's merged figures.
+// `owner` is the model of the context asking. What must fit is its own plan at `n_ubatch` for each context its load
+// counted and, beside it, the set each context of the other models on the device holds at its model's planned n_ubatch
+// (llama.cpp-5ozz). An owner the table does not hold asks for the device's merged figures.
 bool             unified_cache_dense_scratch_runtime_fit(int                  device_id,
                                                          uint32_t             n_ubatch,
                                                          size_t *             needed,
@@ -3517,6 +3636,10 @@ void     unified_cache_set_planned_scratch_hold(int device_id, size_t bytes, uin
 // The bytes `owner` itself last set, 0 with none.
 size_t           unified_cache_get_planned_scratch_hold_part(int device_id, uint64_t owner);
 size_t   unified_cache_get_planned_scratch_hold(int device_id);
+// The part of the hold that is not `model`'s: what the other models' contexts last set, what those models have still to
+// open, and the set of an announced draft, before the hold has its part as after. A rung of `model`'s moves its own
+// part alone (ggml_sycl_hold_plan_at).
+size_t   unified_cache_get_planned_scratch_hold_of_others(int device_id, lifecycle::SlotToken model);
 // llama.cpp-5ozz: adds the announced draft's set on `device_id` to the hold, and takes it away again with no
 // announcement. The recorded owner does not change. unified_cache_clear_draft_announcement() drops it on every device.
 // `between_read_and_store` is for a host test: it runs once, after the figure is read and before it is stored.
@@ -4015,9 +4138,26 @@ moe_control_requirement unified_cache_get_planned_moe_control_requirement(int de
 // before one kernel places the rows (moe_host_scatter_scratch_bytes: a decode gate/up pair's rows, capped at one
 // kernel launch). Published by populate_host_zone_sizing beside the CONTROL requirement, folded into
 // unified_cache_get_planned_runtime_zone_requirement(), and claimed whole when the runtime-context transaction
-// publishes. It does not follow n_ubatch: a larger flush goes through it in chunks.
-void   unified_cache_set_planned_moe_host_scatter_scratch_bytes(int device_id, size_t bytes);
-size_t unified_cache_get_planned_moe_host_scatter_scratch_bytes(int device_id);
+// publishes. It does not follow n_ubatch: a larger flush goes through it in chunks. `owner` is the load the plan is
+// made for (placement_kv_info::load_owner): each of its contexts claims its own, a model live beside it keeps its term,
+// and the term leaves with its owner (unified_cache_drop_planned_load_terms). With none, a plan made outside a load,
+// the device keeps one value, which the next such plan replaces. The getter answers that owner's, or that value.
+void   unified_cache_set_planned_moe_host_scatter_scratch_bytes(int                  device_id,
+                                                                size_t               bytes,
+                                                                lifecycle::SlotToken owner = lifecycle::SlotToken());
+size_t unified_cache_get_planned_moe_host_scatter_scratch_bytes(int                  device_id,
+                                                                lifecycle::SlotToken owner = lifecycle::SlotToken());
+
+// llama.cpp-p1ia: the per-context device scratch of the fused Qwen4 recurrent-layer stages
+// (qwen4_gdn::planned_scratch_bytes), 0 without such a layer on the device or with the fused decode switch off.
+// Published by publish_qwen4_gdn_scratch_term with every plan, folded into
+// unified_cache_get_planned_runtime_zone_requirement(), and claimed whole when the runtime-context transaction
+// publishes; a recorded graph bakes in its address, so it never grows. Kept by `owner` like the scatter scratch.
+void   unified_cache_set_planned_qwen4_gdn_scratch_bytes(int                  device_id,
+                                                         size_t               bytes,
+                                                         lifecycle::SlotToken owner = lifecycle::SlotToken());
+size_t unified_cache_get_planned_qwen4_gdn_scratch_bytes(int                  device_id,
+                                                         lifecycle::SlotToken owner = lifecycle::SlotToken());
 
 // The MoE MMID workspace's device pools whose owner is the device, in bytes: the pools a context allocates from the
 // RUNTIME zone and holds from its creation to its teardown. publish_moe_mmid_device_pool_term publishes them with every
@@ -4043,23 +4183,27 @@ size_t unified_cache_get_planned_moe_mmvq_scratch_bytes(int device_id);
 bool unified_cache_get_planned_runtime_zone_requirement(int device_id, size_t * out);
 
 // The terms the placement planners publish for a device while they compute a plan (populate_host_zone_sizing(),
-// publish_moe_host_scatter_term() and publish_moe_mmid_device_pool_term()): the MoE CONTROL requirement, the MoE host
-// scatter scratch and the MoE MMID workspace's device pools, all in the RUNTIME zone's requirement, the oneDNN Graph
+// publish_moe_host_scatter_term(), publish_qwen4_gdn_scratch_term() and publish_moe_mmid_device_pool_term()): the MoE
+// CONTROL requirement, the MoE host scatter scratch, the Qwen4 recurrent-layer scratch and the MoE MMID workspace's
+// device pools, all in the RUNTIME zone's requirement, the oneDNN Graph
 // and non-FA attention scratch shapes, which floor zones the same ensure sizes, and the MoE batched MMVQ scratch bound,
 // which raises the SCRATCH zone. A plan that is computed and then discarded publishes nothing, so a caller that may
 // discard one takes this snapshot before it plans and restores it when it does. Each setter stores what its getter
 // reads, so the restore is exact. A term the planners start to publish is added here, not at a caller. It lives beside
 // the getters and setters it calls, so a test that links the cache without the backend checks the restore against the
-// cache's own state.
+// cache's own state. `owner` is the load the plans are made for, whose own scatter and recurrent-layer terms these are
+// (placement_kv_info::load_owner), none for plans made outside a load.
 struct planner_published_terms {
+    lifecycle::SlotToken               owner{};
     onednn_graph_scratch_planned_shape graph{};
     nonfa_attn_scratch_planned_shape   nonfa{};
     moe_control_requirement            control{};
     size_t                             scatter   = 0;
     size_t                             moe_mmvq  = 0;
     size_t                             mmid_pool = 0;
+    size_t                             qwen4_gdn = 0;
 
-    static planner_published_terms snapshot(int device);
+    static planner_published_terms snapshot(int device, lifecycle::SlotToken owner = lifecycle::SlotToken());
     void                           restore(int device) const;
 };
 
@@ -4092,8 +4236,9 @@ enum load_published_group : uint32_t {
     // the planners' MoE batched MMVQ scratch bound
     LOAD_PUBLISHED_GROUP_MOE_MMVQ    = 1u << 10,
     LOAD_PUBLISHED_GROUP_MOE_MMID    = 1u << 11,  // the planners' MoE MMID workspace device pools
-    LOAD_PUBLISHED_GROUP_FLASH_ATTN  = 1u << 12,  // whether a load said flash attention is off
-    LOAD_PUBLISHED_GROUP_ALL         = (1u << 13) - 1,
+    LOAD_PUBLISHED_GROUP_QWEN4_GDN   = 1u << 12,  // the planners' Qwen4 recurrent-layer scratch
+    LOAD_PUBLISHED_GROUP_FLASH_ATTN  = 1u << 13,  // whether a load said flash attention is off
+    LOAD_PUBLISHED_GROUP_ALL         = (1u << 14) - 1,
 };
 
 struct load_published_terms {
@@ -4117,7 +4262,9 @@ struct load_published_terms {
     zone_onednn_plan        onednn_zone_plan{};
     planner_published_terms planner{};
 
-    static load_published_terms snapshot(int device);
+    // `owner` as for planner_published_terms. The record of a failed load names none: what the load stored under its
+    // own key leaves with that key.
+    static load_published_terms snapshot(int device, lifecycle::SlotToken owner = lifecycle::SlotToken());
     // The groups whose terms differ between this and `other`.
     uint32_t                    differing(const load_published_terms & other) const;
     // Takes the terms of `groups` from `from`. Not named copy: a `.copy(` member call reads as a queue shortcut to the
@@ -4492,6 +4639,8 @@ struct optional_layout_release {
     std::vector<mem_handle>                  owners;  // each retired copy's direct_alloc_owner
     std::vector<size_t>                      sizes;   // same indexing as owners
     sycl::event                              readers_done;
+    // Allocations the KV zone takes before the KV layers (kv_optional_layouts::ahead), for result.kv_layers.
+    std::vector<size_t>                      ahead;
 };
 
 inline bool expert_retire_succeeded(expert_retire_status status) {
@@ -5464,7 +5613,7 @@ class unified_cache {
     optional_layout_release      yield_optional_layouts_begin(const std::vector<optional_layout_pick_group> & groups);
     optional_layout_yield_result yield_optional_layouts_finish(optional_layout_release &   release,
                                                                const std::vector<size_t> & layer_bytes);
-    size_t                       kv_layers_allocatable(const std::vector<size_t> & layer_bytes);
+    size_t kv_layers_allocatable(const std::vector<size_t> & layer_bytes, const std::vector<size_t> & ahead = {});
 
     // Fast O(1) lookup for inference-time weight resolution.
     // Returns nullptr if not staged.  No allocation, no state machine.
@@ -9157,6 +9306,9 @@ struct alloc_constraints {
     // request class (it was the caller's own fallback, reached only when the allocator refused outright). Set by
     // the buffer allocator alone; every other request class keeps the pre-existing spill path.
     bool         spill_to_kv_zone_before_raw = false;
+    // llama.cpp-9gah: the planned bytes this request draws from the planned hold (the next-n rows' share). The hold
+    // does not keep the request out of the room planned for it. 0 for every other request.
+    size_t       draws_planned_hold_bytes    = 0;
 };
 
 // Construction-site label. Each type a site builds and hands to an allocator

@@ -13,6 +13,7 @@
 #include "e2e-profile.hpp"
 #include "expert-prefetch.hpp"
 #include "expert-slot.hpp"
+#include "f16-dot4.hpp"
 #include "ggml-impl.h"
 #include "ggml-sycl-test.hpp"
 #include "ggml-sycl.h"
@@ -32,6 +33,7 @@
 #include "onednn-woq.hpp"
 #include "planned-load-terms.hpp"
 #include "queue-profiling.hpp"
+#include "qwen4-decode-gdn.hpp"
 #include "range-index.hpp"
 #include "scratch-test-mutant.hpp"
 #include "sycl-timeline.hpp"
@@ -1162,6 +1164,9 @@ static std::atomic<uint32_t> g_planned_dense_scratch_n_ubatch[GGML_SYCL_MAX_DEVI
 // The owners the figures above are merged from. With one, that owner's own plan is the device's, so a context's draw
 // reads the atomics and takes no lock (unified_cache_get_planned_context_dense_scratch).
 static std::atomic<uint32_t> g_planned_dense_scratch_owners[GGML_SYCL_MAX_DEVICES]{};
+// The scratch held for contexts that models live on the device have still to open, a model whose runtime-context
+// transaction is open left out (planned_unopened_scratch_publish_locked is its only writer).
+static std::atomic<size_t>   g_planned_unopened_scratch_bytes[GGML_SYCL_MAX_DEVICES]{};
 // llama.cpp-p6i0: the load's planned compute term (the scheduler's compute buffer, measured at the load's measure
 // shape and rounded to the RUNTIME TLSF's grain), folded into the same RUNTIME zone requirement.
 // llama.cpp-ihk6: this is the MERGE over the owners on the device (g_planned_load_terms below), published there; it is
@@ -1173,6 +1178,10 @@ static std::atomic<uint32_t> g_planned_compute_term_n_ubatch[GGML_SYCL_MAX_DEVIC
 // type, the recurrent state, which takes the RUNTIME zone before the compute buffer), at the same grain. The merge
 // over the owners on the device, like the compute term.
 static std::atomic<size_t>   g_planned_state_term_bytes[GGML_SYCL_MAX_DEVICES]{};
+// llama.cpp-9gah: the device next-n rows of an MTP head's target context, at the same grain, merged the same way.
+static std::atomic<size_t>   g_planned_nextn_dev_bytes[GGML_SYCL_MAX_DEVICES]{};
+// How many of those next-n buffers exist on the device now. While there is none the planned bytes are held.
+static std::atomic<uint32_t> g_planned_nextn_dev_live[GGML_SYCL_MAX_DEVICES]{};
 
 // llama.cpp-ihk6: the planned load terms by owner (canonical contract 12.4): each live model's contribution, and the
 // load in flight's, per device, keyed by model slot and slot generation. Since llama.cpp-45qo they include the dense
@@ -3161,21 +3170,66 @@ size_t unified_cache_get_planned_pp_pipeline_scratch_bytes(int device_id) {
 // round would make an unplanned device poison its own RUNTIME zone sizing.
 static std::atomic<size_t> g_planned_moe_control_bytes[GGML_SYCL_MAX_DEVICES]{};
 static std::atomic<bool>   g_planned_moe_control_invalid[GGML_SYCL_MAX_DEVICES]{};
-// llama.cpp-cre6: planned bytes of the host-expert MoE scatter scratch (RUNTIME zone).
+// llama.cpp-cre6: planned bytes of the host-expert MoE scatter scratch (RUNTIME zone), and llama.cpp-p1ia: of the fused
+// Qwen4 recurrent-layer scratch (RUNTIME zone), as a plan made outside a load stored them. A load's are its owner's.
 static std::atomic<size_t> g_planned_moe_host_scatter_bytes[GGML_SYCL_MAX_DEVICES]{};
+static std::atomic<size_t> g_planned_qwen4_gdn_bytes[GGML_SYCL_MAX_DEVICES]{};
 
-void unified_cache_set_planned_moe_host_scatter_scratch_bytes(int device_id, size_t bytes) {
-    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
-        return;
-    }
-    g_planned_moe_host_scatter_bytes[device_id].store(bytes, std::memory_order_release);
-}
+static bool unified_cache_set_planned_load_term(int                  device_id,
+                                                lifecycle::SlotToken owner,
+                                                planned_load_term    term,
+                                                size_t               bytes);
 
-size_t unified_cache_get_planned_moe_host_scatter_scratch_bytes(int device_id) {
+// One model's own value of `term`, or with no owner what `unowned` holds.
+static size_t planned_context_term_get(int                         device_id,
+                                       lifecycle::SlotToken        owner,
+                                       planned_load_term           term,
+                                       const std::atomic<size_t> * unowned) {
     if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
         return 0;
     }
-    return g_planned_moe_host_scatter_bytes[device_id].load(std::memory_order_acquire);
+    if (owner.generation == 0) {
+        return unowned[device_id].load(std::memory_order_acquire);
+    }
+    size_t                      bytes = 0;
+    std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
+    (void) g_planned_load_terms.owners.get(device_id, owner, term, &bytes);
+    return bytes;
+}
+
+// The setter's half. A model that plans none of `term` stores nothing, so it does not become an owner on a device it
+// plans nothing on.
+static void planned_context_term_set(int                   device_id,
+                                     lifecycle::SlotToken  owner,
+                                     planned_load_term     term,
+                                     std::atomic<size_t> * unowned,
+                                     size_t                bytes) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    if (owner.generation == 0) {
+        unowned[device_id].store(bytes, std::memory_order_release);
+    } else if (bytes != planned_context_term_get(device_id, owner, term, unowned)) {
+        (void) unified_cache_set_planned_load_term(device_id, owner, term, bytes);
+    }
+}
+
+void unified_cache_set_planned_moe_host_scatter_scratch_bytes(int device_id, size_t bytes, lifecycle::SlotToken owner) {
+    planned_context_term_set(device_id, owner, planned_load_term::HOST_SCATTER_BYTES, g_planned_moe_host_scatter_bytes,
+                             bytes);
+}
+
+size_t unified_cache_get_planned_moe_host_scatter_scratch_bytes(int device_id, lifecycle::SlotToken owner) {
+    return planned_context_term_get(device_id, owner, planned_load_term::HOST_SCATTER_BYTES,
+                                    g_planned_moe_host_scatter_bytes);
+}
+
+void unified_cache_set_planned_qwen4_gdn_scratch_bytes(int device_id, size_t bytes, lifecycle::SlotToken owner) {
+    planned_context_term_set(device_id, owner, planned_load_term::QWEN4_GDN_BYTES, g_planned_qwen4_gdn_bytes, bytes);
+}
+
+size_t unified_cache_get_planned_qwen4_gdn_scratch_bytes(int device_id, lifecycle::SlotToken owner) {
+    return planned_context_term_get(device_id, owner, planned_load_term::QWEN4_GDN_BYTES, g_planned_qwen4_gdn_bytes);
 }
 
 // The MoE MMID workspace's device pools a context holds in the RUNTIME zone; see the declaration.
@@ -3268,6 +3322,8 @@ static void planned_dense_scratch_publish_locked(int device_id) {
     const size_t f16_per_tok =
         owners.merged_accepted(device_id, planned_load_term::DEQUANT_F16_SRC1_BYTES_PER_TOKEN, f16_flag);
     const size_t f16_n_ubatch = owners.merged_accepted(device_id, planned_load_term::DENSE_SCRATCH_N_UBATCH, f16_flag);
+    const size_t f16_head =
+        owners.merged_accepted(device_id, planned_load_term::DEQUANT_F16_SRC1_HEAD_BYTES_PER_TOKEN, f16_flag);
     size_t       q8_bytes     = 0;
     size_t       src0_bytes   = 0;
     size_t       src1_bytes   = 0;
@@ -3275,7 +3331,7 @@ static void planned_dense_scratch_publish_locked(int device_id) {
                           zone_mmq_src1_scratch_bytes(q8_per_tok, static_cast<uint32_t>(q8_n_ubatch), &q8_bytes);
     const bool f16_valid = f16_n_ubatch <= UINT32_MAX &&
                            zone_dequant_f16_plan_bytes(f16_weights, f16_per_tok, static_cast<uint32_t>(f16_n_ubatch),
-                                                       &src0_bytes, &src1_bytes);
+                                                       &src0_bytes, &src1_bytes, f16_head);
     // The count first: a context's draw reads it after the figures, so a figure of two models names two.
     uint32_t n_owners = 0;
     owners.for_each_owner(device_id, [&](lifecycle::SlotToken) { ++n_owners; });
@@ -3291,15 +3347,21 @@ static void planned_dense_scratch_publish_locked(int device_id) {
     g_planned_dense_scratch_invalid[device_id][1].store(!f16_valid, std::memory_order_release);
 }
 
+static void planned_unopened_scratch_publish_locked(int device_id);
+
 // The merge over the owners on every device, published with release semantics for the readers. Every device, because
 // a store can sweep a stale contribution off devices other than the one it stores on, and a drop removes an owner from
 // every device. Called with g_planned_load_terms.mutex held.
 static void planned_load_terms_publish_locked() {
     for (int device_id = 0; device_id < GGML_SYCL_MAX_DEVICES; ++device_id) {
+        planned_unopened_scratch_publish_locked(device_id);
         g_planned_compute_term_bytes[device_id].store(
             g_planned_load_terms.owners.merged(device_id, planned_load_term::COMPUTE), std::memory_order_release);
         g_planned_state_term_bytes[device_id].store(
             g_planned_load_terms.owners.merged(device_id, planned_load_term::STATE), std::memory_order_release);
+        g_planned_nextn_dev_bytes[device_id].store(
+            g_planned_load_terms.owners.merged(device_id, planned_load_term::NEXTN_DEV_BYTES),
+            std::memory_order_release);
         planned_dense_scratch_publish_locked(device_id);
     }
 }
@@ -3352,8 +3414,36 @@ static bool unified_cache_set_planned_load_term(int                  device_id,
     });
 }
 
-bool unified_cache_set_planned_compute_term(int device_id, lifecycle::SlotToken owner, size_t bytes) {
-    return unified_cache_set_planned_load_term(device_id, owner, planned_load_term::COMPUTE, bytes);
+bool unified_cache_set_planned_compute_term(int                  device_id,
+                                            lifecycle::SlotToken owner,
+                                            size_t               bytes,
+                                            uint32_t             contexts,
+                                            size_t               nextn_bytes) {
+    size_t nextn = 0;
+    if (!zone_block_bytes(nextn_bytes, &nextn)) {
+        return false;
+    }
+    // An announced draft is the model the speculative code opens its context on, so the MTP head of the model it is
+    // announced beside gets none: that second context would be held for and never open. The draft has its own terms.
+    const lifecycle::SlotToken draft = unified_cache_draft_terms_owner();
+    return planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) {
+        size_t     unused = 0;
+        const bool announced =
+            g_planned_load_terms.owners.get(device_id, draft, planned_load_term::DENSE_SCRATCH_N_UBATCH, &unused);
+        const planned_load_term_value values[] = {
+            { planned_load_term::COMPUTE,                bytes                    },
+            { planned_load_term::DENSE_SCRATCH_CONTEXTS, announced ? 1 : contexts },
+            { planned_load_term::NEXTN_DEV_BYTES,        nextn                    },
+        };
+        return g_planned_load_terms.owners.set(device_id, owner, values, 3, replaced);
+    });
+}
+
+size_t unified_cache_get_planned_nextn_dev_bytes(int device_id) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return 0;
+    }
+    return g_planned_nextn_dev_bytes[device_id].load(std::memory_order_acquire);
 }
 
 size_t unified_cache_get_planned_compute_term_bytes(int device_id) {
@@ -3454,6 +3544,7 @@ static bool planned_dequant_f16_scratch_store_locked(int                        
                                                      lifecycle::SlotToken          owner,
                                                      size_t                        max_weight_bytes,
                                                      size_t                        src1_bytes_per_token,
+                                                     size_t                        src1_head_bytes_per_token,
                                                      uint32_t                      n_ubatch,
                                                      bool *                        planned,
                                                      planned_load_terms_replaced * replaced) {
@@ -3466,26 +3557,31 @@ static bool planned_dequant_f16_scratch_store_locked(int                        
                                       src1_bytes_per_token, planned_load_term::DEQUANT_F16_REJECTED);
     const size_t merged_n_ubatch = owners.merged_accepted_if_set(
         device_id, owner, planned_load_term::DENSE_SCRATCH_N_UBATCH, n_ubatch, planned_load_term::DEQUANT_F16_REJECTED);
+    const size_t merged_head =
+        owners.merged_accepted_if_set(device_id, owner, planned_load_term::DEQUANT_F16_SRC1_HEAD_BYTES_PER_TOKEN,
+                                      src1_head_bytes_per_token, planned_load_term::DEQUANT_F16_REJECTED);
     size_t src0_bytes = 0;
     size_t src1_bytes = 0;
     *planned          = merged_n_ubatch <= UINT32_MAX &&
                zone_dequant_f16_plan_bytes(merged_weights, merged_per_token, static_cast<uint32_t>(merged_n_ubatch),
-                                           &src0_bytes, &src1_bytes);
+                                           &src0_bytes, &src1_bytes, merged_head);
     if (!*planned) {
         const planned_load_term_value rejected[] = {
-            { planned_load_term::DEQUANT_F16_WEIGHT_BYTES,         0 },
-            { planned_load_term::DEQUANT_F16_SRC1_BYTES_PER_TOKEN, 0 },
-            { planned_load_term::DEQUANT_F16_REJECTED,             1 },
+            { planned_load_term::DEQUANT_F16_WEIGHT_BYTES,              0 },
+            { planned_load_term::DEQUANT_F16_SRC1_BYTES_PER_TOKEN,      0 },
+            { planned_load_term::DEQUANT_F16_REJECTED,                  1 },
+            { planned_load_term::DEQUANT_F16_SRC1_HEAD_BYTES_PER_TOKEN, 0 },
         };
-        return owners.set(device_id, owner, rejected, 3, replaced);
+        return owners.set(device_id, owner, rejected, 4, replaced);
     }
     const planned_load_term_value accepted[] = {
-        { planned_load_term::DEQUANT_F16_WEIGHT_BYTES,         max_weight_bytes     },
-        { planned_load_term::DEQUANT_F16_SRC1_BYTES_PER_TOKEN, src1_bytes_per_token },
-        { planned_load_term::DENSE_SCRATCH_N_UBATCH,           n_ubatch             },
-        { planned_load_term::DEQUANT_F16_REJECTED,             0                    },
+        { planned_load_term::DEQUANT_F16_WEIGHT_BYTES,              max_weight_bytes          },
+        { planned_load_term::DEQUANT_F16_SRC1_BYTES_PER_TOKEN,      src1_bytes_per_token      },
+        { planned_load_term::DENSE_SCRATCH_N_UBATCH,                n_ubatch                  },
+        { planned_load_term::DEQUANT_F16_REJECTED,                  0                         },
+        { planned_load_term::DEQUANT_F16_SRC1_HEAD_BYTES_PER_TOKEN, src1_head_bytes_per_token },
     };
-    return owners.set(device_id, owner, accepted, 4, replaced);
+    return owners.set(device_id, owner, accepted, 5, replaced);
 }
 
 static_assert(planned_load_term_dequant_f16_pair_count == zone_dequant_f16_pairs::slots,
@@ -3499,7 +3595,9 @@ static bool planned_dequant_f16_inputs_locked(int                       device_i
     const planned_load_terms & owners = g_planned_load_terms.owners;
     if (!owners.get(device_id, owner, planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES, &inputs->weight_bytes) ||
         !owners.get(device_id, owner, planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN,
-                    &inputs->src1_bytes_per_token)) {
+                    &inputs->src1_bytes_per_token) ||
+        !owners.get(device_id, owner, planned_load_term::DEQUANT_F16_ALWAYS_SRC1_HEAD_BYTES_PER_TOKEN,
+                    &inputs->src1_head_bytes_per_token)) {
         return false;
     }
     if (!owners.get(device_id, owner, planned_load_term::DEQUANT_F16_CHUNKED_WEIGHT_BYTES,
@@ -3568,17 +3666,18 @@ bool unified_cache_set_planned_dequant_f16_scratch(int                          
     // load's pair moves to the zone it rebuilds, so a zone too small for the pair does not inflate the plan the RUNTIME
     // zone is sized for; one that can keep the zone moves to the kept plan over it (zone_onednn_pp_admission_next says
     // what a rebuild after that stores instead).
-    constexpr int           n_terms        = 5 + 2 * planned_load_term_dequant_f16_pair_count;
+    constexpr int           n_terms        = 6 + 2 * planned_load_term_dequant_f16_pair_count;
     planned_load_term_value terms[n_terms] = {
-        { planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES,          inputs.weight_bytes                 },
-        { planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN,  inputs.src1_bytes_per_token         },
-        { planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH,              n_ubatch                            },
-        { planned_load_term::DEQUANT_F16_CHUNKED_WEIGHT_BYTES,         inputs.chunked.weight_bytes         },
-        { planned_load_term::DEQUANT_F16_CHUNKED_SRC1_BYTES_PER_TOKEN, inputs.chunked.src1_bytes_per_token },
+        { planned_load_term::DEQUANT_F16_ALWAYS_WEIGHT_BYTES,              inputs.weight_bytes              },
+        { planned_load_term::DEQUANT_F16_ALWAYS_SRC1_BYTES_PER_TOKEN,      inputs.src1_bytes_per_token      },
+        { planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH,                  n_ubatch                         },
+        { planned_load_term::DEQUANT_F16_ALWAYS_SRC1_HEAD_BYTES_PER_TOKEN, inputs.src1_head_bytes_per_token },
+        { planned_load_term::DEQUANT_F16_CHUNKED_WEIGHT_BYTES,             inputs.chunked.weight_bytes      },
+        { planned_load_term::DEQUANT_F16_CHUNKED_SRC1_BYTES_PER_TOKEN,     inputs.chunked.src1_bytes_per_token },
     };
     for (int i = 0; i < planned_load_term_dequant_f16_pair_count; ++i) {
-        terms[5 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], inputs.pairs.pair[i].weight_bytes };
-        terms[6 + 2 * i] = { planned_load_term_dequant_f16_pair_src1[i], inputs.pairs.pair[i].src1_bytes_per_token };
+        terms[6 + 2 * i] = { planned_load_term_dequant_f16_pair_weight[i], inputs.pairs.pair[i].weight_bytes };
+        terms[7 + 2 * i] = { planned_load_term_dequant_f16_pair_src1[i], inputs.pairs.pair[i].src1_bytes_per_token };
     }
     bool       planned = false;
     const bool stored  = planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) {
@@ -3586,8 +3685,8 @@ bool unified_cache_set_planned_dequant_f16_scratch(int                          
         size_t per_token = 0;
         return g_planned_load_terms.owners.set(device_id, owner, terms, n_terms, replaced) &&
                planned_dequant_f16_figures_locked(device_id, owner, n_ubatch, &weights, &per_token) &&
-               planned_dequant_f16_scratch_store_locked(device_id, owner, weights, per_token, n_ubatch, &planned,
-                                                         nullptr);
+               planned_dequant_f16_scratch_store_locked(device_id, owner, weights, per_token,
+                                                        inputs.src1_head_bytes_per_token, n_ubatch, &planned, nullptr);
     });
     return stored && planned;
 }
@@ -3659,12 +3758,15 @@ static bool planned_dense_scratch_replan_locked(int device_id, lifecycle::SlotTo
     if (!planned_dequant_f16_figures_locked(device_id, owner, next_n_ubatch, &f16_weights, &f16_per_token)) {
         return false;
     }
+    size_t f16_head = 0;
+    (void) g_planned_load_terms.owners.get(device_id, owner,
+                                           planned_load_term::DEQUANT_F16_ALWAYS_SRC1_HEAD_BYTES_PER_TOKEN, &f16_head);
     bool       q8  = false;
     bool       f16 = false;
     const bool q8_stored =
         planned_mmq_src1_scratch_store_locked(device_id, owner, q8_per_token, next_n_ubatch, &q8, nullptr);
     const bool f16_stored =
-        q8_stored && planned_dequant_f16_scratch_store_locked(device_id, owner, f16_weights, f16_per_token,
+        q8_stored && planned_dequant_f16_scratch_store_locked(device_id, owner, f16_weights, f16_per_token, f16_head,
                                                               next_n_ubatch, &f16, nullptr);
     *stored = q8_stored;
     return f16_stored && q8 && f16;
@@ -3697,8 +3799,10 @@ static size_t planned_dequant_f16_owner_bytes_locked(int device_id, lifecycle::S
     (void) owners.get(device_id, owner, planned_load_term::DEQUANT_F16_WEIGHT_BYTES, &weights);
     (void) owners.get(device_id, owner, planned_load_term::DEQUANT_F16_SRC1_BYTES_PER_TOKEN, &per_token);
     (void) owners.get(device_id, owner, planned_load_term::DENSE_SCRATCH_N_UBATCH, &n_ubatch);
+    size_t head = 0;
+    (void) owners.get(device_id, owner, planned_load_term::DEQUANT_F16_SRC1_HEAD_BYTES_PER_TOKEN, &head);
     if (n_ubatch > UINT32_MAX ||
-        !zone_dequant_f16_plan_bytes(weights, per_token, static_cast<uint32_t>(n_ubatch), &src0, &src1)) {
+        !zone_dequant_f16_plan_bytes(weights, per_token, static_cast<uint32_t>(n_ubatch), &src0, &src1, head)) {
         return SIZE_MAX;
     }
     return src0 > SIZE_MAX - src1 ? SIZE_MAX : src0 + src1;
@@ -3726,7 +3830,8 @@ static planned_dense_scratch_plan planned_dense_scratch_owner_plan_locked(int de
     }
     if (!zone_dequant_f16_plan_bytes(value(planned_load_term::DEQUANT_F16_WEIGHT_BYTES),
                                      value(planned_load_term::DEQUANT_F16_SRC1_BYTES_PER_TOKEN), plan.f16_n_ubatch,
-                                     &plan.f16_src0_bytes, &plan.f16_src1_bytes)) {
+                                     &plan.f16_src0_bytes, &plan.f16_src1_bytes,
+                                     value(planned_load_term::DEQUANT_F16_SRC1_HEAD_BYTES_PER_TOKEN))) {
         plan.f16_src0_bytes = 0;
         plan.f16_src1_bytes = 0;
     }
@@ -3757,28 +3862,177 @@ planned_dense_scratch_plan unified_cache_get_planned_context_dense_scratch(int d
     return plan;
 }
 
-// The sum of the own plans of every owner on the device but `skipped` (nullptr: of all of them), SIZE_MAX for a sum
-// that does not fit. Called with g_planned_load_terms.mutex held.
-static size_t planned_dense_scratch_models_bytes_locked(int device_id, const lifecycle::SlotToken * skipped) {
-    size_t total = 0;
-    g_planned_load_terms.owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {
-        if (skipped != nullptr && owner.slot == skipped->slot && owner.generation == skipped->generation) {
-            return;
-        }
-        const planned_dense_scratch_plan plan = planned_dense_scratch_owner_plan_locked(device_id, owner);
-        for (const size_t bytes : { plan.q8_bytes, plan.f16_src0_bytes, plan.f16_src1_bytes }) {
-            total = bytes > SIZE_MAX - total ? SIZE_MAX : total + bytes;
-        }
-    });
-    return total;
+// Whether `other` (nullptr: none) names `owner`.
+static bool planned_owner_is(lifecycle::SlotToken owner, const lifecycle::SlotToken * other) {
+    return other != nullptr && owner.slot == other->slot && owner.generation == other->generation;
 }
 
-size_t unified_cache_get_planned_dense_scratch_models_bytes(int device_id) {
+// The scratch each context of `owner`'s model draws on `device_id`, and the contexts its load counted: the owner's own
+// dense plan and the two terms its placement stored. Called with g_planned_load_terms.mutex held.
+static zone_model_scratch planned_model_scratch_locked(int device_id, lifecycle::SlotToken owner) {
+    const auto value = [&](planned_load_term term) {
+        size_t out = 0;
+        (void) g_planned_load_terms.owners.get(device_id, owner, term, &out);
+        return out;
+    };
+    const planned_dense_scratch_plan dense = planned_dense_scratch_owner_plan_locked(device_id, owner);
+    zone_model_scratch               model;
+    model.set      = { dense.q8_bytes, dense.f16_src0_bytes, dense.f16_src1_bytes,
+                       value(planned_load_term::HOST_SCATTER_BYTES), value(planned_load_term::QWEN4_GDN_BYTES) };
+    model.contexts = std::max<uint32_t>(1, static_cast<uint32_t>(value(planned_load_term::DENSE_SCRATCH_CONTEXTS)));
+    return model;
+}
+
+// Every model's scratch on a device.
+struct planned_scratch_models {
+    zone_model_scratch model[planned_load_terms::slot_count];
+    size_t             count = 0;
+};
+
+// The scratch of every owner on `device_id` but `skipped`. Called with g_planned_load_terms.mutex held.
+static planned_scratch_models planned_scratch_models_locked(int                          device_id,
+                                                            const lifecycle::SlotToken * skipped = nullptr) {
+    planned_scratch_models models;
+    g_planned_load_terms.owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {
+        if (!planned_owner_is(owner, skipped)) {
+            models.model[models.count++] = planned_model_scratch_locked(device_id, owner);
+        }
+    });
+    return models;
+}
+
+// What the models live on `device_id`, all but the ones `skipped(owner)` names, plan for the contexts their loads
+// counted beyond the ones they have open: an MTP head's draft context, which is created after its target's compute
+// buffer is placed. A model with no context open adds nothing, as its load's zones are still being made. Called with
+// g_planned_load_terms.mutex held.
+template <typename F> static size_t planned_unopened_scratch_locked(int device_id, F && skipped) {
+    planned_scratch_models unopened;
+    g_planned_load_terms.owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {
+        const uint32_t live = g_planned_load_terms.owners.contexts_live(device_id, owner);
+        if (live == 0 || skipped(owner)) {
+            return;
+        }
+        zone_model_scratch model = planned_model_scratch_locked(device_id, owner);
+        if (model.contexts > live) {
+            model.contexts -= live;
+            unopened.model[unopened.count++] = model;
+        }
+    });
+    const zone_scratch_totals total = zone_model_scratch_totals(unopened.model, unopened.count);
+    return zone_saturating_add(total.dense, zone_saturating_add(total.host_scatter, total.qwen4_gdn));
+}
+
+// The set the announced draft's context will draw on `device_id` (llama.cpp-5ozz), from the terms its announcement
+// stored: 0 with none. No context is open for it and none is recorded, so neither the unopened scratch nor a context's
+// part has it. Takes g_planned_load_terms.mutex, past the announcement's own.
+static size_t planned_announced_draft_scratch(int device_id) {
+    const lifecycle::SlotToken  draft = unified_cache_draft_terms_owner();
+    std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
+    const zone_model_scratch    model = planned_model_scratch_locked(device_id, draft);
+    const zone_scratch_totals   total = zone_model_scratch_totals(&model, 1);
+    return zone_saturating_add(total.dense, zone_saturating_add(total.host_scatter, total.qwen4_gdn));
+}
+
+// The unopened scratch a request on `device_id` has to leave free. A request does not say which model it is for, so a
+// model with a transaction open is left out here, for every request, and the other models' stay in. Part of every
+// publish, because a transaction re-plans its model while its pause is open. Called with g_planned_load_terms.mutex
+// held.
+static void planned_unopened_scratch_publish_locked(int device_id) {
+    const size_t bytes = planned_unopened_scratch_locked(device_id, [&](lifecycle::SlotToken owner) {
+        return g_planned_load_terms.owners.unopened_paused(device_id, owner);
+    });
+    g_planned_unopened_scratch_bytes[device_id].store(bytes, std::memory_order_release);
+}
+
+// unified_cache_get_planned_scratch_totals with g_planned_load_terms.mutex held.
+static planned_scratch_totals planned_scratch_totals_locked(int device_id) {
+    const planned_scratch_models models = planned_scratch_models_locked(device_id);
+    const zone_dense_halves      halves =
+        zone_requirement_dense_halves(models.model, models.count,
+                                      { unified_cache_get_planned_mmq_src1_scratch_bytes(device_id),
+                                        unified_cache_get_planned_dequant_f16_scratch_bytes(device_id) });
+    const zone_scratch_totals sums = zone_model_scratch_totals(models.model, models.count);
+    planned_scratch_totals    totals;
+    totals.mmq_src1     = halves.mmq_src1;
+    totals.dequant_f16  = halves.dequant_f16;
+    totals.dense_models = sums.dense;
+    totals.host_scatter =
+        zone_saturating_add(sums.host_scatter, unified_cache_get_planned_moe_host_scatter_scratch_bytes(device_id));
+    totals.qwen4_gdn =
+        zone_saturating_add(sums.qwen4_gdn, unified_cache_get_planned_qwen4_gdn_scratch_bytes(device_id));
+    for (size_t i = 0; i < models.count; ++i) {
+        totals.contexts += models.model[i].contexts;
+    }
+    return totals;
+}
+
+planned_scratch_totals unified_cache_get_planned_scratch_totals(int device_id) {
     if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
-        return 0;
+        return {};
     }
     std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
-    return planned_dense_scratch_models_bytes_locked(device_id, nullptr);
+    return planned_scratch_totals_locked(device_id);
+}
+
+zone_model_scratch unified_cache_get_planned_model_scratch(int device_id, lifecycle::SlotToken model) {
+    zone_model_scratch scratch;
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return scratch;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
+        scratch = planned_model_scratch_locked(device_id, model);
+    }
+    if (scratch.set.host_scatter == 0) {
+        scratch.set.host_scatter = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device_id);
+    }
+    if (scratch.set.qwen4_gdn == 0) {
+        scratch.set.qwen4_gdn = unified_cache_get_planned_qwen4_gdn_scratch_bytes(device_id);
+    }
+    return scratch;
+}
+
+lifecycle::SlotToken unified_cache_get_planned_context_model(int device_id, uint64_t context) {
+    lifecycle::SlotToken        model{};
+    std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
+    (void) g_planned_load_terms.owners.context_owner(device_id, context, &model);
+    return model;
+}
+
+zone_scratch_set unified_cache_get_planned_context_scratch(int device_id, uint64_t context) {
+    return unified_cache_get_planned_model_scratch(device_id,
+                                                   unified_cache_get_planned_context_model(device_id, context))
+        .set;
+}
+
+zone_scratch_totals unified_cache_planned_scratch_drawn(int                          device_id,
+                                                        lifecycle::SlotToken         model,
+                                                        const planned_scratch_held * held,
+                                                        size_t                       count) {
+    zone_scratch_totals drawn;
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES || held == nullptr) {
+        return drawn;
+    }
+    std::vector<zone_scratch_set> of_owner;
+    of_owner.reserve(count);
+    std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
+    const planned_load_terms &  owners = g_planned_load_terms.owners;
+    owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {
+        of_owner.clear();
+        for (size_t i = 0; i < count; ++i) {
+            lifecycle::SlotToken holder{};
+            if (owners.context_owner(device_id, held[i].context, &holder) && planned_owner_is(owner, &holder)) {
+                of_owner.push_back(held[i].set);
+            }
+        }
+        const zone_model_scratch  plan   = planned_model_scratch_locked(device_id, owner);
+        const uint32_t            shares = plan.contexts - (planned_owner_is(owner, &model) ? 1 : 0);
+        const zone_scratch_totals total  = zone_model_scratch_drawn(plan.set, of_owner.data(), of_owner.size(), shares);
+        drawn.dense                      = zone_saturating_add(drawn.dense, total.dense);
+        drawn.host_scatter               = zone_saturating_add(drawn.host_scatter, total.host_scatter);
+        drawn.qwen4_gdn                  = zone_saturating_add(drawn.qwen4_gdn, total.qwen4_gdn);
+    });
+    return drawn;
 }
 
 // A zone sizing on `device_id` is about to store a plan for the ONEDNN zone that the oneDNN PP scratch admits by `next`
@@ -3918,11 +4172,9 @@ bool unified_cache_replan_planned_dense_scratch(int                  device_id,
     }
     bool       stored  = false;
     const bool planned = planned_dense_scratch_replan_locked(device_id, owner, &stored);
-    // A store that changed the table is published even when the other one was refused, so the table and the
-    // atomics the readers load never disagree.
-    if (stored) {
-        planned_load_terms_publish_locked();
-    }
+    // Published even when a store was refused, so the table and the atomics the readers load never disagree: the
+    // context is recorded either way, and what the model still has to open went down with it.
+    planned_load_terms_publish_locked();
     if (owner_n_ubatch != nullptr) {
         *owner_n_ubatch = static_cast<uint32_t>(g_planned_load_terms.owners.planned_n_ubatch(device_id, owner));
     }
@@ -3941,9 +4193,7 @@ bool unified_cache_release_planned_dense_scratch_context(int device_id, uint64_t
     if (!planned_dense_scratch_owner_rejected_locked(device_id, owner, nullptr, nullptr)) {
         (void) planned_dense_scratch_replan_locked(device_id, owner, &stored);
     }
-    if (stored) {
-        planned_load_terms_publish_locked();
-    }
+    planned_load_terms_publish_locked();  // stored or not: the model has one context fewer open
     return true;
 }
 
@@ -3967,28 +4217,26 @@ bool unified_cache_planned_dense_scratch_owner_rejected(int                  dev
     return planned_dense_scratch_owner_rejected_locked(device_id, owner, q8_rejected, f16_rejected);
 }
 
-// The dense plan's inputs on one device as the plan-at-n_ubatch readers need them: the Q8_1 row merged over the owners
-// whose figure for it was accepted, and the f16 inputs of each owner whose f16 figure was accepted, kept apart until
-// each is planned at the reader's n_ubatch (zone_dequant_f16_planned_at_merged), as the publish merges the owners'
-// figures; with the admission the table holds for the device and whether either half's merge could be sized at all.
+// The dense plan's inputs on one device as the plan-at-n_ubatch readers need them: each owner's own inputs, a rejected
+// half's left at 0, and the contexts that draw its set, kept apart until each is planned at the reader's n_ubatch
+// (zone_dense_scratch_bytes_at); with the admission the table holds for the device and whether either half's merge
+// could be sized at all.
 struct planned_dense_scratch_snapshot {
-    bool                     invalid      = false;
-    size_t                   q8_per_token = 0;
-    zone_dequant_f16_inputs  f16[planned_load_terms::slot_count];
-    size_t                   n_f16 = 0;
+    bool                     invalid = false;
+    zone_dense_model_inputs  models[planned_load_terms::slot_count];
+    size_t                   count = 0;
     zone_onednn_pp_admission admission;
-    size_t                   others_bytes = 0;  // narrowed to one owner: the sets the other owners hold beside it
+    size_t                   others_bytes = 0;  // narrowed to one owner: the sets the other owners' contexts hold
+    planned_scratch_totals   totals;            // every model's, whether or not narrowed
 };
 
 // One read of the snapshot under g_planned_load_terms.mutex, so the inputs and the admission are of one table state.
 // The admission is the one the device has now: a zone sizing's move re-plans the owners themselves, and these readers
 // ask what a context at their n_ubatch would add to the device as it stands. `device_id` is in range.
 // With `model`, the inputs are that owner's alone and `others_bytes` is the other owners' plans at their own
-// n_ubatch, read under the same lock. An owner the table does not hold leaves the merge as it is.
+// n_ubatch, each times its contexts, read under the same lock. An owner the table does not hold leaves every model in.
 static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of(int                          device_id,
                                                                         const lifecycle::SlotToken * model = nullptr) {
-    const planned_load_term        q8_flag  = planned_load_term::MMQ_SRC1_REJECTED;
-    const planned_load_term        f16_flag = planned_load_term::DEQUANT_F16_REJECTED;
     planned_dense_scratch_snapshot snapshot;
     std::lock_guard<std::mutex>    lock(g_planned_load_terms.mutex);
     const planned_load_terms &     owners = g_planned_load_terms.owners;
@@ -3998,50 +4246,50 @@ static planned_dense_scratch_snapshot planned_dense_scratch_snapshot_of(int     
     const bool narrowed =
         model != nullptr && owners.get(device_id, *model, planned_load_term::DENSE_SCRATCH_N_UBATCH, &held);
     if (narrowed) {
-        // a rejected half's input is stored as 0, so it needs no flag here
-        (void) owners.get(device_id, *model, planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN, &snapshot.q8_per_token);
-        snapshot.others_bytes = planned_dense_scratch_models_bytes_locked(device_id, model);
-    } else {
-        snapshot.q8_per_token = owners.merged_accepted(device_id, planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN, q8_flag);
+        const planned_scratch_models others = planned_scratch_models_locked(device_id, model);
+        snapshot.others_bytes               = zone_model_scratch_totals(others.model, others.count).dense;
     }
     // Each accepted owner's f16 inputs apart. A slot's maximum over the owners would pair one model's weight with
     // another model's row, and so would adding one model's pairs to another's on a device with more row widths than
     // one model's slots. There is at most one owner per slot of the table: the model slots and the announced draft's.
     owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {
-        size_t                  rejected = 0;
-        zone_dequant_f16_inputs inputs;
-        if (narrowed && (owner.slot != model->slot || owner.generation != model->generation)) {
+        if ((narrowed && !planned_owner_is(owner, model)) || snapshot.count >= planned_load_terms::slot_count) {
             return;
         }
-        if (snapshot.n_f16 < planned_load_terms::slot_count && owners.get(device_id, owner, f16_flag, &rejected) &&
-            rejected == 0 && planned_dequant_f16_inputs_locked(device_id, owner, &inputs)) {
-            snapshot.f16[snapshot.n_f16++] = inputs;
+        zone_dense_model_inputs & inputs = snapshot.models[snapshot.count++];
+        bool                      f16    = false;
+        // a rejected Q8_1 row is stored as 0, so it needs no flag here
+        (void) owners.get(device_id, owner, planned_load_term::MMQ_SRC1_BYTES_PER_TOKEN,
+                          &inputs.mmq_src1_bytes_per_token);
+        (void) planned_dense_scratch_owner_rejected_locked(device_id, owner, nullptr, &f16);
+        if (!f16) {
+            (void) planned_dequant_f16_inputs_locked(device_id, owner, &inputs.f16);
         }
+        inputs.contexts = planned_model_scratch_locked(device_id, owner).contexts;
     });
     snapshot.admission = g_planned_load_terms.admission[device_id];
+    snapshot.totals    = planned_scratch_totals_locked(device_id);
     return snapshot;
 }
 
-// The dense scratch plan of `snapshot` at `n_ubatch`, its f16 half derived at that n_ubatch against the snapshot's
-// admission. False when a half's merged inputs could not be sized: no zone can hold a plan nobody could compute.
+// The dense scratch plan of `snapshot` at `n_ubatch` for every context of its models, the f16 half derived at that
+// n_ubatch against the snapshot's admission. False when a half's merged inputs could not be sized, or the contexts'
+// sets overflow: no zone can hold a plan nobody could compute.
 static bool planned_dense_scratch_bytes_at_for(const planned_dense_scratch_snapshot & snapshot,
                                                uint32_t                               n_ubatch,
                                                size_t *                               out) {
-    if (snapshot.invalid) {
-        return false;
-    }
-    size_t f16_weights = 0;
-    size_t f16_per_tok = 0;
-    zone_dequant_f16_planned_at_merged(snapshot.f16, snapshot.n_f16, snapshot.admission, n_ubatch, &f16_weights,
-                                       &f16_per_tok);
-    return zone_dense_scratch_total_bytes(snapshot.q8_per_token, f16_weights, f16_per_tok, n_ubatch, out);
+    return !snapshot.invalid &&
+           zone_dense_scratch_bytes_at(snapshot.models, snapshot.count, snapshot.admission, n_ubatch, out);
 }
 
-bool unified_cache_planned_dense_scratch_bytes_at(int device_id, uint32_t n_ubatch, size_t * out) {
+bool unified_cache_planned_dense_scratch_bytes_at(int                  device_id,
+                                                  uint32_t             n_ubatch,
+                                                  size_t *             out,
+                                                  lifecycle::SlotToken model) {
     if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES || !out) {
         return false;
     }
-    return planned_dense_scratch_bytes_at_for(planned_dense_scratch_snapshot_of(device_id), n_ubatch, out);
+    return planned_dense_scratch_bytes_at_for(planned_dense_scratch_snapshot_of(device_id, &model), n_ubatch, out);
 }
 
 bool unified_cache_dense_scratch_runtime_fit(int                  device_id,
@@ -4076,8 +4324,8 @@ bool unified_cache_dense_scratch_runtime_fit(int                  device_id,
         }
         return false;
     }
-    // the other models' sets sit beside this context's own, each context holding its own buffers
-    need = snapshot.others_bytes > SIZE_MAX - need ? SIZE_MAX : need + snapshot.others_bytes;
+    // the other models' sets sit beside this model's own, each context holding its own buffers
+    need = zone_saturating_add(need, snapshot.others_bytes);
     if (needed) {
         *needed = need;
     }
@@ -4096,9 +4344,9 @@ bool unified_cache_dense_scratch_runtime_fit(int                  device_id,
                                               unified_cache_get_planned_moe_control_requirement(device_id), &other)) {
         other = 0;  // unanswerable: the zone sizing keeps its default and so does this check
     }
-    // The host-expert MoE scatter scratch (llama.cpp-cre6) does not follow n_ubatch either.
-    const size_t moe_host_scatter = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device_id);
-    other                         = moe_host_scatter > SIZE_MAX - other ? SIZE_MAX : other + moe_host_scatter;
+    // The host-expert MoE scatter scratch (llama.cpp-cre6) and the fused Qwen4 recurrent-layer scratch
+    // (llama.cpp-p1ia) do not follow n_ubatch either. Each context of a model holds one of each.
+    other = zone_saturating_add(other, zone_saturating_add(snapshot.totals.host_scatter, snapshot.totals.qwen4_gdn));
     // Nor does the MoE MMID workspace's device pool the plan sized, which a context holds for its lifetime: the zone
     // was raised by it, so a rung is not admitted into the room the pool holds.
     const size_t moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);
@@ -4108,10 +4356,10 @@ bool unified_cache_dense_scratch_runtime_fit(int                  device_id,
     }
     const bool fits = other <= zone_bytes && need <= zone_bytes - other;
     if (largest_ubatch) {
-        const size_t beside = snapshot.others_bytes > SIZE_MAX - other ? SIZE_MAX : other + snapshot.others_bytes;
-        *largest_ubatch     = fits ? n_ubatch :
-                                     zone_dense_scratch_largest_ubatch(snapshot.q8_per_token, snapshot.f16, snapshot.n_f16,
-                                                                       snapshot.admission, beside, zone_bytes, n_ubatch);
+        *largest_ubatch = fits ? n_ubatch :
+                                 zone_dense_scratch_largest_ubatch(snapshot.models, snapshot.count, snapshot.admission,
+                                                                   zone_saturating_add(other, snapshot.others_bytes),
+                                                                   zone_bytes, n_ubatch);
     }
     return fits;
 }
@@ -4167,18 +4415,6 @@ size_t unified_cache_get_planned_scratch_hold_part(int device_id, uint64_t owner
     return it == state.parts.end() ? 0 : it->second;
 }
 
-// The announced draft's dense scratch set on `device_id`, 0 with no announcement.
-static size_t announced_draft_scratch_bytes(int device_id) {
-    const lifecycle::SlotToken       draft = unified_cache_draft_terms_owner();
-    std::lock_guard<std::mutex>      lock(g_planned_load_terms.mutex);
-    const planned_dense_scratch_plan plan  = planned_dense_scratch_owner_plan_locked(device_id, draft);
-    size_t                           bytes = 0;
-    for (const size_t part : { plan.q8_bytes, plan.f16_src0_bytes, plan.f16_src1_bytes }) {
-        bytes = part > SIZE_MAX - bytes ? SIZE_MAX : bytes + part;
-    }
-    return bytes;
-}
-
 // llama.cpp-5ozz: the announced draft has no context while the target's compute buffers are placed, and a buffer placed
 // then may never move, so its set is held for it. The recorded owner, its records and its latches stay the publishing
 // context's. With no announcement the plan is zero and the part goes.
@@ -4190,7 +4426,7 @@ void unified_cache_hold_announced_draft_scratch(int device_id, void (*between_re
     }
     planned_scratch_hold_state & state = g_planned_scratch_hold_state[device_id];
     // No lock is held while another is taken, so another thread can withdraw, announce or publish between the steps.
-    for (size_t bytes = announced_draft_scratch_bytes(device_id);;) {
+    for (size_t bytes = planned_announced_draft_scratch(device_id);;) {
         if (between_read_and_store != nullptr) {
             std::exchange(between_read_and_store, nullptr)();
         }
@@ -4205,7 +4441,7 @@ void unified_cache_hold_announced_draft_scratch(int device_id, void (*between_re
         }
         // Read again: a figure that moved since it was read is stored anew. A withdrawal retires the owner before it
         // drops the part, so one that this read does not see drops what was just stored.
-        const size_t now = announced_draft_scratch_bytes(device_id);
+        const size_t now = planned_announced_draft_scratch(device_id);
         if (now == bytes) {
             return;
         }
@@ -4220,6 +4456,66 @@ size_t unified_cache_get_planned_scratch_hold(int device_id) {
     planned_scratch_hold_state & state = g_planned_scratch_hold_state[device_id];
     std::lock_guard<std::mutex>  lock(state.mutex);
     return state.hold;
+}
+
+size_t unified_cache_get_planned_nextn_dev_held_bytes(int device_id) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES ||
+        g_planned_nextn_dev_live[device_id].load(std::memory_order_acquire) != 0) {
+        return 0;
+    }
+    return unified_cache_get_planned_nextn_dev_bytes(device_id);
+}
+
+size_t unified_cache_get_planned_unopened_held_bytes(int device_id) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return 0;
+    }
+    return g_planned_unopened_scratch_bytes[device_id].load(std::memory_order_acquire);
+}
+
+void unified_cache_pause_planned_unopened_hold(int device_id, lifecycle::SlotToken model, bool pause) {
+    std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
+    if (g_planned_load_terms.owners.pause_unopened(device_id, model, pause)) {
+        planned_unopened_scratch_publish_locked(device_id);
+    }
+}
+
+size_t unified_cache_get_planned_scratch_hold_of_others(int device_id, lifecycle::SlotToken model) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return 0;
+    }
+    std::map<uint64_t, size_t> parts;
+    {
+        planned_scratch_hold_state & state = g_planned_scratch_hold_state[device_id];
+        std::lock_guard<std::mutex>  lock(state.mutex);
+        parts = state.parts;
+    }
+    // From the terms, not from the part: a rung is asked for before the first publish sets the part, and has to be
+    // told the same figure as after it. No context is recorded for the part, so the loop below passes it over.
+    const size_t                announced = planned_announced_draft_scratch(device_id);
+    std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
+    size_t                      total = zone_saturating_add(
+        announced, planned_unopened_scratch_locked(
+                       device_id, [&](lifecycle::SlotToken owner) { return planned_owner_is(owner, &model); }));
+    for (const auto & part : parts) {
+        lifecycle::SlotToken holder{};
+        if (g_planned_load_terms.owners.context_owner(device_id, part.first, &holder) &&
+            !planned_owner_is(holder, &model)) {
+            total = zone_saturating_add(total, part.second);
+        }
+    }
+    return total;
+}
+
+void unified_cache_note_planned_nextn_dev(int device_id, bool allocated) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    if (allocated) {
+        g_planned_nextn_dev_live[device_id].fetch_add(1, std::memory_order_acq_rel);
+    } else {
+        g_planned_nextn_dev_live[device_id].fetch_sub(1, std::memory_order_acq_rel);
+    }
 }
 
 void unified_cache_get_planned_scratch_hold_state(int device_id, size_t * bytes, uint64_t * owner) {
@@ -4303,6 +4599,10 @@ size_t unified_cache_note_runtime_request(int device_id, size_t bytes, bool reco
         }
         hold = state.hold;
     }
+    // The next-n rows are planned by a load and allocated after its contexts, so their share is held here whatever the
+    // last context published (llama.cpp-9gah). So is the scratch of the contexts still to be opened.
+    hold = zone_saturating_add(hold, zone_saturating_add(unified_cache_get_planned_nextn_dev_held_bytes(device_id),
+                                                         unified_cache_get_planned_unopened_held_bytes(device_id)));
     if (warn_refused) {
         GGML_LOG_WARN(
             "[SCRATCH] device %d: more than %zu distinct n_ubatch rungs recorded compute-buffer requests; "
@@ -4554,36 +4854,39 @@ bool unified_cache_get_planned_runtime_zone_requirement(int device_id, size_t * 
                                               unified_cache_get_planned_moe_control_requirement(device_id), &base)) {
         return false;
     }
-    // The host-expert MoE scatter scratch lives in this zone (llama.cpp-cre6).
-    const size_t moe_host_scatter = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device_id);
-    // The dense MMQ/MMVQ Q8_1 src1 buffer lives in this zone (llama.cpp-479i).
-    const size_t mmq_src1 = unified_cache_get_planned_mmq_src1_scratch_bytes(device_id);
-    // The dense f16 dequant buffer lives in this zone too (llama.cpp-479i).
-    const size_t dequant_f16 = unified_cache_get_planned_dequant_f16_scratch_bytes(device_id);
+    // Every context of a model draws a scratch of its own from this zone: the host-expert MoE scatter scratch
+    // (llama.cpp-cre6), the fused Qwen4 recurrent-layer scratch (llama.cpp-p1ia), the dense MMQ/MMVQ Q8_1 src1 buffer
+    // and the dense f16 dequant buffers (llama.cpp-479i).
+    const planned_scratch_totals scratch = unified_cache_get_planned_scratch_totals(device_id);
     // The scheduler's compute buffer lives in this zone too (llama.cpp-p6i0).
-    const size_t compute     = unified_cache_get_planned_compute_term_bytes(device_id);
+    const size_t                 compute = unified_cache_get_planned_compute_term_bytes(device_id);
     // The context memory the load measured on the device's plain buffer type (the recurrent state) is allocated in
     // this zone before the compute buffer (llama.cpp-p6i0).
-    const size_t state       = unified_cache_get_planned_state_term_bytes(device_id);
+    const size_t                 state   = unified_cache_get_planned_state_term_bytes(device_id);
     // The sum is the pure helper's, which checks every addition: a wrapped sum would be a SMALLER zone, not a refusal.
     zone_runtime_terms terms;
     terms.base                 = base;
-    terms.moe_host_scatter     = moe_host_scatter;
+    terms.moe_host_scatter     = scratch.host_scatter;
+    terms.qwen4_gdn            = scratch.qwen4_gdn;
     // The MoE MMID workspace's device pools: a context holds them in this zone from its creation to its teardown.
     terms.moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);
-    terms.mmq_src1             = mmq_src1;
-    terms.dequant_f16          = dequant_f16;
+    terms.mmq_src1             = scratch.mmq_src1;
+    terms.dequant_f16          = scratch.dequant_f16;
     terms.compute              = compute;
     terms.state                = state;
+    // The device next-n rows of an MTP head, which the target allocates after both contexts (llama.cpp-9gah).
+    terms.nextn_dev            = unified_cache_get_planned_nextn_dev_bytes(device_id);
     return zone_runtime_requirement(terms, out);
 }
 
-planner_published_terms planner_published_terms::snapshot(int device) {
+planner_published_terms planner_published_terms::snapshot(int device, lifecycle::SlotToken owner) {
     planner_published_terms terms;
+    terms.owner     = owner;
     terms.graph     = unified_cache_get_planned_onednn_graph_scratch_shape(device);
     terms.nonfa     = unified_cache_get_planned_nonfa_attn_scratch_shape(device);
     terms.control   = unified_cache_get_planned_moe_control_requirement(device);
-    terms.scatter   = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device);
+    terms.scatter   = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device, owner);
+    terms.qwen4_gdn = unified_cache_get_planned_qwen4_gdn_scratch_bytes(device, owner);
     terms.moe_mmvq  = unified_cache_get_planned_moe_mmvq_scratch_bytes(device);
     terms.mmid_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device);
     return terms;
@@ -4594,7 +4897,8 @@ void planner_published_terms::restore(int device) const {
                                                          graph.n_swa, graph.n_ubatch, graph.n_ctx);
     unified_cache_set_planned_nonfa_attn_scratch_shape(device, nonfa.n_head, nonfa.n_ubatch, nonfa.n_ctx);
     unified_cache_set_planned_moe_control_requirement(device, control);
-    unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, scatter);
+    unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, scatter, owner);
+    unified_cache_set_planned_qwen4_gdn_scratch_bytes(device, qwen4_gdn, owner);
     unified_cache_set_planned_moe_mmvq_scratch_bytes(device, moe_mmvq);
     unified_cache_set_planned_moe_mmid_device_pool_bytes(device, mmid_pool);
 }
@@ -4608,7 +4912,7 @@ static void unified_cache_store_planned_onednn_pair_halves(int    device_id,
     g_planned_onednn_pair_activations_bytes[device_id].store(activations_bytes, std::memory_order_release);
 }
 
-load_published_terms load_published_terms::snapshot(int device) {
+load_published_terms load_published_terms::snapshot(int device, lifecycle::SlotToken owner) {
     load_published_terms terms;
     if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
         return terms;
@@ -4631,7 +4935,7 @@ load_published_terms load_published_terms::snapshot(int device) {
     terms.onednn_stored         = unified_cache_get_planned_onednn_scratchpad_bytes_stored(device);
     terms.flash_attn_off        = unified_cache_get_planned_flash_attn_off(device);
     terms.onednn_zone_plan      = onednn_zone_plan_load_of_device(device);
-    terms.planner               = planner_published_terms::snapshot(device);
+    terms.planner               = planner_published_terms::snapshot(device, owner);
     return terms;
 }
 
@@ -4666,6 +4970,7 @@ uint32_t load_published_terms::differing(const load_published_terms & other) con
            bit(!zone_onednn_plan_same(onednn_zone_plan, other.onednn_zone_plan), LOAD_PUBLISHED_GROUP_ZONE_PLAN) |
            bit(a.moe_mmvq != b.moe_mmvq, LOAD_PUBLISHED_GROUP_MOE_MMVQ) |
            bit(a.mmid_pool != b.mmid_pool, LOAD_PUBLISHED_GROUP_MOE_MMID) |
+           bit(a.qwen4_gdn != b.qwen4_gdn, LOAD_PUBLISHED_GROUP_QWEN4_GDN) |
            bit(flash_attn_off != other.flash_attn_off, LOAD_PUBLISHED_GROUP_FLASH_ATTN);
 }
 
@@ -4717,6 +5022,9 @@ void load_published_terms::take_groups(const load_published_terms & from, uint32
     if (groups & LOAD_PUBLISHED_GROUP_MOE_MMID) {
         planner.mmid_pool = from.planner.mmid_pool;
     }
+    if (groups & LOAD_PUBLISHED_GROUP_QWEN4_GDN) {
+        planner.qwen4_gdn = from.planner.qwen4_gdn;
+    }
     if (groups & LOAD_PUBLISHED_GROUP_FLASH_ATTN) {
         flash_attn_off = from.flash_attn_off;
     }
@@ -4759,7 +5067,7 @@ void load_published_terms::restore(int device, uint32_t groups) const noexcept {
         unified_cache_set_planned_moe_control_requirement(device, planner.control);
     }
     if (groups & LOAD_PUBLISHED_GROUP_SCATTER) {
-        unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, planner.scatter);
+        unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, planner.scatter, planner.owner);
     }
     if (groups & LOAD_PUBLISHED_GROUP_ZONE_PLAN) {
         // The plan lives on the cache that owns the zone; a device with no cache has no zone and reads the default.
@@ -4779,6 +5087,9 @@ void load_published_terms::restore(int device, uint32_t groups) const noexcept {
     }
     if (groups & LOAD_PUBLISHED_GROUP_MOE_MMID) {
         unified_cache_set_planned_moe_mmid_device_pool_bytes(device, planner.mmid_pool);
+    }
+    if (groups & LOAD_PUBLISHED_GROUP_QWEN4_GDN) {
+        unified_cache_set_planned_qwen4_gdn_scratch_bytes(device, planner.qwen4_gdn, planner.owner);
     }
     if (groups & LOAD_PUBLISHED_GROUP_FLASH_ATTN) {
         unified_cache_set_planned_flash_attn_off(device, flash_attn_off);
@@ -4865,8 +5176,10 @@ pp_moe_onednn_explicit_ubatch_room unified_cache_explicit_ubatch_room(int      d
     const size_t ring_bytes     = unified_cache_get_planned_pp_moe_onednn_scratch_bytes(device_id);
     const size_t ring_kv_bytes  = unified_cache_get_planned_pp_moe_onednn_kv_zone_bytes(device_id);
     const size_t ring_runtime   = ring_bytes > ring_kv_bytes ? ring_bytes - ring_kv_bytes : 0;
-    const size_t mmq_src1       = unified_cache_get_planned_mmq_src1_scratch_bytes(device_id);
-    const size_t dequant_f16    = unified_cache_get_planned_dequant_f16_scratch_bytes(device_id);
+    // The requirement holds the dense scratch for every context, so the whole of what it holds is taken out.
+    const planned_scratch_totals scratch        = unified_cache_get_planned_scratch_totals(device_id);
+    const size_t                 mmq_src1       = scratch.mmq_src1;
+    const size_t                 dequant_f16    = scratch.dequant_f16;
     if (!unified_cache_get_planned_runtime_zone_requirement(device_id, &requirement) ||
         !unified_cache_planned_dense_scratch_bytes_at(device_id, n_ubatch_default, &in.dense_scratch_default_bytes) ||
         !unified_cache_planned_dense_scratch_bytes_at(device_id, n_ubatch, &in.dense_scratch_bytes) ||
@@ -9125,14 +9438,14 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
             dev_id, planned_pp_pipeline, planned_pp_moe_onednn, static_cast<int>(planned_moe_control.valid),
             runtime_floor / (1024.0 * 1024.0));
     }
-    // Each model's context holds its own dense scratch set and none of them can spill, so the zone holds their sum,
-    // also where that is more than the one set and the compute term the requirement counts (llama.cpp-5ozz).
-    const size_t planned_compute = unified_cache_get_planned_compute_term_bytes(dev_id);
-    const size_t dense_max       = unified_cache_get_planned_mmq_src1_scratch_bytes(dev_id) +
-                             unified_cache_get_planned_dequant_f16_scratch_bytes(dev_id);
-    const size_t dense_models = unified_cache_get_planned_dense_scratch_models_bytes(dev_id);
-    size_t       unspillable  = SIZE_MAX;  // left so for terms that are not parts of the requirement
-    size_t       reserved     = 0;
+    // Every context of every model holds its own dense scratch set and none of them can spill, so the zone holds their
+    // sum, also where that is more than the sets and the compute term the requirement counts (llama.cpp-5ozz).
+    const size_t                 planned_compute = unified_cache_get_planned_compute_term_bytes(dev_id);
+    const planned_scratch_totals scratch_totals  = unified_cache_get_planned_scratch_totals(dev_id);
+    const size_t                 dense_max = zone_saturating_add(scratch_totals.mmq_src1, scratch_totals.dequant_f16);
+    const size_t                 dense_models = scratch_totals.dense_models;
+    size_t                       unspillable  = SIZE_MAX;  // left so for terms that are not parts of the requirement
+    size_t                       reserved     = 0;
     if (zone_runtime_unspillable_bytes(planned_runtime_scratch, planned_compute, dense_max, dense_models,
                                        &unspillable) &&
         unspillable > planned_runtime_scratch && zone_runtime_reserved_bytes(runtime_floor, unspillable, &reserved) &&
@@ -9144,26 +9457,28 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
             runtime_zone / (1024.0 * 1024.0), dev_id, dense_models / (1024.0 * 1024.0), dense_max / (1024.0 * 1024.0));
     }
     if (planned_runtime_scratch > runtime_floor) {
-        // Every term of the requirement is named, so two lines whose totals differ say which term moved. The ring is
-        // split as unified_cache_get_planned_runtime_zone_requirement() splits it, from the same getters: ring slots
-        // placed in the shared KV zone are not RUNTIME demand, so moe_onednn is the rest and moe_onednn_in_kv is
-        // printed apart, outside the sum.
+        // Every term of the requirement is named, so two lines whose totals differ say which term moved;
+        // moe_host_scatter, qwen4_gdn, mmq_src1 and dequant_f16 are over the dense_contexts contexts the loads counted.
+        // The ring is split as unified_cache_get_planned_runtime_zone_requirement() splits it, from the same getters:
+        // ring slots placed in the shared KV zone are not RUNTIME demand, so moe_onednn is the rest and
+        // moe_onednn_in_kv is printed apart, outside the sum.
         const size_t ring_in_kv      = unified_cache_get_planned_pp_moe_onednn_kv_zone_bytes(dev_id);
         const size_t ring_in_runtime = planned_pp_moe_onednn > ring_in_kv ? planned_pp_moe_onednn - ring_in_kv : 0;
         GGML_LOG_INFO(
             "[UNIFIED-CACHE] Runtime zone raised to %.1f MB for PP scratch planning "
             "(pipeline=%.1f MB, moe_onednn=%.1f MB, moe_onednn_in_kv=%.1f MB, moe_control=%.1f MB, "
-            "moe_host_scatter=%.1f KB, moe_mmid_pool=%.1f MB, mmq_src1=%.1f MB, dequant_f16=%.1f MB, compute=%.1f MB, "
-            "state=%.1f MB)\n",
+            "moe_host_scatter=%.1f KB, qwen4_gdn=%.1f KB, moe_mmid_pool=%.1f MB, mmq_src1=%.1f MB, "
+            "dequant_f16=%.1f MB, compute=%.1f MB, "
+            "state=%.1f MB, nextn_dev=%.1f MB, dense_contexts=%u)\n",
             runtime_zone / (1024.0 * 1024.0), planned_pp_pipeline / (1024.0 * 1024.0),
             ring_in_runtime / (1024.0 * 1024.0), ring_in_kv / (1024.0 * 1024.0),
-            planned_moe_control.bytes / (1024.0 * 1024.0),
-            unified_cache_get_planned_moe_host_scatter_scratch_bytes(dev_id) / 1024.0,
+            planned_moe_control.bytes / (1024.0 * 1024.0), scratch_totals.host_scatter / 1024.0,
+            scratch_totals.qwen4_gdn / 1024.0,
             unified_cache_get_planned_moe_mmid_device_pool_bytes(dev_id) / (1024.0 * 1024.0),
-            unified_cache_get_planned_mmq_src1_scratch_bytes(dev_id) / (1024.0 * 1024.0),
-            unified_cache_get_planned_dequant_f16_scratch_bytes(dev_id) / (1024.0 * 1024.0),
+            scratch_totals.mmq_src1 / (1024.0 * 1024.0), scratch_totals.dequant_f16 / (1024.0 * 1024.0),
             unified_cache_get_planned_compute_term_bytes(dev_id) / (1024.0 * 1024.0),
-            unified_cache_get_planned_state_term_bytes(dev_id) / (1024.0 * 1024.0));
+            unified_cache_get_planned_state_term_bytes(dev_id) / (1024.0 * 1024.0),
+            unified_cache_get_planned_nextn_dev_bytes(dev_id) / (1024.0 * 1024.0), scratch_totals.contexts);
     }
 
     // The MoE batched MMVQ scratch bound raises the zone's plan on top of what it must hold (zone_scratch_zone_plan
@@ -13778,12 +14093,13 @@ kv_zone_model unified_cache::kv_zone_snapshot(const std::vector<const void *> & 
     return model;
 }
 
-size_t unified_cache::kv_layers_allocatable(const std::vector<size_t> & layer_bytes) {
+size_t unified_cache::kv_layers_allocatable(const std::vector<size_t> & layer_bytes,
+                                            const std::vector<size_t> & ahead) {
     // Without an arena KV is not carved from a zone, so no zone limits it.
     if (!arena_base_) {
         return layer_bytes.size();
     }
-    return ggml_sycl::kv_layers_allocatable(kv_zone_snapshot({}, nullptr), layer_bytes);
+    return ggml_sycl::kv_layers_allocatable(kv_zone_snapshot({}, nullptr), layer_bytes, ahead);
 }
 
 optional_layout_release unified_cache::yield_optional_layouts_begin(
@@ -13880,7 +14196,7 @@ optional_layout_yield_result unified_cache::yield_optional_layouts_finish(option
         finish_optional_layout_release(release, result);
     }
     // Read from the live zone, after the frees: what the KV can have now.
-    result.kv_layers = kv_layers_allocatable(layer_bytes);
+    result.kv_layers = kv_layers_allocatable(layer_bytes, release.ahead);
     return result;
 }
 
@@ -23306,6 +23622,8 @@ bool unified_alloc(const alloc_request & req_in, alloc_handle * out) {
             hold_at_decision = unified_cache_note_runtime_request(
                 req.device, alloc_size,
                 req.intent.constraints.spill_to_kv_zone_before_raw && !req.intent.constraints.forbid_vram_zone_spill);
+            // A request that draws a planned share of the hold is not held back by its own share (llama.cpp-9gah).
+            hold_at_decision -= std::min(hold_at_decision, req.intent.constraints.draws_planned_hold_bytes);
             auto * hold_cache = get_unified_cache_for_device(req.device);
             hold_spill        = hold_cache && hold_cache->arena_active() &&
                          zone_runtime_alloc_held_back(zid == vram_zone_id::RUNTIME,
@@ -36443,6 +36761,20 @@ static ggml_layout_mode planner_demote_coalesced_if_misaligned(ggml_layout_mode 
     return layout;
 }
 
+// llama.cpp-2ca6: a dense weight whose name gives no usage is laid out by the loader's rule (layout_policy), not by a
+// second list of names. The loader's usage registry can still give it a role the name does not show (a shared-expert
+// FFN is FFN_WEIGHT there, an attn_gate ATTENTION_WEIGHT, which layout_policy treats alike). So the plan claims a layout
+// only where the FFN usage gets the same one, and answers AOS otherwise: a missing f16 reservation is found at run
+// time, a surplus one is only room.
+static ggml_layout_mode planner_unnamed_dense_layout(ggml_type type, int64_t ne00, int device_id) {
+    const ggml_layout_mode unnamed = planner_demote_coalesced_if_misaligned(
+        layout_policy::get_with_override(type, tensor_usage::UNKNOWN, device_id), type, ne00);
+    const ggml_layout_mode as_ffn = planner_demote_coalesced_if_misaligned(
+        layout_policy::get_with_override(type, tensor_usage::FFN_WEIGHT, device_id), type, ne00);
+    const bool planned = unnamed == GGML_LAYOUT_SOA || unnamed == GGML_LAYOUT_COALESCED;
+    return planned && unnamed == as_ffn ? unnamed : GGML_LAYOUT_AOS;
+}
+
 // llama.cpp-os8k: same scoping as ggml_sycl_adjust_layout_for_tensor in
 // ggml-sycl.cpp, through the shared ggml_sycl_is_canonical_tied_embedding_name
 // (common.hpp) -- infer_tensor_usage()'s EMBEDDING match is a bare
@@ -36500,6 +36832,9 @@ static ggml_layout_mode planner_default_device_layout(const placement_tensor_inf
             return layout;
         }
     }
+    if (usage == tensor_usage::UNKNOWN) {
+        return planner_unnamed_dense_layout(tensor.type, tensor.ne[0], device_id);
+    }
     return GGML_LAYOUT_AOS;
 }
 
@@ -36530,6 +36865,9 @@ static ggml_layout_mode planner_default_device_layout(const placement_entry & en
         if (layout == GGML_LAYOUT_AOS || layout == GGML_LAYOUT_SOA || layout == GGML_LAYOUT_COALESCED) {
             return layout;
         }
+    }
+    if (usage == tensor_usage::UNKNOWN) {
+        return planner_unnamed_dense_layout(entry.type, entry.ne[0], device_id);
     }
     return GGML_LAYOUT_AOS;
 }
@@ -36921,7 +37259,8 @@ static size_t planner_moe_pp_soa_charge_for_entry(const placement_entry & entry,
 static size_t prepare_single_moe_pp_gate_up_primary_layouts_for_pack(placement_plan &                     plan,
                                                                      int                                  device_id,
                                                                      const placement_kv_info &            kv_info,
-                                                                     const ggml_sycl_placement_envelope * envelope) {
+                                                                     const ggml_sycl_placement_envelope * envelope,
+                                                                     bool                                 log = true) {
     if (device_id < 0 || device_id >= ggml_sycl_info().device_count) {
         return 0;
     }
@@ -36935,11 +37274,13 @@ static size_t prepare_single_moe_pp_gate_up_primary_layouts_for_pack(placement_p
         }
         if (planner_single_xmx_gateup_selected_on_device(entry, entry.layout, device_id, kv_info, envelope, true)) {
             single_xmx_gateup++;
-            GGML_LOG_INFO(
-                "[PLACEMENT-MOE] single_xmx_gateup=1 tensor=%s layer=%d expert=%d role=%s device=%d "
-                "layout=%s soa_alternate=0\n",
-                entry.name.c_str(), entry.layer_id, entry.expert_id, expert_tensor_role_name(entry.expert_role),
-                device_id, scratch_layout_name(entry.layout));
+            if (log) {
+                GGML_LOG_INFO(
+                    "[PLACEMENT-MOE] single_xmx_gateup=1 tensor=%s layer=%d expert=%d role=%s device=%d "
+                    "layout=%s soa_alternate=0\n",
+                    entry.name.c_str(), entry.layer_id, entry.expert_id, expert_tensor_role_name(entry.expert_role),
+                    device_id, scratch_layout_name(entry.layout));
+            }
             continue;
         }
         if (!planner_moe_layout_needs_pp_soa_on_device(entry, entry.layout, device_id, kv_info, envelope)) {
@@ -36961,7 +37302,7 @@ static size_t prepare_single_moe_pp_gate_up_primary_layouts_for_pack(placement_p
     if (promoted > 0) {
         plan.moe_pp_soa_promoted = true;
     }
-    if (promoted > 0 || single_xmx_gateup > 0) {
+    if (log && (promoted > 0 || single_xmx_gateup > 0)) {
         GGML_LOG_INFO(
             "[PLACEMENT-MOE] PP primary gate/up layouts prepared before packing: device=%d promoted_soa=%zu "
             "single_xmx_gateup=%zu no_layout_bytes=%zu\n",
@@ -38515,6 +38856,16 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
                 desc.dequant_f16_src1_bytes_per_token = src1_bytes;
             }
         }
+        // Qwen4's PLE convolution, multiplied as MUL_MAT, converts its activations into the same src1 buffer
+        // (llama.cpp-u1qn).
+        size_t conv_per_token = 0;
+        size_t conv_head      = 0;
+        if (item.has_shape() &&
+            f16_dot4_conv_plan_rows(f16_dot4_env().mode, item.name.c_str(), item.type == GGML_TYPE_F16, item.ne,
+                                    &conv_per_token, &conv_head)) {
+            desc.dequant_f16_src1_bytes_per_token      = conv_per_token;
+            desc.dequant_f16_src1_head_bytes_per_token = conv_head;
+        }
         // llama.cpp-8ony: a dense weight of a type the unified kernel's oneDNN f16 route serves (Q4_0, MXFP4) draws
         // the planned dequant buffers whenever the oneDNN PP scratch does not supply its f16 copies: the scratch is
         // off for the type, or the weight is one the ONEDNN zone was not sized for (the LM head). Whether it is
@@ -38608,6 +38959,15 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
             size_t src1_bytes = 0;
             if (zone_dequant_f16_src1_bytes_per_token(item.ne[0], 1, 1, &src1_bytes)) {
                 desc.bf16_onednn_src1_bytes_per_token = src1_bytes;
+            }
+        }
+        // Each figure above is bytes per activation row. A weight whose op runs on more than one row per token
+        // (placement_tensor_info::rows_per_token) draws that many times each.
+        if (item.rows_per_token > 1) {
+            for (size_t * bytes : { &desc.mmq_src1_bytes_per_token, &desc.dequant_f16_src1_bytes_per_token,
+                                    &desc.dequant_f16_if_unsupplied_src1_bytes_per_token,
+                                    &desc.onednn_pp_src1_bytes_per_token, &desc.bf16_onednn_src1_bytes_per_token }) {
+                *bytes = *bytes > SIZE_MAX / item.rows_per_token ? SIZE_MAX : *bytes * item.rows_per_token;
             }
         }
         zone_inventory.push_back(std::move(desc));
@@ -38963,7 +39323,8 @@ static void validate_moe_mmid_execution_owners(placement_plan & plan) {
 static void publish_moe_host_scatter_term(const placement_plan &                     plan,
                                           const std::vector<placement_tensor_info> & tensor_inventory,
                                           int                                        n_experts,
-                                          int                                        n_expert_used) {
+                                          int                                        n_expert_used,
+                                          lifecycle::SlotToken                       owner) {
     std::vector<moe_host_scatter_tensor> scattered;
     if (n_experts > 0 && n_expert_used > 0) {
         for (const auto & item : tensor_inventory) {
@@ -38996,10 +39357,41 @@ static void publish_moe_host_scatter_term(const placement_plan &                
                 device);
             moe_host_scatter_bytes = 0;
         }
-        unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, moe_host_scatter_bytes);
+        unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, moe_host_scatter_bytes, owner);
         if (moe_host_scatter_bytes != 0) {
             GGML_LOG_INFO("[SYCL-PLAN] MoE host scatter scratch on device %d: %.1f KB (RUNTIME zone)\n", device,
                           moe_host_scatter_bytes / 1024.0);
+        }
+    }
+}
+
+// llama.cpp-p1ia: the scratch of the fused Qwen4 recurrent-layer stages, published per device: one block per context,
+// claimed whole at qwen4_gdn::planned_scratch_bytes(). A recorded graph bakes in its address, so it is sized here and
+// never grows. Nothing is planned while the fused decode switch is off.
+static void publish_qwen4_gdn_scratch_term(const placement_plan &                     plan,
+                                           const std::vector<placement_tensor_info> & tensor_inventory,
+                                           lifecycle::SlotToken                       owner) {
+    std::vector<ggml_sycl::qwen4_gdn::planned_tensor> tensors;
+    if (ggml_sycl_qwen4_decode_gdn_enabled()) {
+        for (const auto & item : tensor_inventory) {
+            const int layer = expert_layer_from_tensor_name(item.name.c_str());
+            if (layer < 0 || !item.has_shape()) {
+                continue;
+            }
+            const int device = plan.devices.empty() ? plan.device_id : plan.get_layer_device(layer);
+            tensors.push_back({ item.name, item.ne[0], item.ne[1], device });
+        }
+    }
+    std::vector<int> devices = plan.devices;
+    if (devices.empty()) {
+        devices.push_back(plan.device_id);
+    }
+    for (int device : devices) {
+        const size_t bytes = ggml_sycl::qwen4_gdn::planned_scratch_bytes(tensors, device);
+        unified_cache_set_planned_qwen4_gdn_scratch_bytes(device, bytes, owner);
+        if (bytes != 0) {
+            GGML_LOG_INFO("[SYCL-PLAN] Qwen4 recurrent-layer scratch on device %d: %.1f KB (RUNTIME zone)\n", device,
+                          bytes / 1024.0);
         }
     }
 }
@@ -41283,6 +41675,7 @@ static void plan_single_device_layer_kv(placement_plan &            plan,
 struct kv_context_room_cost : kv_room_cost_terms {
     int      layer_id = -1;
     uint32_t n_splits = 0;  // the CPU splits A charged the layer (placement_host_attn_splits)
+    kv_room_cost_inputs inputs;        // what the terms were weighed from, so a certificate can weigh the room again
 };
 
 struct kv_context_room {
@@ -41295,6 +41688,8 @@ struct kv_context_room {
     // The SWA layers among n_layers and n_held; the rest are full-attention layers.
     size_t n_swa_layers = 0;
     size_t n_swa_held   = 0;
+    // llama.cpp-idar: the rooms among n_held whose B the certificate priced 0 (kv_room_credit_certified).
+    size_t n_certified  = 0;
 
     // The rate every layer's B was read at, and whether the room was weighed at all (llama.cpp-7fmt).
     kv_room_expert_rate expert_rate;
@@ -41350,15 +41745,95 @@ static kv_context_room_cost weigh_kv_context_room(const placement_kv_info &   kv
     in.host_split_us   = kv_info.host_split_us;
     in.cpu_expert_gbps = rate.gbps;
     in.priced          = rate.priced;
-    return { kv_room_weigh(in), slot, in.n_host_splits };
+    return { kv_room_weigh(in), slot, in.n_host_splits, in };
 }
 
-static kv_context_room hold_kv_context_room(placement_plan &            plan,
-                                            const placement_kv_info &   kv_info,
-                                            int                         device_id,
-                                            int                         n_experts,
-                                            const kv_room_expert_rate & expert_rate,
-                                            size_t &                    remaining) {
+// llama.cpp-idar: an upper bound on everything the routed-expert pack will charge against the budget the room is held
+// from, read in the KV phase, where the pack has not run. Every charge the pack reads is a function of the plan's
+// entries, the kv_info, the envelope and the device, never of `remaining` or of the rooms (those only order the groups
+// or gate a hold), and the entries do not change between here and the pack. So the same functions the pack calls, run
+// on a copy of the plan, give each charge exactly: the final primary layouts (gate/up promoted to SOA), the slot
+// recharges, each group's charge and its PP alternate charge. The explicit micro-batch's hold is bounded by its room
+// (hold_explicit_ubatch_room deducts at most room_bytes). Two charges outside the pack count too (llama.cpp-c9vv): a
+// gather-only table, which takes the device before the experts, and the MMID device pool that every expert on the
+// device would need, which is charged after them and closes the MMID route when it does not fit. The window ring's hold
+// is 0 when every expert fits, which is the only case the bound is used for (kv_room_credit_certified): with no host
+// expert the ring has no slot. Unknown (no credit) with no routed expert, or when a sum overflows.
+static kv_room_pack_bound planner_kv_room_pack_bound(const placement_plan &                     plan,
+                                                     const std::vector<size_t> &                moe_indices,
+                                                     int                                        device_id,
+                                                     const placement_kv_info &                  kv_info,
+                                                     const ggml_sycl_placement_envelope *       envelope,
+                                                     const std::vector<placement_tensor_info> & tensor_inventory) {
+    kv_room_pack_bound bound;
+    if (moe_indices.empty()) {
+        return bound;
+    }
+    placement_plan dry = plan;
+    if (!planner_xmx_moe_forced()) {
+        prepare_single_moe_pp_gate_up_primary_layouts_for_pack(dry, device_id, kv_info, envelope, /*log=*/false);
+    }
+    placement_entries_charge_expert_slots(dry.entries);
+    const auto groups = build_moe_triplet_groups(dry, moe_indices, nullptr);
+    size_t     total  = kv_info.explicit_ubatch.valid ? kv_info.explicit_ubatch.room_bytes : 0;
+    for (const moe_triplet_group & group : groups) {
+        const size_t alternate =
+            planner_moe_group_pp_soa_alternate_charge(dry, group, device_id, kv_info, envelope, nullptr);
+        if (!kv_room_checked_add(total, group.charge_bytes, &total) || !kv_room_checked_add(total, alternate, &total)) {
+            return bound;
+        }
+    }
+    for (const placement_entry & entry : std::as_const(plan.entries)) {
+        if (entry.get_rows_only && entry.layer_id < 0) {
+            const size_t charge =
+                entry.vram_charge_size != 0 ? entry.vram_charge_size : placement_vram_charge_bytes(entry.dst_size);
+            if (!kv_room_checked_add(total, charge, &total)) {
+                return bound;
+            }
+        }
+    }
+    for (size_t idx : moe_indices) {
+        placement_entry & entry = dry.entries[idx];
+        entry.on_device         = true;
+        entry.target_device     = device_id;
+    }
+    plan_moe_mmid_workspaces(dry, tensor_inventory, kv_info.n_expert_used);
+    if (!kv_room_checked_add(total, dry.moe_mmid_device_pool_bytes, &total)) {
+        return bound;
+    }
+    bound.known = true;
+    bound.bytes = total;
+    return bound;
+}
+
+// Takes the device room of the decode KV out of `remaining`, once, in the ledger the experts are packed against. A
+// room that is refused takes nothing, and the context opens as it does with no room asked for.
+static void hold_kv_decode_room(placement_plan &                           plan,
+                                const placement_kv_info &                  kv_info,
+                                int                                        device_id,
+                                const std::vector<size_t> &                moe_indices,
+                                const ggml_sycl_placement_envelope *       envelope,
+                                const std::vector<placement_tensor_info> & tensor_inventory,
+                                size_t &                                   remaining) {
+    size_t pack_bound = 0;  // no routed expert takes nothing
+    if (!moe_indices.empty()) {
+        const kv_room_pack_bound bound =
+            planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope, tensor_inventory);
+        pack_bound = bound.known ? bound.bytes : SIZE_MAX;
+    }
+    plan.decode_room =
+        kv_decode_room_plan(placement_kv_decode_room_input(plan, kv_info, device_id, remaining, pack_bound));
+    remaining -= plan.decode_room.bytes;
+    plan.vram_bytes += plan.decode_room.bytes;
+}
+
+static kv_context_room hold_kv_context_room(placement_plan &                            plan,
+                                            const placement_kv_info &                   kv_info,
+                                            int                                         device_id,
+                                            int                                         n_experts,
+                                            const kv_room_expert_rate &                 expert_rate,
+                                            size_t &                                    remaining,
+                                            const std::function<kv_room_pack_bound()> & pack_bound) {
     kv_context_room room;
     if (kv_info.n_ctx_context == 0) {
         return room;
@@ -41378,6 +41853,14 @@ static kv_context_room hold_kv_context_room(placement_plan &            plan,
         }
     }
     std::sort(slots.begin(), slots.end());
+
+    struct weighed_layer {
+        bool                 swa   = false;
+        size_t               extra = 0;
+        kv_context_room_cost cost;
+    };
+
+    std::vector<weighed_layer> layers;
     for (const bool swa_pass : { false, true }) {
         for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
             const int slot = *it;
@@ -41389,21 +41872,47 @@ static kv_context_room hold_kv_context_room(placement_plan &            plan,
                 continue;
             }
             const kv_context_room_cost cost = weigh_kv_context_room(kv_info, slot, extra, n_experts, room.expert_rate);
-            room.n_layers++;
-            if (swa_pass) {
-                room.n_swa_layers++;
-                room.n_swa_held += cost.held ? 1 : 0;
+            layers.push_back({ swa_pass, extra, cost });
+        }
+    }
+    // llama.cpp-idar: the certified all-fit case. A room today's price refuses is priced at B = 0 when the pack's
+    // charge bound and every accepted room fit what is left (kv_room_credit_certified); otherwise the price is today's.
+    // The bound is read only when a priced MoE room was refused, since it costs a dry run of the pack's charges.
+    const bool any_refused = std::any_of(layers.begin(), layers.end(), [](const weighed_layer & l) {
+        return !l.cost.held && l.cost.inputs.priced && l.cost.inputs.n_experts > 0 && l.cost.inputs.n_expert_used > 0;
+    });
+    if (any_refused && pack_bound) {
+        const kv_room_pack_bound bound = pack_bound();
+        if (bound.known) {
+            std::vector<kv_room_layer_decision> decisions;
+            for (const weighed_layer & l : layers) {
+                decisions.push_back({ l.extra, l.cost.inputs, l.cost });
             }
-            if (cost.held) {
-                room.wanted += std::min(extra, SIZE_MAX - room.wanted);
-                room.n_held++;
-            } else {
-                room.refused += std::min(extra, SIZE_MAX - room.refused);
-                room.n_refused++;
+            if (kv_room_credit_certified(decisions, bound, remaining) > 0) {
+                for (size_t i = 0; i < layers.size(); ++i) {
+                    static_cast<kv_room_cost_terms &>(layers[i].cost) = decisions[i].cost;
+                }
             }
-            if (room.decision.layer_id < 0 || (room.decision.held && !cost.held)) {
-                room.decision = cost;
-            }
+        }
+    }
+    for (const weighed_layer & layer : layers) {
+        const size_t                 extra = layer.extra;
+        const kv_context_room_cost & cost  = layer.cost;
+        room.n_layers++;
+        if (layer.swa) {
+            room.n_swa_layers++;
+            room.n_swa_held += cost.held ? 1 : 0;
+        }
+        if (cost.held) {
+            room.wanted += std::min(extra, SIZE_MAX - room.wanted);
+            room.n_held++;
+            room.n_certified += cost.certified ? 1 : 0;
+        } else {
+            room.refused += std::min(extra, SIZE_MAX - room.refused);
+            room.n_refused++;
+        }
+        if (room.decision.layer_id < 0 || (room.decision.held && !cost.held)) {
+            room.decision = cost;
         }
     }
     room.held = std::min(room.wanted, remaining);
@@ -41484,6 +41993,12 @@ static void log_kv_context_room(const kv_context_room & room, const placement_kv
             room.expert_rate.gbps, rate_source.c_str());
         return;
     }
+    char certified_note[192] = "";  // llama.cpp-idar: only when the certificate priced a room's B at 0
+    if (room.n_certified > 0) {
+        snprintf(certified_note, sizeof(certified_note),
+                 "; B priced 0 for %zu layer(s): the pack's charges and every accepted room fit, so no expert moves",
+                 room.n_certified);
+    }
     char refused_note[64] = "";  // the refused bytes only when a layer was refused
     if (room.refused > 0) {
         snprintf(refused_note, sizeof(refused_note), " (%.1f MB refused by cost)", room.refused / mb);
@@ -41497,16 +42012,16 @@ static void log_kv_context_room(const kv_context_room & room, const placement_kv
                       "held %.1f MB of %.1f MB for n_ctx_context=%u over planner n_ctx=%u%s, before the "
                       "routed experts%s; deciding layer %d %s: host attention %.1f us/token (%.1f fill at %.4g%% "
                       "and host-attn %.4g GB/s + %u split(s) x %.4g us) vs displaced experts %.1f us/token "
-                      "(cpu-expert %.4g GB/s, %s); it cost %.1f MB of "
+                      "(cpu-expert %.4g GB/s, %s)%s; it cost %.1f MB of "
                       "device-resident routed experts: %.1f MB (%zu triplet(s)) on the device, against %.1f MB (%zu) "
                       "with the room added back. n_ctx_context is the requested n_ctx.\n",
                       device_id, full.c_str(), swa.c_str(), refused_note, room.held / mb, room.wanted / mb,
                       kv_info.n_ctx_context, kv_info.n_ctx, ctx_source, short_note, room.decision.layer_id,
                       room.decision.held ? "held" : "refused", room.decision.host_attn_us, room.decision.fill_us,
                       kv_info.ctx_fill_pct, kv_info.host_attn_gbps, room.decision.n_splits, kv_info.host_split_us,
-                      room.decision.expert_us, room.expert_rate.gbps, rate_source.c_str(), room.displaced_bytes() / mb,
-                      room.expert_bytes / mb, room.expert_groups, room.expert_bytes_without / mb,
-                      room.expert_groups_without);
+                      room.decision.expert_us, room.expert_rate.gbps, rate_source.c_str(), certified_note,
+                      room.displaced_bytes() / mb, room.expert_bytes / mb, room.expert_groups,
+                      room.expert_bytes_without / mb, room.expert_groups_without);
 }
 
 // The compute room a placed explicit micro-batch gives the hold-spill fit; unified-cache.hpp describes it.
@@ -41845,7 +42360,7 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
             kv_info.n_seq_max, kv_info.kv_context_n_ubatch != 0 ? kv_info.kv_context_n_ubatch : kv_info.n_ubatch,
             kv_info.kv_unified ? 1 : 0, kv_info.swa_full ? 1 : 0);
     }
-    const planner_published_terms terms_before_plan = planner_published_terms::snapshot(device_id);
+    const planner_published_terms terms_before_plan = planner_published_terms::snapshot(device_id, kv_info.load_owner);
     placement_plan                plan;
     placement_plan_copy_host_backing_fact(plan, kv_info, device_id);
     plan.no_draft_room                       = kv_info.no_draft_room;
@@ -42267,7 +42782,17 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
     kv_context_room room;
     if (!planner_kv_pin_device_enabled()) {
         plan_single_device_layer_kv(plan, kv_info, layer_has_attention, device_id, remaining);
-        room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining);
+        room = hold_kv_context_room(plan, kv_info, device_id, n_experts, room_expert_rate, remaining, [&]() {
+            return planner_kv_room_pack_bound(plan, moe_indices, device_id, kv_info, envelope, tensor_inventory);
+        });
+    }
+    // The device room of the decode KV (kv-decode-room.hpp), after the context room and before the routed experts.
+    if (kv_info.decode_room_cells != 0) {
+        if (planner_kv_pin_device_enabled()) {
+            plan.decode_room.refusal = kv_decode_room_refusal::KV_ON_DEVICE;
+        } else {
+            hold_kv_decode_room(plan, kv_info, device_id, moe_indices, envelope, tensor_inventory, remaining);
+        }
     }
 
     // llama.cpp-c6g7, llama.cpp-76pj: a gather-only table (get_rows_only: an input layer's table, read by GET_ROWS a
@@ -42344,6 +42869,9 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         stats.hotness = hotness_source != nullptr ? hotness_source : stats.hotness;
         // The same first-fit pack with the KV context room added back, so the room's line can say what it cost.
         size_t without_room = remaining + room.held;
+        // And with the decode room added back, for the triplets it moved.
+        size_t without_decode_room   = remaining + plan.decode_room.bytes;
+        size_t decode_groups_without = 0;
 
         // And with the explicit micro-batch's hold added back. The room moved the difference between that pack's device
         // triplets and the real one's, as for the KV context room, and the layers it moved them out of are the ones
@@ -42375,6 +42903,10 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
                 without_room -= group.charge_bytes;
                 room.expert_bytes_without += group.bytes;
                 room.expert_groups_without++;
+            }
+            if (group.charge_bytes <= without_decode_room) {
+                without_decode_room -= group.charge_bytes;
+                decode_groups_without++;
             }
             if (ubatch_hold_bytes > 0) {
                 if (group.charge_bytes <= without_ubatch_room) {
@@ -42427,6 +42959,9 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
         planner_recharge_expert_slots(plan, planner_recharge_device(device_id, remaining), "triplet pack");
         room.expert_bytes  = stats.device_bytes;
         room.expert_groups = stats.device_groups;
+        if (plan.decode_room.bytes > 0 && decode_groups_without > stats.device_groups) {
+            plan.decode_room_displaced_triplets = decode_groups_without - stats.device_groups;
+        }
 
         for (const auto & [layer_id, drop] : ubatch_layer_drop) {
             GGML_UNUSED(layer_id);
@@ -42503,7 +43038,8 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
 
     // Build the name->index lookup for O(1) queries
     plan.build_index();
-    publish_moe_host_scatter_term(plan, tensor_inventory, n_experts, kv_info.n_expert_used);
+    publish_moe_host_scatter_term(plan, tensor_inventory, n_experts, kv_info.n_expert_used, kv_info.load_owner);
+    publish_qwen4_gdn_scratch_term(plan, tensor_inventory, kv_info.load_owner);
     log_moe_placement_diagnostics("PLACEMENT-MOE", plan, n_experts);
 
     // Log placement summary per priority level
@@ -43470,13 +44006,15 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
 
     std::vector<planner_published_terms> terms_before_plan;
     for (const device_budget & budget : device_budgets) {
-        terms_before_plan.push_back(planner_published_terms::snapshot(budget.device_id));
+        terms_before_plan.push_back(planner_published_terms::snapshot(budget.device_id, kv_info.load_owner));
     }
     placement_plan plan;
     placement_plan_copy_host_backing_fact(plan, kv_info, /*plan_device=*/-1);
     plan.no_draft_room            = kv_info.no_draft_room;
     plan.device_id                = -1;  // Multi-device
     plan.multi_device             = true;
+    plan.decode_room.refusal =
+        kv_info.decode_room_cells != 0 ? kv_decode_room_refusal::MULTI_DEVICE : kv_decode_room_refusal::OFF;
     plan.vram_bytes               = 0;
     plan.host_bytes               = 0;
     plan.weight_vram_bytes        = 0;
@@ -44614,7 +45152,8 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
     publish_moe_mmid_device_pool_term(plan);
 
     plan.build_index();
-    publish_moe_host_scatter_term(plan, tensor_inventory, n_experts, kv_info.n_expert_used);
+    publish_moe_host_scatter_term(plan, tensor_inventory, n_experts, kv_info.n_expert_used, kv_info.load_owner);
+    publish_qwen4_gdn_scratch_term(plan, tensor_inventory, kv_info.load_owner);
     log_moe_placement_diagnostics("PLACEMENT-MOE", plan, n_experts);
 
     // Build runtime query maps for multi-device inference routing.

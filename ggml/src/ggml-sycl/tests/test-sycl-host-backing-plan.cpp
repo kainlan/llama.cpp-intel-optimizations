@@ -489,6 +489,114 @@ void arm5_multi_device(const std::vector<placement_tensor_info> & inv) {
     check_eq("entries whose backing is not PINNED with the fact false", take_census(none).not_pinned, 0);
 }
 
+// --- arm 6: the device room of the decode KV (llama.cpp-0f3w) ---
+
+// A Qwen4-shaped model: 40 layers, every fourth one attention, 256 routed experts a layer, Q8_0.  It opens with
+// 1,048,576 cells, so the runtime context puts each of the ten attention layers' K, V and indexer rows (2,560 B a
+// cell) on the host, while the planning n_ctx places them on the card.  The experts do not all fit.
+constexpr int     k_room_layers  = 40;
+constexpr int     k_room_experts = 256;
+constexpr int64_t k_room_embd    = 2048;
+constexpr int64_t k_room_ffn     = 512;
+constexpr size_t  k_room_budget  = 24ull * 1024ull * MiB;
+constexpr size_t  k_room_bytes   = 10ull * 8192 * 2560;  // ten layers, 8,192 cells, 2,560 B a cell
+
+std::vector<placement_tensor_info> room_inventory() {
+    std::vector<placement_tensor_info> inv;
+    inv.push_back(tensor("output.weight", GGML_TYPE_Q8_0, k_room_embd, 131072));
+    inv.push_back(tensor("output_norm.weight", GGML_TYPE_F32, k_room_embd));
+    placement_tensor_info embd = tensor("token_embd.weight", GGML_TYPE_Q8_0, k_room_embd, 131072);
+    embd.get_rows_only         = true;
+    inv.push_back(embd);
+    for (int l = 0; l < k_room_layers; ++l) {
+        const std::string blk = "blk." + std::to_string(l) + ".";
+        if ((l + 1) % 4 == 0) {
+            inv.push_back(tensor(blk + "attn_q.weight", GGML_TYPE_Q8_0, k_room_embd, 2048));
+            inv.push_back(tensor(blk + "attn_k.weight", GGML_TYPE_Q8_0, k_room_embd, 512));
+            inv.push_back(tensor(blk + "attn_v.weight", GGML_TYPE_Q8_0, k_room_embd, 512));
+            inv.push_back(tensor(blk + "attn_output.weight", GGML_TYPE_Q8_0, 512, k_room_embd));
+        } else {
+            inv.push_back(tensor(blk + "ssm_in.weight", GGML_TYPE_Q8_0, k_room_embd, 6144));
+        }
+        inv.push_back(tensor(blk + "ffn_gate_inp.weight", GGML_TYPE_F32, k_room_embd, k_room_experts));
+        inv.push_back(tensor(blk + "ffn_down_exps.weight", GGML_TYPE_Q8_0, k_room_ffn, k_room_embd, k_room_experts));
+        inv.push_back(tensor(blk + "ffn_gate_exps.weight", GGML_TYPE_Q8_0, k_room_embd, k_room_ffn, k_room_experts));
+        inv.push_back(tensor(blk + "ffn_up_exps.weight", GGML_TYPE_Q8_0, k_room_embd, k_room_ffn, k_room_experts));
+    }
+    return inv;
+}
+
+placement_plan room_plan(const std::vector<placement_tensor_info> & inv, size_t budget, uint32_t room_cells) {
+    placement_kv_info kv{};
+    kv.n_layer           = k_room_layers;
+    kv.n_embd_k_gqa      = 512;
+    kv.n_embd_v_gqa      = 512;
+    kv.n_ctx             = 4096;
+    kv.n_ctx_context     = 1048576;
+    kv.n_expert_used     = 8;
+    kv.decode_room_cells = room_cells;
+    // A context expected to stay empty: host attention costs next to nothing, so the context room is refused by cost
+    // and the context will hold the attention KV on the host, the case the decode room is for.  (plan.kv_device is
+    // the placement at the planning n_ctx, so it still names the device.)
+    kv.ctx_fill_pct      = 0.0;
+    for (int l = 0; l < k_room_layers; ++l) {
+        const bool attention = (l + 1) % 4 == 0;
+        kv.layer_kind.push_back(attention ? GGML_SYCL_KV_LAYER_FULL : GGML_SYCL_KV_LAYER_SHARED);
+        kv.layer_k_width.push_back(attention ? 512 : 0);
+        kv.layer_v_width.push_back(attention ? 512 : 0);
+        kv.layer_idx_k_width.push_back(attention ? 256 : 0);
+    }
+    const ggml_sycl_device_info   info = make_mock_sycl_info(1, k_card_vram, k_card_nsm, k_card_name);
+    test_sycl_info_override_guard info_guard(info);
+    return compute_placement_plan(inv, budget, /*device_id=*/0, kv, nullptr, k_room_experts, host_ledger_budget());
+}
+
+// Entries the two plans place differently: residency, device, loaded size or charge.
+size_t placement_differences(const placement_plan & a, const placement_plan & b) {
+    if (a.entries.size() != b.entries.size()) {
+        return SIZE_MAX;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < a.entries.size(); ++i) {
+        const placement_entry & x = a.entries[i];
+        const placement_entry & y = b.entries[i];
+        n += x.name != y.name || x.expert_id != y.expert_id || x.on_device != y.on_device ||
+             x.target_device != y.target_device || x.dst_size != y.dst_size || x.kv_size != y.kv_size ||
+             x.vram_charge_size != y.vram_charge_size;
+    }
+    return n;
+}
+
+void arm6_decode_room() {
+    std::printf("(6) the decode room: charged once, out of the routed experts, and only when asked for\n");
+    const std::vector<placement_tensor_info> inv  = room_inventory();
+    const placement_plan                     off  = room_plan(inv, k_room_budget, 0);
+    const placement_plan                     on   = room_plan(inv, k_room_budget, KV_DECODE_ROOM_CELLS);
+    const placement_plan                     less = room_plan(inv, k_room_budget - k_room_bytes, 0);
+
+    // Switch off.  The last three figures are the planner's answer for this input before the room existed (00d5e1331a).
+    check_eq("switch off: room bytes", off.decode_room.bytes, 0);
+    check_eq("switch off: displaced triplets", off.decode_room_displaced_triplets, 0);
+    check_eq("switch off: device expert triplets", device_groups(off), 7339);
+    check_eq("switch off: plan vram_bytes", off.vram_bytes, 25767649280ull);
+    check_eq("switch off: plan kv_vram_bytes", off.kv_vram_bytes, 10ull * 4096 * 2560);
+    check(device_groups(off) < static_cast<size_t>(k_room_layers) * k_room_experts, "the experts do not all fit");
+
+    // Switch on: ten slots, the KV placement untouched, and the experts of a plan with that much less budget.
+    check_eq("switch on: layer slots", on.decode_room.slots.size(), 10);
+    check_eq("switch on: cells", on.decode_room.n_cells, KV_DECODE_ROOM_CELLS);
+    check_eq("switch on: room bytes", on.decode_room.bytes, k_room_bytes);
+    check(on.kv_device == off.kv_device, "switch on: the same KV placement");
+    check_eq("switch on: kv_vram_bytes", on.kv_vram_bytes, off.kv_vram_bytes);
+    check_eq("switch on: entries placed unlike a plan with the room's bytes less budget",
+             placement_differences(on, less), 0);
+    check_eq("switch on: vram_bytes is that plan's plus the room", on.vram_bytes, less.vram_bytes + k_room_bytes);
+    // 209,715,200 B of room over a 3,342,336 B triplet is 62.7; what the pack had left over makes it 63.
+    check_eq("switch on: triplets displaced", device_groups(off) - device_groups(on), 63);
+    check_eq("switch on: the plan counts them", on.decode_room_displaced_triplets,
+             device_groups(off) - device_groups(on));
+}
+
 }  // namespace
 
 int main() {
@@ -514,6 +622,7 @@ int main() {
     }
     arm4_host_dense(inv);
     arm5_multi_device(inv);
+    arm6_decode_room();
 
     ggml_log_set(prev_cb, prev_data);
     std::printf("=== %d checks, %d failures ===\n", g_checks, g_fail);

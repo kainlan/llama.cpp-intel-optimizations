@@ -44,6 +44,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <optional>
 #include <sycl/sycl.hpp>
 #include <thread>
@@ -369,6 +370,200 @@ static void test_gate_orders_reuse_on_device(sycl::queue & q, int device) {
     CHECK(!allocation_registry_test_contains(slot_ptr), "the gate case's first slot has no registry row after release");
 }
 
+// A kSlot-byte pinned-pool WEIGHT slice of the cache's host zone: the refill's copy source, as a staged window's
+// host entry is.
+static mem_handle alloc_pinned_source(sycl::queue & cq, int device, size_t bytes) {
+    alloc_request req{};
+    req.queue                               = &cq;
+    req.device                              = device;
+    req.size                                = bytes;
+    req.intent.role                         = alloc_role::WEIGHT;
+    req.intent.category                     = runtime_category::OTHER;
+    req.intent.constraints.must_host_pinned = true;
+    req.intent.constraints.use_pinned_pool  = true;
+    allocation_result result                = unified_allocate_owner(req);
+    if (!result) {
+        return mem_handle();
+    }
+    return mem_handle::from_owned_alloc(std::move(result.owner), GGML_LAYOUT_AOS);
+}
+
+struct refill_outcome {
+    bool ran                  = false;  // the whole case reached its checks
+    bool old_bytes_seen       = true;   // every reader of both halves read its window's old bytes
+    bool new_bytes_seen       = true;   // every reader of both halves read the refill's bytes
+    bool refilled             = true;   // every refilled slot holds the refill's bytes afterwards
+    bool wrapped_same_slots   = true;   // the third and fourth epochs got the first and second epochs' slots
+    bool copy_ran_early       = false;  // a refill copy had completed when the readers' blocker was let go
+    bool copy_done_in_blocker = false;  // (control) the copy completed while the blocker was held
+};
+
+constexpr size_t   kRefillSlot   = 64 * 1024;
+constexpr uint32_t kRefillRegion = 2;
+constexpr int      kOldByte[2]   = { 0x11, 0x22 };
+constexpr int      kNewByte      = 0x77;
+
+// Mirrors stage_window()'s chain over both halves of the ring for two rotations. Epochs 0 and 1 fill region 0 and
+// region 1 with old bytes, the readers of both read them behind a blocker the test holds, and epochs 2 and 3 refill
+// the same two regions from a pinned source on the BCS queue. A refill depends on current_region_gate() and, when
+// `read_gated`, on the read gate (a compute-queue barrier behind its region's readers), which is what stage_window()
+// passes as reuse_gate. Without the read gate the refill is free to land before the readers: the positive control.
+static refill_outcome run_refill_case(sycl::queue & q, sycl::queue & bcs, int device, bool read_gated) {
+    refill_outcome  out;
+    moe_stream_ring ring;
+    if (!ring.reserve(device, make_geometry(kRefillSlot, 2 * kRefillRegion, 2 * kRefillRegion * kRefillSlot))) {
+        std::printf("FAIL: the refill case could not reserve its ring\n");
+        ++g_failures;
+        return out;
+    }
+    mem_handle src = alloc_pinned_source(q, device, kRefillSlot);
+    if (!src.valid() || src.resolve(device).ptr == nullptr) {
+        std::printf("FAIL: the refill case could not allocate its pinned source\n");
+        ++g_failures;
+        return out;
+    }
+    void * const src_ptr = src.resolve(device).ptr;
+    std::memset(src_ptr, kNewByte, kRefillSlot);
+
+    sycl::queue       blocker_queue(q.get_context(), q.get_device(), sycl::property::queue::in_order{});
+    sycl::queue       probe_queue(q.get_context(), q.get_device(), sycl::property::queue::in_order{});
+    std::atomic<bool> release_blocker{ false };
+
+    std::vector<mem_handle>           slots[4];
+    std::vector<void *>               ptrs[4];
+    std::vector<std::vector<uint8_t>> seen[2];
+    sycl::event                       fills[2];
+    for (int e = 0; e < 2; ++e) {
+        sycl::event last;
+        for (uint32_t i = 0; i < kRefillRegion; ++i) {
+            slots[e].push_back(ring.acquire_slot(GGML_LAYOUT_AOS));
+            ptrs[e].push_back(slots[e].back().resolve(device).ptr);
+            last = mem_fill_async(slots[e].back(), kOldByte[e], kRefillSlot, q, { ring.current_region_gate() });
+        }
+        fills[e] = last;
+        last.wait();
+        ring.epoch_boundary(last);
+    }
+
+    sycl::event                blocker = blocker_queue.submit([&](sycl::handler & h) {
+        h.host_task([&]() {
+            while (!release_blocker.load()) {
+                std::this_thread::yield();
+            }
+        });
+    });
+    std::optional<sycl::event> read_gate[2];
+    for (int e = 0; e < 2; ++e) {
+        seen[e].assign(kRefillRegion, std::vector<uint8_t>(kRefillSlot, 0));
+        for (uint32_t i = 0; i < kRefillRegion; ++i) {
+            q.submit([&](sycl::handler & h) {
+                h.depends_on(blocker);
+                h.memcpy(seen[e][i].data(), ptrs[e][i], kRefillSlot);
+            });
+        }
+        read_gate[e] = q.ext_oneapi_submit_barrier();
+    }
+
+    std::atomic<int>         copies_done{ 0 };
+    std::atomic<int>         done_at_release{ -1 };
+    std::thread              releaser([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        done_at_release.store(copies_done.load());
+        release_blocker.store(true);
+    });
+    std::vector<sycl::event> copies;
+    for (int e = 2; e < 4; ++e) {
+        sycl::event last;
+        for (uint32_t i = 0; i < kRefillRegion; ++i) {
+            slots[e].push_back(ring.acquire_slot(GGML_LAYOUT_AOS));
+            ptrs[e].push_back(slots[e].back().resolve(device).ptr);
+            if (ptrs[e].back() != ptrs[e - 2][i]) {
+                out.wrapped_same_slots = false;
+            }
+            std::vector<sycl::event> deps{ ring.current_region_gate() };
+            if (read_gated) {
+                deps.push_back(*read_gate[e - 2]);
+            }
+            last = mem_copy_async(slots[e].back(), 0, src, 0, kRefillSlot, bcs, deps);
+            retain_handles_until_event({ slots[e].back(), src }, last);
+            copies.push_back(last);
+            probe_queue.submit([&](sycl::handler & h) {
+                h.depends_on(last);
+                h.host_task([&]() { copies_done.fetch_add(1); });
+            });
+        }
+        ring.epoch_boundary(last);
+    }
+    // The source's local handle is dropped before any copy can have run in the gated arm: the retained handles are
+    // what keep the pinned bytes alive until the copies complete.
+    const bool src_registered = allocation_registry_test_contains(src_ptr);
+    src                       = mem_handle();
+    if (src_registered && read_gated) {
+        CHECK(allocation_registry_test_contains(src_ptr),
+              "the pinned source keeps its registry row while a gated refill copy is pending");
+    }
+    if (!read_gated) {
+        for (auto & c : copies) {
+            c.wait();
+        }
+        out.copy_done_in_blocker = !release_blocker.load();
+    }
+    releaser.join();
+    q.wait();
+    bcs.wait();
+    probe_queue.wait();
+    blocker_queue.wait();
+    out.copy_ran_early = done_at_release.load() > 0;
+
+    for (int e = 0; e < 2; ++e) {
+        for (uint32_t i = 0; i < kRefillRegion; ++i) {
+            for (uint8_t b : seen[e][i]) {
+                out.old_bytes_seen = out.old_bytes_seen && b == kOldByte[e];
+                out.new_bytes_seen = out.new_bytes_seen && b == kNewByte;
+            }
+        }
+    }
+    for (int e = 2; e < 4; ++e) {
+        for (uint32_t i = 0; i < kRefillRegion; ++i) {
+            std::vector<uint8_t> back(kRefillSlot, 0);
+            q.memcpy(back.data(), ptrs[e][i], kRefillSlot).wait();
+            for (uint8_t b : back) {
+                out.refilled = out.refilled && b == kNewByte;
+            }
+        }
+    }
+    for (auto & v : slots) {
+        v.clear();
+    }
+    ring.release();
+    CHECK(drain_retained_handles(true), "the refill case's retained-handle drain completes");
+    out.ran = true;
+    return out;
+}
+
+// Case 4: a region's refill starts only after its readers are done, in both halves and across the tail wrap, and
+// the pinned source outlives its copies. The ungated control must corrupt a reader, or the gated arm proves nothing.
+static void test_refill_follows_readers_in_both_halves(sycl::queue & q, int device) {
+    unified_cache * cache = get_unified_cache_for_device(device);
+    sycl::queue &   bcs   = cache->get_bcs_queue();
+    CHECK(!(bcs == cache->get_queue()) && &bcs != &cache->get_queue(),
+          "the BCS queue is not the compute queue (else no overlap is possible and every row below is moot)");
+
+    const refill_outcome control = run_refill_case(q, bcs, device, false);
+    CHECK(control.ran && control.refilled, "control: the ungated refills land in both halves");
+    CHECK(control.copy_done_in_blocker,
+          "control: an ungated refill completes while the readers are still blocked (the device overlapped it)");
+    CHECK(!control.old_bytes_seen && control.new_bytes_seen,
+          "control: without the read gate the readers see the refill's bytes, so the probe can tell the gate's effect");
+
+    const refill_outcome gated = run_refill_case(q, bcs, device, true);
+    CHECK(gated.ran && gated.refilled, "gated: both halves are refilled once their readers are done");
+    CHECK(gated.wrapped_same_slots, "the third and fourth epochs reuse the first and second epochs' slots in order");
+    CHECK(!gated.copy_ran_early, "gated: no refill copy completed before the readers' blocker was let go");
+    CHECK(gated.old_bytes_seen && !gated.new_bytes_seen,
+          "gated: every reader of both halves read its window's old bytes");
+}
+
 // Holds `bytes` of the WEIGHT zone as an owned allocation, or an invalid handle when the zone refuses.
 static mem_handle hold_weight_bytes(int device, size_t bytes) {
     allocation_result allocation =
@@ -648,6 +843,7 @@ int main() {
     test_regions_and_release(q, device, held_before);
     test_refused_geometries(device);
     test_gate_orders_reuse_on_device(q, device);
+    test_refill_follows_readers_in_both_halves(q, device);
 
     CHECK(drain_retained_handles(true), "the final retained-handle drain completes");
     if (g_zone_managed) {

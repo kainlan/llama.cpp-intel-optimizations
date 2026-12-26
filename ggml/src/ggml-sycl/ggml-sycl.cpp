@@ -42,6 +42,7 @@
 #include <numeric>
 #include <optional>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -113,9 +114,12 @@
 #include "ggml-sycl/dispatch-tuning.hpp"
 #include "ggml-sycl/dsv4-hc.hpp"
 #include "ggml-sycl/element_wise.hpp"
+#include "ggml-sycl/env-default-on.hpp"
 #include "ggml-sycl/exit-settle.hpp"
 #include "ggml-sycl/expert-slot.hpp"
+#include "ggml-sycl/f16-dot4.hpp"
 #include "ggml-sycl/f32-small-gemv.hpp"
+#include "ggml-sycl/fattn-qsa-rows.hpp"
 #include "ggml-sycl/fattn.hpp"
 #include "ggml-sycl/fused-gemm.hpp"
 #include "ggml-sycl/fusion-alias.hpp"
@@ -123,8 +127,10 @@
 #include "ggml-sycl/getrows.hpp"
 #include "ggml-sycl/graph-phase.hpp"
 #include "ggml-sycl/graph-recorder-scope.hpp"
+#include "ggml-sycl/graph-signature.hpp"
 #include "ggml-sycl/host-weight-alias.hpp"
 #include "ggml-sycl/kernel-selection.hpp"
+#include "ggml-sycl/kv-decode-room-slots.hpp"
 #include "ggml-sycl/kv-region-registry.hpp"
 #include "ggml-sycl/l144i-probe.hpp"
 #include "ggml-sycl/lazy-gather.hpp"
@@ -136,6 +142,7 @@
 #include "ggml-sycl/model-lifecycle-probe.hpp"
 #include "ggml-sycl/moe-bf16-direct.hpp"
 #include "ggml-sycl/moe-bf16-grouped.hpp"
+#include "ggml-sycl/moe-decode-census.hpp"
 #include "ggml-sycl/moe-exec-cost.hpp"
 #include "ggml-sycl/moe-host-island.hpp"
 #include "ggml-sycl/moe-hybrid-record.hpp"
@@ -162,6 +169,8 @@
 #include "ggml-sycl/q4-prompt.hpp"
 #include "ggml-sycl/quantize.hpp"
 #include "ggml-sycl/queue-profiling.hpp"
+#include "ggml-sycl/qwen4-decode-gdn.hpp"
+#include "ggml-sycl/qwen4-decode-moe.hpp"
 #include "ggml-sycl/repeat_back.hpp"
 #include "ggml-sycl/residency-probe.hpp"
 #include "ggml-sycl/runtime-context-section.hpp"
@@ -175,6 +184,7 @@
 #include "ggml-sycl/tenant-claim-scope.hpp"
 #include "ggml-sycl/tlsf-allocator.hpp"
 #include "ggml-sycl/top-k-mask.hpp"
+#include "ggml-sycl/top-k-rows.hpp"
 #include "ggml-sycl/topk.hpp"
 #include "model-lifecycle.hpp"
 #include "sycl-kernel-profiler.hpp"
@@ -190,7 +200,12 @@
 // Failpoint seams for the transactional staging-replacement region. Compiled
 // only into the private-fixture objects, so the ordinary DSO gains no symbol.
 #if defined(GGML_SYCL_PRIVATE_TESTING)
+#    include "tests/q4r-dot4-witness.hpp"
+#    include "tests/q4r-split-policy.hpp"
 #    include "tests/staging-replacement-failpoint-seam.hpp"
+q4r::witness      q4r::capture;
+q4r::fixture      q4r::probe;
+q4r::split_policy q4r::splits;
 #endif
 
 // The XMX GEMM dispatch sites below call ggml_sycl_xmx_available() and
@@ -574,7 +589,7 @@ static bool ggml_sycl_graph_diag_enabled() {
 // Owner ruling (round 9, decode replay now proven correct -- see task
 // comment log, dyi3 c-z3di): default UNSET is now AUTO, the observation-
 // gated mode (engage only for FA nodes this dispatcher has observed
-// reaching the graph-replay-safe ESIMD partitioned decode kernel, see
+// reaching a graph-replay-safe decode kernel, see
 // fa_decode_kernel_observation in common.hpp) -- also reachable via the
 // literal string "auto" as an explicit spelling of the default. "1" (or
 // any nonzero integer) force-engages the graph regardless of the
@@ -688,7 +703,20 @@ static bool ggml_sycl_fa_mask_sinks_refresh_safe(const ggml_cgraph * cgraph) {
         if (!node || node->op != GGML_OP_FLASH_ATTN_EXT) {
             continue;
         }
-        if (!tensor_refresh_safe(node->src[3]) || !tensor_refresh_safe(node->src[4])) {
+        if (!tensor_refresh_safe(node->src[3]) || !tensor_refresh_safe(node->src[4]) ||
+            !tensor_refresh_safe(node->src[5])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// fa_decode_kernel_obs counts one-row dispatches only, so its clearance covers one-row attention only. A check batch
+// (2 to 4 rows) is decode too, but it takes other attention kernels, and no recording of those has been verified.
+static bool ggml_sycl_fa_one_row(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node && node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0] && node->src[0]->ne[1] > 1) {
             return false;
         }
     }
@@ -10759,6 +10787,43 @@ static ggml_sycl_execution_state_snapshot ggml_sycl_take_execution_state_snapsho
     return ggml_sycl_execution_snapshot_locked(ctx);
 }
 
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+static q4r::binding q4r_binding(const ggml_backend_sycl_context & ctx, const sycl::queue * queue) {
+    std::lock_guard<std::mutex> lock(ctx.execution_state_mutex);
+    return { { ctx.execution_root_model_id, ctx.execution_root_load_txn_id, ctx.execution_root_slot,
+               ctx.execution_root_slot_generation }, ctx.execution_context_id, queue, ctx.device };
+}
+
+static bool q4r_direct_only() {
+#    ifdef GGML_SYCL_GRAPH
+    const auto & g = g_graph_diag_counters;
+    return g_ggml_sycl_disable_graph && !g.full_record_attempts && !g.full_replay && !g.rerecord_attempts &&
+           !g.seg_record_attempts && !g.seg_replay && !g.direct_graphlet_record && !g.direct_graphlet_replay &&
+           !g.block_graphlet_record && !g.block_graphlet_replay && !g.sequence_graphlet_record &&
+           !g.sequence_graphlet_replay;
+#    else
+    return true;
+#    endif
+}
+
+// The private process owns exactly one capture. Include failures delivered after
+// its last graph boundary, even during model/context destruction.
+bool q4r::clean_teardown() {
+    return q4r::probe.valid() && q4r_direct_only() && !ggml_sycl_async_failure_since({ 0, 0, 0 });
+}
+
+bool q4r_fixture_scratch_ok(ggml_backend_t backend) {
+    auto * ctx = ggml_sycl::test_get_backend_ctx(backend);
+    if (!ctx || ctx->device != 0 || q4r::capture.enabled()) {
+        return false;
+    }
+    auto &       buffer = ctx->dequant_f16_src1_scratch;
+    const auto & stats = buffer.stats(0);
+    return buffer.capacity(0) == q4r::budget && stats.allocs == 1 && !stats.op_growths &&
+           stats.peak_demand <= q4r::budget && q4r::clean_teardown();
+}
+#endif
+
 // A dispatch scope holds the backend's tracked graph open while graph_compute dispatches nodes: an op in it reads the
 // invocation's identity (the Q1_0/NVFP4 direct route takes its authority from it), and every kernel it enqueues belongs
 // to that invocation. Submitting, releasing, quarantining or clearing the graph before the scope closes breaks both,
@@ -12499,6 +12564,175 @@ struct ggml_sycl_host_tenants_install_guard {
 
     void keep() { id = 0; }
 };
+
+// The held device room of the decode KV, one holder a device (kv-decode-room-slots.hpp).  Allocated once and never
+// destroyed, like the KV region registries, so a backend freed during static destruction still finds it.
+static ggml_sycl::kv_decode_room_hold & ggml_sycl_kv_decode_room_hold(int device) {
+    static ggml_sycl::kv_decode_room_hold * const holds = new ggml_sycl::kv_decode_room_hold[GGML_SYCL_MAX_DEVICES];
+    return holds[device];
+}
+
+// One layer's slot of the room: an owner-first allocation in the device's KV zone, never spilled past it.  The handle
+// holds the allocation and its last drop frees it.  A null handle refuses.
+static ggml_sycl::kv_region_handle ggml_sycl_kv_decode_room_slot_alloc(int                                    device,
+                                                                       const ggml_sycl::kv_decode_room_slot & slot) {
+    auto *        cache = ggml_sycl::get_unified_cache_for_device(device);
+    sycl::queue * queue = cache ? &cache->get_queue() : &ggml_sycl_get_device(device).default_queue();
+
+    ggml_sycl::alloc_request req{};
+    req.queue                               = queue;
+    req.device                              = device;
+    req.size                                = slot.bytes();
+    req.alignment                           = ggml_sycl::KV_DECODE_ROOM_ALIGNMENT;
+    req.intent.role                         = ggml_sycl::alloc_role::KV;
+    req.intent.category                     = ggml_sycl::runtime_category::KV_CACHE;
+    req.intent.cohort_id                    = ggml_sycl::KV_DECODE_ROOM_COHORT;
+    req.intent.lifetime                     = ggml_sycl::alloc_lifetime::DEVICE;
+    req.intent.owner                        = { ggml_sycl::alloc_owner_kind::DEVICE, static_cast<uint64_t>(device) };
+    req.intent.constraints.must_device      = true;
+    req.intent.constraints.prefer_vram_zone = ggml_sycl::vram_zone_id::KV;
+    req.intent.constraints.forbid_vram_zone_spill = true;
+    ggml_sycl::allocation_result allocation       = ggml_sycl::unified_allocate_owner(req);
+    if (!allocation) {
+        return nullptr;
+    }
+    auto handle = std::make_shared<ggml_sycl::mem_handle>(
+        ggml_sycl::mem_handle::from_owned_alloc(std::move(allocation.owner), GGML_LAYOUT_AOS));
+    const auto resolved = handle->resolve(device);
+    if (!resolved.ptr || !resolved.on_device) {
+        return nullptr;
+    }
+    return handle;
+}
+
+// Give a context the device room the published plan of its model holds: join the room already held on its device, else
+// allocate every slot.  A plan that asked for none does nothing.  A refusal does not fail the publish: it is said once
+// at WARN and the context opens as it does with no room.
+static void ggml_sycl_kv_decode_room_open(const ggml_backend_sycl_context * ctx, const ggml_sycl_model_token & model) {
+    if (!ctx || ctx->device < 0 || ctx->device >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    ggml_sycl::kv_decode_room room;
+    int                       plan_device = -1;
+    size_t                    displaced   = 0;
+    bool                      serves      = false;
+    {
+        std::lock_guard lock(g_tensor_inventory_mutex);
+        const auto      live = ggml_sycl::lifecycle_select_placement_plan(model.model_id, model.load_txn_id, model.slot,
+                                                                          model.slot_generation);
+        if (!live || !live->plan) {
+            return;
+        }
+        room        = live->plan->decode_room;
+        plan_device = live->plan->device_id;
+        displaced   = live->plan->decode_room_displaced_triplets;
+        serves      = ggml_sycl::kv_decode_room_serves(live->plan->planner_kv_unified, live->plan->planner_n_seq_max);
+    }
+    if (room.refusal == ggml_sycl::kv_decode_room_refusal::OFF) {
+        return;
+    }
+
+    // One line a load: a republish of the same model says nothing again.
+    static std::mutex         said_mutex;
+    static std::set<uint64_t> said_held;
+    static std::set<uint64_t> said_refused;
+    const auto                say_refused = [&](const char * why) {
+        std::lock_guard<std::mutex> lock(said_mutex);
+        if (said_refused.insert(model.load_txn_id).second) {
+            GGML_LOG_WARN("[KV-ROOM] device %d: asked for the decode KV room and held none: %s\n", ctx->device, why);
+        }
+    };
+
+    if (!room.held()) {
+        say_refused(ggml_sycl::kv_decode_room_refusal_name(room.refusal));
+        return;
+    }
+    if (plan_device != ctx->device) {
+        say_refused("the plan's device is not this backend's");
+        return;
+    }
+    if (!serves) {
+        say_refused("the context has more than one KV stream, so it builds no room");
+        return;
+    }
+    const uint64_t exec_id = ggml_sycl_context_execution_id(ctx);
+    if (exec_id == 0) {
+        say_refused("the context has no execution identity");
+        return;
+    }
+    ggml_sycl::kv_decode_room_hold & hold  = ggml_sycl_kv_decode_room_hold(ctx->device);
+    auto                             table = hold.join(exec_id);
+    if (!table) {
+        uint32_t refused_slot = 0;
+        auto     made         = ggml_sycl::kv_decode_room_table::reserve(
+            room,
+            [&](const ggml_sycl::kv_decode_room_slot & s) {
+                return ggml_sycl_kv_decode_room_slot_alloc(ctx->device, s);
+            },
+            &refused_slot);
+        if (!made) {
+            const std::string why = "the device allocation of layer slot " + std::to_string(refused_slot) +
+                                    " failed (room " + std::to_string(room.bytes) + " bytes)";
+            say_refused(why.c_str());
+            return;
+        }
+        table = hold.install(exec_id, std::move(made));
+    }
+    std::lock_guard<std::mutex> lock(said_mutex);
+    if (said_held.insert(model.load_txn_id).second) {
+        GGML_LOG_WARN(
+            "[KV-ROOM] device %d: held the decode KV room: %zu layer slots of %u cells, %zu bytes (%.1f MiB), "
+            "%zu expert triplets displaced; GGML_SYCL_KV_DECODE_ROOM=0 turns it off\n",
+            ctx->device, table->n_slots(), table->n_cells(), table->bytes(), table->bytes() / (1024.0 * 1024.0),
+            displaced);
+        if (table->n_cells() != room.n_cells || table->bytes() != room.bytes) {
+            GGML_LOG_WARN(
+                "[KV-ROOM] device %d: that room was held for another context; this model's plan asked for %u cells "
+                "and %zu bytes\n",
+                ctx->device, room.n_cells, room.bytes);
+        }
+    }
+}
+
+// The context ended.  The last one that joined the room releases it.  Never throws.
+static void ggml_sycl_kv_decode_room_drop(int device, uint64_t context_id) noexcept {
+    if (context_id == 0 || device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    ggml_sycl_kv_decode_room_hold(device).drop(context_id);
+}
+
+// The same for a context whose id the execution API ends.  That resets the bindings, so the backends' destructors
+// read no id afterwards.  A device the context never joined ignores it.
+static void ggml_sycl_kv_decode_room_drop_ended(uint64_t context_id) noexcept {
+    for (int device = 0; device < GGML_SYCL_MAX_DEVICES; ++device) {
+        ggml_sycl_kv_decode_room_drop(device, context_id);
+    }
+}
+
+// Whether `device` holds the slots of its decode KV room already.
+static bool ggml_sycl_kv_decode_room_slots_held(int device) {
+    return static_cast<bool>(ggml_sycl_kv_decode_room_hold(device).held());
+}
+
+// The bytes `plan`'s decode KV room will take on `device` and does not hold yet.  The zone still shows them free, so a
+// reader of that free space has to take them off.
+static size_t ggml_sycl_kv_decode_room_pending_bytes(const ggml_sycl::placement_plan & plan, int device) {
+    if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
+        return 0;
+    }
+    return ggml_sycl::kv_decode_room_unheld_bytes(
+        plan.decode_room, plan.device_id, device, ggml_sycl_kv_decode_room_slots_held(device),
+        ggml_sycl::kv_decode_room_serves(plan.planner_kv_unified, plan.planner_n_seq_max));
+}
+
+// The same room as the slot allocations the KV zone model has to make before the KV layers.
+static std::vector<size_t> ggml_sycl_kv_decode_room_pending_slot_bytes(const ggml_sycl::placement_plan & plan,
+                                                                       int                               device) {
+    return ggml_sycl::kv_decode_room_unheld_slot_bytes(
+        plan.decode_room, plan.device_id, device, ggml_sycl_kv_decode_room_slots_held(device),
+        ggml_sycl::kv_decode_room_serves(plan.planner_kv_unified, plan.planner_n_seq_max));
+}
 
 // The end of an execution context is the end of its id, and the registry entries it keyed (the host
 // reservation and the published section) go with it: the backend destructor drops them too, but only
@@ -14985,7 +15219,9 @@ static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_measu
         const size_t budget = load_plan.multi_device && i < load_plan.per_device_vram_budgets.size() ?
                                   load_plan.per_device_vram_budgets[i] :
                                   load_plan.vram_budget;
-        size_t       non_kv = load_plan.weight_vram_bytes;
+        const size_t room =
+            ggml_sycl::kv_decode_room_serves(shape.kv_unified, shape.n_seq_max) ? load_plan.decode_room.bytes : 0;
+        size_t non_kv = load_plan.weight_vram_bytes + room;
         if (load_plan.multi_device) {
             const size_t used = i < load_plan.per_device_vram.size() ? load_plan.per_device_vram[i] : 0;
             const size_t kv   = load_plan.device_kv_vram_bytes(device);
@@ -15347,6 +15583,12 @@ ggml_sycl_execution_result ggml_backend_sycl_execution_context_drain_terminal_ev
             return ggml_sycl_execution_c_result(rc);
         }
         ggml_sycl_execution_drain_context_terminal_events(context.value);
+        // The recorded graphs bake USM pointers, including the control-host allocations this teardown retires next.
+        // They must be destroyed before those, exactly as ~ggml_backend_sycl_context does.
+        ggml_sycl_execution_for_each_bound_backend(
+            context.value, [](ggml_backend_sycl_context * backend_ctx, const ggml_sycl_execution_backend_binding &) {
+                sycl_exec_graph_clear_active(backend_ctx, "context-drain");
+            });
         return GGML_SYCL_EXECUTION_OK;
     } catch (const std::bad_alloc &) {
         return ggml_sycl_execution_caught_bad_alloc();
@@ -15519,6 +15761,7 @@ ggml_sycl_execution_result ggml_backend_sycl_execution_context_finish_drain(ggml
             return ggml_sycl_execution_c_result(rc);
         }
         ggml_sycl_execution_clear_bindings_for_context(ticket.context_id.value);
+        ggml_sycl_kv_decode_room_drop_ended(ticket.context_id.value);
         std::unique_ptr<ggml_sycl_control_host_alloc_batch_storage> consume(storage);
         batch->opaque = nullptr;
         batch->count = 0;
@@ -15540,6 +15783,7 @@ ggml_sycl_execution_result ggml_backend_sycl_execution_context_close_if_idle(ggm
         const auto rc = ggml_sycl::execution::global_registry().close_context_if_idle({ context.value });
         if (rc == ggml_sycl::execution::error::OK) {
             ggml_sycl_execution_clear_bindings_for_context(context.value);
+            ggml_sycl_kv_decode_room_drop_ended(context.value);
         }
         return ggml_sycl_execution_c_result(rc);
     } catch (const std::bad_alloc &) {
@@ -16139,9 +16383,9 @@ static bool ggml_sycl_execution_recover_and_release_graph(ggml_backend_sycl_cont
 // DUPLICATED SEQUENCE -- KEEP BOTH IN STEP. The body below -- wait (a wait that throws is recorded in the latch and
 // goes straight to the abort) -> clear the event fields -> release, else recover and release, else abort -> retire --
 // is a near-verbatim twin of the lambda in ggml_sycl_execution_drain_context_terminal_events(). The duplication is
-// deliberate (the call sites genuinely differ: one context vs one backend, begin vs teardown, and only teardown clears
-// the executable graph), but the ORDERING is a correctness invariant shared by both. Any change to that ordering, to
-// the unproven-wait fallback, or to which event is waited on must be applied to the other function in the same commit.
+// deliberate (the call sites genuinely differ: one context vs one backend, begin vs teardown or hand-off), but the
+// ORDERING is a correctness invariant shared by both. Any change to that ordering, to the unproven-wait fallback, or to
+// which event is waited on must be applied to the other function in the same commit.
 static void ggml_sycl_execution_drain_own_terminal(ggml_backend_sycl_context * ctx) noexcept {
     if (!ctx) {
         return;
@@ -16192,7 +16436,11 @@ static void ggml_sycl_execution_drain_own_terminal(ggml_backend_sycl_context * c
     ggml_sycl_execution_try_retire_terminal(ctx);
 }
 
-// The unlocked terminal wait of the teardown sequence, scoped to one context.
+// The unlocked terminal wait, scoped to one context. Two callers: the teardown sequence, and a sibling context that
+// finds the device still claimed by this one's finished graph (ggml_sycl_execution_begin_dispatch_graph). Only teardown
+// drops the context's recorded graphs, in ggml_backend_sycl_execution_context_drain_terminal_events(): the hand-off
+// retires no allocation a recording names, and an MTP target and its draft context hand the device over on every check
+// batch, so dropping them there kept the target from ever replaying (llama.cpp-1yvn).
 //
 // A context that ran graphs still owns its per-device execution token when the
 // caller reaches teardown: the deferred-decode exit path leaves the invocation
@@ -16243,10 +16491,6 @@ static void ggml_sycl_execution_drain_context_terminal_events(uint64_t context_i
                 ggml_sycl_execution_abort_and_release_graph(backend_ctx);
             }
             ggml_sycl_execution_try_retire_terminal(backend_ctx);
-            // The recorded executable graph bakes USM pointers, including the
-            // control-host allocations the drain is about to retire. It must be
-            // destroyed before them, exactly as ~ggml_backend_sycl_context does.
-            sycl_exec_graph_clear_active(backend_ctx, "context-drain");
         });
 }
 
@@ -16436,6 +16680,13 @@ static_assert(offsetof(ggml_sycl_tensor_inventory, lazy_table_count) == 200, "la
 static_assert(offsetof(ggml_sycl_tensor_inventory, n_ubatch_measure) == 204, "n_ubatch_measure moved");
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys) == 208, "kv_layer_phys moved");
 static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys_count) == 216, "kv_layer_phys_count moved");
+static_assert(offsetof(ggml_sycl_tensor_inventory, kv_decode_room_arch) == 220, "kv_decode_room_arch left the padding");
+static_assert(offsetof(ggml_sycl_tensor_inventory, kv_decode_room_hints) == 221,
+              "kv_decode_room_hints left the padding");
+static_assert(ggml_sycl::KV_DECODE_ROOM_HINT_SPLIT_STREAMS == GGML_SYCL_KV_HINT_SPLIT_STREAMS &&
+                  ggml_sycl::KV_DECODE_ROOM_HINT_NO_FLASH_ATTN == GGML_SYCL_KV_HINT_NO_FLASH_ATTN &&
+                  ggml_sycl::KV_DECODE_ROOM_HINT_NOT_F16 == GGML_SYCL_KV_HINT_NOT_F16,
+              "the planner's KV hint bits are the inventory's");
 static_assert(sizeof(ggml_sycl_lazy_table_info) == 88, "ggml_sycl_lazy_table_info layout changed");
 static_assert(offsetof(ggml_sycl_lazy_table_info, name) == 0, "lazy table name moved");
 static_assert(offsetof(ggml_sycl_lazy_table_info, type) == 8, "lazy table type moved");
@@ -16497,9 +16748,10 @@ static ggml_sycl_dense_scratch_planned ggml_sycl_plan_load_dense_scratch(int    
     const bool                         f16_drawable = ggml_sycl_dequant_f16_scratch_drawable();
     ggml_sycl::zone_dequant_f16_inputs f16;
     if (f16_drawable) {
-        f16.weight_bytes = maxima.dequant_f16_weight_bytes;
-        f16.pairs        = maxima.dequant_f16_pairs;
-        f16.chunked      = maxima.dequant_f16_chunked;
+        f16.weight_bytes              = maxima.dequant_f16_weight_bytes;
+        f16.pairs                     = maxima.dequant_f16_pairs;
+        f16.src1_head_bytes_per_token = maxima.dequant_f16_src1_head_bytes_per_token;
+        f16.chunked                   = maxima.dequant_f16_chunked;
     }
     f16.src1_bytes_per_token = ggml_sycl::zone_dense_src1_planned_bytes_per_token(
         f16_drawable, maxima.dequant_f16_src1_bytes_per_token, ggml_sycl_bf16_onednn_scratch_drawable(),
@@ -16554,6 +16806,7 @@ static std::vector<ggml_sycl::placement_tensor_info> ggml_sycl_inventory_planner
             }
         }
         info.get_rows_only     = t.get_rows_only;
+        info.rows_per_token    = std::max<uint32_t>(t.rows_per_token, 1);
         info.model_shape_count = t.model_shape_count;
         detail.push_back(std::move(info));
     }
@@ -16735,7 +16988,7 @@ static void ggml_sycl_put_back_ring_terms(int device, const ggml_sycl::load_publ
     with_ring.restore(device, ggml_sycl::LOAD_PUBLISHED_GROUP_RING | ggml_sycl::LOAD_PUBLISHED_GROUP_GRAPH |
                                   ggml_sycl::LOAD_PUBLISHED_GROUP_NONFA | ggml_sycl::LOAD_PUBLISHED_GROUP_CONTROL |
                                   ggml_sycl::LOAD_PUBLISHED_GROUP_SCATTER | ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMVQ |
-                                  ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMID);
+                                  ggml_sycl::LOAD_PUBLISHED_GROUP_MOE_MMID | ggml_sycl::LOAD_PUBLISHED_GROUP_QWEN4_GDN);
 }
 
 // The per-device planner inputs an inventory carries, as ggml_sycl_inventory_publish_planner_inputs() published them.
@@ -16917,6 +17170,11 @@ static void ggml_sycl_inventory_fill_kv_info(ggml_sycl::placement_kv_info &     
     // Which order the single-device planner packs routed experts in when they do not all fit: read here, the one
     // intake, so a test can set the field directly and the planner never reads the environment itself.
     kv.moe_spread              = ggml_sycl::placement_moe_spread_enabled();
+    // llama.cpp-0f3w, llama.cpp-s3fq: the device room of the decode KV is asked for unless GGML_SYCL_KV_DECODE_ROOM=0,
+    // read here, the one intake, and only for a model whose architecture builds one; any other plan is unchanged.
+    kv.decode_room_cells =
+        ggml_sycl::kv_decode_room_wanted_cells(std::getenv("GGML_SYCL_KV_DECODE_ROOM"), inventory->kv_decode_room_arch);
+    kv.decode_room_hints = inventory->kv_decode_room_hints;
     // The lazy tables (th32 §4.1), an inventory class of their own: copied here, the one intake, and never into the
     // tensor rows, so no table enters g_tensor_inventory_detail and no zone maximum the rows size ever counts it. Every
     // entry point refuses a count with no array (ggml_sycl_inventory_malformed), so the copy reads what the count
@@ -17012,15 +17270,17 @@ static void populate_inventory_globals(ggml_backend_sycl_context * ctx, const gg
                       dense_planned.mmq_src1 ? "" : unplanned);
         GGML_LOG_INFO(
             "[SYCL-PLAN] dense f16 dequant scratch: %.1f MB (weights %.1f MB + %zu B/token x n_ubatch=%u, RUNTIME "
-            "zone; the src1 row is the wider of the f16 arm's %zu and the BF16 oneDNN route's %zu B/token; a "
-            "%.1f MB weight that can run in chunks counts only where it does not)%s\n",
+            "zone; the src1 row is the wider of the f16 arm's %zu and the BF16 oneDNN route's %zu B/token; the f16 "
+            "convolution's row at or below %lld rows: %zu B/token; a %.1f MB weight that can run in chunks counts only "
+            "where it does not)%s\n",
             ggml_sycl::unified_cache_get_planned_dequant_f16_scratch_bytes(ctx->device) / (1024.0 * 1024.0),
             inventory_maxima.dequant_f16_weight_bytes / (1024.0 * 1024.0),
             ggml_sycl::zone_dense_src1_planned_bytes_per_token(
                 ggml_sycl_dequant_f16_scratch_drawable(), inventory_maxima.dequant_f16_src1_bytes_per_token,
                 ggml_sycl_bf16_onednn_scratch_drawable(), inventory_maxima.bf16_onednn_src1_bytes_per_token),
             dense_n_ubatch, inventory_maxima.dequant_f16_src1_bytes_per_token,
-            inventory_maxima.bf16_onednn_src1_bytes_per_token,
+            inventory_maxima.bf16_onednn_src1_bytes_per_token, (long long) ggml_sycl::f16_dot4_untiled_rows,
+            inventory_maxima.dequant_f16_src1_head_bytes_per_token,
             inventory_maxima.dequant_f16_chunked.weight_bytes / (1024.0 * 1024.0),
             dense_planned.dequant_f16 ? "" : unplanned);
     }
@@ -17662,7 +17922,7 @@ struct ggml_sycl_stage_ring_published {
 
     static ggml_sycl_stage_ring_published snapshot(int device) {
         ggml_sycl_stage_ring_published published;
-        published.terms                           = ggml_sycl::load_published_terms::snapshot(device);
+        published.terms = ggml_sycl::load_published_terms::snapshot(device, g_placement_kv_info.load_owner);
         published.inventory_weight_slot_bytes     = g_tensor_inventory_pp_moe_onednn_weight_slot_bytes;
         published.inventory_activation_slot_bytes = g_tensor_inventory_pp_moe_onednn_activation_slot_bytes;
         published.inventory_output_slot_bytes     = g_tensor_inventory_pp_moe_onednn_output_slot_bytes;
@@ -17904,6 +18164,7 @@ static bool compute_and_store_plan_for_inventory(ggml_backend_sycl_context * ctx
     g_placement_kv_info.host_budget_cap         = ggml_sycl::host_ledger_budget_cap();
     // The load a STORAGE decline line names (§3.3): this thread's staged transaction, 0 for a direct planner entry.
     g_placement_kv_info.lazy_load_txn           = g_sycl_plan_load_effect_txn;
+    g_placement_kv_info.load_owner              = g_sycl_plan_load_effect_owner;
     const auto & info                          = ggml_sycl_info();
     if (ggml_sycl_plan_multi_device(is_moe)) {
         // P4.5: Multi-device placement
@@ -17945,7 +18206,7 @@ static bool compute_and_store_plan_for_inventory(ggml_backend_sycl_context * ctx
         // The planner terms as they stand before the plan, for a ring drop to put back (the single-device branch takes
         // its own snapshot, published_before, for the plans with the micro-batch room as well).
         const ggml_sycl::planner_published_terms terms_before_plan =
-            ggml_sycl::planner_published_terms::snapshot(ctx->device);
+            ggml_sycl::planner_published_terms::snapshot(ctx->device, g_placement_kv_info.load_owner);
         plan_candidate = plan_multi_device();
         switch (ggml_sycl_stage_drop_displacing_ring(ctx->device, plan_candidate, terms_before_plan)) {
             case ggml_sycl_stage_ring_drop::KEPT:
@@ -18020,7 +18281,7 @@ static bool compute_and_store_plan_for_inventory(ggml_backend_sycl_context * ctx
         // publishes as it plans are kept as they stand here, where the entry ensure above found the zones hold them;
         // the micro-batch's publish just below writes the ring and the dense scratch, none of these.
         const ggml_sycl::planner_published_terms published_before =
-            ggml_sycl::planner_published_terms::snapshot(ctx->device);
+            ggml_sycl::planner_published_terms::snapshot(ctx->device, g_placement_kv_info.load_owner);
         // An explicit micro-batch's PP MoE oneDNN scratch ring: the planner holds the RUNTIME room the ring needs
         // against the routed experts. Every stage of the load re-publishes the ring and the dense scratch at the load's
         // planning shape, so a zone that an earlier stage of the load, or an earlier load in the process, already grew
@@ -19407,6 +19668,7 @@ static std::vector<ggml_sycl::placement_plan> ggml_sycl_plan_dry_run_plans(
     kv.host_budget_share       = budget.share;
     kv.host_budget_cap         = budget.cap;
     kv.lazy_load_txn           = 0;  // no load is open: a decline line names load=0, never the last load's transaction
+    kv.load_owner              = {};  // and no model owns the terms this plans
     lazy_infos                = kv.lazy_tables;
     if (kv.n_ubatch_context != 0) {
         GGML_LOG_INFO(
@@ -19709,8 +19971,11 @@ static uint32_t ggml_sycl_largest_fitting_n_ctx(const ggml_sycl::placement_plan 
 // from the ring's slots, not from its planned placement, which a model load
 // resets while the ring a previous context left may still exist. Another
 // device's ring bytes stay counted as used, which can only make a
-// multi-device "-c" hint smaller. The "-c" hints, the KV re-fit and the ring's
-// admission all read this number. `keep_draft_room` takes off the room `plan`
+// multi-device "-c" hint smaller. A decode KV room `plan` asks for and no
+// context holds yet is always taken off: this publish allocates it after the
+// KV's place is chosen, and the live headroom still counts it as free. The "-c"
+// hints, the KV re-fit and the ring's admission all read this number.
+// `keep_draft_room` takes off the room `plan`
 // keeps for a draft model (ggml_sycl_draft_room_kept, llama.cpp-wr5u). The
 // draft's room may cost the target speed, never a context, so the "-c" hints
 // and the KV fit of a publish read without it (ggml_sycl_kv_takes_draft_room()
@@ -19734,6 +19999,8 @@ static size_t ggml_sycl_kv_capacity_live(const ggml_sycl::placement_plan & plan,
     if (device == ring_device) {
         capacity += ggml_sycl::unified_cache_get_pp_moe_onednn_kv_zone_bytes_held(device);
     }
+    const size_t room = ggml_sycl_kv_decode_room_pending_bytes(plan, device);
+    capacity          = capacity > room ? capacity - room : 0;
     if (keep_draft_room) {
         capacity -= std::min(capacity, ggml_sycl_draft_room_kept(plan, device));
     }
@@ -20075,6 +20342,8 @@ struct ggml_sycl_hold_fit_query {
     uint32_t n_ubatch;    // the rung asked about
     size_t   kv_pending;  // KV the transaction's plan places that is not live yet (F3); 0 once the context's KV exists
     bool     rung_live;   // the rung's own compute buffers exist (the realized check)
+    // The model whose rung it is; empty for the one the backend context last published for.
+    ggml_sycl::lifecycle::SlotToken model{};
 };
 
 struct ggml_sycl_hold_fit_answer {
@@ -20099,12 +20368,22 @@ static size_t ggml_sycl_hold_kv_room(int device, size_t kv_pending_bytes) {
     return ggml_sycl::zone_kv_room_for_compute(kv_largest, kv_pending_bytes);
 }
 
+// Whose hold ggml_sycl_hold_plan_at answers: the model whose rung is asked, and what the device holds for the others.
+struct ggml_sycl_hold_plan_ctx {
+    int                             device = -1;
+    ggml_sycl::lifecycle::SlotToken model{};
+    size_t                          others = 0;
+};
+
+// The most the device holds while every context of the model runs at `n_ubatch`: the model's own plan there for each of
+// them, and what the other models hold, which this model's rung does not move.
 static size_t ggml_sycl_hold_plan_at(void * ctx, uint32_t n_ubatch) {
-    size_t plan = 0;
-    if (!ggml_sycl::unified_cache_planned_dense_scratch_bytes_at(*static_cast<int *>(ctx), n_ubatch, &plan)) {
+    const ggml_sycl_hold_plan_ctx & of   = *static_cast<const ggml_sycl_hold_plan_ctx *>(ctx);
+    size_t                          plan = 0;
+    if (!ggml_sycl::unified_cache_planned_dense_scratch_bytes_at(of.device, n_ubatch, &plan, of.model)) {
         return 0;  // no plan, no hold, nothing a hold can push out
     }
-    return plan;
+    return ggml_sycl::zone_saturating_add(plan, of.others);
 }
 
 // Defined after the stream phase's claim hooks, far below the fit, since one of them,
@@ -20130,7 +20409,14 @@ static bool ggml_sycl_hold_spill_fit(const ggml_sycl_hold_fit_query & q, ggml_sy
         }
         return true;
     }
-    int                               device    = q.device;
+    ggml_sycl_hold_plan_ctx plan_ctx = { q.device, q.model, 0 };
+    if (plan_ctx.model.generation == 0) {
+        plan_ctx.model = ggml_sycl::unified_cache_get_planned_context_model(q.device, q.owner);
+    }
+    // A model the table does not know is asked with the device's own figures, which are over every model already.
+    if (plan_ctx.model.generation != 0) {
+        plan_ctx.others = ggml_sycl::unified_cache_get_planned_scratch_hold_of_others(q.device, plan_ctx.model);
+    }
     // The cache bounds one owner's records at its own limit (and counts what it refuses): the buffer holds exactly
     // that many, from the one constant.
     constexpr size_t                  kMaxRungs = ggml_sycl::kHoldRungRecordLimit;
@@ -20149,7 +20435,7 @@ static bool ggml_sycl_hold_spill_fit(const ggml_sycl_hold_fit_query & q, ggml_sy
     in.n_rungs      = ggml_sycl::unified_cache_get_hold_rung_requests(q.device, q.owner, rungs, kMaxRungs);
     in.rungs        = rungs;
     in.plan_of      = ggml_sycl_hold_plan_at;
-    in.plan_ctx     = &device;
+    in.plan_ctx     = &plan_ctx;
     // Lent bytes cost the card nothing; the part of the ring neither the planned room nor a loan covers is a demand
     // (zone_hold_fit_demand).
     in.ring_bytes   = ggml_sycl_hold_ring_uncovered(q.device);
@@ -20316,6 +20602,15 @@ void ggml_backend_sycl_compute_alloc_scope(bool enter) {
         ggml_sycl::compute_alloc_scope_enter();
     } else {
         ggml_sycl::compute_alloc_scope_leave();
+    }
+}
+
+// The device next-n rows' scope (ggml-sycl.h).
+void ggml_backend_sycl_planned_nextn_alloc_scope(bool enter) {
+    if (enter) {
+        ggml_sycl::planned_nextn_alloc_scope_enter();
+    } else {
+        ggml_sycl::planned_nextn_alloc_scope_leave();
     }
 }
 
@@ -20999,10 +21294,13 @@ struct ggml_sycl_runtime_pending_terms {
     size_t compute_term_bytes  = 0;  // the load's planned compute term
     size_t state_term_bytes    = 0;  // the load's planned state term
     size_t host_scatter_bytes  = 0;  // the planned host-expert scatter scratch this context does not hold yet
+    size_t qwen4_gdn_bytes     = 0;  // the planned Qwen4 recurrent-layer scratch this context does not hold yet
     size_t mmid_pools_bytes    = 0;  // the next plan's MMID workspace pools on the device
+    size_t nextn_dev_bytes     = 0;  // the planned device next-n rows that no buffer holds yet
 
     size_t sum() const {
-        return dense_scratch_bytes + compute_term_bytes + state_term_bytes + host_scatter_bytes + mmid_pools_bytes;
+        return dense_scratch_bytes + compute_term_bytes + state_term_bytes + host_scatter_bytes + qwen4_gdn_bytes +
+               mmid_pools_bytes + nextn_dev_bytes;
     }
 };
 
@@ -21086,13 +21384,12 @@ static void ggml_sycl_log_ring_refusal_runtime_terms(int device, const ggml_sycl
     const size_t pipeline = ggml_sycl::unified_cache_get_planned_pp_pipeline_scratch_bytes(device);
     const ggml_sycl::moe_control_requirement control =
         ggml_sycl::unified_cache_get_planned_moe_control_requirement(device);
-    const size_t host_scatter = ggml_sycl::unified_cache_get_planned_moe_host_scatter_scratch_bytes(device);
+    // Each of these over every context the loads counted, as the requirement holds them.
+    const ggml_sycl::planned_scratch_totals scratch = ggml_sycl::unified_cache_get_planned_scratch_totals(device);
     const size_t compute      = ggml_sycl::unified_cache_get_planned_compute_term_bytes(device);
     const size_t state        = ggml_sycl::unified_cache_get_planned_state_term_bytes(device);
     const size_t mmid_pool    = ggml_sycl::unified_cache_get_planned_moe_mmid_device_pool_bytes(device);
-    const size_t mmq_src1     = ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes(device);
-    const size_t dequant_f16  = ggml_sycl::unified_cache_get_planned_dequant_f16_scratch_bytes(device);
-    const size_t dense        = mmq_src1 > SIZE_MAX - dequant_f16 ? SIZE_MAX : mmq_src1 + dequant_f16;
+    const size_t dense        = ggml_sycl::zone_saturating_add(scratch.mmq_src1, scratch.dequant_f16);
     const size_t ring         = ggml_sycl::unified_cache_get_planned_pp_moe_onednn_scratch_bytes(device);
     // The ring's KV-zone part, composed as its twin unified_cache_get_planned_pp_moe_onednn_kv_zone_bytes()
     // (unified-cache.cpp) composes it, saturating included: the twin is file-local to the cache.
@@ -21115,23 +21412,30 @@ static void ggml_sycl_log_ring_refusal_runtime_terms(int device, const ggml_sycl
 
     GGML_LOG_WARN(
         "[SYCL-PLAN] %sRUNTIME zone terms (bytes): device=%d n_ubatch=%u; admission: zone=%zu used=%zu available=%zu "
-        "pending=%zu (dense_scratch=%zu compute=%zu state=%zu host_scatter_unheld=%zu mmid_pools=%zu "
-        "unattributed=%zu; txn_inputs=%d) net=%zu ring_request=%zu (weights=%zu activation=%zu output=%zu per slot, "
+        "pending=%zu (dense_scratch=%zu compute=%zu state=%zu host_scatter_unheld=%zu qwen4_gdn_unheld=%zu "
+        "mmid_pools=%zu nextn_dev_unheld=%zu unattributed=%zu; txn_inputs=%d) net=%zu ring_request=%zu (weights=%zu "
+        "activation=%zu "
+        "output=%zu per slot, "
         "depth=%u) admission_slots (activation=%zu output=%zu) candidate_kv_zone_part=%zu (activation=%d output=%d "
         "headroom=%zu kv_capacity=%zu kv=%zu compute_reserve=%zu largest_block=%zu budget_room=%zu); plan, recomputed "
         "from the terms published now (ring restored to n_ubatch=%u; on a publish dense is this transaction's "
         "re-plan): answerable=%d floor=%zu requirement=%zu zone_for_requirement=%zu fixed=%zu (pipeline=%zu "
-        "control=%zu host_scatter=%zu plan_compute=%zu plan_state=%zu mmid_pool=%zu) dense=%zu (mmq_src1=%zu "
-        "dequant_f16=%zu; dense_at_txn_start=%zu) ring_runtime=%zu (ring=%zu restored_kv_zone_part=%zu)\n",
+        "control=%zu host_scatter=%zu qwen4_gdn=%zu plan_compute=%zu plan_state=%zu mmid_pool=%zu nextn_dev=%zu) "
+        "dense=%zu "
+        "(mmq_src1=%zu "
+        "dequant_f16=%zu, over %u context(s); dense_at_txn_start=%zu) ring_runtime=%zu (ring=%zu "
+        "restored_kv_zone_part=%zu)\n",
         v.probe_mode ? "probe: " : "", device, v.n_ubatch, v.zone_bytes, v.used_bytes, v.available_bytes, pending_bytes,
         pending.dense_scratch_bytes, pending.compute_term_bytes, pending.state_term_bytes, pending.host_scatter_bytes,
-        pending.mmid_pools_bytes, unattributed, v.kv_zone ? 1 : 0, v.net_bytes, v.ring_request, v.weight_slot_bytes,
-        v.activation_bytes, v.output_bytes, v.ring_depth, a.activation_slot_bytes, a.output_slot_bytes, a.kv_zone_bytes,
-        a.activation_in_kv_zone ? 1 : 0, a.output_in_kv_zone ? 1 : 0, a.kv_zone_headroom_bytes, v.kv_capacity,
-        v.kv_zone ? v.kv_zone->kv_bytes : 0, a.compute_reserve_bytes, v.kv_largest_block,
-        v.kv_zone ? v.kv_zone->budget_room_bytes : 0, v.restored_n_ubatch, answerable ? 1 : 0, floor_bytes, requirement,
-        planned_zone, fixed, pipeline, control.bytes, host_scatter, compute, state, mmid_pool, dense, mmq_src1,
-        dequant_f16, v.kv_zone ? v.kv_zone->dense_at_txn_start_bytes : 0, ring_runtime, ring, ring_kv);
+        pending.qwen4_gdn_bytes, pending.mmid_pools_bytes, pending.nextn_dev_bytes, unattributed, v.kv_zone ? 1 : 0,
+        v.net_bytes, v.ring_request, v.weight_slot_bytes, v.activation_bytes, v.output_bytes, v.ring_depth,
+        a.activation_slot_bytes, a.output_slot_bytes, a.kv_zone_bytes, a.activation_in_kv_zone ? 1 : 0,
+        a.output_in_kv_zone ? 1 : 0, a.kv_zone_headroom_bytes, v.kv_capacity, v.kv_zone ? v.kv_zone->kv_bytes : 0,
+        a.compute_reserve_bytes, v.kv_largest_block, v.kv_zone ? v.kv_zone->budget_room_bytes : 0, v.restored_n_ubatch,
+        answerable ? 1 : 0, floor_bytes, requirement, planned_zone, fixed, pipeline, control.bytes,
+        scratch.host_scatter, scratch.qwen4_gdn, compute, state, mmid_pool,
+        ggml_sycl::unified_cache_get_planned_nextn_dev_bytes(device), dense, scratch.mmq_src1, scratch.dequant_f16,
+        scratch.contexts, v.kv_zone ? v.kv_zone->dense_at_txn_start_bytes : 0, ring_runtime, ring, ring_kv);
 }
 
 static ggml_sycl_ring_replan_result ggml_sycl_replan_pp_moe_onednn_ring(
@@ -21474,6 +21778,12 @@ static ggml_sycl::planned_dense_scratch_plan ggml_sycl_context_dense_scratch(con
     return ggml_sycl::unified_cache_get_planned_context_dense_scratch(device, ctx.planned_scratch_owner);
 }
 
+// What the live backend contexts on `d` but `asking` hold already of the scratch their models plan for them, each
+// against its own model's plan (unified_cache_planned_scratch_drawn). `model` is `asking`'s.
+static ggml_sycl::zone_scratch_totals ggml_sycl_scratch_drawn_by_others(int                               d,
+                                                                        const ggml_backend_sycl_context & asking,
+                                                                        ggml_sycl::lifecycle::SlotToken   model);
+
 // llama.cpp-kpjw: publish the RUNTIME-zone bytes a spill-capable allocation must leave free for this context's
 // planned dense scratch (the Q8_1 src1 buffer and the two f16 dequant buffers). Without it the plan is only COUNTED
 // in the zone requirement: the compute buffers of the same context ask the same zone, may spill, and filled it before
@@ -21497,6 +21807,12 @@ static ggml_sycl::planned_dense_scratch_plan ggml_sycl_context_dense_scratch(con
 // The recorded owner is the context that set its part last: the spill counters, the rung records and the WARN latches
 // are its, and a change of owner restarts them. A draft that is announced and not loaded holds a part no context owns
 // (unified_cache_hold_announced_draft_scratch).
+//
+// A model whose file has an MTP head runs two contexts on one device, one after the other in one thread, and each holds
+// its own buffers. The load says so (planned_load_term::DENSE_SCRATCH_CONTEXTS). Until the draft's context is opened its
+// whole set, the host scatter and Qwen4 recurrent-layer scratches included, is held beside the target's part
+// (unified_cache_get_planned_unopened_held_bytes), and from then on it is the draft's own part. Those two scratches are
+// in no context's part: each is claimed when the context's plan is published, before a compute buffer.
 //
 // A hold persists while a buffer is short of its plan, including for a graph that counts no node for it: such a
 // graph proves nothing about the next one (a PP graph can draw what a decode graph does not). The idle part is
@@ -21567,14 +21883,14 @@ static void ggml_sycl_mmq_src1_claim_plan(ggml_backend_sycl_context & ctx) {
 // forbidden). The scatter never allocates it: a flush stages through what is claimed here, in chunks when it has more
 // rows than the plan, so no op grows it. A claim the zone cannot meet is reported, not fatal: the producers then bind
 // no scratch and the flush makes one copy per run of adjacent rows, which is slower and equally correct.
-// Known limitation, which the Q8_1 claim has only for two contexts of one model (the zone counts one set per model):
-// the term is counted once per device in the RUNTIME zone, but every context on that device claims its own scratch, so
-// two contexts on one device over-draw the zone by one scratch.
-// Same-device concurrent contexts are unsupported until RUNTIME ownership is context-keyed (canonical contract §5,
-// llama.cpp-wld8); then the claim should draw from its own context's reservation.
+// Every context on the device claims its own model's scratch, and the RUNTIME zone holds the term once per context the
+// model's load counted (planned_scratch_totals, as for the Q8_1 claim); a context beyond that count over-draws the
+// zone by one scratch. Same-device concurrent contexts are unsupported until RUNTIME ownership is context-keyed
+// (canonical contract §5, llama.cpp-wld8); then the claim should draw from its own context's reservation.
 static void ggml_sycl_moe_host_scatter_claim_plan(ggml_backend_sycl_context & ctx) {
-    const int    d       = ctx.device;
-    const size_t planned = ggml_sycl::unified_cache_get_planned_moe_host_scatter_scratch_bytes(d);
+    const int    d = ctx.device;
+    const size_t planned =
+        ggml_sycl::unified_cache_get_planned_context_scratch(d, ctx.planned_scratch_owner).host_scatter;
     if (planned == 0 || ctx.moe_host_scatter_scratch.capacity(d) >= planned) {
         return;
     }
@@ -21591,6 +21907,30 @@ static void ggml_sycl_moe_host_scatter_claim_plan(ggml_backend_sycl_context & ct
         "per run of adjacent rows (llama.cpp-cre6)\n",
         d, planned / 1024.0, ctx.moe_host_scatter_scratch.capacity(d) / 1024.0,
         (cache ? cache->zone_available(ggml_sycl::vram_zone_id::RUNTIME) : 0) / (1024.0 * 1024.0));
+}
+
+// llama.cpp-p1ia: claim the planned scratch of the fused Qwen4 recurrent-layer stages when the runtime-context
+// transaction publishes, as the scatter scratch above and through the same allocator. A recorded graph keeps the
+// block's address, and the zone can be full by the time a graph is recorded. Every context on the device claims its
+// own model's. A claim the zone cannot meet is reported, not fatal: the first stage asks once more, and after a refusal
+// every stage of the context keeps the ordinary kernels.
+static void ggml_sycl_qwen4_gdn_claim_plan(ggml_backend_sycl_context & ctx) {
+    const int    d       = ctx.device;
+    const size_t planned = ggml_sycl::unified_cache_get_planned_context_scratch(d, ctx.planned_scratch_owner).qwen4_gdn;
+    if (planned == 0 || ctx.qwen4_gdn_scratch.capacity(d) >= planned) {
+        return;
+    }
+    if (ctx.qwen4_gdn_scratch.ensure_buffer(planned, d, *ctx.stream(d, 0)) != nullptr) {
+        GGML_LOG_INFO("[SYCL-PLAN] Qwen4 recurrent-layer scratch claimed on device %d: %.1f KB (RUNTIME zone)\n", d,
+                      ctx.qwen4_gdn_scratch.capacity(d) / 1024.0);
+        return;
+    }
+    ggml_sycl::unified_cache * cache = ggml_sycl::get_unified_cache_for_device(d);
+    GGML_LOG_WARN(
+        "[QWEN4-GDN] device %d: the planned recurrent-layer scratch (%.1f KB) could not be claimed when the plan was "
+        "published (RUNTIME zone has %.1f MB free); a stage that cannot get it keeps the ordinary kernels "
+        "(llama.cpp-p1ia)\n",
+        d, planned / 1024.0, (cache ? cache->zone_available(ggml_sycl::vram_zone_id::RUNTIME) : 0) / (1024.0 * 1024.0));
 }
 
 // llama.cpp-kpjw, kept per owner (llama.cpp-45qo): a model whose own dense scratch figure overflowed its sizing
@@ -21637,34 +21977,46 @@ static bool ggml_sycl_dense_scratch_context_refused(int                         
 // llama.cpp-kpjw: the runtime-context transaction re-plans the dense scratch at the runtime n_ubatch and drops the
 // hold while it materializes its own pools; this restores the hold on every exit that is not the success tail. A probe
 // changes nothing, so its guard is inert. The guard zeroes this context's own part and puts it back, then makes the
-// owner it found the recorded owner again, with that owner's part as it stands.
+// owner it found the recorded owner again, with that owner's part as it stands. What `model`, the transaction's own, has
+// still to open is left out of the hold for as long as the guard lives, on every exit; another model's contexts, open or
+// not, keep theirs, and so does an announced draft once a publish has set its part.
 // llama.cpp-45qo: the guard restores only the hold. The model's re-plan records this context's n_ubatch as the value
 // it last published; a rollback leaves that value in place until the context's next publish replaces it or the
 // context is destroyed and its value is removed.
 struct ggml_sycl_dense_scratch_txn_guard {
-    int      device;
-    uint64_t owner;
-    bool     active;
-    bool     committed  = false;
-    size_t   prev_part  = 0;  // this context's own part of the hold
-    uint64_t prev_owner = 0;
+    int                             device;
+    uint64_t                        owner;
+    ggml_sycl::lifecycle::SlotToken model;
+    bool                            active;
+    bool                            committed  = false;
+    size_t                          prev_part  = 0;  // this context's own part of the hold
+    uint64_t                        prev_owner = 0;
 
-    ggml_sycl_dense_scratch_txn_guard(ggml_backend_sycl_context & ctx, bool publish) :
+    ggml_sycl_dense_scratch_txn_guard(ggml_backend_sycl_context &     ctx,
+                                      ggml_sycl::lifecycle::SlotToken published,
+                                      bool                            publish) :
         device(ctx.device),
         owner(ctx.planned_scratch_owner),
+        model(published),
         active(publish) {
         if (active) {
             prev_part = ggml_sycl::unified_cache_get_planned_scratch_hold_part(device, owner);
             ggml_sycl::unified_cache_get_planned_scratch_hold_state(device, nullptr, &prev_owner);
             // The transaction places the MoE MMID pools in this zone; they are not the compute buffers the hold
-            // exists to keep out, and the ring admission already counts the plan against the zone.
+            // exists to keep out, and the ring admission already counts the plan against the zone. What this model has
+            // still to open is held apart, and is no more for the pools to respect than this context's own part. What
+            // another model has still to open is: its next context has no other claim to that room.
             ggml_sycl::unified_cache_set_planned_scratch_hold(device, 0, owner);
+            ggml_sycl::unified_cache_pause_planned_unopened_hold(device, model, true);
         }
     }
 
     void commit() { committed = true; }
 
     ~ggml_sycl_dense_scratch_txn_guard() {
+        if (active) {
+            ggml_sycl::unified_cache_pause_planned_unopened_hold(device, model, false);
+        }
         if (active && !committed) {
             ggml_sycl::unified_cache_set_planned_scratch_hold(device, prev_part, owner);
             if (prev_owner != owner) {
@@ -21677,6 +22029,47 @@ struct ggml_sycl_dense_scratch_txn_guard {
     ggml_sycl_dense_scratch_txn_guard(const ggml_sycl_dense_scratch_txn_guard &)             = delete;
     ggml_sycl_dense_scratch_txn_guard & operator=(const ggml_sycl_dense_scratch_txn_guard &) = delete;
 };
+
+// Fixed-prefix evidence: log the immutable winner, never a provisional load or a sizing probe.
+// Keep placement records distinct from the scheduler's transfer trace.
+static bool q4r_placement_enabled() {
+    const char * value = std::getenv("GGML_SYCL_Q4R_PLACEMENT");
+    return value && std::strcmp(value, "1") == 0;
+}
+
+static void q4r_report_placement(const ggml_sycl::lifecycle_plan_snapshot & snapshot, uint32_t n_ctx, uint32_t ubatch) {
+    const auto &                 plan = *snapshot.plan;
+    // Stable MMID workspaces can keep the same version across context publications.
+    static std::atomic<uint64_t> reports{ 0 };
+    char                         identity[192];
+    std::snprintf(identity, sizeof(identity), "model=%llu load=%llu slot=%u generation=%llu version=%llu sequence=%llu",
+                  (unsigned long long) snapshot.model_id, (unsigned long long) snapshot.load_txn_id, snapshot.slot,
+                  (unsigned long long) snapshot.slot_generation, (unsigned long long) snapshot.version,
+                  (unsigned long long) (reports.fetch_add(1, std::memory_order_relaxed) + 1));
+    std::fprintf(stderr,
+                 "[SYCL-Q4R-PLAN] begin device=%d ctx=%u ubatch=%u kv_slots=%zu ring_room=%zu mmvq=%zu "
+                 "mmid=%zu onednn=%zu pp_depth=%u pp_weight=%zu pp_activation=%zu pp_output=%zu pp_scratch=%zu %s\n",
+                 plan.device_id, n_ctx, ubatch, plan.kv_device.size(), plan.moe_stream_ring_reserve_bytes,
+                 plan.moe_mmvq_scratch_bytes, plan.moe_mmid_device_pool_bytes, plan.onednn_scratchpad_bytes,
+                 plan.pp_moe_onednn_ring_depth, plan.pp_moe_onednn_weight_slot_bytes,
+                 plan.pp_moe_onednn_activation_slot_bytes, plan.pp_moe_onednn_output_slot_bytes,
+                 plan.pp_moe_onednn_scratch_bytes, identity);
+    for (const auto & kv : plan.kv_device) {
+        std::fprintf(stderr, "[SYCL-Q4R-PLAN] kv slot=%d target=%d\n", kv.first, kv.second);
+    }
+    size_t count = 0;
+    for (const auto & entry : plan.entries) {
+        if (entry.expert_id < 0) {
+            continue;
+        }
+        std::fprintf(stderr,
+                     "[SYCL-Q4R-PLAN] expert layer=%d role=%s index=%d resident=%d target=%d layout=%d backing=%d\n",
+                     entry.layer_id, ggml_sycl::expert_tensor_role_name(entry.expert_role), entry.expert_id,
+                     int(entry.on_device), entry.target_device, int(entry.layout), int(entry.host_backing));
+        ++count;
+    }
+    std::fprintf(stderr, "[SYCL-Q4R-PLAN] end experts=%zu %s\n", count, identity);
+}
 
 // llama.cpp-3aos: kv_unified -- see placement_kv_info::kv_unified
 // / kv_layer_bytes_for_kind() (unified-cache.hpp) for the rationale.
@@ -21968,6 +22361,7 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
                                                               /*keep_draft_room=*/probe_mode));
             optional_layouts.push_back(
                 ggml_sycl::unified_cache_optional_layouts_snapshot(device, next_plan.multi_device));
+            optional_layouts.back().fit.ahead = ggml_sycl_kv_decode_room_pending_slot_bytes(next_plan, device);
             in.optional_layouts.push_back(optional_layouts.back().fit);
         }
         ring_readmit = ring_kv_zone_bytes > 0;
@@ -22026,6 +22420,7 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
                 device_layer_bytes[i] = ggml_sycl::kv_device_layer_alloc_bytes(in, in.devices[i]);
                 releases[i]           = ggml_sycl::unified_cache_yield_optional_layouts_begin(
                     in.devices[i], next_plan.multi_device, optional_layouts[i].pick_groups(residency.yields[i]));
+                releases[i].ahead = optional_layouts[i].fit.ahead;
                 retired_any = retired_any || releases[i].result.retired > 0;
             }
             if (retired_any) {
@@ -22449,13 +22844,15 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // llama.cpp-kpjw: the worst-case outside-arena spill the hold can cause at the n_ubatch this transaction is about
     // to publish; the check below counts it (with the non-FA scratch when flash attention is off).
     // The KV this transaction's plan adds on the device and that is not live yet (none of it for a first context, whose
-    // KV cache is created after this publish; only the growth for one that already holds KV): the zone still shows
-    // those bytes free, and they are not room for a compute buffer.
+    // KV cache is created after this publish; only the growth for one that already holds KV), and a decode KV room the
+    // plan asks for and no context holds yet: the zone still shows those bytes free, and they are not room for a
+    // compute buffer.
     const size_t kv_with_slack = ggml_sycl_device_kv_bytes_with_slack(next_plan, ctx->device);
     const size_t kv_admitted   = admitted_kv ? ggml_sycl_device_kv_bytes_with_slack(*admitted_kv, ctx->device) : 0;
-    const size_t kv_pending    = kv_with_slack > kv_admitted ? kv_with_slack - kv_admitted : 0;
+    const size_t kv_pending    = (kv_with_slack > kv_admitted ? kv_with_slack - kv_admitted : 0) +
+                              ggml_sycl_kv_decode_room_pending_bytes(next_plan, ctx->device);
     const ggml_sycl_hold_fit_query hold_query   = { ctx->device, ctx->planned_scratch_owner, next_kv_info.n_ubatch,
-                                                    kv_pending, /*rung_live=*/false };
+                                                    kv_pending,  /*rung_live=*/false,        current_token.owner };
     // The KV room this publish judged with, kept for the epoch it starts (the realized check asks over the same room).
     const size_t                   hold_kv_room = ggml_sycl_hold_kv_room(ctx->device, kv_pending);
     if (!ggml_sycl_check_nonfa_attn_scratch(ctx->device, n_ctx, next_kv_info.n_ubatch, next_plan.planner_n_head_all_max,
@@ -22514,11 +22911,10 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // term line: a refused publish leaves the re-planned figure published.
     size_t dense_at_txn_start_bytes = 0;
     {
-        const size_t mmq_src1    = ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes(ctx->device);
-        const size_t dequant_f16 = ggml_sycl::unified_cache_get_planned_dequant_f16_scratch_bytes(ctx->device);
-        dense_at_txn_start_bytes = mmq_src1 > SIZE_MAX - dequant_f16 ? SIZE_MAX : mmq_src1 + dequant_f16;
+        const auto scratch       = ggml_sycl::unified_cache_get_planned_scratch_totals(ctx->device);
+        dense_at_txn_start_bytes = ggml_sycl::zone_saturating_add(scratch.mmq_src1, scratch.dequant_f16);
     }
-    ggml_sycl_dense_scratch_txn_guard dense_guard(*ctx, !probe_mode);
+    ggml_sycl_dense_scratch_txn_guard dense_guard(*ctx, current_token.owner, !probe_mode);
     if (!probe_mode && next_kv_info.n_ubatch != 0) {
         // The published plan's model re-plans its own inputs (llama.cpp-45qo) at the largest n_ubatch its live
         // contexts last published, this context's replacing its own earlier one; another model live on this device
@@ -22542,6 +22938,18 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
                 (unsigned) ggml_sycl::unified_cache_get_planned_dense_scratch_n_ubatch(ctx->device, /*f16=*/true));
         }
     }
+
+    // The scratch figures count every context of every model; what the other contexts have drawn of theirs is out of
+    // the zone's free space already, so it is taken off what the ring below must still leave room for. A publish has
+    // re-planned this model at the largest of its contexts' micro-batches, which can be another context's.
+    const ggml_sycl::planned_scratch_totals scratch_planned =
+        ggml_sycl::unified_cache_get_planned_scratch_totals(ctx->device);
+    const ggml_sycl::zone_scratch_totals scratch_drawn =
+        ggml_sycl_scratch_drawn_by_others(ctx->device, *ctx, current_token.owner);
+    if (!probe_mode) {
+        dense_scratch_runtime_bytes = std::max(dense_scratch_runtime_bytes, scratch_planned.dense_models);
+    }
+    dense_scratch_runtime_bytes -= std::min(dense_scratch_runtime_bytes, scratch_drawn.dense);
 
     // llama.cpp-ibj0: the PP MoE oneDNN scratch ring was sized at model load
     // for the loader's own inventory.n_ubatch (512, src/llama-model.cpp); a
@@ -22601,16 +23009,27 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // compute buffer. Counted twice on a re-publish while it is live, like the term above: conservative.
     ring_kv_zone.runtime_pending_bytes += ggml_sycl::unified_cache_get_planned_state_term_bytes(ctx->device);
     ring_kv_zone.pending_terms.state_term_bytes = ring_kv_zone.runtime_pending_bytes - ring_kv_zone.pending_terms.sum();
-    // The host-expert MoE scatter scratch (llama.cpp-cre6) is claimed after the ring as well; the part this context
-    // does not hold yet is what is still to be placed.
+    // The device next-n rows of an MTP head are allocated after every context of the pair, so while none exists the
+    // ring leaves their planned room (llama.cpp-9gah).
+    ring_kv_zone.runtime_pending_bytes += ggml_sycl::unified_cache_get_planned_nextn_dev_held_bytes(ctx->device);
+    ring_kv_zone.pending_terms.nextn_dev_bytes = ring_kv_zone.runtime_pending_bytes - ring_kv_zone.pending_terms.sum();
+    // The host-expert MoE scatter scratch (llama.cpp-cre6) and the Qwen4 recurrent-layer scratch (llama.cpp-p1ia) are
+    // claimed after the ring as well. Still to be placed is every context's planned one less what the other contexts
+    // have drawn, and less what this context holds of its own.
     {
-        const size_t moe_host_scatter_planned =
-            ggml_sycl::unified_cache_get_planned_moe_host_scatter_scratch_bytes(ctx->device);
-        const size_t moe_host_scatter_held = ctx->moe_host_scatter_scratch.capacity(ctx->device);
-        ring_kv_zone.runtime_pending_bytes +=
-            moe_host_scatter_planned > moe_host_scatter_held ? moe_host_scatter_planned - moe_host_scatter_held : 0;
+        const ggml_sycl::zone_scratch_set own =
+            ggml_sycl::unified_cache_get_planned_model_scratch(ctx->device, current_token.owner).set;
+        const auto unheld = [](size_t planned, size_t drawn, size_t own_plan, size_t own_held) {
+            return planned - std::min(planned, ggml_sycl::zone_saturating_add(drawn, std::min(own_plan, own_held)));
+        };
         ring_kv_zone.pending_terms.host_scatter_bytes =
-            ring_kv_zone.runtime_pending_bytes - ring_kv_zone.pending_terms.sum();
+            unheld(scratch_planned.host_scatter, scratch_drawn.host_scatter, own.host_scatter,
+                   ctx->moe_host_scatter_scratch.capacity(ctx->device));
+        ring_kv_zone.runtime_pending_bytes += ring_kv_zone.pending_terms.host_scatter_bytes;
+        ring_kv_zone.pending_terms.qwen4_gdn_bytes =
+            unheld(scratch_planned.qwen4_gdn, scratch_drawn.qwen4_gdn, own.qwen4_gdn,
+                   ctx->qwen4_gdn_scratch.capacity(ctx->device));
+        ring_kv_zone.runtime_pending_bytes += ring_kv_zone.pending_terms.qwen4_gdn_bytes;
     }
     // The next plan's pools are pending RUNTIME bytes when this transaction materializes them (a changed workspace
     // plan: the current plan's pools, still allocated, are then already missing from the RUNTIME zone's free space,
@@ -22826,6 +23245,7 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     ggml_sycl_mmq_src1_claim_plan(*ctx);
     // So is the host-expert MoE scatter scratch (llama.cpp-cre6); the ring re-plan above left it that room.
     ggml_sycl_moe_host_scatter_claim_plan(*ctx);
+    ggml_sycl_qwen4_gdn_claim_plan(*ctx);
     ggml_sycl_planned_scratch_hold_refresh(*ctx);
     // This plan's own reserve is what the realized-spill check (try_candidate, after sched_reserve()) must see, not a losing rung's.
     ggml_sycl::unified_cache_begin_planned_hold_epoch(ctx->device, ctx->planned_scratch_owner, next_kv_info.n_ubatch,
@@ -22834,6 +23254,9 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     ggml_sycl::unified_cache_hold_announced_draft_scratch(ctx->device);
     announce_kv_host_demotions(*immutable->plan);
     announce_explicit_ubatch_placement(*immutable->plan, warn_explicit_ubatch);
+    if (q4r_placement_enabled()) {
+        q4r_report_placement(*immutable, n_ctx, n_ubatch);
+    }
     // The load reports the host recipe workspace it planned; a context that moves the bound reports it here, once the
     // plan is published, so a log can be read against the bound its recipe dispatches were checked against. The keep
     // step never lowers a finite figure, so a changed one is the figure re-sized at this context's micro-batch.
@@ -32384,6 +32807,16 @@ static ggml_sycl_lifecycle_result ggml_sycl_set_runtime_context_for_model_impl(
             return GGML_SYCL_LIFECYCLE_EFFECT_FAILED;
         }
     }
+    // The decode KV's device room is taken when the context opens, from the plan the transaction left live.
+    if (inner_ok && backend_ctx) {
+        try {
+            ggml_sycl_kv_decode_room_open(backend_ctx, model);
+        } catch (const ggml_sycl_fallback_error &) {
+            throw;
+        } catch (...) {
+            return GGML_SYCL_LIFECYCLE_EFFECT_FAILED;
+        }
+    }
     // Resolve a load_end deferral now that a backend context exists, for the plan snapshot live after the
     // transaction above (which replaced the snapshot the bind started from). Idempotent: the MMID registry answers
     // ALREADY_PUBLISHED, allocating nothing, when a context already holds that snapshot, so the registry itself is
@@ -33284,6 +33717,9 @@ static thread_local std::unordered_map<ggml_backend_sycl_context::moe_ids_cache_
 static bool ggml_sycl_refresh_moe_ids_cache(ggml_backend_sycl_context & ctx,
                                             const ggml_tensor *         ids,
                                             moe_ids_cache_entry &       entry);
+static moe_ids_cache_entry & ggml_sycl_get_moe_ids_d2h_cache_entry(ggml_backend_sycl_context & ctx,
+                                                                   const ggml_tensor *         ids,
+                                                                   moe_ids_cache_entry &       uncached_entry);
 
 // llama.cpp-iikr (final attribution cycle): ggml_sycl_mul_mat_id's "multi-role
 // prompt admission" block (its own comment: "Multi-role prompt admission uses
@@ -35321,6 +35757,8 @@ struct pending_cpu_scatter {
         ggml_sycl::mem_handle dst_handle;
         size_t                dst_offset     = 0;
         size_t                dst_row_stride = 0;
+        // The shared routed-id staging the job copies its ids from at its start; retained like act_keepalive.
+        ggml_sycl::mem_handle ids_keepalive;
     } flagged;
 
     // Deferred scatter tracking: the MUL_MAT_ID output tensor that this
@@ -35462,6 +35900,118 @@ static bool moe_hostpath_waits_enabled() {
     return enabled;
 }
 
+// The MUL_MAT_ID per-path census (moe-decode-census.hpp), on the wait census's switch: one predictable branch per
+// entry when it is off. Counters are cumulative and read under a mutex; the entry's own flags are set through a
+// thread-local pointer that is null whenever the census is off or no entry is running.
+static ggml_sycl::moe_decode_census                      g_moe_decode_census;
+static std::mutex                                        g_moe_decode_census_mutex;
+static thread_local ggml_sycl::moe_decode_census_entry * g_moe_decode_census_cur  = nullptr;
+// Recorded waits and gate sleeps this thread has accumulated, so an entry reads its own share as a difference.
+static thread_local int64_t                              g_moe_census_wait_ns_tls = 0;
+static thread_local int64_t                              g_moe_census_gate_ns_tls = 0;
+
+// Every block of the census prints at WARN, in one place.
+static void moe_decode_census_print(bool final_line) {
+    std::lock_guard<std::mutex> lock(g_moe_decode_census_mutex);
+    if (!g_moe_decode_census.final_due() && final_line) {
+        return;
+    }
+    char buf[640];
+    for (int ph = 0; ph < 2; ++ph) {
+        for (int p = 0; p < ggml_sycl::MOE_DECODE_CENSUS_PATH_COUNT; ++p) {
+            if (g_moe_decode_census.format_row(buf, sizeof buf, ph, p, final_line) > 0) {
+                GGML_LOG_WARN("%s\n", buf);
+            }
+        }
+    }
+    g_moe_decode_census.format_total(buf, sizeof buf, final_line);
+    GGML_LOG_WARN("%s\n", buf);
+    g_moe_decode_census.mark_printed();
+}
+
+static inline void moe_decode_census_note_d2h(bool async) {
+    if (ggml_sycl::moe_decode_census_entry * e = g_moe_decode_census_cur) {
+        (async ? e->async_d2h : e->sync_d2h) += 1;
+    }
+}
+
+static inline void moe_decode_census_note_host_job() {
+    if (g_moe_decode_census_cur != nullptr) {
+        g_moe_decode_census_cur->host_job = true;
+    }
+}
+
+static void moe_decode_census_note_replay() {
+    if (!moe_hostpath_waits_enabled()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_moe_decode_census_mutex);
+    g_moe_decode_census.replays += 1;
+}
+
+// A sleep on the CPU expert job gates, the time this thread was blocked on expert jobs.
+static void moe_decode_census_note_gate_sleep(std::chrono::steady_clock::duration d) {
+    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
+    g_moe_census_gate_ns_tls += ns;
+    std::lock_guard<std::mutex> lock(g_moe_decode_census_mutex);
+    g_moe_decode_census.gate_sleep_ns_total += ns;
+}
+
+// A CPU expert job joined back into the stream, and whether it had not finished by then (a join the device may have
+// to wait for). A zero-timeout status poll: it blocks on nothing and never runs a deferred job.
+template <typename Future> static void moe_decode_census_note_join(const Future & f) {
+    if (!moe_hostpath_waits_enabled()) {
+        return;
+    }
+    const bool                  exposed = f.valid() && f.wait_for(std::chrono::seconds(0)) != std::future_status::ready;
+    std::lock_guard<std::mutex> lock(g_moe_decode_census_mutex);
+    g_moe_decode_census.joins += 1;
+    g_moe_decode_census.exposed_joins += exposed ? 1 : 0;
+}
+
+// The closing block, for a run too short to reach a periodic one.
+static void moe_decode_census_atexit() {
+    moe_decode_census_print(/*final_line=*/true);
+}
+
+static void moe_decode_census_register_exit() {
+    static const bool registered = [] {
+        std::atexit(moe_decode_census_atexit);
+        return true;
+    }();
+    (void) registered;
+}
+
+// Counts a decode graph's MUL_MAT_ID nodes where every graph enters the backend, whichever way it then runs, so the
+// nodes no entry accounts for are the ones a recorded graph or another node's fused dispatch ran.
+static void moe_decode_census_note_graph(const ggml_cgraph * cgraph) {
+    if (!moe_hostpath_waits_enabled() || cgraph == nullptr) {
+        return;
+    }
+    uint64_t nodes = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        if (n->op == GGML_OP_MUL_MAT_ID && ggml_sycl_graph_node_is_computed(n) && n->src[1] != nullptr &&
+            n->src[1]->ne[2] == 1) {
+            ++nodes;
+        }
+    }
+    if (nodes == 0) {
+        return;
+    }
+    moe_decode_census_register_exit();
+    std::lock_guard<std::mutex> lock(g_moe_decode_census_mutex);
+    g_moe_decode_census.graph_moe_nodes += nodes;
+}
+
+// Marks the running entry's route at the point the route returns. A route that declines and falls through marks
+// nothing, so the route that finally returns is the one recorded.
+static inline void moe_decode_census_mark(int path) {
+    if (g_moe_decode_census_cur != nullptr) {
+        g_moe_decode_census_cur->path = path;
+    }
+}
+
 // GGML_SYCL_MOE_IDS_COPY_TRACE's value: 2 and above also print one line per pool job (llama.cpp-j6jf).
 static int moe_hostpath_trace_level() {
     static const int level = [] {
@@ -35488,6 +36038,12 @@ static void moe_hostpath_wait_end(int natural, moe_hostpath_clock::time_point t0
     const int                  cls = ggml_sycl::moe_hostpath_wait_classify(natural, nullptr, w.context);
     w.count[cls] += 1;
     w.us[cls] += std::chrono::duration<double, std::micro>(moe_hostpath_clock::now() - t0).count();
+    {
+        const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(moe_hostpath_clock::now() - t0).count();
+        g_moe_census_wait_ns_tls += ns;
+        std::lock_guard<std::mutex> lock(g_moe_decode_census_mutex);
+        g_moe_decode_census.wait_ns_total += ns;
+    }
 }
 
 struct moe_hostpath_wait_timer {
@@ -35897,6 +36453,7 @@ static void ggml_sycl_cpu_job_gates_clear(const ggml_sycl_cpu_job_gate_sleep & s
     moe_hostpath_wait_census & w = g_moe_hostpath_waits;
     w.gate_waits += sleep.waited;
     w.gate_sleep_us += std::chrono::duration<double, std::micro>(sleep.t_slept - sleep.t_begin).count();
+    moe_decode_census_note_gate_sleep(sleep.t_slept - sleep.t_begin);
     w.driver_us += std::chrono::duration<double, std::micro>(t_waited - sleep.t_slept).count();
     moe_hostpath_wait_end(MOE_WAIT_B8, sleep.t_begin);
     w.b8_end = t_waited;
@@ -35917,6 +36474,7 @@ static void ggml_sycl_cpu_job_gates_clear_queue_wait(const ggml_sycl_cpu_job_gat
     moe_hostpath_wait_census & w = g_moe_hostpath_waits;
     w.queue_gate_waits += sleep.waited;
     w.queue_gate_sleep_us += std::chrono::duration<double, std::micro>(sleep.t_slept - sleep.t_begin).count();
+    moe_decode_census_note_gate_sleep(sleep.t_slept - sleep.t_begin);
     w.queue_driver_us += std::chrono::duration<double, std::micro>(t_waited - sleep.t_slept).count();
     moe_hostpath_wait_end(MOE_WAIT_B9, sleep.t_begin);
 }
@@ -35934,6 +36492,7 @@ static void moe_hostpath_waits_drain(size_t                         gate_waits,
     moe_hostpath_wait_census & w = g_moe_hostpath_waits;
     w.drain_gate_waits += gate_waits;
     w.drain_gate_sleep_us += std::chrono::duration<double, std::micro>(t_slept - t_begin).count();
+    moe_decode_census_note_gate_sleep(t_slept - t_begin);
     w.drain_driver_us += std::chrono::duration<double, std::micro>(t_waited - t_slept).count();
 }
 
@@ -36130,6 +36689,21 @@ struct moe_shared_act_state {
 
 static thread_local moe_shared_act_state g_moe_shared_act;
 
+// The event-chained hybrid decode route copies a layer's routed expert ids to host once, for gate, up and down
+// (llama.cpp-9lo7). They need a staging of their own: each job overwrites its pool id rows with scatter flags, so
+// the pool rows cannot be the shared copy. Like the activation staging it is rewritten only after a full flush,
+// and cleared at every graph boundary.
+static thread_local uint64_t g_moe_shared_ids_serial = 0;
+
+struct moe_shared_ids_state {
+    ggml_sycl::moe_shared_ids_record record;
+    ggml_sycl::mem_handle            source;
+    sycl::event                      d2h;
+};
+
+static thread_local moe_shared_ids_state       g_moe_shared_ids;
+static thread_local managed_host_pinned_buffer g_moe_shared_ids_staging;
+
 // The staging those contents live in, one per thread.  The hybrid block and the event-chained hybrid
 // decode route (llama.cpp-7pvo) share it, so either one's up can read the other's gate copy.
 static thread_local managed_host_pinned_buffer g_moe_shared_act_staging;
@@ -36146,6 +36720,7 @@ static thread_local int g_moe_cputg_last_seq_layer = -1;
 // their other per-graph invalidations.
 static void moe_shared_act_new_graph() {
     g_moe_shared_act = {};
+    g_moe_shared_ids = {};
     ++g_moe_graph_epoch;
 }
 
@@ -38194,21 +38769,20 @@ static moe_host_scatter_form moe_host_scatter_submit_compact(const pending_cpu_s
 
 // The flagged scatter of an event-chained hybrid decode route's slot (llama.cpp-7pvo; pending_cpu_scatter::flagged_rows
 // says what its job left). Its rows and flags are copied into the planned scratch behind `deps`, the joins of the job
-// that wrote them, and one kernel places each flagged row at its destination; the device kernel already wrote the
-// rows of the device slots. The raw pointers the kernel takes are views resolved here, at submission, from handles
-// retained until it completes. The scratch is reused by the next flush and by the next route op's table copy, so
-// only an in-order queue orders them after this kernel. Aborts rather than drop the rows when it cannot run: nothing
-// else knows which rows are the host's.
+// that wrote them, and a kernel places each flagged row at its destination; the device kernel already wrote the
+// rows of the device slots. A scratch that does not hold all the slot's rows (a check batch of several tokens) takes
+// them in chunks, each with its own copies and kernel. The raw pointers the kernel takes are views resolved here, at
+// submission, from handles retained until the last one completes. The scratch is reused by the next chunk, the next
+// flush and the next route op's table copy, so only an in-order queue orders them after this kernel. Aborts rather
+// than drop the rows when it cannot run: nothing else knows which rows are the host's.
 static void moe_host_scatter_submit_flagged(const pending_cpu_scatter &      slot,
                                             const std::vector<sycl::event> & deps,
                                             std::vector<sycl::event> &       events) {
-    const pending_cpu_scatter::flagged_rows & f           = slot.flagged;
-    sycl::queue &                             queue       = *slot.stream;
-    const int                                 device      = slot.device_id;
-    const size_t                              n_rows      = slot.pool_count;
-    const size_t                              row_bytes   = static_cast<size_t>(slot.row_n) * sizeof(float);
-    const size_t                              rows_bytes  = n_rows * row_bytes;
-    const size_t                              flags_bytes = n_rows * sizeof(int32_t);
+    const pending_cpu_scatter::flagged_rows & f         = slot.flagged;
+    sycl::queue &                             queue     = *slot.stream;
+    const int                                 device    = slot.device_id;
+    const size_t                              n_rows    = slot.pool_count;
+    const size_t                              row_bytes = static_cast<size_t>(slot.row_n) * sizeof(float);
     if (n_rows == 0 || slot.row_n <= 0 || n_rows * static_cast<size_t>(slot.row_n) > UINT32_MAX) {
         GGML_ABORT(
             "[CPU-TG] flagged scatter has %zu rows of %lld floats; its host-expert rows would be dropped "
@@ -38226,50 +38800,60 @@ static void moe_host_scatter_submit_flagged(const pending_cpu_scatter &      slo
     const ggml_sycl::resolved_ptr scratch =
         slot.scatter_scratch.valid() ? slot.scatter_scratch.resolve(device) : ggml_sycl::resolved_ptr{};
     const ggml_sycl::resolved_ptr dst = f.dst_handle.valid() ? f.dst_handle.resolve(device) : ggml_sycl::resolved_ptr{};
-    const size_t                  dst_end = f.dst_offset + (n_rows - 1) * f.dst_row_stride + row_bytes;
-    if (!scratch.ptr || !scratch.on_device || scratch.extent < rows_bytes + flags_bytes || !dst.ptr || !dst.on_device ||
+    const size_t                  dst_end    = f.dst_offset + (n_rows - 1) * f.dst_row_stride + row_bytes;
+    // One row and its flag is the least a chunk needs; the planned scratch holds one token's rows.
+    const size_t                  slot_bytes = row_bytes + sizeof(int32_t);
+    if (!scratch.ptr || !scratch.on_device || scratch.extent < slot_bytes || !dst.ptr || !dst.on_device ||
         dst.extent < dst_end || !slot.out_handle.valid() || !f.flags_handle.valid()) {
         GGML_ABORT(
-            "[CPU-TG] flagged scatter on device %d cannot resolve its scratch (%zu of %zu bytes) or "
+            "[CPU-TG] flagged scatter on device %d cannot resolve its scratch (%zu of %zu bytes a row) or "
             "destination (%zu of %zu bytes); its host-expert rows would be dropped (llama.cpp-7pvo)",
-            device, scratch.extent, rows_bytes + flags_bytes, dst.extent, dst_end);
+            device, scratch.extent, slot_bytes, dst.extent, dst_end);
     }
 
-    const sycl::event rows_copied  = ggml_sycl::mem_copy_async(slot.scatter_scratch, 0, slot.out_handle,
-                                                               slot.pool_first * row_bytes, rows_bytes, queue, deps);
-    const sycl::event flags_copied = ggml_sycl::mem_copy_async(
-        slot.scatter_scratch, rows_bytes, f.flags_handle, slot.pool_first * sizeof(int32_t), flags_bytes, queue, deps);
-    const float *   rows       = static_cast<const float *>(scratch.ptr);
-    const int32_t * flags      = reinterpret_cast<const int32_t *>(static_cast<const char *>(scratch.ptr) + rows_bytes);
-    char *          dst_rows   = static_cast<char *>(dst.ptr) + f.dst_offset;
-    const size_t    dst_stride = f.dst_row_stride;
-    const uint32_t  row_elems  = static_cast<uint32_t>(slot.row_n);
-    const uint32_t  n_elems    = static_cast<uint32_t>(n_rows) * row_elems;
-    ggml_sycl_profile_label label{};
-    label.name         = "moe.host_scatter";
-    label.category     = "moe.host_scatter";
-    label.queue_kind   = "compute";
-    label.metadata     = "role=host_expert_result_scatter";
-    label.device       = device;
-    label.bytes        = rows_bytes;
-    sycl::event placed = ggml_sycl_profile_submit(queue, label, [&](sycl::queue & profiled_queue) {
-        return profiled_queue.submit([&](sycl::handler & cgh) {
-            cgh.depends_on({ rows_copied, flags_copied });
-            cgh.parallel_for(sycl::range<1>(n_elems), [=](sycl::id<1> idx) {
-                const uint32_t i = static_cast<uint32_t>(idx[0]);
-                const uint32_t r = i / row_elems;
-                if (flags[r] != 0) {
-                    reinterpret_cast<float *>(dst_rows + r * dst_stride)[i - r * row_elems] = rows[i];
-                }
+    const size_t   chunk_rows = std::min(n_rows, scratch.extent / slot_bytes);
+    const size_t   dst_stride = f.dst_row_stride;
+    const uint32_t row_elems  = static_cast<uint32_t>(slot.row_n);
+    const float *  rows       = static_cast<const float *>(scratch.ptr);
+    sycl::event    placed;
+    for (size_t start = 0; start < n_rows; start += chunk_rows) {
+        const size_t      n            = std::min(chunk_rows, n_rows - start);
+        const size_t      first        = slot.pool_first + start;
+        const size_t      rows_bytes   = n * row_bytes;
+        const size_t      flags_bytes  = n * sizeof(int32_t);
+        const sycl::event rows_copied  = ggml_sycl::mem_copy_async(slot.scatter_scratch, 0, slot.out_handle,
+                                                                   first * row_bytes, rows_bytes, queue, deps);
+        const sycl::event flags_copied = ggml_sycl::mem_copy_async(slot.scatter_scratch, rows_bytes, f.flags_handle,
+                                                                   first * sizeof(int32_t), flags_bytes, queue, deps);
+        const int32_t * flags = reinterpret_cast<const int32_t *>(static_cast<const char *>(scratch.ptr) + rows_bytes);
+        char *          dst_rows = static_cast<char *>(dst.ptr) + f.dst_offset + start * dst_stride;
+        const uint32_t  n_elems  = static_cast<uint32_t>(n) * row_elems;
+        ggml_sycl_profile_label label{};
+        label.name       = "moe.host_scatter";
+        label.category   = "moe.host_scatter";
+        label.queue_kind = "compute";
+        label.metadata   = "role=host_expert_result_scatter";
+        label.device     = device;
+        label.bytes      = rows_bytes;
+        placed           = ggml_sycl_profile_submit(queue, label, [&](sycl::queue & profiled_queue) {
+            return profiled_queue.submit([&](sycl::handler & cgh) {
+                cgh.depends_on({ rows_copied, flags_copied });
+                cgh.parallel_for(sycl::range<1>(n_elems), [=](sycl::id<1> idx) {
+                    const uint32_t i = static_cast<uint32_t>(idx[0]);
+                    const uint32_t r = i / row_elems;
+                    if (flags[r] != 0) {
+                        reinterpret_cast<float *>(dst_rows + r * dst_stride)[i - r * row_elems] = rows[i];
+                    }
+                });
             });
         });
-    });
-    events.push_back(rows_copied);
-    events.push_back(flags_copied);
-    events.push_back(placed);
+        events.push_back(rows_copied);
+        events.push_back(flags_copied);
+        events.push_back(placed);
+    }
     ggml_sycl::retain_handles_until_event({ f.dst_handle, slot.scatter_scratch }, placed);
     if (slot.scatter_stats) {
-        slot.scatter_stats->note_use(rows_bytes + flags_bytes);
+        slot.scatter_stats->note_use(chunk_rows * slot_bytes);
     }
 }
 
@@ -38378,6 +38962,7 @@ static void flush_pending_cpu_scatter_slot(pending_cpu_scatter & slot) {
                 native[k] = true;
                 ++n_native;
                 moe_hostpath_waits_device_signal();
+                moe_decode_census_note_join(group[k]->future);
                 // The job's future is the gate a host wait behind this job sleeps on first: the backend's synchronize,
                 // the graph code's queue waits (ggml_sycl_trace_queue_wait) and the graph boundary through the ring's
                 // gates (llama.cpp-qwn5), and the retained-handle reaper through every record published while the job
@@ -38389,6 +38974,7 @@ static void flush_pending_cpu_scatter_slot(pending_cpu_scatter & slot) {
                 joins.push_back(std::move(device_wait));
                 continue;
             }
+            moe_decode_census_note_join(group[k]->future);
             joins.push_back(moe_cpu_job_join_on_queue(*slot.stream, group[k]->future.share(), group[k]->job_stamps));
         }
 
@@ -38471,8 +39057,8 @@ static void flush_pending_cpu_scatter_slot(pending_cpu_scatter & slot) {
         for (int k = 0; k < n_group; ++k) {
             const pending_cpu_scatter &        s = *group[k];
             std::vector<ggml_sycl::mem_handle> job_buffers;
-            for (const ggml_sycl::mem_handle * h :
-                 { &s.out_handle, &s.act_handle, &s.weight_handle, &s.act_keepalive, &s.flagged.flags_handle }) {
+            for (const ggml_sycl::mem_handle * h : { &s.out_handle, &s.act_handle, &s.weight_handle, &s.act_keepalive,
+                                                     &s.flagged.flags_handle, &s.flagged.ids_keepalive }) {
                 if (h->valid()) {
                     job_buffers.push_back(*h);
                 }
@@ -41364,6 +41950,56 @@ static void ggml_sycl_moe_stream_set_window(ggml_sycl::moe_stream_op & op, int d
     op.window.nvfp4_woq         = ggml_sycl_moe_stream_nvfp4_woq();
 }
 
+// llama.cpp-csxv: GGML_SYCL_MOE_Q8_SPLIT_PCT, read once. A malformed value warns once and acts as unset.
+static const ggml_sycl::moe_stream_q8_pct_list & ggml_sycl_moe_q8_split_list() {
+    static const ggml_sycl::moe_stream_q8_pct_list list = [] {
+        const char * env = std::getenv(ggml_sycl::MOE_STREAM_Q8_SPLIT_ENV);
+        auto         out = ggml_sycl::moe_stream_q8_pct_parse(env);
+        if (out.malformed) {
+            GGML_LOG_WARN(
+                "[MOE-Q8-SPLIT] %s=%s is not two to %zu comma-separated percents from %u to %u with two distinct "
+                "values; ignoring it\n",
+                ggml_sycl::MOE_STREAM_Q8_SPLIT_ENV, env, ggml_sycl::MOE_STREAM_Q8_SPLIT_LIST_MAX,
+                ggml_sycl::MOE_STREAM_Q8_SPLIT_PCT_MIN, ggml_sycl::MOE_STREAM_Q8_SPLIT_PCT_MAX);
+        }
+        return out;
+    }();
+    return list;
+}
+
+// The one place a layer-batch's GPU row percent is chosen. Every op of the layer-batch (gate, up, down) asks with the
+// same (context, layer, graph_seq) and gets the same answer; the result is kept on the op and read by the admission and
+// by the executor. graph_seq is the context's own count, so two contexts on one device rotate apart.
+static unsigned ggml_sycl_moe_q8_split_pct(const ggml_backend_sycl_context & ctx,
+                                           int                               layer,
+                                           uint64_t                          graph_seq,
+                                           uint64_t *                        batch) {
+    const auto & list = ggml_sycl_moe_q8_split_list();
+    *batch            = 0;
+    if (list.pct.empty()) {
+        return ggml_sycl::MOE_STREAM_Q8_GPU_PCT;
+    }
+    static std::mutex                                                     m;
+    static std::map<const void *, ggml_sycl::moe_stream_q8_batch_counter> counters;
+    std::lock_guard<std::mutex>                                           lock(m);
+    *batch = counters[&ctx].of(layer, graph_seq);
+    return ggml_sycl::moe_stream_q8_pct_for(list, layer, *batch);
+}
+
+// One line per (context, layer, graph_seq): true the first time it is asked.
+static bool ggml_sycl_moe_q8_split_first_report(const ggml_backend_sycl_context & ctx, int layer, uint64_t graph_seq) {
+    static std::mutex                                       m;
+    static std::map<std::pair<const void *, int>, uint64_t> last;
+    std::lock_guard<std::mutex>                             lock(m);
+    const std::pair<const void *, int>                      key(&ctx, layer);
+    const auto                                              it = last.find(key);
+    if (it != last.end() && it->second == graph_seq) {
+        return false;
+    }
+    last[key] = graph_seq;
+    return true;
+}
+
 // Fills `call` for a prompt MUL_MAT_ID of `src0` and makes ctx.moe_stream on first use. False when the op names no
 // layer the decision log can hold, the device has no cache, or no plan is published.
 static bool ggml_sycl_moe_stream_prepare(ggml_backend_sycl_context & ctx,
@@ -41404,7 +42040,7 @@ static bool ggml_sycl_moe_stream_prepare(ggml_backend_sycl_context & ctx,
     }();
     static const bool hybrid = [] {
         const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_HYBRID");
-        return value && std::strcmp(value, "1") == 0;
+        return ggml_sycl::env_default_on(value);
     }();
     call.op.q8_hybrid = hybrid && call.op.policy == ggml_sycl::moe_exec_policy::AUTO && !call.plan->multi_device &&
                         src0->type == GGML_TYPE_Q8_0 && call.op.n_expert == 256 && call.op.n_expert_used == 8 &&
@@ -41413,6 +42049,9 @@ static bool ggml_sycl_moe_stream_prepare(ggml_backend_sycl_context & ctx,
                         ((src0->ne[0] == 2048 && src0->ne[1] == 512) || (src0->ne[0] == 512 && src0->ne[1] == 2048));
     if (late_claim || call.op.q8_hybrid) {
         call.op.late_plan = call.plan;
+    }
+    if (call.op.q8_hybrid) {
+        call.op.q8_pct = ggml_sycl_moe_q8_split_pct(ctx, call.layer, call.op.graph_seq, &call.op.q8_batch);
     }
     ggml_sycl_moe_stream_set_window(call.op, ctx.device);
     if (call.op.log->trace >= 1) {
@@ -41987,6 +42626,14 @@ struct ggml_backend_sycl_buffer_context {
     // The TP host compute buffer's owner serial (§4.4 "Lifetimes"): its host allocation is registered CONTEXT with this
     // buffer as owner, and the destructor checks that no record of it outlives the buffer. 0 for every other buffer.
     uint64_t                                                       host_owner_id                      = 0;
+    // A buffer lent one slot of the decode KV room: the table it came from and the slot it gives back. Null otherwise.
+    std::shared_ptr<ggml_sycl::kv_decode_room_table>               room_table;
+    int                                                            room_slot = -1;
+    // The buffer is the device next-n rows a load planned RUNTIME room for (llama.cpp-9gah): the room is held again
+    // once it is freed.
+    bool                                                           holds_planned_nextn = false;
+    // The room device's failures when the slot was lent: one recorded since fails the room's copies and waits.
+    ggml_sycl_async_failure_cursor                                 room_cursor;
 
     ggml_backend_sycl_buffer_context(int                         device,
                                      void *                      dev_ptr,
@@ -42043,6 +42690,14 @@ struct ggml_backend_sycl_buffer_context {
         if (!managed_handle.valid() && !is_tp_compute_buffer && dev_ptr != nullptr && stream != nullptr) {
             GGML_ASSERT(false && "SYCL backend buffer missing mem_handle owner");
         }
+        // The wait above covers this buffer type's stream only. The room's graphs and copies go to the graphs'
+        // queue, and llama_kv_room::drop_recordings() waits for those before the room frees its buffers.
+        if (room_table) {
+            room_table->vacate(room_slot);
+        }
+        if (holds_planned_nextn) {
+            ggml_sycl::unified_cache_note_planned_nextn_dev(device, false);
+        }
         // Drop this buffer's weight provenance before the extras go: the cache
         // entries it admitted, the identity rows it registered, and the owner
         // token itself.  Table erasures only -- allocation release stays with
@@ -42073,6 +42728,29 @@ struct ggml_backend_sycl_buffer_context {
 
 static std::mutex g_backend_context_by_device_mutex;
 static std::vector<ggml_backend_sycl_context *> g_backend_context_by_device[GGML_SYCL_MAX_DEVICES];
+
+// Reads another context's buffer capacities with no lock of its own: the contexts of a device run one at a time
+// (canonical contract section 5). The registry's lock only keeps the list and its contexts alive.
+static ggml_sycl::zone_scratch_totals ggml_sycl_scratch_drawn_by_others(int                               d,
+                                                                        const ggml_backend_sycl_context & asking,
+                                                                        ggml_sycl::lifecycle::SlotToken   model) {
+    std::vector<ggml_sycl::planned_scratch_held> held;
+    if (d >= 0 && d < GGML_SYCL_MAX_DEVICES) {
+        std::lock_guard<std::mutex> lock(g_backend_context_by_device_mutex);
+        for (const ggml_backend_sycl_context * other : g_backend_context_by_device[d]) {
+            if (other != &asking) {
+                ggml_sycl::planned_scratch_held & h = held.emplace_back();
+                h.context                           = other->planned_scratch_owner;
+                h.set.mmq_src1                      = other->mmvq_q8_activation_cache.capacity(d);
+                h.set.dequant_f16_src0              = other->dequant_f16_src0_scratch.capacity(d);
+                h.set.dequant_f16_src1              = other->dequant_f16_src1_scratch.capacity(d);
+                h.set.host_scatter                  = other->moe_host_scatter_scratch.capacity(d);
+                h.set.qwen4_gdn                     = other->qwen4_gdn_scratch.capacity(d);
+            }
+        }
+    }
+    return ggml_sycl::unified_cache_planned_scratch_drawn(d, model, held.data(), held.size());
+}
 
 static ggml_backend_sycl_context * ggml_sycl_get_backend_context_for_device(int device) {
     if (device < 0 || device >= GGML_SYCL_MAX_DEVICES) return nullptr;
@@ -44941,6 +45619,26 @@ bool test_moe_admission_entry_reusable(bool     valid,
     entry.names_staged_ring = names_staged_ring;
     entry.graph_seq         = entry_graph_seq;
     return ::ggml_sycl_moe_admission_entry_reusable(entry, graph_seq);
+}
+
+// The graph-local ID snapshot a layer's gate, up and down share (g_moe_ids_d2h_cache): what the first call of a graph
+// copies back, and what a later call of the same graph is handed without a copy.
+bool test_moe_ids_snapshot(ggml_backend_t backend, const ggml_tensor * ids, std::vector<int32_t> * out) {
+    ggml_backend_sycl_context * ctx = test_get_backend_ctx(backend);
+    if (ctx == nullptr || out == nullptr) {
+        return false;
+    }
+    moe_ids_cache_entry   uncached_entry{};
+    moe_ids_cache_entry & entry = ggml_sycl_get_moe_ids_d2h_cache_entry(*ctx, ids, uncached_entry);
+    if (!ggml_sycl_refresh_moe_ids_cache(*ctx, ids, entry)) {
+        return false;
+    }
+    *out = entry.host_ids;
+    return true;
+}
+
+void test_moe_ids_snapshot_new_graph() {
+    ggml_sycl_moe_ids_cache_new_graph();
 }
 #endif
 
@@ -53756,14 +54454,16 @@ static bool ggml_sycl_readback_via_shared_kernel(sycl::queue &               q,
 
             uint8_t *    stage  = static_cast<uint8_t *>(host_stage);
             const size_t groups = (chunk + k_vec - 1) / k_vec;
-            sycl::event  ev     = exec_q.parallel_for(sycl::range<1>(groups), [=](sycl::id<1> idx) {
-                const size_t base = idx[0] * k_vec;
-                for (size_t i = 0; i < k_vec; ++i) {
-                    const size_t pos = base + i;
-                    if (pos < chunk) {
-                        stage[pos] = src[offset + pos];
+            sycl::event  ev     = ggml_sycl_profile_op(exec_q, "sycl.readback_via_shared_kernel", [&] {
+                return exec_q.parallel_for(sycl::range<1>(groups), [=](sycl::id<1> idx) {
+                    const size_t base = idx[0] * k_vec;
+                    for (size_t i = 0; i < k_vec; ++i) {
+                        const size_t pos = base + i;
+                        if (pos < chunk) {
+                            stage[pos] = src[offset + pos];
+                        }
                     }
-                }
+                });
             });
             ev.wait_and_throw();
             std::memcpy(dst + offset, host_stage, chunk);
@@ -54352,6 +55052,8 @@ struct ggml_backend_sycl_buffer_type_context {
 // end.  Every SYCL buffer type that hands out a non-null base must therefore
 // request at least this alignment from the allocator.
 static constexpr size_t GGML_SYCL_BUFFER_BASE_ALIGNMENT = 128;
+static_assert(ggml_sycl::KV_DECODE_ROOM_ALIGNMENT == GGML_SYCL_BUFFER_BASE_ALIGNMENT,
+              "a room row tensor starts at the buffer base alignment");
 
 // Publish a device buffer only if its base honours the alignment contract above.
 // Failing the allocation is recoverable — ggml-alloc reports it and the scheduler
@@ -54433,6 +55135,10 @@ static ggml_backend_buffer_t ggml_backend_sycl_buffer_publish(ggml_backend_buffe
             cache->note_buffer_owner_live(ctx->buffer_owner.model.value);
         }
     }
+    if (ggml_sycl::planned_nextn_alloc_scope_active()) {
+        ctx->holds_planned_nextn = true;
+        ggml_sycl::unified_cache_note_planned_nextn_dev(ctx->device, true);
+    }
     return ggml_backend_buffer_init(buft, ggml_backend_sycl_buffer_interface, ctx, size);
 }
 
@@ -54485,6 +55191,10 @@ static const char * ggml_sycl_compute_buffer_zone(const ggml_sycl::alloc_handle 
 // in `runtime` with a nonzero term is the load's reservation at work, and one that lands `raw` beside a nonzero term
 // is a reservation that did not hold it.
 static void ggml_sycl_log_compute_buffer_landing(int device, const std::string & name, size_t size, const char * zone) {
+    if (q4r_placement_enabled()) {
+        std::fprintf(stderr, "[SYCL-Q4R-PLAN] compute device=%d bytes=%zu zone=%s term=%zu\n", device, size, zone,
+                     ggml_sycl::unified_cache_get_planned_compute_term_bytes(device));
+    }
     GGML_LOG_WARN("[SCRATCH-STATS] device=%d compute_buffer=%s size=%.1f MB zone=%s planned_compute_term=%.1f MiB\n",
                   device, name.c_str(), size / (1024.0 * 1024.0), zone,
                   ggml_sycl::unified_cache_get_planned_compute_term_bytes(device) / (1024.0 * 1024.0));
@@ -54523,7 +55233,9 @@ bool ggml_backend_sycl_load_reserve_compute_term(ggml_sycl_load_txn txn,
                                                  int32_t            device,
                                                  const uint64_t *   chunk_bytes,
                                                  uint32_t           n_chunks,
-                                                 uint32_t           n_ctx) {
+                                                 uint32_t           n_ctx,
+                                                 uint32_t           n_contexts,
+                                                 uint64_t           nextn_bytes) {
     sycl_module_mutation_guard module_guard;
     if (!module_guard) {
         return false;
@@ -54546,7 +55258,8 @@ bool ggml_backend_sycl_load_reserve_compute_term(ggml_sycl_load_txn txn,
                 why = "no VRAM arena on the device";
             } else if (!ggml_sycl_load_compute_term_size(chunk_bytes, n_chunks, &bytes)) {
                 why = "the chunk list is null or overflows";
-            } else if (!ggml_sycl::unified_cache_set_planned_compute_term(device, effect.owner.owner, bytes)) {
+            } else if (!ggml_sycl::unified_cache_set_planned_compute_term(device, effect.owner.owner, bytes, n_contexts,
+                                                                          nextn_bytes)) {
                 why = "the term was not stored";
             }
         }
@@ -54558,9 +55271,9 @@ bool ggml_backend_sycl_load_reserve_compute_term(ggml_sycl_load_txn txn,
         }
         GGML_LOG_INFO(
             "[LOAD-PLAN] compute term reserved in RUNTIME on device %d: %.1f MiB planned (%.1f MiB for this "
-            "load, %u chunk(s), n_ctx %u)\n",
+            "load, %u chunk(s), n_ctx %u, %u context(s), next-n rows %.1f MiB)\n",
             device, ggml_sycl::unified_cache_get_planned_compute_term_bytes(device) / (1024.0 * 1024.0),
-            bytes / (1024.0 * 1024.0), n_chunks, n_ctx);
+            bytes / (1024.0 * 1024.0), n_chunks, n_ctx, n_contexts, nextn_bytes / (1024.0 * 1024.0));
         return true;
     } catch (...) {
         return false;
@@ -54732,6 +55445,12 @@ static ggml_backend_buffer_t ggml_backend_sycl_buffer_type_alloc_buffer(ggml_bac
                 // would take room this context's KV is about to be placed in. The scheduler's compute scope is the
                 // discriminator (see kv_zone_first above).
                 runtime_req.intent.constraints.spill_to_kv_zone_before_raw = kv_zone_first;
+                // The next-n rows take the room the load planned for them; the hold keeps everyone else off it
+                // (llama.cpp-9gah).
+                if (ggml_sycl::planned_nextn_alloc_scope_active()) {
+                    runtime_req.intent.constraints.draws_planned_hold_bytes =
+                        ggml_sycl::unified_cache_get_planned_nextn_dev_held_bytes(buft_ctx->device);
+                }
                 ggml_sycl::alloc_handle runtime_h{};
                 ggml_sycl::unified_alloc(runtime_req, &runtime_h);
                 // Nothing in the arena placed it, or the publish below refuses it: the legacy path decides and logs
@@ -55759,6 +56478,68 @@ ggml_backend_buffer_type_t ggml_backend_sycl_buffer_type(int device) {
         ggml_backend_sycl_buffer_type_initialized = true;
     }
     return &ggml_backend_sycl_buffer_types[device];
+}
+
+// A buffer of the decode KV room is one whole slot of the room its device holds: no allocation here, and none when the
+// room is not held or no free slot is large enough.
+static ggml_backend_buffer_t ggml_backend_sycl_kv_room_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft,
+                                                                                size_t                     size) try {
+    auto *    buft_ctx = static_cast<ggml_backend_sycl_buffer_type_context *>(buft->context);
+    const int device   = buft_ctx->device;
+    size               = std::max(size, (size_t) 1);
+
+    auto table = ggml_sycl_kv_decode_room_hold(device).held();
+    if (!table) {
+        return nullptr;
+    }
+    ggml_sycl::kv_region_handle slot_handle;
+    const int                   slot = table->occupy(size, slot_handle);
+    if (slot < 0) {
+        return nullptr;
+    }
+    // The slot's handle is the mem_handle ggml_sycl_kv_decode_room_slot_alloc made.
+    auto       memory   = *static_cast<ggml_sycl::mem_handle *>(slot_handle.get());
+    const auto resolved = memory.resolve(device);
+    if (!resolved.ptr || !resolved.on_device) {
+        table->vacate(slot);
+        return nullptr;
+    }
+
+    auto * ctx = new ggml_backend_sycl_buffer_context(device, resolved.ptr, buft_ctx->stream, size);
+
+    ctx->managed_handle      = memory;
+    ctx->managed_meta.ptr    = resolved.ptr;
+    ctx->managed_meta.size   = memory.size();
+    ctx->managed_meta.device = device;
+    ctx->managed_meta.tier   = ggml_sycl::alloc_tier::DEVICE_VRAM;
+    ctx->room_table          = std::move(table);
+    ctx->room_slot           = slot;
+    ctx->room_cursor         = ggml_sycl_async_failure_snapshot(device);
+    return ggml_backend_buffer_init(buft, ggml_backend_sycl_buffer_interface, ctx, size);
+} catch (const sycl::exception & exc) {
+    std::cerr << exc.what() << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
+    ggml_sycl_fatal_exit(ggml_sycl_fatal_exit_code(exc.what()), "ggml_backend_sycl_kv_room_buffer_type_alloc_buffer");
+}
+
+// The device buffer type over the decode KV room.  It keeps the regular type's get_name, so every residency test reads
+// its buffers as this device's memory; only where a buffer's bytes come from differs.
+static ggml_backend_buffer_type_t ggml_backend_sycl_kv_room_buffer_type(int device) {
+    static std::mutex mutex;
+
+    std::lock_guard<std::mutex> lock(mutex);
+
+    static struct ggml_backend_buffer_type types[GGML_SYCL_MAX_DEVICES];
+
+    if (types[device].context == nullptr) {
+        types[device] = *ggml_backend_sycl_buffer_type(device);
+
+        auto * ctx = new ggml_backend_sycl_buffer_type_context(
+            *static_cast<ggml_backend_sycl_buffer_type_context *>(types[device].context));
+        ctx->name += "_KV_Room";
+        types[device].context            = ctx;
+        types[device].iface.alloc_buffer = ggml_backend_sycl_kv_room_buffer_type_alloc_buffer;
+    }
+    return &types[device];
 }
 
 #if defined(GGML_SYCL_PRIVATE_TESTING)
@@ -62708,11 +63489,16 @@ void ggml_backend_sycl_context::log_planned_scratch_stats() {
         const planned_scratch_stats * stats;
         size_t                        capacity;
         size_t                        planned;
+        // Behind an opt-in switch: its Q4R plan line is printed only when the block is held or planned, so a capture
+        // with the switch unset carries the lines scripts/check-q4r-receipt.py expects and no others.
+        bool                          q4r_optional = false;
     };
 
     for (int dev = 0; dev < GGML_SYCL_MAX_DEVICES; ++dev) {
         const ggml_sycl::planned_dense_scratch_plan plan =
             ggml_sycl::unified_cache_get_planned_context_dense_scratch(dev, planned_scratch_owner);
+        const ggml_sycl::zone_scratch_set own =
+            ggml_sycl::unified_cache_get_planned_context_scratch(dev, planned_scratch_owner);
         const cohort_t cohorts[] = {
             { "mmq-src1-q8",              &mmvq_q8_activation_cache.stats(dev), mmvq_q8_activation_cache.capacity(dev),
              plan.q8_bytes                                                            },
@@ -62721,9 +63507,15 @@ void ggml_backend_sycl_context::log_planned_scratch_stats() {
             { "mul-mat-dequant-f16-src1", &dequant_f16_src1_scratch.stats(dev), dequant_f16_src1_scratch.capacity(dev),
              plan.f16_src1_bytes                                                      },
             { "moe-host-scatter",         &moe_host_scatter_scratch.stats(dev), moe_host_scatter_scratch.capacity(dev),
-             ggml_sycl::unified_cache_get_planned_moe_host_scatter_scratch_bytes(dev) },
+             own.host_scatter                                                         },
+            { "qwen4-gdn-decode",         &qwen4_gdn_scratch.stats(dev),        qwen4_gdn_scratch.capacity(dev),
+             own.qwen4_gdn,        true                                               },
         };
         for (const cohort_t & c : cohorts) {
+            if (dev == device && q4r_placement_enabled() && (!c.q4r_optional || c.capacity != 0 || c.planned != 0)) {
+                std::fprintf(stderr, "[SYCL-Q4R-PLAN] scratch device=%d cohort=%s bytes=%zu planned=%zu\n", dev, c.name,
+                             c.capacity, c.planned);
+            }
             if (c.stats->uses == 0) {
                 continue;
             }
@@ -62840,6 +63632,7 @@ ggml_backend_sycl_context::~ggml_backend_sycl_context() {
     ggml_sycl_published_section_erase(device, context_id);
     ggml_sycl_host_tenants_erase(device, context_id);
     ggml_sycl_execution_unbind_backend(this);
+    ggml_sycl_kv_decode_room_drop(device, context_id);
     {
         std::lock_guard<std::mutex> lock(g_backend_context_by_device_mutex);
         if (device >= 0 && device < GGML_SYCL_MAX_DEVICES) {
@@ -62850,10 +63643,15 @@ ggml_backend_sycl_context::~ggml_backend_sycl_context() {
     ggml_sycl::drain_retained_handles(true);
     ggml_sycl_block_exec_dense_release(this);
     log_planned_scratch_stats();
+    if (const std::string counts = qwen4_gdn_counts.line(); !counts.empty()) {
+        GGML_LOG_INFO("[QWEN4-GDN] stages by outcome (a replayed recording is not counted again): %s\n",
+                      counts.c_str());
+    }
     mmvq_q8_activation_cache.release();
     dequant_f16_src0_scratch.release();
     dequant_f16_src1_scratch.release();
     moe_host_scatter_scratch.release();
+    qwen4_gdn_scratch.release();
     resident_decode_q8_scratch        = {};
     resident_decode_q8_scratch_bytes  = 0;
     resident_decode_q8_scratch_device = -1;
@@ -63904,10 +64702,13 @@ static void ggml_mul_mat_p021_f16_f32_sycl(const void *  vx,
     const sycl::range<3> block_dims(1, 1, WARP_SIZE);
     {
         dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
-                             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                                 mul_mat_p021_f16_f32(vx, y, dst, ncols_x, nrows_x, nchannels_x, nchannels_y, item_ct1);
-                             });
+        ggml_sycl_profile_op(*stream, "mulmat.p021", [&] {
+            return stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                                        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                            mul_mat_p021_f16_f32(vx, y, dst, ncols_x, nrows_x, nchannels_x, nchannels_y,
+                                                                 item_ct1);
+                                        });
+        });
     }
 }
 
@@ -63930,12 +64731,15 @@ static void ggml_mul_mat_vec_nc_f16_f32_sycl(const void * vx,
     const sycl::range<3> block_dims(1, 1, WARP_SIZE);
     {
         dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
-        stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
-                             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                                 mul_mat_vec_nc_f16_f32(vx, y, dst, ncols_x, nrows_x, row_stride_x, channel_stride_x,
+        ggml_sycl_profile_op(*stream, "mulmat.vec_nc", [&] {
+            return stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                                        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                            mul_mat_vec_nc_f16_f32(
+                                                vx, y, dst, ncols_x, nrows_x, row_stride_x, channel_stride_x,
 
-                                                        channel_stride_y, nchannels_y / nchannels_x, item_ct1);
-                             });
+                                                channel_stride_y, nchannels_y / nchannels_x, item_ct1);
+                                        });
+        });
     }
 }
 
@@ -63946,11 +64750,13 @@ static void scale_f32_sycl(const float * x,
                            const int     k,
                            queue_ptr     stream) {
     const int num_blocks = (k + SYCL_SCALE_BLOCK_SIZE - 1) / SYCL_SCALE_BLOCK_SIZE;
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_SCALE_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_SCALE_BLOCK_SIZE)),
+    ggml_sycl_profile_op(*stream, "sycl.scale_f32", [&] {
+        return stream->parallel_for(
+            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_SCALE_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_SCALE_BLOCK_SIZE)),
 
-        [=](sycl::nd_item<3> item_ct1) { scale_f32(x, dst, scale, bias, k, item_ct1); });
+            [=](sycl::nd_item<3> item_ct1) { scale_f32(x, dst, scale, bias, k, item_ct1); });
+    });
 }
 
 static void scale_f32_strided_sycl(const float *   x,
@@ -63974,22 +64780,27 @@ static void scale_f32_strided_sycl(const float *   x,
     const size_t  nb1        = nb_dst[1];
     const size_t  nb2        = nb_dst[2];
     const size_t  nb3        = nb_dst[3];
-    stream->parallel_for(
-        sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_SCALE_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_SCALE_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) {
-            scale_f32_strided(x, dst, scale, bias, k, ne0, ne1, ne2, nb00, nb01, nb02, nb03, nb0, nb1, nb2, nb3,
-                              item_ct1);
-        });
+    ggml_sycl_profile_op(*stream, "sycl.scale_f32_strided", [&] {
+        return stream->parallel_for(
+            sycl::nd_range<3>(sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_SCALE_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_SCALE_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> item_ct1) {
+                scale_f32_strided(x, dst, scale, bias, k, ne0, ne1, ne2, nb00, nb01, nb02, nb03, nb0, nb1, nb2, nb3,
+                                  item_ct1);
+            });
+    });
 }
 
 static void sum_rows_f32_sycl(const float * x, float * dst, const int ncols, const int nrows, queue_ptr stream) {
     const sycl::range<3> block_dims(1, 1, WARP_SIZE);
     const sycl::range<3> block_nums(1, nrows, 1);
-    stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+    ggml_sycl_profile_op(*stream, "sycl.sum_rows_f32", [&] {
+        return stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
 
-                         [=](sycl::nd_item<3> item_ct1)
-                             [[sycl::reqd_sub_group_size(WARP_SIZE)]] { k_sum_rows_f32(x, dst, ncols, item_ct1); });
+                                    [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                        k_sum_rows_f32(x, dst, ncols, item_ct1);
+                                    });
+    });
 }
 
 static int next_power_of_2(int x) {
@@ -64025,22 +64836,28 @@ static void argsort_f32_i32_sycl(const float * x,
     const size_t         shared_mem = ncols_pad * sizeof(int);
     GGML_ASSERT(shared_mem <= ggml_sycl_info().devices[device].smpbo);
     if (order == GGML_SORT_ORDER_ASC) {
-        stream->submit([&](sycl::handler & cgh) {
-            sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(sycl::range<1>(shared_mem), cgh);
-            cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-                k_argsort_f32_i32<GGML_SORT_ORDER_ASC>(
-                    x, dst, ncols, ncols_pad, tasks_per_thread, item_ct1,
-                    dpct_local_acc_ct1.get_multi_ptr<sycl::access::decorated::no>().get());
+        ggml_sycl_profile_op(*stream, "sycl.argsort_f32_i32", [&] {
+            return stream->submit([&](sycl::handler & cgh) {
+                sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(sycl::range<1>(shared_mem), cgh);
+                cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                                 [=](sycl::nd_item<3> item_ct1) {
+                                     k_argsort_f32_i32<GGML_SORT_ORDER_ASC>(
+                                         x, dst, ncols, ncols_pad, tasks_per_thread, item_ct1,
+                                         dpct_local_acc_ct1.get_multi_ptr<sycl::access::decorated::no>().get());
+                                 });
             });
         });
     } else if (order == GGML_SORT_ORDER_DESC) {
-        stream->submit([&](sycl::handler & cgh) {
-            sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(sycl::range<1>(shared_mem), cgh);
-            cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-                k_argsort_f32_i32<GGML_SORT_ORDER_DESC>(
-                    x, dst, ncols, ncols_pad, tasks_per_thread, item_ct1,
+        ggml_sycl_profile_op(*stream, "sycl.argsort_f32_i32", [&] {
+            return stream->submit([&](sycl::handler & cgh) {
+                sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(sycl::range<1>(shared_mem), cgh);
+                cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                                 [=](sycl::nd_item<3> item_ct1) {
+                                     k_argsort_f32_i32<GGML_SORT_ORDER_DESC>(
+                                         x, dst, ncols, ncols_pad, tasks_per_thread, item_ct1,
 
-                    dpct_local_acc_ct1.get_multi_ptr<sycl::access::decorated::no>().get());
+                                         dpct_local_acc_ct1.get_multi_ptr<sycl::access::decorated::no>().get());
+                                 });
             });
         });
 
@@ -64053,53 +64870,55 @@ static void argmax_f32_i32_sycl(const float * x, int * dst, const int ncols, con
     const sycl::range<3> block_dims(1, 1, SYCL_ARGMAX_BLOCK_SIZE);
     const sycl::range<3> block_nums(1, nrows, 1);
     const size_t         shared_mem = 256 * sizeof(float);
-    stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> shared_data(sycl::range<1>(shared_mem / sizeof(float)), cgh);
-        sycl::local_accessor<int, 1>   shared_indices(sycl::range<1>(shared_mem / sizeof(float)), cgh);
+    ggml_sycl_profile_op(*stream, "sycl.argmax_f32_i32", [&] {
+        return stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> shared_data(sycl::range<1>(shared_mem / sizeof(float)), cgh);
+            sycl::local_accessor<int, 1>   shared_indices(sycl::range<1>(shared_mem / sizeof(float)), cgh);
 
-        cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-            const int tid     = item_ct1.get_local_id(2);
-            const int row     = item_ct1.get_global_id(1);
-            float     max_val = -INFINITY;
+            cgh.parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+                const int tid     = item_ct1.get_local_id(2);
+                const int row     = item_ct1.get_global_id(1);
+                float     max_val = -INFINITY;
 
-            // A negative index means the lane has taken no column yet, and it
-            // ranks below every real column, including a -inf one -- -inf >
-            // -inf is false, so on an all--inf row no lane would ever take a
-            // column and dst[row] would be the -1 seed. CPU argmax seeds
-            // idx = 0 and returns an in-range column for any row.
-            int max_idx = -1;
-            for (int col = tid; col < ncols; col += 256) {
-                float val = x[row * ncols + col];
-                if (max_idx < 0 || val > max_val) {
-                    max_val = val;
-                    max_idx = col;
-                }
-            }
-            shared_data[tid]    = max_val;
-            shared_indices[tid] = max_idx;
-            item_ct1.barrier(sycl::access::fence_space::local_space);
-            for (int stride = 256 / 2; stride > 0; stride >>= 1) {
-                if (tid < stride) {
-                    float     val1 = shared_data[tid];
-                    float     val2 = shared_data[tid + stride];
-                    const int idx1 = shared_indices[tid];
-                    const int idx2 = shared_indices[tid + stride];
-                    // An empty lane carries -inf just like a real -inf column,
-                    // so occupancy has to decide before the value does -- the
-                    // same rule as the TOP_K merge below. This guards the
-                    // invariant rather than the defect: with the scan above a
-                    // lane is occupied exactly when tid < ncols, so an empty
-                    // lane can never sit below an occupied one here.
-                    if ((idx2 >= 0) != (idx1 >= 0) ? idx2 >= 0 : val2 > val1) {
-                        shared_data[tid]    = val2;
-                        shared_indices[tid] = idx2;
+                // A negative index means the lane has taken no column yet, and it
+                // ranks below every real column, including a -inf one -- -inf >
+                // -inf is false, so on an all--inf row no lane would ever take a
+                // column and dst[row] would be the -1 seed. CPU argmax seeds
+                // idx = 0 and returns an in-range column for any row.
+                int max_idx = -1;
+                for (int col = tid; col < ncols; col += 256) {
+                    float val = x[row * ncols + col];
+                    if (max_idx < 0 || val > max_val) {
+                        max_val = val;
+                        max_idx = col;
                     }
                 }
+                shared_data[tid]    = max_val;
+                shared_indices[tid] = max_idx;
                 item_ct1.barrier(sycl::access::fence_space::local_space);
-            }
-            if (tid == 0) {
-                dst[row] = shared_indices[0];
-            }
+                for (int stride = 256 / 2; stride > 0; stride >>= 1) {
+                    if (tid < stride) {
+                        float     val1 = shared_data[tid];
+                        float     val2 = shared_data[tid + stride];
+                        const int idx1 = shared_indices[tid];
+                        const int idx2 = shared_indices[tid + stride];
+                        // An empty lane carries -inf just like a real -inf column,
+                        // so occupancy has to decide before the value does -- the
+                        // same rule as the TOP_K merge below. This guards the
+                        // invariant rather than the defect: with the scan above a
+                        // lane is occupied exactly when tid < ncols, so an empty
+                        // lane can never sit below an occupied one here.
+                        if ((idx2 >= 0) != (idx1 >= 0) ? idx2 >= 0 : val2 > val1) {
+                            shared_data[tid]    = val2;
+                            shared_indices[tid] = idx2;
+                        }
+                    }
+                    item_ct1.barrier(sycl::access::fence_space::local_space);
+                }
+                if (tid == 0) {
+                    dst[row] = shared_indices[0];
+                }
+            });
         });
     });
 }
@@ -64297,8 +65116,10 @@ static dpct::err0 ggml_sycl_cpy_tensor_2d(void *                     dst,
             const char * src_k = x;
             char *       dst_k = dst_ptr;
             const size_t n_i32 = nbytes / sizeof(int32_t);
-            stream->parallel_for(sycl::range<1>(n_i32), [=](sycl::id<1> i) {
-                reinterpret_cast<int32_t *>(dst_k)[i] = reinterpret_cast<const int32_t *>(src_k)[i];
+            ggml_sycl_profile_op(*stream, "sycl.cpy_tensor_2d", [&] {
+                return stream->parallel_for(sycl::range<1>(n_i32), [=](sycl::id<1> i) {
+                    reinterpret_cast<int32_t *>(dst_k)[i] = reinterpret_cast<const int32_t *>(src_k)[i];
+                });
             });
             return 0;
         }
@@ -64312,8 +65133,10 @@ static dpct::err0 ggml_sycl_cpy_tensor_2d(void *                     dst,
                 const char * src_row = x + i1 * nb1;
                 char *       dst_row = dst_ptr + i1 * row_size;
                 const size_t n_i32   = static_cast<size_t>(row_size) / sizeof(int32_t);
-                stream->parallel_for(sycl::range<1>(n_i32), [=](sycl::id<1> i) {
-                    reinterpret_cast<int32_t *>(dst_row)[i] = reinterpret_cast<const int32_t *>(src_row)[i];
+                ggml_sycl_profile_op(*stream, "sycl.cpy_tensor_2d", [&] {
+                    return stream->parallel_for(sycl::range<1>(n_i32), [=](sycl::id<1> i) {
+                        reinterpret_cast<int32_t *>(dst_row)[i] = reinterpret_cast<const int32_t *>(src_row)[i];
+                    });
                 });
             }
             return 0;
@@ -64332,8 +65155,10 @@ static dpct::err0 ggml_sycl_cpy_tensor_2d(void *                     dst,
                 const size_t n_i32     = row_bytes / sizeof(int32_t);
                 const char * src_r     = (const char *) rx;
                 char *       dst_r     = (char *) rd;
-                stream->parallel_for(sycl::range<1>(n_i32), [=](sycl::id<1> i) {
-                    reinterpret_cast<int32_t *>(dst_r)[i] = reinterpret_cast<const int32_t *>(src_r)[i];
+                ggml_sycl_profile_op(*stream, "sycl.cpy_tensor_2d", [&] {
+                    return stream->parallel_for(sycl::range<1>(n_i32), [=](sycl::id<1> i) {
+                        reinterpret_cast<int32_t *>(dst_r)[i] = reinterpret_cast<const int32_t *>(src_r)[i];
+                    });
                 });
                 continue;
             }
@@ -64579,10 +65404,21 @@ static void * ggml_sycl_dequant_f16_scratch(ggml_backend_sycl_context::dequant_f
                                             bool                                               src1_copy,
                                             const ggml_backend_sycl_context &                  ctx) {
     const ggml_sycl::planned_dense_scratch_plan plan = ggml_sycl_context_dense_scratch(ctx, device);
-    const char *                                why  = nullptr;
-    void * planned = ggml_sycl_planned_scratch_acquire(buffer, device, queue, required_bytes,
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    if (src1_copy && q4r::probe.active() && (required_bytes > q4r::budget || buffer.capacity(device) != q4r::budget)) {
+        q4r::probe.fail();
+        throw ggml_sycl_fallback_error("Q4R: fixture scratch outside budget");
+    }
+    if (src1_copy && q4r::capture.enabled() &&
+        !q4r::capture.acquire(device, plan.f16_src1_bytes, required_bytes, buffer.capacity(device),
+                              buffer.stats(device).allocs, buffer.stats(device).op_growths)) {
+        throw ggml_sycl_fallback_error("Q4R: unexpected F16 src1 acquisition");
+    }
+#endif
+    const char * why     = nullptr;
+    void *       planned = ggml_sycl_planned_scratch_acquire(buffer, device, queue, required_bytes,
                                                        src1_copy ? plan.f16_src1_bytes : plan.f16_src0_bytes,
-                                                       buffer.cohort_id, &why);
+                                                             buffer.cohort_id, &why);
     if (!planned) {
         ggml_sycl_dequant_f16_plan_breach(device, src0, required_bytes, why, ctx);
     }
@@ -65459,13 +66295,15 @@ static void ggml_sycl_op_pool2d(ggml_backend_sycl_context & ctx, ggml_sycl::sycl
     const int num_blocks        = (parallel_elements + SYCL_POOL2D_BLOCK_SIZE - 1) / SYCL_POOL2D_BLOCK_SIZE;
 
     sycl::range<3> block_nums(1, 1, num_blocks);
-    main_stream->parallel_for(sycl::nd_range<3>(block_nums * sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE),
-                                                sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE)),
+    ggml_sycl_profile_op(*main_stream, "sycl.pool2d", [&] {
+        return main_stream->parallel_for(sycl::nd_range<3>(block_nums * sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE),
+                                                           sycl::range<3>(1, 1, SYCL_IM2COL_BLOCK_SIZE)),
 
-                              [=](sycl::nd_item<3> item_ct1) {
-                                  pool2d_nchw_kernel(IH, IW, OH, OW, k1, k0, s1, s0, p1, p0, parallel_elements, src0_dd,
-                                                     dst_dd, op, item_ct1);
-                              });
+                                         [=](sycl::nd_item<3> item_ct1) {
+                                             pool2d_nchw_kernel(IH, IW, OH, OW, k1, k0, s1, s0, p1, p0,
+                                                                parallel_elements, src0_dd, dst_dd, op, item_ct1);
+                                         });
+    });
 }
 
 inline void ggml_sycl_op_sum(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor dst) {
@@ -65510,7 +66348,9 @@ inline void ggml_sycl_op_mean(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
     const int64_t ncols = src0.ne(0);
     const int64_t nrows = ggml_nrows(src0.raw());
     sum_rows_f32_sycl(src0_dd, dst_dd, ncols, nrows, main_stream);
-    main_stream->parallel_for(sycl::range<1>(nrows), [=](sycl::id<1> row) { dst_dd[row] /= ncols; });
+    ggml_sycl_profile_op(*main_stream, "sycl.mean", [&] {
+        return main_stream->parallel_for(sycl::range<1>(nrows), [=](sycl::id<1> row) { dst_dd[row] /= ncols; });
+    });
 }
 
 inline void ggml_sycl_op_argsort(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor dst) {
@@ -67096,8 +67936,10 @@ static bool ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx,
                         if (g_ggml_sycl_graph_recording) {
                             // Kernel copy to avoid memcpy graph node
                             const size_t n_f32 = copy_bytes / sizeof(float);
-                            stream->parallel_for(sycl::range<1>(n_f32), [=](sycl::id<1> idx) {
-                                dhf_dst_i[idx] = reinterpret_cast<const float *>(dst_dd_i)[idx];
+                            ggml_sycl_profile_op(*stream, "mulmat.op", [&] {
+                                return stream->parallel_for(sycl::range<1>(n_f32), [=](sycl::id<1> idx) {
+                                    dhf_dst_i[idx] = reinterpret_cast<const float *>(dst_dd_i)[idx];
+                                });
                             });
                         } else {
                             auto dst_handle = ggml_sycl_copy_handle_for_raw_ptr(dhf_dst_i, GGML_LAYOUT_AOS, i);
@@ -67378,14 +68220,15 @@ static tp_layer_type get_tp_layer_type(const ggml_tensor * tensor) {
 // Simple element-wise add kernel for ALL_REDUCE_SUM
 // IMPORTANT: Use submit() to isolate kernel lambda scope from enclosing context.
 static void ggml_sycl_add_f32(float * dst, const float * src, size_t n, queue_ptr stream) {
-    stream
+    ggml_sycl_profile_op(*stream, "sycl.add_f32", [&] {
+        return stream
 
-        ->submit([&](sycl::handler & cgh) {
-            float *       dst_local = dst;
-            const float * src_local = src;
-            cgh.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) { dst_local[idx] += src_local[idx]; });
-        })
-        .wait();
+            ->submit([&](sycl::handler & cgh) {
+                float *       dst_local = dst;
+                const float * src_local = src;
+                cgh.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) { dst_local[idx] += src_local[idx]; });
+            });
+    }).wait();
 }
 
 // TP mul_mat pre-check: Called BEFORE regular mul_mat
@@ -67676,15 +68519,18 @@ static void tp_device1_worker_thread_func() {
         const int     block_size = 256;
 
         const int num_blocks = (n_elements + block_size - 1) / block_size;
-        stream->parallel_for(sycl::nd_range<1>(num_blocks * block_size, block_size), [=](sycl::nd_item<1> item) {
-            const int i = item.get_global_id(0);
-            if (i < n_elements) {
-                float g = gate_out[i];
+        ggml_sycl_profile_op(*stream, "mulmat.tp_worker", [&] {
+            return stream->parallel_for(sycl::nd_range<1>(num_blocks * block_size, block_size),
+                                        [=](sycl::nd_item<1> item) {
+                                            const int i = item.get_global_id(0);
+                                            if (i < n_elements) {
+                                                float g = gate_out[i];
 
-                float u       = up_out[i];
-                float silu_g  = g / (1.0f + sycl::native::exp(-g));
-                hidden_out[i] = silu_g * u;
-            }
+                                                float u       = up_out[i];
+                                                float silu_g  = g / (1.0f + sycl::native::exp(-g));
+                                                hidden_out[i] = silu_g * u;
+                                            }
+                                        });
         });
         // Step 5: Quantize hidden for down matmul
         // Use SoA quantizer if down weight is in SoA layout
@@ -68391,14 +69237,16 @@ void ggml_sycl_tp_launch_async_ffn(ggml_backend_sycl_context & ctx,
     const int     block_size = 256;
     const int     num_blocks = (n_elements + block_size - 1) / block_size;
 
-    stream->parallel_for(sycl::nd_range<1>(num_blocks * block_size, block_size), [=](sycl::nd_item<1> item) {
-        const int i = item.get_global_id(0);
-        if (i < n_elements) {
-            float g       = gate_out[i];
-            float u       = up_out[i];
-            float silu_g  = g / (1.0f + sycl::native::exp(-g));
-            hidden_out[i] = silu_g * u;
-        }
+    ggml_sycl_profile_op(*stream, "mulmat.tp_ffn", [&] {
+        return stream->parallel_for(sycl::nd_range<1>(num_blocks * block_size, block_size), [=](sycl::nd_item<1> item) {
+            const int i = item.get_global_id(0);
+            if (i < n_elements) {
+                float g       = gate_out[i];
+                float u       = up_out[i];
+                float silu_g  = g / (1.0f + sycl::native::exp(-g));
+                hidden_out[i] = silu_g * u;
+            }
+        });
     });
     // Step 5: Quantize hidden for down matmul
 
@@ -68605,14 +69453,14 @@ static void ggml_sycl_mul_mat_tp_row_parallel_post(ggml_backend_sycl_context & c
                 const int64_t dst_elements = ne01 * ne11;
                 // GPU kernel adds async_result (in shared memory) to dst
                 // IMPORTANT: Use submit() to isolate kernel lambda scope from enclosing context.
-                main_stream
-                    ->submit([&](sycl::handler & cgh) {
+                ggml_sycl_profile_op(*main_stream, "mulmat.tp", [&] {
+                    return main_stream->submit([&](sycl::handler & cgh) {
                         float * dst_local   = dst_ptr;
                         float * async_local = async_result;
                         cgh.parallel_for(sycl::range<1>(dst_elements),
                                          [=](sycl::id<1> idx) { dst_local[idx] += async_local[idx]; });
-                    })
-                    .wait();
+                    });
+                }).wait();
                 // DEBUG: Verify final result
                 if (g_ggml_sycl_tp_debug && async_used_count <= 3) {
                     float final_sample[4];
@@ -68855,19 +69703,21 @@ static void ggml_sycl_mul_mat_tp_row_parallel_post(ggml_backend_sycl_context & c
                             const int64_t n_elements = N_hidden_shard * batch;
                             const int     block_size = 256;
                             const int     num_blocks = (n_elements + block_size - 1) / block_size;
-                            stream->parallel_for(sycl::nd_range<1>(num_blocks * block_size, block_size),
-                                                 [=](sycl::nd_item<1> item) {
-                                                     const int i = item.get_global_id(0);
+                            ggml_sycl_profile_op(*stream, "mulmat.tp", [&] {
+                                return stream->parallel_for(sycl::nd_range<1>(num_blocks * block_size, block_size),
+                                                            [=](sycl::nd_item<1> item) {
+                                                                const int i = item.get_global_id(0);
 
-                                                     if (i < n_elements) {
-                                                         float g = gate_out[i];
-                                                         float u = up_out[i];
-                                                         // SiLU: x * sigmoid(x)
+                                                                if (i < n_elements) {
+                                                                    float g = gate_out[i];
+                                                                    float u = up_out[i];
+                                                                    // SiLU: x * sigmoid(x)
 
-                                                         float silu_g  = g / (1.0f + sycl::native::exp(-g));
-                                                         hidden_out[i] = silu_g * u;
-                                                     }
-                                                 });
+                                                                    float silu_g  = g / (1.0f + sycl::native::exp(-g));
+                                                                    hidden_out[i] = silu_g * u;
+                                                                }
+                                                            });
+                            });
 
                             // No wait - quantization on same queue will serialize
                             // DEBUG: Check hidden_out values after SiLU (disabled - TP working)
@@ -68998,16 +69848,17 @@ static void ggml_sycl_mul_mat_tp_row_parallel_post(ggml_backend_sycl_context & c
                                     const size_t work_group_size = 256;
                                     const size_t num_groups = (dst_elements + work_group_size - 1) / work_group_size;
 
-                                    main_stream
-                                        ->parallel_for(sycl::nd_range<1>(num_groups * work_group_size, work_group_size),
-                                                       [=](sycl::nd_item<1> item) {
-                                                           size_t idx = item.get_global_id(0);
+                                    ggml_sycl_profile_op(*main_stream, "mulmat.tp", [&] {
+                                        return main_stream->parallel_for(
+                                            sycl::nd_range<1>(num_groups * work_group_size, work_group_size),
+                                            [=](sycl::nd_item<1> item) {
+                                                size_t idx = item.get_global_id(0);
 
-                                                           if (idx < dst_elements) {
-                                                               dst_ptr[idx] += shared_buf[idx];
-                                                           }
-                                                       })
-                                        .wait();
+                                                if (idx < dst_elements) {
+                                                    dst_ptr[idx] += shared_buf[idx];
+                                                }
+                                            });
+                                    }).wait();
                                     // DEBUG: Verify result
                                     if (debug_reduce && layer < 2) {
                                         float total_sample[4];
@@ -69386,25 +70237,28 @@ static void ggml_sycl_mul_mat_tp_row_parallel_post(ggml_backend_sycl_context & c
                             // NOTE: For token generation, position must account for cached sequence
                             int64_t q_cached_pos = get_dev1_kv_cache_seq_len(layer);
 
-                            stream->parallel_for(sycl::range<3>(n_heads_q, batch, head_dim / 2), [=](sycl::id<3> idx) {
-                                const int64_t h   = idx[0];  // Head index
-                                const int64_t pos = idx[1];  // Position within current batch
-                                const int64_t i0  = idx[2];  // Dimension pair index (0 to head_dim/2-1)
-                                // Norm style: pair adjacent elements i0*2 and i0*2+1
+                            ggml_sycl_profile_op(*stream, "mulmat.tp", [&] {
+                                return stream->parallel_for(
+                                    sycl::range<3>(n_heads_q, batch, head_dim / 2), [=](sycl::id<3> idx) {
+                                        const int64_t h   = idx[0];  // Head index
+                                        const int64_t pos = idx[1];  // Position within current batch
+                                        const int64_t i0  = idx[2];  // Dimension pair index (0 to head_dim/2-1)
+                                        // Norm style: pair adjacent elements i0*2 and i0*2+1
 
-                                const int64_t base_idx = pos * n_heads_q * head_dim + h * head_dim;
-                                // Absolute position in sequence = cached tokens + current position
-                                const int64_t abs_pos  = q_cached_pos + pos;
+                                        const int64_t base_idx = pos * n_heads_q * head_dim + h * head_dim;
+                                        // Absolute position in sequence = cached tokens + current position
+                                        const int64_t abs_pos  = q_cached_pos + pos;
 
-                                float theta              = abs_pos * std::pow(theta_scale, static_cast<float>(i0));
-                                float cos_theta          = sycl::cos(theta);
-                                float sin_theta          = sycl::sin(theta);
-                                // Norm style: pairs (0,1), (2,3), (4,5), etc.
-                                float x0                 = q_out[base_idx + i0 * 2];
-                                float x1                 = q_out[base_idx + i0 * 2 + 1];
-                                q_out[base_idx + i0 * 2] = x0 * cos_theta - x1 * sin_theta;
+                                        float theta     = abs_pos * std::pow(theta_scale, static_cast<float>(i0));
+                                        float cos_theta = sycl::cos(theta);
+                                        float sin_theta = sycl::sin(theta);
+                                        // Norm style: pairs (0,1), (2,3), (4,5), etc.
+                                        float x0        = q_out[base_idx + i0 * 2];
+                                        float x1        = q_out[base_idx + i0 * 2 + 1];
+                                        q_out[base_idx + i0 * 2] = x0 * cos_theta - x1 * sin_theta;
 
-                                q_out[base_idx + i0 * 2 + 1] = x0 * sin_theta + x1 * cos_theta;
+                                        q_out[base_idx + i0 * 2 + 1] = x0 * sin_theta + x1 * cos_theta;
+                                    });
                             });
                             // DEBUG: Capture Q values AFTER manual RoPE for single-process comparison
 
@@ -69427,10 +70281,9 @@ static void ggml_sycl_mul_mat_tp_row_parallel_post(ggml_backend_sycl_context & c
 
                             // NOTE: For token generation (batch=1), the position needs to account for cached tokens
                             int64_t cached_pos = get_dev1_kv_cache_seq_len(layer);
-                            stream
-                                ->parallel_for(
-                                    sycl::range<3>(n_heads_kv, batch, head_dim / 2),
-                                    [=](sycl::id<3> idx) {
+                            ggml_sycl_profile_op(*stream, "mulmat.tp", [&] {
+                                return stream->parallel_for(
+                                    sycl::range<3>(n_heads_kv, batch, head_dim / 2), [=](sycl::id<3> idx) {
                                         const int64_t h        = idx[0];  // Head index
                                         const int64_t pos      = idx[1];  // Position within current batch
                                         const int64_t i0       = idx[2];  // Dimension pair index (0 to head_dim/2-1)
@@ -69447,8 +70300,8 @@ static void ggml_sycl_mul_mat_tp_row_parallel_post(ggml_backend_sycl_context & c
 
                                         k_out[base_idx + i0 * 2]     = x0 * cos_theta - x1 * sin_theta;
                                         k_out[base_idx + i0 * 2 + 1] = x0 * sin_theta + x1 * cos_theta;
-                                    })
-                                .wait();
+                                    });
+                            }).wait();
 
                             // Step 4.6: Update KV cache with new K and V values (after RoPE)
                             // Initialize cache if needed (during first call / prompt processing)
@@ -69489,10 +70342,9 @@ static void ggml_sycl_mul_mat_tp_row_parallel_post(ggml_backend_sycl_context & c
                             if (attn_scores && k_cache && v_cache && kv_seq_len > 0) {
                                 // Compute attention scores: Q @ K^T / sqrt(head_dim) with GQA
                                 // Q comes from q_out (current batch), K comes from cache (full sequence)
-                                stream
-                                    ->parallel_for(
-                                        sycl::range<3>(n_heads_q, n_query_tokens, kv_seq_len),
-                                        [=](sycl::id<3> idx) {
+                                ggml_sycl_profile_op(*stream, "mulmat.tp", [&] {
+                                    return stream->parallel_for(
+                                        sycl::range<3>(n_heads_q, n_query_tokens, kv_seq_len), [=](sycl::id<3> idx) {
                                             const int64_t h       = idx[0];  // Q head index
                                             const int64_t q_local = idx[1];  // Query local position (0..batch-1)
 
@@ -69521,47 +70373,51 @@ static void ggml_sycl_mul_mat_tp_row_parallel_post(ggml_backend_sycl_context & c
                                             }
                                             attn_scores[h * n_query_tokens * kv_seq_len + q_local * kv_seq_len +
                                                         k_pos] = score;
-                                        })
-                                    .wait();
+                                        });
+                                }).wait();
                                 // Softmax over key dimension for each (head, query_pos)
-                                stream
+                                ggml_sycl_profile_op(
+                                    *stream, "mulmat.tp",
+                                    [&] {
+                                        return stream
 
-                                    ->parallel_for(
-                                        sycl::range<2>(n_heads_q, n_query_tokens),
-                                        [=](sycl::id<2> idx) {
-                                            const int64_t h       = idx[0];
-                                            const int64_t q_local = idx[1];
-                                            const int64_t base = h * n_query_tokens * kv_seq_len + q_local * kv_seq_len;
-                                            // Find max for numerical stability
-                                            float         max_val = -INFINITY;
-                                            for (int64_t k = 0; k < kv_seq_len; k++) {
-                                                max_val = sycl::fmax(max_val, attn_scores[base + k]);
-                                            }
+                                            ->parallel_for(
+                                                sycl::range<2>(n_heads_q, n_query_tokens), [=](sycl::id<2> idx) {
+                                                    const int64_t h       = idx[0];
+                                                    const int64_t q_local = idx[1];
+                                                    const int64_t base =
+                                                        h * n_query_tokens * kv_seq_len + q_local * kv_seq_len;
+                                                    // Find max for numerical stability
+                                                    float max_val = -INFINITY;
+                                                    for (int64_t k = 0; k < kv_seq_len; k++) {
+                                                        max_val = sycl::fmax(max_val, attn_scores[base + k]);
+                                                    }
 
-                                            // Compute exp and sum
-                                            float sum = 0.0f;
-                                            for (int64_t k = 0; k < kv_seq_len; k++) {
-                                                const float exp_val   = sycl::exp(attn_scores[base + k] - max_val);
-                                                attn_scores[base + k] = exp_val;
+                                                    // Compute exp and sum
+                                                    float sum = 0.0f;
+                                                    for (int64_t k = 0; k < kv_seq_len; k++) {
+                                                        const float exp_val =
+                                                            sycl::exp(attn_scores[base + k] - max_val);
+                                                        attn_scores[base + k] = exp_val;
 
-                                                sum += exp_val;
-                                            }
-                                            // Normalize
-                                            const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+                                                        sum += exp_val;
+                                                    }
+                                                    // Normalize
+                                                    const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
 
-                                            for (int64_t k = 0; k < kv_seq_len; k++) {
-                                                attn_scores[base + k] *= inv_sum;
-                                            }
-                                        })
+                                                    for (int64_t k = 0; k < kv_seq_len; k++) {
+                                                        attn_scores[base + k] *= inv_sum;
+                                                    }
+                                                });
+                                    })
 
                                     .wait();
                                 // Compute attention output: attn_probs @ V
                                 // attn_out layout: [n_query_tokens, n_heads_q * head_dim]
                                 // V comes from cache (full sequence)
-                                stream
-                                    ->parallel_for(
-                                        sycl::range<3>(n_heads_q, n_query_tokens, head_dim),
-                                        [=](sycl::id<3> idx) {
+                                ggml_sycl_profile_op(*stream, "mulmat.tp", [&] {
+                                    return stream->parallel_for(
+                                        sycl::range<3>(n_heads_q, n_query_tokens, head_dim), [=](sycl::id<3> idx) {
                                             const int64_t h       = idx[0];  // Q head index
                                             const int64_t q_local = idx[1];  // Output position (local)
                                             const int64_t d       = idx[2];  // Head dimension
@@ -69577,8 +70433,8 @@ static void ggml_sycl_mul_mat_tp_row_parallel_post(ggml_backend_sycl_context & c
                                                 out_val += attn_weight * v_val;
                                             }
                                             attn_out[q_local * n_heads_q * head_dim + h * head_dim + d] = out_val;
-                                        })
-                                    .wait();
+                                        });
+                                }).wait();
                                 // DEBUG: Check device 1's attention output
                                 static int dev1_attn_dbg = 0;
                                 if (g_ggml_sycl_tp_debug && dev1_attn_dbg++ < 3) {
@@ -69673,15 +70529,16 @@ static void ggml_sycl_mul_mat_tp_row_parallel_post(ggml_backend_sycl_context & c
                                     // Use parallel_for with nd_range for better compatibility with Intel Arc
                                     const size_t work_group_size = 256;
                                     const size_t num_groups = (dst_elements + work_group_size - 1) / work_group_size;
-                                    main_stream
-                                        ->parallel_for(sycl::nd_range<1>(num_groups * work_group_size, work_group_size),
-                                                       [=](sycl::nd_item<1> item) {
-                                                           size_t idx = item.get_global_id(0);
-                                                           if (idx < dst_elements) {
-                                                               dst_ptr[idx] += shared_buf[idx];
-                                                           }
-                                                       })
-                                        .wait();
+                                    ggml_sycl_profile_op(*main_stream, "mulmat.tp", [&] {
+                                        return main_stream->parallel_for(
+                                            sycl::nd_range<1>(num_groups * work_group_size, work_group_size),
+                                            [=](sycl::nd_item<1> item) {
+                                                size_t idx = item.get_global_id(0);
+                                                if (idx < dst_elements) {
+                                                    dst_ptr[idx] += shared_buf[idx];
+                                                }
+                                            });
+                                    }).wait();
                                     // DEBUG: Verify result
                                     if (do_attn_dbg) {
                                         float total_sample[4];
@@ -70318,15 +71175,18 @@ static bool ggml_sycl_mul_mat_src1_has_reader(const ggml_tensor * src0,
                 throw std::runtime_error("batched oneMKL pointer staging allocation failed");
             }
             sycl::range<3> block_dims(1, ne12, ne13);
-            queue->submit([&](sycl::handler & cgh) {
-                const void ** ptrs_src_get = ptrs_src.get();
-                void **       ptrs_dst_get = ptrs_dst.get();
-                const size_t  nb12_scaled  = src1->type == GGML_TYPE_F16 ? nb12 : s12 * sizeof(sycl::half);
-                const size_t  nb13_scaled  = src1->type == GGML_TYPE_F16 ? nb13 : s13 * sizeof(sycl::half);
+            ggml_sycl_profile_op(*queue, "mulmat.batched", [&] {
+                return queue->submit([&](sycl::handler & cgh) {
+                    const void ** ptrs_src_get = ptrs_src.get();
+                    void **       ptrs_dst_get = ptrs_dst.get();
+                    const size_t  nb12_scaled  = src1->type == GGML_TYPE_F16 ? nb12 : s12 * sizeof(sycl::half);
+                    const size_t  nb13_scaled  = src1->type == GGML_TYPE_F16 ? nb13 : s13 * sizeof(sycl::half);
 
-                cgh.parallel_for(sycl::nd_range<3>(block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-                    k_compute_batched_ptrs(src0_f16, src1_f16, dst_ddf, ptrs_src_get, ptrs_dst_get, ne12, ne13, ne23,
-                                           nb02, nb03, nb12_scaled, nb13_scaled, nbd2, nbd3, r2, r3, item_ct1);
+                    cgh.parallel_for(sycl::nd_range<3>(block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+                        k_compute_batched_ptrs(src0_f16, src1_f16, dst_ddf, ptrs_src_get, ptrs_dst_get, ne12, ne13,
+                                               ne23, nb02, nb03, nb12_scaled, nb13_scaled, nbd2, nbd3, r2, r3,
+                                               item_ct1);
+                    });
                 });
             });
             SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm_batch(
@@ -70486,15 +71346,18 @@ static bool ggml_sycl_mul_mat_src1_has_reader(const ggml_tensor * src0,
                 throw std::runtime_error("batched oneMKL pointer staging allocation failed");
             }
             sycl::range<3> block_dims(1, ne12, ne13);
-            queue->submit([&](sycl::handler & cgh) {
-                const void ** ptrs_src_get = ptrs_src.get();
-                void **       ptrs_dst_get = ptrs_dst.get();
-                size_t        nb12_scaled  = src1->type == GGML_TYPE_F16 ? nb12 : s12 * sizeof(sycl::half);
-                size_t        nb13_scaled  = src1->type == GGML_TYPE_F16 ? nb13 : s13 * sizeof(sycl::half);
+            ggml_sycl_profile_op(*queue, "mulmat.batched", [&] {
+                return queue->submit([&](sycl::handler & cgh) {
+                    const void ** ptrs_src_get = ptrs_src.get();
+                    void **       ptrs_dst_get = ptrs_dst.get();
+                    size_t        nb12_scaled  = src1->type == GGML_TYPE_F16 ? nb12 : s12 * sizeof(sycl::half);
+                    size_t        nb13_scaled  = src1->type == GGML_TYPE_F16 ? nb13 : s13 * sizeof(sycl::half);
 
-                cgh.parallel_for(sycl::nd_range<3>(block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-                    k_compute_batched_ptrs(src0_f16, src1_f16, dst_ddf, ptrs_src_get, ptrs_dst_get, ne12, ne13, ne23,
-                                           nb02, nb03, nb12_scaled, nb13_scaled, nbd2, nbd3, r2, r3, item_ct1);
+                    cgh.parallel_for(sycl::nd_range<3>(block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
+                        k_compute_batched_ptrs(src0_f16, src1_f16, dst_ddf, ptrs_src_get, ptrs_dst_get, ne12, ne13,
+                                               ne23, nb02, nb03, nb12_scaled, nb13_scaled, nbd2, nbd3, r2, r3,
+                                               item_ct1);
+                    });
                 });
             });
             SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm_batch(
@@ -70557,25 +71420,17 @@ static ggml_sycl_mul_mat_f32_small_gemv_env ggml_sycl_mul_mat_f32_small_gemv_env
 struct f32_small_gemv_kernel;
 struct f16_dot4_kernel;
 
-enum class f16_dot4_mode { off, decode, scalar, batched, capture };
+using ggml_sycl::f16_dot4_mode;
 
 static f16_dot4_mode ggml_sycl_f16_dot4_mode() {
     static const auto mode = [] {
-        const char * value = std::getenv("GGML_SYCL_F16_DOT4");
-        if (value && std::strcmp(value, "1") == 0) {
-            return f16_dot4_mode::decode;
+        const ggml_sycl::f16_dot4_setting & setting = ggml_sycl::f16_dot4_env();
+        if (setting.unknown) {
+            GGML_LOG_WARN(
+                "[SYCL] GGML_SYCL_F16_DOT4 names no mode; using tiled (values: 0, 1, scalar, batched, "
+                "capture, tiled)\n");
         }
-        // PP is not qualified. Keep the old scalar and the strided oneDNN comparison explicit diagnostics.
-        if (value && std::strcmp(value, "scalar") == 0) {
-            return f16_dot4_mode::scalar;
-        }
-        if (value && std::strcmp(value, "batched") == 0) {
-            return f16_dot4_mode::batched;
-        }
-        if (value && std::strcmp(value, "capture") == 0) {
-            return f16_dot4_mode::capture;
-        }
-        return f16_dot4_mode::off;
+        return setting.mode;
     }();
     return mode;
 }
@@ -70605,6 +71460,12 @@ static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor *
     const auto mode = ggml_sycl_f16_dot4_mode();
     return mode != f16_dot4_mode::off && (mode != f16_dot4_mode::decode || b->ne[1] == 1) &&
            ggml_sycl_f16_dot4_shape(a, b, dst);
+}
+
+// Qwen4 PLE: above f16_dot4_untiled_rows rows, four equal batches (ggml_sycl::f16_dot4_batch).
+// Do not split a reduction, change decode, or introduce a second (tail) primitive after the first write.
+static int64_t ggml_sycl_f16_dot4_batch(f16_dot4_mode mode, const ggml_tensor * src1) {
+    return ggml_sycl::f16_dot4_batch(mode, src1->ne[2], src1->ne[1]);
 }
 
 // Both small dot routes must retain the same weights and dependencies during direct submission and capture.
@@ -70752,6 +71613,12 @@ static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor *
                 // A planned refusal is never swallowed; ~small_gemv_pin_guard() drains the stream and unpins on the way.
                 throw;
             } catch (...) {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+                if (q4r::capture.enabled()) {
+                    q4r::capture.fail();
+                }
+                q4r::probe.fail();
+#endif
                 // Fall through to ~small_gemv_pin_guard(), which drains stream and unpins remaining pins.
             }
         }
@@ -70760,16 +71627,40 @@ static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor *
 
 #if GGML_SYCL_DEQUANT_F16_ARM
     const auto mode = dot4 ? ggml_sycl_f16_dot4_mode() : f16_dot4_mode::off;
-    if (mode == f16_dot4_mode::batched || mode == f16_dot4_mode::capture) {
-        // The graph walk sizes the activation buffer for all planes. Only the recording thread can
-        // pin that backing in its graph sink. Decline a foreign or partially entered recording.
+    const bool can_record = mode == f16_dot4_mode::capture || mode == f16_dot4_mode::tiled;
+    if (mode == f16_dot4_mode::batched || can_record) {
+        // Only the recording thread can pin the activation backing in its graph sink.
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+        // Keep graph pricing identical. Only the private single-capture harness can arm this witness.
+        const bool measured = q4r::capture.matches(src0);
+        int64_t batch = ggml_sycl_f16_dot4_batch(mode, src1);
+        const bool fixture = q4r::probe.active();
+        if (measured || fixture) {
+            const bool direct = mode == f16_dot4_mode::tiled && src1->ne[2] == 8192 && q4r_direct_only() &&
+                                !ggml_sycl_graph_recording_active() && stream == ctx.stream(ctx.device, 0);
+            if (fixture) {
+                const bool decode = ctx.graph_phase_is_decode.load(std::memory_order_relaxed);
+                batch = q4r::probe.start(src0, src0->name, tokens, batch, direct && decode == (tokens == 1), stream,
+                                         ctx.graph_compute_seq);
+            } else {
+                batch = q4r::capture.start(q4r_binding(ctx, stream), src0, ctx.graph_compute_seq, tokens, batch,
+                                           direct && std::strcmp(src0->name, q4r::ple_name) == 0);
+            }
+            if (!batch) {
+                throw ggml_sycl_fallback_error("Q4R: unexpected PLE execution");
+            }
+        }
+#else
+        const int64_t batch     = ggml_sycl_f16_dot4_batch(mode, src1);
+#endif
+        const int64_t elems     = 4 * tokens * batch;
         const bool recording = ggml_sycl_graph_recording_this_thread();
         const bool capturing = stream->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording;
         size_t     bytes     = 0;
         if (!stream->is_in_order() || recording != capturing ||
-            (recording ? mode != f16_dot4_mode::capture : ggml_sycl_graph_recording_active()) ||
-            tokens > INT_MAX || reinterpret_cast<uintptr_t>(src0_r.ptr) % 4 != 0 ||
-            !ggml_sycl::zone_dequant_f16_region_bytes(ggml_nelements(src1), &bytes) ||
+            (recording ? !can_record : ggml_sycl_graph_recording_active()) || tokens > INT_MAX ||
+            reinterpret_cast<uintptr_t>(src0_r.ptr) % 4 != 0 ||
+            !ggml_sycl::zone_dequant_f16_region_bytes(elems, &bytes) ||
             ctx.dequant_f16_src1_scratch.capacity(ctx.device) < bytes) {
             return false;
         }
@@ -70780,23 +71671,54 @@ static bool ggml_sycl_f16_dot4_admits(const ggml_tensor * a, const ggml_tensor *
         const auto f32     = DnnlGemmWrapper::to_dt<float>();
         // row_gemm(1, T, 4, ldc=1) with only the two batch counts changed from 1 to C. oneDNN may
         // still pick a different reduction, so check the actual output bits against the per-channel loop.
-        auto       gemm    = [&](bool query_only) {
-            return DnnlGemmWrapper::gemm(ctx, 1, static_cast<int>(tokens), 4, src0_r.ptr, f16, 1, 4, 4, act, f16, 1, 4,
-                                                  4 * tokens, c, f32, stream, src0->ne[2], src1->ne[2], 1, {}, "f16_dot4",
-                                                  query_only, GGML_SYCL_DNNL_FPMATH_BUILD,
-                                                  GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE, recording);
+        const auto * weights = static_cast<const sycl::half *>(src0_r.ptr);
+        auto         gemm    = [&](int64_t first, bool query_only) {
+            return DnnlGemmWrapper::gemm(ctx, 1, static_cast<int>(tokens), 4, weights + 4 * first, f16, 1, 4, 4, act,
+                                                    f16, 1, 4, 4 * tokens, c + tokens * first, f32, stream, batch, batch, 1, {},
+                                                    "f16_dot4", query_only, GGML_SYCL_DNNL_FPMATH_BUILD,
+                                                    GGML_SYCL_DNNL_CREATE_FAILURE_DECLINE, recording);
         };
-        if (!convert || !gemm(true)) {
+        if (!convert || !gemm(0, true)) {
             return false;
         }
-        // Cover the conversion too on exceptional exits. A late decline leaves the destination untouched.
+        // The in-order stream consumes act before the next conversion. Keep the original pin and
+        // retention ticket through the last reader. Never restart the op over a partially written dst.
         mark_submitted();
-        convert(b, act, ggml_nelements(src1), stream);
-        const auto event = gemm(false);
-        if (!event) {
-            return false;
+        for (int64_t first = 0;; first += batch) {
+            convert(b + 4 * tokens * first, act, elems, stream);
+            const auto event = gemm(first, false);
+            if (!event) {
+                if (first == 0) {
+                    return false;  // Only the scratch conversion ran. No GEMM wrote dst.
+                }
+                throw ggml_sycl_fallback_error("dnnl_decline_after_write:dnnl_gemm");
+            }
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+            if ((measured && !q4r::capture.executed(first, batch, bytes)) ||
+                (fixture && !q4r::probe.executed(first, batch, bytes))) {
+                throw ggml_sycl_fallback_error("Q4R: invalid PLE tile sequence");
+            }
+#endif
+            // A returned event witnesses submission, not completion or replay. Keep partial prefixes visible.
+            if (tokens > 1 && q4r_placement_enabled()) {
+                std::fprintf(stderr,
+                             "[SYCL-Q4R-DOT4] device=%d graph=%llu weight=%s tokens=%lld first=%lld channels=%lld "
+                             "bytes=%zu recording=%d\n",
+                             ctx.device, (unsigned long long) ctx.graph_compute_seq, src0->name, (long long) tokens,
+                             (long long) first, (long long) batch, bytes, int(recording));
+            }
+            if (first + batch == src1->ne[2]) {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+                if (fixture) {
+                    return finish(*event) && q4r::probe.submitted();
+                }
+                if (measured) {
+                    return finish(*event) && q4r::capture.submitted();
+                }
+#endif
+                return finish(*event);
+            }
         }
-        return finish(*event);
     }
 #endif
 
@@ -71141,13 +72063,15 @@ static bool ggml_sycl_mul_mat_batched_f16_fallback(ggml_backend_sycl_context & c
     GGML_LOG_WARN("[SYCL] batched F16 oneDNN recovery: using scalar GPU fallback m=%" PRId64 " n=%" PRId64 " k=%" PRId64
                   " batches=%" PRId64 "\n",
                   ne01, ne11, ne10, batch_count);
-    queue->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
-                        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                            k_mul_mat_batched_f16_f32_fallback(src0_f16, src1_f16, dst_f32, ne01, ne11, ne10, ne12,
-                                                               ne13, r2, r3, src0_s0, src0_s1, src0_s2, src0_s3,
-                                                               src1_s0, src1_s1, src1_s2, src1_s3, dst_s0, dst_s1,
-                                                               dst_s2, dst_s3, item_ct1);
-                        });
+    ggml_sycl_profile_op(*queue, "mulmat.batched_f16", [&] {
+        return queue->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
+                                   [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                       k_mul_mat_batched_f16_f32_fallback(src0_f16, src1_f16, dst_f32, ne01, ne11, ne10,
+                                                                          ne12, ne13, r2, r3, src0_s0, src0_s1, src0_s2,
+                                                                          src0_s3, src1_s0, src1_s1, src1_s2, src1_s3,
+                                                                          dst_s0, dst_s1, dst_s2, dst_s3, item_ct1);
+                                   });
+    });
     return true;
 } catch (const std::exception & e) {
     GGML_LOG_WARN("[SYCL] batched F16 scalar GPU fallback failed: %s\n", e.what());
@@ -76375,11 +77299,13 @@ static const void * const * ggml_sycl_upload_moe_transient_ptr_table(
                 q, device, extra->weight().moe_expert_ptrs_handle[device], 0, ptr_payload.data(),
                 ptr_payload.size() * sizeof(void *), table_deps, "moe_transient_ptr_table");
         } else {
-            table_event = q.submit([&](sycl::handler & h) {
-                if (!table_deps.empty()) {
-                    h.depends_on(table_deps);
-                }
-                h.single_task([]() {});
+            table_event = ggml_sycl_profile_op(q, "sycl.upload_moe_transient_ptr_table", [&] {
+                return q.submit([&](sycl::handler & h) {
+                    if (!table_deps.empty()) {
+                        h.depends_on(table_deps);
+                    }
+                    h.single_task([]() {});
+                });
             });
         }
         if (table_event_out) {
@@ -76849,11 +77775,12 @@ static ggml_sycl::moe_decode_direct_outcome ggml_sycl_moe_decode_direct_decide(g
                                    ggml_sycl::MOE_DECODE_DIRECT_OUTCOME_REFUSED;
 }
 
-// llama.cpp-yx28: the batch-1 decode direct route. When every expert of src0
+// llama.cpp-yx28: the decode direct route. When every expert of src0
 // is resident on ctx.device, decode dispatches from the full-coverage table
 // built here plus the device ids tensor: no ids readback, no table upload and
 // no host batch-ids upload per op. Eligibility and layout are decided once per
-// (replan epoch, expert storage generation, selected rows) and cached in the
+// (replan epoch, expert storage generation, selected rows of one token: the
+// top-K, so a check batch shares the one-token decision) and cached in the
 // tensor's weight extension; the steady state is the memoized
 // moe_fusion_full_local_ptr_table() query. The layout is the one expert 0 is
 // materialized in on the device, and the table build refuses unless every
@@ -77779,13 +78706,15 @@ static bool ggml_sycl_copy_ids_to_host(ggml_backend_sycl_context & ctx,
             }
 
             const int64_t         ids_nb1        = ids->nb[1];
-            sycl::event           pack_event     = q->submit([&](sycl::handler & cgh) {
-                cgh.parallel_for(sycl::range<1>(total_ids), [=](sycl::id<1> idx) {
-                    const size_t linear = idx[0];
-                    const size_t row    = linear / static_cast<size_t>(n_ids);
-                    const size_t col    = linear - row * static_cast<size_t>(n_ids);
-                    const char * src = ids_device_base + row * static_cast<size_t>(ids_nb1) + col * sizeof(int32_t);
-                    packed_ids_d[linear] = *reinterpret_cast<const int32_t *>(src);
+            sycl::event           pack_event     = ggml_sycl_profile_op(*q, "sycl.copy_ids_to_host", [&] {
+                return q->submit([&](sycl::handler & cgh) {
+                    cgh.parallel_for(sycl::range<1>(total_ids), [=](sycl::id<1> idx) {
+                        const size_t linear = idx[0];
+                        const size_t row    = linear / static_cast<size_t>(n_ids);
+                        const size_t col    = linear - row * static_cast<size_t>(n_ids);
+                        const char * src = ids_device_base + row * static_cast<size_t>(ids_nb1) + col * sizeof(int32_t);
+                        packed_ids_d[linear] = *reinterpret_cast<const int32_t *>(src);
+                    });
                 });
             });
             ggml_sycl::mem_handle ids_dst_handle = ggml_sycl::mem_handle::from_direct(
@@ -77831,13 +78760,15 @@ static bool ggml_sycl_copy_ids_to_host(ggml_backend_sycl_context & ctx,
                                                    nullptr;
                 const auto ids_nb1           = ids->nb[1];
                 if (ids_packed && ids_pack_handle.valid()) {
-                    sycl::event pack_event = q->parallel_for(sycl::range<1>(ids_host.size()), [=](sycl::id<1> idx) {
-                        const size_t  linear = idx[0];
-                        const int64_t row    = static_cast<int64_t>(linear / static_cast<size_t>(n_ids));
-                        const int64_t col    = static_cast<int64_t>(linear % static_cast<size_t>(n_ids));
-                        const char *  src =
-                            ids_device_base + row * ids_nb1 + col * static_cast<int64_t>(sizeof(int32_t));
-                        ids_packed[linear] = *reinterpret_cast<const int32_t *>(src);
+                    sycl::event pack_event = ggml_sycl_profile_op(*q, "sycl.copy_ids_to_host", [&] {
+                        return q->parallel_for(sycl::range<1>(ids_host.size()), [=](sycl::id<1> idx) {
+                            const size_t  linear = idx[0];
+                            const int64_t row    = static_cast<int64_t>(linear / static_cast<size_t>(n_ids));
+                            const int64_t col    = static_cast<int64_t>(linear % static_cast<size_t>(n_ids));
+                            const char *  src =
+                                ids_device_base + row * ids_nb1 + col * static_cast<int64_t>(sizeof(int32_t));
+                            ids_packed[linear] = *reinterpret_cast<const int32_t *>(src);
+                        });
                     });
                     sycl::event copy_event = ggml_sycl::mem_copy_async(
                         ids_dst_handle, ids_pack_handle, ids_host.size() * sizeof(int32_t), *q, { pack_event });
@@ -79865,11 +80796,13 @@ bool ggml_sycl_update_moe_ptr_table(ggml_backend_sycl_context &  ctx,
                     *stream, device, extra->weight().moe_expert_ptrs_handle[device], 0, ptr_payload.data(),
                     ptr_payload.size() * sizeof(void *), table_deps, "moe_ptr_table_update");
             } else {
-                table_event = stream->submit([&](sycl::handler & h) {
-                    if (!table_deps.empty()) {
-                        h.depends_on(table_deps);
-                    }
-                    h.single_task([]() {});
+                table_event = ggml_sycl_profile_op(*stream, "sycl.update_moe_ptr_table", [&] {
+                    return stream->submit([&](sycl::handler & h) {
+                        if (!table_deps.empty()) {
+                            h.depends_on(table_deps);
+                        }
+                        h.single_task([]() {});
+                    });
                 });
             }
         } else {
@@ -82215,6 +83148,7 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
         const ggml_tensor * V     = node->src[2];
         const ggml_tensor * mask  = node->src[3];
         const ggml_tensor * sinks = node->src[4];
+        const ggml_tensor * rows  = node->src[5];
 
         // Inkling Task 30f (llama.cpp-vuw7): the rel bias table and positions. q_pos's shape follows Q's.
         const ggml_tensor * rel_table  = node->src[6];
@@ -82227,6 +83161,7 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
         const void * dst_ptr    = resolve_for_graph(node);
         const void * mask_ptr   = resolve_for_graph(mask);
         const void * sinks_ptr  = resolve_for_graph(sinks);
+        const void * rows_ptr   = resolve_for_graph(rows);
         auto         dims_match = [](const int64_t recorded[GGML_MAX_DIMS], const ggml_tensor * tensor) {
             for (int d = 0; d < GGML_MAX_DIMS; ++d) {
                 const int64_t current = tensor ? tensor->ne[d] : 0;
@@ -82252,7 +83187,8 @@ static bool graph_fa_ptrs_match(ggml_backend_sycl_context & ctx, ggml_cgraph * c
             // against the wrong n_kv/mask extents.
             !dims_match(snap.mask_ne, mask) || !dims_match(snap.sinks_ne, sinks) || rel_table_ptr != snap.rel_table ||
             rel_q_pos_ptr != snap.rel_q_pos || rel_kv_pos_ptr != snap.rel_kv_pos ||
-            !dims_match(snap.rel_table_ne, rel_table) || !dims_match(snap.rel_kv_pos_ne, rel_kv_pos)) {
+            !dims_match(snap.rel_table_ne, rel_table) || !dims_match(snap.rel_kv_pos_ne, rel_kv_pos) ||
+            rows_ptr != snap.rows || !dims_match(snap.rows_ne, rows)) {
             GGML_SYCL_DEBUG("[SYCL-GRAPH] FA pointer/shape drift detected; re-recording graph\n");
             GGML_SYCL_DEBUG(
                 "[SYCL-GRAPH] FA ptrs current q=%p k=%p v=%p dst=%p mask=%p sinks=%p rel_table=%p rel_q_pos=%p "
@@ -85609,6 +86545,10 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
                               const ggml_tensor *         src1,
                               ggml_tensor *               dst,
                               const layout_mode *         forced_layout = nullptr) {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    const q4r::opportunity q4r_call{ q4r::capture, src0, src0->name,
+                                     ctx.graph_phase_is_decode.load(std::memory_order_relaxed) };
+#endif
     // P4 TG-cost-visibility (llama.cpp-os8k): unconditional entry counter,
     // independent of which branch below actually dispatches. A B70 gemma4
     // decode census found mmvq/mmq/unified-kernel/oneDNN-gemm/persistent-tg
@@ -89269,10 +90209,12 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
     }
     // Phase 1b: Sort tokens by expert (with broadcast handling for ne11)
     // Ensure expert_write_pos initialization and token conversion complete first.
-    sycl::event sort_dep_event = stream->submit([&](sycl::handler & cgh) {
-        cgh.depends_on({ copy_write_pos_event, convert_event });
+    sycl::event sort_dep_event = ggml_sycl_profile_op(*stream, "moe.xmx_sorted", [&] {
+        return stream->submit([&](sycl::handler & cgh) {
+            cgh.depends_on({ copy_write_pos_event, convert_event });
 
-        cgh.single_task([=]() {});
+            cgh.single_task([=]() {});
+        });
     });
     sycl::event sort_event = moe_sort_tokens_by_expert_async(tokens_f16_input, tokens_sorted, ids_base, ids_nb0_bytes,
                                                              ids_nb1_bytes, expert_write_pos, token_map, n_tokens,
@@ -89523,10 +90465,12 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         }
         // Extract sorted_token_ids from token_map for tiled kernel - async with event
 
-        sycl::event extract_event = stream->submit([&](sycl::handler & cgh) {
-            cgh.depends_on(sort_event);
-            cgh.parallel_for(sycl::range<1>(total_pairs),
-                             [=](sycl::id<1> idx) { sorted_token_ids[idx] = token_map[idx].original_idx; });
+        sycl::event extract_event = ggml_sycl_profile_op(*stream, "moe.xmx_sorted", [&] {
+            return stream->submit([&](sycl::handler & cgh) {
+                cgh.depends_on(sort_event);
+                cgh.parallel_for(sycl::range<1>(total_pairs),
+                                 [=](sycl::id<1> idx) { sorted_token_ids[idx] = token_map[idx].original_idx; });
+            });
         });
         // Pre-quantize ALL sorted tokens for tiled kernel
         sycl::event quant_event   = moe_xmx::preprocess_tokens_q8_async(tokens_sorted, q_tokens, token_scales,
@@ -89574,10 +90518,12 @@ static bool try_xmx_sorted_moe(ggml_backend_sycl_context &           ctx,
         } else {
             // Extract sorted_token_ids from token_map for fused kernel - async with event
 
-            sycl::event     extract_event = stream->submit([&](sycl::handler & cgh) {
-                cgh.depends_on(sort_event);
-                cgh.parallel_for(sycl::range<1>(total_pairs),
-                                     [=](sycl::id<1> idx) { sorted_token_ids[idx] = token_map[idx].original_idx; });
+            sycl::event     extract_event      = ggml_sycl_profile_op(*stream, "moe.xmx_sorted", [&] {
+                return stream->submit([&](sycl::handler & cgh) {
+                    cgh.depends_on(sort_event);
+                    cgh.parallel_for(sycl::range<1>(total_pairs),
+                                              [=](sycl::id<1> idx) { sorted_token_ids[idx] = token_map[idx].original_idx; });
+                });
             });
             // Pre-quantize ALL sorted tokens for fused kernel
             sycl::event     quant_event   = moe_xmx::preprocess_tokens_q8_async(tokens_sorted, q_tokens, token_scales,
@@ -90553,49 +91499,51 @@ static sycl::event ggml_sycl_submit_q8_1_soa_repeat(sycl::queue &               
     const size_t local_range    = WARP_SIZE;
     const size_t global_range   = total_blocks * local_range;
 
-    return q.submit([&](sycl::handler & cgh) {
-        if (!deps.empty()) {
-            cgh.depends_on(deps);
-        }
-        cgh.parallel_for<ggml_sycl_moe_q8_1_soa_repeat_kernel>(
-            sycl::nd_range<1>(sycl::range<1>(global_range), sycl::range<1>(local_range)),
-            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                const size_t subgroup_id = it.get_group(0);
-                const size_t wi_id       = it.get_local_id(0);
-                const size_t row         = subgroup_id / blocks_per_row;
-                const size_t col         = subgroup_id - row * blocks_per_row;
+    return ggml_sycl_profile_op(q, "sycl.submit_q8_1_soa_repeat", [&] {
+        return q.submit([&](sycl::handler & cgh) {
+            if (!deps.empty()) {
+                cgh.depends_on(deps);
+            }
+            cgh.parallel_for<ggml_sycl_moe_q8_1_soa_repeat_kernel>(
+                sycl::nd_range<1>(sycl::range<1>(global_range), sycl::range<1>(local_range)),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const size_t subgroup_id = it.get_group(0);
+                    const size_t wi_id       = it.get_local_id(0);
+                    const size_t row         = subgroup_id / blocks_per_row;
+                    const size_t col         = subgroup_id - row * blocks_per_row;
 
-                sycl::vec<float, elems_per_wi> vals =
-                    *reinterpret_cast<const sycl::vec<float, elems_per_wi> *>(src + col * QK8_1 + wi_id * elems_per_wi);
-                sycl::vec<int8_t, elems_per_wi> qvals;
-                float                           sum  = 0.0f;
-                float                           amax = 0.0f;
+                    sycl::vec<float, elems_per_wi> vals = *reinterpret_cast<const sycl::vec<float, elems_per_wi> *>(
+                        src + col * QK8_1 + wi_id * elems_per_wi);
+                    sycl::vec<int8_t, elems_per_wi> qvals;
+                    float                           sum  = 0.0f;
+                    float                           amax = 0.0f;
 #pragma unroll(elems_per_wi)
-                for (int i = 0; i < elems_per_wi; ++i) {
-                    sum += vals[i];
-                    amax     = sycl::fmax(amax, sycl::fabs(vals[i]));
-                    qvals[i] = 0;
-                }
-                sum               = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
-                amax              = sycl::reduce_over_group(it.get_sub_group(), amax, sycl::maximum<float>());
-                float       d     = amax == 0.0f ? 0.0f : amax / 127.0f;
-                const float inv_d = d == 0.0f ? 0.0f : 1.0f / d;
+                    for (int i = 0; i < elems_per_wi; ++i) {
+                        sum += vals[i];
+                        amax     = sycl::fmax(amax, sycl::fabs(vals[i]));
+                        qvals[i] = 0;
+                    }
+                    sum               = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
+                    amax              = sycl::reduce_over_group(it.get_sub_group(), amax, sycl::maximum<float>());
+                    float       d     = amax == 0.0f ? 0.0f : amax / 127.0f;
+                    const float inv_d = d == 0.0f ? 0.0f : 1.0f / d;
 #pragma unroll(elems_per_wi)
-                for (int i = 0; i < elems_per_wi; ++i) {
-                    qvals[i] = static_cast<int8_t>(sycl::round(vals[i] * inv_d));
-                }
+                    for (int i = 0; i < elems_per_wi; ++i) {
+                        qvals[i] = static_cast<int8_t>(sycl::round(vals[i] * inv_d));
+                    }
 
-                const size_t row_offset = row * static_cast<size_t>(cols_padded / QK8_1) * sizeof(block_q8_1);
-                int8_t *     q_dst = reinterpret_cast<int8_t *>(static_cast<char *>(dst) + row_offset + col * QK8_1 +
+                    const size_t row_offset = row * static_cast<size_t>(cols_padded / QK8_1) * sizeof(block_q8_1);
+                    int8_t * q_dst = reinterpret_cast<int8_t *>(static_cast<char *>(dst) + row_offset + col * QK8_1 +
                                                                 wi_id * elems_per_wi);
-                *reinterpret_cast<sycl::vec<int8_t, elems_per_wi> *>(q_dst) = qvals;
+                    *reinterpret_cast<sycl::vec<int8_t, elems_per_wi> *>(q_dst) = qvals;
 
-                if (wi_id == 0) {
-                    sycl::half2 * ds_dst = reinterpret_cast<sycl::half2 *>(static_cast<char *>(dst) + row_offset +
-                                                                           cols + col * sizeof(sycl::half2));
-                    *ds_dst              = sycl::half2(sycl::half(d), sycl::half(sum));
-                }
-            });
+                    if (wi_id == 0) {
+                        sycl::half2 * ds_dst = reinterpret_cast<sycl::half2 *>(static_cast<char *>(dst) + row_offset +
+                                                                               cols + col * sizeof(sycl::half2));
+                        *ds_dst              = sycl::half2(sycl::half(d), sycl::half(sum));
+                    }
+                });
+        });
     });
 }
 
@@ -90621,54 +91569,56 @@ static sycl::event ggml_sycl_submit_q8_1_soa_selected(sycl::queue &             
     const size_t local_range    = WARP_SIZE;
     const size_t global_range   = total_blocks * local_range;
 
-    return q.submit([&](sycl::handler & cgh) {
-        if (!deps.empty()) {
-            cgh.depends_on(deps);
-        }
-        cgh.parallel_for<ggml_sycl_moe_q8_1_soa_select_kernel>(
-            sycl::nd_range<1>(sycl::range<1>(global_range), sycl::range<1>(local_range)),
-            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                const size_t  subgroup_id = it.get_group(0);
-                const size_t  wi_id       = it.get_local_id(0);
-                const size_t  row         = subgroup_id / blocks_per_row;
-                const size_t  col         = subgroup_id - row * blocks_per_row;
-                const int64_t ci          = entries ? static_cast<int64_t>(entries[row]) : static_cast<int64_t>(row);
-                const int64_t token       = ci / n_ids;
-                const int64_t id          = ci - token * n_ids;
-                const int64_t src_row     = id % src1_broadcasts;
-                const float * src_base    = src + (token * src1_broadcasts + src_row) * static_cast<int64_t>(cols);
+    return ggml_sycl_profile_op(q, "sycl.submit_q8_1_soa_selected", [&] {
+        return q.submit([&](sycl::handler & cgh) {
+            if (!deps.empty()) {
+                cgh.depends_on(deps);
+            }
+            cgh.parallel_for<ggml_sycl_moe_q8_1_soa_select_kernel>(
+                sycl::nd_range<1>(sycl::range<1>(global_range), sycl::range<1>(local_range)),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const size_t  subgroup_id = it.get_group(0);
+                    const size_t  wi_id       = it.get_local_id(0);
+                    const size_t  row         = subgroup_id / blocks_per_row;
+                    const size_t  col         = subgroup_id - row * blocks_per_row;
+                    const int64_t ci       = entries ? static_cast<int64_t>(entries[row]) : static_cast<int64_t>(row);
+                    const int64_t token    = ci / n_ids;
+                    const int64_t id       = ci - token * n_ids;
+                    const int64_t src_row  = id % src1_broadcasts;
+                    const float * src_base = src + (token * src1_broadcasts + src_row) * static_cast<int64_t>(cols);
 
-                sycl::vec<float, elems_per_wi> vals = *reinterpret_cast<const sycl::vec<float, elems_per_wi> *>(
-                    src_base + col * QK8_1 + wi_id * elems_per_wi);
-                sycl::vec<int8_t, elems_per_wi> qvals;
-                float                           sum  = 0.0f;
-                float                           amax = 0.0f;
+                    sycl::vec<float, elems_per_wi> vals = *reinterpret_cast<const sycl::vec<float, elems_per_wi> *>(
+                        src_base + col * QK8_1 + wi_id * elems_per_wi);
+                    sycl::vec<int8_t, elems_per_wi> qvals;
+                    float                           sum  = 0.0f;
+                    float                           amax = 0.0f;
 #pragma unroll(elems_per_wi)
-                for (int i = 0; i < elems_per_wi; ++i) {
-                    sum += vals[i];
-                    amax     = sycl::fmax(amax, sycl::fabs(vals[i]));
-                    qvals[i] = 0;
-                }
-                sum               = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
-                amax              = sycl::reduce_over_group(it.get_sub_group(), amax, sycl::maximum<float>());
-                float       d     = amax == 0.0f ? 0.0f : amax / 127.0f;
-                const float inv_d = d == 0.0f ? 0.0f : 1.0f / d;
+                    for (int i = 0; i < elems_per_wi; ++i) {
+                        sum += vals[i];
+                        amax     = sycl::fmax(amax, sycl::fabs(vals[i]));
+                        qvals[i] = 0;
+                    }
+                    sum               = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
+                    amax              = sycl::reduce_over_group(it.get_sub_group(), amax, sycl::maximum<float>());
+                    float       d     = amax == 0.0f ? 0.0f : amax / 127.0f;
+                    const float inv_d = d == 0.0f ? 0.0f : 1.0f / d;
 #pragma unroll(elems_per_wi)
-                for (int i = 0; i < elems_per_wi; ++i) {
-                    qvals[i] = static_cast<int8_t>(sycl::round(vals[i] * inv_d));
-                }
+                    for (int i = 0; i < elems_per_wi; ++i) {
+                        qvals[i] = static_cast<int8_t>(sycl::round(vals[i] * inv_d));
+                    }
 
-                const size_t row_offset = row * static_cast<size_t>(cols_padded / QK8_1) * sizeof(block_q8_1);
-                int8_t *     q_dst = reinterpret_cast<int8_t *>(static_cast<char *>(dst) + row_offset + col * QK8_1 +
+                    const size_t row_offset = row * static_cast<size_t>(cols_padded / QK8_1) * sizeof(block_q8_1);
+                    int8_t * q_dst = reinterpret_cast<int8_t *>(static_cast<char *>(dst) + row_offset + col * QK8_1 +
                                                                 wi_id * elems_per_wi);
-                *reinterpret_cast<sycl::vec<int8_t, elems_per_wi> *>(q_dst) = qvals;
+                    *reinterpret_cast<sycl::vec<int8_t, elems_per_wi> *>(q_dst) = qvals;
 
-                if (wi_id == 0) {
-                    sycl::half2 * ds_dst = reinterpret_cast<sycl::half2 *>(static_cast<char *>(dst) + row_offset +
-                                                                           cols + col * sizeof(sycl::half2));
-                    *ds_dst              = sycl::half2(sycl::half(d), sycl::half(sum));
-                }
-            });
+                    if (wi_id == 0) {
+                        sycl::half2 * ds_dst = reinterpret_cast<sycl::half2 *>(static_cast<char *>(dst) + row_offset +
+                                                                               cols + col * sizeof(sycl::half2));
+                        *ds_dst              = sycl::half2(sycl::half(d), sycl::half(sum));
+                    }
+                });
+        });
     });
 }
 
@@ -90687,53 +91637,55 @@ static sycl::event ggml_sycl_submit_secondary_moe_glu(sycl::queue &             
                                                       float                            alpha,
                                                       float                            limit,
                                                       const std::vector<sycl::event> & deps = {}) {
-    return q.submit([&](sycl::handler & cgh) {
-        if (!deps.empty()) {
-            cgh.depends_on(deps);
-        }
-        cgh.parallel_for<ggml_sycl_secondary_moe_glu_kernel>(
-            sycl::range<1>(static_cast<size_t>(rows) * static_cast<size_t>(cols)), [=](sycl::id<1> tid) {
-                const int64_t idx = static_cast<int64_t>(tid[0]);
-                const int64_t row = cols > 0 ? idx / cols : 0;
-                const int64_t col = cols > 0 ? idx - row * cols : 0;
-                float         gb  = 0.0f;
-                float         ub  = 0.0f;
-                if (gate_bias) {
-                    if (expert_ids && gate_bias_nb1 > 0) {
-                        const int32_t eid = expert_ids[row];
-                        if (eid >= 0) {
-                            gb = *reinterpret_cast<const float *>(reinterpret_cast<const char *>(gate_bias) +
-                                                                  static_cast<int64_t>(eid) * gate_bias_nb1 +
-                                                                  col * static_cast<int64_t>(sizeof(float)));
+    return ggml_sycl_profile_op(q, "moe.secondary_glu", [&] {
+        return q.submit([&](sycl::handler & cgh) {
+            if (!deps.empty()) {
+                cgh.depends_on(deps);
+            }
+            cgh.parallel_for<ggml_sycl_secondary_moe_glu_kernel>(
+                sycl::range<1>(static_cast<size_t>(rows) * static_cast<size_t>(cols)), [=](sycl::id<1> tid) {
+                    const int64_t idx = static_cast<int64_t>(tid[0]);
+                    const int64_t row = cols > 0 ? idx / cols : 0;
+                    const int64_t col = cols > 0 ? idx - row * cols : 0;
+                    float         gb  = 0.0f;
+                    float         ub  = 0.0f;
+                    if (gate_bias) {
+                        if (expert_ids && gate_bias_nb1 > 0) {
+                            const int32_t eid = expert_ids[row];
+                            if (eid >= 0) {
+                                gb = *reinterpret_cast<const float *>(reinterpret_cast<const char *>(gate_bias) +
+                                                                      static_cast<int64_t>(eid) * gate_bias_nb1 +
+                                                                      col * static_cast<int64_t>(sizeof(float)));
+                            }
+                        } else {
+                            gb = gate_bias[idx];
                         }
-                    } else {
-                        gb = gate_bias[idx];
                     }
-                }
-                if (up_bias) {
-                    if (expert_ids && up_bias_nb1 > 0) {
-                        const int32_t eid = expert_ids[row];
-                        if (eid >= 0) {
-                            ub = *reinterpret_cast<const float *>(reinterpret_cast<const char *>(up_bias) +
-                                                                  static_cast<int64_t>(eid) * up_bias_nb1 +
-                                                                  col * static_cast<int64_t>(sizeof(float)));
+                    if (up_bias) {
+                        if (expert_ids && up_bias_nb1 > 0) {
+                            const int32_t eid = expert_ids[row];
+                            if (eid >= 0) {
+                                ub = *reinterpret_cast<const float *>(reinterpret_cast<const char *>(up_bias) +
+                                                                      static_cast<int64_t>(eid) * up_bias_nb1 +
+                                                                      col * static_cast<int64_t>(sizeof(float)));
+                            }
+                        } else {
+                            ub = up_bias[idx];
                         }
-                    } else {
-                        ub = up_bias[idx];
                     }
-                }
-                const float g0 = gate[idx] + gb;
-                const float u0 = up[idx] + ub;
-                float       out;
-                if (glu_op == GGML_GLU_OP_SWIGLU_OAI) {
-                    const float g = sycl::fmin(g0, limit);
-                    const float u = sycl::fmax(sycl::fmin(u0, limit), -limit);
-                    out           = (g / (1.0f + sycl::native::exp(-g * alpha))) * (1.0f + u);
-                } else {
-                    out = (g0 / (1.0f + sycl::native::exp(-g0))) * u0;
-                }
-                dst[idx] = out;
-            });
+                    const float g0 = gate[idx] + gb;
+                    const float u0 = up[idx] + ub;
+                    float       out;
+                    if (glu_op == GGML_GLU_OP_SWIGLU_OAI) {
+                        const float g = sycl::fmin(g0, limit);
+                        const float u = sycl::fmax(sycl::fmin(u0, limit), -limit);
+                        out           = (g / (1.0f + sycl::native::exp(-g * alpha))) * (1.0f + u);
+                    } else {
+                        out = (g0 / (1.0f + sycl::native::exp(-g0))) * u0;
+                    }
+                    dst[idx] = out;
+                });
+        });
     });
 }
 
@@ -90746,21 +91698,23 @@ static sycl::event ggml_sycl_submit_secondary_moe_weighted_reduce(sycl::queue & 
                                                                   int                              cols,
                                                                   float                            inv_first_weight,
                                                                   const std::vector<sycl::event> & deps = {}) {
-    return q.submit([&](sycl::handler & cgh) {
-        if (!deps.empty()) {
-            cgh.depends_on(deps);
-        }
-        cgh.parallel_for<ggml_sycl_secondary_moe_reduce_kernel>(
-            sycl::range<1>(static_cast<size_t>(cols)), [=](sycl::id<1> tid) {
-                const int j   = static_cast<int>(tid[0]);
-                float     acc = 0.0f;
-                for (int r = 0; r < rows; ++r) {
-                    const int64_t idx = static_cast<int64_t>(r) * cols + j;
-                    const float   v   = down_rows[idx] + (bias_rows ? bias_rows[idx] : 0.0f);
-                    acc += weights[r] * v;
-                }
-                dst[j] = acc * inv_first_weight;
-            });
+    return ggml_sycl_profile_op(q, "moe.secondary_weighted_reduce", [&] {
+        return q.submit([&](sycl::handler & cgh) {
+            if (!deps.empty()) {
+                cgh.depends_on(deps);
+            }
+            cgh.parallel_for<ggml_sycl_secondary_moe_reduce_kernel>(
+                sycl::range<1>(static_cast<size_t>(cols)), [=](sycl::id<1> tid) {
+                    const int j   = static_cast<int>(tid[0]);
+                    float     acc = 0.0f;
+                    for (int r = 0; r < rows; ++r) {
+                        const int64_t idx = static_cast<int64_t>(r) * cols + j;
+                        const float   v   = down_rows[idx] + (bias_rows ? bias_rows[idx] : 0.0f);
+                        acc += weights[r] * v;
+                    }
+                    dst[j] = acc * inv_first_weight;
+                });
+        });
     });
 }
 
@@ -90775,22 +91729,24 @@ static sycl::event ggml_sycl_submit_moe_gather_activation_rows(sycl::queue &    
                                                                int64_t                          src_nb1,
                                                                int64_t                          src_nb2,
                                                                const std::vector<sycl::event> & deps = {}) {
-    return q.submit([&](sycl::handler & cgh) {
-        if (!deps.empty()) {
-            cgh.depends_on(deps);
-        }
-        cgh.parallel_for<class ggml_sycl_moe_gather_activation_rows_kernel>(
-            sycl::range<1>(static_cast<size_t>(rows) * static_cast<size_t>(cols)), [=](sycl::id<1> tid) {
-                const int64_t idx     = static_cast<int64_t>(tid[0]);
-                const int64_t r       = cols > 0 ? idx / cols : 0;
-                const int64_t c       = cols > 0 ? idx - r * cols : 0;
-                const int32_t ci      = row_indices[r];
-                const int64_t tok     = n_ids > 0 ? static_cast<int64_t>(ci) / n_ids : 0;
-                const int64_t id      = n_ids > 0 ? static_cast<int64_t>(ci) - tok * n_ids : 0;
-                const int64_t src_row = src1_broadcasts > 0 ? id % src1_broadcasts : 0;
-                const char *  base    = reinterpret_cast<const char *>(src) + tok * src_nb2 + src_row * src_nb1;
-                dst[idx]              = reinterpret_cast<const float *>(base)[c];
-            });
+    return ggml_sycl_profile_op(q, "sycl.submit_moe_gather_activation_rows", [&] {
+        return q.submit([&](sycl::handler & cgh) {
+            if (!deps.empty()) {
+                cgh.depends_on(deps);
+            }
+            cgh.parallel_for<class ggml_sycl_moe_gather_activation_rows_kernel>(
+                sycl::range<1>(static_cast<size_t>(rows) * static_cast<size_t>(cols)), [=](sycl::id<1> tid) {
+                    const int64_t idx     = static_cast<int64_t>(tid[0]);
+                    const int64_t r       = cols > 0 ? idx / cols : 0;
+                    const int64_t c       = cols > 0 ? idx - r * cols : 0;
+                    const int32_t ci      = row_indices[r];
+                    const int64_t tok     = n_ids > 0 ? static_cast<int64_t>(ci) / n_ids : 0;
+                    const int64_t id      = n_ids > 0 ? static_cast<int64_t>(ci) - tok * n_ids : 0;
+                    const int64_t src_row = src1_broadcasts > 0 ? id % src1_broadcasts : 0;
+                    const char *  base    = reinterpret_cast<const char *>(src) + tok * src_nb2 + src_row * src_nb1;
+                    dst[idx]              = reinterpret_cast<const float *>(base)[c];
+                });
+        });
     });
 }
 
@@ -90802,19 +91758,21 @@ static sycl::event ggml_sycl_submit_moe_scatter_rows(sycl::queue &              
                                                      int                              cols,
                                                      int64_t                          dst_nb1,
                                                      const std::vector<sycl::event> & deps = {}) {
-    return q.submit([&](sycl::handler & cgh) {
-        if (!deps.empty()) {
-            cgh.depends_on(deps);
-        }
-        cgh.parallel_for<class ggml_sycl_moe_scatter_rows_kernel>(
-            sycl::range<1>(static_cast<size_t>(rows) * static_cast<size_t>(cols)), [=](sycl::id<1> tid) {
-                const int64_t idx                 = static_cast<int64_t>(tid[0]);
-                const int64_t r                   = cols > 0 ? idx / cols : 0;
-                const int64_t c                   = cols > 0 ? idx - r * cols : 0;
-                const int32_t ci                  = row_indices[r];
-                char *        out                 = dst + static_cast<int64_t>(ci) * dst_nb1;
-                reinterpret_cast<float *>(out)[c] = src[idx];
-            });
+    return ggml_sycl_profile_op(q, "sycl.submit_moe_scatter_rows", [&] {
+        return q.submit([&](sycl::handler & cgh) {
+            if (!deps.empty()) {
+                cgh.depends_on(deps);
+            }
+            cgh.parallel_for<class ggml_sycl_moe_scatter_rows_kernel>(
+                sycl::range<1>(static_cast<size_t>(rows) * static_cast<size_t>(cols)), [=](sycl::id<1> tid) {
+                    const int64_t idx                 = static_cast<int64_t>(tid[0]);
+                    const int64_t r                   = cols > 0 ? idx / cols : 0;
+                    const int64_t c                   = cols > 0 ? idx - r * cols : 0;
+                    const int32_t ci                  = row_indices[r];
+                    char *        out                 = dst + static_cast<int64_t>(ci) * dst_nb1;
+                    reinterpret_cast<float *>(out)[c] = src[idx];
+                });
+        });
     });
 }
 
@@ -92008,15 +92966,17 @@ static void dispatch_experts_secondary_gpu_impl(const std::vector<expert_dispatc
                 reduce_deps.push_back(gate_weights_event);
                 reduce_deps.push_back(ptr_table_event);
                 reduce_deps.insert(reduce_deps.end(), slot_output_events.begin(), slot_output_events.end());
-                sycl::event reduce_event = target_queue->submit([&](sycl::handler & cgh) {
-                    cgh.depends_on(reduce_deps);
-                    cgh.parallel_for(sycl::range<1>(static_cast<size_t>(n_elems)), [=](sycl::id<1> idx) {
-                        const int j   = static_cast<int>(idx[0]);
-                        float     acc = 0.0f;
-                        for (int k = 0; k < n_experts_chunk; k++) {
-                            acc += gate_d[k] * ptr_table_dev[k][j];
-                        }
-                        reduce_dst[j] = acc * inv_w_first;
+                sycl::event reduce_event = ggml_sycl_profile_op(*target_queue, "moe.secondary_experts", [&] {
+                    return target_queue->submit([&](sycl::handler & cgh) {
+                        cgh.depends_on(reduce_deps);
+                        cgh.parallel_for(sycl::range<1>(static_cast<size_t>(n_elems)), [=](sycl::id<1> idx) {
+                            const int j   = static_cast<int>(idx[0]);
+                            float     acc = 0.0f;
+                            for (int k = 0; k < n_experts_chunk; k++) {
+                                acc += gate_d[k] * ptr_table_dev[k][j];
+                            }
+                            reduce_dst[j] = acc * inv_w_first;
+                        });
                     });
                 });
 
@@ -95711,7 +96671,8 @@ static bool ggml_sycl_moe_hybrid_decode_record_current(ggml_backend_sycl_context
 
 // llama.cpp-7pvo: the event-chained hybrid decode route, ahead of the retained route's expert-id readback.
 //
-// A batch-1 decode op with host experts, split between this device and the host or all on the host, used to read
+// A decode op with host experts, split between this device and the host or all on the host, is one token or a
+// marked check batch of 2 to 4 (moe_check_batch_max_rows); its slots are tokens x top-K. It used to read
 // its expert ids back on the submitting thread (the B1 wait, ~0.36 ms per layer on Qwen3.8), because the host
 // partitioned the slots before it could submit either half. Here nothing partitions on the host:
 //  - for a split record, the device kernel reads the device ids tensor and the record's table, indexed by expert id,
@@ -95731,6 +96692,9 @@ static bool ggml_sycl_moe_hybrid_decode_record_current(ggml_backend_sycl_context
 // segment reads before recording it.
 // Placement is unchanged: device experts run on this device from their materialized layout and host experts on the
 // CPU from host memory. No weight is streamed and the GPU reads no host memory; the table is copied to the device.
+// A check batch submits one CPU job for all its slots, ordered by expert, so the slots that picked one expert are
+// adjacent; how many of those the CPU kernel computes in one pass over the weight depends on the weight type
+// (ggml_sycl_cpu_expert_mul_mat_batched).
 // Pool entries: the job writes its entries (host rows, flags) only after its ids copy completed, and that copy is
 // enqueued after this op's flushes on the in-order queue, so every scatter that read those entries earlier has run;
 // a pending job kept beside this op holds disjoint entries (moe_sibling_pending_keep). So unlike the retained route
@@ -95758,7 +96722,11 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     request.layout_override = ggml_sycl_layout_override_active(override_layout);
     request.dedicated_decode_route =
         src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_Q1_0 || src0->type == GGML_TYPE_NVFP4;
+    request.check_batch = ctx.check_batch.load(std::memory_order_relaxed);
     const int64_t n_ids = ids->ne[0];
+    // One token, or the 2 to 4 of a marked check batch. T routed slots: slot i belongs to token i / n_ids.
+    const int64_t rows  = src1->ne[2];
+    const int64_t T     = n_ids * rows;
     const int64_t n_as  = src0->ne[2];
     const int64_t K     = src0->ne[0];
     const int64_t N     = src0->ne[1];
@@ -95766,8 +96734,16 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     // n_ids <= 32: the expert observations take at most 32 ids per op, as the retained route records them.
     if (!ggml_sycl::moe_decode_direct_request_admissible(request) || src1->type != GGML_TYPE_F32 ||
         dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) || n_ids > 32 ||
-        n_as <= 0 || ne11 <= 0 || dst->ne[1] != n_ids || ggml_backend_buffer_is_sycl_split(src0->buffer) ||
+        n_as <= 0 || ne11 <= 0 || dst->ne[1] != n_ids || dst->ne[2] != rows ||
+        ggml_backend_buffer_is_sycl_split(src0->buffer) ||
         !ctx.stream()->has_property<sycl::property::queue::in_order>()) {
+        return false;
+    }
+    // Several tokens are placed as one run: one row stride over all T rows of dst and, when the slots of a token share
+    // its activation row, adjacent activation rows. The ids of a token need not follow the last token's: a top-K is a
+    // view into the argsort of every expert (ggml_argsort_top_k), and the ids copy below gathers its rows.
+    if (rows > 1 && (dst->nb[2] != static_cast<size_t>(n_ids) * dst->nb[1] ||
+                     (ne11 == 1 && src1->nb[2] != static_cast<size_t>(K) * sizeof(float)))) {
         return false;
     }
     // Modes in which the retained route does more per op than this route reproduces.
@@ -95784,8 +96760,9 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     auto &       cpu_pool    = g_cpu_expert_pools[device];
     const size_t row_bytes   = static_cast<size_t>(N) * sizeof(float);
     const size_t table_bytes = record->all_host ? 0 : record->n_as * sizeof(const void *);
-    const size_t ids_bytes   = static_cast<size_t>(n_ids) * sizeof(int32_t);
-    if (!pool.can_serve(static_cast<size_t>(n_ids)) || !pool.has_ids() || !cpu_pool.is_active() ||
+    const size_t ids_bytes   = static_cast<size_t>(T) * sizeof(int32_t);
+    // The scratch holds one token's rows and flags: the flagged scatter places more in chunks.
+    if (!pool.can_serve(static_cast<size_t>(T)) || !pool.has_ids() || !cpu_pool.is_active() ||
         ctx.moe_host_scatter_scratch.capacity(device) <
             std::max(table_bytes, static_cast<size_t>(n_ids) * (row_bytes + sizeof(int32_t)))) {
         return false;
@@ -95817,9 +96794,10 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
 
     // Gate and up read src1's one row (ne11 == 1), so up may reuse gate's copy of it, and a pending gate job may be
     // kept beside up's, exactly as in the retained hybrid block (llama.cpp-yx28, llama.cpp-3bww).
-    const bool   shares_row = ne11 == 1;
-    const size_t act_bytes  = static_cast<size_t>(K) * sizeof(float);
-    auto         reusable   = [&]() {
+    const bool   shares_row    = ne11 == 1;
+    const size_t act_row_bytes = static_cast<size_t>(K) * sizeof(float);
+    const size_t act_bytes     = static_cast<size_t>(rows) * act_row_bytes;  // the shared staging: one row per token
+    auto         reusable      = [&]() {
         if (!shares_row || !g_moe_shared_act.source.valid()) {
             return false;
         }
@@ -95834,9 +96812,31 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         query.device         = device;
         return ggml_sycl::moe_shared_act_reusable(g_moe_shared_act.record, query);
     };
+    // The layer's routed ids are copied to host once, by the first projection, and the others read that copy
+    // (llama.cpp-9lo7). Kept apart from the activation row because a job overwrites its pool id rows. A refill of
+    // the staging runs only after a full flush: a kept job reads the staging, so a keep needs the ids reusable.
+    // `own_input` is true when this op enqueued an input copy of its own after the flush: its completion, which
+    // the job waits for, orders every scatter H2D ahead of the job's writes whatever the scatter serial says.
+    auto ids_reusable = [&](bool own_input) {
+        if (!g_moe_shared_ids.source.valid() || !g_moe_shared_ids_staging.handle.valid()) {
+            return false;
+        }
+        ggml_sycl::moe_shared_ids_query query;
+        query.ids_tensor               = ids;
+        query.same_source              = g_moe_shared_ids.source.stable_identity_equal(ids_storage.handle);
+        query.graph_epoch              = g_moe_graph_epoch;
+        query.staging_serial           = g_moe_shared_ids_serial;
+        query.scatter_serial           = g_cpu_scatter_serial;
+        query.view_offset              = ids_storage.view_offset;
+        query.bytes                    = ids_bytes;
+        query.count                    = static_cast<int>(T);
+        query.device                   = device;
+        query.own_input_after_scatters = own_input;
+        return ggml_sycl::moe_shared_ids_reusable(g_moe_shared_ids.record, query);
+    };
     bool       reuse       = reusable();
-    const bool defer_flush = reuse && g_pending_scatter.active && !g_pending_scatter_sibling.active &&
-                             g_pending_scatter.shares_activation &&
+    const bool defer_flush = reuse && ids_reusable(false) && g_pending_scatter.active &&
+                             !g_pending_scatter_sibling.active && g_pending_scatter.shares_activation &&
                              g_pending_scatter.act_serial == g_moe_shared_act.record.serial;
     size_t kept_first = 0;
     bool   kept       = false;
@@ -95852,8 +96852,8 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         keep.op_from_pool       = true;
         keep.pending_first      = pending.pool_first;
         keep.pending_count      = pending.pool_count;
-        keep.op_first           = pool.reserve_peek(static_cast<size_t>(n_ids));
-        keep.op_count           = static_cast<size_t>(n_ids);
+        keep.op_first           = pool.reserve_peek(static_cast<size_t>(T));
+        keep.op_count           = static_cast<size_t>(T);
         keep.same_row_geometry  = pending.row_k == K && pending.row_n == N;
         kept                    = ggml_sycl::moe_sibling_pending_keep(keep);
         kept_first              = keep.op_first;
@@ -95866,9 +96866,9 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         flush_pending_cpu_scatter();
         reuse = reusable();  // a flush that enqueued a scatter voids the copy
     }
-    const size_t first = pool.reserve(static_cast<size_t>(n_ids));
+    const size_t first = pool.reserve(static_cast<size_t>(T));
     GGML_ASSERT((!kept || first == kept_first) && "hybrid decode route: kept pending job's pool span moved");
-    const auto    pool_base = pool.acquire(static_cast<size_t>(n_ids));
+    const auto    pool_base = pool.acquire(static_cast<size_t>(T));
     float * const act_rows  = pool_base.act + first * static_cast<size_t>(K);
     float * const out_rows  = pool_base.out + first * static_cast<size_t>(N);
 
@@ -95876,7 +96876,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     if (moe_hostpath_trace_level() >= 4) {
         gate = ggml_sycl::moe_gate_probe::begin(ctx, *stream, src0);
     }
-    // The activations the job reads: the shared staging row (gate/up), a copy of it in the pool when the staging
+    // The activations the job reads: the shared staging rows (gate/up), a copy of them in the pool when the staging
     // cannot be had, or one pool row per slot (down). The job's prologue waits for the copies.
     moe_cpu_job_inputs    job_inputs;
     const float *         act_host = act_rows;
@@ -95916,30 +96916,85 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         } else {
             g_moe_shared_act = {};  // the staging may have been released
             act_handle       = pool.act_handle();
-            job_inputs.events.push_back(ggml_sycl::mem_copy_async(act_handle, first * act_bytes, src1_storage.handle,
-                                                                  src1_storage.view_offset, act_bytes, *stream));
+            job_inputs.events.push_back(ggml_sycl::mem_copy_async(
+                act_handle, first * act_row_bytes, src1_storage.handle, src1_storage.view_offset, act_bytes, *stream));
         }
     } else {
         act_handle = pool.act_handle();
-        std::vector<size_t> src_offsets(static_cast<size_t>(n_ids));
-        for (int64_t r = 0; r < n_ids; ++r) {
-            src_offsets[static_cast<size_t>(r)] =
-                src1_storage.view_offset + static_cast<size_t>(r % ne11) * src1->nb[1];
+        std::vector<size_t> src_offsets(static_cast<size_t>(T));
+        for (int64_t r = 0; r < T; ++r) {
+            src_offsets[static_cast<size_t>(r)] = src1_storage.view_offset +
+                                                  static_cast<size_t>(r / n_ids) * src1->nb[2] +
+                                                  static_cast<size_t>((r % n_ids) % ne11) * src1->nb[1];
         }
         std::vector<ggml_sycl::moe_gather_run> runs;
-        ggml_sycl::moe_gather_runs_build(src_offsets, first * act_bytes, act_bytes, runs);
+        ggml_sycl::moe_gather_runs_build(src_offsets, first * act_row_bytes, act_row_bytes, runs);
         for (const ggml_sycl::moe_gather_run & run : runs) {
             job_inputs.events.push_back(ggml_sycl::mem_copy_async(act_handle, run.dst_offset, src1_storage.handle,
                                                                   run.src_offset, run.bytes, *stream));
         }
     }
 
-    // The ids, into this op's pool entries; not waited here.
-    const int64_t     ids_begin_ns = moe_ids_trace_begin(src0);
-    const sycl::event ids_d2h = ggml_sycl::mem_copy_async(
-        pool.ids_handle(), first * sizeof(int32_t), ids_storage.handle, ids_storage.view_offset, ids_bytes, *stream);
-    const uint64_t ids_trace_id = moe_ids_trace_end(ids_begin_ns, ids, src0, "chain", device, ids_storage.owner);
-    job_inputs.events.push_back(ids_d2h);
+    // The ids the job reads. The first projection of a layer copies them into the shared staging; the others wait
+    // for that copy and issue none. The job copies them into its own pool entries after its prologue, so nothing
+    // here is waited. When the staging cannot be had the copy goes straight into this op's pool entries.
+    const int64_t         ids_begin_ns = moe_ids_trace_begin(src0);
+    uint64_t              ids_trace_id = 0;
+    const int32_t *       ids_stage    = nullptr;
+    ggml_sycl::mem_handle ids_keepalive;
+    // Copies the T ids to `to`, packed. One copy per run of adjacent rows; the queue is in order (checked at entry), so
+    // the last copy's event covers them all.
+    const auto            copy_ids = [&](const ggml_sycl::mem_handle & to, size_t to_offset) {
+        const size_t        id_row_bytes = static_cast<size_t>(n_ids) * sizeof(int32_t);
+        std::vector<size_t> src_offsets(static_cast<size_t>(rows));
+        for (int64_t r = 0; r < rows; ++r) {
+            src_offsets[static_cast<size_t>(r)] = ids_storage.view_offset + static_cast<size_t>(r) * ids->nb[1];
+        }
+        std::vector<ggml_sycl::moe_gather_run> runs;
+        ggml_sycl::moe_gather_runs_build(src_offsets, to_offset, id_row_bytes, runs);
+        sycl::event last;
+        for (const ggml_sycl::moe_gather_run & run : runs) {
+            last =
+                ggml_sycl::mem_copy_async(to, run.dst_offset, ids_storage.handle, run.src_offset, run.bytes, *stream);
+        }
+        return last;
+    };
+    // An op that copied its activations itself did so after the flush above (gate/up refill, pool copy or gather).
+    if (ids_reusable(!(shares_row && reuse))) {
+        ids_keepalive = g_moe_shared_ids_staging.as_mem_handle();
+        ids_stage     = g_moe_shared_ids_staging.as<int32_t>();
+        job_inputs.events.push_back(g_moe_shared_ids.d2h);
+        moe_ids_trace_end(ids_begin_ns, ids, src0, "reuse", device, ids_storage.owner);
+    } else if (g_moe_shared_ids_staging.ensure(*stream, device, std::max<size_t>(32, T) * sizeof(int32_t),
+                                               ggml_sycl::alloc_role::EXPERT_STAGING,
+                                               ggml_sycl::runtime_category::HOST_COMPUTE, "moe_shared_ids_host")) {
+        ids_keepalive             = g_moe_shared_ids_staging.as_mem_handle();
+        ids_stage                 = g_moe_shared_ids_staging.as<int32_t>();
+        const sycl::event ids_d2h = copy_ids(ids_keepalive, 0);
+        moe_decode_census_note_d2h(/*async=*/true);
+        ids_trace_id = moe_ids_trace_end(ids_begin_ns, ids, src0, "chain", device, ids_storage.owner);
+
+        ggml_sycl::moe_shared_ids_record ids_record;
+        ids_record.ids_tensor     = ids;
+        ids_record.graph_epoch    = g_moe_graph_epoch;
+        ids_record.serial         = ++g_moe_shared_ids_serial;
+        ids_record.scatter_serial = g_cpu_scatter_serial;
+        ids_record.view_offset    = ids_storage.view_offset;
+        ids_record.bytes          = ids_bytes;
+        ids_record.count          = static_cast<int>(T);
+        ids_record.device         = device;
+        ids_record.valid          = true;
+        g_moe_shared_ids.record   = ids_record;
+        g_moe_shared_ids.source   = ids_storage.handle;
+        g_moe_shared_ids.d2h      = ids_d2h;
+        job_inputs.events.push_back(ids_d2h);
+    } else {
+        g_moe_shared_ids = {};  // the staging may have been released
+        const sycl::event ids_d2h = copy_ids(pool.ids_handle(), first * sizeof(int32_t));
+        moe_decode_census_note_d2h(/*async=*/true);
+        ids_trace_id = moe_ids_trace_end(ids_begin_ns, ids, src0, "chain", device, ids_storage.owner);
+        job_inputs.events.push_back(ids_d2h);
+    }
     if (record->has_ready) {
         job_inputs.events.push_back(record->ready);
     }
@@ -95965,9 +97020,9 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
             kernel_deps.push_back(record->ready);
         }
         if (!mmvq_moe_batched_dispatch(ctx, src0, src1, dst, static_cast<const void * const *>(scratch_dev.ptr),
-                                       nullptr, nullptr, nullptr, static_cast<int>(n_ids), static_cast<int>(n_as),
-                                       n_ids, record->layout, ids_dev, ids->nb[0], ids->nb[1], nullptr, 0, nullptr,
-                                       nullptr, &kernel_deps)) {
+                                       nullptr, nullptr, nullptr, static_cast<int>(T), static_cast<int>(n_as), n_ids,
+                                       record->layout, ids_dev, ids->nb[0], ids->nb[1], nullptr, 0, nullptr, nullptr,
+                                       &kernel_deps)) {
             // The retained route computes the same result. The copies land in this op's own pool entries, and the
             // staging record names what the staging now holds. A flush made here is one that route makes at entry or
             // defers to its dispatch-time keep, so flushing early costs overlap, not the result. A kept job is placed
@@ -96002,22 +97057,28 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     const ggml_type type     = src0->type;
 
     // Runs on the pool worker after the prologue: the ids have landed and nothing else writes these entries.
-    // n_ids is bounded by 32 above; pack it beside shares_row to leave room for just the numeric trace id.
-    auto resolve = [record, ids_rows, act_host, out_rows, shares_row, n_ids = static_cast<int>(n_ids), K, N, type,
-                    seq_layer, predictor, stats, ids_trace_id](std::vector<cpu_expert_task> & tasks) {
+    // n_ids is bounded by 32 above and rows by 4; pack them beside shares_row.
+    auto resolve = [record, ids_rows, ids_stage, act_host, out_rows, shares_row, n_ids = static_cast<int>(n_ids),
+                    n_slots = static_cast<int>(T), K, N, type, seq_layer, predictor, stats,
+                    ids_trace_id](std::vector<cpu_expert_task> & tasks) {
         // Upper bound only: the prologue joins all job inputs, not just the ids.
         if (ids_trace_id) {
             fprintf(stderr, "[Q4R-READY] id=%llu ns=%lld\n", (unsigned long long) ids_trace_id,
                     (long long) ggml_sycl::cpu_expert_pool_trace_now_ns());
         }
+        if (ids_stage) {
+            std::memcpy(ids_rows, ids_stage, static_cast<size_t>(n_slots) * sizeof(int32_t));
+        }
         if (predictor) {
-            predictor->record_actual(seq_layer, std::vector<int>(ids_rows, ids_rows + n_ids));
+            for (int t = 0; t < n_slots; t += n_ids) {  // one observation per token
+                predictor->record_actual(seq_layer, std::vector<int>(ids_rows + t, ids_rows + t + n_ids));
+            }
         }
         // The routed experts of this block, counted on the gate op only and before moe_host_slots_from_ids below,
         // which overwrites ids_rows with its flags. An id outside the record's experts is left for that call to
         // abort on.
         if (record->route_counts && record->route_block >= 0) {
-            for (int64_t k = 0; k < n_ids; ++k) {
+            for (int64_t k = 0; k < n_slots; ++k) {
                 const int32_t e = ids_rows[k];
                 if (e >= 0 && static_cast<size_t>(e) < record->n_as) {
                     record->route_counts->add_decode(record->route_block, e,
@@ -96028,7 +97089,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
 #if defined(GGML_SYCL_PRIVATE_TESTING)
         // Witness the actual decode job, after its inputs landed but before the ids turn into scatter flags.
         if (type == GGML_TYPE_IQ4_NL && ggml_sycl_moe_hybrid_record_trace_level() >= 2) {
-            for (int64_t i = 0; i < n_ids; ++i) {
+            for (int64_t i = 0; i < n_slots; ++i) {
                 const int e = ids_rows[i];
                 if (e >= 0 && static_cast<size_t>(e) < record->n_as) {
                     GGML_LOG_INFO("[IQ4-CONSUME] slot=%d expert=%d host=%d\n", int(i), e,
@@ -96038,8 +97099,8 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         }
 #endif
         std::vector<ggml_sycl::moe_host_slot> host_slots;
-        host_slots.reserve(static_cast<size_t>(n_ids));
-        if (!ggml_sycl::moe_host_slots_from_ids(ids_rows, static_cast<size_t>(n_ids), record->host_weight.data(),
+        host_slots.reserve(static_cast<size_t>(n_slots));
+        if (!ggml_sycl::moe_host_slots_from_ids(ids_rows, static_cast<size_t>(n_slots), record->host_weight.data(),
                                                 record->n_as, ids_rows, host_slots)) {
             GGML_ABORT(
                 "[CPU-TG] hybrid decode route read an expert id outside [0, %zu); that slot has no expert to "
@@ -96048,17 +97109,22 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
         }
         if (stats) {
             const int n_host = static_cast<int>(host_slots.size());
-            stats->record_route_residency(static_cast<int>(n_ids) - n_host, 0, n_host, 0, 0, 0);
+            stats->record_route_residency(n_slots - n_host, 0, n_host, 0, 0, 0);
+        }
+        // Several tokens can pick one expert: its slots are adjacent in the job, which computes them as one group.
+        if (n_slots > n_ids) {
+            ggml_sycl::moe_host_slots_group_by_expert(host_slots);
         }
         tasks.reserve(host_slots.size());
         for (const ggml_sycl::moe_host_slot & hs : host_slots) {
             cpu_expert_task task;
             task.weight_host = record->host_weight[static_cast<size_t>(hs.expert)];
-            task.act_host    = shares_row ? act_host : act_host + static_cast<size_t>(hs.slot) * static_cast<size_t>(K);
-            task.output_host = out_rows + static_cast<size_t>(hs.slot) * static_cast<size_t>(N);
-            task.type        = type;
-            task.K           = static_cast<int>(K);
-            task.N           = static_cast<int>(N);
+            task.act_host =
+                act_host + static_cast<size_t>(shares_row ? hs.slot / n_ids : hs.slot) * static_cast<size_t>(K);
+            task.output_host  = out_rows + static_cast<size_t>(hs.slot) * static_cast<size_t>(N);
+            task.type         = type;
+            task.K            = static_cast<int>(K);
+            task.N            = static_cast<int>(N);
             task.weight_lease = record->lease[static_cast<size_t>(hs.expert)];
             tasks.push_back(std::move(task));
         }
@@ -96069,14 +97135,24 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     moe_cpu_job_device_signal_acquire(*stream, &job_signal, &job_signal_ref);
     std::future<void> job = cpu_pool.submit_batch({}, std::move(job_prologue), std::move(resolve),
                                                   moe_cpu_job_trace_request(job_trace, src0), std::move(job_signal));
+    moe_decode_census_note_host_job();
     if (gate && gate->runs && job_trace.stamps) {
         ctx.gate_probe->bind(*gate, *job_trace.stamps);
     }
     if (stats) {
         if (seq_layer >= 0 && seq_layer <= g_moe_cputg_last_seq_layer) {
-            stats->tick_token();
+            for (int64_t t = 0; t < rows; ++t) {
+                stats->tick_token();
+            }
         }
         g_moe_cputg_last_seq_layer = seq_layer;
+    }
+    if (rows > 1 && ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
+        static std::atomic<int> batch_log{ 0 };
+        if (batch_log.fetch_add(1, std::memory_order_relaxed) < 64) {
+            GGML_LOG_INFO("[MOE-ROUTE] check batch tensor=%s device=%d route=hybrid rows=%lld tokens=%lld\n",
+                          src0->name, ctx.device, (long long) T, (long long) rows);
+        }
     }
 
     // One pending slot: a scatter still held here would be overwritten and its host-expert rows never placed; the
@@ -96101,7 +97177,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     slot.dst_tensor            = dst;
     slot.entries.clear();
     slot.pool_first             = first;
-    slot.pool_count             = static_cast<size_t>(n_ids);
+    slot.pool_count             = static_cast<size_t>(T);
     slot.row_k                  = K;
     slot.row_n                  = N;
     slot.shares_activation      = staging;
@@ -96111,6 +97187,7 @@ static bool ggml_sycl_moe_hybrid_decode_event_chained(ggml_backend_sycl_context 
     slot.flagged.dst_handle     = dst_storage.handle;
     slot.flagged.dst_offset     = dst_storage.view_offset;
     slot.flagged.dst_row_stride = dst->nb[1];
+    slot.flagged.ids_keepalive  = std::move(ids_keepalive);
     slot.active                 = true;
     pending_cpu_scatter_bind_scratch(slot, ctx);
     return true;
@@ -96528,9 +97605,11 @@ static bool ggml_sycl_moe_direct_host_gather(sycl::queue &                      
                                              const sycl::event &                       dependency,
                                              ggml_sycl::cpu_job_input_marker_refusal * why) {
     moe_direct_host_work & work = *leg->work;
-    work.marker_inputs.push_back(ggml_sycl::mem_copy_ptr_async(
-        work.activation.resolve().ptr, activation_device + work.span_first_row * work.row_k,
-        work.span_rows * work.row_k * sizeof(float), queue, { dependency }));
+    work.marker_inputs.push_back(ggml_sycl_profile_op(queue, "sycl.copy.moe_direct_host_gather", [&] {
+        return ggml_sycl::mem_copy_ptr_async(work.activation.resolve().ptr,
+                                             activation_device + work.span_first_row * work.row_k,
+                                             work.span_rows * work.row_k * sizeof(float), queue, { dependency });
+    }));
     return ggml_sycl::unified_cache_cpu_job_input_marker_arm(queue, work.marker_inputs, &leg->marker, why);
 }
 
@@ -96616,12 +97695,73 @@ static sycl::event ggml_sycl_moe_direct_host_scatter(sycl::queue &              
         while (t + run < work.occurrences.size() && work.occurrences[t + run] == work.occurrences[t] + run) {
             ++run;
         }
-        last = ggml_sycl::mem_copy_ptr_async(dst_device + static_cast<size_t>(work.occurrences[t]) * row_bytes,
-                                             output + t * row_bytes, run * row_bytes, queue, { last });
+        last = ggml_sycl_profile_op(queue, "sycl.copy.moe_direct_host_scatter", [&] {
+            return ggml_sycl::mem_copy_ptr_async(dst_device + static_cast<size_t>(work.occurrences[t]) * row_bytes,
+                                                 output + t * row_bytes, run * row_bytes, queue, { last });
+        });
         t += run;
     }
     return last;
 }
+
+// Accounts one MUL_MAT_ID entry (a node's first pass) in the census when the wait census's switch is on: the
+// destructor runs on every way out, a return or a throw, so each entry lands in exactly one row. Off, the
+// constructor is one branch and nothing else runs.
+struct moe_decode_census_guard {
+    ggml_sycl::moe_decode_census_entry   e;
+    ggml_sycl::moe_decode_census_entry * prev = nullptr;
+    ggml_backend_sycl_context &          ctx;
+    const ggml_tensor *                  dst;
+    moe_hostpath_clock::time_point       t0;
+    int64_t                              wait0    = 0;
+    int64_t                              gate0    = 0;
+    int                                  uncaught = 0;
+    bool                                 on       = false;
+
+    moe_decode_census_guard(ggml_backend_sycl_context & ctx_, const ggml_tensor * dst_, bool second_pass) :
+        ctx(ctx_),
+        dst(dst_) {
+        if (second_pass || !moe_hostpath_waits_enabled()) {
+            return;
+        }
+        moe_decode_census_register_exit();
+        on                      = true;
+        e.decode                = dst->src[1] != nullptr && dst->src[1]->ne[2] == 1;
+        e.graph_recording       = ggml_sycl_graph_recording_active();
+        uncaught                = std::uncaught_exceptions();
+        wait0                   = g_moe_census_wait_ns_tls;
+        gate0                   = g_moe_census_gate_ns_tls;
+        prev                    = g_moe_decode_census_cur;
+        g_moe_decode_census_cur = &e;
+        t0                      = moe_hostpath_clock::now();
+    }
+
+    ~moe_decode_census_guard() {
+        if (!on) {
+            return;
+        }
+        g_moe_decode_census_cur = prev;
+        e.wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(moe_hostpath_clock::now() - t0).count();
+        e.recorded_wait_ns = g_moe_census_wait_ns_tls - wait0;
+        e.gate_sleep_ns    = g_moe_census_gate_ns_tls - gate0;
+        e.graph_disabled   = ctx.moe_graphs_disabled_once;
+        if (std::uncaught_exceptions() != uncaught) {
+            e.path = ggml_sycl::MOE_DECODE_CENSUS_EXCEPTION;
+        } else if (g_mmid_direct_reentry.requested == dst) {
+            // Asked for from the main body, after that body marked the entry RETAINED.
+            e.path = ggml_sycl::MOE_DECODE_CENSUS_REENTRY_DEFERRED;
+        }
+        bool print_periodic = false;
+        {
+            std::lock_guard<std::mutex> lock(g_moe_decode_census_mutex);
+            g_moe_decode_census.record(e);
+            print_periodic = g_moe_decode_census.periodic_due(200);
+        }
+        if (print_periodic) {
+            moe_decode_census_print(/*final_line=*/false);
+        }
+    }
+};
 
 // GGML_SYCL_MOE_DECODE_ROWS: the most rows a pass may have and still take the decode route (moe-rows-decode.hpp).
 static int ggml_sycl_moe_decode_rows_max() {
@@ -97175,9 +98315,10 @@ static bool ggml_sycl_moe_decode_pair_dispatch(ggml_backend_sycl_context &      
                     bool                 ids_read_ok = false;
                     try {
                         if (!ids_dump.empty()) {
-                            ggml_sycl::mem_copy_ptr_async(ids_dump.data(), ids_device,
-                                                          ids_dump.size() * sizeof(int32_t), trace_q)
-                                .wait();
+                            ggml_sycl_profile_op(trace_q, "sycl.copy.mul_mat_id", [&] {
+                                return ggml_sycl::mem_copy_ptr_async(ids_dump.data(), ids_device,
+                                                                     ids_dump.size() * sizeof(int32_t), trace_q);
+                            }).wait();
                         }
                         ids_read_ok = true;
                     } catch (...) {
@@ -97188,7 +98329,10 @@ static bool ggml_sycl_moe_decode_pair_dispatch(ggml_backend_sycl_context &      
                         const size_t       n = static_cast<size_t>(std::min<int64_t>(8, pair.gate_bias->ne[0]));
                         std::vector<float> gb(n);
                         try {
-                            ggml_sycl::mem_copy_ptr_async(gb.data(), gate_bias_ptr, n * sizeof(float), trace_q).wait();
+                            ggml_sycl_profile_op(trace_q, "sycl.copy.mul_mat_id", [&] {
+                                return ggml_sycl::mem_copy_ptr_async(gb.data(), gate_bias_ptr, n * sizeof(float),
+                                                                     trace_q);
+                            }).wait();
                             for (float v : gb) {
                                 gate_bias_mean += std::fabs(static_cast<double>(v));
                             }
@@ -97200,7 +98344,10 @@ static bool ggml_sycl_moe_decode_pair_dispatch(ggml_backend_sycl_context &      
                         const size_t       n = static_cast<size_t>(std::min<int64_t>(8, pair.up_bias->ne[0]));
                         std::vector<float> ub(n);
                         try {
-                            ggml_sycl::mem_copy_ptr_async(ub.data(), up_bias_ptr, n * sizeof(float), trace_q).wait();
+                            ggml_sycl_profile_op(trace_q, "sycl.copy.mul_mat_id", [&] {
+                                return ggml_sycl::mem_copy_ptr_async(ub.data(), up_bias_ptr, n * sizeof(float),
+                                                                     trace_q);
+                            }).wait();
                             for (float v : ub) {
                                 up_bias_mean += std::fabs(static_cast<double>(v));
                             }
@@ -97383,6 +98530,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
     // pass declined: every per-call count below counts the node once, on its first pass, and every timer adds both
     // passes' time, which is the node's.
     const bool mmid_second_pass = dst->src[0] != nullptr && dst->src[0] == g_mmid_direct_reentry.suppressed_weight;
+    moe_decode_census_guard census_guard(ctx, dst, mmid_second_pass);
     // llama.cpp-1tjn (B3 rework census v2, temporary): the real function
     // entry, counted regardless of which internal branch/early-return this
     // call takes. The v1 census's print trigger sat at the ne12==1
@@ -97564,6 +98712,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
     if (src1 && src1->ne[2] != 1 &&
         ggml_sycl_moe_precomputed_skip_contains(g_moe_precomputed_mmid_skip, dst, ctx.device)) {
         GGML_SYCL_DEBUG("[MOE-PAIR] Skipping precomputed MUL_MAT_ID %s\n", src0->name ? src0->name : "?");
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_PRECOMPUTED_SKIP);
         if (g_moe_profile_enabled) {
             g_moe_profile.moe_gpu_compute_done();
             g_moe_profile.moe_compute_done(0, 0);
@@ -97664,6 +98813,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
     // asks the predicate supports_op asked again and refuses by name when the answer has become no, so no BF16 op
     // reaches a route below. A submission of the arm's that throws fails the graph by name and reaches neither.
     if (src0->type == GGML_TYPE_BF16) {
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_BF16);
         if (ggml_sycl_mul_mat_id_bf16_grouped(ctx, dst)) {
             ready_guard.published = true;
             return;
@@ -97677,17 +98827,19 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
     // no host task. The kernel's event is dst's ready event, so the guard's queue-sync event is not submitted. A node
     // the route declines takes the routes below unchanged.
     if (src0->type == GGML_TYPE_NVFP4 && ggml_sycl_mul_mat_id_nvfp4_resident_decode(ctx, dst)) {
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_NVFP4_RESIDENT);
         ready_guard.published = true;
         return;
     }
 
     // GGML_SYCL_MMID_SCHED (default 0): the device-built prompt schedule. A refusal falls through to the planned routes.
     if ((g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_DEVICE) && ggml_sycl_mul_mat_id_device_sched(ctx, dst)) {
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_DEVICE_SCHED);
         return;
     }
 
-    // llama.cpp-yx28: batch-1 decode with every expert resident on this
-    // device. Dispatch straight from the cached full-coverage pointer table and
+    // llama.cpp-yx28: decode (one token, or a marked check batch) with every
+    // expert resident on this device. Dispatch straight from the cached full-coverage pointer table and
     // the device ids tensor, ahead of the retained decode admission, whose ids
     // readback, per-op table upload, host batch-ids upload, prefetch await and
     // planner lookups this op does not need. It also runs ahead of
@@ -97709,14 +98861,21 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         direct_request.layout_override = ggml_sycl_layout_override_active(direct_override);
         direct_request.dedicated_decode_route =
             src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_Q1_0 || src0->type == GGML_TYPE_NVFP4;
+        direct_request.check_batch = ctx.check_batch.load(std::memory_order_relaxed);
         if (ggml_sycl::moe_decode_direct_request_admissible(direct_request) && src1->type == GGML_TYPE_F32 &&
             dst->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 &&
             !ggml_backend_buffer_is_sycl_split(src0->buffer)) {
             const int64_t        selected_rows = ids->ne[0] * ids->ne[1];
             layout_mode          direct_layout = GGML_LAYOUT_AOS;
+            // The stamp is keyed by the top-K, not the rows: a check batch then shares one decision and table with the
+            // one-row op, where keying by rows would decide again each time the row count changed.
             const void * const * direct_table =
-                ggml_sycl_moe_decode_direct_table(ctx, src0, selected_rows, &direct_layout);
+                ggml_sycl_moe_decode_direct_table(ctx, src0, ids->ne[0], &direct_layout);
             const int32_t * direct_ids = direct_table ? ggml_sycl_moe_ids_device_resident_ptr(ctx, ids) : nullptr;
+            if (g_moe_decode_census_cur != nullptr) {
+                g_moe_decode_census_cur->ids_probed     = direct_table != nullptr;
+                g_moe_decode_census_cur->ids_device_hit = direct_ids != nullptr;
+            }
             if (direct_ids) {
                 ctx.moe_graphs_disabled_once = true;
                 sycl::event               direct_event;
@@ -97738,14 +98897,19 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     table_hold.hold_until(table_done);
                 }
                 if (direct_ok) {
+                    // Level 5 counts every projection, including consumers that never request a host
+                    // snapshot. Mark successful device use, not a DMA interval or kernel completion.
+                    moe_ids_trace_end(moe_ids_trace_begin(src0), ids, src0, "device", ctx.device, ctx.device);
                     if (ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
                         static std::atomic<int> direct_log{ 0 };
                         if (direct_log.fetch_add(1, std::memory_order_relaxed) < 64) {
-                            GGML_LOG_INFO("[MOE-ROUTE] decode direct tensor=%s device=%d layout=%s rows=%lld\n",
-                                          src0->name, ctx.device, ggml_sycl_layout_mode_name(direct_layout),
-                                          (long long) selected_rows);
+                            GGML_LOG_INFO(
+                                "[MOE-ROUTE] decode direct tensor=%s device=%d layout=%s rows=%lld tokens=%lld\n",
+                                src0->name, ctx.device, ggml_sycl_layout_mode_name(direct_layout),
+                                (long long) selected_rows, (long long) ids->ne[1]);
                         }
                     }
+                    moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_DIRECT_RESIDENT);
                     return;
                 }
             }
@@ -97764,6 +98928,14 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         // llama.cpp-1tjn (B3 rework census v2, temporary): decode share of
         // mul_mat_id_calls.
         g_moe_decode_route_census.ne12_eq1_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    // A marked check batch of 2 to 4 tokens is decode work: it takes the event-chained hybrid route ahead of the
+    // prompt admission below, which reads the ids back on this thread. A one-token op reaches that route further
+    // down, and a check batch it declines takes the prompt path as before.
+    if (ne12 > 1 && ctx.check_batch.load(std::memory_order_relaxed) &&
+        ggml_sycl_moe_hybrid_decode_event_chained(ctx, src0, src1, dst)) {
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_HYBRID_CHAINED);
+        return;
     }
     const void * src0_host_storage = ggml_sycl_host_data(src0);
     const void * src1_host_storage = ggml_sycl_host_data(src1);
@@ -97811,6 +98983,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                                                    ggml_sycl::moe_rows_decode_phase_rows(ne12, true), rows_layer,
                                                    no_ids_host, has_override, override_layout, /*rows_route=*/true,
                                                    /*b3_segment_timing_enabled=*/false, unused_t_s3_end)) {
+                moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_PAIR_GLU);
                 ctx.moe_graphs_disabled_once = true;
                 return;
             }
@@ -97928,8 +99101,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
         // STAGED_RING route (llama.cpp-o9uw).
         if (ids->ne[1] > 1 && ggml_sycl_moe_stream_prepare(ctx, src0, ids, stream_call)) {
             if (stream_call.op.q8_hybrid && stream_call.op.n_tokens < 512) {
-                stream_call.op.q8_tail =
-                    ggml_sycl::moe_stream_q8_tail_split(prompt_ids_snapshot, stream_call.op.n_tokens);
+                stream_call.op.q8_tail = ggml_sycl::moe_stream_q8_tail_split(
+                    prompt_ids_snapshot, stream_call.op.n_tokens, stream_call.op.q8_pct);
             }
             ctx.moe_stream->begin_layer(stream_call.layer, *stream_call.plan, ctx.device, *ctx.stream(),
                                         stream_call.op);
@@ -99784,8 +100957,11 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
     // llama.cpp-7pvo: a decode op with host experts, split with this device or all on the host, reads no expert ids
     // on this thread when the event-chained route takes it.
     if (ggml_sycl_moe_hybrid_decode_event_chained(ctx, src0, src1, dst)) {
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_HYBRID_CHAINED);
         return;
     }
+    // Whatever returns from here without a later marker went through the main body.
+    moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_RETAINED);
 
     if (ne12 == 1 && blk_layer_id >= 0 && !is_gate_subop) {
         // Decode UP or DOWN may reuse cached IDs from GATE. Prompt IDs are
@@ -99818,6 +100994,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             moe_hostpath_wait_timer wait_timer(MOE_WAIT_B1);
             ids_copied = ggml_sycl_copy_ids_to_host(ctx, ids, ids_host);
         }
+        moe_decode_census_note_d2h(/*async=*/false);
         if (!ids_copied) {
             GGML_LOG_ERROR("[MoE] Failed to copy ids to host for %s\n", src0->name ? src0->name : "?");
             throw ggml_sycl_fallback_error("MUL_MAT_ID expert ID admission failed");
@@ -99896,6 +101073,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             /*rows_route=*/false, b3_segment_timing_enabled, t_s3_end_for_s4);
     }
     if (decode_pair_glu_dispatched) {
+        moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_PAIR_GLU);
         // llama.cpp-1tjn (B3 rework census v3, temporary): S4 = everything
         // after the fused GLU dispatch call (including the down-projection
         // admission/dispatch that follows it in this same block) until
@@ -100500,17 +101678,21 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                             // Each piece lands at its own place in the dense [token][row] slice, each copy depending
                             // on the one before, so the kernel's one dependency, the last copy, covers every piece. A
                             // dense src1 is one piece, and the loop never runs.
-                            sycl::event dependency = ggml_sycl::mem_copy_ptr_async(
-                                activation, src1_device_base, activation_piece_bytes, *exact_queue,
-                                retained_table.has_ready_event ?
-                                    std::vector<sycl::event>{ retained_table.ready_event } :
-                                    std::vector<sycl::event>{});
+                            sycl::event dependency = ggml_sycl_profile_op(*exact_queue, "sycl.copy.mul_mat_id", [&] {
+                                return ggml_sycl::mem_copy_ptr_async(
+                                    activation, src1_device_base, activation_piece_bytes, *exact_queue,
+                                    retained_table.has_ready_event ?
+                                        std::vector<sycl::event>{ retained_table.ready_event } :
+                                        std::vector<sycl::event>{});
+                            });
                             for (int64_t piece = 1; piece < activation_pieces; ++piece) {
                                 const int64_t first_row = piece * activation_piece_rows;
-                                dependency              = ggml_sycl::mem_copy_ptr_async(
-                                    activation + first_row * ne10,
-                                    src1_device_base + (first_row / ne11) * nb12 + (first_row % ne11) * nb11,
-                                    activation_piece_bytes, *exact_queue, std::vector<sycl::event>{ dependency });
+                                dependency = ggml_sycl_profile_op(*exact_queue, "sycl.copy.mul_mat_id", [&] {
+                                    return ggml_sycl::mem_copy_ptr_async(
+                                        activation + first_row * ne10,
+                                        src1_device_base + (first_row / ne11) * nb12 + (first_row % ne11) * nb11,
+                                        activation_piece_bytes, *exact_queue, std::vector<sycl::event>{ dependency });
+                                });
                             }
                             // The host leg's rows leave the dense slice the kernel reads, behind its last piece, and
                             // the job's input marker is armed behind them. A marker the cache refuses here has no
@@ -100570,8 +101752,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                                                                            std::memory_order_relaxed);
 #endif
                             }
-                            sycl::event final = ggml_sycl::mem_copy_ptr_async(
-                                dst_device_base, slices.output_f32.ptr, output_bytes, *exact_queue, { kernel });
+                            sycl::event final = ggml_sycl_profile_op(*exact_queue, "sycl.copy.mul_mat_id", [&] {
+                                return ggml_sycl::mem_copy_ptr_async(dst_device_base, slices.output_f32.ptr,
+                                                                     output_bytes, *exact_queue, { kernel });
+                            });
 #ifdef GGML_SYCL_Q1_NVFP4_ROUTE_TESTING
                             if (ggml_sycl_q1_nvfp4_test_consume_failure(
                                     GGML_SYCL_Q1_NVFP4_TEST_FAILURE_ASYNC_TERMINAL)) {
@@ -101749,6 +102933,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         ggml_sycl_cpu_expert_mul_mat_batched(tasks.data(), static_cast<int>(tasks.size()));
                     });
                 }
+                moe_decode_census_note_host_job();
 
                 ggml_sycl_tensor_storage_handle dst_storage{};
                 if (!ggml_sycl_ensure_tensor_storage_handle(dst, ctx.device, &dst_storage, "MUL_MAT_ID CPU dispatch",
@@ -103112,6 +104297,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         });
                 }
                 g_pending_scatter.job_stamps = std::move(job_trace.stamps);
+                moe_decode_census_note_host_job();
 
                 g_pending_scatter.out_pinned    = out_pinned;
                 g_pending_scatter.act_pinned    = act_pinned;
@@ -104450,6 +105636,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             const bool pp_stream_windowed = pp_onednn_batched_claims_staged_layer &&
                                             ggml_sycl::detail::moe_expert_role_is_streamable(pp_stream_role) &&
                                             (!pp_woq_arm || pp_woq_nvfp4);
+            // The batched dequant's profile label names a launch resident only for an op that reads no window: a
+            // windowed op is a mixed projection, whose device-resident phases the table does not count as resident.
+            const bool pp_label_resident_soa = src0->type == GGML_TYPE_Q8_0 && !pp_stream_windowed;
+
             static const bool q8_dot_enabled = [] {
                 const char * value = std::getenv("GGML_SYCL_MOE_PP_Q8_0_STAGED_DOT");
                 return value && std::strcmp(value, "1") == 0;
@@ -104994,11 +106184,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     !output_view.ptr || !output_view.on_device || output_view.extent < out_bytes) {
                     return 0;
                 }
-                size_t first = 0;
-                while (first < active_count &&
-                       pack.slot_base_row[first] < ggml_sycl::moe_stream_q8_gpu_target(row_maps_total)) {
-                    ++first;
-                }
+                const size_t first = ggml_sycl::moe_stream_q8_executor_boundary(pack.slot_base_row, active_count,
+                                                                                row_maps_total, stream_call.op.q8_pct);
                 if (!first || first == active_count) {
                     return 0;
                 }
@@ -105167,11 +106354,17 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
             if (hybrid_first) {
                 hybrid_inputs.push_back(ggml_sycl::mem_copy_async(hybrid_x, 0, hybrid_src.handle,
                                                                   hybrid_src.view_offset, nb12 * ne12, *stream));
+                // The job's inputs are waited by the prologue every CPU job takes: with the input marker in play the
+                // worker polls the marker word and never waits inside the driver (llama.cpp-42zj), a refused arm is
+                // waited here, on this thread, and only with the marker off does the worker wait natively. The
+                // marker follows the activation copy just pushed, in order on *stream, and every route's ready event.
+                std::function<void()> job_prologue =
+                    moe_cpu_job_prologue(*stream, moe_cpu_job_inputs{ std::move(hybrid_inputs) }, src0);
                 // Even on a later window refusal, the worker closure owns both host buffers to job completion.
-                auto inputs_ready = [events = std::move(hybrid_inputs), x = hybrid_x, y = hybrid_y]() {
+                auto inputs_ready = [prologue = std::move(job_prologue), x = hybrid_x, y = hybrid_y]() {
                     (void) x;
                     (void) y;
-                    moe_cpu_job_wait_inputs_native(events, nullptr, 0);
+                    prologue();
                 };
                 hybrid_job = hybrid_pool.submit_batch(std::move(hybrid_tasks), std::move(inputs_ready)).share();
             }
@@ -105476,8 +106669,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         if (ev) {
                             // The profiler snapshots the label after submission. Never tag the fallback barrier
                             // or the resident portion of a mixed projection as a resident SOA launch.
-                            if (src0->type == GGML_TYPE_Q8_0 && phase_layout == GGML_LAYOUT_SOA &&
-                                !pp_onednn_batched_claims_staged_layer && pp_split_host_rows == 0) {
+                            if (pp_label_resident_soa && phase_layout == GGML_LAYOUT_SOA && pp_split_host_rows == 0) {
                                 dequant_label.metadata = "phase=expert_dequant_f16;batched=1;layout=soa;resident=1";
                             }
                             batched = true;
@@ -106100,6 +107292,15 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                         "[MOE-Q8-HYBRID] tensor=%s gpu_experts=%zu gpu_rows=%zu cpu_rows=%zu misses=%u tokens=%u\n",
                         src0->name, active_count, row_maps_total - pp_split_host_rows, pp_split_host_rows,
                         pp_window_misses, stream_call.op.n_tokens);
+                }
+                if (!ggml_sycl_moe_q8_split_list().pct.empty() &&
+                    ggml_sycl_moe_q8_split_first_report(ctx, stream_call.layer, stream_call.op.graph_seq)) {
+                    char line[256];
+                    ggml_sycl::moe_stream_q8_split_line(line, sizeof(line), stream_call.layer, stream_call.op.q8_batch,
+                                                        stream_call.op.graph_seq, stream_call.op.n_tokens,
+                                                        stream_call.op.q8_pct, stream_call.op.q8_tail, active_count,
+                                                        row_maps_total - pp_split_host_rows, row_maps_total);
+                    GGML_LOG_WARN("%s", line);
                 }
             }
             for (size_t i = 0; i < active_experts.size(); ++i) {
@@ -106993,15 +108194,18 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     sycl::range<3> block_dims(1, 1, pp_copy_work_group_size(ne10));
                     sycl::range<3> grid_dims(1, 1, num_src1_rows);
                     const auto     f32_submit_start = moe_profile_state::hrc::now();
-                    stream->submit([&](sycl::handler & cgh) {
-                        cgh.depends_on(row_mappings_ready);
-                        char * __restrict src1_contiguous_get             = src1_contiguous_f32_expert();
-                        mmid_row_mapping * __restrict dev_row_mapping_get = dev_row_mapping;
-                        cgh.parallel_for(
-                            sycl::nd_range<3>(grid_dims * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-                                k_copy_src1_to_contiguous_mapped(src1_original, src1_contiguous_get,
-                                                                       dev_row_mapping_get, ne11, ne10, nb11, nb12, item_ct1);
-                            });
+                    ggml_sycl_profile_op(*stream, "moe.mul_mat_id", [&] {
+                        return stream->submit([&](sycl::handler & cgh) {
+                            cgh.depends_on(row_mappings_ready);
+                            char * __restrict src1_contiguous_get             = src1_contiguous_f32_expert();
+                            mmid_row_mapping * __restrict dev_row_mapping_get = dev_row_mapping;
+                            cgh.parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                                             [=](sycl::nd_item<3> item_ct1) {
+                                                 k_copy_src1_to_contiguous_mapped(src1_original, src1_contiguous_get,
+                                                                                  dev_row_mapping_get, ne11, ne10, nb11,
+                                                                                  nb12, item_ct1);
+                                             });
+                        });
                     });
                     if (pp_local_trace) {
                         pp_local_accum.f32_stage_submit_us +=
@@ -107236,17 +108440,19 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
                     sycl::event    f16_staging_event;
                     try {
                         const auto f16_submit_start = moe_profile_state::hrc::now();
-                        f16_staging_event           = stream->submit([&](sycl::handler & cgh) {
-                            cgh.depends_on(row_mappings_ready);
-                            char * __restrict src1_contiguous_get             = src1_contiguous_f16_expert();
-                            mmid_row_mapping * __restrict dev_row_mapping_get = dev_row_mapping;
-                            const size_t dst_nb1_f16                          = src1_contiguous_f16_row_bytes;
-                            cgh.parallel_for(
-                                sycl::nd_range<3>(grid_dims * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-                                    k_copy_src1_to_contiguous_f16_mapped(src1_original, src1_contiguous_get,
-                                                                                   dev_row_mapping_get, ne11, ne10, nb11, nb12,
-                                                                                   dst_nb1_f16, item_ct1);
-                                });
+                        f16_staging_event           = ggml_sycl_profile_op(*stream, "moe.mul_mat_id", [&] {
+                            return stream->submit([&](sycl::handler & cgh) {
+                                cgh.depends_on(row_mappings_ready);
+                                char * __restrict src1_contiguous_get             = src1_contiguous_f16_expert();
+                                mmid_row_mapping * __restrict dev_row_mapping_get = dev_row_mapping;
+                                const size_t dst_nb1_f16                          = src1_contiguous_f16_row_bytes;
+                                cgh.parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                                                           [=](sycl::nd_item<3> item_ct1) {
+                                                     k_copy_src1_to_contiguous_f16_mapped(
+                                                         src1_original, src1_contiguous_get, dev_row_mapping_get, ne11,
+                                                         ne10, nb11, nb12, dst_nb1_f16, item_ct1);
+                                                 });
+                            });
                         });
                         const auto f16_submit_done  = moe_profile_state::hrc::now();
                         if (pp_local_trace) {
@@ -107392,15 +108598,18 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
 
                     sycl::range<3> grid_dims(1, 1, num_src1_rows);
                     const auto     scatter_submit_start = moe_profile_state::hrc::now();
-                    stream->submit([&](sycl::handler & cgh) {
-                        const char * __restrict dst_contiguous_get              = dst_contiguous_expert;
-                        const mmid_row_mapping * __restrict dev_row_mapping_get = dev_row_mapping;
-                        cgh.parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+                    ggml_sycl_profile_op(*stream, "moe.mul_mat_id", [&] {
+                        return stream->submit([&](sycl::handler & cgh) {
+                            const char * __restrict dst_contiguous_get              = dst_contiguous_expert;
+                            const mmid_row_mapping * __restrict dev_row_mapping_get = dev_row_mapping;
+                            cgh.parallel_for(sycl::nd_range<3>(grid_dims * block_dims, block_dims),
 
-                                         [=](sycl::nd_item<3> item_ct1) {
-                                             k_copy_dst_from_contiguous(dst_original, dst_contiguous_get,
-                                                                        dev_row_mapping_get, ne0, nb1, nb2, item_ct1);
-                                         });
+                                             [=](sycl::nd_item<3> item_ct1) {
+                                                 k_copy_dst_from_contiguous(dst_original, dst_contiguous_get,
+                                                                            dev_row_mapping_get, ne0, nb1, nb2,
+                                                                            item_ct1);
+                                             });
+                        });
                     });
                     if (pp_local_trace) {
                         pp_local_accum.dst_scatter_submit_us +=
@@ -109346,7 +110555,10 @@ static void flush_pending_attn_dispatch(int device) {
     }
 
     if (compute_ok && pending.stream && pending.dst && pending.dst_ptr) {
-        ggml_sycl::mem_copy_ptr_async(pending.dst->data, pending.dst_ptr, pending.dst_bytes, *pending.stream);
+        ggml_sycl_profile_op(*pending.stream, "sycl.copy.flush_pending_attn_dispatch", [&] {
+            return ggml_sycl::mem_copy_ptr_async(pending.dst->data, pending.dst_ptr, pending.dst_bytes,
+                                                 *pending.stream);
+        });
     }
 
     pending.active = false;
@@ -109514,11 +110726,15 @@ static bool ggml_sycl_dispatch_host_flash_attn_async(ggml_backend_sycl_context &
     // GGML_SYCL_MOE_CPU_JOB_DEVICE_SIGNAL is on: then it waits a device-written
     // input marker there (llama.cpp-42zj). K/V need no copy or event --
     // already pinned host memory.
-    sycl::event q_evt = ggml_sycl::mem_copy_ptr_async(q_ptr, q_src->data, q_bytes, q_dev);
+    sycl::event q_evt = ggml_sycl_profile_op(q_dev, "sycl.copy.dispatch_host_flash_attn_async", [&] {
+        return ggml_sycl::mem_copy_ptr_async(q_ptr, q_src->data, q_bytes, q_dev);
+    });
     sycl::event mask_evt;
     bool        have_mask_evt = false;
     if (mask_src && mask_bytes > 0) {
-        mask_evt      = ggml_sycl::mem_copy_ptr_async(mask_ptr, mask_src->data, mask_bytes, q_dev);
+        mask_evt      = ggml_sycl_profile_op(q_dev, "sycl.copy.dispatch_host_flash_attn_async", [&] {
+            return ggml_sycl::mem_copy_ptr_async(mask_ptr, mask_src->data, mask_bytes, q_dev);
+        });
         have_mask_evt = true;
     }
 
@@ -109709,7 +110925,9 @@ static bool ggml_sycl_dispatch_host_flash_attn_sync(ggml_backend_sycl_context & 
 
     // D2H: Q (and mask, if present) must be visible on the host before the
     // CPU kernel reads them. K/V need no copy -- already pinned host memory.
-    sycl::event q_d2h_evt = ggml_sycl::mem_copy_ptr_async(q_ptr, q_src->data, q_bytes, q_dev);
+    sycl::event q_d2h_evt = ggml_sycl_profile_op(q_dev, "sycl.copy.dispatch_host_flash_attn_sync", [&] {
+        return ggml_sycl::mem_copy_ptr_async(q_ptr, q_src->data, q_bytes, q_dev);
+    });
     q_d2h_evt.wait();
 
     // Staging-corruption bisection probe (llama.cpp-sbky): re-copy Q into a
@@ -109727,7 +110945,9 @@ static bool ggml_sycl_dispatch_host_flash_attn_sync(ggml_backend_sycl_context & 
         ggml_sycl::mem_handle vh = ggml_sycl::unified_allocate(vreq);
         void *                vp = vh.resolve().ptr;
         if (vp) {
-            ggml_sycl::mem_copy_ptr_async(vp, q_src->data, q_bytes, q_dev).wait();
+            ggml_sycl_profile_op(q_dev, "sycl.copy.dispatch_host_flash_attn_sync", [&] {
+                return ggml_sycl::mem_copy_ptr_async(vp, q_src->data, q_bytes, q_dev);
+            }).wait();
             const int cmp = memcmp(q_ptr, vp, q_bytes);
             fprintf(stderr, "[ATTN-STAGING-VERIFY] q_bytes=%zu cmp=%d slot=%p fresh=%p src=%p\n", q_bytes, cmp, q_ptr,
                     vp, q_src->data);
@@ -109737,7 +110957,9 @@ static bool ggml_sycl_dispatch_host_flash_attn_sync(ggml_backend_sycl_context & 
     sycl::event mask_d2h_evt;
     bool        have_mask_d2h_evt = false;
     if (mask_src && mask_bytes > 0) {
-        mask_d2h_evt = ggml_sycl::mem_copy_ptr_async(mask_ptr, mask_src->data, mask_bytes, q_dev);
+        mask_d2h_evt = ggml_sycl_profile_op(q_dev, "sycl.copy.dispatch_host_flash_attn_sync", [&] {
+            return ggml_sycl::mem_copy_ptr_async(mask_ptr, mask_src->data, mask_bytes, q_dev);
+        });
         mask_d2h_evt.wait();
         have_mask_d2h_evt = true;
     }
@@ -109789,7 +111011,9 @@ static bool ggml_sycl_dispatch_host_flash_attn_sync(ggml_backend_sycl_context & 
     ggml_free(gctx);
 
     // H2D: publish the host-computed result to the real device buffer.
-    ggml_sycl::mem_copy_ptr_async(dst->data, dst_ptr, dst_bytes, q_dev).wait();
+    ggml_sycl_profile_op(q_dev, "sycl.copy.dispatch_host_flash_attn_sync", [&] {
+        return ggml_sycl::mem_copy_ptr_async(dst->data, dst_ptr, dst_bytes, q_dev);
+    }).wait();
 
     if (attn_profile) {
         t_h2d = std::chrono::steady_clock::now();
@@ -109916,8 +111140,11 @@ static bool ggml_sycl_dispatch_host_set_rows_sync(ggml_backend_sycl_context & ct
     // false premise that the copy might route through a library-internal DMA
     // queue -- it does not on this path, and the double wait serialized two
     // copies that overlap under a single wait.)
-    ggml_sycl::mem_copy_ptr_async(val_ptr, val_src->data, val_bytes, q_dev);
-    ggml_sycl::mem_copy_ptr_async(ids_ptr, ids_src->data, ids_bytes, q_dev).wait();
+    ggml_sycl_profile_op(q_dev, "sycl.copy.dispatch_host_set_rows_sync",
+                         [&] { return ggml_sycl::mem_copy_ptr_async(val_ptr, val_src->data, val_bytes, q_dev); });
+    ggml_sycl_profile_op(q_dev, "sycl.copy.dispatch_host_set_rows_sync", [&] {
+        return ggml_sycl::mem_copy_ptr_async(ids_ptr, ids_src->data, ids_bytes, q_dev);
+    }).wait();
     if (attn_profile) {
         const auto now = std::chrono::steady_clock::now();
         fprintf(stderr, "[ATTN-SETROWS-PROFILE] at_us=%lld drain_us=%lld dst=%s\n",
@@ -110421,6 +111648,9 @@ static bool ggml_sycl_compute_forward_impl(ggml_backend_sycl_context & ctx, stru
             break;
         case GGML_OP_TOP_K_MASK:
             ggml_sycl_op_top_k_mask(ctx, safe_dst);
+            break;
+        case GGML_OP_CUSTOM:
+            ggml_sycl_op_top_k_rows(ctx, safe_dst);  // asserts the predicate supports_op asks
             break;
         case GGML_OP_DUP:
             ggml_sycl_dup(ctx, dst);
@@ -111575,6 +112805,12 @@ static void ggml_sycl_recover_exact_mmid_after_drain(ggml_backend_sycl_context *
 // The boundary's report of a latched asynchronous failure, once per context (synchronize runs several times per
 // token). The handler itself never logs: it can run on a host-task worker or under backend mutexes.
 static void ggml_sycl_async_failure_report(ggml_backend_sycl_context * ctx, const char * stage) {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    if (q4r::capture.enabled()) {
+        q4r::capture.fail();
+    }
+    q4r::probe.fail();
+#endif
     if (ctx->async_failure_reported) {
         return;
     }
@@ -111623,6 +112859,12 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) {
                 sycl_ctx->gate_probe->observer.throw_asynchronous();
             }
         } catch (const std::exception & e) {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+            if (q4r::capture.enabled()) {
+                q4r::capture.fail();  // Even a wait exception with an empty diagnostic is not a receipt.
+            }
+            q4r::probe.fail();
+#endif
             drain_error = e.what();
         } catch (...) {
             drain_error = "unknown exception";
@@ -111733,9 +112975,33 @@ static void ggml_backend_sycl_synchronize(ggml_backend_t backend) {
         if (ggml_sycl::unified_alloc_strict_mode()) {
             (void) ggml_sycl::unified_alloc_validate_registry(sycl_ctx->device, "post_synchronize");
         }
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+        if (q4r::probe.active()) {
+            q4r::probe.drain(stream, sycl_ctx->graph_compute_seq, use_deferred_decode_event);
+        }
+        if (q4r::capture.active()) {
+            if (!q4r_direct_only()) {
+                q4r::capture.fail();
+            } else {
+                q4r::capture.drain(q4r_binding(*sycl_ctx, stream), sycl_ctx->graph_compute_seq, use_deferred_decode_event);
+            }
+        }
+#endif
     } catch (const std::exception & exc) {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+        if (q4r::capture.enabled()) {
+            q4r::capture.fail();
+        }
+        q4r::probe.fail();
+#endif
         ggml_backend_sycl_graph_boundary_exception_cleanup(sycl_ctx, "synchronize", exc.what());
     } catch (...) {
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+        if (q4r::capture.enabled()) {
+            q4r::capture.fail();
+        }
+        q4r::probe.fail();
+#endif
         ggml_backend_sycl_graph_boundary_exception_cleanup(sycl_ctx, "synchronize", "unknown exception");
     }
 }
@@ -112203,45 +113469,50 @@ static sycl::event ggml_sycl_moe_down_weighted_sum_sycl(sycl::queue &   queue,
         return env && std::atoi(env) != 0;
     }();
     const int64_t total = n_rows * n_tokens;
-    return queue.submit([&](sycl::handler & h) {
-        h.parallel_for<moe_down_weighted_sum_kernel>(sycl::range<1>(static_cast<size_t>(total)), [=](sycl::id<1> it) {
-            const int64_t linear = static_cast<int64_t>(it[0]);
-            const int64_t token  = linear / n_rows;
-            const int64_t row    = linear - token * n_rows;
+    return ggml_sycl_profile_op(queue, "moe.down_weighted_sum", [&] {
+        return queue.submit([&](sycl::handler & h) {
+            h.parallel_for<moe_down_weighted_sum_kernel>(
+                sycl::range<1>(static_cast<size_t>(total)), [=](sycl::id<1> it) {
+                    const int64_t linear = static_cast<int64_t>(it[0]);
+                    const int64_t token  = linear / n_rows;
+                    const int64_t row    = linear - token * n_rows;
 
-            float acc = 0.0f;
-            for (int64_t id = 0; id < n_ids; ++id) {
-                const int32_t expert_id = *(const int32_t *) ((const char *) ids + id * ids_nb0 + token * ids_nb1);
-                const bool    id_valid  = expert_id >= 0;
-                float *       down_slot =
-                    (float *) ((char *) const_cast<float *>(down) + row * static_cast<int64_t>(sizeof(float)) +
-                               id * down_nb1 + token * down_nb2);
-                const float down_value = *down_slot;
-                const float bias_value =
-                    (!source_biased && down_bias && id_valid) ?
-                        *(const float *) ((const char *) down_bias + static_cast<int64_t>(expert_id) * bias_nb1 +
-                                          row * static_cast<int64_t>(sizeof(float))) :
-                        0.0f;
-                const float route_weight =
-                    *(const float *) ((const char *) weights + id * weights_nb1 + token * weights_nb2);
-                if (exact_round) {
-                    volatile float biased = down_value + bias_value;
-                    if (write_biased && !source_biased && id_valid) {
-                        *down_slot = biased;
+                    float acc = 0.0f;
+                    for (int64_t id = 0; id < n_ids; ++id) {
+                        const int32_t expert_id =
+                            *(const int32_t *) ((const char *) ids + id * ids_nb0 + token * ids_nb1);
+                        const bool id_valid = expert_id >= 0;
+                        float *    down_slot =
+                            (float *) ((char *) const_cast<float *>(down) + row * static_cast<int64_t>(sizeof(float)) +
+                                       id * down_nb1 + token * down_nb2);
+                        const float down_value = *down_slot;
+                        const float bias_value = (!source_biased && down_bias && id_valid) ?
+                                                     *(const float *) ((const char *) down_bias +
+                                                                       static_cast<int64_t>(expert_id) * bias_nb1 +
+                                                                       row * static_cast<int64_t>(sizeof(float))) :
+                                                     0.0f;
+                        const float route_weight =
+                            *(const float *) ((const char *) weights + id * weights_nb1 + token * weights_nb2);
+                        if (exact_round) {
+                            volatile float biased = down_value + bias_value;
+                            if (write_biased && !source_biased && id_valid) {
+                                *down_slot = biased;
+                            }
+                            volatile float term = biased * route_weight;
+                            volatile float sum  = acc + term;
+                            acc                 = sum;
+                        } else {
+                            const float biased = down_value + bias_value;
+                            if (write_biased && !source_biased && id_valid) {
+                                *down_slot = biased;
+                            }
+                            acc += biased * route_weight;
+                        }
                     }
-                    volatile float term = biased * route_weight;
-                    volatile float sum  = acc + term;
-                    acc                 = sum;
-                } else {
-                    const float biased = down_value + bias_value;
-                    if (write_biased && !source_biased && id_valid) {
-                        *down_slot = biased;
-                    }
-                    acc += biased * route_weight;
-                }
-            }
 
-            *(float *) ((char *) dst + row * static_cast<int64_t>(sizeof(float)) + token * dst_token_stride) = acc;
+                    *(float *) ((char *) dst + row * static_cast<int64_t>(sizeof(float)) + token * dst_token_stride) =
+                        acc;
+                });
         });
     });
 }
@@ -112426,57 +113697,59 @@ static sycl::event ggml_sycl_router_f32_bias_argsort_sycl(sycl::queue & queue,
                                                           int           n_expert,
                                                           int           k_dim,
                                                           int           local_size) {
-    return queue.submit([&](sycl::handler & h) {
-        sycl::local_accessor<float, 1>   scores(sycl::range<1>(static_cast<size_t>(n_expert)), h);
-        sycl::local_accessor<int32_t, 1> indices(sycl::range<1>(static_cast<size_t>(n_expert)), h);
-        h.parallel_for<router_f32_bias_argsort_kernel>(
-            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(local_size)),
-                              sycl::range<1>(static_cast<size_t>(local_size))),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                const int lid   = static_cast<int>(item.get_local_id(0));
-                const int lane  = lid % WARP_SIZE;
-                const int sg_id = lid / WARP_SIZE;
-                const int n_sg  = local_size / WARP_SIZE;
+    return ggml_sycl_profile_op(queue, "sycl.router_f32_bias_argsort", [&] {
+        return queue.submit([&](sycl::handler & h) {
+            sycl::local_accessor<float, 1>   scores(sycl::range<1>(static_cast<size_t>(n_expert)), h);
+            sycl::local_accessor<int32_t, 1> indices(sycl::range<1>(static_cast<size_t>(n_expert)), h);
+            h.parallel_for<router_f32_bias_argsort_kernel>(
+                sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(local_size)),
+                                  sycl::range<1>(static_cast<size_t>(local_size))),
+                [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const int lid   = static_cast<int>(item.get_local_id(0));
+                    const int lane  = lid % WARP_SIZE;
+                    const int sg_id = lid / WARP_SIZE;
+                    const int n_sg  = local_size / WARP_SIZE;
 
-                for (int expert = sg_id; expert < n_expert; expert += n_sg) {
-                    float         sum   = 0.0f;
-                    const float * w_row = weight + static_cast<int64_t>(expert) * k_dim;
-                    for (int k = lane; k < k_dim; k += WARP_SIZE) {
-                        sum += w_row[k] * act[k];
-                    }
-                    auto sg = item.get_sub_group();
-                    sum     = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
-                    if (lane == 0) {
-                        const float v   = sum + bias[expert];
-                        scores[expert]  = v;
-                        probs[expert]   = v;
-                        indices[expert] = expert;
-                    }
-                }
-
-                item.barrier(sycl::access::fence_space::local_space);
-
-                if (lid == 0) {
-                    for (int i = 1; i < n_expert; ++i) {
-                        const int32_t idx = indices[i];
-                        const float   val = scores[idx];
-                        int           j   = i - 1;
-                        while (j >= 0) {
-                            const int32_t prev_idx = indices[j];
-                            const float   prev_val = scores[prev_idx];
-                            if (prev_val > val || (prev_val == val && prev_idx < idx)) {
-                                break;
-                            }
-                            indices[j + 1] = prev_idx;
-                            --j;
+                    for (int expert = sg_id; expert < n_expert; expert += n_sg) {
+                        float         sum   = 0.0f;
+                        const float * w_row = weight + static_cast<int64_t>(expert) * k_dim;
+                        for (int k = lane; k < k_dim; k += WARP_SIZE) {
+                            sum += w_row[k] * act[k];
                         }
-                        indices[j + 1] = idx;
+                        auto sg = item.get_sub_group();
+                        sum     = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+                        if (lane == 0) {
+                            const float v   = sum + bias[expert];
+                            scores[expert]  = v;
+                            probs[expert]   = v;
+                            indices[expert] = expert;
+                        }
                     }
-                    for (int i = 0; i < n_expert; ++i) {
-                        argsort[i] = indices[i];
+
+                    item.barrier(sycl::access::fence_space::local_space);
+
+                    if (lid == 0) {
+                        for (int i = 1; i < n_expert; ++i) {
+                            const int32_t idx = indices[i];
+                            const float   val = scores[idx];
+                            int           j   = i - 1;
+                            while (j >= 0) {
+                                const int32_t prev_idx = indices[j];
+                                const float   prev_val = scores[prev_idx];
+                                if (prev_val > val || (prev_val == val && prev_idx < idx)) {
+                                    break;
+                                }
+                                indices[j + 1] = prev_idx;
+                                --j;
+                            }
+                            indices[j + 1] = idx;
+                        }
+                        for (int i = 0; i < n_expert; ++i) {
+                            argsort[i] = indices[i];
+                        }
                     }
-                }
-            });
+                });
+        });
     });
 }
 
@@ -117416,11 +118689,11 @@ static void ggml_sycl_block_exec_dense_drop_graphs(ggml_backend_sycl_context * c
 
 static uint64_t ggml_sycl_graph_signature(const ggml_cgraph * cgraph);
 
-// A decode graph: its first matmul, dense or routed, carries a single row. A
+// A decode graph: llama marked it as a check batch, or its first matmul, dense or routed, carries a single row. A
 // split with no matmul keeps the context's previous phase (graph-phase.hpp says
 // why). The scan stops at the first matmul, so it is O(1) in practice.
-static bool ggml_sycl_graph_is_decode(const ggml_cgraph * cgraph, bool previous_is_decode) {
-    return ggml_sycl::graph_phase_is_decode(cgraph->nodes, cgraph->n_nodes, previous_is_decode);
+static bool ggml_sycl_graph_is_decode(const ggml_cgraph * cgraph, bool previous_is_decode, bool check_batch) {
+    return ggml_sycl::graph_phase_is_decode(cgraph->nodes, cgraph->n_nodes, previous_is_decode, check_batch);
 }
 
 #ifdef GGML_SYCL_GRAPH
@@ -117844,7 +119117,8 @@ class ggml_sycl_block_exec_dense_run {
         const bool previous_is_decode = ctx_.graph_phase_is_decode.load(std::memory_order_relaxed);
 
         ggml_sycl::dense_graph_facts f{};
-        f.is_decode     = ggml_sycl_graph_is_decode(cgraph_, previous_is_decode);
+        f.is_decode =
+            ggml_sycl_graph_is_decode(cgraph_, previous_is_decode, ctx_.check_batch.load(std::memory_order_relaxed));
         f.enabled       = ggml_sycl_block_exec_dense_graph_enabled();
         f.disable_graph = g_ggml_sycl_disable_graph != 0;
         // The diagnostics that wait on or read back from the queue inside the
@@ -117877,7 +119151,7 @@ class ggml_sycl_block_exec_dense_run {
                     break;
             }
             f.fa_observed_safe   = ctx_.fa_decode_kernel_obs.all_verified_safe();
-            f.fa_mask_sinks_safe = ggml_sycl_fa_mask_sinks_refresh_safe(cgraph_);
+            f.fa_mask_sinks_safe = ggml_sycl_fa_one_row(cgraph_) && ggml_sycl_fa_mask_sinks_refresh_safe(cgraph_);
         }
         graphs_off_ = ggml_sycl::dense_exec_graph_first_off(f);
         split_lap(split_.facts_us);
@@ -119817,7 +121091,8 @@ static bool ggml_sycl_execution_begin_dispatch_graph(ggml_backend_sycl_context *
         // point looks at a DIFFERENT context's terminal.
         //
         // Drain that other context's terminal via the exact primitive
-        // teardown already uses, then retry begin_graph ONCE. This runs here,
+        // teardown already uses (its recorded graphs stay: only teardown
+        // drops them), then retry begin_graph ONCE. This runs here,
         // in the CALLER, deliberately -- not inside begin_graph's own locked
         // body. begin_graph has already returned by the time we get here, so
         // its two lock_guards (g_execution_backend_binding_mutex,
@@ -119956,6 +121231,12 @@ struct ggml_sycl_execution_dispatch_scope {
     ggml_sycl_execution_dispatch_scope(const ggml_sycl_execution_dispatch_scope &)             = delete;
     ggml_sycl_execution_dispatch_scope & operator=(const ggml_sycl_execution_dispatch_scope &) = delete;
 };
+
+// GGML_SYCL_DISABLE_FUSION, read once. The graph walk and the fused Qwen4 decode block test it.
+static bool ggml_sycl_fusion_env_disabled() {
+    static const bool disabled = getenv("GGML_SYCL_DISABLE_FUSION") != nullptr;
+    return disabled;
+}
 
 // Whether the context's device runs the int4 kernels: XMX on a Battlemage G31 or G21 with an in-order Level Zero
 // queue. The XMX emulation build does not.
@@ -121352,6 +122633,160 @@ static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                
     ggml_sycl_norm_prompt_note(name);
     return chain + g.count;
 }
+
+// What keeps the nodes of both fused Qwen4 decode stages on the ordinary path: a split, an offload, a probe or a trace.
+static bool ggml_sycl_qwen4_decode_observed(ggml_backend_sycl_context & ctx) {
+    return ggml_sycl_fusion_env_disabled() || g_sycl_tp_config.enabled || g_sycl_tp_config.is_multiprocess ||
+           ggml_sycl_info().total_gpu_count != 1 ||
+           ggml_sycl_cpu_offload_active_for_compute(ggml_sycl_cpu_offload_enabled(), ggml_sycl_info().has_cpu_device,
+                                                    &ctx) ||
+           ggml_sycl_nan_check_enabled() || ggml_sycl::sycl_timeline_records_spans() ||
+           ggml_sycl_kernel_profile_enabled() || ggml_sycl_op_timing_mode() ||
+           ggml_sycl_mul_mat_route_trace_enabled() || ggml_sycl_tensor_trace_pattern() ||
+           ggml_sycl_debug_sync_any_enabled() || routing_index_capture_enabled();
+}
+
+// A recorded graph keeps the MoE block's nodes too.
+static bool ggml_sycl_qwen4_decode_moe_observed(ggml_backend_sycl_context & ctx) {
+    return ctx.graph_recording_dispatch || ggml_sycl_graph_recording_this_thread() ||
+           ggml_sycl_qwen4_decode_observed(ctx);
+}
+
+static ggml_sycl_qwen4_moe_hooks ggml_sycl_qwen4_decode_moe_hooks(ggml_backend_sycl_context & ctx,
+                                                                  ggml_sycl_q4_bindings &     bindings) {
+    if (ctx.stream()) {
+        bindings.use_queue_order(*ctx.stream());
+    }
+    ggml_sycl_qwen4_moe_hooks hooks;
+    hooks.self    = &bindings;
+    hooks.compute = [](void * self, const ggml_tensor * t) {
+        return static_cast<ggml_sycl_q4_bindings *>(self)->bind_compute(t);
+    };
+    hooks.weight_aos = [](void * self, const ggml_tensor * w) {
+        return static_cast<ggml_sycl_q4_bindings *>(self)->bind_weight(w);
+    };
+    hooks.why = [](void * self) {
+        return static_cast<ggml_sycl_q4_bindings *>(self)->fail;
+    };
+    hooks.expert_table = ggml_sycl_moe_decode_direct_table;
+    hooks.owners       = &bindings.owners;
+    return hooks;
+}
+
+// Whether the block at the router softmax node i goes to the fused kernels, asked when the keyed segments are planned.
+// A yes takes the whole block out of the recorded runs, so a block that would decline at dispatch must say no here:
+// its nodes would all run one by one, the ones a segment records today included. Fills b on yes.
+static bool ggml_sycl_qwen4_decode_moe_planned(ggml_backend_sycl_context &   ctx,
+                                               const ggml_cgraph *           cgraph,
+                                               const int                     i,
+                                               ggml_sycl::qwen4_moe::block & b) {
+    if (!ggml_sycl_qwen4_decode_moe_enabled() || cgraph->nodes[i]->op != GGML_OP_SOFT_MAX ||
+        ggml_sycl_qwen4_decode_moe_observed(ctx) || !ggml_sycl::qwen4_moe::walk(cgraph, i, b)) {
+        return false;
+    }
+    ggml_sycl_q4_bindings bindings{ ctx.device, {} };
+    return ggml_sycl_qwen4_decode_moe_resident(ctx, cgraph, b, ggml_sycl_qwen4_decode_moe_hooks(ctx, bindings));
+}
+
+// Whether the segment plan of this graph depends on where the experts are: only one with a Qwen4 MoE block does,
+// resident or not. A graph of any other model keeps its slots across a replan.
+static bool ggml_sycl_qwen4_decode_moe_in_graph(const ggml_cgraph * cgraph) {
+    if (!ggml_sycl_qwen4_decode_moe_enabled()) {
+        return false;
+    }
+    ggml_sycl::qwen4_moe::block b;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op == GGML_OP_SOFT_MAX && ggml_sycl::qwen4_moe::walk(cgraph, i, b)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool moe_segment_slot_plan_current(const ggml_backend_sycl_context::moe_segment_slot & slot) {
+    return !slot.plan_by_residency || slot.plan_epoch == ggml_sycl::moe_route_table_current_replan_epoch();
+}
+
+// The fused Qwen4 MoE decode block (qwen4-decode-moe.hpp, GGML_SYCL_QWEN4_FUSED_DECODE) at node i, ending before
+// `end`. Every dispatcher that walks graph nodes asks here: the compute_impl walk and the keyed segment record and
+// replay. Only unobserved single-device eager dispatch takes it; a recorded graph, an offload, a probe or a trace
+// leaves the nodes to the ordinary path. Returns the nodes consumed, or 0.
+static int ggml_sycl_qwen4_decode_moe_dispatch(ggml_backend_sycl_context &                     ctx,
+                                               ggml_cgraph *                                   cgraph,
+                                               const int                                       i,
+                                               const int                                       end,
+                                               const std::unordered_set<const ggml_tensor *> * fused_nodes) {
+    if (!ggml_sycl_qwen4_decode_moe_enabled() || cgraph->nodes[i]->op != GGML_OP_SOFT_MAX) {
+        return 0;
+    }
+    ggml_sycl::qwen4_moe::block b;
+    if (ggml_sycl_qwen4_decode_moe_observed(ctx) || !g_moe_precomputed_down_sum_final.empty() ||
+        !ggml_sycl::qwen4_moe::walk(cgraph, i, b) || b.last >= end) {
+        return 0;
+    }
+    for (ggml_tensor * node : b.nodes) {
+        if ((fused_nodes && fused_nodes->count(node)) ||
+            ggml_sycl_moe_precomputed_skip_contains(g_moe_precomputed_mmid_skip, node, ctx.device)) {
+            return 0;
+        }
+    }
+    // The block's pending CPU work must land before the kernels read it, as the per-node walk would publish it.
+    for (int n = i; n <= b.last; n++) {
+        const ggml_tensor * node = cgraph->nodes[n];
+        if (!ggml_sycl_is_noop(node)) {
+            flush_pending_cpu_scatter_if_consumed(node, ctx.device);
+            flush_pending_secondary_scatter_if_consumed(node, ctx.device);
+            flush_pending_attn_if_consumed(node, ctx.device);
+        }
+    }
+
+    ggml_sycl_q4_bindings bindings{ ctx.device, {} };
+    return ggml_sycl_qwen4_decode_moe_try(ctx, cgraph, i, end, ggml_sycl_qwen4_decode_moe_hooks(ctx, bindings));
+}
+
+// One end of a resident Qwen4 recurrent layer (qwen4-decode-gdn.hpp, GGML_SYCL_QWEN4_FUSED_DECODE=2) at node i,
+// ending before `end`; asked wherever the MoE block is. Unlike that block it also records into a command graph.
+// Returns the nodes consumed, or 0.
+static int ggml_sycl_qwen4_decode_gdn_dispatch(ggml_backend_sycl_context &                     ctx,
+                                               ggml_cgraph *                                   cgraph,
+                                               const int                                       i,
+                                               const int                                       end,
+                                               const std::unordered_set<const ggml_tensor *> * fused_nodes) {
+    const ggml_op op = cgraph->nodes[i]->op;
+    if (!ggml_sycl_qwen4_decode_gdn_enabled() || (op != GGML_OP_SSM_CONV && op != GGML_OP_RMS_NORM)) {
+        return 0;
+    }
+    ggml_sycl::qwen4_gdn::block b;
+    if (!ggml_sycl::qwen4_gdn::walk(cgraph, i, b)) {
+        return 0;
+    }
+    using ggml_sycl::qwen4_gdn::decline;
+    decline why = ggml_sycl_qwen4_decode_observed(ctx) ? decline::OBSERVERS :
+                  b.last >= end                        ? decline::RANGE :
+                                                         decline::NONE;
+    for (ggml_tensor * node : b.nodes) {
+        if (why == decline::NONE &&
+            ((fused_nodes && fused_nodes->count(node)) ||
+             ggml_sycl_moe_precomputed_skip_contains(g_moe_precomputed_mmid_skip, node, ctx.device))) {
+            why = decline::HELD;
+        }
+    }
+    if (why != decline::NONE) {
+        ctx.qwen4_gdn_counts.add(ggml_sycl_graph_recording_this_thread(), b.st, why);
+        return 0;
+    }
+    for (int n = i; n <= b.last; n++) {
+        const ggml_tensor * node = cgraph->nodes[n];
+        if (!ggml_sycl_is_noop(node)) {
+            flush_pending_cpu_scatter_if_consumed(node, ctx.device);
+            flush_pending_secondary_scatter_if_consumed(node, ctx.device);
+            flush_pending_attn_if_consumed(node, ctx.device);
+        }
+    }
+
+    ggml_sycl_q4_bindings bindings{ ctx.device, {} };
+    return ggml_sycl_qwen4_decode_gdn_try(ctx, cgraph, b, ggml_sycl_qwen4_decode_moe_hooks(ctx, bindings));
+}
 #endif
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
@@ -121938,7 +123373,6 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     if (g_sycl_tp_config.is_multiprocess && g_ggml_sycl_tp_debug) {
         fprintf(stderr, "[RANK %d] GRAPH_COMPUTE_IMPL: after tp_new_pass\n", g_sycl_tp_config.mpi_rank);
     }
-    static bool disable_fusion_env          = (getenv("GGML_SYCL_DISABLE_FUSION") != nullptr);
     static bool moe_down_sum_fusion_enabled = [] {
         const char * env = getenv("GGML_SYCL_MOE_DOWN_SUM_FUSION");
         return env && std::atoi(env) != 0;
@@ -121948,7 +123382,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         return env && std::atoi(env) != 0;
     }();
     // Also disable fusion when TP is enabled - fused ops don't handle TP buffers
-    bool disable_fusion = disable_fusion_env || (g_sycl_tp_config.enabled && g_sycl_tp_config.world_size > 1);
+    bool disable_fusion =
+        ggml_sycl_fusion_env_disabled() || (g_sycl_tp_config.enabled && g_sycl_tp_config.world_size > 1);
     // Diagnostic (llama.cpp-81gx): per-site fusion bitmask so an incorrect result can be
     // bisected to ONE fusion site without rebuilding between probes. Bit set = site enabled.
     // Default (GGML_SYCL_FUSION_MASK unset) leaves every site enabled -- byte-for-byte the
@@ -122339,14 +123774,15 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     const bool   group_projections =
         fusion_site_on(8) && sycl_ctx->graph_recording_dispatch && ggml_sycl_graph_recording_this_thread() &&
         ggml_sycl::graph_retention_token() != 0 && !dense_run.ranges_active() && !cpu_offload_active &&
-        ggml_sycl_graph_is_decode(cgraph, false) && !sycl_ctx->moe_graph_rerecord && !host_compute_enabled &&
-        !g_sycl_tp_config.enabled && !g_sycl_tp_config.is_multiprocess && ggml_sycl_info().total_gpu_count == 1 &&
-        WARP_SIZE == 32 && GGML_SYCL_MMV_Y == 1 && !do_nan_check && !timeline_spans_enabled &&
-        !ggml_sycl_op_timing_mode() && !ggml_sycl_debug_sync_any_enabled() && !ggml_sycl_tensor_trace_pattern() &&
-        !g_sycl_tg_trace_hash && !g_sycl_tg_dump_matmul && !ggml_sycl_kernel_profile_enabled() &&
-        !ggml_sycl_mul_mat_route_trace_enabled() && !std::getenv("GGML_SYCL_MMVQ_STAGE_TIMING") &&
-        !std::getenv("GGML_SYCL_MMVQ_STAGE_TRACE") && (!fast || std::atoi(fast) != 0) &&
-        !std::getenv("GGML_SYCL_FORCE_KERNEL") && !std::getenv("GGML_SYCL_FFN_FUSION") &&
+        ggml_sycl_graph_is_decode(cgraph, false, sycl_ctx->check_batch.load(std::memory_order_relaxed)) &&
+        !sycl_ctx->moe_graph_rerecord && !host_compute_enabled && !g_sycl_tp_config.enabled &&
+        !g_sycl_tp_config.is_multiprocess && ggml_sycl_info().total_gpu_count == 1 && WARP_SIZE == 32 &&
+        GGML_SYCL_MMV_Y == 1 && !do_nan_check && !timeline_spans_enabled && !ggml_sycl_op_timing_mode() &&
+        !ggml_sycl_debug_sync_any_enabled() && !ggml_sycl_tensor_trace_pattern() && !g_sycl_tg_trace_hash &&
+        !g_sycl_tg_dump_matmul && !ggml_sycl_kernel_profile_enabled() && !ggml_sycl_mul_mat_route_trace_enabled() &&
+        !std::getenv("GGML_SYCL_MMVQ_STAGE_TIMING") && !std::getenv("GGML_SYCL_MMVQ_STAGE_TRACE") &&
+        (!fast || std::atoi(fast) != 0) && !std::getenv("GGML_SYCL_FORCE_KERNEL") &&
+        !std::getenv("GGML_SYCL_FFN_FUSION") &&
         ggml_sycl::family_from_device(sycl_ctx->stream()->get_device()) == ggml_sycl::sycl_gpu_family::ARC_BATTLEMAGE;
 #endif
     // The int4 few-row route (GGML_SYCL_Q4_K_INT4_ROWS=1) takes eager and recorded walks alike, but none that splits,
@@ -122470,6 +123906,27 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     continue;
                 }
             }
+            if (node->op == GGML_OP_SOFT_MAX && !disable_fusion && !cpu_offload_active && !host_compute_enabled &&
+                !dense_run.ranges_active() && !do_nan_check && !timeline_spans_enabled) {
+                const int consumed =
+                    ggml_sycl_qwen4_decode_moe_dispatch(*sycl_ctx, cgraph, i, cgraph->n_nodes, &fused_nodes);
+                if (consumed) {
+                    gpu_queue_dirty = true;
+                    i += consumed - 1;
+                    continue;
+                }
+            }
+            if ((node->op == GGML_OP_SSM_CONV || node->op == GGML_OP_RMS_NORM) && !disable_fusion &&
+                !cpu_offload_active && !host_compute_enabled && !dense_run.ranges_active() && !do_nan_check &&
+                !timeline_spans_enabled) {
+                const int consumed =
+                    ggml_sycl_qwen4_decode_gdn_dispatch(*sycl_ctx, cgraph, i, cgraph->n_nodes, &fused_nodes);
+                if (consumed) {
+                    gpu_queue_dirty = true;
+                    i += consumed - 1;
+                    continue;
+                }
+            }
             if (prompt_walk_ok(GGML_OP_MUL_MAT, 9)) {
                 const int consumed = ggml_sycl_q4_prompt_try(*sycl_ctx, cgraph, i, fused_nodes);
                 if (consumed) {
@@ -122552,6 +124009,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                        buft == ggml_backend_sycl_host_buffer_type() ||
                        buft == ggml_backend_sycl_cpu_offload_compute_buffer_type(sycl_ctx->device) ||
                        buft == ggml_backend_sycl_tiered_kv_buffer_type(sycl_ctx->device) ||
+                       buft == ggml_backend_sycl_kv_room_buffer_type(sycl_ctx->device) ||
                        buft == ggml_backend_sycl_kv_host_buffer_type();
             };
             if (!is_supported_buft(node->buffer->buft)) {
@@ -126817,6 +128275,17 @@ static ggml_sycl::graph_segment_cache::key graph_prologue_memo_slot_key(ggml_bac
     return full;
 }
 
+// Smallest graph the backend records at all: a smaller one runs directly, before any keyed slot sees it.
+// GGML_SYCL_GRAPH_MIN_NODES overrides it, so the threshold can be swept against the eligible split sizes (13, 11 and
+// 16 nodes dominate) without a rebuild (llama.cpp-dkw0, defect #4).
+static int ggml_sycl_graph_min_nodes() {
+    static const int n = [] {
+        const char * env = std::getenv("GGML_SYCL_GRAPH_MIN_NODES");
+        return (env && std::atoi(env) > 0) ? std::atoi(env) : 10;
+    }();
+    return n;
+}
+
 // Smallest segment worth a graph, counted in nodes that dispatch work. GGML_SYCL_SEG_MIN_NODES overrides it for
 // the profitability re-measure (llama.cpp-7pm2).
 static int moe_graph_keyed_min_segment_nodes() {
@@ -126841,7 +128310,8 @@ struct moe_graph_keyed_item {
 // (an `ffn_moe_*` node from the first MUL_MAT_ID until a node that is not one: the fused MoE executor may compute
 // them itself and mark them skipped, and that decision must be taken per call), FLASH_ATTN_EXT unless FA graph
 // capture is allowed, and the host-dispatched attention nodes of a demoted layer.
-static std::vector<moe_graph_keyed_item> moe_graph_keyed_plan(const ggml_cgraph * cgraph) {
+static std::vector<moe_graph_keyed_item> moe_graph_keyed_plan(ggml_backend_sycl_context * sycl_ctx,
+                                                              const ggml_cgraph *         cgraph) {
     std::vector<moe_graph_keyed_item> plan;
     const bool                        fa_graph       = ggml_sycl_flash_attn_graph_allow_enabled();
     const bool                        host_attn      = ggml_sycl_attn_host_dispatch_enabled();
@@ -126857,6 +128327,18 @@ static std::vector<moe_graph_keyed_item> moe_graph_keyed_plan(const ggml_cgraph 
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         const ggml_tensor * node     = cgraph->nodes[i];
         bool                boundary = false;
+        // A Qwen4 block that the fused kernels take is one direct run, so its MUL_MAT_IDs are not boundaries and its
+        // range reaches ggml_sycl_qwen4_decode_moe_dispatch() whole. A block with host experts is planned as ever.
+        ggml_sycl::qwen4_moe::block qwen4_block;
+        if (node && ggml_sycl_qwen4_decode_moe_planned(*sycl_ctx, cgraph, i, qwen4_block)) {
+            close_run(i);
+            plan.push_back({ i, qwen4_block.last + 1, false, false });
+            i              = qwen4_block.last;
+            run_start      = i + 1;
+            run_work       = 0;
+            expert_section = true;
+            continue;
+        }
         if (node) {
             const bool moe_named = std::strncmp(node->name, "ffn_moe_", 8) == 0;
             if (node->op == GGML_OP_MUL_MAT_ID) {
@@ -126887,8 +128369,8 @@ static std::vector<moe_graph_keyed_item> moe_graph_keyed_plan(const ggml_cgraph 
 // Per-split profitability (llama.cpp-7pm2): a split is worth a slot when at least one run between its
 // boundaries is large enough to record. Boundaries and small runs cost the same direct or not, so they do not
 // count against it. Decided once per key, at its warmup.
-static bool moe_graph_keyed_plan_profitable(const ggml_cgraph * cgraph) {
-    const std::vector<moe_graph_keyed_item> plan           = moe_graph_keyed_plan(cgraph);
+static bool moe_graph_keyed_plan_profitable(ggml_backend_sycl_context * sycl_ctx, const ggml_cgraph * cgraph) {
+    const std::vector<moe_graph_keyed_item> plan           = moe_graph_keyed_plan(sycl_ctx, cgraph);
     int                                     graph_segments = 0, graph_nodes = 0, direct_segments = 0, boundaries = 0;
     for (const auto & item : plan) {
         if (item.boundary) {
@@ -127146,6 +128628,22 @@ static bool moe_graph_dispatch_direct_node(ggml_backend_sycl_context * sycl_ctx,
     return true;
 }
 
+// A fused Qwen4 stage at node i of a keyed split's run [.., end). True leaves i at the stage's last node.
+static bool moe_graph_dispatch_qwen4_block(ggml_backend_sycl_context * sycl_ctx,
+                                           ggml_cgraph *               cgraph,
+                                           int &                       i,
+                                           const int                   end) {
+    int consumed = ggml_sycl_qwen4_decode_moe_dispatch(*sycl_ctx, cgraph, i, end, nullptr);
+    if (consumed == 0) {
+        consumed = ggml_sycl_qwen4_decode_gdn_dispatch(*sycl_ctx, cgraph, i, end, nullptr);
+    }
+    if (consumed == 0) {
+        return false;
+    }
+    i += consumed - 1;
+    return true;
+}
+
 static void moe_graph_record_segment_slot(ggml_backend_sycl_context *                   sycl_ctx,
                                           ggml_cgraph *                                 cgraph,
                                           ggml_backend_sycl_context::moe_segment_slot & slot) {
@@ -127155,7 +128653,9 @@ static void moe_graph_record_segment_slot(ggml_backend_sycl_context *           
     ggml_sycl_moe_precomputed_skip_new_graph();
     moe_segmented_dispatch_scope segmented_scope;
 
-    const std::vector<moe_graph_keyed_item> plan            = moe_graph_keyed_plan(cgraph);
+    slot.plan_epoch                                         = ggml_sycl::moe_route_table_current_replan_epoch();
+    slot.plan_by_residency                                  = ggml_sycl_qwen4_decode_moe_in_graph(cgraph);
+    const std::vector<moe_graph_keyed_item> plan            = moe_graph_keyed_plan(sycl_ctx, cgraph);
     queue_ptr                               stream          = sycl_ctx->stream();
     const int                               device          = sycl_ctx->device;
     int                                     direct_segments = 0;
@@ -127166,7 +128666,9 @@ static void moe_graph_record_segment_slot(ggml_backend_sycl_context *           
 
     auto dispatch_direct = [&](int start, int end) {
         for (int i = start; i < end; i++) {
-            moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+            if (!moe_graph_dispatch_qwen4_block(sycl_ctx, cgraph, i, end)) {
+                moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+            }
         }
     };
 
@@ -127214,7 +128716,9 @@ static void moe_graph_record_segment_slot(ggml_backend_sycl_context *           
             for (int i = item.start; i < item.end; i++) {
                 recording_node_index = i;
                 recording_node       = cgraph->nodes[i];
-                moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+                if (!moe_graph_dispatch_qwen4_block(sycl_ctx, cgraph, i, item.end)) {
+                    moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+                }
             }
             end_guard.open = false;
             seg_graph.end_recording();
@@ -127293,6 +128797,7 @@ static void moe_graph_replay_segment_slot(ggml_backend_sycl_context *           
                                           const ggml_backend_sycl_context::moe_segment_slot & slot) {
     ggml_sycl_execution_dispatch_scope execution_scope(sycl_ctx);
     g_graph_diag_counters.seg_replay.fetch_add(1, std::memory_order_relaxed);
+    moe_decode_census_note_replay();
     moe_graph_segmented_call_begin(sycl_ctx, cgraph);
     ggml_sycl_moe_precomputed_skip_new_graph();
     moe_segmented_dispatch_scope segmented_scope;
@@ -127321,7 +128826,9 @@ static void moe_graph_replay_segment_slot(ggml_backend_sycl_context *           
             }
             g_graph_diag_counters.seg_direct_segments.fetch_add(1, std::memory_order_relaxed);
             for (int i = seg.start_node; i < seg.end_node; i++) {
-                moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+                if (!moe_graph_dispatch_qwen4_block(sycl_ctx, cgraph, i, seg.end_node)) {
+                    moe_graph_dispatch_direct_node(sycl_ctx, cgraph->nodes[i]);
+                }
             }
         } else {
             const int     node_index = slot.boundary_nodes[b_idx++];
@@ -127785,6 +129292,7 @@ static bool moe_decode_segmented_graph_profitable(const ggml_cgraph * cgraph) {
 static void moe_graph_replay_segments(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_execution_dispatch_scope execution_scope(sycl_ctx);
     g_graph_diag_counters.seg_replay.fetch_add(1, std::memory_order_relaxed);
+    moe_decode_census_note_replay();
     GGML_SYCL_DEBUG("[SYCL-SEG] Replaying %zu segments + %zu MoE ops\n", sycl_ctx->moe_segments.size(),
                     sycl_ctx->moe_node_indices.size());
 
@@ -128185,6 +129693,7 @@ static void moe_graph_replay_block_graphs(ggml_backend_sycl_context * sycl_ctx, 
         }
     } retained_guard{ sycl_ctx, retained_invocation, &retained_finished };
 
+    moe_decode_census_note_replay();
     ggml_sycl_moe_precomputed_skip_new_graph();
 
     struct block_dispatch_scope {
@@ -129329,12 +130838,20 @@ static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & c
             if (!ggml_sycl::zone_dequant_f16_region_bytes(src1->ne[1] * src1->ne[0], &plane)) {
                 return false;
             }
+            const size_t full  = src1_bytes;
+            const auto   mode  = ggml_sycl_f16_dot4_mode();
+            const auto   batch = ggml_sycl_f16_dot4_batch(mode, src1);
+            if (batch < src1->ne[2] && ggml_sycl_f16_dot4_admits(src0, src1, node)) {
+                // Price the actual batch before rounding. A preflight decline uses the smaller legacy plane.
+                if (!ggml_sycl::zone_dequant_f16_region_bytes(batch * src1->ne[1] * src1->ne[0], &src1_bytes)) {
+                    return false;
+                }
+            } else if (use_plane) {
+                src1_bytes = plane;
+            }
             if (trace) {
                 GGML_LOG_WARN("[SYCL-ZERO-ALLOC-TRACE] device=%d f16-src1 node=%s full=%zu plane=%zu demand=%zu\n",
-                              ctx.device, node->name, src1_bytes, plane, use_plane ? plane : src1_bytes);
-            }
-            if (use_plane) {
-                src1_bytes = plane;
+                              ctx.device, node->name, full, plane, src1_bytes);
             }
         }
         const int  d_begin = split ? 0 : ctx.device;
@@ -129382,7 +130899,17 @@ static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & c
             }
             const ggml_sycl::planned_dense_scratch_plan plan    = ggml_sycl_context_dense_scratch(ctx, d);
             const size_t                                planned = b.is_src1 ? plan.f16_src1_bytes : plan.f16_src0_bytes;
-            sycl::queue &                               queue   = *ctx.stream(d, 0);
+#        if defined(GGML_SYCL_PRIVATE_TESTING)
+            if (b.is_src1 && q4r::probe.active() && !q4r::probe.walk(d, planned, b.demand, b.buffer.capacity(d))) {
+                q4r::probe.fail();
+                return false;
+            }
+            if (b.is_src1 && q4r::capture.enabled() &&
+                !q4r::capture.walk(d, planned, b.demand, b.buffer.capacity(d))) {
+                return false;
+            }
+#        endif
+            sycl::queue & queue   = *ctx.stream(d, 0);
             const auto    held    = ggml_sycl::zone_walk_ensure_dense_buffer(
                 b.buffer.capacity(d), planned, b.demand, b.required, [&](size_t bytes) {
                     return bytes <= ggml_sycl_dequant_f16_walk_limit() &&
@@ -130492,54 +132019,7 @@ static uint64_t ggml_sycl_graph_signature(const ggml_cgraph * cgraph) {
         GGML_SYCL_DEBUG("[DEBUG-GRAPH-SIG] ERROR: cgraph->n_nodes looks corrupted: %d\n", cgraph->n_nodes);
         return 0;
     }
-    uint64_t h   = 1469598103934665603ULL;  // FNV-1a offset basis
-    auto     mix = [&h](uint64_t v) {
-        h ^= v;
-        h *= 1099511628211ULL;
-    };
-    auto hash_shape = [&mix](const ggml_tensor * t) {
-        if (!t) {
-            mix(0);
-            return;
-        }
-        // DEBUG: Validate pointer looks reasonable before dereferencing
-        uintptr_t ptr_val = reinterpret_cast<uintptr_t>(t);
-        if (ptr_val < 0x1000 || ptr_val > 0x7FFFFFFFFFFF) {
-            GGML_SYCL_DEBUG("[DEBUG-GRAPH-SIG] ERROR: tensor ptr looks invalid: %p\n", (void *) t);
-            mix(0);
-            return;
-        }
-        mix(static_cast<uint64_t>(t->type));
-        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
-            mix(static_cast<uint64_t>(t->ne[i]));
-            mix(static_cast<uint64_t>(t->nb[i]));
-        }
-    };
-    mix(static_cast<uint64_t>(cgraph->n_nodes));
-
-    mix(static_cast<uint64_t>(cgraph->n_leafs));
-    for (int i = 0; i < cgraph->n_nodes; ++i) {
-        const ggml_tensor * node = cgraph->nodes[i];
-        if (!node) {
-            mix(0);
-            continue;
-        }
-        mix(static_cast<uint64_t>(node->op));
-        mix(static_cast<uint64_t>(node->type));
-        mix(static_cast<uint64_t>(node->flags));
-        mix(static_cast<uint64_t>(node->view_offs));
-        for (int j = 0; j < GGML_MAX_DIMS; ++j) {
-            mix(static_cast<uint64_t>(node->ne[j]));
-            mix(static_cast<uint64_t>(node->nb[j]));
-        }
-        for (int j = 0; j < GGML_MAX_OP_PARAMS / (int) sizeof(node->op_params[0]); ++j) {
-            mix(static_cast<uint64_t>(node->op_params[j]));
-        }
-        for (int j = 0; j < GGML_MAX_SRC; ++j) {
-            hash_shape(node->src[j]);
-        }
-    }
-    return h;
+    return ggml_sycl::graph_structure_signature(cgraph->nodes, cgraph->n_nodes, cgraph->n_leafs);
 }
 
 // Which nodes a graph computes: n_nodes and every node's GGML_TENSOR_FLAG_COMPUTE bit, folded. Two selections of one
@@ -131013,6 +132493,16 @@ static void ggml_sycl_release_graph_leases_for_owner(ggml_sycl::lifecycle::Model
         // Teardown effects report failure through their caller's result; a
         // throwing lease release must not escape into a noexcept unload path.
     }
+}
+
+// llama marks the graphs of a check batch before it computes them and takes the mark off after
+// (src/llama-check-batch.h). Backend-private: llama finds it by name.
+static void ggml_backend_sycl_set_check_batch(ggml_backend_t backend, bool check_batch) {
+    if (!backend || !ggml_backend_is_sycl(backend)) {
+        return;
+    }
+    static_cast<ggml_backend_sycl_context *>(backend->context)
+        ->check_batch.store(check_batch, std::memory_order_relaxed);
 }
 
 // A re-plan's invalidation of ONE context's own recorded graph state.  Runs on the
@@ -136944,6 +138434,209 @@ size_t ggml_backend_sycl_test_park_tenant_staging(ggml_backend_t backend, size_t
 }
 #endif
 
+#if defined(GGML_SYCL_PRIVATE_TESTING) && defined(GGML_SYCL_GRAPH)
+// Private Q4R capture policy (llama.cpp-26jm, tests/q4r-split-policy.hpp). Inert until the private carrier arms
+// q4r::splits; the ordinary library has no graph_optimize and none of this. Only the submitting thread runs it.
+
+// The scheduler hands every whole split to graph_optimize before it computes a piece of it.
+static void ggml_backend_sycl_q4r_graph_optimize(ggml_backend_t                       backend,
+                                                 ggml_cgraph *                        cgraph,
+                                                 ggml_backend_graph_optimize_params * params) {
+    GGML_UNUSED(backend);
+    GGML_UNUSED(params);
+    if (!q4r::splits.armed() || !cgraph || cgraph->n_nodes <= 0) {
+        return;
+    }
+    std::vector<uintptr_t> nodes(cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        nodes[i] = reinterpret_cast<uintptr_t>(cgraph->nodes[i]);
+    }
+    q4r::splits.note_split(cgraph->nodes, nodes.data(), cgraph->n_nodes);
+}
+
+// Adjacent nodes a compute_impl fusion site could pair, by the sites' own adjacency (nodes[i + 1]) and direct
+// consumption: RMS_NORM+MUL(+ADD|+MUL_MAT), ADD+RMS_NORM, MUL+ADD, MUL_MAT+ADD and the router's ADD, RESHAPE and
+// ARGSORT. A superset of what fuses: a cut here in a split the plain run computed whole fails the capture.
+static std::vector<int> q4r_split_fusable_cuts(const ggml_cgraph * g) {
+    std::vector<int> cuts;
+    for (int c = 1; c < g->n_nodes; ++c) {
+        const ggml_tensor * a        = g->nodes[c - 1];
+        const ggml_tensor * b        = g->nodes[c];
+        bool                consumes = false;
+        for (int j = 0; a && b && j < GGML_MAX_SRC; ++j) {
+            consumes |= b->src[j] == a;
+        }
+        if (!consumes) {
+            continue;
+        }
+        const ggml_op x = a->op;
+        const ggml_op y = b->op;
+        if ((x == GGML_OP_RMS_NORM && y == GGML_OP_MUL) || (x == GGML_OP_MUL && y == GGML_OP_ADD) ||
+            (x == GGML_OP_ADD && y == GGML_OP_RMS_NORM) || (x == GGML_OP_MUL_MAT && y == GGML_OP_ADD) ||
+            (x == GGML_OP_MUL && y == GGML_OP_MUL_MAT) || (x == GGML_OP_MUL_MAT && y == GGML_OP_GLU) ||
+            (x == GGML_OP_ADD && (y == GGML_OP_RESHAPE || y == GGML_OP_ARGSORT)) ||
+            (x == GGML_OP_RESHAPE && y == GGML_OP_ARGSORT)) {
+            cuts.push_back(c);
+        }
+    }
+    return cuts;
+}
+
+struct q4r_split_call {
+    bool            active = false;
+    bool            first  = false;
+    q4r::split_mode mode   = q4r::split_mode::PASS;
+    ggml_cgraph     full{};  // the whole split, on its first piece
+};
+
+static q4r_split_call g_q4r_split_call;
+static bool           g_q4r_split_previous_decode = false;
+
+static void q4r_split_report(const ggml_cgraph * cgraph) {
+    const ggml_tensor * node = cgraph && cgraph->n_nodes > 0 ? cgraph->nodes[0] : nullptr;
+    GGML_LOG_ERROR("[Q4R-SPLIT-POLICY] failed: %s (piece of %d nodes from %s)\n", q4r::splits.reason().c_str(),
+                   cgraph ? cgraph->n_nodes : 0, node ? node->name : "-");
+}
+
+// Once per backend compute call: locate the piece and, on a split's first piece, name the plain action for the split.
+static void q4r_split_enter(ggml_backend_sycl_context * ctx, ggml_cgraph * cgraph) {
+    g_q4r_split_call = {};
+    if (!q4r::splits.armed() || q4r::splits.failed() || !cgraph || cgraph->n_nodes <= 0) {
+        return;
+    }
+    q4r::split_policy::piece piece;
+    if (!q4r::splits.enter(cgraph->nodes, cgraph->n_nodes, piece)) {
+        q4r_split_report(cgraph);
+        return;
+    }
+    g_q4r_split_call.active = true;
+    g_q4r_split_call.mode   = piece.mode;
+    if (!piece.first) {
+        return;
+    }
+    // The piece is the callback's view of the split's graph: the split is the same view, whole (ggml_graph_view).
+    ggml_cgraph full = *cgraph;
+    full.n_nodes     = piece.n;
+    q4r::split_plan plan;
+    plan.nodes.resize(full.n_nodes);
+    for (int i = 0; i < full.n_nodes; ++i) {
+        plan.nodes[i] = reinterpret_cast<uintptr_t>(full.nodes[i]);
+    }
+    // The plain run classified, keyed and planned the whole split, with its own previous phase.
+    plan.decode =
+        ggml_sycl_graph_is_decode(&full, g_q4r_split_previous_decode, ctx->check_batch.load(std::memory_order_relaxed));
+    g_q4r_split_previous_decode = plan.decode;
+    // A split under the graph minimum never reached a slot in the plain run, whatever its runs are worth.
+    plan.profitable =
+        plan.decode && full.n_nodes >= ggml_sycl_graph_min_nodes() && moe_graph_keyed_plan_profitable(ctx, &full);
+    if (plan.profitable) {
+        plan.key = moe_segment_slot_key(ctx, &full, ggml_sycl_graph_signature(&full), true);
+    }
+    plan.fusable_cuts      = q4r_split_fusable_cuts(&full);
+    bool ok                = false;
+    g_q4r_split_call.mode  = q4r::splits.plan(plan, ok);
+    g_q4r_split_call.first = true;
+    g_q4r_split_call.full  = full;
+    if (!ok) {
+        q4r_split_report(cgraph);
+        g_q4r_split_call = {};
+    }
+}
+
+// The per-graph work of a node-by-node split, before its invocation opens: on the first piece, on the whole split, as
+// the plain RECORD and REPLAY prestage and refresh the split's inputs before they walk it.
+static void q4r_split_prepare(ggml_backend_sycl_context * ctx, const ggml_cgraph * cgraph) {
+    if (!g_q4r_split_call.first) {
+        return;
+    }
+    ggml_cgraph * full = &g_q4r_split_call.full;
+    if (!graph_prestage_or_decline(ctx, full, ggml_sycl_graph_signature(full))) {
+        q4r::splits.fail("inputs not staged: the plain run would have run this split fused");
+        q4r_split_report(cgraph);
+    }
+    graph_refresh_input_tensors(ctx, full);
+    ggml_sycl_data_ptr_cache_new_graph();
+    ggml_sycl_cpu_quant_cache_new_graph();
+    ggml_sycl_moe_ids_cache_new_graph();
+    ggml_sycl_moe_layer_ids_cache_new_graph(g_moe_layer_ids_cache);
+    moe_shared_act_new_graph();
+}
+
+// From compute_impl: true when the policy ran the piece node by node. That is the record and replay paths' node walk
+// without a recording: every node through moe_graph_dispatch_direct_node, no adjacent fusion, inside its own tracked
+// invocation, as every path that dispatches without compute_impl opens one.
+static bool q4r_split_execute(ggml_backend_sycl_context * ctx, ggml_cgraph * cgraph) {
+    if (!g_q4r_split_call.active || q4r::splits.failed()) {
+        return false;
+    }
+    const bool per_node = g_q4r_split_call.mode == q4r::split_mode::PER_NODE;
+    if (!q4r::splits.executed(per_node)) {
+        q4r_split_report(cgraph);
+        return false;
+    }
+    if (!per_node) {
+        return false;
+    }
+    q4r_split_prepare(ctx, cgraph);
+    ggml_sycl_execution_dispatch_scope execution_scope(ctx);
+    ctx->mmvq_q8_activation_cache.invalidate();
+    if (g_q4r_split_call.first) {
+        moe_graph_segmented_call_begin(ctx, &g_q4r_split_call.full);
+        ggml_sycl_moe_precomputed_skip_new_graph();
+    }
+    moe_segmented_dispatch_scope segmented_scope;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        moe_graph_dispatch_direct_node(ctx, cgraph->nodes[i]);
+    }
+    moe_graph_segmented_call_end();
+    return true;
+}
+
+// Model-free device probe hooks (tests/test-q4r-split-policy-device.cpp), which declares them too.
+bool ggml_backend_sycl_q4r_probe_set_keyed(ggml_backend_t backend);
+bool ggml_backend_sycl_q4r_probe_set_direct(ggml_backend_t backend);
+bool ggml_backend_sycl_q4r_probe_slot_counts(ggml_backend_t backend, uint64_t counts[4]);
+
+// Puts a context in segmented MoE mode, where the plain run's decode splits ran from keyed slots.
+bool ggml_backend_sycl_q4r_probe_set_keyed(ggml_backend_t backend) {
+    auto * ctx = ggml_sycl::test_get_backend_ctx(backend);
+    if (!ctx || ctx->exec_graph_replay_futile) {
+        return false;
+    }
+    ctx->moe_graph_rerecord = true;
+    return true;
+}
+
+// The capture's direct path for one context, while graphs stay on for the process.
+bool ggml_backend_sycl_q4r_probe_set_direct(ggml_backend_t backend) {
+    auto * ctx = ggml_sycl::test_get_backend_ctx(backend);
+    if (!ctx) {
+        return false;
+    }
+    ctx->graphs_disabled = true;
+    return true;
+}
+
+bool ggml_backend_sycl_q4r_probe_slot_counts(ggml_backend_t backend, uint64_t counts[4]) {
+    auto * ctx = ggml_sycl::test_get_backend_ctx(backend);
+    if (!ctx) {
+        return false;
+    }
+    const auto & st = ctx->moe_segment_slots.stats();
+    counts[0]       = st.warmups;
+    counts[1]       = st.records;
+    counts[2]       = st.replays;
+    counts[3]       = st.directs + st.failures + st.unprofitable + st.evictions;
+    return true;
+}
+
+#    define GGML_SYCL_Q4R_GRAPH_OPTIMIZE ggml_backend_sycl_q4r_graph_optimize
+#else
+#    define GGML_SYCL_Q4R_GRAPH_OPTIMIZE NULL
+#    define q4r_split_enter(ctx, cgraph)   ((void) 0)
+#    define q4r_split_execute(ctx, cgraph) false
+#endif
+
 // Nothing this context computes goes into a command graph.
 static bool ggml_sycl_context_graphs_off(const ggml_backend_sycl_context & ctx) {
     return g_ggml_sycl_disable_graph || g_sycl_graph_multithreaded.load(std::memory_order_relaxed) ||
@@ -137035,6 +138728,7 @@ static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t back
                     sycl_ctx ? sycl_ctx->device : -1);
     // One token per call: the decline memo counts a signature once per token however many recorders ask.
     ++sycl_ctx->graph_compute_seq;
+    q4r_split_enter(sycl_ctx, cgraph);  // empty outside a private testing build
     {
         // [HOSTMEM] at graph_compute call 1, 2, 4, 8, ... (GGML_SYCL_HOSTMEM=1 only): ggml_backend_sched
         // calls this once per SYCL split, so the power-of-two ladder localizes first-compute host
@@ -137073,7 +138767,8 @@ static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t back
     // returns stale PP phase during TG, causing graph replay with wrong shapes.
     // Computed BEFORE arena reset so per-PP profiling can include reset cost.
     const bool cached_is_decode =
-        ggml_sycl_graph_is_decode(cgraph, sycl_ctx->graph_phase_is_decode.load(std::memory_order_relaxed));
+        ggml_sycl_graph_is_decode(cgraph, sycl_ctx->graph_phase_is_decode.load(std::memory_order_relaxed),
+                                  sycl_ctx->check_batch.load(std::memory_order_relaxed));
     sycl_ctx->graph_phase_is_decode.store(cached_is_decode, std::memory_order_relaxed);
     if (cached_is_decode && sycl_ctx->moe_stream) {
         sycl_ctx->moe_stream->end_prompt();  // the prompt's ring and stage table go at its first decode graph
@@ -137276,6 +138971,9 @@ static ggml_status ggml_backend_sycl_graph_compute_unchecked(ggml_backend_t back
             }
             ~moe_descriptor_decode_scope() { g_moe_descriptor_capture_decode_phase = previous; }
         } descriptor_scope(cached_is_decode);
+        if (q4r_split_execute(sycl_ctx, cgraph)) {  // false outside a private testing build
+            return;
+        }
         ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
     };
     bool allow_moe_layer_skip_in_direct_dispatch = false;
@@ -138134,7 +139832,8 @@ normal_dispatch:
         // comment c-wbw9) and D512_TILE (gemma4's D=512 global-attention
         // layers, verified individually in llama.cpp-86a7 -- same
         // graph-safe launch idiom as ESIMD_PARTITIONED, oneDNN structurally
-        // excluded from decode entirely). Any other observed kernel (oneDNN
+        // excluded from decode entirely) and QSA_ROWS (the row-list kernel,
+        // llama.cpp-i7kf). Any other observed kernel (oneDNN
         // SDPA outside decode's reach, VEC safe-decode, XMX, ...) keeps the
         // exclusion, same as before this task, unless explicitly forced
         // with GGML_SYCL_FLASH_ATTN_GRAPH_ALLOW=1.
@@ -138146,7 +139845,9 @@ normal_dispatch:
         // check (mask/sinks now dims-checked too, see task comment c-wbw9)
         // plus the standard input-refresh mechanism, so re-scanning every
         // node on the steady-state replay hot path would be pure overhead.
-        const bool coverage_ok = sycl_ctx->exec_graph != nullptr || ggml_sycl_fa_mask_sinks_refresh_safe(cgraph);
+        // The row count is asked on every call: a check batch can meet a one-token exec_graph.
+        const bool coverage_ok                         = ggml_sycl_fa_one_row(cgraph) &&
+                                 (sycl_ctx->exec_graph != nullptr || ggml_sycl_fa_mask_sinks_refresh_safe(cgraph));
         const bool engage =
             allow_mode == ggml_sycl_fa_graph_allow_mode::FORCE_ON ||
             (allow_mode == ggml_sycl_fa_graph_allow_mode::AUTO && observed_all_verified_safe && coverage_ok);
@@ -138157,13 +139858,14 @@ normal_dispatch:
                 GGML_LOG_INFO(
                     "[SYCL-GRAPH] Decode graph contains FLASH_ATTN_EXT; keeping attention nodes out of SYCL command "
                     "graphs (mode=%s observed_all_verified_safe=%d coverage_ok=%d esimd_partitioned=%llu "
-                    "d512_tile=%llu other=%llu%s). Verified replay-safe only for the ESIMD-partitioned and "
-                    "D512-tile decode kernels; set GGML_SYCL_FLASH_ATTN_GRAPH_ALLOW=1 to force other shapes for "
-                    "controlled diagnostics, or =0 to force this off.\n",
+                    "d512_tile=%llu qsa_rows=%llu other=%llu%s). Verified replay-safe only for the ESIMD-partitioned, "
+                    "D512-tile and row-list decode kernels; set GGML_SYCL_FLASH_ATTN_GRAPH_ALLOW=1 to force other "
+                    "shapes for controlled diagnostics, or =0 to force this off.\n",
                     allow_mode == ggml_sycl_fa_graph_allow_mode::FORCE_OFF ? "force-off" : "auto",
                     (int) observed_all_verified_safe, (int) coverage_ok,
                     (unsigned long long) sycl_ctx->fa_decode_kernel_obs.esimd_partitioned_count,
                     (unsigned long long) sycl_ctx->fa_decode_kernel_obs.d512_tile_count,
+                    (unsigned long long) sycl_ctx->fa_decode_kernel_obs.qsa_rows_count,
                     (unsigned long long) sycl_ctx->fa_decode_kernel_obs.other_kernel_count,
                     sycl_ctx->fa_decode_kernel_obs.other_kernel_count > 0 ?
                         " -- the 'other' family is what is blocking engagement here" :
@@ -138180,10 +139882,11 @@ normal_dispatch:
             if (!logged_auto.exchange(true, std::memory_order_acq_rel)) {
                 GGML_LOG_INFO(
                     "[SYCL-GRAPH] Decode graph contains FLASH_ATTN_EXT; engaging SYCL command graph replay "
-                    "(GGML_SYCL_FLASH_ATTN_GRAPH_ALLOW=auto observed esimd_partitioned=%llu d512_tile=%llu, no "
-                    "other kernel seen)\n",
+                    "(GGML_SYCL_FLASH_ATTN_GRAPH_ALLOW=auto observed esimd_partitioned=%llu d512_tile=%llu "
+                    "qsa_rows=%llu, no other kernel seen)\n",
                     (unsigned long long) sycl_ctx->fa_decode_kernel_obs.esimd_partitioned_count,
-                    (unsigned long long) sycl_ctx->fa_decode_kernel_obs.d512_tile_count);
+                    (unsigned long long) sycl_ctx->fa_decode_kernel_obs.d512_tile_count,
+                    (unsigned long long) sycl_ctx->fa_decode_kernel_obs.qsa_rows_count);
             }
         }
     }
@@ -138712,20 +140415,9 @@ normal_dispatch:
 
         // Layout finalization decides coalesced usage before graph recording.
         // Minimum nodes to benefit from graph batching - skip tiny graphs
-        //
-        // llama.cpp-dkw0 (defect #4 bisect lever): env-overridable so the team
-        // can sweep the threshold {12, 14, 17, 99, ...} against the eligible
-        // split-size distribution (13/11/16-node splits dominate) without a
-        // recompile per value, to localize which split size's RECORD-MODE
-        // execution (as opposed to eager compute_impl dispatch) produces
-        // garbage. Default unchanged at 10.
-        static const int MIN_GRAPH_NODES = [] {
-            const char * env = std::getenv("GGML_SYCL_GRAPH_MIN_NODES");
-            return (env && std::atoi(env) > 0) ? std::atoi(env) : 10;
-        }();
-        if (cgraph->n_nodes < MIN_GRAPH_NODES) {
+        if (cgraph->n_nodes < ggml_sycl_graph_min_nodes()) {
             GGML_SYCL_DEBUG("[SYCL-GRAPH] skipping - graph too small (%d < %d nodes)\n", cgraph->n_nodes,
-                            MIN_GRAPH_NODES);
+                            ggml_sycl_graph_min_nodes());
             compute_impl_unlocked();
             record_completion(false);
             return GGML_STATUS_SUCCESS;
@@ -139082,7 +140774,7 @@ normal_dispatch:
                         compute_impl_unlocked();
                     } else if (slot_action == gsc::action::WARMUP) {
                         // A split with no run worth a graph stays direct for good, decided once per key.
-                        if (!moe_graph_keyed_plan_profitable(cgraph)) {
+                        if (!moe_graph_keyed_plan_profitable(sycl_ctx, cgraph)) {
                             sycl_ctx->moe_segment_slots.mark_unprofitable(slot_key);
                         }
                         compute_impl_unlocked();
@@ -139101,6 +140793,11 @@ normal_dispatch:
                         const auto * slot = sycl_ctx->moe_segment_slots.payload(slot_key);
                         if (!slot) {
                             // The gateway swapped an input's staging buffer and retired every slot after begin().
+                            compute_impl_unlocked();
+                        } else if (!moe_segment_slot_plan_current(*slot)) {
+                            // Experts may have moved, and the plan chose the fused blocks by where they were.
+                            GGML_SYCL_DEBUG("[SYCL-SEG-SLOT] replan under a slot; re-recording\n");
+                            sycl_ctx->moe_segment_slots.forget(slot_key);
                             compute_impl_unlocked();
                         } else if (!moe_segment_slot_staging_matches(sycl_ctx, cgraph, *slot)) {
                             // An input stages to another buffer than the one the graphs read: drop this slot (the
@@ -139911,6 +141608,7 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
     // The root that binds the dispatch owner for every ctx-less MoE route chain below.
     ggml_sycl_dispatch_owner_scope dispatch_owner(
         backend ? static_cast<const ggml_backend_sycl_context *>(backend->context) : nullptr);
+    moe_decode_census_note_graph(cgraph);
     // llama.cpp-480a: segment the pinned-staging trace by graph so occupancy can
     // be read as "returns to baseline" vs "climbs". Bracketing both sides is what
     // makes that readable -- an entry sample alone cannot distinguish a graph that
@@ -140136,7 +141834,7 @@ static ggml_backend_i ggml_backend_sycl_interface = {
     /* .event_record            = */ ggml_backend_sycl_event_record,
 
     /* .event_wait              = */ ggml_backend_sycl_event_wait,
-    /* .graph_optimize          = */ NULL,
+    /* .graph_optimize          = */ GGML_SYCL_Q4R_GRAPH_OPTIMIZE,
 };
 
 static ggml_guid_t ggml_backend_sycl_guid() {
@@ -140439,6 +142137,178 @@ ggml_backend_buffer_type_t ggml_backend_sycl_kv_buffer_type_from_dev(ggml_backen
     ggml_backend_sycl_device_context * ctx = (ggml_backend_sycl_device_context *) dev->context;
     return ggml_backend_sycl_kv_buffer_type(ctx->device);
 }
+
+ggml_backend_buffer_type_t ggml_backend_sycl_kv_room_buffer_type_from_dev(ggml_backend_dev_t dev, uint32_t * n_cells) {
+    if (n_cells) {
+        *n_cells = 0;
+    }
+    sycl_module_mutation_guard module_guard;
+    if (!module_guard || !dev || ggml_backend_dev_backend_reg(dev) != ggml_backend_sycl_reg()) {
+        return nullptr;
+    }
+    const int  device = static_cast<ggml_backend_sycl_device_context *>(dev->context)->device;
+    const auto table  = ggml_sycl_kv_decode_room_hold(device).held();
+    if (!table) {
+        return nullptr;
+    }
+    if (n_cells) {
+        *n_cells = table->n_cells();
+    }
+    return ggml_backend_sycl_kv_room_buffer_type(device);
+}
+
+static bool ggml_sycl_is_kv_room_buffer(ggml_backend_buffer_t buffer) {
+    return buffer->buft->iface.alloc_buffer == ggml_backend_sycl_kv_room_buffer_type_alloc_buffer;
+}
+
+// The queue the graphs of `device` run on.  Null when a command on it would not keep its place among them: no queue, a
+// queue that is not in order, or one a command graph is being recorded from, which would take the command instead of
+// running it.  Ask and submit under g_sycl_graph_compute_mutex, so no recording made under it starts in between.
+static sycl::queue * ggml_sycl_kv_room_queue(int device) {
+    sycl::queue * queue = ggml_sycl_execution_queue_for_device(device);
+    if (!queue || !queue->is_in_order() ||
+        queue->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) {
+        return nullptr;
+    }
+    return queue;
+}
+
+// Command graphs this thread has submitted.  llama.cpp reads it before and after a decode step, to count the step's
+// replays.
+uint64_t ggml_backend_sycl_graph_exec_submits(void) {
+    return ggml_sycl::graph_exec_submits();
+}
+
+// The decode KV room's copy.  The room buffers' own stream is not the graphs' queue, and neither set_tensor nor
+// get_tensor waits for graphs, so the copy is queued on the graphs' queue, after the graphs and copies before it and
+// before those after it.  No host wait: ggml_backend_sycl_kv_room_wait() is the wait, and it comes before either buffer
+// is freed or the host reads a copy back.
+bool ggml_backend_sycl_kv_room_copy(const ggml_tensor * src, ggml_tensor * dst, size_t offset, size_t size) {
+    sycl_module_mutation_guard module_guard;
+    if (!module_guard || !src || !dst || !src->data || !dst->data || !src->buffer || !dst->buffer ||
+        !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) || offset > ggml_nbytes(src) ||
+        size > ggml_nbytes(src) - offset || offset > ggml_nbytes(dst) || size > ggml_nbytes(dst) - offset) {
+        return false;
+    }
+    // one side in the room, the other on the host
+    const bool src_room = ggml_sycl_is_kv_room_buffer(src->buffer);
+    if (src_room == ggml_sycl_is_kv_room_buffer(dst->buffer) ||
+        !ggml_backend_buffer_is_host(src_room ? dst->buffer : src->buffer)) {
+        return false;
+    }
+    const auto * ctx =
+        static_cast<const ggml_backend_sycl_buffer_context *>(src_room ? src->buffer->context : dst->buffer->context);
+
+    try {
+        std::lock_guard<std::mutex> lock(g_sycl_graph_compute_mutex);
+        sycl::queue *               queue = ggml_sycl_kv_room_queue(ctx->device);
+        if (!queue || ggml_sycl_async_failure_since(ctx->room_cursor)) {
+            return false;
+        }
+        if (size > 0) {
+            (void) ggml_sycl_profile_op(*queue, "sycl.copy.kv_room_copy", [&] {
+                return ggml_sycl::mem_copy_ptr_async(static_cast<char *>(dst->data) + offset,
+                                                     static_cast<const char *>(src->data) + offset, size, *queue);
+            });
+        }
+        return true;
+    } catch (const ggml_sycl_fallback_error &) {
+        throw;
+    } catch (const std::exception & e) {
+        GGML_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return false;
+    }
+}
+
+// Waits for the copies and graphs queued on the graphs' queue of a room buffer's device.  False: some may not have run.
+bool ggml_backend_sycl_kv_room_wait(ggml_backend_buffer_t buffer) {
+    sycl_module_mutation_guard module_guard;
+    if (!module_guard || !buffer || !ggml_sycl_is_kv_room_buffer(buffer)) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_sycl_buffer_context *>(buffer->context);
+    try {
+        sycl::event tail;
+        {
+            std::lock_guard<std::mutex> lock(g_sycl_graph_compute_mutex);
+            sycl::queue *               queue = ggml_sycl_kv_room_queue(ctx->device);
+            if (!queue) {
+                return false;
+            }
+            tail = queue->ext_oneapi_submit_barrier();
+        }
+        // no wait under a lock; errors reach the queue's handler, which records them
+        tail.wait_and_throw();
+    } catch (const ggml_sycl_fallback_error &) {
+        throw;
+    } catch (const std::exception & e) {
+        ggml_sycl_async_failure_record_stage(ctx->device, "decode KV room wait", e.what());
+        return false;
+    }
+    return !ggml_sycl_async_failure_since(ctx->room_cursor);
+}
+
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+// The decode KV room on a real device, for a test that has no model to plan one from.  The room is held under a context
+// id no execution has, its one slot made by the production slot allocation.
+static constexpr ggml_sycl::kv_context_id KV_ROOM_TEST_CONTEXT = UINT64_MAX;
+
+bool ggml_backend_sycl_test_kv_room_open(ggml_backend_t backend, size_t slot_bytes) {
+    if (!ggml_backend_is_sycl(backend) || slot_bytes == 0) {
+        return false;
+    }
+    const int                 device = static_cast<ggml_backend_sycl_context *>(backend->context)->device;
+    ggml_sycl::kv_decode_room room;
+    room.n_cells = ggml_sycl::KV_DECODE_ROOM_CELL_STEP;
+    room.slots   = {
+        { /*slot=*/0, /*k_bytes=*/slot_bytes, /*v_bytes=*/0, /*idx_bytes=*/0 }
+    };
+    room.bytes   = slot_bytes;
+    room.refusal = ggml_sycl::kv_decode_room_refusal::NONE;
+    auto table = ggml_sycl::kv_decode_room_table::reserve(room, [device](const ggml_sycl::kv_decode_room_slot & slot) {
+        return ggml_sycl_kv_decode_room_slot_alloc(device, slot);
+    });
+    return table && ggml_sycl_kv_decode_room_hold(device).install(KV_ROOM_TEST_CONTEXT, std::move(table));
+}
+
+void ggml_backend_sycl_test_kv_room_close(ggml_backend_t backend) {
+    if (ggml_backend_is_sycl(backend)) {
+        ggml_sycl_kv_decode_room_drop(static_cast<ggml_backend_sycl_context *>(backend->context)->device,
+                                      KV_ROOM_TEST_CONTEXT);
+    }
+}
+
+// A graph step writing a room tensor, as a copy queued behind it sees it: on the graphs' queue, a host task that sleeps
+// `delay_ms` (and then throws, with `fail`), and after it the write of `size` bytes at `data`.  `data` outlives the
+// next wait on the queue.
+bool ggml_backend_sycl_test_kv_room_delayed_write(ggml_tensor * dst,
+                                                  const void *  data,
+                                                  size_t        size,
+                                                  int           delay_ms,
+                                                  bool          fail) {
+    if (!dst || !dst->buffer || !ggml_sycl_is_kv_room_buffer(dst->buffer) || !data || size > ggml_nbytes(dst)) {
+        return false;
+    }
+    const auto * ctx = static_cast<const ggml_backend_sycl_buffer_context *>(dst->buffer->context);
+
+    std::lock_guard<std::mutex> lock(g_sycl_graph_compute_mutex);
+    sycl::queue *               queue = ggml_sycl_kv_room_queue(ctx->device);
+    if (!queue) {
+        return false;
+    }
+    const sycl::event step = queue->submit([&](sycl::handler & cgh) {
+        cgh.host_task([delay_ms, fail]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            if (fail) {
+                throw std::runtime_error("test: a command of the decode step failed");
+            }
+        });
+    });
+    ggml_sycl::unified_cache_note_host_task(*queue, step);
+    (void) ggml_sycl::mem_copy_ptr_async(dst->data, data, size, *queue);
+    return true;
+}
+#endif
 
 // Whether layer `il`'s KV currently lives on-device per the active placement
 // plan (llama.cpp-uize c-qjb5 registry hook). No active plan preserves
@@ -141581,6 +143451,9 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
             return ggml_sycl_lightning_indexer_supported(op);
         case GGML_OP_TOP_K_MASK:
             return ggml_sycl_top_k_mask_supported(op);
+        case GGML_OP_CUSTOM:
+            // "ggml_internal_top_k_rows" is the only custom op with a kernel
+            return ggml_sycl_top_k_rows_supported(op);
         case GGML_OP_SSM_CONV:
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
         case GGML_OP_SSM_SCAN:
@@ -141620,6 +143493,11 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
         case GGML_OP_ARANGE:
             return op->type == GGML_TYPE_F32;
         case GGML_OP_FLASH_ATTN_EXT:
+            // The row-list form (src[5]) has no host dispatch, and a card reads no host K/V: a KV-host buft that
+            // GGML_SYCL_ATTN_HOST_DISPATCH let through above and --no-kv-offload's CPU buffer both run on the CPU.
+            if (placement_declines && op->src[5] != nullptr && ggml_sycl::qsa_rows::kv_in_host_memory(op)) {
+                return false;
+            }
             return ggml_sycl_flash_attn_ext_supported(op);
         case GGML_OP_ALL_REDUCE_SUM:
             // All-reduce sum is supported for F32 and F16
@@ -143247,6 +145125,18 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_sycl_kv_buffer_type_from_dev") == 0) {
         return (void *) ggml_backend_sycl_kv_buffer_type_from_dev;
     }
+    if (strcmp(name, "ggml_backend_sycl_kv_room_buffer_type_from_dev") == 0) {
+        return (void *) ggml_backend_sycl_kv_room_buffer_type_from_dev;
+    }
+    if (strcmp(name, "ggml_backend_sycl_kv_room_copy") == 0) {
+        return (void *) ggml_backend_sycl_kv_room_copy;
+    }
+    if (strcmp(name, "ggml_backend_sycl_kv_room_wait") == 0) {
+        return (void *) ggml_backend_sycl_kv_room_wait;
+    }
+    if (strcmp(name, "ggml_backend_sycl_graph_exec_submits") == 0) {
+        return (void *) ggml_backend_sycl_graph_exec_submits;
+    }
     if (strcmp(name, "ggml_backend_sycl_announce_draft_model") == 0) {
         return (void *) ggml_backend_sycl_announce_draft_model;
     }
@@ -143336,6 +145226,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_measure_backend_init") == 0) {
         return (void *) ggml_backend_sycl_measure_backend_init;
+    }
+    if (strcmp(name, "ggml_backend_sycl_set_check_batch") == 0) {
+        return (void *) ggml_backend_sycl_set_check_batch;
     }
     if (strcmp(name, "ggml_backend_sycl_graph_invalidate") == 0) {
         return (void *) ggml_backend_sycl_graph_invalidate;
@@ -143614,6 +145507,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_compute_alloc_scope") == 0) {
         return (void *) ggml_backend_sycl_compute_alloc_scope;
+    }
+    if (strcmp(name, "ggml_backend_sycl_planned_nextn_alloc_scope") == 0) {
+        return (void *) ggml_backend_sycl_planned_nextn_alloc_scope;
     }
     if (strcmp(name, "ggml_backend_sycl_planned_hold_epoch_refresh") == 0) {
         return (void *) ggml_backend_sycl_planned_hold_epoch_refresh;

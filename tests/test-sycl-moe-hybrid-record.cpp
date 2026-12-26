@@ -3,6 +3,7 @@
 // change log it reads (ggml-sycl/moe-storage-change-log.hpp) are SYCL-free, so these run without a device and link
 // nothing.
 #include "ggml-sycl/cow-chunked-vector.hpp"
+#include "ggml-sycl/moe-decode-census.hpp"
 #include "ggml-sycl/moe-hybrid-record.hpp"
 #include "ggml-sycl/moe-storage-change-log.hpp"
 #include "../ggml/src/ggml-sycl/tests/moe-iq4-migration.hpp"
@@ -681,12 +682,104 @@ static int test_migration_control() {
     return 0;
 }
 
+static ggml_sycl::moe_decode_census_entry census_entry(int path, bool decode) {
+    ggml_sycl::moe_decode_census_entry e;
+    e.path   = path;
+    e.decode = decode;
+    return e;
+}
+
+// A short run: a prompt, then decode entries by every route, an early return, an exception and a node that never
+// classified. The run ends below any periodic print, and its residual block must still account for every entry.
+static int test_decode_census() {
+    using namespace ggml_sycl;
+    moe_decode_census c;
+    CHECK(!c.final_due() && !c.periodic_due(200), "an empty census prints nothing");
+
+    c.record(census_entry(MOE_DECODE_CENSUS_RETAINED, /*decode=*/false));
+    c.record(census_entry(MOE_DECODE_CENSUS_PRECOMPUTED_SKIP, false));
+    moe_decode_census_entry direct = census_entry(MOE_DECODE_CENSUS_DIRECT_RESIDENT, true);
+    direct.ids_probed = direct.ids_device_hit = true;
+    direct.wall_ns                            = 5000;
+    c.record(direct);
+    moe_decode_census_entry chained = census_entry(MOE_DECODE_CENSUS_HYBRID_CHAINED, true);
+    chained.async_d2h               = 1;
+    chained.host_job                = true;
+    chained.graph_disabled          = true;
+    chained.wall_ns                 = 9000;
+    chained.recorded_wait_ns        = 4000;
+    chained.gate_sleep_ns           = 2000;
+    c.record(chained);
+    moe_decode_census_entry fallback = census_entry(MOE_DECODE_CENSUS_RETAINED, true);
+    fallback.ids_probed              = true;  // looked for device ids, found none
+    fallback.sync_d2h                = 1;
+    c.record(fallback);
+    c.record(census_entry(MOE_DECODE_CENSUS_EXCEPTION, true));
+    c.record(census_entry(MOE_DECODE_CENSUS_UNCLASSIFIED, true));
+    c.record(census_entry(-5, true));  // a path out of range is a gap in the markers, not a lost entry
+
+    CHECK(c.entries[0] == 6 && c.entries[1] == 2, "decode and prompt entries are kept apart");
+    CHECK(c.unclassified() == 2 && !c.consistent(), "an entry no marker claims makes the census inconsistent");
+    CHECK(c.rows[0][MOE_DECODE_CENSUS_UNCLASSIFIED].entries == 2, "an unclaimed entry shows as unclassified");
+    CHECK(c.rows[1][MOE_DECODE_CENSUS_RETAINED].entries == 1 && c.rows[0][MOE_DECODE_CENSUS_RETAINED].entries == 1,
+          "the same path in prompt and decode is two rows");
+    CHECK(c.rows[0][MOE_DECODE_CENSUS_DIRECT_RESIDENT].ids_device_hit == 1, "the direct route's device-id hit");
+    CHECK(c.rows[0][MOE_DECODE_CENSUS_RETAINED].ids_device_hit == 0 &&
+              c.rows[0][MOE_DECODE_CENSUS_RETAINED].ids_probed == 1,
+          "a probe that missed is counted as a miss");
+    CHECK(c.rows[0][MOE_DECODE_CENSUS_HYBRID_CHAINED].host_jobs == 1 &&
+              c.rows[0][MOE_DECODE_CENSUS_HYBRID_CHAINED].async_d2h == 1 &&
+              c.rows[0][MOE_DECODE_CENSUS_HYBRID_CHAINED].graph_disabled == 1,
+          "the chained route's host job, async copy and graph disable");
+    CHECK(c.rows[0][MOE_DECODE_CENSUS_RETAINED].sync_d2h == 1, "the sync copy is counted on the path that made it");
+
+    // Every decode graph's nodes reconcile against the entries, replayed or not.
+    c.joins           = 4;
+    c.exposed_joins   = 1;
+    c.replays         = 3;
+    c.graph_moe_nodes = 10;
+    CHECK(c.moe_nodes_without_entry() == 4, "10 graph nodes, 6 decode entries: 4 skipped per-op dispatch");
+
+    // The run is below a periodic print, and the closing block still prints.
+    CHECK(!c.periodic_due(200), "eight entries do not reach the periodic block");
+    CHECK(c.final_due(), "the closing block is due");
+    char buf[512];
+    CHECK(c.format_total(buf, sizeof buf, true) > 0 && std::strstr(buf, "decode=6 prompt=2 unclassified=2") &&
+              std::strstr(buf, "consistent=0") && std::strstr(buf, "nodes_without_entry=4 entries_without_node=0"),
+          "the totals line carries both phases and the reconciliation");
+    CHECK(c.format_row(buf, sizeof buf, 0, MOE_DECODE_CENSUS_HYBRID_CHAINED, true) > 0 &&
+              std::strstr(buf, "submit_us=5 wait_us=4 job_block_us=2"),
+          "host time inside the submission is the wall time less the recorded waits");
+    CHECK(c.format_row(buf, sizeof buf, 0, MOE_DECODE_CENSUS_BF16, true) == 0, "an empty row prints nothing");
+    c.mark_printed();
+    CHECK(!c.final_due(), "nothing new, nothing more to print");
+    c.graph_moe_nodes += 3;
+    CHECK(c.final_due() && c.moe_nodes_without_entry() == 7, "a graph that ran without entries is still reported");
+    c.mark_printed();
+    for (int i = 0; i < 200; ++i) {
+        c.record(census_entry(MOE_DECODE_CENSUS_DIRECT_RESIDENT, true));
+    }
+    CHECK(c.periodic_due(200) && c.final_due(), "200 further entries make a periodic block due");
+
+    // Claimed entries over as many graph nodes are consistent, also with nodes a replay ran; one counted twice is not.
+    moe_decode_census d;
+    d.graph_moe_nodes = 3;
+    d.record(census_entry(MOE_DECODE_CENSUS_DIRECT_RESIDENT, true));
+    d.record(census_entry(MOE_DECODE_CENSUS_HYBRID_CHAINED, true));
+    CHECK(d.consistent() && d.moe_nodes_without_entry() == 1, "a node a replay ran is no fault");
+    d.record(census_entry(MOE_DECODE_CENSUS_HYBRID_CHAINED, true));
+    CHECK(d.consistent() && d.moe_nodes_without_entry() == 0, "every node counted once");
+    d.record(census_entry(MOE_DECODE_CENSUS_HYBRID_CHAINED, true));
+    CHECK(!d.consistent() && d.entries_without_node() == 1, "a decode node counted twice is a fault");
+    return 0;
+}
+
 int main() {
     if (test_migration_control() != 0 || test_miss_classify() != 0 || test_trace_tokens() != 0 ||
         test_trace_line() != 0 || test_change_log() != 0 ||
         test_patch_plan() != 0 || test_install() != 0 || test_shape() != 0 || test_plan_frame() != 0 ||
         test_withdraw() != 0 || test_withdraw_slot() != 0 || test_lease_chunks_shared() != 0 ||
-        test_trace_patches() != 0) {
+        test_trace_patches() != 0 || test_decode_census() != 0) {
         return 1;
     }
     std::printf("OK: moe hybrid decode record bookkeeping\n");

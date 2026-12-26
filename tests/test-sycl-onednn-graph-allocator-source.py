@@ -2279,11 +2279,13 @@ LOAD_PASS_DECL = "ggml_sycl_load_published_pass published(g_sycl_plan_load_effec
 STAGE_CALL = "compute_and_store_plan_for_inventory(ctx, vram_budget, budget_pct)"
 DISCARDED_SNAPSHOT = (
     "const ggml_sycl::planner_published_terms published_before = "
-    "ggml_sycl::planner_published_terms::snapshot(ctx->device);"
+    "ggml_sycl::planner_published_terms::snapshot(ctx->device, g_placement_kv_info.load_owner);"
 )
-TERMS_SNAPSHOT_SIG = "load_published_terms load_published_terms::snapshot(int device) {"
+TERMS_SNAPSHOT_SIG = "load_published_terms load_published_terms::snapshot(int device, lifecycle::SlotToken owner) {"
 TERMS_DIFFERING_SIG = "uint32_t load_published_terms::differing(const load_published_terms & other) const {"
-PLANNER_SNAPSHOT_SIG = "planner_published_terms planner_published_terms::snapshot(int device) {"
+PLANNER_SNAPSHOT_SIG = (
+    "planner_published_terms planner_published_terms::snapshot(int device, lifecycle::SlotToken owner) {"
+)
 GRAPH_GROUP = "LOAD_PUBLISHED_GROUP_GRAPH"
 TERMS_GRAPH_GUARD = f"if (groups & {GRAPH_GROUP})"
 
@@ -2326,7 +2328,7 @@ def _load_record_restores_the_graph_shape(cache: str) -> bool:
     mask_at = record.index(RECORD_PRIOR_RESTORE) + len(RECORD_PRIOR_RESTORE)
     if GRAPH_GROUP in record[mask_at : record.find(");", mask_at)]:
         return False
-    if "terms.planner = planner_published_terms::snapshot(device);" not in _body_of(cache, TERMS_SNAPSHOT_SIG):
+    if "terms.planner = planner_published_terms::snapshot(device, owner);" not in _body_of(cache, TERMS_SNAPSHOT_SIG):
         return False
     planner = _body_of(cache, PLANNER_SNAPSHOT_SIG)
     if "terms.graph = unified_cache_get_planned_onednn_graph_scratch_shape(device);" not in planner:

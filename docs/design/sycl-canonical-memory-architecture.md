@@ -694,11 +694,13 @@ Keep these cases separate:
   the process-global `g_graph_compute_active` eviction guard
   (`unified-cache.cpp:719`, setter at `unified-cache.cpp:13899`). It is not
   per-device or per-context state (bead `llama.cpp-2mt5`).
-- Independently, the process-global `g_sycl_graph_compute_mutex` has exactly one
-  acquisition site, the current graph-compute entry point
-  (`ggml-sycl.cpp:99095`, `std::unique_lock<std::mutex>
-  global_graph_lock(g_sycl_graph_compute_mutex)`), but it does not
-  universally serialize submission. `ggml-sycl.cpp:99285-99286`
+- Independently, the process-global `g_sycl_graph_compute_mutex` is taken by the
+  current graph-compute entry point (`ggml-sycl.cpp:99095`,
+  `std::unique_lock<std::mutex> global_graph_lock(g_sycl_graph_compute_mutex)`)
+  and by the decode KV room's copy and wait (`ggml_backend_sycl_kv_room_copy`,
+  `ggml_backend_sycl_kv_room_wait`), which hold it to check the execution queue
+  and submit, and wait outside it. It does not universally serialize
+  submission. In graph compute, `ggml-sycl.cpp:99285-99286`
   (`if (global_graph_lock.owns_lock()) global_graph_lock.unlock();`) is the
   ONLY unlock site in the whole function, and it lives inside the
   `compute_impl_unlocked` lambda — direct/fallback paths that call that lambda
@@ -754,7 +756,7 @@ Consequences, in order of how they present:
   once, and there is no path by which it later succeeds.
 - Whether the hold is permanent depends on which bypass fired. Paths whose
   predicate is a stable property of the graph shape (non-FA attention decode
-  capture disabled, `n_nodes < MIN_GRAPH_NODES`, no `ext_oneapi_limited_graph`
+  capture disabled, `n_nodes < ggml_sycl_graph_min_nodes()`, no `ext_oneapi_limited_graph`
   aspect, MoE segmented-replay disabled) re-fire on every decode and hold until
   context teardown. Paths that alternate with a normal decode (prompt-phase
   bypasses) self-heal on the next decode that reaches the normal exit.
@@ -1617,7 +1619,7 @@ Every reset/clear/free operation must take an explicit owner tuple and match it:
 |---|---|---|
 | Model load scratch | `LoadTxnId` | Clear/rollback only the attempt; committed model state is immutable |
 | Planned load terms (compute, state) | `(slot, SlotGeneration)`, minted when the load transaction begins, so the load in flight and the model it commits to share one key; only the open `LoadTxnId` (its load-effect lease) may write | The device reads the largest contribution of the owners on it; a re-measure replaces that owner's own value; rollback and slot release remove only that owner's contribution; no whole-table clear |
-| Planned dense scratch inputs (Q8_1 src1 bytes per token, f16 dequant weight and src1 maxima, their `n_ubatch`, the rejected-figure flags; `llama.cpp-45qo`) | `(slot, SlotGeneration)`, the same owner table and key as the planned load terms; the load-time plan writes under the open `LoadTxnId`'s load-effect lease, the runtime re-plan under the published model's live-update lease | The device plans each dense scratch buffer from the largest of each input over the owners on it whose figure for that buffer was accepted, so a rejected owner contributes nothing, leaves the other owners' plans valid and re-plannable, refuses only its own re-plan while it is live, and has its context refused by name (`llama.cpp-kpjw`); the owner plans at the largest `n_ubatch` its live backend contexts last published (each context's own publish replaces its own record, a destroyed context's record leaves, and with none live the load's `n_ubatch` stands); a re-plan replaces only that owner's inputs; rollback and slot release remove only that owner's inputs; no device-global merge and no replace-when-no-context-is-live (`zone_dense_scratch_merge_input` is removed) |
+| Planned dense scratch inputs, and the other scratch each context draws (Q8_1 src1 bytes per token, f16 dequant weight and src1 maxima, their `n_ubatch`, the rejected-figure flags; `llama.cpp-45qo`; the host scatter and Qwen4 recurrent-layer bytes and the number of contexts the load counted; `llama.cpp-8873`) | `(slot, SlotGeneration)`, the same owner table and key as the planned load terms; the load-time plan writes under the open `LoadTxnId`'s load-effect lease, the runtime re-plan under the published model's live-update lease | The device plans each owner's own figures once for each context that owner's load counted, and holds the sum over the owners; a dense half of the RUNTIME requirement is never less than the plan of the largest of each input over the owners whose figure for that buffer was accepted, so a rejected owner contributes nothing, leaves the other owners' plans valid and re-plannable, refuses only its own re-plan while it is live, and has its context refused by name (`llama.cpp-kpjw`); the owner plans at the largest `n_ubatch` its live backend contexts last published (each context's own publish replaces its own record, a destroyed context's record leaves, and with none live the load's `n_ubatch` stands); a re-plan replaces only that owner's inputs; rollback and slot release remove only that owner's inputs; no device-global merge and no replace-when-no-context-is-live (`zone_dense_scratch_merge_input` is removed) |
 | Weight/cache owner | `ModelId` plus `(slot, SlotGeneration)` during slot migration | Remove only that owner; shared/deduplicated entries survive while any owner/lease remains |
 | KV and context arenas | `ContextId` (and `SessionId` for sequence rows) | Never reset every context on the device |
 | Recorded graph | `(ContextId, GraphEpoch)` | Clear only the matching epoch; stale clear/callback is ignored/rejected |
@@ -1831,8 +1833,9 @@ All five are known non-conformances, not exemptions.
     - a read of the graph in-flight counter;
     - a synchronize call;
     - an event or condition wait.
-    L2 and L3 are taken only in `ggml_backend_sycl_graph_compute_unchecked`, and
-    none of those walks reaches it. The waits reached under L1 wait for one of
+    L3 is taken only in `ggml_backend_sycl_graph_compute_unchecked`, and L2 there
+    and in the decode KV room's copy and wait, which nothing inside the backend
+    calls; none of those walks reaches any of them. The waits reached under L1 wait for one of
     three things: submitted device work, the retained-handle drain worker
     (which takes only the store mutex), or CPU expert-pool job gates. No
     `host_task` body (25 sites) and no CPU-job or host-attention source
@@ -1847,7 +1850,8 @@ All five are known non-conformances, not exemptions.
   and plan mutexes but still under L1. The final `mem_handle` destructors then
   take the free path's L5 locks under L1. Moving the release past L1 would put
   it after the plan claims that the transaction makes under the same hold
-  (`ggml_sycl_mmq_src1_claim_plan`, `ggml_sycl_moe_host_scatter_claim_plan`).
+  (`ggml_sycl_mmq_src1_claim_plan`, `ggml_sycl_moe_host_scatter_claim_plan`,
+  `ggml_sycl_qwen4_gdn_claim_plan`).
   Those claims allocate, and they now run after the old pools are freed. The
   order is therefore kept.
 - A slot's quarantine release (`recover_quarantined`, and a registry lease's

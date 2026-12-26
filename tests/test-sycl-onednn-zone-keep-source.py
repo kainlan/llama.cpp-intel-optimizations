@@ -198,7 +198,7 @@ KEPT_WARN = "GGML_LOG_WARN("
 KEPT_WARN_TEXT = '"[VRAM-ARENA] device %d keeps its ONEDNN zone of %.1f MB: '
 KEPT_WARN_ARGS = ("dev_id, arena_zones.onednn / (1024.0 * 1024.0), live_plan.graph_floor_bytes / (1024.0 * 1024.0), "
                   "onednn_zone / (1024.0 * 1024.0), kept.graph_floor_bytes / (1024.0 * 1024.0));")
-TERMS_SIG = "load_published_terms load_published_terms::snapshot(int device) {"
+TERMS_SIG = "load_published_terms load_published_terms::snapshot(int device, lifecycle::SlotToken owner) {"
 PUBLISHED_WRITES = ("unified_cache_set_planned_", "g_planned_")
 ZONE_GROUP = "LOAD_PUBLISHED_GROUP_ZONE_PLAN"
 TERMS_READ = "terms.onednn_zone_plan = onednn_zone_plan_load_of_device(device);"

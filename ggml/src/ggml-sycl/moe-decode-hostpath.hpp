@@ -1,6 +1,6 @@
 #pragma once
 
-// Host-side decisions of the batch-1 (decode) MUL_MAT_ID path (llama.cpp-yx28).
+// Host-side decisions of the decode MUL_MAT_ID path (llama.cpp-yx28): one token, or a check batch of 2 to 4.
 //
 // A decode op whose experts are all resident on the executing device can run
 // from a device-resident full-coverage expert pointer table and the device ids
@@ -17,6 +17,7 @@
 
 #include "ggml.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -128,11 +129,18 @@ struct moe_decode_direct_request {
     bool    graph_recording        = false;
     bool    layout_override        = false;  // diagnostic GGML_SYCL layout override active
     bool    dedicated_decode_route = false;  // MXFP4 / Q1_0 / NVFP4 own their decode executors
+    bool    check_batch            = false;  // the caller marked this graph as a check batch
 };
 
+// Both decode routes take one token, or the 2 to 4 tokens of a marked check batch: every routed slot then reads its
+// own token's activation row. An unmarked multi-row op is a prompt, whatever its size.
+constexpr int64_t moe_check_batch_max_rows = 4;
+
 inline bool moe_decode_direct_request_admissible(const moe_decode_direct_request & r) {
-    return r.src1_tokens == 1 && r.ids_tokens == 1 && r.ids_selected > 0 && !r.graph_recording && !r.layout_override &&
-           !r.dedicated_decode_route;
+    const bool rows_admitted =
+        r.src1_tokens == r.ids_tokens &&
+        (r.ids_tokens == 1 || (r.check_batch && r.ids_tokens >= 2 && r.ids_tokens <= moe_check_batch_max_rows));
+    return rows_admitted && r.ids_selected > 0 && !r.graph_recording && !r.layout_override && !r.dedicated_decode_route;
 }
 
 // ---------------------------------------------------------------------------
@@ -244,6 +252,49 @@ inline bool moe_shared_act_reusable(const moe_shared_act_record & r, const moe_s
            r.sibling_dst == q.op_dst && r.graph_epoch == q.graph_epoch && q.same_source &&
            r.scatter_serial == q.scatter_serial && r.view_offset == q.view_offset && r.bytes == q.bytes &&
            r.device == q.device;
+}
+
+// What the shared routed-expert id staging (one layer's ids, read by the host
+// experts of gate, up and down) currently holds.
+struct moe_shared_ids_record {
+    const void * ids_tensor     = nullptr;  // graph node the ids were copied from
+    uint64_t     graph_epoch    = 0;
+    uint64_t     serial         = 0;        // never repeats: one value per rewrite of the staging
+    uint64_t     scatter_serial = 0;        // CPU scatter flushes enqueued before the copy
+    size_t       view_offset    = 0;
+    size_t       bytes          = 0;
+    int          count          = 0;  // ids per token times tokens
+    int          device         = -1;
+    bool         valid          = false;
+};
+
+struct moe_shared_ids_query {
+    const void * ids_tensor               = nullptr;
+    bool         same_source              = false;  // the ids storage handle has the recorded identity
+    uint64_t     graph_epoch              = 0;
+    uint64_t     staging_serial           = 0;      // the staging's own rewrite counter now
+    uint64_t     scatter_serial           = 0;
+    size_t       view_offset              = 0;
+    size_t       bytes                    = 0;
+    int          count                    = 0;
+    int          device                   = -1;
+    // This op waits on an input copy it enqueued after the last scatter
+    // flush, so the job's pool writes follow every earlier scatter H2D even
+    // though no scatter serial matches.
+    bool         own_input_after_scatters = false;
+};
+
+// An op may skip its own routed-id copy when the staging already holds its
+// ids. Same rule as the activation row, with one more way to be ordered: the
+// recorded copy's completion orders every earlier scatter H2D ahead of this
+// job's pool writes only while no scatter was enqueued after it, unless this
+// op has an input copy of its own enqueued after those scatters (down's
+// activation gather) whose completion the job also waits for.
+inline bool moe_shared_ids_reusable(const moe_shared_ids_record & r, const moe_shared_ids_query & q) {
+    return r.valid && r.ids_tensor != nullptr && r.ids_tensor == q.ids_tensor && q.same_source &&
+           r.graph_epoch == q.graph_epoch && r.serial == q.staging_serial && r.view_offset == q.view_offset &&
+           r.bytes == q.bytes && r.count == q.count && r.device == q.device &&
+           (r.scatter_serial == q.scatter_serial || q.own_input_after_scatters);
 }
 
 // May this op's CPU job be issued while the pending job (gate, typically) is
@@ -510,6 +561,14 @@ inline bool moe_host_slots_from_ids(const int32_t *              ids,
         }
     }
     return in_range;
+}
+
+// A check batch routes several tokens, so one host expert can hold several slots. Grouped by expert, the rows that
+// share an expert are adjacent in the CPU job's task list and reach it as one group (one job, weights read once where
+// the CPU path groups them). Slot order holds within an expert.
+inline void moe_host_slots_group_by_expert(std::vector<moe_host_slot> & host_slots) {
+    std::stable_sort(host_slots.begin(), host_slots.end(),
+                     [](const moe_host_slot & a, const moe_host_slot & b) { return a.expert < b.expert; });
 }
 
 }  // namespace ggml_sycl
