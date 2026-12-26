@@ -199,6 +199,11 @@ differs. 3.73 tokens at 105 t/s is a round of 35.5 ms.
 | Draft call | 5.5 ms | 12.3 ms | 5 ms, beside its 4.5 ms floor with the Q8_0 head; a 4-bit head lowers the floor | 5 |
 | Feature pass, sampling, commit | in the above | about 4 ms | 0.5 ms | 4 |
 
+**Measured 2026-12-26, after this budget was written** (llama.cpp-54rz, c-rwny): the 590 GB/s came from reading one 15 MB weight again and again, probably
+from the card's cache. Over distinct weights the kernel has reached at most 484 GB/s, so its products take about 37 ms at the best settings found, not 25.
+Joining the products that read one activation into one launch is estimated to bring about 33 ms. Q8_0 through oneDNN reads distinct weights at 549 to
+587 GB/s on this card, so the memory allows more than this kernel gets yet. Closing that difference belongs to package 1.
+
 The budget has no slack at 16 rows. Two things give some: rounds with fewer rows where the draft is weak (the reference checks 4 rows in 27.9 ms),
 and better drafts per row (package 6). Each package reports its line of this table, and one that misses it says what holds it. The run is not done while R14
 is open: if every package lands and the round is still too long, the largest line left gets the next package.
