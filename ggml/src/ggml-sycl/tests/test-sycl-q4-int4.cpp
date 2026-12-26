@@ -1,5 +1,6 @@
 // Host-only checks of the Q4_K int4 few-row route (llama.cpp-54rz): the switch, the one-scale record made from the
-// pieces of an upload, the split rule, the scratch layout, the activation scales, and the kernel's thread program over
+// pieces of an upload, the split rule, the scratch layout, the activation scales and their two divisions, and the
+// kernel's thread program over
 // host operations. The program is compared bit for bit with a reference that sums in the order the program states, and
 // row r of an M-row product with the one-row product of that row, for every M and every split. No device.
 #include "q4-int4-plan.hpp"
@@ -227,6 +228,65 @@ static void check_rounding() {
     }
     CHECK(bad == 0, "%zu of %zu values differ from quantize_row_q8_K", bad, values);
     std::printf("activation scales vs quantize_row_q8_K: %zu values\n", values);
+}
+
+static float bits_float(uint32_t u) {
+    float x;
+    std::memcpy(&x, &u, sizeof(x));
+    return x;
+}
+
+static uint32_t float_bits(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, sizeof(u));
+    return u;
+}
+
+// The two divisions of the rounding against the host's correctly rounded ones (this test is built with
+// -fp-model=precise), for divisors of one exponent, from starts within 4 units in the last place of 1 / b: more than the
+// 2.5 of a card's own division. `plain` counts the quotients the same starts give without the refinement.
+struct division_count {
+    size_t tried = 0, bad127 = 0, bad1 = 0, plain = 0;
+
+    void add(float b) {
+        const float want127 = 127.f / b, want1 = 1.f / b;
+        for (int off = -4; off <= 4; ++off) {
+            const float y = bits_float(float_bits(want1) + off);
+            bad127 += float_bits(ggml_sycl_q4_int4_div127(b, y)) != float_bits(want127);
+            bad1 += float_bits(ggml_sycl_q4_int4_recip(b, y)) != float_bits(want1);
+            plain += float_bits(127.f * y) != float_bits(want127);
+            ++tried;
+        }
+    }
+};
+
+static void check_division() {
+    division_count all;
+    for (uint32_t m = 0; m < (1u << 23); ++m) {  // every significand
+        all.add(bits_float(0x3f800000u | m));
+    }
+    for (const int e : { -118, -60, -1, 1, 60, 117 }) {  // and across the range a block takes scales in
+        const uint32_t exponent = (uint32_t) (127 + e) << 23;
+        for (uint32_t m = 0; m < (1u << 23); m += 4099) {
+            all.add(bits_float(exponent | m));
+        }
+        all.add(bits_float(exponent | 0x7fffffu));
+    }
+    CHECK(all.bad127 == 0 && all.bad1 == 0, "%zu of %zu quotients 127/b and %zu of 1/b are not correctly rounded",
+          all.bad127, all.tried, all.bad1);
+    CHECK(all.plain > 0, "control: the unrefined quotient was never wrong, so these starts prove nothing");
+    // The range: both scales at its ends are the host's, and outside it (a zero block too) there are none.
+    for (const float amax : { 0x1p-118f, 1.f, 0x1p118f }) {
+        const float iscale = ggml_sycl_q4_int4_iscale(amax);
+        CHECK(iscale == 127.f / amax && ggml_sycl_q4_int4_scale(iscale) == 1.f / iscale, "scales at amax %a", amax);
+        CHECK(std::isnormal(iscale) && std::isnormal(ggml_sycl_q4_int4_scale(iscale)), "a subnormal at amax %a", amax);
+    }
+    for (const float amax : { 0.f, 0x1p-149f, 0x1p-119f, 0x1p119f, std::numeric_limits<float>::infinity() }) {
+        const float iscale = ggml_sycl_q4_int4_iscale(amax);
+        CHECK(iscale == 0.f && ggml_sycl_q4_int4_scale(iscale) == 0.f, "amax %a has scales", amax);
+    }
+    std::printf("divisions: %zu correctly rounded from starts within 4 ulp; unrefined wrong in %zu\n", all.tried,
+                all.plain);
 }
 
 static void check_split() {
@@ -721,6 +781,7 @@ int main() {
     check_block_uniform();
     check_scan();
     check_rounding();
+    check_division();
     check_split();
     check_scratch_layout();
     check_part_begin();

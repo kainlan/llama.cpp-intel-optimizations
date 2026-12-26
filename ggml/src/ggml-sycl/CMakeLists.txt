@@ -281,6 +281,8 @@ if (BUILD_TESTING)
     target_include_directories(test-sycl-q4-int4 PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
     target_link_libraries(test-sycl-q4-int4 PRIVATE ggml-base)
+    # It checks the kernels' divisions against the host's own, which icpx's default fast float model does not round.
+    target_compile_options(test-sycl-q4-int4 PRIVATE -fp-model=precise)
     set_target_properties(test-sycl-q4-int4 PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_test(NAME test-sycl-q4-int4 COMMAND test-sycl-q4-int4)
@@ -1280,10 +1282,11 @@ endif()
 # The Glimmer Q4_K prompt projections (q4-prompt.cpp) must match the deterministic oneDNN result bit for bit, so the
 # translation unit is compiled with -fp-model=precise (so is norm-prompt.cpp, the fused norm kernel); icpx defaults to fast, which contracts and reassociates.
 # No other file in this target changes its flags.
-set_source_files_properties(q4-prompt.cpp norm-prompt.cpp q4-int8-prompt.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
-# The few-row int4 product (q4-int4-rows.cpp) rounds its activations with a correctly rounded division, so the int8
-# values are those of the host reference; its kernels are otherwise built like the prompt kernels.
-set_source_files_properties(q4-int4-rows.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise;-foffload-fp32-prec-div")
+# The few-row int4 product (q4-int4-rows.cpp) is built the same way. Its two divisions are exact in the code
+# (q4-int4-plan.hpp): a precision option here would not reach them, since the device code of the library is built at its
+# link.
+set_source_files_properties(q4-prompt.cpp norm-prompt.cpp q4-int8-prompt.cpp q4-int4-rows.cpp
+                            PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 
 if (WIN32)
     # To generate a Visual Studio solution, using Intel C++ Compiler for ggml-sycl is mandatory

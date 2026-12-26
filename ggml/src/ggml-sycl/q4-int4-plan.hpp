@@ -16,9 +16,18 @@
 // coarse: on Glimmer 30B it gave a KL divergence of 0.0245 from exact f16 and 1.2 % more perplexity, one per 256
 // columns 0.0024 and no more perplexity (llama.cpp-mshx, llama.cpp-tic4).
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+
+// The fused multiply-add of the two divisions below: rounded once, so never a contracted a * b + c.
+#ifdef __SYCL_DEVICE_ONLY__
+#    include <sycl/sycl.hpp>
+#    define GGML_SYCL_Q4_INT4_FMA(a, b, c) sycl::fma((a), (b), (c))
+#else
+#    define GGML_SYCL_Q4_INT4_FMA(a, b, c) std::fma((a), (b), (c))
+#endif
 
 // Products of fewer rows keep the ordinary route: one-row graphs have their own fused kernels and replay, and on the
 // card one row took 46.7 ms a pass here against 32.6 ms there, two rows were equal and three and more were faster here
@@ -31,15 +40,45 @@ constexpr size_t ggml_sycl_q4_int4_block_bytes = 144;  // block_q4_K: d, dmin, 1
 // order, so the float order of an output depends on K alone: not on the rows of the pass and not on the split.
 constexpr int    ggml_sycl_q4_int4_chunks_max  = 4;
 
+// The two divisions of the rounding, correctly rounded on any device. A card's own division is only good to 2.5 units
+// in the last place: its code is built at the library's link, which passes no correct-rounding option, and adding one
+// there would change the divisions and square roots of the other prompt kernels. So the quotient is refined with fma,
+// which is exact everywhere: one Newton step on the reciprocal, then Markstein's correction. y is any start within 4
+// units in the last place of 1 / b (1.f / b on the device). test-sycl-q4-int4 checks every significand of b.
+inline __attribute__((always_inline)) float ggml_sycl_q4_int4_div127(float b, float y) {
+    y             = GGML_SYCL_Q4_INT4_FMA(GGML_SYCL_Q4_INT4_FMA(-b, y, 1.f), y, y);
+    const float q = 127.f * y;
+    return GGML_SYCL_Q4_INT4_FMA(GGML_SYCL_Q4_INT4_FMA(-b, q, 127.f), y, q);
+}
+
+// The same for 1 / b. The one significand the correction cannot settle is all ones: there 1 / b lies just above the
+// middle of two floats, and the upper one is the answer.
+inline __attribute__((always_inline)) float ggml_sycl_q4_int4_recip(float b, float y) {
+    const uint32_t u = __builtin_bit_cast(uint32_t, b);
+    if ((u & 0x7fffffu) == 0x7fffffu) {
+        return __builtin_bit_cast(float, ((253u - (u >> 23)) << 23) | 1u);
+    }
+    y = GGML_SYCL_Q4_INT4_FMA(GGML_SYCL_Q4_INT4_FMA(-b, y, 1.f), y, y);
+    return GGML_SYCL_Q4_INT4_FMA(GGML_SYCL_Q4_INT4_FMA(-b, y, 1.f), y, y);
+}
+
+// A block of 256 activations takes scales when its largest magnitude is in [2^-118, 2^118]: then amax, both scales and
+// both starts are normal numbers, so a device that flushes subnormals to zero gives the host's bits (a subnormal value
+// of such a block rounds to 0 either way). Outside (a zero block, or magnitudes no model makes) both scales are 0, which
+// is what upstream gives a zero block.
+constexpr float ggml_sycl_q4_int4_amax_min = 0x1p-118f;
+constexpr float ggml_sycl_q4_int4_amax_max = 0x1p118f;
+
 // The scales of one block of 256 activations whose largest magnitude is amax: q = rint(x * iscale) and x is about
 // scale * q. scale * q is, bit for bit, d * qs of quantize_row_q8_K, which scales by the signed extreme to -127: that
-// only flips the sign of both. A zero block has iscale and scale 0. Kernel and host use this one text.
+// only flips the sign of both. Kernel and host use this one text.
 inline __attribute__((always_inline)) float ggml_sycl_q4_int4_iscale(float amax) {
-    return amax > 0.f ? 127.f / amax : 0.f;
+    const bool scaled = amax >= ggml_sycl_q4_int4_amax_min && amax <= ggml_sycl_q4_int4_amax_max;
+    return scaled ? ggml_sycl_q4_int4_div127(amax, 1.f / amax) : 0.f;
 }
 
 inline __attribute__((always_inline)) float ggml_sycl_q4_int4_scale(float iscale) {
-    return iscale > 0.f ? 1.f / iscale : 0.f;
+    return iscale > 0.f ? ggml_sycl_q4_int4_recip(iscale, 1.f / iscale) : 0.f;
 }
 
 // Whether the route runs when GGML_SYCL_Q4_K_INT4_ROWS is not set. It stays off until the quality of int8 activations

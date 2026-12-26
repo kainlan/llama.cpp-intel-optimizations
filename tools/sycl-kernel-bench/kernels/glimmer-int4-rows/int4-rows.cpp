@@ -655,30 +655,98 @@ void sweep(sycl::queue &         q,
     std::fflush(stdout);
 }
 
-// Values of the first 64 outputs of a product with one scale per 256 columns that differ from the CPU reference.
-size_t differing_from_reference(sycl::queue &              q,
-                                const weight_copies &      w,
-                                const rounded_activation & a,
-                                const float *              out,
-                                int                        K,
-                                int                        N,
-                                int                        M) {
+// How values differ from the CPU reference: how many in bits (0 and -0 are one value), the largest distance in units in
+// the last place, and the rms of the difference over the rms of the reference.
+struct difference {
+    size_t   values = 0, differing = 0;
+    uint32_t max_ulp = 0;
+    double   diff2 = 0.0, ref2 = 0.0;
+
+    void add(float got, float want) {
+        ++values;
+        if (std::memcmp(&got, &want, 4) != 0 && !(got == 0.f && want == 0.f)) {
+            ++differing;
+            max_ulp = std::max(max_ulp, int4::ulp_distance(got, want));
+        }
+        diff2 += ((double) got - want) * ((double) got - want);
+        ref2 += (double) want * want;
+    }
+
+    void print() const {
+        if (!differing) {
+            std::printf("%zu values = reference", values);
+        } else {
+            std::printf("%zu of %zu differ, %u ulp, rms %.1e", differing, values, max_ulp, std::sqrt(diff2 / ref2));
+        }
+    }
+};
+
+// The CPU reference of the first 64 outputs of a product, [M][64].
+std::vector<float> reference_outputs(const weight_copies & w, const int4::block_activations & a, int K, int N, int M) {
     std::vector<int> outputs(std::min(N, 64));
     for (size_t i = 0; i < outputs.size(); ++i) {
         outputs[i] = (int) i;
     }
-    std::vector<float> want((size_t) M * outputs.size()), got((size_t) M * N);
-    int4::ref_product_blocks(w.host.data(), int4::quantize_blocks(a.host.data(), M, K), ggml_sycl_q4_int4_chunks(K),
-                             outputs, want.data());
+    std::vector<float> want((size_t) M * outputs.size());
+    int4::ref_product_blocks(w.host.data(), a, ggml_sycl_q4_int4_chunks(K), outputs, want.data());
+    return want;
+}
+
+// The first outputs of the product in `out` against that reference.
+difference product_difference(sycl::queue & q, const std::vector<float> & want, const float * out, int N, int M) {
+    const size_t       columns = want.size() / M;
+    std::vector<float> got((size_t) M * N);
     q.memcpy(got.data(), out, got.size() * sizeof(float)).wait();
-    size_t differing = 0;
+    difference d;
     for (int r = 0; r < M; ++r) {
-        for (size_t o = 0; o < outputs.size(); ++o) {
-            differing += std::memcmp(&got[(size_t) r * N + outputs[o]], &want[(size_t) r * outputs.size() + o], 4) != 0;
+        for (size_t o = 0; o < columns; ++o) {
+            d.add(got[(size_t) r * N + o], want[(size_t) r * columns + o]);
         }
     }
-    return differing;
+    return d;
 }
+
+#ifdef PROBE_BACKEND_KERNELS
+// The library's rounded activations in `scratch` against the host's, on their own: the int8 values, the sum of each
+// row's values in each 256 columns, and their scales. Only the rows of the pass: the pad rows of a group are not written.
+size_t rounding_difference(sycl::queue & q, const uint8_t * scratch, const int4::block_activations & want) {
+    const ggml_sycl_q4_int4_scratch at = ggml_sycl_q4_int4_scratch_layout(want.K, want.M);
+    std::vector<uint8_t>            got(at.bytes);
+    q.memcpy(got.data(), scratch, at.bytes).wait();
+    size_t bytes = 0;
+    int    by    = 0;
+    for (size_t i = 0; i < want.q.size(); ++i) {
+        const int d = std::abs((int) (int8_t) got[i] - (int) want.q[i]);
+        bytes += d != 0;
+        by = std::max(by, d);
+    }
+    difference    sums, scales;
+    const float * side = reinterpret_cast<const float *>(got.data() + at.side);
+    for (int ib = 0; ib < want.K / int4::QK; ++ib) {
+        for (int r = 0; r < want.M; ++r) {
+            const size_t i = ((size_t) ib * want.G + r / 8) * 16 + r % 8;
+            sums.add(side[i], want.side[i]);
+            scales.add(side[i + 8], want.side[i + 8]);
+        }
+    }
+    std::printf("      rounding in the library's layout against the host: int8 %zu of %zu differ (by up to %d) | sums ",
+                bytes, want.q.size(), by);
+    sums.print();
+    std::printf(" | scales ");
+    scales.print();
+    std::printf("\n");
+    return bytes + sums.differing + scales.differing;
+}
+
+// The host's rounding in the library's scratch layout, so that the library's product is checked without its rounding.
+void rounding_from_host(sycl::queue & q, uint8_t * scratch, const int4::block_activations & a) {
+    const ggml_sycl_q4_int4_scratch at = ggml_sycl_q4_int4_scratch_layout(a.K, a.M);
+    std::vector<uint8_t>            host(at.bytes, 0);
+    std::memcpy(host.data(), a.q.data(), a.q.size());
+    std::memcpy(host.data() + at.side, a.side.data(), a.side.size() * sizeof(float));
+    q.memcpy(scratch, host.data(), at.bytes).wait();
+}
+#endif
 
 // The execution units the split rule asks about.
 int units_of(const sycl::queue & q) {
@@ -790,6 +858,16 @@ int walk(sycl::queue & q, const options & o, bool gpu) {
                     got_q == want.q && !std::memcmp(got_side.data(), want.side.data(), got_side.size() * sizeof(float));
                 failed += !equal;
                 std::printf("%s | 256-column rounding %s | products skipped\n", head, equal ? "bit-exact" : "DIFFERS");
+#ifdef PROBE_BACKEND_KERNELS
+                // The library's kernels do not build for a CPU (their spir64 options are a GPU's), so the probe's
+                // rounding, packed as the library lays it out, checks the comparison itself.
+                const ggml_sycl_q4_int4_scratch at      = ggml_sycl_q4_int4_scratch_layout(s.K, M);
+                uint8_t *                       scratch = b.get<uint8_t>(at.bytes);
+                q.memcpy(scratch, a.q8_blocks, (size_t) M * s.K);
+                q.memcpy(scratch + at.side, a.side, want.side.size() * sizeof(float));
+                q.wait();
+                failed += rounding_difference(q, scratch, want) != 0;
+#endif
                 continue;
             }
             const size_t                  n_out  = (size_t) M * s.N;
@@ -810,10 +888,19 @@ int walk(sycl::queue & q, const options & o, bool gpu) {
             };
             std::printf("%s | split %d prefetch %d", head, parts, ahead);
             // The first outputs of a kernel with one scale per 256 columns against the CPU reference.
+            const int4::block_activations ref  = int4::quantize_blocks(a.host.data(), M, s.K);
+            const std::vector<float>      want = reference_outputs(w, ref, s.K, s.N, M);
+
             const auto check = [&] {
-                const size_t differing = differing_from_reference(q, w, a, dout, s.K, s.N, M);
-                failed += differing != 0;
-                std::printf(" (%s)", differing ? "bits DIFFER" : "bits = reference");
+                const difference d = product_difference(q, want, dout, s.N, M);
+                failed += d.differing != 0;
+                if (d.differing) {
+                    std::printf(" (bits DIFFER: ");
+                    d.print();
+                    std::printf(")");
+                } else {
+                    std::printf(" (bits = reference)");
+                }
             };
 #ifdef PROBE_BACKEND_KERNELS
             uint8_t * scratch = b.get<uint8_t>(ggml_sycl_q4_int4_scratch_layout(s.K, M).bytes);
@@ -831,6 +918,19 @@ int walk(sycl::queue & q, const options & o, bool gpu) {
             report("probe",
                    walk_rate(q, [&](const U * c) { return probe(c, parts, ahead); }, w, dout, n_out, o.reps, failed));
             std::printf("\n");
+#ifdef PROBE_BACKEND_KERNELS
+            // The library's two stages apart, so that a difference names its stage.
+            failed += rounding_difference(q, scratch, ref) != 0;
+            uint8_t * from_host = b.get<uint8_t>(ggml_sycl_q4_int4_scratch_layout(s.K, M).bytes);
+            rounding_from_host(q, from_host, ref);
+            q.fill(reinterpret_cast<U *>(dout), U(0x7fc00000), n_out).wait();
+            ggml_sycl_q4_int4_product(q, w.copy(0), from_host, dout, s.K, s.N, M).wait_and_throw();
+            std::printf("      lib product on the host's rounding: ");
+            const difference alone = product_difference(q, want, dout, s.N, M);
+            alone.print();
+            std::printf("\n");
+            failed += alone.differing != 0;
+#endif
             std::fflush(stdout);
             if (o.sweep) {
                 sweep(q, "tree", tree, chunks, w, dout, n_out, failed);
