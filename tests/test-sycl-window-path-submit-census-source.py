@@ -292,9 +292,10 @@ EXCLUDED_FILES = {
     "fused-gemm-esimd.cpp": "the ESIMD grouped GEMM of upstream's XMX dequant-GEMM: called only from fused-gemm.cpp's "
                             "launch entries, which nothing in ggml-sycl.cpp calls",
     "q8-soa-f32-rows.hpp": "the Q8_0 SOA dequant to f32: only the fp32 arm of ggml_sycl_op_mul_mat_sycl calls it "
-                           "(through ggml_sycl_dequant_q8_0_soa_to_f32, which hands it to the profiler), and whole "
-                           "contiguous operands take that arm for a precision request, which no graph under src/ "
-                           "makes (tools/mtmd does)",
+                           "(through ggml_sycl_dequant_q8_0_soa_to_f32, which hands it to the profiler). A Q8_0 "
+                           "product with a precision request, which tools/mtmd and some graphs under src/ make, "
+                           "keeps MMQ at any batch (ggml_sycl_mmq_batch_admitted), so it reaches this arm only when "
+                           "that route did not serve it",
     "l2-prefetch.hpp": "the L2 prefetch manager (ggml-sycl.cpp makes one only when is_l2_prefetch_enabled(), opt-in "
                        "GGML_SYCL_L2_PREFETCH=1, and calls it only for a one-row src1): decode only",
 }
