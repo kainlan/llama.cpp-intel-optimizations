@@ -14,6 +14,7 @@
 #define GGML_SYCL_PAD_HPP
 
 #include "common.hpp"
+#include "pad-plan.hpp"
 
 void ggml_sycl_pad(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor dst);
 

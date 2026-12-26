@@ -105,3 +105,36 @@ static inline dflash_conv_graph dflash_conv_build(ggml_context *    ctx,
     }
     return out;
 }
+
+// PAD over a source with gaps and without, for the SYCL PAD's reads through its source's strides. The view starts one
+// row into its parent where that leaves a row to skip.
+struct dflash_pad_case {
+    const char * name;
+    int64_t      parent[4];
+    int64_t      view[4];
+    int          pad[8];
+};
+
+static const dflash_pad_case dflash_pad_cases[] = {
+    { "contiguous",               { 8, 5, 3, 2 },   { 8, 5, 3, 2 },   { 1, 2, 3, 1, 2, 1, 1, 2 } },
+    { "gaps between rows",        { 8, 5, 3, 2 },   { 5, 5, 3, 2 },   { 0, 1, 1, 0, 0, 0, 0, 0 } },
+    { "gaps between planes",      { 16, 8, 4, 1 },  { 16, 7, 4, 1 },  { 0, 0, 1, 0, 0, 0, 0, 0 } },
+    { "gaps in every dimension",  { 11, 22, 5, 3 }, { 6, 11, 3, 2 },  { 1, 2, 3, 4, 1, 2, 3, 1 } },
+    { "rows over one work group", { 600, 4, 3, 1 }, { 513, 3, 3, 1 }, { 2, 1, 1, 0, 0, 0, 0, 0 } },
+};
+
+struct dflash_pad_graph {
+    ggml_tensor * parent = nullptr;  // F32, to be filled
+    ggml_tensor * view   = nullptr;  // the PAD's source
+    ggml_tensor * out    = nullptr;
+};
+
+static inline dflash_pad_graph dflash_pad_build(ggml_context * ctx, const dflash_pad_case & c) {
+    dflash_pad_graph g;
+    g.parent            = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, c.parent);
+    const size_t offset = c.view[1] < c.parent[1] ? g.parent->nb[1] : 0;
+    g.view = ggml_view_4d(ctx, g.parent, c.view[0], c.view[1], c.view[2], c.view[3], g.parent->nb[1], g.parent->nb[2],
+                          g.parent->nb[3], offset);
+    g.out  = ggml_pad_ext(ctx, g.view, c.pad[0], c.pad[1], c.pad[2], c.pad[3], c.pad[4], c.pad[5], c.pad[6], c.pad[7]);
+    return g;
+}

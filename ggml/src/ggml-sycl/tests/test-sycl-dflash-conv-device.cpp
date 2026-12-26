@@ -18,11 +18,16 @@
 // The builder takes the hidden rows as the first operand of each product (it took the weights before). A third graph
 // holds the ops in the old order, and it must equal the reference byte for byte too.
 //
+// Two checks come first, for the chain in a server. With two blocks or more the second tap's PAD reads a view with
+// gaps between the blocks. The SYCL PAD must give the CPU backend's bytes on such sources and on a contiguous one, and
+// the scheduler, asking the backend what it supports, must leave a chain of 2 or 4 blocks in one split.
+//
 // The process exits 1 on any failure and 77 when there is no SYCL device.
 #include "../../../../tests/test-skip.h"  // LLAMA_TEST_EXIT_SKIP: the one definition of "77 means skip"
 #include "../../../../tests/test-sycl-dflash-conv-graph.h"
 #include "dflash-conv.hpp"
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "ggml-sycl.h"
 #include "ggml.h"
 
@@ -212,6 +217,88 @@ size_t differing(const std::vector<float> & a, const std::vector<float> & b, siz
     return n;
 }
 
+// PAD through the SYCL backend against the CPU backend, bytes equal. Returns the number of cases that differ.
+int check_pad(ggml_backend_t sycl_backend) {
+    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cpu(ggml_backend_cpu_init(), &ggml_backend_free);
+    require(cpu != nullptr, "CPU backend init failed");
+
+    int failed = 0;
+    for (const auto & c : dflash_pad_cases) {
+        for (int kind = 1; kind <= 2; ++kind) {  // signed zeros, then magnitudes from denormal to 1e15
+            std::vector<float> want;
+            size_t             bad   = 0;
+            size_t             first = 0;
+            for (ggml_backend_t backend : { cpu.get(), sycl_backend }) {
+                ggml_init_params params = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr,
+                                            /*no_alloc*/ true };
+                std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), &ggml_free);
+                require(ctx != nullptr, "ggml_init failed");
+                const dflash_pad_graph built = dflash_pad_build(ctx.get(), c);
+                ggml_cgraph *          gf    = ggml_new_graph(ctx.get());
+                ggml_build_forward_expand(gf, built.out);
+                std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buf(
+                    ggml_backend_alloc_ctx_tensors(ctx.get(), backend), &ggml_backend_buffer_free);
+                require(buf != nullptr, "ggml_backend_alloc_ctx_tensors failed");
+                xorshift   g;
+                const auto in = values(g, size_t(ggml_nelements(built.parent)), kind);
+                ggml_backend_tensor_set(built.parent, in.data(), 0, ggml_nbytes(built.parent));
+                require(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS, "PAD compute failed");
+                std::vector<float> got(size_t(ggml_nelements(built.out)));
+                ggml_backend_tensor_get(built.out, got.data(), 0, ggml_nbytes(built.out));
+                if (backend == cpu.get()) {
+                    want = std::move(got);
+                } else {
+                    bad = differing(got, want, first);
+                }
+            }
+            failed += bad != 0;
+            std::fprintf(stderr, "PAD %-26s %-13s: differ=%zu of %zu\n", c.name,
+                         kind == 1 ? "signed zeros" : "magnitudes", bad, want.size());
+        }
+    }
+    return failed;
+}
+
+// The splits the scheduler makes of one chain over n_blocks blocks, with the SYCL backend first and the CPU last. An op
+// the backend refuses goes to the CPU, is named here, and cuts the chain before the graph walk sees it.
+int chain_splits(ggml_backend_t sycl_backend, ggml_tensor * base, int64_t n_blocks) {
+    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> cpu(ggml_backend_cpu_init(), &ggml_backend_free);
+    require(cpu != nullptr, "CPU backend init failed");
+
+    ggml_init_params params = { ggml_tensor_overhead() * 64 + ggml_graph_overhead() + 4096, nullptr,
+                                /*no_alloc*/ true };
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(ggml_init(params), &ggml_free);
+    require(ctx != nullptr, "ggml_init failed");
+    const int64_t cols    = base->ne[0];
+    const int64_t rows    = n_blocks * 8;
+    ggml_tensor * hidden  = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, cols, rows);
+    ggml_tensor * dynamic = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 2 * kernel * cols / group_size, rows);
+    ggml_set_input(hidden);
+    ggml_set_input(dynamic);
+    const dflash_conv_graph built =
+        dflash_conv_build(ctx.get(), hidden, dynamic, base, 0, n_blocks, group_size, DFLASH_CONV_WHOLE);
+    ggml_set_output(built.result);
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, built.result);
+
+    ggml_backend_t backends[] = { sycl_backend, cpu.get() };
+
+    std::unique_ptr<ggml_backend_sched, decltype(&ggml_backend_sched_free)> sched(
+        ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false), &ggml_backend_sched_free);
+    require(sched != nullptr, "ggml_backend_sched_new failed");
+    ggml_backend_sched_set_tensor_backend(sched.get(), hidden, sycl_backend);
+    ggml_backend_sched_set_tensor_backend(sched.get(), dynamic, sycl_backend);
+    require(ggml_backend_sched_alloc_graph(sched.get(), gf), "ggml_backend_sched_alloc_graph failed");
+
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        ggml_tensor * const node = ggml_graph_node(gf, i);
+        if (ggml_backend_sched_get_tensor_backend(sched.get(), node) != sycl_backend) {
+            std::fprintf(stderr, "  not on the SYCL backend: %s %s\n", ggml_op_name(node->op), node->name);
+        }
+    }
+    return ggml_backend_sched_get_n_splits(sched.get());
+}
+
 // the backend's log lines that name this site, by kind
 struct site_log {
     int active   = 0;
@@ -240,6 +327,20 @@ int main() {
         std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_sycl_init(0),
                                                                             &ggml_backend_free);
         require(backend != nullptr, "SYCL backend init failed");
+
+        int early = check_pad(backend.get());
+        {
+            weight base(backend.get(), 64);
+            for (const int64_t n_blocks : { int64_t(2), int64_t(4) }) {
+                const int splits = chain_splits(backend.get(), base.t, n_blocks);
+                std::fprintf(stderr, "a chain of %lld blocks: %d split(s)\n", (long long) n_blocks, splits);
+                early += splits != 1;
+            }
+        }
+        if (early != 0) {
+            std::fprintf(stderr, "FAIL: %d PAD or split checks\n", early);
+            return 1;
+        }
 
         const struct {
             int64_t n_blocks, block;

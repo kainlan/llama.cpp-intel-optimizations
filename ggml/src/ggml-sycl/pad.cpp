@@ -13,11 +13,13 @@
 //#include "common.hpp"
 #include "pad.hpp"
 
-static void pad_f32(const float * src, float * dst,
-                    const int lp0, const int rp0, const int lp1, const int rp1,
-                    const int lp2, const int rp2, const int lp3, const int rp3,
-                    const int ne0, const int ne1, const int ne2, const int ne3,
-                    sycl::nd_item<3> item_ct1) {
+static void pad_f32(const ggml_sycl_pad_source & src,
+                    float *                      dst,
+                    const int                    ne0,
+                    const int                    ne1,
+                    const int                    ne2,
+                    const int                    ne3,
+                    sycl::nd_item<3>             item_ct1) {
     int i0 = item_ct1.get_local_id(2) +
              item_ct1.get_group(2) * item_ct1.get_local_range(2);
     int i1 = item_ct1.get_group(1);
@@ -29,42 +31,23 @@ static void pad_f32(const float * src, float * dst,
 
     // operation
     const int64_t dst_idx = i3*(ne0*ne1*ne2) + i2*(ne0*ne1) + i1*ne0 + i0;
-    if ((i0 >= lp0 && i0 < ne0 - rp0) &&
-        (i1 >= lp1 && i1 < ne1 - rp1) &&
-        (i2 >= lp2 && i2 < ne2 - rp2) &&
-        (i3 >= lp3 && i3 < ne3 - rp3)) {
-        const int64_t i00 = i0 - lp0;
-        const int64_t i01 = i1 - lp1;
-        const int64_t i02 = i2 - lp2;
-        const int64_t i03 = i3 - lp3;
-        const int64_t ne02 = ne2 - lp2 - rp2;
-        const int64_t ne01 = ne1 - lp1 - rp1;
-        const int64_t ne00 = ne0 - lp0 - rp0;
-
-        const int64_t src_idx = i03 * (ne00 * ne01 * ne02) +
-                                i02 * (ne00 * ne01) + i01 * ne00 + i00;
-
-        dst[dst_idx] = src[src_idx];
-    } else {
-        dst[dst_idx] = 0.0f;
-    }
+    dst[dst_idx]          = src.at(i0, i1, i2, i3);
 }
 
-static void pad_f32_sycl(const float *src, float *dst, const int lp0,
-                         const int rp0, const int lp1, const int rp1,
-                         const int lp2, const int rp2, const int lp3,
-                         const int rp3, const int ne0, const int ne1,
-                         const int ne2, const int ne3,
-                         dpct::queue_ptr stream) {
+static void pad_f32_sycl(const ggml_sycl_pad_source & src,
+                         float *                      dst,
+                         const int                    ne0,
+                         const int                    ne1,
+                         const int                    ne2,
+                         const int                    ne3,
+                         dpct::queue_ptr              stream) {
     int num_blocks = (ne0 + SYCL_PAD_BLOCK_SIZE - 1) / SYCL_PAD_BLOCK_SIZE;
     dpct::dim3 gridDim(num_blocks, ne1, ne2 * ne3);
     ggml_sycl_profile_op(*stream, "sycl.pad", [&] {
-        return stream->parallel_for(sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE),
-                                                      sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE)),
-                                    [=](sycl::nd_item<3> item_ct1) {
-                                        pad_f32(src, dst, lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3, ne0, ne1, ne2, ne3,
-                                                item_ct1);
-                                    });
+        return stream->parallel_for(
+            sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE),
+                              sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> item_ct1) { pad_f32(src, dst, ne0, ne1, ne2, ne3, item_ct1); });
     });
 }
 
@@ -74,23 +57,9 @@ void ggml_sycl_op_pad(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor ds
     float * dst_d = dst.resolve_as<float>();
     dpct::queue_ptr     stream = ctx.stream();
 
-    GGML_ASSERT(src0.type() == GGML_TYPE_F32);
-    GGML_ASSERT(dst.type() == GGML_TYPE_F32);
-    GGML_ASSERT(src0.is_contiguous());
+    GGML_ASSERT(ggml_sycl_pad_supported(dst.raw()));
 
-    const int32_t * op_params = static_cast<const int32_t *>(dst.op_params());
-    const int32_t lp0 = op_params[0];
-    const int32_t rp0 = op_params[1];
-    const int32_t lp1 = op_params[2];
-    const int32_t rp1 = op_params[3];
-    const int32_t lp2 = op_params[4];
-    const int32_t rp2 = op_params[5];
-    const int32_t lp3 = op_params[6];
-    const int32_t rp3 = op_params[7];
-
-    pad_f32_sycl(src0_d, dst_d,
-                 lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3,
-                 dst.ne(0), dst.ne(1), dst.ne(2), dst.ne(3), stream);
+    pad_f32_sycl(ggml_sycl_pad_source_of(dst.raw(), src0_d), dst_d, dst.ne(0), dst.ne(1), dst.ne(2), dst.ne(3), stream);
 }
 
 void ggml_sycl_pad(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor dst) {

@@ -143120,10 +143120,7 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
 
         case GGML_OP_PAD:
             // TODO: add circular padding support for syscl, see https://github.com/ggml-org/llama.cpp/pull/16985
-            if (ggml_get_op_params_i32(op, 8) != 0) {
-                return false;
-            }
-            return ggml_is_contiguous(op->src[0]);
+            return ggml_sycl_pad_supported(op);
         case GGML_OP_LEAKY_RELU:
 #if defined(GGML_SYCL_F16)
             return ((op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) && (op->src[0]->type == op->type));

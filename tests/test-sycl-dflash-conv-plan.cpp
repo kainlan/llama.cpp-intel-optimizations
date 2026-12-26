@@ -9,6 +9,7 @@
 
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../ggml/src/ggml-sycl/dflash-conv-plan.hpp"
+#include "../ggml/src/ggml-sycl/pad-plan.hpp"
 #include "../src/llama-context.h"
 #include "../src/llama-memory.h"
 #include "ggml-alloc.h"
@@ -218,6 +219,21 @@ static void check_drafter_graph(llama_model * model, uint32_t n_ctx, uint32_t n_
     host_alloc alloc;
     CHECK(alloc.alloc(graph), "gallocr failed");
 
+    // The second tap's PAD reads a view of all rows of a block but the last, which has gaps between two blocks.
+    // A PAD the backend refuses goes to the CPU and cuts its chain in two before the graph walk sees it.
+    int strided = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        const ggml_tensor * node = ggml_graph_node(graph, i);
+        if (node->op != GGML_OP_PAD) {
+            continue;
+        }
+        strided += !ggml_is_contiguous(node->src[0]);
+        CHECK(ggml_sycl_pad_supported(node), "rows %u slots %u: PAD %s is refused", n_tokens, n_seqs, node->name);
+    }
+    // one block has no gap, whatever its stride says, so only two slots or more make such a view
+    CHECK(strided == (n_seqs > 1 ? 4 * n_layer : 0), "rows %u slots %u: %d PADs read a source with gaps", n_tokens,
+          n_seqs, strided);
+
     const int64_t block    = n_tokens / n_seqs;
     int           chains   = 0;
     int           admitted = 0;
@@ -262,6 +278,61 @@ static void check_drafter_graph(llama_model * model, uint32_t n_ctx, uint32_t n_
           "n_ctx %u rows %u slots %u: %d admitted and %d over an input", n_ctx, n_tokens, n_seqs, admitted, overlaps);
     CHECK(chains == 4 * n_layer, "n_ctx %u rows %u slots %u: %d chains, want %d", n_ctx, n_tokens, n_seqs, chains,
           4 * n_layer);
+}
+
+// ---- PAD ----------------------------------------------------------------------------------------------------------
+
+// The SYCL PAD's indexing, run here as its kernel runs it, against the CPU backend's PAD: a contiguous source, views
+// with gaps between rows, planes and volumes, and the drafter's second tap over two blocks. Then what it must refuse.
+static void check_pad() {
+    ggml_backend_ptr backend(ggml_backend_cpu_init());
+    for (const auto & c : dflash_pad_cases) {
+        ggml_init_params params = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, /*no_alloc*/ true };
+        ggml_context_ptr ctx(ggml_init(params));
+        const dflash_pad_graph built  = dflash_pad_build(ctx.get(), c);
+        ggml_tensor *          parent = built.parent;
+        ggml_tensor *          view   = built.view;
+        ggml_tensor *          out    = built.out;
+        ggml_cgraph *          gf     = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+        CHECK(buf != nullptr, "%s: no buffer", c.name);
+        if (!buf) {
+            continue;
+        }
+        float * values = static_cast<float *>(parent->data);
+        for (int64_t i = 0; i < ggml_nelements(parent); ++i) {
+            values[i] = float(i + 1);
+        }
+        CHECK(ggml_backend_graph_compute(backend.get(), gf) == GGML_STATUS_SUCCESS, "%s: compute", c.name);
+        CHECK(ggml_sycl_pad_supported(out), "%s: refused", c.name);
+
+        const ggml_sycl_pad_source source = ggml_sycl_pad_source_of(out, view->data);
+        const float *              want   = static_cast<const float *>(out->data);
+        int64_t                    differ = 0;
+        int64_t                    i      = 0;
+        for (int64_t i3 = 0; i3 < out->ne[3]; ++i3) {
+            for (int64_t i2 = 0; i2 < out->ne[2]; ++i2) {
+                for (int64_t i1 = 0; i1 < out->ne[1]; ++i1) {
+                    for (int64_t i0 = 0; i0 < out->ne[0]; ++i0, ++i) {
+                        const float got = source.at(i0, i1, i2, i3);
+                        differ += std::memcmp(&got, &want[i], sizeof(float)) != 0;
+                    }
+                }
+            }
+        }
+        CHECK(differ == 0, "%s: %lld of %lld elements differ from the CPU backend", c.name, (long long) differ,
+              (long long) i);
+    }
+
+    ggml_init_params params = { ggml_tensor_overhead() * 8, nullptr, /*no_alloc*/ true };
+    ggml_context_ptr ctx(ggml_init(params));
+    ggml_tensor *    f32 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 8, 4);
+    ggml_tensor *    i32 = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 8, 4);
+    CHECK(!ggml_sycl_pad_supported(ggml_pad_ext_circular(ctx.get(), f32, 1, 0, 0, 0, 0, 0, 0, 0)), "circular");
+    CHECK(!ggml_sycl_pad_supported(ggml_pad(ctx.get(), ggml_transpose(ctx.get(), f32), 1, 0, 0, 0)),
+          "a source whose rows are not contiguous");
+    CHECK(!ggml_sycl_pad_supported(ggml_pad(ctx.get(), i32, 1, 0, 0, 0)), "a type other than F32");
 }
 
 // ---- the chain alone ----------------------------------------------------------------------------------------------
@@ -494,6 +565,7 @@ int main() {
     check_shapes();
     check_near_misses();
     check_followers();
+    check_pad();
 
     llama_model_ptr model(load_drafter());
     CHECK(model != nullptr, "the synthetic drafter did not load");
