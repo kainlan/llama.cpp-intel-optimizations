@@ -2,8 +2,9 @@
 
 > **For Claude:** Execute this plan with team-driven-development (invoke `codescout-toolkit:team-driven-development` with the Skill tool); it is the only execution path.
 
-**Outcome:** Qwen4-35B-A3B Q8_0 decodes faster on one Arc Pro B70 at the default context, with fused decode kernels,
-MTP drafting and an NVFP4 KV cache all on by default, each with an off switch and no measured loss of quality.
+**Outcome:** Qwen4-35B-A3B Q8_0 decodes faster on one Arc Pro B70 at the default context, with fused decode kernels
+and an NVFP4 KV cache on by default, each with an off switch, MTP drafting as an option (ruling 7), and no measured loss
+of quality.
 
 **Proven baseline:** `test-fixed-prefix`, 1,766 prompt tokens, 128 forced predictions, default context
 ([data](../backend/data/qwen4-decode-kv-on-device.md)): 35.51 ms a decode step with the KV on the host. With the KV on
@@ -17,10 +18,10 @@ R1. A per-layer decode ledger with the KV room on decides which fused kernels ar
 R2. A device-resident MoE block (router, gate, up, down, shared expert) runs as one launch for 1 to 4 rows.
 R3. A device-resident recurrent (GDN) layer runs as one launch for 1 to 4 rows.
 R4. Sparse (QSA) decode attention reads only the selected cells and the tail, not the whole extent.
-R5. A device-resident QSA layer runs in at most two launches for 1 to 4 rows.
+R5. Dropped by ruling 8. It read: a device-resident QSA layer runs in at most two launches for 1 to 4 rows.
 R6. MTP acceptance, tokens per round and distinct experts per check batch are measured on the shipped v1.2 file.
 R7. Check batches of 2 to 4 tokens run on the card, GPU attention included, and a rejected draft leaves no trace in state.
-R8. MTP is on by default for a Qwen4 file with an embedded head in `llama-cli` and `llama-server`; `--spec-type none` turns it off.
+R8. MTP is opt-in for Qwen4 (ruling 7): `--spec-type draft-mtp` turns it on, and with no `--spec-type` the decode stays plain.
 R9. NVFP4 KV quality is measured against F16 KV on the CPU, at short and long context, before GPU code for it is written.
 R10. NVFP4 KV works in host form, in the device room, in GPU attention and in saved state.
 R11. NVFP4 KV is the default for the Qwen4 attention layers on SYCL; an explicit `-ctk` or `-ctv` wins.
@@ -82,8 +83,10 @@ R13. Reused Intel code keeps its Apache-2.0 notice and names its source commit.
 2. [2026-12-24] GPU attention for check batches of up to 4 tokens during decode: yes, judged by the MTP quality check. Prompt attention stays on the CPU.
 3. [2026-12-24] NVFP4 KV: build it, with the quality test as its final gate.
 4. [2026-12-24] Dashboard review: no, agent review only.
-5. [2026-12-24] "All these opt in features should be default true." This replaces the "opt-in" part of rulings 1 to 3 and of the 2026-12-23 decode-attention ruling. Read as: each feature is switched on when its gate has passed. The KV room is included, because check batches on GPU attention need it.
+5. [2026-12-24] "All these opt in features should be default true." This replaces the "opt-in" part of rulings 1 to 3 and of the 2026-12-23 decode-attention ruling. Read as: each feature is switched on when its gate has passed. The KV room is included, because check batches on GPU attention need it. Ruling 7 takes MTP out of it.
 6. Standing: full host reservation of the KV; never shrink the context; placement decides the executor; no GPU reads of host memory; Q8 must not lose quality (2026-12-23).
+7. [2026-12-26] MTP drafting for Qwen4 is opt-in. As a default it was slower than plain decoding in all four paired runs, even with a gate that stops drafting where it does not pay (`docs/backend/qwen4exp-mtp-findings.md`, "Why drafting is opt-in").
+8. [2026-12-26] Package 5 is dropped: its expected gain is about 1 to 2 %.
 
 ---
 
@@ -283,6 +286,8 @@ one launch, 1 to 4 rows. State handling must match `S/gated_delta_net.cpp`, pend
 
 ### Package 5: A resident sparse-attention layer in at most two launches
 
+**Dropped 2026-12-26 (ruling 8). Not built; package 10 does not wait for it.**
+
 **Track:** A
 **Depends on:** 3, 4, 7
 **Inputs:** the stages of 2 and 3, the kernel of 4, room admission for 1 to 4 tokens
@@ -373,6 +378,9 @@ B70 bit-equal to the switch off, more resident experts, not slower; MTP drafts w
 **Later, if worth it:** the two contexts share one compute buffer, which would give the draft's 934 MiB back to experts.
 
 ### Package 8: MTP on by default for Qwen4
+
+**Closed 2026-12-26 without a merge (ruling 7).** The default and its gate were built and measured on the branch
+`q4i-17ri` (`6855fa67c7`); that code is not on master. The text below is the package as it was planned.
 
 **Track:** B
 **Depends on:** 7
