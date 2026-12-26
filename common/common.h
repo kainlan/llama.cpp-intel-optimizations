@@ -359,6 +359,10 @@ struct common_params_speculative_draft {
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
 
+    // given by the user, so the default of common_spec_default_mtp_apply() leaves the value alone
+    bool n_max_set = false;
+    bool p_min_set = false;
+
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
@@ -417,6 +421,9 @@ struct common_params_speculative_ngram_cache {
 
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
+
+    bool types_set       = false;  // --spec-type was given, `none` included
+    bool types_defaulted = false;  // types was chosen by common_spec_default_mtp_apply()
 
     double synth_len = -1.0;
     std::vector<double> synth_rates;
@@ -1072,9 +1079,14 @@ struct common_gguf_info {
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
     bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
+    std::string          arch;                                         // general.architecture, empty if unknown
+    bool                 has_mtp_head = false;                         // nextn blocks, with their weights if unsplit
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);
+
+// true if a model on these devices can use SYCL: its backend has a device, and the list is empty or names one of them
+bool common_devices_use_sycl(const std::vector<ggml_backend_dev_t> & devices);
 
 // note: defines the model, context, samplers, ets. lifetimes
 struct common_init_result {

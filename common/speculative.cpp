@@ -4325,3 +4325,58 @@ void common_speculative_print_stats(const common_speculative * spec) {
         impl->print_verified_stats();
     }
 }
+
+bool common_spec_default_mtp(const common_spec_default_mtp_facts & facts) {
+    if (facts.program != LLAMA_EXAMPLE_SERVER && facts.program != LLAMA_EXAMPLE_CLI) {
+        return false;
+    }
+    if (facts.explicit_type || facts.has_draft_model || facts.embedding) {
+        return false;
+    }
+    return facts.arch == "qwen4exp" && facts.has_mtp_head && facts.on_sycl;
+}
+
+common_spec_default_mtp_facts common_spec_default_mtp_read(const common_params & params, llama_example program) {
+    const auto & spec = params.speculative;
+
+    // a type that did not come from the default is the user's: --spec-type, --spec-default, or a caller's own
+    const std::vector<common_speculative_type> plain = { COMMON_SPECULATIVE_TYPE_NONE };
+
+    const bool embedding_pooling = params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED &&
+                                   params.pooling_type != LLAMA_POOLING_TYPE_NONE;
+    // as for the draft announcement: no device layers and no device named leaves nothing on SYCL
+    const bool no_device_layers = params.n_gpu_layers == 0 && params.devices.empty();
+
+    common_spec_default_mtp_facts facts;
+    facts.program         = program;
+    facts.explicit_type   = spec.types_set || (!spec.types_defaulted && spec.types != plain);
+    facts.has_draft_model = spec.has_dft();
+    facts.embedding       = params.embedding || embedding_pooling;
+    facts.on_sycl         = !no_device_layers && common_devices_use_sycl(params.devices);
+
+    if (!params.model.path.empty()) {
+        const common_gguf_info info = common_get_gguf_info(params.model.path);
+        facts.arch         = info.arch;
+        facts.has_mtp_head = info.has_mtp_head;
+    }
+    return facts;
+}
+
+void common_spec_default_mtp_apply(common_params_speculative & spec) {
+    spec.types           = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    spec.types_defaulted = true;
+    if (!spec.draft.n_max_set) {
+        spec.draft.n_max = COMMON_SPEC_DEFAULT_MTP_N_MAX;
+    }
+    if (!spec.draft.p_min_set) {
+        spec.draft.p_min = COMMON_SPEC_DEFAULT_MTP_P_MIN;
+    }
+}
+
+bool common_spec_default_mtp_resolve(common_params & params, llama_example program) {
+    if (!common_spec_default_mtp(common_spec_default_mtp_read(params, program))) {
+        return false;
+    }
+    common_spec_default_mtp_apply(params.speculative);
+    return true;
+}
