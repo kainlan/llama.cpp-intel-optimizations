@@ -65,25 +65,9 @@ def _evaluate_rope_predicate(expression: str, out_of_place: bool, contiguous: bo
     return bool(eval(python_expression, {"__builtins__": {}}, {}))
 
 
-# b10630 ggml_rope_set_offset: the kernels predate n_offs (op_params[15]), so the ROPE case opens with
-# a fail-closed refusal. It is an early `return false;`, so reading the case's FIRST return (as this gate
-# used to) yields the literal `false` rather than the view_src/contiguity predicate that follows it
-# (llama.cpp-6e08: ROPE support had not become false; the extractor latched onto the wrong statement).
-ROPE_N_OFFS_GUARD = re.compile(
-    r"if\s*\(\s*\(\(const\s+int32_t\s*\*\)\s*op->op_params\)\[15\]\s*!=\s*0\s*\)\s*\{\s*return\s+false\s*;\s*\}"
-)
-
-
-def _rope_case_without_n_offs_guard(case: str) -> str:
-    code = re.sub(r"//[^\n]*", "", case)
-    assert ROPE_N_OFFS_GUARD.search(code), "ROPE case lost its n_offs fail-closed guard"
-    # The remainder is a single `return <predicate>;`, which is what the rest of this contract evaluates.
-    return ROPE_N_OFFS_GUARD.sub("", code, count=1)
-
-
 def _assert_rope_contract(full_source: str) -> None:
     source = _supports_source(full_source)
-    rope_expression = _normalized_return(_rope_case_without_n_offs_guard(_case(source, "ROPE", "IM2COL")))
+    rope_expression = _normalized_return(_case(source, "ROPE", "IM2COL"))
     for out_of_place in (False, True):
         for contiguous in (False, True):
             actual = _evaluate_rope_predicate(rope_expression, out_of_place, contiguous)
@@ -91,6 +75,9 @@ def _assert_rope_contract(full_source: str) -> None:
             assert actual == expected, (out_of_place, contiguous, rope_expression)
     assert rope_expression == "op->view_src==nullptr||ggml_is_contiguous(op)"
     _assert_expression(_case(source, "IM2COL", "UPSCALE"), "true")
+    # upscale.cpp serves every scale mode; a nearest-only answer here sent the bilinear position embeddings of
+    # image encoders to the CPU (llama.cpp-oc92).
+    _assert_expression(_case(source, "UPSCALE", "SUM"), "op->src[0]->type == GGML_TYPE_F32")
     # The kernels are instantiated for f32/f16 sources only; the inventory model (_sycl_admits_forward_rope)
     # relies on this type check, which runs before the impl.
     _assert_expression(
@@ -217,13 +204,11 @@ def _rope_inventory_blocks(inventory: str) -> List[str]:
 
 
 # What the SYCL backend answers for one forward ROPE node, as ggml_backend_sycl_device_supports_op computes it:
-# ggml_sycl_op_core_semantics_supported (f32/f16 sources), then the impl's n_offs guard, then its in-place
-# predicate. An in-place result is a view of `a`, contiguous exactly when `a` is (v == 0). A backward row builds
-# ROPE_BACK, which this contract does not model.
+# ggml_sycl_op_core_semantics_supported (f32/f16 sources), then the impl's in-place predicate. The kernels rotate at any
+# n_offs (op_params[15]). An in-place result is a view of `a`, contiguous exactly when `a` is (v == 0). A backward
+# row builds ROPE_BACK, which this contract does not model.
 def _sycl_admits_forward_rope(instance: Dict[str, object]) -> bool:
     if instance["type"] not in ("GGML_TYPE_F32", "GGML_TYPE_F16"):
-        return False
-    if instance["n_offs"] != 0:
         return False
     return (not instance["inplace"]) or instance["v"] == 0
 
@@ -255,11 +240,12 @@ def _assert_rope_inventory_contract(inventory: str) -> None:
 
     # Per top-level statement: (forward instances, admitted, backward instances). In order: the single-inplace
     # nest; the BF16 block (declined by type, its in-place v=0 rows too); the offset block over F32/F16/BF16
-    # (declined by the n_offs guard); the truncate block (its in-place v=1 rows declined); upstream aa16847's
+    # (its BF16 rows declined by type; the in-place rows have v=0); the truncate block (its in-place v=1 rows
+    # declined); upstream aa16847's
     # partial-rotation block (n_dims 64/96 < ne0 128, F32/F16 x 4 modes x ff x v 0/1/2, all out-of-place forward:
     # supports_op reads neither n_dims nor the source view, so all 96 are admitted); and the real-model rows, which
     # aa16847 put in an F32/F16 loop (4 rows each, all admitted).
-    expected = [(60, 20, 0), (15, 0, 10), (27, 0, 24), (40, 20, 20), (96, 96, 0), (8, 8, 0)]
+    expected = [(60, 20, 0), (15, 0, 10), (27, 18, 24), (40, 20, 20), (96, 96, 0), (8, 8, 0)]
     actual = []
     for block in blocks:
         rows = _expand_rope_statements(block, {})
@@ -268,7 +254,7 @@ def _assert_rope_inventory_contract(inventory: str) -> None:
     assert actual == expected, actual
     forward_total = sum(f for f, _, _ in actual)
     admitted_total = sum(a for _, a, _ in actual)
-    assert (forward_total, admitted_total, forward_total - admitted_total) == (246, 144, 102)
+    assert (forward_total, admitted_total, forward_total - admitted_total) == (246, 162, 84)
 
     # The same inventory read row by row: every row of the single-inplace window is classified, and the in-place
     # rows the predicate decides are the nest's view rows.
@@ -1021,11 +1007,16 @@ def test_review_mutations_are_detected() -> None:
     rope_start = full_support.index("case GGML_OP_ROPE:", support_start)
     rope_end = full_support.index("case GGML_OP_IM2COL:", rope_start)
     rope_case = full_support[rope_start:rope_end]
-    for old, new in ((" == nullptr", " != nullptr"), (" || ", " && "), ("[15] != 0", "[15] == 0")):
+    for old, new in ((" == nullptr", " != nullptr"), (" || ", " && ")):
         assert old in rope_case
         mutated_case = rope_case.replace(old, new, 1)
         mutated_source = full_support[:rope_start] + mutated_case + full_support[rope_end:]
         assert _contract_rejects(_assert_rope_contract, mutated_source), old
+    upscale_start = full_support.index("case GGML_OP_UPSCALE:", rope_end)
+    upscale_type = "op->src[0]->type == GGML_TYPE_F32"
+    nearest_only = upscale_type + " && op->op_params[0] == GGML_SCALE_MODE_NEAREST"
+    mutated_source = full_support[:upscale_start] + full_support[upscale_start:].replace(upscale_type, nearest_only, 1)
+    assert _contract_rejects(_assert_rope_contract, mutated_source), "nearest-only UPSCALE"
 
     inventory = BACKEND_OPS_SOURCE.read_text(encoding="utf-8")
     inventory_start = inventory.index("// single inplace test per type/mode/ff")
