@@ -83556,8 +83556,9 @@ MatmulDecision UnifiedMatmulOrchestrator::select(const ggml_tensor *            
         has_override    = true;
     }
 
-    // llama.cpp-612r, llama.cpp-ceoz: ahead of the unified arm, which would take these rows to its ESIMD kernel, and of
-    // the MMQ kernel, which takes Q4_K rows above MMVQ's batch limit. A forced kernel keeps the route it names.
+    // llama.cpp-612r, llama.cpp-ceoz: ahead of the unified arm, which would take Q4_0 rows to its ESIMD kernel and does
+    // not serve Q4_K, and of the MMQ kernel, which takes Q4_K rows above MMVQ's batch limit. A forced kernel keeps the
+    // route it names.
     if (!forced_kernel.has_value() &&
         ggml_sycl_mmvq_takes_rows(src0, src1, dst, ctx_.device, has_override ? &override_layout : nullptr)) {
         decision.valid   = true;

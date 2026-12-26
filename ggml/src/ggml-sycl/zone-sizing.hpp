@@ -616,6 +616,10 @@ constexpr int64_t k_zone_q4_0_mmvq_max_rows = 8;
 // Q4_K: from 16 rows the oneDNN PP arm takes a product and unpacks the whole weight to f16 (its minimum batch,
 // GGML_SYCL_ONEDNN_PP_MIN_BATCH). 9 to 15 rows are two launches of the rows kernel; on the MMQ_AOS kernel they took
 // before, a pass of Glimmer's weights at 12 rows was 819 ms against 238 ms at 8 (B70, one launch a row).
+// MMQ_AOS also gives other bits than the one-row kernel: it multiplies each sub-block's minimum by the sum the Q8_1
+// block stores, the sum of the activations before they were rounded to 8 bits (in fp16), where the MMVQ kernels add up
+// the 8-bit values. So 9 to 15 rows changed their bits with this bound, and so did 8 rows where the RMSNorm fusion had
+// given them to MMQ.
 constexpr int64_t k_zone_q4_k_mmvq_max_rows = 15;
 
 // The facts of one product that decide whether it runs on MMVQ ahead of the other arms.
