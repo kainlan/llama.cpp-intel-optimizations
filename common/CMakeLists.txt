@@ -78,6 +78,8 @@ add_library(${TARGET}
     debug.h
     download.cpp
     download.h
+    draft-tree.cpp
+    draft-tree.h
     fit.cpp
     fit.h
     file-lock.cpp
@@ -97,6 +99,8 @@ add_library(${TARGET}
     log.h
     ngram-cache.cpp
     ngram-cache.h
+    ngram-copy.cpp
+    ngram-copy.h
     ngram-map.cpp
     ngram-map.h
     ngram-mod.cpp

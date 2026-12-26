@@ -1568,11 +1568,15 @@ untracked.
 
 Who opens a scope:
 - `ggml_backend_sycl_graph_compute_impl`;
-- each path that dispatches nodes without it: `moe_graph_record_segment_slot`,
-  `moe_graph_replay_segment_slot`, `moe_graph_record_segments`,
-  `moe_graph_replay_segments` and `moe_graph_try_block_graphlets`.
+- each of the two whole-graph records in `graph_compute_unchecked`, before the
+  stream starts recording (the rule below);
+- each path that dispatches nodes without `compute_impl`:
+  `moe_graph_record_segment_slot`, `moe_graph_replay_segment_slot`,
+  `moe_graph_record_segments`, `moe_graph_replay_segments` and
+  `moe_graph_try_block_graphlets`.
 
-Scopes nest when such a path falls back to `compute_impl`.
+Scopes nest when such a path falls back to `compute_impl`, and at a
+whole-graph record, whose `compute_impl()` call joins the record's scope.
 `ctx->execution_dispatch_depth` counts the open scopes under
 `ctx->execution_state_mutex`. Only the scope that brings the count to zero ends
 the graph: it seals on a normal exit and quarantines
@@ -1598,6 +1602,15 @@ before it. `tests/test-sycl-execution-abort-source.py` holds that census: its
 `PRE_SCOPE_CALLS` lists the named statements and its `DISPATCH_EXEMPT` lists the
 exemptions, each with a reason.
 
+The rule for a command-graph recording: a stream starts recording only with a
+scope already open (llama.cpp-7fcb). Opening one can drain another context's
+terminal, which waits on the stream the contexts of a device share, and a queue
+that is recording cannot be waited on: the wait throws, the async-failure latch
+records it, and every later graph_compute and synchronize refuses. A scope
+opened inside the recording therefore only joins. The same census holds it for
+every `begin_recording` in `ggml-sycl.cpp`: the recording function, or every
+caller of it, has a scope open at that point.
+
 ### 12.4 Owner-targeted reset, graph invalidation, and teardown
 
 Every reset/clear/free operation must take an explicit owner tuple and match it:
@@ -1606,7 +1619,7 @@ Every reset/clear/free operation must take an explicit owner tuple and match it:
 |---|---|---|
 | Model load scratch | `LoadTxnId` | Clear/rollback only the attempt; committed model state is immutable |
 | Planned load terms (compute, state) | `(slot, SlotGeneration)`, minted when the load transaction begins, so the load in flight and the model it commits to share one key; only the open `LoadTxnId` (its load-effect lease) may write | The device reads the largest contribution of the owners on it; a re-measure replaces that owner's own value; rollback and slot release remove only that owner's contribution; no whole-table clear |
-| Planned dense scratch inputs (Q8_1 src1 bytes per token, f16 dequant weight and src1 maxima, their `n_ubatch`, the rejected-figure flags; `llama.cpp-45qo`) | `(slot, SlotGeneration)`, the same owner table and key as the planned load terms; the load-time plan writes under the open `LoadTxnId`'s load-effect lease, the runtime re-plan under the published model's live-update lease | The device plans each dense scratch buffer from the largest of each input over the owners on it whose figure for that buffer was accepted, so a rejected owner contributes nothing, leaves the other owners' plans valid and re-plannable, refuses only its own re-plan while it is live, and has its context refused by name (`llama.cpp-kpjw`); the owner plans at the largest `n_ubatch` its live backend contexts last published (each context's own publish replaces its own record, a destroyed context's record leaves, and with none live the load's `n_ubatch` stands); a re-plan replaces only that owner's inputs; rollback and slot release remove only that owner's inputs; no device-global merge and no replace-when-no-context-is-live (`zone_dense_scratch_merge_input` is removed) |
+| Planned dense scratch inputs, and the other scratch each context draws (Q8_1 src1 bytes per token, f16 dequant weight and src1 maxima, their `n_ubatch`, the rejected-figure flags; `llama.cpp-45qo`; the host scatter and Qwen4 recurrent-layer bytes and the number of contexts the load counted; `llama.cpp-8873`) | `(slot, SlotGeneration)`, the same owner table and key as the planned load terms; the load-time plan writes under the open `LoadTxnId`'s load-effect lease, the runtime re-plan under the published model's live-update lease | The device plans each owner's own figures once for each context that owner's load counted, and holds the sum over the owners; a dense half of the RUNTIME requirement is never less than the plan of the largest of each input over the owners whose figure for that buffer was accepted, so a rejected owner contributes nothing, leaves the other owners' plans valid and re-plannable, refuses only its own re-plan while it is live, and has its context refused by name (`llama.cpp-kpjw`); the owner plans at the largest `n_ubatch` its live backend contexts last published (each context's own publish replaces its own record, a destroyed context's record leaves, and with none live the load's `n_ubatch` stands); a re-plan replaces only that owner's inputs; rollback and slot release remove only that owner's inputs; no device-global merge and no replace-when-no-context-is-live (`zone_dense_scratch_merge_input` is removed) |
 | Weight/cache owner | `ModelId` plus `(slot, SlotGeneration)` during slot migration | Remove only that owner; shared/deduplicated entries survive while any owner/lease remains |
 | KV and context arenas | `ContextId` (and `SessionId` for sequence rows) | Never reset every context on the device |
 | Recorded graph | `(ContextId, GraphEpoch)` | Clear only the matching epoch; stale clear/callback is ignored/rejected |
@@ -1847,10 +1860,11 @@ All five are known non-conformances, not exemptions.
   final destructors run under a listed lock.
 - `recover_quarantined(wait=true)` waits on a queue-quiescence proof under the
   registry and pool mutexes.
-- **A bypass dispatch path that is refused DEVICE_BUSY drains another
-  context's terminal events under L2 and L3.** The keyed and whole-split
-  segment record and replay and the block graphlets
-  (`moe_graph_record_segment_slot`, `moe_graph_replay_segment_slot`,
+- **A bypass dispatch path or a whole-graph record that is refused DEVICE_BUSY
+  drains another context's terminal events under L2 and L3.** The two
+  whole-graph records keep L2 and open their scope before the stream records
+  (§12.3). The keyed and whole-split segment record and replay and the block
+  graphlets (`moe_graph_record_segment_slot`, `moe_graph_replay_segment_slot`,
   `moe_graph_record_segments`, `moe_graph_replay_segments`,
   `moe_graph_try_block_graphlets`) dispatch nodes without
   `ggml_backend_sycl_graph_compute_impl`, so each opens its own
@@ -1859,10 +1873,10 @@ All five are known non-conformances, not exemptions.
   whole of these paths. It drops L2 from the first `compute_impl_unlocked`
   call on and does not take it back, so `compute_impl`'s own scope usually
   begins under L3 alone; the two direct `compute_impl()` calls keep L2. When
-  a bypass path's begin is refused DEVICE_BUSY,
-  `ggml_sycl_execution_begin_dispatch_graph`
-  drains the owning context's terminal events and retries once, and that wait
-  runs under both locks.
+  the begin of a bypass path or of a whole-graph record is refused
+  DEVICE_BUSY, `ggml_sycl_execution_begin_dispatch_graph` drains the owning
+  context's terminal events and retries once, and that wait runs under both
+  locks.
   - The wait is on device events that were already submitted, and nothing it
     waits for needs L2.
   - This context's own terminal is not part of the exception:
@@ -1871,7 +1885,7 @@ All five are known non-conformances, not exemptions.
     finds nothing of its own to wait for.
     `tests/test-sycl-execution-abort-source.py` pins that order.
   - What would remove it: open the outermost dispatch scope in
-    `graph_compute_unchecked` before L2 is taken, with the six scopes below
+    `graph_compute_unchecked` before L2 is taken, with every other scope
     nesting under it. A nested scope joins the graph that is already open and
     never reaches the retry.
   - A bypass decode now claims the device in the lifecycle registry

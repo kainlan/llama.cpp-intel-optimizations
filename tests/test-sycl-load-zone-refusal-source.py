@@ -232,7 +232,7 @@ ZONES_READ = ("arena_zones = { zone_capacity(vram_zone_id::SCRATCH), zone_capaci
               "zone_capacity(vram_zone_id::RUNTIME) };")
 HOLDERS = "refusal->holders = holders;"
 # Whether the zones would have been kept had the caller not asked to release a lone PP MoE ring first.
-KEEP_DEFERRED = "refusal->keep_deferred = reservation_only && defer_keep;"
+KEEP_DEFERRED = "refusal->keep_deferred = (reservation_only && defer_keep) || runtime_keep_deferred;"
 HELD_FILL = ("if (refusal != nullptr) { refusal->reason = zone_arena_refusal_reason::REBUILD_HELD; refusal->device = "
              "dev_id; " + NEED + " " + HAVE + " " + HOLDERS + " " + KEEP_DEFERRED + " } return false;")
 # A SCRATCH zone short of the MoE batched MMVQ bound alone, in an arena a lone ring holds, is kept only after the ring's
@@ -288,10 +288,11 @@ COMMITTED = "if (result.committed) {"
 RESTORE_SIG = "static void ggml_sycl_load_published_terms_restore(uint64_t txn) noexcept"
 RECORD_RESTORE_SIG = "void load_published_record::restore(int device) const noexcept"
 TERMS_RESTORE_SIG = "void load_published_terms::restore(int device, uint32_t groups) const noexcept"
-TERMS_SNAPSHOT_SIG = "load_published_terms load_published_terms::snapshot(int device)"
+TERMS_SNAPSHOT_SIG = "load_published_terms load_published_terms::snapshot(int device, lifecycle::SlotToken owner)"
 DIFFERING_SIG = "uint32_t load_published_terms::differing(const load_published_terms & other) const"
 TAKE_GROUPS_SIG = "void load_published_terms::take_groups(const load_published_terms & from, uint32_t groups)"
-PLANNER_SNAPSHOT_SIG = "planner_published_terms planner_published_terms::snapshot(int device)"
+PLANNER_SNAPSHOT_SIG = ("planner_published_terms planner_published_terms::snapshot(int device, "
+                        "lifecycle::SlotToken owner)")
 RECORD_NOTE_SIG = ("void load_published_record::note(const load_published_terms & before, "
                    "const load_published_terms & after)")
 PUBLISH_SIGS = (
@@ -501,7 +502,8 @@ def data_members(uh: str, struct: str) -> list:
 
 def claim_every_member_is_read_written_and_compared(uh: str, uc: str) -> bool:
     """Each member of load_published_terms is read by the snapshot, compared by differing, taken by take_groups and
-    stored by the restore, and so is each member of the planner's terms it holds."""
+    stored by the restore, and so is each member of the planner's terms it holds. `owner` is no term but the key two of
+    them are read and stored under: the snapshot takes it, and the restore stores both under it."""
     u = code(uc)
     snapshot = fn_body(u, TERMS_SNAPSHOT_SIG)
     differing = fn_body(u, DIFFERING_SIG)
@@ -523,11 +525,18 @@ def claim_every_member_is_read_written_and_compared(uh: str, uc: str) -> bool:
         if not (has(snapshot, rf"\bterms\.{m} = ") and has(differing, rf"\bother\.{m}\b")
                 and has(take, rf"\b{m} = from\.{m};") and has(restore, rf"\b{m}\b")):
             return False
+    if not ("owner" in planner and "terms.owner = owner;" in planner_snapshot
+            and all(f"unified_cache_get_planned_{t}_scratch_bytes(device, owner)" in planner_snapshot
+                    and f"unified_cache_set_planned_{t}_scratch_bytes(device, planner.{m}, planner.owner);" in restore
+                    for t, m in (("moe_host_scatter", "scatter"), ("qwen4_gdn", "qwen4_gdn")))):
+        return False
     for m in planner:
+        if m == "owner":
+            continue
         if not (has(planner_snapshot, rf"\bterms\.{m} = ") and has(differing, rf"\bb\.{m}\b")
                 and has(take, rf"\bplanner\.{m} = from\.planner\.{m};") and has(restore, rf"\bplanner\.{m}\b")):
             return False
-    return "terms.planner = planner_published_terms::snapshot(device);" in snapshot
+    return "terms.planner = planner_published_terms::snapshot(device, owner);" in snapshot
 
 
 # Every planned-term setter the cache declares or defines (its header, and the cache's own file for a file-local one),
@@ -1035,6 +1044,16 @@ def test_witness_take_groups_skips_a_member():
 
 def test_witness_restore_skips_a_planner_member():
     m = mutate_in(UC, TERMS_RESTORE_SIG, "planner.scatter", "0")
+    assert not claim_every_member_is_read_written_and_compared(UH, m)
+
+
+def test_witness_restore_stores_an_owners_term_under_no_owner():
+    m = mutate_in(UC, TERMS_RESTORE_SIG, "planner.scatter, planner.owner", "planner.scatter")
+    assert not claim_every_member_is_read_written_and_compared(UH, m)
+
+
+def test_witness_snapshot_reads_an_owners_term_under_no_owner():
+    m = mutate_in(UC, PLANNER_SNAPSHOT_SIG, "qwen4_gdn_scratch_bytes(device, owner)", "qwen4_gdn_scratch_bytes(device)")
     assert not claim_every_member_is_read_written_and_compared(UH, m)
 
 

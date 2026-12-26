@@ -383,11 +383,13 @@ it on the card, so a rule that read host-visible as host announced the KV alone 
 binds a CPU buffer and not the GPU's host type. One INFO line prints the measured weights and context memory per device
 and host. A weight the planner will keep on the host although its layer is on the card counts on the card, which is the
 safe side. A draft's own token table counts as host: it is an input-layer tensor, which the load keeps on the CPU, so
-under `no_host` it binds a CPU buffer. The figure leaves out the draft's compute buffers, which are not in the zone the
-plan packs, and a memory that is the target's (gemma4-assistant) counts nothing. The announcement is taken back after
-the target's first context, so the draft's own load does not subtract it. A measure that fails is one WARN naming the
-first error, and the target loads as it would alone. Nothing is announced for an MTP draft inside the target's own file
-(there is no separate draft model) or for a target with no device layers and no device named (`-ngl 0`).
+under `no_host` it binds a CPU buffer. In a real load the draft's plan may still place that table on the card after the
+layers, and the announced room does not include it. The figure leaves out the draft's compute buffers, which are not in
+the zone the plan packs, and a memory that is the target's (gemma4-assistant) counts nothing. The announcement is taken
+back after the target's first context, so the draft's own load does not subtract it. A measure that fails is one WARN
+naming the first error, and the target loads as it would alone. Nothing is announced for an MTP draft inside the
+target's own file (there is no separate draft model) or for a target with no device layers and no device named
+(`-ngl 0`).
 
 Where the announced figure can be off:
 
@@ -438,13 +440,39 @@ The rule is `placement_plan_keep_draft_room()`, in one place for the single- and
   reserved its buffers, the trial asks `ggml_backend_sycl_planned_draft_room_fits`, and the rung loses with
   `the draft model's room` when the KV zone no longer holds it. The default rung is not asked, so the room never takes
   `-ub` below the default and never costs a context. A MoE model can lose the room at the default, on purpose: its
-  publish at 512 may take the room for the ring, as above.
+  publish at 512 may take the room for the ring, as above. A pinned `-ub`, and the default rung of a dense model, are
+  not asked in the trial, so their compute buffers can take the draft's room. After the context's final reserve the
+  question is asked once more, only to print one WARN when the room is gone: nothing is refused, lowered or retried.
 - What the KV or the ring took is no longer kept (`ggml_sycl_draft_room_record`, one INFO line each), so nothing later
   subtracts it.
 - One WARN names what was kept and which weights are on the host for it; a second one says when the host could not take
   them.
 
 With no announcement every figure is the one a lone model gets.
+
+### The zones are built for the draft too (llama.cpp-5ozz)
+
+A zone is rebuilt only while nothing points into the arena, so the draft's load gets the zones the target left. The
+announcement therefore also carries what that load will ask of them. While the draft is measured
+(`ggml_backend_sycl_open_draft_measure`), the no-alloc load reports its tensor inventory to the backend
+(`ggml_backend_sycl_record_draft_measure`), which derives the draft's dense scratch inputs, its oneDNN scratchpad pair
+and its Graph-scratch shape. The dense inputs are stored in the planned-term table under an owner of their own
+(`unified_cache_draft_terms_owner`, one slot beyond the model slots) and the pair and shape beside the announced bytes.
+All of it goes with the announcement, so the draft's own load reads only its own figures.
+
+- ONEDNN holds the larger of the two whole pairs and the larger Graph floor (`zone_onednn_plan_keep`).
+- A context claims, draws and holds its own model's plan (`unified_cache_get_planned_context_dense_scratch`), and none
+  of it can spill. The zone holds every model's plan once for each context of that model ("Every context of every
+  model", below).
+- Of the draft's load, RUNTIME is told the dense scratch alone. The draft's MoE, state and non-FA scratch terms (the
+  last in SCRATCH) are not announced, so a draft that needs more of one than the target does meets zones sized
+  without it.
+- The micro-batch can still rise after the zones are built: the automatic `-ub` of the target's context is picked
+  against them. The compute term then decides nothing. It is the one RUNTIME term with a second place (the arena's KV
+  zone, `alloc_constraints::spill_to_kv_zone_before_raw`, then raw device memory when that is full), and the
+  context-time fit already leaves it out, so a zone that cannot be rebuilt is kept when it holds everything else
+  (`zone_arena_kept_runtime_need`), with a WARN once a load. Dense scratch that does not fit still refuses the load.
+- The draft's compute buffers are not announced. They follow the same rule: RUNTIME, else the KV zone.
 
 ## Placement decides the executor (owner ruling, 2026-08-16 — do not drift)
 
@@ -3597,6 +3625,44 @@ in `zone-sizing.hpp`; read it there rather than restating it here.
 | `cpu_quant_eligible` | largest tensor the CPU quantization slots can hold |
 | `dma_streamed` | largest tensor the host→device weight stream carries |
 
+#### Every context of every model (llama.cpp-8873)
+
+Two loads put more than one set of scratch buffers in the RUNTIME zone. A draft model beside its target is a second
+model with one context (llama.cpp-5ozz). An MTP head in the target's own file is a second context of the same model
+(llama.cpp-9gah). One rule covers both: **a model's plan times that model's contexts, summed over the models.**
+
+- *The contexts of a model* are what its load counted (`planned_load_term::DENSE_SCRATCH_CONTEXTS`, from
+  `src/llama-load-measure.h`): 2 with an MTP head, else 1. A load that has not said counts as 1. Two models with one
+  context each hold one set each, never two of the larger.
+- *The plan of a context* is its own model's Q8_1 `src1` buffer, two f16 dequant buffers, host scatter scratch and
+  Qwen4 recurrent-layer scratch (`unified_cache_get_planned_model_scratch`). The last two are terms of the model whose
+  load placed them (`HOST_SCATTER_BYTES`, `QWEN4_GDN_BYTES`), and leave with it.
+- *The totals* are `zone_model_scratch_totals`, read through `unified_cache_get_planned_scratch_totals`. The scatter and
+  recurrent-layer totals are in the zone requirement whole. Of the dense buffers the requirement counts, half by half,
+  the most one model asks for all of its contexts, and never less than each input's maximum over the models
+  (`zone_requirement_dense_halves`). With one model that is the total, so a second context is in the requirement and is
+  not added again.
+- *The zone sizing* then raises the zone to the total where the requirement without its compute term leaves less
+  (`zone_runtime_unspillable_bytes`). The compute term is not added to the total, because a compute buffer has a second
+  place and a dense buffer has none. A kept zone is checked against the same figure.
+- *The fit check* sizes one model at a micro-batch for all of its contexts (`zone_dense_scratch_bytes_at`), beside what
+  the other models plan at theirs (`unified_cache_dense_scratch_runtime_fit`). The search for the largest `-ub` that
+  fits uses the same two figures.
+- *The hold* is the sum of what each open context has not drawn, and of the plans of the contexts a load counted and
+  nobody has opened yet (`unified_cache_get_planned_unopened_held_bytes`). A model with no context open adds nothing
+  to the second part: its load's zones are still being made.
+- *What is drawn* is counted against the context's own model only (`ggml_sycl_scratch_drawn_by_others`). A context of
+  another model with larger buffers is no share of this one's.
+
+The announcement of a draft carries its dense inputs alone, so its scatter and recurrent-layer scratch are not known
+until the draft itself loads.
+
+A shape's count is taken over the whole model (`ggml_sycl_tensor_info::model_shape_count`,
+`zone_tensor_desc::model_group_cardinality`), not over the tensors in hand. A late inventory holds only what stayed on
+the device, and a draft with two of its five blocks on the CPU had three `ffn_down` weights left: under the per-layer
+threshold, so their f16 copy was planned as a standing RUNTIME buffer of 273.0 MiB and the draft was refused
+(llama.cpp-5ozz).
+
 `onednn_pp_src1_bytes_per_token` counts only the rows the inventory adapter marks:
 a quantized weight that is not an expert stack, of a type the oneDNN PP scratch is
 enabled for and the PP admission serves. That is the set `acquire_onednn_pp_scratch`
@@ -5411,7 +5477,9 @@ serve, so it refused ordinary spills the overcommit guard used to resolve by evi
 The hold is per device, published by the context that owns the buffers
 (`ggml_sycl_planned_scratch_hold_refresh()`) with that context recorded as its owner, falls as the graph-entry walks
 bring each buffer to its plan, and is released by the same context's teardown (`unified_cache_release_planned_scratch_hold`
-clears only a hold its caller published, so one context going away cannot drop what another still needs). The owner is a
+gives back only the caller's part, so one context going away cannot drop what another still needs). The device holds the
+sum of what each context last set, since each has buffers of its own (`llama.cpp-5ozz`), and the plans of the contexts a
+load counted and nobody has opened yet ("Every context of every model", above). The owner is a
 monotonic context id minted at construction (`unified_cache_mint_planned_scratch_owner`), not the context's address,
 which a later context can reuse. The hold bytes, owner, hold-spill counters and the largest-request mark are one
 per-device record behind a mutex, so a set, a release and a take cannot interleave into a torn pair, and one context's
@@ -5510,7 +5578,8 @@ its own. Before this, F3 estimated from a running high-water mark and the driver
 counted spills, and the printed advice from a third walk, so one card could be "fits" to one and "refused" to another
 (B50, Qwen, pinned `-ub 1024`: the refusal named 512, F3 then refused 512).
 The inputs are four facts and nothing else:
-- *The plan* at the rung's `n_ubatch` (`zone_dense_scratch_total_bytes`, the hold).
+- *The plan* at the rung's `n_ubatch` for every context of the context's model (`zone_dense_scratch_bytes_at`), and the
+  hold of the other models' contexts as it stands (`unified_cache_get_planned_scratch_hold_of_others`).
 - *The rung's worst-case request.* The largest spill-capable scheduler compute request the rung itself made, kept per
   `n_ubatch` (`unified_cache_get_hold_rung_requests`) and kept across publishes, so a losing rung's request cannot
   decide another rung and no value carries history from one rung to the next. For a rung nothing has measured it is the
@@ -5691,9 +5760,11 @@ the set of planned buffers, so it would be a second check beside the aggregate o
 
 *Plan inputs are per owner (llama.cpp-45qo).* The per-token and weight maxima and the `n_ubatch` are each model's own
 terms in the planned load terms' owner table (`planned-load-terms.hpp`, canonical contract 12.4), keyed by the model's
-slot and slot generation, which the load-time plan takes from the owner of the load effect the stage holds. The device
-plans each buffer from the largest of each input over the owners on it, so a draft loaded beside a target does not
-shrink the target's plan, and a model live on another device is no part of the merge. An owner's inputs leave with it,
+slot and slot generation, which the load-time plan takes from the owner of the load effect the stage holds. A context
+draws its own owner's plan, and the zone holds every owner's for all of its contexts ("Every context of every model",
+above). The device's own figure for each buffer, from the largest of each input over the owners on it, is a floor of the
+zone requirement, so a draft loaded beside a target does not shrink the target's plan, and a model live on another
+device is no part of the merge. An owner's inputs leave with it,
 at its load's rollback or its slot's release, so a model that unloads while another stays live leaves nothing behind.
 (Until llama.cpp-45qo the inputs were device-global: `zone_dense_scratch_merge_input` kept the larger input while
 another backend context was live and replaced it when none was, so a larger model's inputs outlived it beside a live
@@ -5743,7 +5814,7 @@ larger of the model's current and new values, the load's value included, which h
 ladder settled lower and held a context running below the load's `n_ubatch` to the load's value.
 
 **D2: the plan followed the load-time `n_ubatch`.** Auto-ubatch chooses the real one at context creation, after load.
-The plan is a function of `n_ubatch` (`zone_dense_scratch_total_bytes()`), so the runtime-context transaction, the
+The plan is a function of `n_ubatch` (`zone_dense_scratch_bytes_at()`), so the runtime-context transaction, the
 same transaction that re-plans KV, the non-FA attention scratch and the PP MoE ring and that the auto-ubatch probe
 runs, re-derives it from the inputs the load-time setters were given
 (`unified_cache_replan_planned_dense_scratch()`). That is before any graph records, so it is not growth while

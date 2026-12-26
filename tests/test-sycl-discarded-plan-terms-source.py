@@ -182,44 +182,69 @@ PURE_SIG = "bool zone_runtime_requirement(const zone_runtime_terms & terms, size
 # Each term the getter reads, as the field it hands the pure sum.
 REQ_FIELDS = (
     "terms.base = base;",
-    "terms.moe_host_scatter = moe_host_scatter;",
-    "terms.qwen4_gdn = unified_cache_get_planned_qwen4_gdn_scratch_bytes(device_id);",
+    "terms.moe_host_scatter = scratch.host_scatter;",
+    "terms.qwen4_gdn = scratch.qwen4_gdn;",
     "terms.moe_mmid_device_pool = unified_cache_get_planned_moe_mmid_device_pool_bytes(device_id);",
-    "terms.mmq_src1 = mmq_src1;",
-    "terms.dequant_f16 = dequant_f16;",
+    "terms.mmq_src1 = scratch.mmq_src1;",
+    "terms.dequant_f16 = scratch.dequant_f16;",
     "terms.compute = compute;",
     "terms.state = state;",
     "terms.nextn_dev = unified_cache_get_planned_nextn_dev_bytes(device_id);",
-    "terms.contexts = unified_cache_get_planned_dense_scratch_contexts(device_id);",
 )
 REQ_RETURN = "return zone_runtime_requirement(terms, out);"
-# The terms each context claims for itself, planned once for every context, and the terms that are already totals.
-PURE_CONTEXTS = "const size_t contexts = terms.contexts > 1 ? terms.contexts : 1;"
-PURE_PER_CONTEXT = ("const size_t per_context[] = { terms.moe_host_scatter, terms.qwen4_gdn, terms.mmq_src1, "
-                    "terms.dequant_f16 };")
-PURE_ADDED = "const size_t added[] = { terms.compute, terms.state, terms.moe_mmid_device_pool, terms.nextn_dev };"
+REQ_SCRATCH = "const planned_scratch_totals scratch = unified_cache_get_planned_scratch_totals(device_id);"
+# The scratch each context claims for itself, planned per model for the contexts its load counted (llama.cpp-8873): the
+# model's own set and count, then the totals over the models, and what a plan made outside a load stored beside them.
+MODEL_SCRATCH_SIG = "static zone_model_scratch planned_model_scratch_locked(int device_id, lifecycle::SlotToken owner)"
+MODEL_SET = ("model.set = { dense.q8_bytes, dense.f16_src0_bytes, dense.f16_src1_bytes, "
+             "value(planned_load_term::HOST_SCATTER_BYTES), value(planned_load_term::QWEN4_GDN_BYTES) };")
+MODEL_CONTEXTS = ("model.contexts = std::max<uint32_t>(1, static_cast<uint32_t>(value(planned_load_term::"
+                  "DENSE_SCRATCH_CONTEXTS)));")
+TOTALS_SIG = "static planned_scratch_totals planned_scratch_totals_locked(int device_id)"
+TOTALS = (
+    "const planned_scratch_models models = planned_scratch_models_locked(device_id);",
+    "const zone_scratch_totals sums = zone_model_scratch_totals(models.model, models.count);",
+    "totals.host_scatter = zone_saturating_add(sums.host_scatter, "
+    "unified_cache_get_planned_moe_host_scatter_scratch_bytes(device_id));",
+    "totals.qwen4_gdn = zone_saturating_add(sums.qwen4_gdn, "
+    "unified_cache_get_planned_qwen4_gdn_scratch_bytes(device_id));",
+)
+# The pure totals: each model's set once for each of its contexts, saturating.
+PURE_TOTALS_SIG = "zone_scratch_totals zone_model_scratch_totals(const zone_model_scratch * models, size_t count)"
+PURE_TOTALS = (
+    "const uint32_t contexts = zone_counted_contexts(models[i].contexts);",
+    "total.dense = zone_saturating_add(total.dense, zone_saturating_shares(bytes, contexts));",
+    "total.host_scatter = zone_saturating_add(total.host_scatter, zone_saturating_shares(set.host_scatter, contexts));",
+    "total.qwen4_gdn = zone_saturating_add(total.qwen4_gdn, zone_saturating_shares(set.qwen4_gdn, contexts));",
+)
+PURE_ADDED = ("const size_t added[] = { terms.moe_host_scatter, terms.qwen4_gdn, terms.mmq_src1, terms.dequant_f16, "
+              "terms.compute, terms.state, terms.moe_mmid_device_pool, terms.nextn_dev };")
 PURE_LOOP = (
     "size_t total = terms.base;",
-    "for (const size_t term : per_context) { if (term > (SIZE_MAX - total) / contexts) { return false; } "
-    "total += term * contexts; }",
-    "for (const size_t term : added) { if (term > SIZE_MAX - total) { return false; } total += term; }",
+    "for (const size_t term : added) { if (term == SIZE_MAX || term > SIZE_MAX - total) { return false; } "
+    "total += term; }",
     "*out = total; return true;",
 )
 
 
 def claim_requirement_is_the_pure_sum(uc: str, zs: str) -> bool:
     """The cache's getter reads every RUNTIME term into zone_runtime_terms and returns the pure helper's answer; it
-    adds nothing itself. The helper starts from the base, adds the terms each context claims once for every context
-    and every other term once, each addition checked."""
-    req = fn_body(code(uc), REQ_SIG)
-    pure = fn_body(code(zs), PURE_SIG)
+    adds nothing itself. The scratch a context claims reaches it as totals, each model's own set once for each context
+    that model's load counted. The helper starts from the base and adds every term once, each addition checked, and a
+    total that did not fit is no answer."""
+    c = code(uc)
+    z = code(zs)
+    req = fn_body(c, REQ_SIG)
+    pure = fn_body(z, PURE_SIG)
     return (
         bool(req)
         and bool(pure)
-        and ordered(req, "zone_runtime_terms terms;", *REQ_FIELDS, REQ_RETURN)
+        and ordered(req, REQ_SCRATCH, "zone_runtime_terms terms;", *REQ_FIELDS, REQ_RETURN)
         and "*out" not in req
-        and ordered(pure, "if (out == nullptr) { return false; }", PURE_CONTEXTS, PURE_PER_CONTEXT, PURE_ADDED,
-                    *PURE_LOOP)
+        and ordered(fn_body(c, MODEL_SCRATCH_SIG), MODEL_SET, MODEL_CONTEXTS, "return model;")
+        and ordered(fn_body(c, TOTALS_SIG), *TOTALS, "return totals;")
+        and ordered(fn_body(z, PURE_TOTALS_SIG), *PURE_TOTALS, "return total;")
+        and ordered(pure, "if (out == nullptr) { return false; }", PURE_ADDED, *PURE_LOOP)
     )
 
 
@@ -228,10 +253,10 @@ def claim_requirement_is_the_pure_sum(uc: str, zs: str) -> bool:
 # A struct's signature stops before its brace: fn_body() opens at the first brace after the signature.
 HELPER_SIG = "struct planner_published_terms"
 HELPER_DECLS = (
-    "static planner_published_terms snapshot(int device);",
+    "static planner_published_terms snapshot(int device, lifecycle::SlotToken owner = lifecycle::SlotToken());",
     "void restore(int device) const;",
 )
-SNAPSHOT_SIG = "planner_published_terms planner_published_terms::snapshot(int device)"
+SNAPSHOT_SIG = "planner_published_terms planner_published_terms::snapshot(int device, lifecycle::SlotToken owner)"
 RESTORE_SIG = "void planner_published_terms::restore(int device) const"
 # The planner functions whose bodies the scan reads: the ones that publish a planned term today when
 # compute_placement_plan or compute_multi_device_plan runs. The scan reads these bodies only and follows no call.
@@ -248,7 +273,9 @@ PLANNER_SIGS = (
 # A publish (unified_cache_publish_planned_<term>) computes its term and stores it through
 # unified_cache_set_planned_<term>, so it publishes that term as a setter call does.
 SETTER_RE = re.compile(r"\bunified_cache_(?:set|publish)_planned_(\w+)\(")
-GETTER_INTO_RE = re.compile(r"\bterms\.(\w+) = (?:ggml_sycl::)?unified_cache_get_planned_(\w+)\(device\);")
+GETTER_INTO_RE = re.compile(r"\bterms\.(\w+) = (?:ggml_sycl::)?unified_cache_get_planned_(\w+)\((device(?:, owner)?)\);")
+# The terms a load's model owns: read and written back under the owner the snapshot was taken for, and under no other.
+OWNED_TERMS = {"moe_host_scatter_scratch_bytes", "qwen4_gdn_scratch_bytes"}
 # The terms the planner publishes today; the set the scan finds must hold them, so a scan that read the wrong bodies
 # cannot pass by finding nothing.
 PLANNER_TERMS_TODAY = {
@@ -273,8 +300,9 @@ def planner_published(uc: str) -> set:
 
 def claim_helper_restores_every_planner_term(uc: str, uch: str, gs: str) -> bool:
     """Every term the planner publishes is read by the helper's snapshot into a field and written back by its restore
-    from that field, through the term's own getter and setter. The helper is declared in the cache's header and defined
-    in the cache, and the backend defines no helper of its own."""
+    from that field, through the term's own getter and setter. A term the load's model owns is read and written under
+    that owner. The helper is declared in the cache's header and defined in the cache, and the backend defines no helper
+    of its own."""
     published = planner_published(uc)
     helper = fn_body(code(uch), HELPER_SIG)
     c = code(uc)
@@ -284,7 +312,12 @@ def claim_helper_restores_every_planner_term(uc: str, uch: str, gs: str) -> bool
         return False
     if re.search(r"\bstruct \w*planner_published_terms\b", code(gs)):
         return False
-    field_of = {term: field for field, term in GETTER_INTO_RE.findall(snap)}
+    if "terms.owner = owner;" not in snap:
+        return False
+    getters = GETTER_INTO_RE.findall(snap)
+    if {term for _, term, args in getters if args != "device"} != OWNED_TERMS:
+        return False
+    field_of = {term: field for field, term, _ in getters}
     for term in published:
         field = field_of.get(term)
         call = f"unified_cache_set_planned_{term}("
@@ -292,6 +325,8 @@ def claim_helper_restores_every_planner_term(uc: str, uch: str, gs: str) -> bool
         if field is None or at == -1:
             return False
         args = call_args(restore, at)
+        if term in OWNED_TERMS and args.pop() != "owner":
+            return False
         if not args or args[0] != "device" or not all(a == field or a.startswith(field + ".") for a in args[1:]):
             return False
     return True
@@ -303,7 +338,7 @@ COMPUTE_SIG = "static bool compute_and_store_plan_for_inventory(ggml_backend_syc
 ENTRY_ENSURE = "!ggml_sycl_ensure_load_arena_zones(ctx->device, refusal)) {"
 SNAPSHOT = (
     "const ggml_sycl::planner_published_terms published_before = "
-    "ggml_sycl::planner_published_terms::snapshot(ctx->device);"
+    "ggml_sycl::planner_published_terms::snapshot(ctx->device, g_placement_kv_info.load_owner);"
 )
 FIRST_PLAN = "plan_candidate = plan_single_device(true);"
 FALLBACK = "if (!placed) {"
@@ -495,7 +530,7 @@ def test_witness_getter_sums_its_own_terms():
 
 
 def test_witness_getter_leaves_out_the_host_scatter_term():
-    m = mutate_in(UC, REQ_SIG, "terms.moe_host_scatter = moe_host_scatter;", "")
+    m = mutate_in(UC, REQ_SIG, "terms.moe_host_scatter = scratch.host_scatter;", "")
     assert not claim_requirement_is_the_pure_sum(m, ZS)
 
 
@@ -504,23 +539,39 @@ def test_witness_pure_sum_leaves_out_the_host_scatter_term():
     assert not claim_requirement_is_the_pure_sum(UC, m)
 
 
-def test_witness_pure_sum_counts_one_context():
-    m = mutate_in(ZS, PURE_SIG, "total += term * contexts;", "total += term;")
+def test_witness_pure_totals_count_one_context():
+    m = mutate_in(ZS, PURE_TOTALS_SIG, "zone_saturating_shares(set.host_scatter, contexts)", "set.host_scatter")
     assert not claim_requirement_is_the_pure_sum(UC, m)
 
 
-def test_witness_getter_leaves_out_the_context_count():
-    m = mutate_in(UC, REQ_SIG, "terms.contexts = unified_cache_get_planned_dense_scratch_contexts(device_id);", "")
+def test_witness_a_model_leaves_out_its_context_count():
+    m = mutate_in(UC, MODEL_SCRATCH_SIG, MODEL_CONTEXTS, "")
+    assert not claim_requirement_is_the_pure_sum(m, ZS)
+
+
+def test_witness_a_model_counts_the_devices_contexts():
+    m = mutate_in(UC, MODEL_SCRATCH_SIG, MODEL_CONTEXTS,
+                  "model.contexts = planned_scratch_totals_locked(device_id).contexts;")
+    assert not claim_requirement_is_the_pure_sum(m, ZS)
+
+
+def test_witness_totals_leave_out_a_plan_made_outside_a_load():
+    m = mutate_in(UC, TOTALS_SIG, TOTALS[2], "totals.host_scatter = sums.host_scatter;")
     assert not claim_requirement_is_the_pure_sum(m, ZS)
 
 
 def test_witness_pure_sum_adds_unchecked():
-    m = mutate_in(ZS, PURE_SIG, "if (term > SIZE_MAX - total) { return false; } ", "")
+    m = mutate_in(ZS, PURE_SIG, "if (term == SIZE_MAX || term > SIZE_MAX - total) { return false; } ", "")
+    assert not claim_requirement_is_the_pure_sum(UC, m)
+
+
+def test_witness_pure_sum_answers_a_total_that_did_not_fit():
+    m = mutate_in(ZS, PURE_SIG, "term == SIZE_MAX || ", "")
     assert not claim_requirement_is_the_pure_sum(UC, m)
 
 
 def test_witness_restore_leaves_the_host_scatter_term_published():
-    m = mutate_in(UC, RESTORE_SIG, "unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, scatter);", "")
+    m = mutate_in(UC, RESTORE_SIG, "unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, scatter, owner);", "")
     assert not claim_helper_restores_every_planner_term(m, UCH, GS)
 
 
@@ -528,7 +579,7 @@ def test_witness_snapshot_never_reads_the_host_scatter_term():
     m = mutate_in(
         UC,
         SNAPSHOT_SIG,
-        "terms.scatter = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device);",
+        "terms.scatter = unified_cache_get_planned_moe_host_scatter_scratch_bytes(device, owner);",
         "terms.scatter = 0;",
     )
     assert not claim_helper_restores_every_planner_term(m, UCH, GS)
@@ -538,10 +589,30 @@ def test_witness_restore_writes_a_constant():
     m = mutate_in(
         UC,
         RESTORE_SIG,
-        "unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, scatter);",
-        "unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, 0);",
+        "unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, scatter, owner);",
+        "unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, 0, owner);",
     )
     assert not claim_helper_restores_every_planner_term(m, UCH, GS)
+
+
+def test_witness_restore_writes_an_owned_term_under_no_owner():
+    m = mutate_in(
+        UC,
+        RESTORE_SIG,
+        "unified_cache_set_planned_qwen4_gdn_scratch_bytes(device, qwen4_gdn, owner);",
+        "unified_cache_set_planned_qwen4_gdn_scratch_bytes(device, qwen4_gdn);",
+    )
+    assert not claim_helper_restores_every_planner_term(m, UCH, GS)
+
+
+def test_witness_snapshot_reads_an_owned_term_under_no_owner():
+    m = mutate_in(UC, SNAPSHOT_SIG, "qwen4_gdn_scratch_bytes(device, owner)", "qwen4_gdn_scratch_bytes(device)")
+    assert not claim_helper_restores_every_planner_term(m, UCH, GS)
+
+
+def test_witness_stage_snapshots_under_no_owner():
+    m = mutate(GS, SNAPSHOT, SNAPSHOT.replace(", g_placement_kv_info.load_owner", ""))
+    assert not claim_snapshot_before_the_plan_with_room(m)
 
 
 def test_witness_restore_leaves_the_moe_mmvq_bound_published():

@@ -453,6 +453,12 @@ struct server_slot_stats {
     uint64_t n_draft_accepted    = 0;
     uint64_t n_draft_verif_steps = 0;
 
+    // the rounds among them that verified a tree (--spec-draft-tree)
+    uint64_t n_draft_tree_rounds    = 0;
+    uint64_t n_draft_tree_nodes     = 0;  // nodes offered
+    uint64_t n_draft_tree_accepted  = 0;  // tokens accepted, the sum of the depths reached
+    uint64_t n_draft_tree_depth_max = 0;
+
     // these are absolute timestamps (in us)
     // note: must be signed - they are subtracted before the later ones are set
     int64_t t_start       = 0;

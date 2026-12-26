@@ -221,8 +221,9 @@ the measure cannot take keeps the target's term, with a `[LOAD-PLAN]` WARN.
 Two more figures follow the second context. The state term is measured at the rollback sequences the caller will create
 its contexts with (`llama_model_params::n_rs_seq_hint`). Each context claims its own dense Q8_1 and f16 dequant scratch
 and its own host scatter scratch, and with `GGML_SYCL_QWEN4_FUSED_DECODE=2` its own recurrent-layer scratch, so the
-RUNTIME zone plans those once for each context the load counted on the device (`zone_runtime_terms::contexts`,
-`src/llama-load-measure.h` to `ggml_backend_sycl_load_reserve_compute_term`), and the hold covers the shares no context
+RUNTIME zone plans those once for each context the load counted on the device (`DENSE_SCRATCH_CONTEXTS`,
+`src/llama-load-measure.h` to `ggml_backend_sycl_load_reserve_compute_term`; a second model's own plan is counted beside
+it, `docs/backend/sycl-memory-design.md`, "Every context of every model"), and the hold covers the shares no context
 has drawn yet (`ggml_sycl_planned_scratch_hold_refresh`). The plan assumes the contexts of a device run one at a time
 (canonical contract section 5).
 

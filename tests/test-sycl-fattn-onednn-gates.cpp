@@ -282,6 +282,31 @@ static bool test_planner_direct_mha_contiguous() {
     return true;
 }
 
+// llama.cpp-l7tz: the default floor admits two query rows and refuses one. One row stays on the decode kernel, whose
+// graph is recorded; from 2 rows the oneDNN partition costs what it costs at 8 (B70, Glimmer Q8: 61 to 63 ms a pass at
+// 2 to 8 rows, where the tile kernels took 96 to 120 ms at 2 to 6).
+static bool test_planner_floor_admits_two_rows_not_one() {
+    const char * env   = std::getenv("GGML_SYCL_FA_ONEDNN_MIN_NCOLS");
+    const int    floor = env ? std::atoi(env) : 2;  // the default, written out: a change to it fails here
+
+    for (const int rows : { 1, 2, 7 }) {
+        fattn_params params = mha_like_params();
+        params.ne01         = rows;
+        params.nb02         = params.nb01 * params.ne01;
+        params.nb03         = params.nb02 * params.ne02;
+        const auto plan     = ggml_sycl_flash_attn_ext_onednn_plan(params, params.ne02, params.ne12, params.kv_is_fp8,
+                                                                   /*multi_seq=*/false);
+        if (rows >= floor) {
+            TEST_ASSERT(plan.kind == ggml_sycl_onednn_fa_layout_kind::DIRECT,
+                        "a query at or above the floor (default 2) should take the oneDNN partition");
+        } else {
+            TEST_ASSERT(plan.reason == ggml_sycl_onednn_fa_layout_reason::BELOW_MIN_NCOLS,
+                        "a query below the floor should be refused: by default one row stays on the decode kernel");
+        }
+    }
+    return true;
+}
+
 // Both `reason` assertions below are load-bearing in BOTH states, which they
 // were not before the flip: the old file asserted only the materialize reason,
 // and the DIRECT leg's `reason == OK` went unchecked because TEST_ASSERT
@@ -605,8 +630,8 @@ static bool test_planner_d512_gemma3n_scale_follows_relax_hatch() {
 
 // D=512, MHA (H_q==H_kv so ggml_can_mul_mat's broadcast check is trivially
 // satisfied), no mask -- ggml_sycl_flash_attn_ext_supported() does not
-// require one. ne01=8 meets GGML_SYCL_FA_ONEDNN_MIN_NCOLS' default threshold
-// (prefill-shaped), which is required for the planner to even consider it.
+// require one. ne01=8 is above GGML_SYCL_FA_ONEDNN_MIN_NCOLS' default floor of 2,
+// which is required for the planner to even consider it.
 static ggml_tensor * build_d512_flash_attn_ext_op(ggml_context * ctx, float scale) {
     ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 512, 8, 4, 1);
     ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 512, 16, 4, 1);
@@ -662,11 +687,11 @@ static bool d512_route_expected_admitted() {
         return false;
     }
     // Matches ggml_sycl_flash_attn_ext_onednn_plan()'s own parse
-    // (fattn-onednn.cpp): getenv, atoi, default 8. build_d512_flash_attn_ext_op()
+    // (fattn-onednn.cpp): getenv, atoi, default 2. build_d512_flash_attn_ext_op()
     // fixes ne01=8, so any threshold above 8 rejects it via BELOW_MIN_NCOLS,
     // independent of D=512 admission entirely.
     const char * min_ncols_env = std::getenv("GGML_SYCL_FA_ONEDNN_MIN_NCOLS");
-    const int    min_ncols     = min_ncols_env ? std::atoi(min_ncols_env) : 8;
+    const int    min_ncols     = min_ncols_env ? std::atoi(min_ncols_env) : 2;
     if (8 < min_ncols) {
         return false;
     }
@@ -867,7 +892,7 @@ static bool test_supports_op_admits_d512_tile_decode_shape() {
 
     // ne01=1 (decode), standard 1/sqrt(D) scale -- even a scale oneDNN
     // would otherwise accept can never reach it here: oneDNN's own
-    // GGML_SYCL_FA_ONEDNN_MIN_NCOLS default (8) rejects any ne01<8
+    // GGML_SYCL_FA_ONEDNN_MIN_NCOLS default (2) rejects one query row
     // regardless of scale. This is gemma's actual per-token decode shape
     // for its D=512 global layers, and the reason the tile route matters
     // beyond prefill.
@@ -878,7 +903,7 @@ static bool test_supports_op_admits_d512_tile_decode_shape() {
     if (tile_d512_route_expected_enabled()) {
         TEST_ASSERT(accepted,
                     "a decode-shaped (ne01=1) D=512 FLASH_ATTN_EXT op, F32 Q, standard scale, must be admitted "
-                    "via the tile route -- oneDNN's MIN_NCOLS floor can never serve decode at any scale, so "
+                    "via the tile route -- oneDNN's default floor does not serve decode at any scale, so "
                     "this shape has no route but tile");
     } else {
         TEST_ASSERT(!accepted, "GGML_SYCL_FA_TILE_D512=0/false must decline the decode shape too");
@@ -1355,6 +1380,7 @@ int main() {
     ok &= test_nc_stride_axis_moves_plan_iff_materialize_enabled();
     ok &= test_gqa_nc_stride_equal_d_remains_onednn_eligible();
     ok &= test_planner_direct_mha_contiguous();
+    ok &= test_planner_floor_admits_two_rows_not_one();
     ok &= test_planner_gqa_mismatch_plan_follows_materialize_state();
     ok &= test_planner_mqa_mismatch_plan_follows_materialize_state();
     ok &= test_materialization_descriptor_for_gqa_mismatch();

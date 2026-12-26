@@ -1375,9 +1375,8 @@ std::pair<ModelParams, ComputeParams> GgmlOvDecoder::compute_llm_params(ggml_cgr
     //
     // The KV cache does say. Each cache allocates cache_k_l<N> once at load time with its own cell
     // count: the windowed cache is sized from the window
-    // (PAD(min(size_base, n_swa*(unified ? n_seq_max : 1) + n_ubatch), 256), see
-    // llama_kv_cache_iswa), the full-attention one spans the whole context. Read the LEAF buffer
-    // behind the VIEW rather than the VIEW itself: the leaf extent is a constant per layer, known
+    // (llama_kv_cache_iswa_size_swa(), src/llama-kv-cache-iswa.h), the full-attention one spans the
+    // whole context. Read the LEAF buffer behind the VIEW rather than the VIEW itself: the leaf extent is a constant per layer, known
     // from the first graph onwards, while the view grows with context depth and would invert the
     // comparison at shallow depth.
     //

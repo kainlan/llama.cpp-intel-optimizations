@@ -101,6 +101,7 @@ CLAIM_SIG = "static void ggml_sycl_mmq_src1_claim_plan(ggml_backend_sycl_context
 RING_SIG = "static ggml_sycl_ring_replan_result ggml_sycl_replan_pp_moe_onednn_ring("
 ENSURE_SIG = "inline void * ggml_sycl_runtime_scratch_ensure("
 REQ_SIG = "bool unified_cache_get_planned_runtime_zone_requirement(int device_id, size_t * out)"
+TOTALS_SIG = "static planned_scratch_totals planned_scratch_totals_locked(int device_id)"
 # The pure sum the requirement hands its terms to (zone-sizing.cpp).
 ZONE_REQ_SIG = "bool zone_runtime_requirement(const zone_runtime_terms & terms, size_t * out)"
 
@@ -130,16 +131,17 @@ def claim_transaction_claims_after_commit_before_hold(sycl: str) -> bool:
 
 
 def claim_helper_claims_the_whole_plan(sycl: str) -> bool:
-    """The helper sizes the claim from the published plan (not from any op's demand), through the context's own
-    Q8_1 buffer, and reports a claim it cannot meet instead of aborting or refusing after the publish."""
+    """The helper sizes the claim from the context's own model's published plan (not from any op's demand, nor the
+    device maximum over the models, llama.cpp-5ozz), through the context's own Q8_1 buffer, and reports a claim it
+    cannot meet instead of aborting or refusing after the publish."""
     helper = body(norm(sycl), CLAIM_SIG)
     if not helper:
         return False
-    m = re.search(r"const size_t (\w+) = ggml_sycl::unified_cache_get_planned_mmq_src1_scratch_bytes\((\w+)\);",
-                  helper)
+    m = re.search(r"const ggml_sycl::planned_dense_scratch_plan (\w+) = ggml_sycl_context_dense_scratch\(ctx, (\w+)\); "
+                  r"const size_t (\w+) = \1\.q8_bytes;", helper)
     if not m:
         return False
-    planned, dev = m.group(1), m.group(2)
+    dev, planned = m.group(2), m.group(3)
     skip = f"if ({planned} == 0 || ctx.mmvq_q8_activation_cache.capacity({dev}) >= {planned}) {{ return; }}"
     ensure = f"if (ctx.mmvq_q8_activation_cache.ensure_buffer({planned}, {dev}, *ctx.stream({dev}, 0)) != nullptr)"
     read_at = m.start()
@@ -193,16 +195,25 @@ def claim_ring_admission_subtracts_the_pending_demand(sycl: str) -> bool:
 
 def claim_zone_requirement_folds_in_the_dense_plans(cache: str, zone: str = ZONE) -> bool:
     """The RUNTIME zone is sized for both dense plans on top of the ring, pipeline and control pool: the requirement
-    reads both plans and hands them to the pure sum, which adds them; the zone sizing reads that requirement."""
+    reads both halves from the scratch totals, which count the contexts of the model that asks most of a half
+    (zone_requirement_dense_halves, llama.cpp-8873), and hands them to the pure sum, which adds them; the zone sizing
+    reads that requirement, then grows the zone to every model's sum where the compute term leaves it short."""
     t = norm(cache)
     req = body(t, REQ_SIG)
+    totals = body(t, TOTALS_SIG)
     pure = body(norm(zone), ZONE_REQ_SIG)
-    return (bool(req) and bool(pure)
-            and "const size_t mmq_src1 = unified_cache_get_planned_mmq_src1_scratch_bytes(device_id);" in req
-            and "const size_t dequant_f16 = unified_cache_get_planned_dequant_f16_scratch_bytes(device_id);" in req
-            and "terms.mmq_src1 = mmq_src1;" in req and "terms.dequant_f16 = dequant_f16;" in req
+    return (bool(req) and bool(totals) and bool(pure)
+            and "const planned_scratch_totals scratch = unified_cache_get_planned_scratch_totals(device_id);" in req
+            and "terms.mmq_src1 = scratch.mmq_src1;" in req and "terms.dequant_f16 = scratch.dequant_f16;" in req
             and "return zone_runtime_requirement(terms, out);" in req
             and "terms.mmq_src1, terms.dequant_f16" in pure
+            and "totals.mmq_src1 = halves.mmq_src1; totals.dequant_f16 = halves.dequant_f16; "
+                "totals.dense_models = sums.dense;" in totals
+            and "const zone_dense_halves halves = zone_requirement_dense_halves(models.model, models.count, "
+                "{ unified_cache_get_planned_mmq_src1_scratch_bytes(device_id), "
+                "unified_cache_get_planned_dequant_f16_scratch_bytes(device_id) });" in totals
+            and "zone_runtime_unspillable_bytes(planned_runtime_scratch, planned_compute, dense_max, dense_models, "
+                "&unspillable)" in t
             and re.search(r"unified_cache_get_planned_runtime_zone_requirement\(dev_id, &planned_runtime_scratch\).*?"
                           r"zone_runtime_reserved_bytes\(runtime_floor, planned_runtime_scratch, "
                           r"&runtime_zone\)", t) is not None)
@@ -345,12 +356,24 @@ def test_mutant_ring_admitted_against_the_raw_free_bytes_fails():
 
 def test_mutant_zone_requirement_without_the_q8_plan_fails():
     assert not claim_zone_requirement_folds_in_the_dense_plans(
-        CACHE, _once(ZONE, "terms.mmq_src1, terms.dequant_f16", "terms.dequant_f16"))
+        CACHE, _once(norm(ZONE), "terms.mmq_src1, terms.dequant_f16", "terms.dequant_f16"))
 
 
 def test_mutant_zone_requirement_never_hands_over_the_q8_plan_fails():
     assert not claim_zone_requirement_folds_in_the_dense_plans(
-        re.sub(r"terms\.mmq_src1\s*= mmq_src1;", "", CACHE, count=1), ZONE)
+        _once(norm(CACHE), "terms.mmq_src1 = scratch.mmq_src1;", ""), ZONE)
+
+
+def test_mutant_zone_requirement_counting_one_context_fails():
+    assert not claim_zone_requirement_folds_in_the_dense_plans(
+        _once(norm(CACHE), "totals.mmq_src1 = halves.mmq_src1;",
+              "totals.mmq_src1 = unified_cache_get_planned_mmq_src1_scratch_bytes(device_id);"), ZONE)
+
+
+def test_mutant_zone_sizing_not_growing_to_every_models_sum_fails():
+    assert not claim_zone_requirement_folds_in_the_dense_plans(
+        _once(norm(CACHE), "planned_compute, dense_max, dense_models, &unspillable",
+              "planned_compute, dense_max, dense_max, &unspillable"), ZONE)
 
 
 if __name__ == "__main__":

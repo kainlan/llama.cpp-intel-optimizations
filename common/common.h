@@ -192,6 +192,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V,  // self-speculative decoding with n-gram keys and 4 m-gram values
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
+    COMMON_SPECULATIVE_TYPE_NGRAM_COPY,     // copy lookup for edits and quotes, leaves other rounds to the next type
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
 };
 
@@ -358,6 +359,11 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    int32_t tree_n    = 0;      // draft-dflash2: nodes of the candidate tree verified per round (0 - draft a chain)
+    float   tree_temp = 2.0f;   // softmax temperature over the drafter's scores when the tree is built
+
+    std::string dump_path;      // draft-dflash2: file that gets each round's candidates and the target's verdict
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;
@@ -395,6 +401,10 @@ struct common_params_speculative_ngram_map {
     uint16_t min_hits = 1;  // minimum hits at ngram/mgram lookup for mgram to be proposed
 };
 
+struct common_params_speculative_ngram_copy {
+    int32_t n_max = 63; // longest copy offered in one round, one more row than this is one target pass
+};
+
 struct common_params_speculative_ngram_cache {
     std::string lookup_cache_static;  // path of static ngram cache file for lookup decoding
     std::string lookup_cache_dynamic; // path of dynamic ngram cache file for lookup decoding
@@ -413,6 +423,7 @@ struct common_params_speculative {
     common_params_speculative_ngram_map ngram_simple;
     common_params_speculative_ngram_map ngram_map_k;
     common_params_speculative_ngram_map ngram_map_k4v;
+    common_params_speculative_ngram_copy ngram_copy;
 
     common_params_speculative_ngram_cache ngram_cache;
 
@@ -778,6 +789,7 @@ struct common_params {
     std::vector<int32_t> n_pp;
     std::vector<int32_t> n_tg;
     std::vector<int32_t> n_pl;
+    std::vector<int32_t> n_pw;  // rows per decode pass: not empty selects the pass width sweep
 
     // retrieval params
     std::vector<std::string> context_files; // context files to embed
@@ -1193,6 +1205,7 @@ struct common_batch {
         int32_t      attn_scope = 0; // see llama_batch_ext_set_attn_scope()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+        int32_t      parent = -1;  // index of the parent entry in this batch, see llama_batch_ext_set_parent()
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i

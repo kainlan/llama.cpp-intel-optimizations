@@ -60,6 +60,11 @@ struct zone_tensor_desc {
     bool        has_shape = false;  // when false, ne is meaningless and must not group.
     std::string name;               // DIAGNOSTIC ONLY — never a decision input.
 
+    // How many weights of this type and shape the whole model holds, where the inventory is a subset of the model: the
+    // load's late inventory is the GPU-resident tensors alone, and a family of five blocks with two of them on the CPU
+    // is still a per-layer family. The family's size is max(this, what the inventory counts); 0 leaves the count alone.
+    size_t model_group_cardinality = 0;
+
     // Bytes this tensor occupies once oneDNN has DEQUANTIZED it into the type
     // its matmul reorder consumes. A second authoritative magnitude, not a
     // multiple of `size`: a quantized weight expands on the way into the
@@ -1104,22 +1109,88 @@ zone_walk_buffer_result zone_walk_ensure_dense_buffer(size_t    capacity,
 //
 // Pure: no state, no log.
 
-// Total bytes of the three planned buffers at `n_ubatch`: exactly the sum of zone_mmq_src1_scratch_bytes and
-// both zone_dequant_f16_plan_bytes figures. False on overflow.
-bool zone_dense_scratch_total_bytes(size_t   mmq_bytes_per_token,
-                                    size_t   f16_weight_bytes,
-                                    size_t   f16_src1_bytes_per_token,
-                                    uint32_t n_ubatch,
-                                    size_t * out,
-                                    size_t   f16_src1_head_bytes_per_token = 0);
+// `a` + `b`, or SIZE_MAX when that does not fit: a figure no zone holds, never a smaller one.
+inline size_t zone_saturating_add(size_t a, size_t b) {
+    return b > SIZE_MAX - a ? SIZE_MAX : a + b;
+}
 
-// Largest n_ubatch, a multiple of 32 no larger than `search_max`, whose planned dense scratch plus
-// `other_runtime_bytes` fits `capacity_bytes`. The f16 half is the `f16_count` models' plan at each candidate
-// micro-batch (zone_dequant_f16_planned_at_merged), so a rung where the oneDNN PP scratch refuses a pair it was planned
-// to supply counts the f16 copies that rung draws instead. Zero when not even 32 rows fit.
-uint32_t zone_dense_scratch_largest_ubatch(size_t                           mmq_bytes_per_token,
-                                           const zone_dequant_f16_inputs *  f16,
-                                           size_t                           f16_count,
+// The scratch one backend context keeps in the RUNTIME zone, buffer by buffer: the bytes a model plans for each of its
+// contexts, or the bytes one context's backings hold.
+struct zone_scratch_set {
+    size_t mmq_src1         = 0;  // the dense MMQ/MMVQ Q8_1 src1 buffer
+    size_t dequant_f16_src0 = 0;  // the dense f16 dequant weight copy
+    size_t dequant_f16_src1 = 0;  // the dense f16 dequant activation copy
+    size_t host_scatter     = 0;  // the host-expert MoE scatter scratch
+    size_t qwen4_gdn        = 0;  // the fused Qwen4 recurrent-layer scratch
+};
+
+// One model's scratch on one device: the set each of its contexts draws, and the contexts its load counted (two for a
+// model whose MTP head runs a draft context beside the target; 0, a load that has not said, is one). Every context
+// draws a whole set of its own, so a model takes its set times its contexts and the device's models add up.
+struct zone_model_scratch {
+    zone_scratch_set set;
+    uint32_t         contexts = 1;
+};
+
+// Sets added up, the three dense buffers as one figure.
+struct zone_scratch_totals {
+    size_t dense        = 0;
+    size_t host_scatter = 0;
+    size_t qwen4_gdn    = 0;
+};
+
+// What the `count` models take with every counted context open: each model's set times its contexts, summed over the
+// models. A figure that does not fit is SIZE_MAX, which no zone holds. Pure.
+zone_scratch_totals zone_model_scratch_totals(const zone_model_scratch * models, size_t count);
+
+// What of the sets a model plans for its contexts (`model` for each) `count` of them have drawn from the zone, buffer
+// by buffer: `held` holds what each one's backings have now, and `contexts` is the most shares they can account for. A
+// backing at or above the plan drew its share. A shorter one has not: growth allocates a new backing of the whole plan.
+// Only contexts of this model belong in `held`: another model's backing is that model's share, whatever its size.
+// Saturating like the totals. Pure.
+zone_scratch_totals zone_model_scratch_drawn(const zone_scratch_set & model,
+                                             const zone_scratch_set * held,
+                                             size_t                   count,
+                                             uint32_t                 contexts);
+
+// The two halves of the dense scratch, each in bytes.
+struct zone_dense_halves {
+    size_t mmq_src1    = 0;
+    size_t dequant_f16 = 0;  // both f16 buffers
+};
+
+// The dense scratch the RUNTIME requirement counts beside the compute term, half by half: `device_set`, the largest of
+// each input over the device's models, or one model's own half for all of its contexts where that is more. It is not
+// the models' sum: the compute term is room a compute buffer can give up to a dense set, so the zone sizing compares
+// the sum with the requirement less that term (zone_runtime_unspillable_bytes) and grows the zone where the sum is
+// more. With one model the two figures are the same. Saturating. Pure.
+zone_dense_halves zone_requirement_dense_halves(const zone_model_scratch * models,
+                                                size_t                     count,
+                                                const zone_dense_halves &  device_set);
+
+// One model's inputs to its dense scratch plan, and the contexts that each draw it.
+struct zone_dense_model_inputs {
+    size_t                  mmq_src1_bytes_per_token = 0;
+    zone_dequant_f16_inputs f16;
+    uint32_t                contexts = 1;
+};
+
+// The dense scratch of `count` models planned at `n_ubatch`: the halves zone_requirement_dense_halves counts for the
+// models' plans there, summed. For one model that is its own plan for all of its contexts, and for one context exactly
+// zone_mmq_src1_scratch_bytes and both zone_dequant_f16_plan_bytes figures. The f16 half is each model's plan at
+// `n_ubatch` (zone_dequant_f16_planned_at), and the device's set merges those plans, not the models' inputs
+// (zone_dequant_f16_planned_at_merged), so a micro-batch where the oneDNN PP scratch refuses a pair it was planned to
+// supply counts the f16 copies drawn there instead. False when a figure cannot be sized. Pure.
+bool zone_dense_scratch_bytes_at(const zone_dense_model_inputs *  models,
+                                 size_t                           count,
+                                 const zone_onednn_pp_admission & admission,
+                                 uint32_t                         n_ubatch,
+                                 size_t *                         out);
+
+// Largest n_ubatch, a multiple of 32 no larger than `search_max`, whose planned dense scratch
+// (zone_dense_scratch_bytes_at) plus `other_runtime_bytes` fits `capacity_bytes`. Zero when not even 32 rows fit.
+uint32_t zone_dense_scratch_largest_ubatch(const zone_dense_model_inputs *  models,
+                                           size_t                           count,
                                            const zone_onednn_pp_admission & admission,
                                            size_t                           other_runtime_bytes,
                                            size_t                           capacity_bytes,
@@ -1136,11 +1207,6 @@ struct zone_planned_buffer {
 // while the old backing is still live (it retires behind a queue marker). Zero once every buffer holds its plan.
 // False on overflow.
 bool zone_planned_scratch_hold_bytes(const zone_planned_buffer * buffers, size_t count, size_t * out);
-
-// How many of `contexts` shares of one per-context buffer of `plan` bytes its holders have drawn from the zone:
-// `capacities` holds what each of `count` holders' backing has now. A holder at or above the plan drew its share. A
-// shorter one has not: growth allocates a new backing of the whole plan.
-uint32_t zone_planned_shares_drawn(size_t plan, const size_t * capacities, size_t count, uint32_t contexts);
 
 // Whether a spill-capable RUNTIME request of `size` bytes may take the zone's `available` bytes while `hold`
 // bytes are held. A request that does not may spill exactly as one does when the zone is full.
@@ -1291,6 +1357,9 @@ bool zone_arena_scratch_accepts(const zone_arena_reserve_shape & shape, size_t o
 // published last: a term left behind by a plan that was then discarded is still asked for.
 struct zone_runtime_terms {
     size_t base                 = 0;  // PP pipeline scratch + the ring's RUNTIME part + MoE CONTROL, checked as one sum
+    // The scratch every backend context draws for itself is counted for every context the loads counted: the host
+    // scatter and the Qwen4 recurrent-layer scratch summed over the models (zone_model_scratch_totals), the two dense
+    // halves as zone_requirement_dense_halves counts them.
     size_t moe_host_scatter     = 0;  // the host-expert MoE scatter scratch, published by the placement plan
     size_t qwen4_gdn            = 0;  // the fused Qwen4 recurrent-layer scratch, published by the placement plan
     // The MoE MMID workspace's device pools whose owner is the device, published by the placement plan: a context
@@ -1303,11 +1372,6 @@ struct zone_runtime_terms {
     // The device next-n rows of a load that announces an MTP head: one buffer, whose context allocates it after its
     // compute buffer.
     size_t nextn_dev            = 0;
-
-    // The backend contexts the load runs on the device (two with a counted draft context). Each claims its own host
-    // scatter, Q8_1 src1 and f16 dequant scratch, so those three are planned once per context; the other terms are
-    // already totals. Zero is one context.
-    uint32_t contexts = 1;
 };
 
 // The RUNTIME zone's requirement: the sum of `terms`. False, with *out unwritten, when the sum would wrap or `out` is
@@ -1450,6 +1514,25 @@ bool zone_arena_shortfall_is_reservation_only(const zone_arena_sizes & have,
                                               const zone_arena_sizes & need,
                                               size_t                   onednn_pair_bytes);
 
+// The bytes of a RUNTIME requirement that no other place can serve (llama.cpp-5ozz). The requirement counts the compute
+// term, the room for a scheduler compute buffer, and `dense_max`, the dense scratch zone_requirement_dense_halves
+// answers. The compute buffer has a second place (below). The dense scratch has none, and every context holds its own
+// set, so `dense_models`, each model's own plan times its contexts, summed (zone_model_scratch_totals), stands in
+// `dense_max`'s place. Both count a model's every context, so a context counted in one is taken out with the other.
+// False, writing nothing, when the terms are not parts of the requirement or the sum overflows. Pure.
+bool zone_runtime_unspillable_bytes(size_t   requirement,
+                                    size_t   compute_term,
+                                    size_t   dense_max,
+                                    size_t   dense_models,
+                                    size_t * out);
+
+// The RUNTIME zone a sizing that cannot rebuild checks the built zone against (llama.cpp-5ozz). The compute buffer
+// alone has a second place: the arena's KV zone takes it when RUNTIME does not serve it
+// (alloc_constraints::spill_to_kv_zone_before_raw), and raw device memory when that is full. So a zone of `built_bytes`
+// that holds `unspillable` (zone_runtime_unspillable_bytes) serves as it is, and `built_bytes` is returned; otherwise
+// `runtime_zone`, the zone the plan asks for. Pure.
+size_t zone_arena_kept_runtime_need(size_t built_bytes, size_t runtime_zone, size_t unspillable);
+
 // The pair bytes an ONEDNN zone kept short must keep room for: the pair held in the zone now (`held_pair_bytes`, 0 when
 // none is, or when it lies outside the arena) or the pair plan `kept` describes, whichever is larger. Pure.
 size_t zone_onednn_kept_pair_bytes(const zone_onednn_plan & kept, size_t held_pair_bytes);
@@ -1473,8 +1556,8 @@ zone_onednn_plan zone_onednn_plan_keep_short(const zone_onednn_plan & held,
 // rebuilt arena stores the current figure outright. Pure.
 size_t zone_graph_direct_cap_snapshot_kept(size_t held_bytes, size_t current_bytes);
 
-// Whether a call that kept an ONEDNN zone short logs its WARN: once per load transaction and device. `latched_txn` is
-// the load the device's last WARN was for. A load's stage plans in two passes, and a micro-batch's grow leg asks for
+// Whether a call that kept a zone short (ONEDNN or RUNTIME, each with its own latch) logs its WARN: once per load
+// transaction and device. `latched_txn` is the load the device's last WARN of that kind was for. A load's stage plans in two passes, and a micro-batch's grow leg asks for
 // the zones again, so one kept zone would otherwise warn up to three times. Every call of a staged load carries its
 // transaction, a test's staged load included. A call outside a staged load (`load_txn` 0: a direct planner entry, a
 // test that asks the cache itself, a context's best-effort re-plan, the oneDNN pair's reserve) has no load to latch

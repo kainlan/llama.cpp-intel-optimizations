@@ -746,21 +746,23 @@ struct expect_kernel {
 // log was not kept. Before that, the noonednn and force-tile rows of the cases
 // that existed at d135812c1 were observed on the B50 and B70 there. The other
 // arms' rows were observed on the B50 and B70 when they were written.
+// The default arm's d128_mq4, d128_mq4_row1_masked and d512_mq4 rows follow
+// llama.cpp-l7tz and have not been observed: that arm is registered DISABLED.
 static const expect_kernel expected_kernels[] = {
     { "default",                   "d128_decode",                 "esimd_f16"                            },
     { "default",                   "d128_pp72",                   "onednn"                               },
-    { "default",                   "d128_mq4",                    "tile_f16_ncols4"                      },
+    { "default",                   "d128_mq4",                    "onednn"                               },
     { "default",                   "d64_sinks_decode",            "esimd_f16"                            },
     { "default",                   "d64_sinks_mq4",               "esimd_f16_batched"                    },
     { "default",                   "d64_sinks_pp72",              "xmx_v2_f16_pp_ncols32"                },
     { "default",                   "d256_pp16",                   "onednn"                               },
     { "default",                   "d512_decode",                 "esimd_partitioned"                    },
-    { "default",                   "d512_mq4",                    "tile_d512"                            },
+    { "default",                   "d512_mq4",                    "onednn"                               },
     { "default",                   "d128_decode_all_masked",      "esimd_f16"                            },
     { "default",                   "d64_sinks_decode_all_masked", "esimd_f16"                            },
     { "default",                   "d512_decode_all_masked",      "esimd_partitioned"                    },
     { "default",                   "d128_pp72_row1_masked",       "onednn"                               },
-    { "default",                   "d128_mq4_row1_masked",        "tile_f16_ncols4"                      },
+    { "default",                   "d128_mq4_row1_masked",        "onednn"                               },
     { "default",                   "d64_sinks_mq4_row1_masked",   "esimd_f16_batched"                    },
     { "default",                   "d64_sinks_pp72_row1_masked",  "xmx_v2_f16_pp_ncols32"                },
 
@@ -782,13 +784,21 @@ static const expect_kernel expected_kernels[] = {
     { "noonednn",                  "d128_pp72_softcap",           "xmx_v2_f16_ncols32_large_f32sv_v8"    },
     { "noonednn",                  "d256_pp72_softcap",           "xmx_v2_f16_ncols32_large_f32sv_v8"    },
     { "noonednn",                  "d256_pp16",                   "xmx_v2_f16_ncols16"                   },
+    // With oneDNN off, a few query rows stay on the tile kernels (the default arm's rows name oneDNN).
+    { "noonednn",                  "d128_mq4",                    "tile_f16_ncols4"                      },
+    { "noonednn",                  "d128_mq4_row1_masked",        "tile_f16_ncols4"                      },
+    { "noonednn",                  "d512_mq4",                    "tile_d512"                            },
 
     { "v1pp",                      "d128_pp72",                   "xmx_v1_f16_ncols8_large_kv"           },
     { "v1pp",                      "d128_pp72_row1_masked",       "xmx_v1_f16_ncols8_large_kv"           },
     { "v1pp",                      "d256_pp16",                   "xmx_v2_f16_ncols16"                   },
+    { "v1pp",                      "d128_mq4",                    "tile_f16_ncols4"                      },
+    { "v1pp",                      "d128_mq4_row1_masked",        "tile_f16_ncols4"                      },
+    { "v1pp",                      "d512_mq4",                    "tile_d512"                            },
 
-    // noesimd leaves out d128_pp72, d256_pp16 and d128_pp72_row1_masked: oneDNN
-    // still routes them under this arm, and they stay red until llama.cpp-t0f4.
+    // noesimd leaves out d128_pp72, d256_pp16, d128_pp72_row1_masked, and since the
+    // oneDNN floor is 2 rows also d128_mq4, d128_mq4_row1_masked and d512_mq4:
+    // oneDNN routes them under this arm, and they stay red until llama.cpp-t0f4.
     // noonednn and v1pp cover their native kernels.
     { "noesimd",                   "d128_decode",                 "vec_f16"                              },
     { "noesimd",                   "d64_sinks_decode",            "vec_f16"                              },
@@ -798,11 +808,8 @@ static const expect_kernel expected_kernels[] = {
     { "noesimd",                   "d512_decode_all_masked",      "tile_d512"                            },
     { "noesimd",                   "d64_sinks_mq4",               "xmx_v2_f16_ncols8"                    },
     { "noesimd",                   "d64_sinks_mq4_row1_masked",   "xmx_v2_f16_ncols8"                    },
-    { "noesimd",                   "d128_mq4",                    "tile_f16_ncols4"                      },
-    { "noesimd",                   "d128_mq4_row1_masked",        "tile_f16_ncols4"                      },
     { "noesimd",                   "d64_sinks_pp72",              "xmx_v2_f16_pp_ncols32"                },
     { "noesimd",                   "d64_sinks_pp72_row1_masked",  "xmx_v2_f16_pp_ncols32"                },
-    { "noesimd",                   "d512_mq4",                    "tile_d512"                            },
     // D=64 below the 64-row XMX-v2 PP batch, with ESIMD off and the sinks
     // keeping oneDNN out, reaches the F32-accumulator leaf of Task 23.
     // Observed: B70, 0ad930f0eb.
@@ -1225,14 +1232,16 @@ int main(int, char ** argv) {
         // Prefill of a 72-token prompt into a 256-cell window (oneDNN by default,
         // XMX v2 under GGML_SYCL_FA_ONEDNN=0, XMX v1 with GGML_SYCL_FA_XMX_V1_PP=1).
         { "d128_pp72",         128, 32, 8, 72,  256,  72,   false, false, false, FA_MASK_KIND_CAUSAL,      0   },
-        // Small multi-query batch: the D=128 guard sends it to the tile kernel.
+        // Small multi-query batch: oneDNN by default; with GGML_SYCL_FA_ONEDNN=0 the
+        // D=128 guard sends it to the tile kernel.
         { "d128_mq4",          128, 32, 8, 4,   256,  72,   false, false, false, FA_MASK_KIND_CAUSAL,      0   },
         // GPT-OSS-shaped layers with attention sinks.
         { "d64_sinks_decode",  64,  64, 8, 1,   256,  72,   true,  false, false, FA_MASK_KIND_CAUSAL,      0   },
         { "d64_sinks_mq4",     64,  64, 8, 4,   256,  72,   true,  false, false, FA_MASK_KIND_CAUSAL,      0   },
         { "d64_sinks_pp72",    64,  64, 8, 72,  256,  72,   true,  false, false, FA_MASK_KIND_CAUSAL,      0   },
         { "d256_pp16",         256, 16, 4, 16,  256,  72,   false, false, false, FA_MASK_KIND_CAUSAL,      0   },
-        // gemma4-shaped global layers (ESIMD decode by default, tile_d512 otherwise).
+        // gemma4-shaped global layers. By default one row is ESIMD decode and several
+        // are oneDNN; tile_d512 otherwise.
         { "d512_decode",       512, 8,  2, 1,   256,  72,   false, true,  false, FA_MASK_KIND_CAUSAL,      0   },
         { "d512_mq4",          512, 8,  2, 4,   256,  72,   false, true,  false, FA_MASK_KIND_CAUSAL,      0   },
         // Inkling-2-Mini-shaped prompt layer (GQA 3, per-head window-plus-bias

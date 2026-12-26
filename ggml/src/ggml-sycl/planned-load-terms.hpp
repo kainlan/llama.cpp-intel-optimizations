@@ -8,20 +8,22 @@
 // scheduler's compute buffer), the state term (the context memory on the device's plain buffer type) and the device
 // next-n rows of a load that announces an MTP head. Several models can be live on
 // one device, so each owner keeps its own contribution and the term a device reads is the merge, the largest
-// contribution of the owners on it. Canonical contract 12.4 keys every reset by an explicit owner; here the key is the
-// owner's model slot and slot generation. The slot is reserved and its generation minted when the load transaction
-// begins (lifecycle::Registry::begin_outer), before any reservation runs, so a load in flight and the model it commits
-// to have the same key and nothing moves at commit. An owner's contribution leaves only by its own key: the load's
-// rollback, or the slot's release at teardown.
+// contribution of the owners on it. A figure that every context of a model draws for itself is also read per owner,
+// times that owner's contexts (zone_model_scratch_totals in zone-sizing.hpp). Canonical contract 12.4 keys every reset
+// by an explicit owner; here the key is the owner's model slot and slot generation. The slot is reserved and its
+// generation minted when the load transaction begins (lifecycle::Registry::begin_outer), before any reservation runs,
+// so a load in flight and the model it commits to have the same key and nothing moves at commit. An owner's
+// contribution leaves only by its own key: the load's rollback, or the slot's release at teardown.
 //
 // The dense scratch plan's inputs live here too, so they are kept and dropped by owner like the terms above: the Q8_1
 // src1 bytes per token, the f16 dequant weight maximum and src1 bytes per token, the n_ubatch they are sized at, the
-// number of contexts that draw them, and a flag per buffer for a figure the sizing rejected. unified-cache.cpp sizes
-// each buffer's plan from the merge of each input over the owners whose figure for that buffer was accepted
-// (merged_accepted): one model's overflow does not invalidate the plan of a model already running, and the rejected
-// owner adds nothing to that buffer's plan while it is live. The f16 figures depend on the n_ubatch, because the oneDNN
-// PP scratch supplies a weight's copies only while the pair it asks for fits the zone it was planned in, so the owner
-// also keeps the inputs they are derived from, and a re-plan at another n_ubatch derives them again.
+// number of contexts that draw them, and a flag per buffer for a figure the sizing rejected. So do the host scatter and
+// the Qwen4 recurrent-layer scratch, which each context of a model claims too. unified-cache.cpp sizes each buffer's
+// plan from the merge of each input over the owners whose figure for that buffer was accepted (merged_accepted): one
+// model's overflow does not invalidate the plan of a model already running, and the rejected owner adds nothing to
+// that buffer's plan while it is live. The f16 figures depend on the n_ubatch, because the oneDNN PP scratch supplies a
+// weight's copies only while the pair it asks for fits the zone it was planned in, so the owner also keeps the inputs
+// they are derived from, and a re-plan at another n_ubatch derives them again.
 //
 // An owner's planned n_ubatch is the largest of the values its live backend contexts last published, each context's
 // own entry replaced by its own later publish, or the load's n_ubatch when no context is live (planned_n_ubatch).
@@ -79,6 +81,8 @@ enum class planned_load_term {
     MMQ_SRC1_REJECTED,            // 1: the Q8_1 src1 figure overflowed its sizing
     DEQUANT_F16_REJECTED,         // 1: the f16 dequant figure overflowed its sizing
     DENSE_SCRATCH_CONTEXTS,       // the contexts the load measured over: each draws its own dense scratch
+    HOST_SCATTER_BYTES,           // the host-expert MoE scatter scratch each of the model's contexts claims (cre6)
+    QWEN4_GDN_BYTES,              // the fused Qwen4 recurrent-layer scratch each of them claims (llama.cpp-p1ia)
     NEXTN_DEV_BYTES,              // the device next-n rows of an MTP head's target context (llama.cpp-9gah)
     COUNT,                        // not a term: the number of terms, so a term added above is counted with it
 };
@@ -137,12 +141,18 @@ struct planned_load_terms_replaced {
 
 class planned_load_terms {
   public:
+    // llama.cpp-5ozz: the one slot no model is given, past the registry's: the terms of an announced draft model,
+    // which the target's zones are sized for before the draft is loaded. It merges like any owner.
+    static constexpr uint32_t announced_slot = lifecycle::model_slot_count;
+    static constexpr uint32_t slot_count     = announced_slot + 1;
+
     // Store `values[0..n_values)` as `owner`'s terms on `device`, each replacing the value that owner stored for it
     // before: a re-measure within one owner replaces, it does not merge with itself. All or nothing: false, storing
-    // nothing, for a device out of range, a slot that is not a model slot (lifecycle::buffer_owner_slot and
-    // lifecycle::no_model_slot among them), generation 0, an owner older than a contribution the slot holds on any
-    // device, a null or empty value list, or a term out of range. A newer owner of the slot removes every older
-    // contribution of the slot, on every device, whole; the generation removed on each device is written to `replaced`.
+    // nothing, for a device out of range, a slot that is neither a model slot nor announced_slot
+    // (lifecycle::buffer_owner_slot and lifecycle::no_model_slot among them), generation 0, an owner older than a
+    // contribution the slot holds on any device, a null or empty value list, or a term out of range. A newer owner of
+    // the slot removes every older contribution of the slot, on every device, whole; the generation removed on each
+    // device is written to `replaced`.
     bool set(int                             device,
              lifecycle::SlotToken            owner,
              const planned_load_term_value * values,
@@ -249,6 +259,22 @@ class planned_load_terms {
         return c == nullptr || (context != 0 && (context_index(*c, context) >= 0 || context_index(*c, 0) >= 0));
     }
 
+    // The owner backend context `context` is recorded for on `device`, into `*owner`. False, writing nothing, when no
+    // owner there holds an entry for it.
+    bool context_owner(int device, uint64_t context, lifecycle::SlotToken * owner) const {
+        if (!device_in_range(device) || context == 0 || owner == nullptr) {
+            return false;
+        }
+        for (uint32_t slot = 0; slot < slot_count; ++slot) {
+            const planned_load_term_contribution & c = contributions_[device][slot];
+            if (c.generation != 0 && context_index(c, context) >= 0) {
+                *owner = lifecycle::SlotToken{ slot, c.generation };
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Remove backend context `context`'s entry on `device` (the context released its hold or is destroyed), writing
     // the owner it was recorded for to `*owner` (may be null). A backend context publishes for one model, so at most
     // one owner holds it. True when an entry was removed.
@@ -256,7 +282,7 @@ class planned_load_terms {
         if (!device_in_range(device) || context == 0) {
             return false;
         }
-        for (uint32_t slot = 0; slot < lifecycle::model_slot_count; ++slot) {
+        for (uint32_t slot = 0; slot < slot_count; ++slot) {
             planned_load_term_contribution & c = contributions_[device][slot];
             const int                        i = c.generation != 0 ? context_index(c, context) : -1;
             if (i < 0) {
@@ -288,21 +314,21 @@ class planned_load_terms {
         return out != 0 ? out : c->values[static_cast<int>(planned_load_term::DENSE_SCRATCH_LOAD_N_UBATCH)];
     }
 
-    // Whether `owner` holds a contribution on `device` with at least one backend context's n_ubatch recorded there: a
-    // model with a live context on the device, whose graphs run under whatever the device's zones admit now. False for
-    // an owner that holds nothing there or an argument out of range.
-    bool context_live(int device, lifecycle::SlotToken owner) const {
+    // How many backend contexts of `owner` have their n_ubatch recorded on `device`: the model's live contexts there. 0
+    // for an owner that holds nothing there or an argument out of range.
+    uint32_t contexts_live(int device, lifecycle::SlotToken owner) const {
         const planned_load_term_contribution * c = owned(device, owner);
-        if (c == nullptr) {
-            return false;
-        }
-        for (const planned_context_n_ubatch & entry : c->contexts) {
-            if (entry.context != 0) {
-                return true;
+        uint32_t                               n = 0;
+        if (c != nullptr) {
+            for (const planned_context_n_ubatch & entry : c->contexts) {
+                n += entry.context != 0 ? 1 : 0;
             }
         }
-        return false;
+        return n;
     }
+
+    // Whether `owner` has a live context on `device`, whose graphs run under whatever the device's zones admit now.
+    bool context_live(int device, lifecycle::SlotToken owner) const { return contexts_live(device, owner) != 0; }
 
     // Call `f(owner)` for each owner holding a contribution on `device`, in slot order: the owners a device-wide
     // re-plan walks. Nothing for a device out of range.
@@ -310,7 +336,7 @@ class planned_load_terms {
         if (!device_in_range(device)) {
             return;
         }
-        for (uint32_t slot = 0; slot < lifecycle::model_slot_count; ++slot) {
+        for (uint32_t slot = 0; slot < slot_count; ++slot) {
             const uint64_t generation = contributions_[device][slot].generation;
             if (generation != 0) {
                 f(lifecycle::SlotToken{ slot, generation });
@@ -348,9 +374,7 @@ class planned_load_terms {
         return static_cast<int>(term) >= 0 && static_cast<int>(term) < planned_load_term_count;
     }
 
-    static bool is_model_owner(lifecycle::SlotToken owner) {
-        return owner.slot < lifecycle::model_slot_count && owner.generation != 0;
-    }
+    static bool is_model_owner(lifecycle::SlotToken owner) { return owner.slot < slot_count && owner.generation != 0; }
 
     // `owner`'s contribution on `device`, or null when another generation of its slot (or none) holds it or the
     // arguments are out of range.
@@ -407,7 +431,7 @@ class planned_load_terms {
             return 0;
         }
         size_t out = 0;
-        for (uint32_t slot = 0; slot < lifecycle::model_slot_count; ++slot) {
+        for (uint32_t slot = 0; slot < slot_count; ++slot) {
             const planned_load_term_contribution & c = contributions_[device][slot];
             if (slot == skipped || c.generation == 0 || (filter != no_filter && c.values[filter] != 0)) {
                 continue;
@@ -420,7 +444,7 @@ class planned_load_terms {
         return out;
     }
 
-    planned_load_term_contribution contributions_[GGML_SYCL_MAX_DEVICES][lifecycle::model_slot_count]{};
+    planned_load_term_contribution contributions_[GGML_SYCL_MAX_DEVICES][slot_count]{};
 };
 
 }  // namespace ggml_sycl

@@ -20,7 +20,8 @@
 // SHAPE: this is the exact shape the D=512 route has no alternative for.
 // ggml_sycl_flash_attn_ext_supported() (fattn.cpp) admits D=512 only via
 // EITHER the oneDNN SDPA route (llama.cpp-jahv, requires ne01 >=
-// GGML_SYCL_FA_ONEDNN_MIN_NCOLS, default 8) or this file's two routes
+// GGML_SYCL_FA_ONEDNN_MIN_NCOLS, default 2; main() raises it to 8, so that
+// the ne01=4 case still reaches the tile route) or this file's two routes
 // (llama.cpp-dtpk's tile, llama.cpp-zwsj's ESIMD tier, no ne01 floor).
 // At ne01=1 (decode) the oneDNN route is structurally unreachable
 // regardless of scale. This mirrors test-sycl-fattn-onednn-gates.cpp's own
@@ -671,6 +672,9 @@ int main(int, char ** argv) {
     // run_state_in_child()'s own re-exec below so ONEAPI_DEVICE_SELECTOR is
     // already inherited and that per-state child does not re-trigger it.
     sycl_test_selector_fallback(argv, "level_zero:1");
+
+    // This file guards the tile and ESIMD routes. At the default floor of 2 query rows the ne01=4 case would take oneDNN.
+    setenv("GGML_SYCL_FA_ONEDNN_MIN_NCOLS", "8", 1);
 
     // GGML_SYCL_FA_D512_DECODE_ESIMD_TEST_STATE is this file's own sentinel
     // (never read by production code), set only by run_state_in_child()

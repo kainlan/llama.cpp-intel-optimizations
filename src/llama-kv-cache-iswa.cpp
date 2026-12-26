@@ -146,6 +146,26 @@ llama_pos llama_kv_cache_iswa::seq_pos_max(llama_seq_id seq_id) const {
     return kv_swa->seq_pos_max(seq_id);
 }
 
+bool llama_kv_cache_iswa::get_can_tree() const {
+    return kv_base->get_can_tree() && kv_swa->get_can_tree();
+}
+
+bool llama_kv_cache_iswa::seq_tree_pending(llama_seq_id seq_id) const {
+    return kv_base->seq_tree_pending(seq_id) || kv_swa->seq_tree_pending(seq_id);
+}
+
+bool llama_kv_cache_iswa::seq_commit_path(llama_seq_id seq_id, llama_pos pos_next, int32_t leaf) {
+    // both or neither
+    if (!kv_base->seq_can_commit_path(seq_id, pos_next, leaf) || !kv_swa->seq_can_commit_path(seq_id, pos_next, leaf)) {
+        return false;
+    }
+
+    kv_base->seq_commit_path(seq_id, pos_next, leaf);
+    kv_swa ->seq_commit_path(seq_id, pos_next, leaf);
+
+    return true;
+}
+
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = kv_base->memory_breakdown();
     for (const auto & buft_size : kv_swa->memory_breakdown()) {

@@ -12,13 +12,18 @@
 // The row count of a ubatch says nothing on its own. A prompt split into ubatches ends in a remainder of a few rows:
 // that call carries more than 4 tokens, or does not ask for every output, so it is not a check batch. Parallel
 // sequences decoding one token each are not one either.
+//
+// Nor is a batch with a token tree (llama_batch_ext_set_parent()), though it checks a draft too. Its rows are not a
+// chain: branches share positions and must not see each other, which only the attention mask says. The decode paths a
+// marked graph takes at 2 to 4 rows were checked with chains alone, so a tree of any size keeps the prompt path.
 inline bool llama_is_check_batch(uint32_t n_tokens_batch,
                                  uint32_t n_outputs_batch,
                                  uint32_t n_tokens_ubatch,
                                  uint32_t n_seqs_ubatch,
                                  bool     causal_attn,
-                                 bool     embeddings) {
-    return causal_attn && !embeddings && n_tokens_batch >= 2 && n_tokens_batch <= 4 &&
+                                 bool     embeddings,
+                                 bool     token_tree) {
+    return causal_attn && !embeddings && !token_tree && n_tokens_batch >= 2 && n_tokens_batch <= 4 &&
            n_outputs_batch == n_tokens_batch && n_tokens_ubatch >= 2 && n_seqs_ubatch == 1;
 }
 

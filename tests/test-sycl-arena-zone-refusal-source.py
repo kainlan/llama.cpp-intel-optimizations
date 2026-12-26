@@ -234,6 +234,7 @@ def claim_zone_figures_are_the_refusals_reading(uc: str) -> bool:
 
 # The requirement sums only the ring's share outside the shared KV zone, so the line prints that share as moe_onednn
 # and the KV share apart, from the same getters the requirement reads.
+SCRATCH_TOTALS = "const planned_scratch_totals scratch_totals = unified_cache_get_planned_scratch_totals(dev_id);"
 RING_IN_KV = "const size_t ring_in_kv = unified_cache_get_planned_pp_moe_onednn_kv_zone_bytes(dev_id);"
 RING_IN_RUNTIME = (
     "const size_t ring_in_runtime = planned_pp_moe_onednn > ring_in_kv ? planned_pp_moe_onednn - ring_in_kv : 0;"
@@ -246,7 +247,9 @@ def claim_runtime_line_names_every_term(uc: str) -> bool:
     k = ens.find(RUNTIME_LINE)
     e = ens.find(");", k) if k != -1 else -1
     line = ens[k:e] if e != -1 else ""
-    return ordered(ens, RING_IN_KV, RING_IN_RUNTIME, RUNTIME_LINE) and ordered(
+    # The scratch each context draws comes from the one read of the totals the requirement is made of, every model's
+    # plan times its contexts, and the line says over how many contexts.
+    return ordered(ens, SCRATCH_TOTALS, RING_IN_KV, RING_IN_RUNTIME, RUNTIME_LINE) and ordered(
         line,
         "moe_onednn=%.1f MB, moe_onednn_in_kv=%.1f MB, ",
         "planned_pp_pipeline / (1024.0 * 1024.0), ",
@@ -260,11 +263,13 @@ def claim_runtime_line_names_every_term(uc: str) -> bool:
             "moe_mmid_pool=%.1f MB",
             "mmq_src1=%.1f MB",
             "dequant_f16=%.1f MB",
-            "unified_cache_get_planned_moe_host_scatter_scratch_bytes(dev_id) / 1024.0",
-            "unified_cache_get_planned_qwen4_gdn_scratch_bytes(dev_id) / 1024.0",
+            "scratch_totals.host_scatter / 1024.0",
+            "scratch_totals.qwen4_gdn / 1024.0",
             "unified_cache_get_planned_moe_mmid_device_pool_bytes(dev_id)",
-            "unified_cache_get_planned_mmq_src1_scratch_bytes(dev_id)",
-            "unified_cache_get_planned_dequant_f16_scratch_bytes(dev_id)",
+            "scratch_totals.mmq_src1 / (1024.0 * 1024.0)",
+            "scratch_totals.dequant_f16 / (1024.0 * 1024.0)",
+            "dense_contexts=%u",
+            "scratch_totals.contexts",
         )
     )
 
