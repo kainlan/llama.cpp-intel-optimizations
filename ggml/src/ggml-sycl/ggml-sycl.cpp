@@ -54749,9 +54749,11 @@ static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {
     // same graph again whenever the shape alternates, and init_tensor then
     // adopts the parked extra for the tensor with the same plan-slot key instead
     // of creating one. Parking moves nothing: the extra keeps the reference its
-    // entry held and the buffer still owns it. The next reset releases whatever
-    // was not adopted, so (a) above holds with one generation more lag, and (b)
-    // is unchanged. Only an extra nobody else references takes part (refcount 1,
+    // entry held and the buffer still owns it. A tensor with no match takes any
+    // parked extra and resets it, which drops the old extra's handles during the
+    // allocation rather than at a reset (llama.cpp-lre8); (b) covers that, since
+    // a parked extra names no storage but this buffer's. The next reset releases
+    // what nothing took. Only an extra nobody else references takes part (refcount 1,
     // no weight extension, not runtime-minted), and only while it names no
     // storage but this buffer's: a copy the old graph published on another
     // device would be stale in the next one. Any other is released as before.
