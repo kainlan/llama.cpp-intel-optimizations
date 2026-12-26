@@ -1287,6 +1287,46 @@ zone_sizes sizes_of(const unified_cache & cache) {
     return { cache.zone_capacity(vram_zone_id::ONEDNN), cache.zone_capacity(vram_zone_id::RUNTIME) };
 }
 
+// What a draft context of DRAFT_DENSE draws at `n_ubatch`.
+size_t draft_set_bytes(uint32_t n_ubatch) {
+    size_t q8 = 0, src0 = 0, src1 = 0;
+    CHECK(zone_mmq_src1_scratch_bytes(DRAFT_DENSE.q8_per_token, n_ubatch, &q8) &&
+              zone_dequant_f16_plan_bytes(DRAFT_DENSE.f16_bytes, DRAFT_DENSE.f16_per_token, n_ubatch, &src0, &src1),
+          "the draft's set sizes");
+    return q8 + src0 + src1;
+}
+
+// llama.cpp-5ozz: the target's compute buffers are placed while the draft is only announced. Its set is held beside the
+// publishing context's own, on each device it was announced for, and the hold's records stay that context's.
+void test_announced_draft_hold() {
+    const uint64_t context = unified_cache_mint_planned_scratch_owner();
+    unified_cache_set_planned_scratch_hold(DEVICE, 10 * MIB, context);
+    unified_cache_hold_announced_draft_scratch(DEVICE);
+    CHECK(unified_cache_get_planned_scratch_hold(DEVICE) == 10 * MIB, "no announcement, nothing more is held");
+
+    publish_dense(unified_cache_draft_terms_owner(), DRAFT_DENSE, 512);
+    CHECK(unified_cache_set_planned_mmq_src1_scratch(DEVICE + 1, unified_cache_draft_terms_owner(),
+                                                     DRAFT_DENSE.q8_per_token, 512),
+          "the draft's row plans on a second device");
+    for (const int device : { DEVICE, DEVICE + 1 }) {
+        unified_cache_hold_announced_draft_scratch(device);
+        unified_cache_hold_announced_draft_scratch(device);  // a second publish adds it once
+    }
+    size_t   held  = 0;
+    uint64_t owner = 0;
+    unified_cache_get_planned_scratch_hold_state(DEVICE, &held, &owner);
+    CHECK(held == 10 * MIB + draft_set_bytes(512) && owner == context,
+          "held beside the context's own part, the hold's owner unchanged");
+    CHECK(unified_cache_get_planned_scratch_hold(DEVICE + 1) != 0, "and on the second device");
+    unified_cache_clear_draft_announcement();
+    CHECK(unified_cache_get_planned_scratch_hold(DEVICE) == 10 * MIB &&
+              unified_cache_get_planned_scratch_hold(DEVICE + 1) == 0,
+          "a withdrawn announcement takes its part from every device");
+    CHECK(unified_cache_release_planned_scratch_hold(DEVICE, context) &&
+              unified_cache_get_planned_scratch_hold(DEVICE) == 0,
+          "and the context's teardown leaves nothing held");
+}
+
 // The target's load: its own terms, and the announced draft's. Returns the cache, its zones built.
 unified_cache * load_target(sycl::queue &               q,
                             const dense_terms &         target,
@@ -1305,8 +1345,12 @@ unified_cache * load_target(sycl::queue &               q,
     publish_dense(unified_cache_draft_terms_owner(), DRAFT_DENSE, 512);
     unified_cache_announce_draft_onednn(DEVICE, draft_pair, GRAPH);
     CHECK(unified_cache_ensure_planned_arena_zones(DEVICE), "the target's zones build");
-    // the announcement holds until the target's first context is open, so the draft's own load does not see it
+    // The target's first context publishes while the announcement stands: the draft's set is held beside what its
+    // compute buffers are placed against. The announcement goes before the draft's own load, and the part with it.
+    unified_cache_hold_announced_draft_scratch(DEVICE);
+    CHECK(unified_cache_get_planned_scratch_hold(DEVICE) == draft_set_bytes(512), "the announced draft's set is held");
     unified_cache_clear_draft_announcement();
+    CHECK(unified_cache_get_planned_scratch_hold(DEVICE) == 0, "and goes with the announcement");
     return cache;
 }
 
@@ -1321,6 +1365,7 @@ alloc_owner hold_arena() {
 // MiB, RUNTIME 698.9 MiB). Its context opens at 2048, and the draft's load then asks for a RUNTIME zone of 812.3 MiB,
 // its compute term among it, that the built zone does not hold.
 void test_zones_of_the_q4_pair(sycl::queue & q) {
+    test_announced_draft_hold();
     const zone_onednn_pp_pair target_pair = onednn_pair(0, 512);
     const zone_onednn_pp_pair draft_pair  = onednn_pair(39936, 512);
     unified_cache *           cache       = load_target(q, TARGET_DENSE, COMPUTE, target_pair, draft_pair);
