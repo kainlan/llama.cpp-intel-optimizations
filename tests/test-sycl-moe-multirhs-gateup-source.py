@@ -67,7 +67,9 @@ def test_production_dispatch_has_inputs_needed_for_same_expert_policy() -> None:
     assert "total_batches" in dispatch
     assert "num_tokens" in dispatch
     assert "ggml_sycl_graph_recording_active()" in dispatch
-    assert "ne12 == 1 && !pp_profile" in dispatch
+    # g7v8: the one-row decode and the few-rows route (rows_decode) are the decode calls; the prompt route is not.
+    assert "decode_rows    = ne12 == 1 || rows_decode;" in dispatch
+    assert "decode_rows && !pp_profile" in dispatch
 
 
 def test_multirhs_requires_same_expert_contract_text() -> None:

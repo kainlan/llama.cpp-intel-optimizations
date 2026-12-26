@@ -7663,6 +7663,35 @@ set_tests_properties(test-sycl-mxfp4-stored-gemm-soa-small-m PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 300
 )
+
+# llama.cpp-g7v8: a pass of 2 to R rows on the decode route has each row's bits of the one-row decode (the fused
+# gate+up+GLU and cached-Q8 down dispatchers on random MXFP4 experts). No model; runs GPU kernels.
+add_executable(test-sycl-moe-rows-decode-device
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-moe-rows-decode-device.cpp
+)
+target_include_directories(test-sycl-moe-rows-decode-device PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-sycl-moe-rows-decode-device PRIVATE "-fsycl" "-Wno-narrowing")
+target_link_options(test-sycl-moe-rows-decode-device PRIVATE "-fsycl")
+target_compile_definitions(test-sycl-moe-rows-decode-device PRIVATE
+    GGML_SYCL_WARP_SIZE=32
+    GGML_SYCL_DNNL=${GGML_SYCL_DNNL}
+)
+target_link_libraries(test-sycl-moe-rows-decode-device PRIVATE ggml-base ggml ggml-cpu ggml-sycl)
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-moe-rows-decode-device PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+add_test(NAME test-sycl-moe-rows-decode-device COMMAND test-sycl-moe-rows-decode-device)
+set_tests_properties(test-sycl-moe-rows-decode-device PROPERTIES
+    LABELS "sycl;mxfp4;moe;g7v8"
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 300
+)
 endif() # static SYCL backend fixture
 
 if (NOT GGML_BACKEND_DL)

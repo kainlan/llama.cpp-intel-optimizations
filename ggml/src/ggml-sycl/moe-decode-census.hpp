@@ -25,7 +25,7 @@ enum moe_decode_census_path : int {
     MOE_DECODE_CENSUS_DEVICE_SCHED,      // GGML_SYCL_MMID_SCHED device scheduler
     MOE_DECODE_CENSUS_DIRECT_RESIDENT,   // MMVQ over the resident ids, "[MOE-ROUTE] decode direct"
     MOE_DECODE_CENSUS_HYBRID_CHAINED,    // early event-chained hybrid route that returned true
-    MOE_DECODE_CENSUS_PAIR_GLU,          // fused pair-GLU decode block
+    MOE_DECODE_CENSUS_PAIR_GLU,          // fused pair-GLU decode block, a one-row pass or a pass of a few rows
     MOE_DECODE_CENSUS_PRECOMPUTED_SKIP,  // prompt node a precomputed island already answered
     MOE_DECODE_CENSUS_RETAINED,          // the main body: ids to host, host job or per-expert dispatch
     MOE_DECODE_CENSUS_REENTRY_DEFERRED,  // first pass that asked for the direct re-entry; its second pass is not counted.

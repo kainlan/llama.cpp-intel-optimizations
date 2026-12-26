@@ -697,6 +697,9 @@ ALLOW: dict[str, tuple[int, str]] = {
     "submit:mmvq.cpp:mul_mat_vec_q2_K_q8_1_sycl": (1, kernel(VECTOR)),
     "submit:mmvq.cpp:mul_mat_vec_q3_K_q8_1_sycl": (1, kernel(VECTOR)),
     "submit:mmvq.cpp:mul_mat_vec_q4_1_q8_1_sycl": (1, kernel(VECTOR)),
+    "submit:mmvq.cpp:mul_mat_vec_q4_K_q8_1_rows_sycl/submit": (
+        1, "mul_mat_vec_q4_K_q8_1_rows_sycl passes its submit lambda to ggml_sycl_profile_submit as "
+           "mulmat.mmvq.q4_k_aos"),
     "submit:mmvq.cpp:mul_mat_vec_q4_K_q8_1_sycl/submit": (
         1, "mul_mat_vec_q4_K_q8_1_sycl passes its submit lambda to ggml_sycl_profile_submit as mulmat.mmvq.q4_k_aos"),
     "submit:mmvq.cpp:mul_mat_vec_q5_0_q8_1_sycl": (1, kernel(VECTOR)),
