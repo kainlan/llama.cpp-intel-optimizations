@@ -73,12 +73,17 @@ LLAMA_CTX = read("src/llama-context.cpp")
 
 def body(text: str, signature: str) -> str:
     """The brace-balanced body of the first definition whose normalized text starts with `signature` (string
-    literals are skipped while balancing). Empty when there is none."""
+    literals are skipped while balancing). A declaration ahead of it, which reaches its ';' before a '{', is not one.
+    Empty when there is none."""
     at = text.find(signature)
+    while at >= 0:
+        open_at = text.find("{", at + len(signature))
+        if open_at < 0:
+            return ""
+        if ";" not in text[at + len(signature):open_at]:
+            break
+        at = text.find(signature, at + len(signature))
     if at < 0:
-        return ""
-    open_at = text.find("{", at + len(signature))
-    if open_at < 0:
         return ""
     depth = 0
     i = open_at
@@ -177,6 +182,8 @@ DROP_DECL = "bool unified_cache_drop_planned_load_terms(lifecycle::SlotToken own
 DROP_DEF = "bool unified_cache_drop_planned_load_terms(lifecycle::SlotToken owner) noexcept {"
 STALE_LOOP = "for (int stale_device = 0; stale_device < GGML_SYCL_MAX_DEVICES; ++stale_device) {"
 # The owner store's shape, with its local names captured rather than pinned.
+# The pure sum's check of one term: SIZE_MAX is a figure the owners' sum could not hold, refused at any total.
+TERM_CHECK = "if (term == SIZE_MAX || term > SIZE_MAX - total) { return false; }"
 GUARD_RE = re.compile(r"std::lock_guard<std::mutex> \w+\(g_planned_load_terms\.mutex\);")
 OWNER_SET_RE = re.compile(r"if \(!store_locked\(&(\w+)\)\) \{ return false; \}")
 TERM_STORE_RE = re.compile(
@@ -316,8 +323,8 @@ def claim_requirement_folds_in_the_term(cache: str, zone: str = ZONE) -> bool:
     return (bool(req) and bool(pure)
             and ordered(req, "const size_t compute = unified_cache_get_planned_compute_term_bytes(device_id);",
                         "terms.compute = compute;", "return zone_runtime_requirement(terms, out);")
-            and ordered(pure, "added[] = { terms.compute,", "for (const size_t term : added)",
-                        "if (term > SIZE_MAX - total) { return false; }", "total += term;"))
+            and ordered(pure, "added[] = {", "terms.dequant_f16, terms.compute,", "for (const size_t term : added)",
+                        TERM_CHECK, "total += term;"))
 
 
 def claim_ring_leaves_the_term_room(sycl: str) -> bool:
@@ -687,7 +694,7 @@ def test_mutant_publish_for_one_device_only_fails():
 
 def test_mutant_requirement_without_the_term_fails():
     assert not claim_requirement_folds_in_the_term(
-        CACHE, _once(ZONE, "{ terms.compute, terms.state,", "{ terms.state,"))
+        CACHE, _once(ZONE, "terms.dequant_f16, terms.compute,", "terms.dequant_f16,"))
 
 
 def test_mutant_requirement_never_hands_over_the_term_fails():
@@ -696,7 +703,12 @@ def test_mutant_requirement_never_hands_over_the_term_fails():
 
 def test_mutant_requirement_unchecked_fails():
     assert not claim_requirement_folds_in_the_term(
-        CACHE, _once(ZONE, "if (term > SIZE_MAX - total) { return false; }", ""))
+        CACHE, _once(ZONE, TERM_CHECK, ""))
+
+
+def test_mutant_requirement_taking_a_figure_that_did_not_fit_fails():
+    assert not claim_requirement_folds_in_the_term(
+        CACHE, _once(ZONE, TERM_CHECK, "if (term > SIZE_MAX - total) { return false; }"))
 
 
 def test_mutant_ring_not_charged_the_term_fails():
@@ -975,7 +987,7 @@ def claim_requirement_folds_in_the_state_term(cache: str, zone: str = ZONE) -> b
                         "terms.state = state;", "return zone_runtime_requirement(terms, out);")
             # Not "terms.state }": a later term may follow the state term in the list; the claim is its place after
             # the compute term.
-            and ordered(pure, "terms.compute, terms.state", "if (term > SIZE_MAX - total) { return false; }",
+            and ordered(pure, "terms.compute, terms.state", TERM_CHECK,
                         "total += term;"))
 
 
@@ -1062,7 +1074,7 @@ def test_mutant_requirement_never_hands_over_the_state_term_fails():
 
 def test_mutant_requirement_state_unchecked_fails():
     assert not claim_requirement_folds_in_the_state_term(
-        CACHE, _once(ZONE, "if (term > SIZE_MAX - total) { return false; }", ""))
+        CACHE, _once(ZONE, TERM_CHECK, ""))
 
 
 def test_mutant_ring_not_charged_the_state_fails():
