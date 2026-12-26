@@ -257,6 +257,9 @@ EXCLUDED_FILES = {
     "lightning-indexer-kernel.hpp": "the lightning indexer (lightning-indexer.cpp): " + NOT_BUILT,
     "set_rows_paged.hpp": "SET_ROWS_PAGED (included by ggml-sycl.cpp, which dispatches GGML_OP_SET_ROWS_PAGED to "
                           "ggml_sycl_op_set_rows_paged): " + NOT_BUILT,
+    "dflash-conv.cpp": "the DFlash-2 drafter's grouped convolution in one launch: the graph walk (ggml-sycl.cpp, "
+                       "fusion site bit 11) runs it on the chain build_dflash2_conv (src/models/dflash2.cpp) "
+                       "builds, which the qwen4exp graph does not build",
     "dmmv.cpp": "dequantize-mul-mat-vec, the one-row (decode) MUL_MAT route",
     "dmmv-esimd.hpp": "dequantize-mul-mat-vec in ESIMD, the one-row (decode) MUL_MAT route",
     "gpu-sampler.hpp": "sampling (ggml_sycl_sample_token*), after the graph",

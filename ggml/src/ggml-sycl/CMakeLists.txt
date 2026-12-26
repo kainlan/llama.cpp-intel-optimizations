@@ -1267,8 +1267,10 @@ endif()
 
 # The Glimmer Q4_K prompt projections (q4-prompt.cpp) must match the deterministic oneDNN result bit for bit, so the
 # translation unit is compiled with -fp-model=precise (so is norm-prompt.cpp, the fused norm kernel); icpx defaults to fast, which contracts and reassociates.
-# No other file in this target changes its flags.
+# dflash-conv.cpp, the drafter's grouped convolution in one launch, must give the bits of the separate MUL and ADD ops
+# it stands for, so it also turns contraction off. No other file in this target changes its flags.
 set_source_files_properties(q4-prompt.cpp norm-prompt.cpp q4-int8-prompt.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+set_source_files_properties(dflash-conv.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise;-ffp-contract=off")
 
 if (WIN32)
     # To generate a Visual Studio solution, using Intel C++ Compiler for ggml-sycl is mandatory
@@ -7136,6 +7138,35 @@ endif()
 set_target_properties(test-sycl-norm-prompt-device PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_test(NAME test-sycl-norm-prompt-device COMMAND test-sycl-norm-prompt-device)
 set_tests_properties(test-sycl-norm-prompt-device PROPERTIES
+    LABELS "sycl;fusion;device;B70;model"
+    SKIP_RETURN_CODE 77
+    RUN_SERIAL TRUE
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 600
+)
+
+# The DFlash-2 grouped convolution in one launch (dflash-conv.cpp, llama.cpp-c0a4) against the ops it stands for, both
+# through the graph walk on one card: bytes equal over every shape of the chain, and a changed coefficient that must
+# differ. Allocates device buffers and a weight through the unified cache, so it carries the model label, which keeps
+# it out of the unattended ctest sweep. Pinned to the B70; a run with no SYCL device exits 77.
+add_executable(test-sycl-dflash-conv-device
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-dflash-conv-device.cpp
+)
+target_include_directories(test-sycl-dflash-conv-device PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-sycl-dflash-conv-device PRIVATE "-fsycl" "-Wno-narrowing")
+target_link_options(test-sycl-dflash-conv-device PRIVATE "-fsycl")
+target_link_libraries(test-sycl-dflash-conv-device PRIVATE ggml-base ggml ggml-cpu ggml-sycl)
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-dflash-conv-device PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+set_target_properties(test-sycl-dflash-conv-device PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME test-sycl-dflash-conv-device COMMAND test-sycl-dflash-conv-device)
+set_tests_properties(test-sycl-dflash-conv-device PROPERTIES
     LABELS "sycl;fusion;device;B70;model"
     SKIP_RETURN_CODE 77
     RUN_SERIAL TRUE

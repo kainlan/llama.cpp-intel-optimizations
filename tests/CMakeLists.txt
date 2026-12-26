@@ -428,6 +428,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # log lines, the real context's compute peak. CPU only, tiny synthetic models. `model` as above.
     llama_build_and_test(test-measure-context.cpp LABEL model)
 
+    # The match of the DFlash-2 drafter's grouped convolution (llama.cpp-c0a4), on the graph the model builds for a
+    # drafter as wide as Muse Glimmer's (metadata only: no weight is allocated or read). CPU only. `model` as above.
+    llama_build_and_test(test-sycl-dflash-conv-plan.cpp LABEL "model fusion sycl")
+    target_include_directories(test-sycl-dflash-conv-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    if (GGML_SYCL)
+        set_tests_properties(test-sycl-dflash-conv-plan PROPERTIES
+            ENVIRONMENT
+            "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}")
+    endif()
+
     # The k-pool sizes of a per-stream reserve context, on a tiny CPU qwen4exp model. `model` as above.
     llama_build_and_test(test-memory-hybrid-idx-reserve.cpp LABEL model)
 

@@ -111,6 +111,7 @@
 #include "ggml-sycl/convert.hpp"
 #include "ggml-sycl/cow-chunked-vector.hpp"
 #include "ggml-sycl/cpy.hpp"
+#include "ggml-sycl/dflash-conv.hpp"
 #include "ggml-sycl/dispatch-tuning.hpp"
 #include "ggml-sycl/dsv4-hc.hpp"
 #include "ggml-sycl/element_wise.hpp"
@@ -122314,6 +122315,37 @@ static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                
     return chain + g.count;
 }
 
+// Bit 11: the DFlash-2 drafter's grouped convolution in one launch (dflash-conv.hpp), in an eager or a recorded walk.
+// Returns ggml_sycl_dflash_conv_dispatch()'s answer: the nodes consumed, 0 for no chain, -1 for a declined one.
+static int ggml_sycl_dflash_conv_try(ggml_backend_sycl_context &                     ctx,
+                                     ggml_cgraph *                                   graph,
+                                     int                                             index,
+                                     const std::unordered_set<const ggml_tensor *> & fused) {
+    ggml_sycl_q4_bindings nb{ ctx.device, {} };
+    nb.use_queue_order(*ctx.stream());
+    ggml_sycl_dflash_conv_hooks hooks;
+    hooks.self    = &nb;
+    hooks.compute = [](void * self, const ggml_tensor * t) {
+        return static_cast<ggml_sycl_q4_bindings *>(self)->bind_compute(t);
+    };
+    hooks.weight_aos = [](void * self, const ggml_tensor * w) {
+        return static_cast<ggml_sycl_q4_bindings *>(self)->bind_weight(w);
+    };
+    hooks.why = [](void * self) {
+        return static_cast<ggml_sycl_q4_bindings *>(self)->fail;
+    };
+    // as ggml_sycl_compute_forward does for the ops this stands for: a split's merge into an input may be pending
+    hooks.before_submit = split_merge_drain;
+    sycl::event done;
+    const int   consumed =
+        ggml_sycl_dflash_conv_dispatch(*ctx.stream(), graph, index, fused, hooks, ggml_sycl_graph_diag_enabled(), done);
+    if (consumed > 0) {
+        // while a graph records, this puts the leases into the graph, which holds them for its replays
+        ggml_sycl::retain_handles_until_event(std::move(nb.owners), done);
+    }
+    return consumed;
+}
+
 // What keeps the nodes of both fused Qwen4 decode stages on the ordinary path: a split, an offload, a probe or a trace.
 static bool ggml_sycl_qwen4_decode_observed(ggml_backend_sycl_context & ctx) {
     return ggml_sycl_fusion_env_disabled() || g_sycl_tp_config.enabled || g_sycl_tp_config.is_multiprocess ||
@@ -123083,6 +123115,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     //   bit9 Q4_K prompt projections of 64 to 512 rows (q4-prompt.hpp) in an eager graph
     //   bit10 fused post norm, residual, pre norm and half cast ahead of those projections (norm-prompt.hpp);
     //         needs bits 9, 1 and 4 on too, the sites whose kernels the chain reproduces
+    //   bit11 the DFlash-2 drafter's grouped convolution in one launch (dflash-conv.hpp)
     static const unsigned fusion_site_mask = [] {
         const char * env = getenv("GGML_SYCL_FUSION_MASK");
         return env ? (unsigned) strtoul(env, nullptr, 0) : ~0u;
@@ -123465,6 +123498,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         !std::getenv("GGML_SYCL_FFN_FUSION") &&
         ggml_sycl::family_from_device(sycl_ctx->stream()->get_device()) == ggml_sycl::sycl_gpu_family::ARC_BATTLEMAGE;
 #endif
+    // the drafter's grouped convolutions this graph ran in one launch, and those it declined (bit 11)
+    int dflash_fused    = 0;
+    int dflash_declined = 0;
     for (int range_idx = 0; dense_run.enter_range(range_idx); ++range_idx) {
         // Shadows the whole graph: inside the node loop `cgraph` is this
         // range's nodes, so no fusion looks ahead past the range's end.
@@ -123575,6 +123611,18 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     i += consumed - 1;
                     continue;
                 }
+            }
+            if (node->op == GGML_OP_CONT && fusion_site_on(11) && !cpu_offload_active && !host_compute_enabled &&
+                !dense_run.ranges_active() && !do_nan_check && !timeline_spans_enabled && !g_sycl_tp_config.enabled &&
+                !g_sycl_tp_config.is_multiprocess && !ggml_sycl_tensor_trace_pattern()) {
+                const int consumed = ggml_sycl_dflash_conv_try(*sycl_ctx, cgraph, i, fused_nodes);
+                if (consumed > 0) {
+                    ++dflash_fused;
+                    gpu_queue_dirty = true;
+                    i += consumed - 1;
+                    continue;
+                }
+                dflash_declined += consumed < 0;
             }
             if (node->op == GGML_OP_SOFT_MAX && !disable_fusion && !cpu_offload_active && !host_compute_enabled &&
                 !dense_run.ranges_active() && !do_nan_check && !timeline_spans_enabled) {
@@ -125382,6 +125430,9 @@ gpu_dispatch:
             }
         }
         dense_run.leave_range(range_idx);
+    }
+    if (ggml_sycl_graph_diag_enabled()) {
+        ggml_sycl_dflash_conv_report(dflash_fused, dflash_declined);
     }
 
     impl_phase_log("node_loop");
