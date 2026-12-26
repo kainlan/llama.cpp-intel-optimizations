@@ -9191,6 +9191,16 @@ static void ggml_flash_attn_rows_256(ggml_tensor * dst, int64_t first, int64_t l
                                               (row + b) * mask->nb[1]);
         }
         for (int64_t i = 0; i < n_cols; ++i) {
+            // most cells of a prompt are masked for the whole group: skip them before the key is read
+            float mask_val[B];
+            bool  visible = false;
+            for (int b = 0; b < count; ++b) {
+                mask_val[b] = GGML_CPU_FP16_TO_FP32(masks[b][i]);
+                visible     = visible || mask_val[b] != -INFINITY;
+            }
+            if (!visible) {
+                continue;
+            }
             // a padding entry (-1) is masked, name row 0 for it
             const int64_t cell = cells ? std::max<int32_t>(cells[i], 0) : i;
             const char *  key  = (const char *) k->data + kh * k->nb[2] + cell * k->nb[1];
@@ -9203,7 +9213,7 @@ static void ggml_flash_attn_rows_256(ggml_tensor * dst, int64_t first, int64_t l
             }
 #endif
             for (int b = 0; b < count; ++b) {
-                const float mv = GGML_CPU_FP16_TO_FP32(masks[b][i]);
+                const float mv = mask_val[b];
                 if (mv == -INFINITY) {
                     continue;
                 }
