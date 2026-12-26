@@ -932,11 +932,11 @@ int run_route_mode(const std::string & mode) {
 }  // namespace
 
 int main(int argc, char ** argv) {
+    // A plain setenv() in main() is too late for the selector; see tests/sycl-selector-fallback.hpp.
+    sycl_test_selector_fallback(argv, "level_zero:1");
     if (argc == 3 && std::strcmp(argv[1], "--route") == 0) {
         return run_route_mode(argv[2]);
     }
-    // A plain setenv() in main() is too late for the selector; see tests/sycl-selector-fallback.hpp.
-    sycl_test_selector_fallback(argv, "level_zero:1");
 
     setenv("GGML_SYCL_Q4_K_INT4_ROWS", "1", 1);
     setenv("GGML_SYCL_MUL_MAT_ROUTE_TRACE", "1", 1);
