@@ -299,6 +299,10 @@ A 6-bit arm must fail, or the test proves nothing.
 - [ ] `llama-perplexity` on three texts, one of them from outside this repository: the new arm is no further from the exact arm than the CPU backend is.
 - [ ] MANUAL user: has seen the table and said yes before the default changes.
 **Stop rule:** if it fails, the kernel stays off, and f16 activations with the same weight reading are tried once.
+**First result 2026-12-26:** one scale per token fails on text 1: KL 0.0245 against exact f16, same top token 92.1 %, perplexity up 1.2 %; the 6-bit control has
+0.0137. Meta's recipe names this rounding for these weights, so the f16 path is not strictly the truth for this file, but the higher perplexity points the same
+way. Before f16 is tried, the kernel moves to one scale per 256 columns, the CPU backend's rule for Q4_K: fake rounding with it had KL 0.0024 and an unchanged
+perplexity on the same text.
 
 ### Package 3: The route record, and memory planned from it
 
