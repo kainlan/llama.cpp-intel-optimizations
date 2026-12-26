@@ -80,7 +80,7 @@ static void reset_fakes(bool install_ok) {
 }
 
 static void test_guard() {
-    const ggml_sycl_measure_kv_shape shape = { 4096, 512, 1, false, false };
+    const ggml_sycl_measure_kv_shape shape = { 4096, 512, 1, false, false, GGML_TYPE_F16, GGML_TYPE_F16 };
 
     // installed: the entry sees the load, the stage and the KV shape, and the destructor clears once
     reset_fakes(true);
@@ -970,9 +970,12 @@ static void test_measure_kv_shape() {
         params.n_seq_max                       = 3;
         params.kv_unified                      = true;
         params.swa_full                        = true;
+        params.type_k                          = GGML_TYPE_NVFP4;
+        params.type_v                          = GGML_TYPE_F16;
         const ggml_sycl_measure_kv_shape shape = llama_load_measure_kv_shape(params);
         CHECK(shape.n_ctx == params.n_ctx && shape.n_ubatch == params.n_ubatch && shape.n_seq_max == 3 &&
-                  shape.kv_unified && shape.swa_full,
+                  shape.kv_unified && shape.swa_full && shape.type_k == GGML_TYPE_NVFP4 &&
+                  shape.type_v == GGML_TYPE_F16,
               "n_ctx %u: the shape is %u/%u/%u/%d/%d", n_ctx, shape.n_ctx, shape.n_ubatch, shape.n_seq_max,
               (int) shape.kv_unified, (int) shape.swa_full);
     }

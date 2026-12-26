@@ -42063,6 +42063,8 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
     plan.layer_k_width                       = kv_info.layer_k_width;
     plan.layer_v_width                       = kv_info.layer_v_width;
     plan.layer_idx_k_width                   = kv_info.layer_idx_k_width;
+    plan.planner_type_k                      = kv_info.type_k;
+    plan.planner_type_v                      = kv_info.type_v;
     plan.layer_phys                          = kv_info.layer_phys;
     plan.planner_n_ctx                       = kv_info.n_ctx;
     plan.planner_n_ubatch = zone_planning_n_ubatch(envelope ? envelope->n_ubatch : 0, kv_info.n_ubatch);
@@ -43706,6 +43708,8 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
     plan.layer_k_width            = kv_info.layer_k_width;
     plan.layer_v_width            = kv_info.layer_v_width;
     plan.layer_idx_k_width        = kv_info.layer_idx_k_width;
+    plan.planner_type_k           = kv_info.type_k;
+    plan.planner_type_v           = kv_info.type_v;
     plan.layer_phys               = kv_info.layer_phys;
     plan.planner_n_ctx            = kv_info.n_ctx;
     plan.planner_n_ubatch         = zone_planning_n_ubatch(envelope ? envelope->n_ubatch : 0, kv_info.n_ubatch);

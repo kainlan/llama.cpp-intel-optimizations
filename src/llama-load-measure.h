@@ -213,6 +213,8 @@ inline struct ggml_sycl_measure_kv_shape llama_load_measure_kv_shape(const llama
     shape.n_seq_max  = params.n_seq_max;
     shape.kv_unified = params.kv_unified;
     shape.swa_full   = params.swa_full;
+    shape.type_k     = (uint8_t) params.type_k;
+    shape.type_v     = (uint8_t) params.type_v;
     return shape;
 }
 

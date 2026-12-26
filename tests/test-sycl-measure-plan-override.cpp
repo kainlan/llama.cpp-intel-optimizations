@@ -409,7 +409,7 @@ bool kv_on_device(int layer) {
 
 void test_install_refits_kv_for_the_shape() {
     const size_t                     layer_bytes = (size_t) 512 * (1u << 20);  // one layer at n_ctx 1M
-    const ggml_sycl_measure_kv_shape big         = { 1u << 20, 512, 1, false, false };
+    const ggml_sycl_measure_kv_shape big         = { 1u << 20, 512, 1, false, false, GGML_TYPE_F16, GGML_TYPE_F16 };
     char                             msg[160];
 
     struct arm {

@@ -6777,6 +6777,11 @@ struct ggml_backend_sycl_context {
     uint64_t                             execution_root_load_txn_id = 0;
     uint32_t                             execution_root_slot = GGML_SYCL_MODEL_SLOT_NONE;
     uint64_t                             execution_root_slot_generation = 0;
+    // The context's K and V types (ggml_type), which llama names before its first
+    // runtime-context publish. The KV planner sizes NVFP4 in blocks and every
+    // other type as f16. A context's types never change.
+    int32_t                              kv_type_k                      = GGML_TYPE_F16;
+    int32_t                              kv_type_v                      = GGML_TYPE_F16;
     // Set once this context's runtime-context transaction published: its KV
     // was admitted (and is then allocated), so a later same-shape republish
     // keeps the published residency (kv_residency_needs_refit).

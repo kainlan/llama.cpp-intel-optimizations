@@ -698,6 +698,8 @@ def kv_shape_ok(code: str) -> bool:
         "shape.n_seq_max = params.n_seq_max;",
         "shape.kv_unified = params.kv_unified;",
         "shape.swa_full = params.swa_full;",
+        "shape.type_k = (uint8_t) params.type_k;",
+        "shape.type_v = (uint8_t) params.type_v;",
     ]
     return all(b.count(z(w)) == 1 for w in want) and b.count("shape.") == len(want)
 
@@ -710,6 +712,7 @@ def test_the_kv_shape_is_the_contexts():
         ("shape.n_ctx = params.n_ctx;", "shape.n_ctx = 512;"),
         ("shape.swa_full = params.swa_full;", "shape.swa_full = false;"),
         ("shape.n_seq_max = params.n_seq_max;", "shape.n_seq_max = 1;"),
+        ("shape.type_v = (uint8_t) params.type_v;", "shape.type_v = (uint8_t) params.type_k;"),
     ]:
         assert not kv_shape_ok(code.replace(b, mutate(b, old, new), 1)), f"mutant {old!r} slipped through"
 

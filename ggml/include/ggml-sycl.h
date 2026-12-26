@@ -2512,6 +2512,8 @@ struct ggml_sycl_measure_kv_shape {
     uint32_t n_seq_max;
     bool     kv_unified;
     bool     swa_full;
+    uint8_t  type_k;  // the K and V types (ggml_type); the fit counts NVFP4 in blocks, every other type as F16
+    uint8_t  type_v;
 };
 
 GGML_SYCL_ABI_ASSERT(sizeof(struct ggml_sycl_measure_kv_shape) == 16, "measure KV shape layout changed");

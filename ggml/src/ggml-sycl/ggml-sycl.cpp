@@ -15233,6 +15233,8 @@ static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_measu
     kv_info.n_seq_max        = shape.n_seq_max;
     kv_info.kv_unified       = shape.kv_unified;
     kv_info.swa_full         = shape.swa_full;
+    kv_info.type_k           = (ggml_type) shape.type_k;
+    kv_info.type_v           = (ggml_type) shape.type_v;
 
     ggml_sycl::placement_plan plan(load_plan);
     plan.planner_n_ctx      = shape.n_ctx;
@@ -15240,6 +15242,8 @@ static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_measu
     plan.planner_n_seq_max  = shape.n_seq_max;
     plan.planner_kv_unified = shape.kv_unified;
     plan.planner_swa_full   = shape.swa_full;
+    plan.planner_type_k     = kv_info.type_k;
+    plan.planner_type_v     = kv_info.type_v;
     plan.update_runtime_kv_sizes(shape.n_ctx, kv_info.kv_bytes_per_layer(), kv_info.kv_bytes_per_swa_layer());
     // Keeps the measured plan's context shape equal to the measured context's own (kv_info.n_ctx_is_runtime is set
     // above), as the transaction keeps the published plan's; no reader reads it from this plan yet.
@@ -19894,7 +19898,7 @@ static uint32_t ggml_sycl_largest_fitting_n_ctx(const ggml_sycl::placement_plan 
                                                 int                                  device,
                                                 size_t                               capacity,
                                                 size_t                               non_kv_bytes) {
-    // Sum of (k_width + v_width) * sizeof(fp16) over device-resident FULL
+    // Sum of one K row plus one V row, in the context's types, over device-resident FULL
     // layers -- NOT count * one global width, so full-attention layers of
     // differing width (not exhibited by any model in this tree today, but
     // not assumed away either) are still summed correctly.
@@ -19917,17 +19921,17 @@ static uint32_t ggml_sycl_largest_fitting_n_ctx(const ggml_sycl::placement_plan 
                 continue;
             }
             // the indexer keys (llama.cpp-8ecj) grow with n_ctx exactly like the layer's K/V
-            const uint32_t widths =
-                kv_info.layer_k_width[layer] + kv_info.layer_v_width[layer] + kv_info.idx_k_width(layer);
-            full_bytes_per_cell += static_cast<size_t>(widths) * sizeof(ggml_fp16_t);
+            full_bytes_per_cell += ggml_sycl::kv_row_bytes(kv_info.type_k, kv_info.layer_k_width[layer]) +
+                                   ggml_sycl::kv_row_bytes(kv_info.type_v, kv_info.layer_v_width[layer]) +
+                                   ggml_sycl::kv_row_bytes(GGML_TYPE_F16, kv_info.idx_k_width(layer));
         } else {
             // Fallback: legacy uniform-width, global SWA/full split (an
             // inventory built before this ticket, or a homogeneous model).
             if (plan.kv_per_swa_layer > 0 && layer < plan.swa_layer_mask.size() && plan.swa_layer_mask[layer]) {
                 swa_bytes += plan.kv_per_swa_layer;
             } else {
-                full_bytes_per_cell +=
-                    static_cast<size_t>(kv_info.n_embd_k_gqa + kv_info.n_embd_v_gqa) * sizeof(ggml_fp16_t);
+                full_bytes_per_cell += ggml_sycl::kv_row_bytes(kv_info.type_k, kv_info.n_embd_k_gqa) +
+                                       ggml_sycl::kv_row_bytes(kv_info.type_v, kv_info.n_embd_v_gqa);
             }
         }
     }
@@ -22154,6 +22158,8 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // (kv_layer_bytes_for_kind(), unified-cache.hpp) -- same unconditional
     // treatment again.
     next_kv_info.swa_full         = swa_full;
+    next_kv_info.type_k           = static_cast<ggml_type>(ctx->kv_type_k);
+    next_kv_info.type_v           = static_cast<ggml_type>(ctx->kv_type_v);
 
     auto next_plan = ggml_sycl::placement_plan(*current->plan);
     // llama.cpp-3aos: these five must be current on next_plan BEFORE
@@ -22164,6 +22170,8 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // after those calls (as this used to for the first three) sizes every
     // SWA/full layer's zone from the PREVIOUS runtime context instead of
     // this one whenever a model carries per-layer KV truth.
+    next_plan.planner_type_k     = next_kv_info.type_k;
+    next_plan.planner_type_v     = next_kv_info.type_v;
     next_plan.planner_n_ctx      = n_ctx;
     next_plan.planner_n_ubatch   = next_kv_info.n_ubatch;
     next_plan.planner_n_seq_max  = n_seq_max;
@@ -132142,6 +132150,17 @@ static void ggml_backend_sycl_set_check_batch(ggml_backend_t backend, bool check
         ->check_batch.store(check_batch, std::memory_order_relaxed);
 }
 
+// The context's K and V types, which llama names before its first runtime-context publish, so that publish's KV
+// plan counts them (llama.cpp-o6kh). Backend-private: llama finds it by name.
+static void ggml_backend_sycl_set_context_kv_types(ggml_backend_t backend, ggml_type type_k, ggml_type type_v) {
+    if (!backend || !ggml_backend_is_sycl(backend)) {
+        return;
+    }
+    auto * ctx     = static_cast<ggml_backend_sycl_context *>(backend->context);
+    ctx->kv_type_k = type_k;
+    ctx->kv_type_v = type_v;
+}
+
 // A re-plan's invalidation of ONE context's own recorded graph state.  Runs on the
 // owner thread, outside graph_compute.  With nothing recorded
 // it does nothing; otherwise it runs the context-scoped clear body, which reaches none
@@ -142729,7 +142748,7 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
                         (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16 ||
                          ggml_sycl_type_is_fp8_e4m3(op->type) || op->type == GGML_TYPE_Q8_0 ||
                          op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q5_0 || op->type == GGML_TYPE_Q4_1 ||
-                         op->type == GGML_TYPE_Q4_0 || op->type == GGML_TYPE_IQ4_NL) &&
+                         op->type == GGML_TYPE_Q4_0 || op->type == GGML_TYPE_IQ4_NL || op->type == GGML_TYPE_NVFP4) &&
                         (op->src[1]->type == GGML_TYPE_I64 || op->src[1]->type == GGML_TYPE_I32));
             }
             break;
@@ -144844,6 +144863,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_set_check_batch") == 0) {
         return (void *) ggml_backend_sycl_set_check_batch;
+    }
+    if (strcmp(name, "ggml_backend_sycl_set_context_kv_types") == 0) {
+        return (void *) ggml_backend_sycl_set_context_kv_types;
     }
     if (strcmp(name, "ggml_backend_sycl_graph_invalidate") == 0) {
         return (void *) ggml_backend_sycl_graph_invalidate;
