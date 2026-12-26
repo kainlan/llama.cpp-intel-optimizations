@@ -3627,6 +3627,12 @@ in `zone-sizing.hpp`; read it there rather than restating it here.
 | `cpu_quant_eligible` | largest tensor the CPU quantization slots can hold |
 | `dma_streamed` | largest tensor the host→device weight stream carries |
 
+The per-token activation figures (this one, the Q8_1 `src1`, the dense f16 `src1` and the BF16 route's row) are bytes
+per activation row, and a weight can run on more than one row per token. The Qwen4 and DeepSeek V4 MTP heads multiply
+`nextn.eh_proj` over all `hc` streams of a token, so a load that asked for the MTP layers marks that weight with
+`rows_per_token = hc` (`ggml_sycl_tensor_info`, set by libllama) and the inventory adapter multiplies each of its
+figures by it (llama.cpp-1bx9). `test-sycl-layout-choice` pins the adapter.
+
 #### Every context of every model (llama.cpp-8873)
 
 Two loads put more than one set of scratch buffers in the RUNTIME zone. A draft model beside its target is a second
@@ -6163,7 +6169,8 @@ recovery path: it measures the driver's working set and sizes the headroom from 
 
    - **The weights half is exact.** It is the f16 reorder buffer, and the size
      matches what the consumers request to the byte.
-   - **The activations half is the micro-batch times the widest row.** The real
+   - **The activations half is the micro-batch times the widest per-token figure** (a row, times the weight's
+     `rows_per_token`). The real
      buffer is `src1 columns × K × sizeof(f16)` (both callers of
      `acquire_onednn_pp_scratch`), so the plan is `n_ubatch` rows of the widest
      f16 row of the weights the scratch takes, at the micro-batch the Graph

@@ -336,10 +336,15 @@ struct ggml_sycl_tensor_info {
     // the byte has always implied. Kept in the 4 bytes of padding after `type` so the array stride libllama and
     // libggml-sycl both index by does not move; rebuild both together all the same.
     bool           get_rows_only;
+    // llama.cpp-1bx9: activation rows one token feeds this weight's MUL_MAT. A draft-state projection gets one row
+    // per stream (the loader knows: n_embd_nextn / n_embd), and the planner's per-token activation figures count
+    // them. 0 (a producer that never writes it) and 1 mean one row. It takes the padding byte left after
+    // get_rows_only, so the stride stays.
+    uint8_t        rows_per_token;
     // llama.cpp-5ozz: how many weights of this type and shape the whole model holds. The planner sizes its zones
     // from per-layer families, counted by shape, and the late inventory carries the GPU's tensors alone: blocks on
     // the CPU would otherwise shrink a family under the threshold and turn its weights into standing RUNTIME
-    // copies. 0 (a producer that never writes it) leaves the planner counting the inventory. It takes the other two
+    // copies. 0 (a producer that never writes it) leaves the planner counting the inventory. It takes the last two
     // bytes of the same padding, so the stride stays.
     uint16_t       model_shape_count;
     int64_t        ne[GGML_MAX_DIMS];

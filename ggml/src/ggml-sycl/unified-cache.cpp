@@ -38686,6 +38686,15 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
                 desc.bf16_onednn_src1_bytes_per_token = src1_bytes;
             }
         }
+        // Each figure above is bytes per activation row. A weight whose op runs on more than one row per token
+        // (placement_tensor_info::rows_per_token) draws that many times each.
+        if (item.rows_per_token > 1) {
+            for (size_t * bytes : { &desc.mmq_src1_bytes_per_token, &desc.dequant_f16_src1_bytes_per_token,
+                                    &desc.dequant_f16_if_unsupplied_src1_bytes_per_token,
+                                    &desc.onednn_pp_src1_bytes_per_token, &desc.bf16_onednn_src1_bytes_per_token }) {
+                *bytes = *bytes > SIZE_MAX / item.rows_per_token ? SIZE_MAX : *bytes * item.rows_per_token;
+            }
+        }
         zone_inventory.push_back(std::move(desc));
     }
     return zone_inventory;
