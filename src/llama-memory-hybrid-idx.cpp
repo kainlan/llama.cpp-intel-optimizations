@@ -169,7 +169,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_reserve(uint32_t n_stream
 llama_memory_context_ptr llama_memory_hybrid_idx::init_reserve_room() {
     GGML_ASSERT(room != nullptr);
 
-    // the room takes one-token batches only, so one stream
+    // the steps of the room, one token or a check batch, have one sequence, so one stream
     auto res = std::make_unique<llama_memory_hybrid_idx_context>(this, 1);
     res->cap_reserve(room->get_n_cells());
 
@@ -745,11 +745,14 @@ bool llama_memory_hybrid_idx_context::room_apply() {
         cells.insert(cells.end(), st.pad_cells.begin(), st.pad_cells.end());
     }
 
-    // a one-token decode step whose reads and writes are all below the room's size, and that the stay rule lets in
+    // A decode step whose reads and writes are all below the room's size, and that the stay rule lets in: one token, or
+    // a check batch, which only its caller can tell from the end of a prompt. Rows of a check batch that are rejected
+    // later leave the cells to seq_rm(): their marks stay, and copying a freed cell changes nothing that is read.
     const uint32_t n_cells = room->get_n_cells();
 
-    // counted before the take back below, which restarts the run of one-token batches after a stay
-    const bool may_enter = room->get_stay().count_batch(attn->get_n_ubatch() == 1 && get_ubatch().n_tokens == 1);
+    // counted before the take back below, which restarts the run of decode steps after a stay
+    const bool may_enter = room->get_stay().count_batch(attn->get_n_ubatch() == 1 &&
+                                                        (get_ubatch().n_tokens == 1 || room->is_check_batch()));
 
     const bool fits = may_enter && attn->get_n_kv() <= n_cells && (idx == nullptr || idx->get_n_kv() <= n_cells) &&
                       std::all_of(cells.begin(), cells.end(), [&](uint32_t cell) { return cell < n_cells; });

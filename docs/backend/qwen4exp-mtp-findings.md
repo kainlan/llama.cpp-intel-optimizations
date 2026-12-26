@@ -497,8 +497,9 @@ Measured again at `fae10baf3e` (B70, full context, code prompt, 256 tokens, KV r
 | 2 | 2.91 | 57.0 / 57.8 | 7.5 / 7.6 | 22.8 / 22.8 | 1.03x / 1.01x |
 | 3 | 3.65 | 66.0 / 65.9 | 10.9 / 11.0 | 22.8 / 22.8 | 1.08x / 1.08x |
 
-The best length is 3, just under the plan's 1.1x. A check batch still runs its attention on the CPU from the KV in host memory;
-only one-token steps use the KV room. Not measured: other prompts, and a long context, where that attention costs more.
+The best length is 3, just under the plan's 1.1x. In that build a check batch ran its attention on the CPU from the KV in
+host memory; only one-token steps used the KV room. Check batches use the room since llama.cpp-1yvn part B, which is not in
+these figures. Not measured: other prompts, and a long context, where that attention costs more.
 
 Memory of the draft context at the default context: 934 MiB of compute buffer on the card, and 2,560 MiB of KV in host memory
 (2,048 for K and V, 512 for the indexer). The head itself loads with the model, once.

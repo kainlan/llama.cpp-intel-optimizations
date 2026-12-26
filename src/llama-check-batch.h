@@ -4,6 +4,10 @@
 #include <functional>
 #include <utility>
 
+// The most rows of a check batch, and of a draft context's catch-up. The decode room (llama_kv_room_steps::MAX_ROWS)
+// reserves its graph and counts its steps by it.
+static constexpr uint32_t LLAMA_CHECK_BATCH_MAX_ROWS = 4;
+
 // Whether a ubatch of a llama_decode call is a check batch: the call carries 2 to 4 tokens and asks for the output of
 // every one of them, on one sequence, in a causal generation context. Speculative decoding sends such a call to check
 // a draft (the drafted tokens after the last accepted one, every position's logits read back). A backend that has a
@@ -29,8 +33,9 @@ inline bool llama_is_check_batch(uint32_t n_tokens_batch,
                                  bool     embeddings,
                                  bool     token_tree,
                                  bool     expert_model) {
-    return expert_model && causal_attn && !embeddings && !token_tree && n_tokens_batch >= 2 && n_tokens_batch <= 4 &&
-           n_outputs_batch == n_tokens_batch && n_tokens_ubatch >= 2 && n_seqs_ubatch == 1;
+    return expert_model && causal_attn && !embeddings && !token_tree && n_tokens_batch >= 2 &&
+           n_tokens_batch <= LLAMA_CHECK_BATCH_MAX_ROWS && n_outputs_batch == n_tokens_batch && n_tokens_ubatch >= 2 &&
+           n_seqs_ubatch == 1;
 }
 
 // Whether a ubatch belongs to the drafting itself: a call of an MTP draft context that carries one token, or 2 to 4
@@ -40,7 +45,8 @@ inline bool llama_is_check_batch(uint32_t n_tokens_batch,
 // row per hyper-connection stream), so a backend that counts the rows of the first matmul would read even one token as a
 // prompt. llama gives these calls the check batch's mark, which says decode at any row count.
 inline bool llama_is_draft_call(bool mtp_context, uint32_t n_tokens_batch, uint32_t n_seqs_ubatch) {
-    return mtp_context && (n_tokens_batch == 1 || (n_tokens_batch >= 2 && n_tokens_batch <= 4 && n_seqs_ubatch == 1));
+    return mtp_context && (n_tokens_batch == 1 ||
+                           (n_tokens_batch >= 2 && n_tokens_batch <= LLAMA_CHECK_BATCH_MAX_ROWS && n_seqs_ubatch == 1));
 }
 
 // Holds the mark for one ubatch's graph: set on entry, taken off on every way out, a throw included.

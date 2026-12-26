@@ -210,10 +210,10 @@ ggml_tensor * llama_kv_cache::kv_layer::get(ggml_tensor * host, ggml_tensor * co
 // llama_kv_room_stay
 //
 
-bool llama_kv_room_stay::count_batch(bool one_token) {
-    n_run = one_token ? std::min(n_run + 1, MIN_STAY) : 0;
+bool llama_kv_room_stay::count_batch(bool decode_step) {
+    n_run = decode_step ? std::min(n_run + 1, MIN_STAY) : 0;
 
-    return one_token && (n_steps > 0 || n_run >= n_need);
+    return decode_step && (n_steps > 0 || n_run >= n_need);
 }
 
 void llama_kv_room_stay::count_step() {
@@ -270,7 +270,7 @@ llama_kv_room::llama_kv_room(uint32_t n_cells) : n_cells(n_cells), bufs(/* no_al
 llama_kv_room::~llama_kv_room() {
     drop_recordings();
 
-    // what the run's one-token steps did, a line per form that had any
+    // what the run's decode steps did, a line per form that had any
     for (const llama_kv_form value : { LLAMA_KV_FORM_ROOM, LLAMA_KV_FORM_HOST }) {
         const llama_kv_room_steps & s = steps[value];
         if (s.n_steps == 0) {
@@ -285,6 +285,17 @@ llama_kv_room::~llama_kv_room() {
             value == LLAMA_KV_FORM_ROOM ? "room" : "host", s.n_steps, s.max_splits, s.max_input, s.max_kv, s.max_other,
             submits.c_str());
     }
+    if (steps[LLAMA_KV_FORM_ROOM].n_steps + steps[LLAMA_KV_FORM_HOST].n_steps > 0) {
+        const auto by_rows = [this](llama_kv_form value) {
+            std::string res;
+            for (uint32_t r = 0; r < llama_kv_room_steps::MAX_ROWS; ++r) {
+                res += (r > 0 ? " " : "") + std::to_string(r + 1) + ":" + std::to_string(steps[value].n_by_rows[r]);
+            }
+            return res;
+        };
+        LLAMA_LOG_WARN("llama_kv_room: decode steps by rows: room %s, host %s\n", by_rows(LLAMA_KV_FORM_ROOM).c_str(),
+                       by_rows(LLAMA_KV_FORM_HOST).c_str());
+    }
 
     if (move_every > 0) {
         LLAMA_LOG_WARN("llama_kv_room: forced moves done: %u, one every %u steps\n", n_forced, move_every);
@@ -294,13 +305,16 @@ llama_kv_room::~llama_kv_room() {
     }
 }
 
-void llama_kv_room::note_step(int n_splits, const llama_sched_copies & copies, uint64_t submits) {
+void llama_kv_room::note_step(uint32_t n_rows, int n_splits, const llama_sched_copies & copies, uint64_t submits) {
+    GGML_ASSERT(n_rows >= 1 && n_rows <= llama_kv_room_steps::MAX_ROWS);
+
     llama_kv_room_steps & s = steps[form];
 
     const bool first    = form == LLAMA_KV_FORM_ROOM && s.n_steps == 0;
     const bool first_kv = form == LLAMA_KV_FORM_ROOM && s.max_kv == 0 && copies.n_kv > 0;
 
     s.n_steps++;
+    s.n_by_rows[n_rows - 1]++;
     s.max_splits = std::max(s.max_splits, n_splits);
     s.max_input  = std::max(s.max_input, copies.n_input);
     s.max_kv     = std::max(s.max_kv, copies.n_kv);

@@ -6458,7 +6458,9 @@ void llama_context::reserve_kv_room(llama_kv_room * room, const char * why) {
     try {
         const llama_memory_context_ptr mctx = mem->init_reserve_room();
         room->set_form(LLAMA_KV_FORM_ROOM);
-        reserved = graph_reserve(1, 1, 1, mctx.get()) != nullptr;
+        // the largest step of a stay: a check batch, every row an output
+        reserved =
+            graph_reserve(llama_kv_room_steps::MAX_ROWS, 1, llama_kv_room_steps::MAX_ROWS, mctx.get()) != nullptr;
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
     }
@@ -6611,7 +6613,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
-    const bool     count_step   = room != nullptr && ubatch.n_tokens == 1;
+    const bool     count_step   = room != nullptr && (ubatch.n_tokens == 1 || room->is_check_batch());
     const uint64_t submits_from = count_step ? room->count_submits() : 0;
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
@@ -6622,7 +6624,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     if (count_step) {
-        room->note_step(ggml_backend_sched_get_n_splits(sched.get()), gf_prev_copies,
+        room->note_step(ubatch.n_tokens, ggml_backend_sched_get_n_splits(sched.get()), gf_prev_copies,
                         room->count_submits() - submits_from);
     }
 
@@ -7271,6 +7273,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const llm_graph_result * res = nullptr;
         {
             const llama_check_batch_mark mark([this](bool on) { set_check_batch(on); }, check_batch || draft_call);
+
+            // the decode room admits a check batch by its mark; a draft call is none
+            const llama_check_batch_mark mark_room(
+                [this](bool on) {
+                    if (llama_kv_room * room = llama_context_kv_room(memory.get())) {
+                        room->set_check_batch(on);
+                    }
+                },
+                check_batch);
 
             res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
         }

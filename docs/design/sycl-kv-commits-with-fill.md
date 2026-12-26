@@ -548,7 +548,7 @@ Files without a directory are in `src/`; `ggml-sycl.cpp` is in `ggml/src/ggml-sy
 
 ### 8.1 The shape, and what broke in the others
 
-**Chosen.** After a prompt, the first one-token batch moves the marked cells to the room, and decode reads and writes
+**Chosen.** After a prompt, the first decode step moves the marked cells to the room, and decode reads and writes
 only there. Any access to the bytes of the host tensors takes the authority back first and copies the marked cells.
 The hook is on the bytes, not on a list of calls.
 
@@ -620,9 +620,12 @@ it. A checkpoint with `PARTIAL_ONLY` skips the KV (`llama-kv-cache.cpp:2687`), s
 
 ### 8.3 The two moves
 
-**When device form is allowed.** The batch is one ubatch of one token. The cache has one stream, F16 K and V and flash
-attention. All ten layers have their slots. Every row, every pooled row, every pool read and the padded extent are below
-the room size. The stay rule of 8.6 allows it. Otherwise the step runs in host form, which is today's graph.
+**When device form is allowed.** The batch is one ubatch of one token, or of a check batch: the 2 to 4 tokens that
+check a draft (`src/llama-check-batch.h`, llama.cpp-1yvn). Its caller marks it for the room
+(`llama_kv_room::set_check_batch`), since the end of a prompt can have as few tokens and stays in host form. The cache
+has one stream, F16 K and V and flash attention. All ten layers have their slots. Every row, every pooled row, every
+pool read and the padded extent are below the room size. The stay rule of 8.6 allows it. Otherwise the step runs in
+host form, which is today's graph.
 
 **Move in** (host to room):
 
@@ -760,10 +763,11 @@ headroom, and the runtime-context transaction counts them as pending KV. Once th
 headroom already excludes them.
 
 **Graph memory.** The device compute buffer is already reserved for the host form at the full context: 2,754.6 MiB
-(measured). The whole short arm, prompts of 512 tokens included, needed 528.2 MiB at 2,048 cells (measured). A
-one-token graph over 8,192 cells should fit in the existing buffer (inferred), and the allocator replaces a buffer
-only when it has to grow (`ggml/src/ggml-alloc.c:1016-1024`). So the plan charges nothing extra, and K6 stops if the
-buffer grows.
+(measured). The whole short arm, prompts of 512 tokens included, needed 528.2 MiB at 2,048 cells (measured). The move
+in reserves the largest step of a stay, a check batch of 4 rows with 4 outputs, over 8,192 cells. With the one-row
+reserve of the first version the buffer did not grow (946.80 MiB before and after, measured). 4 rows should fit too
+(inferred), and the allocator replaces a buffer only when it has to grow (`ggml/src/ggml-alloc.c:1016-1024`). So the
+plan charges nothing extra, and K6 stops if the buffer grows.
 
 **Attention scratch outside that buffer.** One-token decode (`fattn_esimd_f16`, `launch_fattn_vec_f16`) allocates
 none. The one device allocation is the operand staging slot, made for a mask, sinks or relative-position operand that
@@ -790,9 +794,11 @@ host side. The next move in then copies the whole room, whatever the length of t
 **The stay rule.** The first decode step after a prompt is slow in every arm (260 and 124 ms in the default arm, 192
 and 96 in the device arm, measured), so a move in at that step adds no slow step. Leaving and coming back in the
 middle of steady decode does: about 132 + 206 ms if a form change costs what a growth costs (inferred), which is 26
-steps of gain. So: a stay shorter than 32 steps makes the next move in wait for 32 one-token batches in a row.
-Otherwise the first one-token batch moves in. A draft model that alternates one-token and longer batches then moves
-twice and stays on the host.
+steps of gain. So: a stay shorter than 32 steps makes the next move in wait for 32 decode steps in a row. Otherwise the
+first decode step moves in. A one-token batch and a check batch are both decode steps, so drafting keeps a stay, however
+many drafts are rejected. A rejection removes cells, which moves nothing and copies nothing: the marks stay, and a
+removed cell is copied like any other but read by no step. A draft of more than 3 tokens makes a longer batch, which
+is not marked: it ends the stay.
 
 This differs from rule 3 of the plan ("no automatic re-promotion in the initial version"). Without a move back in, the
 gain ends at the first turn. The stay rule is the protection against ping-pong that rule 3 wanted. The plan text needs
@@ -807,7 +813,7 @@ is still useful as a correctness test, but not as a stop rule. The marks, the ch
 on the number of layers.
 
 Not in the first version: a room that grows, a write-back, several streams, shared caches, more than one token in device
-form, FP8 or transposed V. All of these stay in host form.
+form, FP8 or transposed V. Check batches came later (8.3). The rest stays in host form.
 
 ### 8.8 Hazards and tests
 
