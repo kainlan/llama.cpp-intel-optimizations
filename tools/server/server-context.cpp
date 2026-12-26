@@ -57,11 +57,6 @@ static common_speculative_output_limits server_output_limits(const common_params
         }
     }
 
-    if (params.embedding ||
-            (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
-        return { params.n_batch, 1 };
-    }
-
     int32_t n_draft = common_speculative_n_max(&params.speculative);
     if (params.speculative.draft.tree_n > 0) {
         // a tree has a row of logits per node, see --spec-draft-tree
@@ -72,6 +67,13 @@ static common_speculative_output_limits server_output_limits(const common_params
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
+
+    // an embedding reads a row for every token. A sequence that samples drafts here as without embeddings
+    if (params.embedding ||
+        (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
+        result.total = params.n_batch;
+    }
+
     return result;
 }
 
@@ -1310,6 +1312,7 @@ private:
     // --spec-draft-sampling coupled: what cannot use it is logged once
     bool coupled_backend_logged = false;
     bool coupled_draw_logged    = false;
+    bool card_off               = false;  // a compute failed with a card chain: no slot gets one until a reload
 
     // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
     bool can_share_prompt = false;
@@ -1554,6 +1557,9 @@ private:
             params_base.load_progress_callback = load_progress_callback;
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
+
+        params_base.card_sampling = true;  // the card chooses the token, see set_card_candidates()
+        card_off                  = false;
 
         llama_init = common_init_from_params(params_base);
 
@@ -1846,6 +1852,10 @@ private:
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
+
+            // what the context creation installed for this sequence
+            slot.backend_sampler = params_base.sampling.backend_sampling;
+            slot.card_candidates = llama_init->card_candidates();
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -2531,7 +2541,8 @@ private:
             slot.smpl.reset();
         }
 
-        slot.set_card_candidates(card_candidates);
+        slot.set_card_candidates(card_off ? 0 : card_candidates);
+        SLT_TRC(slot, "card candidates: %d\n", slot.card_candidates);
 
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
@@ -5373,6 +5384,19 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+
+        // -2 is a failed allocation too, and the card chains need memory of their own: take them out and go on with
+        // the whole row. The next decode reserves again
+        if (ret == -2 &&
+            std::any_of(slots.begin(), slots.end(), [](const auto & s) { return s.card_candidates > 0; })) {
+            SRV_WRN("%s", "decode failed with the choice of the token in the graph, it is off until the next load\n");
+            for (auto & slot : slots) {
+                slot.set_card_candidates(0);
+            }
+            card_off = true;
+
+            return false;  // retry
+        }
 
         if (ret != 0) {
             // the trees are in the first sub-batch and are verified right after it, so they are dropped before anything

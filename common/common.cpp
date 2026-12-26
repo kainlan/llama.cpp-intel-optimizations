@@ -1156,6 +1156,10 @@ struct common_init_result::impl {
 
     std::vector<common_sampler_ptr> samplers;
     std::vector<llama_sampler_seq_config> samplers_seq_config;
+
+    // the chains of common_params::card_sampling and what they keep
+    std::vector<llama_sampler_ptr> card_chains;
+    int32_t                        card_candidates = 0;
 };
 
 static const std::map<common_decision_type, std::string> COMMON_DECISION_TYPE_NAMES = {
@@ -2000,9 +2004,34 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     if (params.sampling.backend_sampling) {
         cparams.samplers   = pimpl->samplers_seq_config.data();
         cparams.n_samplers = pimpl->samplers_seq_config.size();
+    } else if (params.card_sampling && !cparams.embeddings) {
+        // the context takes these chains now, so that it plans its memory with them. Not with embeddings, whose
+        // tasks take a chain out again
+        const int32_t candidates = common_sampler_get_card_candidates(pimpl->samplers[0].get());
+        const int32_t n_seq      = std::min((int32_t) cparams.n_seq_max, params.n_parallel);
+
+        for (int32_t i = 0; candidates > 0 && i < n_seq; ++i) {
+            pimpl->card_chains.emplace_back(common_sampler_init_card_chain(candidates));
+            pimpl->samplers_seq_config[i] = { i, pimpl->card_chains.back().get() };
+        }
+
+        if (!pimpl->card_chains.empty()) {
+            pimpl->card_candidates = candidates;
+            cparams.samplers       = pimpl->samplers_seq_config.data();
+            cparams.n_samplers     = pimpl->card_chains.size();
+        }
     }
 
     llama_context * lctx = llama_init_from_model(model, cparams);
+    if (lctx == NULL && pimpl->card_candidates > 0) {
+        COM_WRN("%s", "no context with the choice of the token in the graph, the whole row of logits is read back\n");
+        cparams.samplers       = nullptr;
+        cparams.n_samplers     = 0;
+        pimpl->card_candidates = 0;
+        pimpl->card_chains.clear();
+
+        lctx = llama_init_from_model(model, cparams);
+    }
     if (lctx == NULL) {
         COM_ERR("failed to create context with model '%s'\n", params.model.path.c_str());
         return;
@@ -2028,6 +2057,10 @@ common_sampler * common_init_result::sampler(llama_seq_id seq_id) {
         return nullptr;
     }
     return pimpl->samplers[seq_id].get();
+}
+
+int32_t common_init_result::card_candidates() const {
+    return pimpl->card_candidates;
 }
 
 void common_init_result::reset_samplers() {
