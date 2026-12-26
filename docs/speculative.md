@@ -142,7 +142,9 @@ A slot drafts a chain in place of a tree, and logs the reason once, in these cas
 - the batch holds other requests and the KV cache is not unified (`-kvu`)
 - the rows of the trees of the round, one more than its nodes for each, do not fit in one micro-batch (`-ub`)
 - those rows, with a chain of the longest draft for every other generating slot, do not fit in one batch (`-b`), or,
-  with `ngram-copy` in `--spec-type`, in one micro-batch (`-ub`)
+  with `ngram-copy` in `--spec-type`, in one micro-batch (`-ub`). With more than one type in `--spec-type`, a slot with
+  a tree counts with its longest chain if that has more rows. Without `ngram-copy`, a tree with no more rows than the
+  chain of its slot is not refused for this
 
 A round drafted by another type in `--spec-type`, such as `ngram-copy`, is a chain. The rank log and
 `--spec-draft-dump` describe chains and leave tree rounds out. In the timings of a response, `draft_n` counts the

@@ -1276,7 +1276,7 @@ private:
 
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
-    // nodes of the tree a drafting round offers the target, 0 if the drafter cannot build one
+    // the most nodes of the tree a drafting round offers the target, 0 if the drafter cannot build one
     int32_t spec_tree_n = 0;
 
     // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
@@ -4357,8 +4357,8 @@ private:
                                                         std::max<int64_t>(1 + n_nodes, n_chain) :
                                                         1 + n_nodes;
 
-                            const char * reason =
-                                spec_tree_refusal(slot, n_rows_trees + 1 + n_nodes, n_rows_round - n_chain + n_rows);
+                            const char * reason = spec_tree_refusal(slot, n_rows_trees + 1 + n_nodes,
+                                                                    n_rows_round - n_chain + n_rows, n_rows > n_chain);
                             if (!reason) {
                                 dparams.tree_nodes  = n_nodes;
                                 dparams.result_tree = &slot.spec_tree;
@@ -5727,9 +5727,12 @@ private:
 
     // why this slot must draft a chain in this round, NULL if the target can verify a tree for it.
     // n_rows_trees: of this tree and the ones asked for before it. n_rows_round: the most that all generating slots add
-    // with those trees and a chain for each other slot. A decode refuses a tree for the whole batch, so whatever
-    // llama_decode() would refuse must be ruled out here
-    const char * spec_tree_refusal(const server_slot & slot, int64_t n_rows_trees, int64_t n_rows_round) const {
+    // with those trees and a chain for each other slot. adds_rows: this tree has more rows than the chain of its slot.
+    // A decode refuses a tree for the whole batch, so whatever llama_decode() would refuse must be ruled out here
+    const char * spec_tree_refusal(const server_slot & slot,
+                                   int64_t             n_rows_trees,
+                                   int64_t             n_rows_round,
+                                   bool                adds_rows) const {
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
             return "the target context undoes tokens by replaying a checkpoint";
         }
@@ -5758,7 +5761,8 @@ private:
         const auto & types  = params_base.speculative.types;
         const bool has_copy = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY) != types.end();
         const int64_t n_limit  = has_copy ? llama_n_ubatch(ctx_tgt) : llama_n_batch(ctx_tgt);
-        if (n_rows_round > n_limit) {
+        // a tree that is no longer than the chain it replaces cannot overfill the batch
+        if (n_rows_round > n_limit && (has_copy || adds_rows)) {
             return has_copy ? "the rows of the trees and of the other drafts do not fit in one micro-batch (-ub, with "
                               "ngram-copy)" :
                               "the rows of the trees and of the other drafts do not fit in one batch (-b)";
