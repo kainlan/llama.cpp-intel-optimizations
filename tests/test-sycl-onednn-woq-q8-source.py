@@ -756,6 +756,40 @@ def test_q8_0_soa_record_in_the_tensors_own_range_needs_no_row_pad():
         assert own_range_record_violations(body.replace(old, new, 1)), f"not caught: {old!r} -> {new!r}"
 
 
+def mmq_batch_violations(text):
+    """llama.cpp-ppzd: a Q8_0 product with an accumulator precision keeps MMQ above the batch limit, since the arm
+    that is faster there is closed to it; the router and the legacy op ask one rule."""
+    code = squash(text)
+    found = [
+        what
+        for statement, what in (
+            ("const bool q8_0_precision = src0->type == GGML_TYPE_Q8_0 && dst && dst->op_params[0] != "
+             "GGML_PREC_UNDEFINED;", "the exception is Q8_0 with a precision"),
+            ("return q8_0_precision || src1->ne[1] <= MMQ_MAX_BATCH_SIZE;", "the limit holds for every other product"),
+            ("use_mmq = use_mmq && ggml_sycl_mmq_batch_admitted(src0, src1, dst);", "the router asks the rule"),
+            ("use_mul_mat_q = use_mul_mat_q && ggml_sycl_mmq_batch_admitted(src0, src1, dst);",
+             "the legacy op asks the rule"),
+        )
+        if squash(statement) not in code
+    ]
+    if code.count(squash("<= MMQ_MAX_BATCH_SIZE")) != 1:
+        found.append("the batch limit is stated in one place")
+    return found
+
+
+def test_q8_0_precision_products_keep_mmq_above_the_batch_limit():
+    assert mmq_batch_violations(backend) == []
+    for old, new in (
+        ("return q8_0_precision || src1->ne[1] <= MMQ_MAX_BATCH_SIZE;", "return src1->ne[1] <= MMQ_MAX_BATCH_SIZE;"),
+        ("use_mmq && ggml_sycl_mmq_batch_admitted(src0, src1, dst)",
+         "use_mmq && (src1->ne[1] <= MMQ_MAX_BATCH_SIZE)"),
+        ("use_mul_mat_q && ggml_sycl_mmq_batch_admitted(src0, src1, dst)",
+         "use_mul_mat_q && (src1->ne[1] <= MMQ_MAX_BATCH_SIZE)"),
+    ):
+        assert backend.count(old) == 1, f"mutation target not unique: {old!r}"
+        assert mmq_batch_violations(backend.replace(old, new, 1)), f"not caught: {old!r} -> {new!r}"
+
+
 def test_planner_walk_and_dispatch_share_one_served_rule():
     assert_statements(
         function_body(backend, RULE_SIG),

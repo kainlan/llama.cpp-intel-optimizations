@@ -83967,6 +83967,17 @@ const std::optional<ggml_sycl_mul_mat_kernel> & ggml_sycl_force_kernel_env() {
     return force_kernel_env;
 }
 
+#ifdef SYCL_USE_XMX
+// llama.cpp-ppzd: the MMQ batch limit is a speed choice, the dequantize path being faster above it. A Q8_0 product with
+// an accumulator precision has no such path, only a full f32 copy of the weight drawn from the op pool, so it keeps MMQ
+// at any batch. The MMQ kernels set no limit of their own, and a Q8_1 activation buffer above the planned figure grows
+// in the RUNTIME zone.
+static bool ggml_sycl_mmq_batch_admitted(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    const bool q8_0_precision = src0->type == GGML_TYPE_Q8_0 && dst && dst->op_params[0] != GGML_PREC_UNDEFINED;
+    return q8_0_precision || src1->ne[1] <= MMQ_MAX_BATCH_SIZE;
+}
+#endif
+
 // Unified kernel selection function - consolidates logic from layout selection and dispatch
 std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel(
     ggml_backend_sycl_context *             ctx,
@@ -84061,7 +84072,7 @@ std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel(
     // Additional MMQ checks
     use_mmq = use_mmq && (src0->type != GGML_TYPE_IQ2_XXS);
 #ifdef SYCL_USE_XMX
-    use_mmq = use_mmq && (src1->ne[1] <= MMQ_MAX_BATCH_SIZE);
+    use_mmq = use_mmq && ggml_sycl_mmq_batch_admitted(src0, src1, dst);
 #endif
 
     const char *                            override_source = nullptr;
@@ -87825,7 +87836,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
     // Workaround in https://github.com/ggerganov/llama.cpp/commit/95f84d5ce8b449a9b16009434aca800df504a02e
     use_mul_mat_q = use_mul_mat_q && (src0->type != GGML_TYPE_IQ2_XXS);
 #ifdef SYCL_USE_XMX
-    use_mul_mat_q = use_mul_mat_q && (src1->ne[1] <= MMQ_MAX_BATCH_SIZE);
+    use_mul_mat_q = use_mul_mat_q && ggml_sycl_mmq_batch_admitted(src0, src1, dst);
 
 #endif  // SYCL_USE_XMX
     // DEBUG: Print path selection for Q4_0 (AFTER all checks)
