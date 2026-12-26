@@ -12,8 +12,8 @@
 //   (7) the unwind guard: silent on a normal return, reports once while an exception leaves its
 //       scope, and a report that throws is handed to the lost callback without a terminate;
 //   (8) llama.cpp-gvfm: the K/V rows entry from its two probed shapes (on only if the device takes
-//       both, both facts kept), the lines of a switch-off for a capability gap, and the entry and
-//       lines of lists kept because the plain form has no kernel either.
+//       both, both facts kept), the lines of a switch-off for a capability gap, and the refused entry
+//       against the plain form's probes (off only if that leaves fewer layers on the CPU).
 
 #include "../src/llama-fused-resolution.h"
 
@@ -369,20 +369,58 @@ static void case_8_kv_rows_shapes() {
     check_lines("gap and placement", both, { off });
 
     // no kernel for the plain form either: the lists stay, the layers run on the CPU and the line says why
-    const sunk_line cpu_line  = kv_rows_line(warn,
-                                             "executes on CPU for 3 layer(s) (e.g. layer 5) because SYCL0 does not "
-                                              "support it");
-    const sunk_line kept_line = kv_rows_line(warn, "kept: SYCL0 does not support plain flash attention either");
+    const sunk_line cpu_line = kv_rows_line(warn,
+                                            "executes on CPU for 3 layer(s) (e.g. layer 5) because SYCL0 does not "
+                                            "support it");
 
-    auto kept = none;
-    fused_resolution_keep_rows(kept);
+    const auto kept_line = [&](uint32_t decode, uint32_t prompt) {
+        return kv_rows_line(warn, "kept: plain flash attention leaves no fewer layers on the CPU (" +
+                                      std::to_string(decode) + " at decode, " + std::to_string(prompt) + " at prompt)");
+    };
+    const auto still_line = [&](uint32_t decode, uint32_t prompt) {
+        return kv_rows_line(warn, "off, and plain flash attention still leaves layers on the CPU (" +
+                                      std::to_string(decode) + " at decode, " + std::to_string(prompt) + " at prompt)");
+    };
+
+    // the refused entry against the plain form's two probes; `rows` is what the row lists left on the CPU
+    auto against = [](fused_resolution_entry_data e, uint32_t rows, const fused_resolution_entry_data & plain_decode,
+                      const fused_resolution_entry_data & plain_prompt) {
+        fused_resolution_against_plain(e, rows, plain_decode, plain_prompt);
+        return e;
+    };
+
+    // the plain form leaves as many on the CPU: the lists stay
+    const auto kept = against(none, 6, probed(3, 0), probed(3, 0));
     check_facts("kept", kept, true, false, false);
-    check_lines("kept", kept, { cpu_line, kept_line, enabled_line });
+    check_lines("kept", kept, { cpu_line, kept_line(3, 3), enabled_line });
 
-    auto kept_decode_only = decode_only;
-    fused_resolution_keep_rows(kept_decode_only);
+    const auto kept_decode_only = against(decode_only, 3, probed(0, 0), probed(3, 0));
     check_facts("kept, decode only", kept_decode_only, true, true, false);
-    check_lines("kept, decode only", kept_decode_only, { cpu_line, no_prompt, kept_line, enabled_line });
+    check_lines("kept, decode only", kept_decode_only, { cpu_line, no_prompt, kept_line(0, 3), enabled_line });
+
+    // a node the plain form leaves on the CPU counts whether a gap or placement put it there
+    const auto kept_placed = against(none, 6, probed(0, 3), probed(0, 3));
+    check_facts("kept, placed", kept_placed, true, false, false);
+    check_lines("kept, placed", kept_placed, { cpu_line, kept_line(3, 3), enabled_line });
+
+    // fewer: off, and what stays on the CPU is said
+    const auto off_some = against(none, 6, probed(0, 0), probed(3, 0));
+    check_facts("off, some left", off_some, false, false, false);
+    check_lines("off, some left", off_some, { off, still_line(0, 3) });
+
+    const auto off_all = against(none, 6, probed(0, 0), probed(0, 0));
+    check_facts("off, none left", off_all, false, false, false);
+    check_lines("off, none left", off_all, { off });
+
+    // a plain probe that lands on another device counts nothing, so it cannot say the plain form is better
+    auto moved     = probed(0, 0);
+    moved.mismatch = true;
+
+    const auto kept_moved = against(none, 6, moved, probed(0, 0));
+    check_facts("kept, mismatch", kept_moved, true, false, false);
+    check_lines("kept, mismatch", kept_moved,
+                { cpu_line, kv_rows_line(warn, "kept: plain flash attention does not stay on its layer's device"),
+                  enabled_line });
 }
 
 int main() {

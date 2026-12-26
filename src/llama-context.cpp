@@ -2651,10 +2651,14 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
         const uint32_t n_outputs_prompt = std::min(n_tokens_prompt, state.cparams.n_outputs_max);
 
         fused_resolution_entry_data entry = probe_at(probe, n_tokens_probe, n_tokens_probe, by_shape, false);
+
+        // the attention nodes the probed form leaves on the CPU, over both shapes
+        uint32_t n_on_cpu = fused_resolution_on_cpu(entry);
         if (by_shape) {
             // a backend can have the op for a few query rows only, so ask for a prompt-size batch too
             const fused_resolution_entry_data prompt =
                 probe_at(probe, n_tokens_prompt, n_outputs_prompt, by_shape, true);
+            n_on_cpu += fused_resolution_on_cpu(prompt);
             entry = fused_resolution_combine_shapes(entry, n_tokens_probe, prompt, n_tokens_prompt);
         } else if (kv_rows) {
             entry.takes_decode = entry.enabled;
@@ -2666,18 +2670,18 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
         }
 
         if (by_shape && !entry.enabled && !entry.mismatch) {
-            // Off helps only where the device runs the plain form at both shapes. Where it does not (a head size or a
-            // cache type it has no kernel for) attention is on the CPU either way, and there the lists read fewer cells.
+            // Off helps only where the plain form leaves fewer attention nodes on the CPU, over both shapes. Where it does
+            // not (a head size or a cache type the device has no kernel for) the lists read fewer cells there.
             const llm_fused_op_probe & plain = llm_fused_op_flash_attn_probe;
 
             enabled = false;  // build the plain form
+            // With one token for each slot the decode shape can reach the offload limit too, and offload is no refusal
+            // of the plain form at either shape.
             const fused_resolution_entry_data plain_decode =
-                probe_at(plain, n_tokens_probe, n_tokens_probe, by_shape, false);
+                probe_at(plain, n_tokens_probe, n_tokens_probe, by_shape, true);
             const fused_resolution_entry_data plain_prompt =
                 probe_at(plain, n_tokens_prompt, n_outputs_prompt, by_shape, true);
-            if (!fused_resolution_takes(plain_decode) || !fused_resolution_takes(plain_prompt)) {
-                fused_resolution_keep_rows(entry);
-            }
+            fused_resolution_against_plain(entry, n_on_cpu, plain_decode, plain_prompt);
         }
 
         enabled              = entry.enabled;
