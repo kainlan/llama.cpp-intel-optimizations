@@ -1844,6 +1844,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cparams          (params.cparams),
     ubatch           (params.ubatch),
     prec_policy      (model.prec_policy),
+    gtype            (params.gtype),
     n_embd           (hparams.n_embd),
     n_layer          (hparams.n_layer()),
     n_layer_nextn    (hparams.n_layer_nextn),
@@ -4808,7 +4809,9 @@ void llm_graph_context::build_pooling(
         ggml_tensor * cls_norm) const {
     const llm_arch arch = model.arch;
 
-    if (!cparams.embeddings) {
+    // An MTP head graph without t_embd has no embeddings output to pool. The context can still have embeddings on:
+    // the measured graph set holds both values (llama_measure_graph_set).
+    if (!cparams.embeddings || (gtype == LLM_GRAPH_TYPE_DECODER_MTP && res->t_embd == nullptr)) {
         // a graph without logits still computes t_embd, so that it is never empty
         if (res->t_logits == nullptr && res->t_embd != nullptr) {
             ggml_build_forward_expand(gf, res->t_embd);
