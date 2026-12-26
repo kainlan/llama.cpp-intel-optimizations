@@ -49,6 +49,11 @@ struct llama_cparams {
     bool fused_conv_2d_dw;   // use the direct depthwise conv instead of im2col + mul_mat
     bool auto_fcdw;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
+    // whether the device takes that op at each shape, so that a graph builder can pick by the micro-batch's rows:
+    // one token for each sequence, and a prompt-size batch (resolve_fused_ops; both fused_kv_rows for k-pool models).
+    // fused_kv_rows stays on with either false where plain flash attention would leave no fewer layers on the CPU.
+    bool fused_kv_rows_decode;
+    bool fused_kv_rows_prompt;
     bool auto_fkvr;
     bool no_perf;
     bool op_offload;

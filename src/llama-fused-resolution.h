@@ -60,11 +60,74 @@ struct fused_resolution_entry_data {
     uint32_t    n_cpu_gaps    = 0;
     int         cpu_gap_layer = -1;
     std::string cpu_gap_dev;
+
+    // The K/V rows entry outside the k-pool models asks for both shapes the context runs the op at: one token for each
+    // sequence (decode) and a prompt-size batch. Whether the device takes it at each, and the tokens asked for.
+    bool     takes_decode    = false;
+    bool     takes_prompt    = false;
+    uint32_t n_tokens_decode = 0;
+    uint32_t n_tokens_prompt = 0;
+
+    // A refused entry after fused_resolution_against_plain(): whether the lists stayed on, the attention nodes the
+    // plain form leaves on the CPU at each shape, and whether one of its probes landed on another device.
+    bool     rows_kept          = false;
+    uint32_t n_plain_cpu_decode = 0;
+    uint32_t n_plain_cpu_prompt = 0;
+    bool     plain_mismatch     = false;
 };
+
+// Whether the device takes a probed op: no capability gap and no landing on another device. A placement landing is no
+// refusal, the CPU runs that layer where its data is.
+inline bool fused_resolution_takes(const fused_resolution_entry_data & e) {
+    return !e.mismatch && e.n_cpu_gaps == 0;
+}
+
+// The K/V rows entry from its two shapes (llama.cpp-gvfm). The op is taken only if the device takes it at both: left
+// on for a shape it does not take, the row lists put attention on the CPU, while plain flash attention over the whole
+// cache runs on the device (fused_resolution_against_plain checks that it does). The record is the refused shape's, so
+// that its counts name what was refused.
+inline fused_resolution_entry_data fused_resolution_combine_shapes(const fused_resolution_entry_data & decode,
+                                                                   uint32_t                            n_tokens_decode,
+                                                                   const fused_resolution_entry_data & prompt,
+                                                                   uint32_t n_tokens_prompt) {
+    const bool takes_decode = fused_resolution_takes(decode);
+    const bool takes_prompt = fused_resolution_takes(prompt);
+
+    fused_resolution_entry_data e = takes_decode && !takes_prompt ? prompt : decode;
+
+    e.enabled         = takes_decode && takes_prompt;
+    e.takes_decode    = takes_decode;
+    e.takes_prompt    = takes_prompt;
+    e.n_tokens_decode = n_tokens_decode;
+    e.n_tokens_prompt = n_tokens_prompt;
+    return e;
+}
+
+// The attention nodes a probe found on the CPU although their layer is on a device: capability gaps and placements. A
+// CPU layer's node on the CPU is not among them, no probe records it.
+inline uint32_t fused_resolution_on_cpu(const fused_resolution_entry_data & e) {
+    return e.n_cpu_gaps + e.n_cpu_landings;
+}
+
+// The K/V rows entry the device refused, against the plain form's two probes. The op stays off only if the plain form
+// leaves fewer attention nodes on the CPU than the row lists did (`n_rows_on_cpu`, over both shapes): off moves those to
+// the device. Else the lists stay, which read fewer cells than the whole cache. A probe that stopped at a node on another
+// device has counted only part of the graph, so it cannot say that the plain form is better.
+inline void fused_resolution_against_plain(fused_resolution_entry_data &       e,
+                                           uint32_t                            n_rows_on_cpu,
+                                           const fused_resolution_entry_data & plain_decode,
+                                           const fused_resolution_entry_data & plain_prompt) {
+    e.n_plain_cpu_decode = fused_resolution_on_cpu(plain_decode);
+    e.n_plain_cpu_prompt = fused_resolution_on_cpu(plain_prompt);
+    e.plain_mismatch     = plain_decode.mismatch || plain_prompt.mismatch;
+    e.rows_kept          = e.plain_mismatch || e.n_plain_cpu_decode + e.n_plain_cpu_prompt >= n_rows_on_cpu;
+    e.enabled            = e.rows_kept;
+}
 
 struct fused_resolution {
     std::array<fused_resolution_entry_data, FUSED_RESOLUTION_N_ENTRIES> entry;
-    bool kv_rows_active = false;
+
+    bool kv_cells_shareable = false;
 
     bool empty() const {
         for (const auto & e : entry) {
@@ -99,9 +162,43 @@ inline std::vector<fused_resolution_line> fused_resolution_render(const fused_re
                               e.mismatch_probe_dev + " (usually due to missing support)" });
     }
 
+    // the two shapes' answers, where they differ
+    auto by_shape_line = [&]() {
+        auto verdict = [](bool takes) {
+            return std::string(takes ? "supported" : "not supported");
+        };
+        if (e.takes_decode != e.takes_prompt) {
+            lines.push_back({ FUSED_RESOLUTION_LEVEL_WARN,
+                              prefix + ": " + e.probe_name + " by shape: decode (" + std::to_string(e.n_tokens_decode) +
+                                  " tokens) " + verdict(e.takes_decode) + ", prompt (" +
+                                  std::to_string(e.n_tokens_prompt) + " tokens) " + verdict(e.takes_prompt) });
+        }
+    };
+
+    // what the plain form leaves on the CPU, at each shape
+    auto plain_counts = [&]() {
+        return " (" + std::to_string(e.n_plain_cpu_decode) + " at decode, " + std::to_string(e.n_plain_cpu_prompt) +
+               " at prompt)";
+    };
+
     if (!e.enabled) {
-        lines.push_back(
-            { FUSED_RESOLUTION_LEVEL_WARN, prefix + ": " + e.probe_name + " not supported, set to disabled" });
+        // switched off for a capability gap (the K/V rows entry): say what runs instead
+        if (!e.mismatch && e.n_cpu_gaps > 0) {
+            lines.push_back({ FUSED_RESOLUTION_LEVEL_WARN,
+                              prefix + ": " + e.probe_name + " not supported by " + e.cpu_gap_dev + " for " +
+                                  std::to_string(e.n_cpu_gaps) + " layer(s) (e.g. layer " +
+                                  std::to_string(e.cpu_gap_layer) +
+                                  "), set to disabled: attention runs over the whole unified KV cache with its mask" });
+        } else {
+            lines.push_back(
+                { FUSED_RESOLUTION_LEVEL_WARN, prefix + ": " + e.probe_name + " not supported, set to disabled" });
+        }
+        by_shape_line();
+        if (e.n_plain_cpu_decode > 0 || e.n_plain_cpu_prompt > 0) {
+            lines.push_back({ FUSED_RESOLUTION_LEVEL_WARN,
+                              prefix + ": " + e.probe_name +
+                                  " off, and plain flash attention still leaves layers on the CPU" + plain_counts() });
+        }
         return lines;
     }
 
@@ -117,6 +214,13 @@ inline std::vector<fused_resolution_line> fused_resolution_render(const fused_re
                                                            std::to_string(e.n_cpu_gaps) + " layer(s) (e.g. layer " +
                                                            std::to_string(e.cpu_gap_layer) + ") because " +
                                                            e.cpu_gap_dev + " does not support it" });
+    }
+    if (e.rows_kept) {
+        by_shape_line();
+        lines.push_back({ FUSED_RESOLUTION_LEVEL_WARN,
+                          prefix + ": " + e.probe_name + " kept: plain flash attention " +
+                              (e.plain_mismatch ? std::string("does not stay on its layer's device") :
+                                                  "leaves no fewer layers on the CPU" + plain_counts()) });
     }
     lines.push_back({ FUSED_RESOLUTION_LEVEL_INFO, prefix + ": " + e.probe_name + " enabled" });
     return lines;

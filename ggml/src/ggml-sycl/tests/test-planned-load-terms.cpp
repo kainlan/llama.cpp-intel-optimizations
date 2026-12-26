@@ -439,10 +439,19 @@ void test_context_entries_are_bounded_and_owned() {
     check(t.set_context_n_ubatch(0, kB, kCtx1, 1024) && t.planned_n_ubatch(0, kA) == 256,
           "a context of B does not move A's plan");
     check(t.planned_n_ubatch(1, kA) == 0, "on a device A holds nothing on, A plans at 0");
+    SlotToken owner{};
+    check(t.context_owner(0, 100, &owner) && owner.slot == kA.slot && owner.generation == kA.generation,
+          "a context's entry names the owner it published for");
+    check(t.context_owner(0, kCtx1, &owner) && owner.slot == kB.slot && owner.generation == kB.generation,
+          "and a context of B names B");
+    check(!t.context_owner(0, 999, &owner) && !t.context_owner(0, 0, &owner) && !t.context_owner(1, 100, &owner) &&
+              owner.slot == kB.slot,
+          "a refused context, context 0 and another device name no owner and write nothing");
     const SlotToken a_next{ kA.slot, kA.generation + 1 };
     check(t.planned_n_ubatch(0, a_next) == 0, "another generation of A's slot is another owner");
     check(t.drop(kA), "A unloads");
     check(!t.drop_context(0, 100, nullptr), "A's context entries left with A");
+    check(!t.context_owner(0, 100, &owner), "and name no owner any more");
     check(!t.context_room(0, kB, 0), "context 0 has no room, as set_context_n_ubatch refuses it");
     check(!t.drop_context(0, 0, nullptr), "context 0 is the free marker: dropping it removes nothing");
     check(!t.drop_context(-1, kCtx1, nullptr) && !t.drop_context(GGML_SYCL_MAX_DEVICES, kCtx1, nullptr),

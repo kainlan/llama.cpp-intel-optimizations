@@ -17575,8 +17575,8 @@ static ggml_sycl::zone_arena_ensure_options ggml_sycl_load_arena_options() {
 // zone_arena_ensure_options::ring_release_first). So the first call asks the cache to release the ring first
 // (ring_release_first), and once the last resort is spent (the ring released, or kept because a prefill's claim on one
 // of its slots is held) the call that asks again may keep the zones. The cache alone decides a keep and says through
-// the refusal's keep_deferred that it would have kept; a kept ring whose arena the cache would not keep refuses the
-// load as any holder does. Caller holds g_tensor_inventory_mutex.
+// the refusal's keep_deferred that a keep may still serve the load; a kept ring whose arena the cache will not keep
+// refuses the load as any holder does. Caller holds g_tensor_inventory_mutex.
 static bool ggml_sycl_ensure_load_arena_zones(int device, ggml_sycl::zone_arena_refusal & refusal) {
     ggml_sycl::zone_arena_ensure_options options = ggml_sycl_load_arena_options();
     options.ring_release_first                   = true;
@@ -20042,9 +20042,10 @@ static constexpr size_t kSyclArenaMinExternalHeadroomBytes = ggml_sycl::k_zone_d
 // the card's free memory with the rung's own buffers released, taken from the cache's own ledger
 // (unified_cache_hold_free_before: a cold reading plus the live outside-arena bytes) and never from a driver read
 // after a release, whose credit lags (602.7 MB was read where 1097 MB was true). The -ub a refusal names is the
-// largest the same function accepts. Still a worst-case BOUND, not a measurement: the hold is at most the plan, a
-// held-back request spills whole, and the KV-room netting is an estimate (other buffers may take the room first);
-// but one bound, so the three cannot disagree.
+// largest the same function accepts. Still a worst-case BOUND, not a measurement: one model's hold is at most the plan
+// (with a second model's context, or an announced draft, the hold is a sum and can exceed it), a held-back request
+// spills whole, and the KV-room netting is an estimate (other buffers may take the room first); but one bound, so the
+// three cannot disagree.
 struct ggml_sycl_hold_fit_query {
     int      device;
     uint64_t owner;       // the backend context's hold owner
@@ -21468,10 +21469,11 @@ static ggml_sycl::planned_dense_scratch_plan ggml_sycl_context_dense_scratch(con
 // zero, all three count it where it is not. (The previous rule held f16 only once it was backed and so reserved
 // nothing for the first draw, the one that is refused when the zone is full.)
 //
-// The hold is per device, and the context that publishes it is recorded as its owner, a monotonic context id (never
-// an address, which a later context can reuse); teardown releases only its own. Two live contexts on one device are
-// not supported (canonical contract section 5), so the owner is not a queue of holds: it is what stops one context's
-// teardown dropping the hold the other still needs.
+// The hold is per device. Each context holds its own part, keyed by a monotonic context id (never an address, which a
+// later context can reuse), and the device holds their sum (llama.cpp-5ozz), so a teardown drops its own part alone.
+// The recorded owner is the context that set its part last: the spill counters, the rung records and the WARN latches
+// are its, and a change of owner restarts them. A draft that is announced and not loaded holds a part no context owns
+// (unified_cache_hold_announced_draft_scratch).
 //
 // A hold persists while a buffer is short of its plan, including for a graph that counts no node for it: such a
 // graph proves nothing about the next one (a PP graph can draw what a decode graph does not). The idle part is
@@ -21542,8 +21544,9 @@ static void ggml_sycl_mmq_src1_claim_plan(ggml_backend_sycl_context & ctx) {
 // forbidden). The scatter never allocates it: a flush stages through what is claimed here, in chunks when it has more
 // rows than the plan, so no op grows it. A claim the zone cannot meet is reported, not fatal: the producers then bind
 // no scratch and the flush makes one copy per run of adjacent rows, which is slower and equally correct.
-// Known limitation, shared with the Q8_1 claim: the term is counted once per device in the RUNTIME zone, but every
-// context on that device claims its own scratch, so two contexts on one device over-draw the zone by one scratch.
+// Known limitation, which the Q8_1 claim has only for two contexts of one model (the zone counts one set per model):
+// the term is counted once per device in the RUNTIME zone, but every context on that device claims its own scratch, so
+// two contexts on one device over-draw the zone by one scratch.
 // Same-device concurrent contexts are unsupported until RUNTIME ownership is context-keyed (canonical contract §5,
 // llama.cpp-wld8); then the claim should draw from its own context's reservation.
 static void ggml_sycl_moe_host_scatter_claim_plan(ggml_backend_sycl_context & ctx) {
@@ -21610,8 +21613,8 @@ static bool ggml_sycl_dense_scratch_context_refused(int                         
 
 // llama.cpp-kpjw: the runtime-context transaction re-plans the dense scratch at the runtime n_ubatch and drops the
 // hold while it materializes its own pools; this restores the hold on every exit that is not the success tail. A probe
-// changes nothing, so its guard is inert. The hold is the OWNER's: the guard zeroes it for this context and puts
-// back whatever (hold, owner) pair it found.
+// changes nothing, so its guard is inert. The guard zeroes this context's own part and puts it back, then makes the
+// owner it found the recorded owner again, with that owner's part as it stands.
 // llama.cpp-45qo: the guard restores only the hold. The model's re-plan records this context's n_ubatch as the value
 // it last published; a rollback leaves that value in place until the context's next publish replaces it or the
 // context is destroyed and its value is removed.
@@ -22558,8 +22561,8 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // below, so the ring's KV-zone part is admitted against the budget it is
     // charged to.
     ring_kv_zone.budget_room_bytes = ggml_sycl_device_vram_budget_room(next_plan, ctx->device);
-    // The dense scratch planned above lives in the RUNTIME zone too (counted twice when this context already
-    // materialized it, like the pools below: conservative), so the ring leaves it that room.
+    // The dense scratch planned above lives in the RUNTIME zone too (the other models' sets are in the figure too; a
+    // set already materialized is counted twice, like the pools below: conservative), so the ring leaves it that room.
     ring_kv_zone.runtime_pending_bytes += dense_scratch_runtime_bytes;
     ring_kv_zone.pending_terms.dense_scratch_bytes = dense_scratch_runtime_bytes;
     ring_kv_zone.dense_at_txn_start_bytes          = dense_at_txn_start_bytes;
@@ -22804,6 +22807,8 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // This plan's own reserve is what the realized-spill check (try_candidate, after sched_reserve()) must see, not a losing rung's.
     ggml_sycl::unified_cache_begin_planned_hold_epoch(ctx->device, ctx->planned_scratch_owner, next_kv_info.n_ubatch,
                                                       hold_kv_room);
+    // llama.cpp-5ozz: and the set of an announced draft that is not loaded yet, before the compute buffers are placed.
+    ggml_sycl::unified_cache_hold_announced_draft_scratch(ctx->device);
     announce_kv_host_demotions(*immutable->plan);
     announce_explicit_ubatch_placement(*immutable->plan, warn_explicit_ubatch);
     // The load reports the host recipe workspace it planned; a context that moves the bound reports it here, once the
@@ -128593,15 +128598,15 @@ static bool ggml_sycl_mul_mat_unified_pp_dequant_route(const ggml_tensor *      
 //
 // The demand is read from the graph's own quantized MUL_MAT nodes, keyed on op identity, not inferred from tensor
 // shapes in the inventory, so a dense 3-D operand (MLA wk_b / wv_b: nrows1 = n_tokens * n_head) is counted exactly
-// and an expert stack (MUL_MAT_ID) is never mistaken for one. The planner's figure
-// (unified_cache_get_planned_mmq_src1_scratch_bytes, RUNTIME zone) is what makes this a planned byte: a device
-// whose buffer has a counted node is ensured at max(plan, demand), and a device with none is not touched. Decode
-// graphs count, which keeps the buffer from being regrown after a decode graph is recorded: the recorded graph
-// bakes the buffer's raw pointer, so the buffer is already at its final size when the first graph is recorded (the
-// acquire also pins the handle while recording and refuses growth while recording, as the second and third lines
-// of defence). A larger real n_ubatch, or a second live context, grows the backing inside the RUNTIME zone with the
-// spill forbidden; if even that cannot hold it the graph is refused cleanly here, with nothing submitted, instead
-// of failing mid-graph on a raw malloc outside the arena.
+// and an expert stack (MUL_MAT_ID) is never mistaken for one. The planner's figure (ggml_sycl_context_dense_scratch:
+// this context's own model's plan, RUNTIME zone) is what makes this a planned byte: a device whose buffer has a counted
+// node is ensured at max(plan, demand), and a device with none is not touched. Decode graphs count, which keeps the
+// buffer from being regrown after a decode graph is recorded: the recorded graph bakes the buffer's raw pointer, so the
+// buffer is already at its final size when the first graph is recorded (the acquire also pins the handle while
+// recording and refuses growth while recording, as the second and third lines of defence). A larger real n_ubatch, or a
+// second live context, grows the backing inside the RUNTIME zone with the spill forbidden; if even that cannot hold it
+// the graph is refused cleanly here, with nothing submitted, instead of failing mid-graph on a raw malloc outside the
+// arena.
 //
 // A row-split weight runs on several devices and each draws from its own buffer, so every device holding rows of
 // it is primed; the row ranges come from the helper the op itself uses.

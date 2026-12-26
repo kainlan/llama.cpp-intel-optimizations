@@ -10,7 +10,10 @@
 //   (5) A, B, B prints A, then B marked, then nothing;
 //   (6) the lines of each kind, at upstream's text and levels, in id order;
 //   (7) the unwind guard: silent on a normal return, reports once while an exception leaves its
-//       scope, and a report that throws is handed to the lost callback without a terminate.
+//       scope, and a report that throws is handed to the lost callback without a terminate;
+//   (8) llama.cpp-gvfm: the K/V rows entry from its two probed shapes (on only if the device takes
+//       both, both facts kept), the lines of a switch-off for a capability gap, and the refused entry
+//       against the plain form's probes (off only if that leaves fewer layers on the CPU).
 
 #include "../src/llama-fused-resolution.h"
 
@@ -272,6 +275,154 @@ static void case_7_guard() {
     }
 }
 
+// what one probe of the K/V rows op records: `n_gaps` layers without a kernel, `n_placed` layers placed on the CPU
+static fused_resolution_entry_data probed(uint32_t n_gaps, uint32_t n_placed) {
+    fused_resolution_entry_data e;
+    e.present    = true;
+    e.probe_name = "Flash Attention over K/V rows";
+    e.enabled    = true;
+    if (n_gaps > 0) {
+        e.n_cpu_gaps    = n_gaps;
+        e.cpu_gap_layer = 5;
+        e.cpu_gap_dev   = "SYCL0";
+    }
+    if (n_placed > 0) {
+        e.n_cpu_landings    = n_placed;
+        e.cpu_landing_layer = 2;
+        e.cpu_landing_dev   = "CPU";
+    }
+    return e;
+}
+
+static std::vector<sunk_line> lines_of(const fused_resolution_entry_data & e) {
+    marks_t          marks;
+    fused_resolution rec;
+    rec.entry[FUSED_RESOLUTION_ENTRY_KV_ROWS] = e;
+    g_sunk.clear();
+    emit(rec, marks);
+    return g_sunk;
+}
+
+static void check_lines(const char * what, const fused_resolution_entry_data & e, const std::vector<sunk_line> & want) {
+    const std::vector<sunk_line> got = lines_of(e);
+    CHECK(got.size() == want.size(), "%s: printed %zu lines, want %zu", what, got.size(), want.size());
+    for (size_t i = 0; i < want.size() && i < got.size(); ++i) {
+        CHECK(got[i].level == want[i].level && got[i].text == want[i].text, "%s: line %zu: got [%d] %s", what, i,
+              (int) got[i].level, got[i].text.c_str());
+    }
+}
+
+static void check_facts(const char *                        what,
+                        const fused_resolution_entry_data & e,
+                        bool                                enabled,
+                        bool                                decode,
+                        bool                                prompt) {
+    CHECK(e.enabled == enabled && e.takes_decode == decode && e.takes_prompt == prompt,
+          "%s: enabled %d, decode %d, prompt %d, want %d, %d, %d", what, (int) e.enabled, (int) e.takes_decode,
+          (int) e.takes_prompt, (int) enabled, (int) decode, (int) prompt);
+    CHECK(e.n_tokens_decode == 4 && e.n_tokens_prompt == 512, "%s: tokens %u and %u, want 4 and 512", what,
+          e.n_tokens_decode, e.n_tokens_prompt);
+}
+
+static sunk_line kv_rows_line(fused_resolution_level level, const std::string & text) {
+    return { level, "resolve_fused_ops: Flash Attention over K/V rows " + text };
+}
+
+static void case_8_kv_rows_shapes() {
+    const auto warn = FUSED_RESOLUTION_LEVEL_WARN;
+
+    const sunk_line off = kv_rows_line(warn,
+                                       "not supported by SYCL0 for 3 layer(s) (e.g. layer 5), set to disabled: "
+                                       "attention runs over the whole unified KV cache with its mask");
+    const sunk_line no_prompt =
+        kv_rows_line(warn, "by shape: decode (4 tokens) supported, prompt (512 tokens) not supported");
+    const sunk_line no_decode =
+        kv_rows_line(warn, "by shape: decode (4 tokens) not supported, prompt (512 tokens) supported");
+    const sunk_line placed_line  = kv_rows_line(warn,
+                                                "executes on CPU for 2 layer(s) (e.g. layer 2) -- the executor "
+                                                 "follows data placement, not a capability gap");
+    const sunk_line enabled_line = kv_rows_line(FUSED_RESOLUTION_LEVEL_INFO, "enabled");
+
+    // no kernel at either shape: off, one line, which does not say that the op runs on the CPU
+    const auto none = fused_resolution_combine_shapes(probed(3, 0), 4, probed(3, 0), 512);
+    check_facts("gap at both", none, false, false, false);
+    check_lines("gap at both", none, { off });
+
+    // decode yes, prompt no (a kernel for a few query rows): both facts are right and the op is off
+    const auto decode_only = fused_resolution_combine_shapes(probed(0, 0), 4, probed(3, 0), 512);
+    check_facts("decode only", decode_only, false, true, false);
+    check_lines("decode only", decode_only, { off, no_prompt });
+
+    // the other way round
+    const auto prompt_only = fused_resolution_combine_shapes(probed(3, 0), 4, probed(0, 0), 512);
+    check_facts("prompt only", prompt_only, false, false, true);
+    check_lines("prompt only", prompt_only, { off, no_decode });
+
+    // placement landings alone refuse nothing: on, and the line says that placement put them there
+    const auto placed = fused_resolution_combine_shapes(probed(0, 2), 4, probed(0, 2), 512);
+    check_facts("placement only", placed, true, true, true);
+    check_lines("placement only", placed, { placed_line, enabled_line });
+
+    // gaps beside placement landings: off, the same switch-off line
+    const auto both = fused_resolution_combine_shapes(probed(3, 2), 4, probed(3, 2), 512);
+    check_facts("gap and placement", both, false, false, false);
+    check_lines("gap and placement", both, { off });
+
+    // no kernel for the plain form either: the lists stay, the layers run on the CPU and the line says why
+    const sunk_line cpu_line = kv_rows_line(warn,
+                                            "executes on CPU for 3 layer(s) (e.g. layer 5) because SYCL0 does not "
+                                            "support it");
+
+    const auto kept_line = [&](uint32_t decode, uint32_t prompt) {
+        return kv_rows_line(warn, "kept: plain flash attention leaves no fewer layers on the CPU (" +
+                                      std::to_string(decode) + " at decode, " + std::to_string(prompt) + " at prompt)");
+    };
+    const auto still_line = [&](uint32_t decode, uint32_t prompt) {
+        return kv_rows_line(warn, "off, and plain flash attention still leaves layers on the CPU (" +
+                                      std::to_string(decode) + " at decode, " + std::to_string(prompt) + " at prompt)");
+    };
+
+    // the refused entry against the plain form's two probes; `rows` is what the row lists left on the CPU
+    auto against = [](fused_resolution_entry_data e, uint32_t rows, const fused_resolution_entry_data & plain_decode,
+                      const fused_resolution_entry_data & plain_prompt) {
+        fused_resolution_against_plain(e, rows, plain_decode, plain_prompt);
+        return e;
+    };
+
+    // the plain form leaves as many on the CPU: the lists stay
+    const auto kept = against(none, 6, probed(3, 0), probed(3, 0));
+    check_facts("kept", kept, true, false, false);
+    check_lines("kept", kept, { cpu_line, kept_line(3, 3), enabled_line });
+
+    const auto kept_decode_only = against(decode_only, 3, probed(0, 0), probed(3, 0));
+    check_facts("kept, decode only", kept_decode_only, true, true, false);
+    check_lines("kept, decode only", kept_decode_only, { cpu_line, no_prompt, kept_line(0, 3), enabled_line });
+
+    // a node the plain form leaves on the CPU counts whether a gap or placement put it there
+    const auto kept_placed = against(none, 6, probed(0, 3), probed(0, 3));
+    check_facts("kept, placed", kept_placed, true, false, false);
+    check_lines("kept, placed", kept_placed, { cpu_line, kept_line(3, 3), enabled_line });
+
+    // fewer: off, and what stays on the CPU is said
+    const auto off_some = against(none, 6, probed(0, 0), probed(3, 0));
+    check_facts("off, some left", off_some, false, false, false);
+    check_lines("off, some left", off_some, { off, still_line(0, 3) });
+
+    const auto off_all = against(none, 6, probed(0, 0), probed(0, 0));
+    check_facts("off, none left", off_all, false, false, false);
+    check_lines("off, none left", off_all, { off });
+
+    // a plain probe that lands on another device counts nothing, so it cannot say the plain form is better
+    auto moved     = probed(0, 0);
+    moved.mismatch = true;
+
+    const auto kept_moved = against(none, 6, moved, probed(0, 0));
+    check_facts("kept, mismatch", kept_moved, true, false, false);
+    check_lines("kept, mismatch", kept_moved,
+                { cpu_line, kv_rows_line(warn, "kept: plain flash attention does not stay on its layer's device"),
+                  enabled_line });
+}
+
 int main() {
     case_1_empty();
     case_2_partial();
@@ -280,6 +431,7 @@ int main() {
     case_5_a_b_b();
     case_6_text();
     case_7_guard();
+    case_8_kv_rows_shapes();
 
     if (n_failed != 0) {
         fprintf(stderr, "%d check(s) failed\n", n_failed);

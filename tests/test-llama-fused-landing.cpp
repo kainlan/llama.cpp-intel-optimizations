@@ -163,6 +163,50 @@ int main() {
     expect("capability: a layer with no device is not a gap",
            llama_fused_cpu_landing_is_placement(nullptr, node, fake_capability), true);
 
+    // ---- flash attention over K/V row lists: K is src[1], and a host K is placement (llama.cpp-gvfm) ----
+    // the query is src[0] and the view of the KV tensor is src[1], as in ggml_flash_attn_ext
+    ggml_tensor * rows_node = ggml_add(ctx, act, kv_v);
+    ggml_tensor * unary     = ggml_neg(ctx, act);
+    g_capable               = false;
+
+    place(host_any, dev_compute);
+    expect("host K: no kernel for the op, K in host memory is placement",
+           llama_fused_cpu_landing_is_placement(&g_dev, rows_node, fake_capability, true), true);
+    expect("host K: the same node without the rule is a gap (the other fused ops)",
+           llama_fused_cpu_landing_is_placement(&g_dev, rows_node, fake_capability), false);
+
+    place(dev_any, dev_compute);
+    expect("host K: no kernel and K on the device is a gap",
+           llama_fused_cpu_landing_is_placement(&g_dev, rows_node, fake_capability, true), false);
+
+    place(host_compute, dev_compute);
+    expect("host K: K in host COMPUTE scratch is a gap",
+           llama_fused_cpu_landing_is_placement(&g_dev, rows_node, fake_capability, true), false);
+
+    place(dev_any, host_any);
+    expect("host K: only K counts, a host query is a gap",
+           llama_fused_cpu_landing_is_placement(&g_dev, rows_node, fake_capability, true), false);
+    expect("host K: a node without src[1] goes to the capability query",
+           llama_fused_cpu_landing_is_placement(&g_dev, unary, fake_capability, true), false);
+
+    // an F32 cache reaches the op through a cast (build_attn_mha): the data is the cast's source, the cast itself has
+    // only compute scratch
+    ggml_tensor * kv_cast   = ggml_cast(ctx, kv_v, GGML_TYPE_F16);
+    ggml_tensor * cast_node = ggml_add(ctx, act, kv_cast);
+
+    place(host_any, dev_compute);
+    kv_cast->buffer = dev_compute;
+    expect("host K: an F32 cache through a cast, the cache in host memory is placement",
+           llama_fused_cpu_landing_is_placement(&g_dev, cast_node, fake_capability, true), true);
+
+    place(dev_any, dev_compute);
+    expect("host K: a cast of a cache on the device is a gap",
+           llama_fused_cpu_landing_is_placement(&g_dev, cast_node, fake_capability, true), false);
+
+    place(host_compute, dev_compute);
+    expect("host K: a cast of host COMPUTE scratch is a gap",
+           llama_fused_cpu_landing_is_placement(&g_dev, cast_node, fake_capability, true), false);
+
     ggml_backend_buffer_free(host_any);
     ggml_backend_buffer_free(host_compute);
     ggml_backend_buffer_free(dev_any);

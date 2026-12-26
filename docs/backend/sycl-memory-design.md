@@ -466,7 +466,12 @@ All of it goes with the announcement, so the draft's own load reads only its own
   model's plan (`unified_cache_get_planned_context_dense_scratch`), and since none of those can spill, the zone holds
   their sum: the sizing raises it to the sum where that is more than the one set and the compute term
   (`zone_runtime_unspillable_bytes`), a kept zone is checked against it, a new context must fit its own plan beside the
-  other models' (`unified_cache_dense_scratch_runtime_fit`), and the hold is the sum of what each context has not drawn.
+  other models' (`unified_cache_dense_scratch_runtime_fit`), and the hold is the sum of what each context has not drawn
+  and, while a draft is announced, the draft's set (`unified_cache_hold_announced_draft_scratch`), so that the target's
+  compute buffers leave it room. The sum has one set per model: two contexts of one model (an MTP draft context made
+  from the target's own model) draw two, and the second is not counted. A DFlash draft without its own head or
+  embeddings reads the target's, which its plan does not count: the graph entry then asks for more than the plan, and
+  RUNTIME serves it or the graph is refused by name.
 - Of the draft's load, RUNTIME is told the dense scratch alone. The draft's MoE, state and non-FA scratch terms (the
   last in SCRATCH) are not announced, so a draft that needs more of one than the target does meets zones sized
   without it.

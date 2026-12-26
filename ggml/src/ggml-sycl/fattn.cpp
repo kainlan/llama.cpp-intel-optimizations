@@ -2852,8 +2852,12 @@ bool ggml_sycl_flash_attn_ext_supported(const ggml_tensor * dst) {
         return false;
     }
 
-    // Upstream's ggml_flash_attn_ext_rows puts a K/V row list in src[5]. No route here reads one. Declining keeps
-    // llama_context's fused_kv_rows probe off on SYCL, so a row list never reaches a kernel that would ignore it.
+    // Upstream's ggml_flash_attn_ext_rows puts a K/V row list in src[5]. No route here reads one, so decline it and a
+    // row list never reaches a kernel that would ignore it. A decline alone does not stop llama_context from building
+    // the lists: the scheduler would run the op on the CPU. resolve_fused_ops() (src/llama-context.cpp) reads the
+    // decline as a capability gap: where the device runs plain flash attention it switches fused_kv_rows off and
+    // attends over the whole unified cache with its mask. k-pool models (Qwen4) keep their lists, and so does a context
+    // whose attention layers all have K/V in host memory.
     if (dst->src[5] != nullptr) {
         return false;
     }

@@ -1629,7 +1629,9 @@ llama_context::llama_context(
 
     // resolved after flash attention, see resolve_fused_ops()
     {
-        cparams.fused_kv_rows = false;
+        cparams.fused_kv_rows        = false;
+        cparams.fused_kv_rows_decode = false;
+        cparams.fused_kv_rows_prompt = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
@@ -2533,14 +2535,11 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
     GGML_ASSERT(state.resolution != nullptr);
     fused_resolution & resolution = *state.resolution;
 
-    auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled, fused_resolution_entry id) {
-        if (!enabled) {
-            return;
-        }
-
-        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
-
-        auto * gf = graph_reserve(state, n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
+    // one probe graph, split and not allocated: the fused nodes of `probe.op` it holds and where each of them landed.
+    // `offload_ok`: the shape is a prompt's, at which op offload may move a CPU layer's node to a device.
+    auto probe_at = [&](const llm_fused_op_probe & probe, uint32_t n_tokens_probe, uint32_t n_outputs_probe,
+                        bool host_kv_is_placement, bool offload_ok) {
+        auto * gf = graph_reserve(state, n_tokens_probe, n_seqs, n_outputs_probe, mctx, true);
         if (!gf) {
             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
         }
@@ -2583,6 +2582,13 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
                 // compute-buffer request at n_ctx=131072 on GPT-OSS 20B traced to exactly
                 // this codepath).
                 if (!device_fused || ggml_backend_dev_type(device_fused) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    // Op offload at a prompt's size moves the attention of a layer on the CPU to a device that has the
+                    // kernel. That is no refusal, so the prompt-size probe lets it through; the decode probe keeps the
+                    // rule every fused op has.
+                    if (offload_ok && device_fused && device_layer &&
+                        ggml_backend_dev_type(device_layer) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        continue;
+                    }
                     entry.mismatch           = true;
                     entry.mismatch_layer     = node.il;
                     entry.mismatch_layer_dev = device_layer ? ggml_backend_dev_name(device_layer) : "none";
@@ -2596,7 +2602,8 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
                         capability_procs.emplace(device_layer, llama_context_sycl_capability_proc(device_layer)).first;
                 }
 
-                if (llama_fused_cpu_landing_is_placement(device_layer, node.tensor, capability->second)) {
+                if (llama_fused_cpu_landing_is_placement(device_layer, node.tensor, capability->second,
+                                                         host_kv_is_placement)) {
                     entry.n_cpu_landings++;
                     entry.cpu_landing_layer = node.il;
                     cpu_landing_dev         = device_fused;
@@ -2611,8 +2618,75 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
         entry.enabled         = !entry.mismatch;
         entry.cpu_landing_dev = cpu_landing_dev ? ggml_backend_dev_name(cpu_landing_dev) : "CPU";
         entry.cpu_gap_dev     = cpu_gap_dev ? ggml_backend_dev_name(cpu_gap_dev) : "none";
-        enabled               = entry.enabled;
-        resolution.entry[id]  = entry;
+        return entry;
+    };
+
+    // whether the graph probed last has row lists and no plain flash attention node
+    auto only_row_lists = [&]() {
+        bool res = false;
+        for (const auto & node : state.gf_res_reserve->get_fused_nodes()) {
+            if (node.op == LLM_FUSED_OP_FLASH_ATTN) {
+                return false;
+            }
+            res = res || node.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS;
+        }
+        return res;
+    };
+    // the answer for the graph of the K/V rows probes, taken before the plain form is probed
+    bool rows_graph_only_row_lists = false;
+
+    auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled, fused_resolution_entry id) {
+        if (!enabled) {
+            return fused_resolution_entry_data();
+        }
+
+        // Flash attention over K/V row lists has a plain form to fall back on, the whole unified cache with its mask,
+        // so a device without the kernel switches it off (llama.cpp-gvfm). The k-pool models keep their lists,
+        // whatever lands on the CPU: see llm_graph_input_kpool::sel_group in models/qwen4exp.cpp.
+        const bool kv_rows  = probe.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS;
+        const bool by_shape = kv_rows && model.hparams.indexer_kpool == 0;
+
+        const uint32_t n_tokens_probe   = probe.n_tokens_per_seq * n_seqs;
+        const uint32_t n_tokens_prompt  = std::min(state.cparams.n_ctx, state.cparams.n_ubatch);
+        const uint32_t n_outputs_prompt = std::min(n_tokens_prompt, state.cparams.n_outputs_max);
+
+        fused_resolution_entry_data entry = probe_at(probe, n_tokens_probe, n_tokens_probe, by_shape, false);
+
+        // the attention nodes the probed form leaves on the CPU, over both shapes
+        uint32_t n_on_cpu = fused_resolution_on_cpu(entry);
+        if (by_shape) {
+            // a backend can have the op for a few query rows only, so ask for a prompt-size batch too
+            const fused_resolution_entry_data prompt =
+                probe_at(probe, n_tokens_prompt, n_outputs_prompt, by_shape, true);
+            n_on_cpu += fused_resolution_on_cpu(prompt);
+            entry = fused_resolution_combine_shapes(entry, n_tokens_probe, prompt, n_tokens_prompt);
+        } else if (kv_rows) {
+            entry.takes_decode = entry.enabled;
+            entry.takes_prompt = entry.enabled;
+        }
+
+        if (kv_rows) {
+            rows_graph_only_row_lists = only_row_lists();
+        }
+
+        if (by_shape && !entry.enabled && !entry.mismatch) {
+            // Off helps only where the plain form leaves fewer attention nodes on the CPU, over both shapes. Where it does
+            // not (a head size or a cache type the device has no kernel for) the lists read fewer cells there.
+            const llm_fused_op_probe & plain = llm_fused_op_flash_attn_probe;
+
+            enabled = false;  // build the plain form
+            // With one token for each slot the decode shape can reach the offload limit too, and offload is no refusal
+            // of the plain form at either shape.
+            const fused_resolution_entry_data plain_decode =
+                probe_at(plain, n_tokens_probe, n_tokens_probe, by_shape, true);
+            const fused_resolution_entry_data plain_prompt =
+                probe_at(plain, n_tokens_prompt, n_outputs_prompt, by_shape, true);
+            fused_resolution_against_plain(entry, n_on_cpu, plain_decode, plain_prompt);
+        }
+
+        enabled              = entry.enabled;
+        resolution.entry[id] = entry;
+        return entry;
     };
 
     // A group's header is recorded when its group starts, so a throw in the group's first probe
@@ -2643,20 +2717,18 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
         }
     }
 
-    // the fallback attends to the whole unified cache with a dense mask
+    // switched off, attention goes over the whole unified cache with a dense mask
     if (state.cparams.auto_fkvr) {
         state.cparams.fused_kv_rows = state.cparams.flash_attn;
-        resolve(llm_fused_op_flash_attn_kv_rows_probe, state.cparams.fused_kv_rows, FUSED_RESOLUTION_ENTRY_KV_ROWS);
-        if (state.cparams.fused_kv_rows && state.cparams.kv_unified) {
-            for (const auto & node : state.gf_res_reserve->get_fused_nodes()) {
-                if (node.op == LLM_FUSED_OP_FLASH_ATTN) {
-                    resolution.kv_rows_active = false;
-                    break;
-                }
-                if (node.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS) {
-                    resolution.kv_rows_active = true;
-                }
-            }
+        const fused_resolution_entry_data rows =
+            resolve(llm_fused_op_flash_attn_kv_rows_probe, state.cparams.fused_kv_rows, FUSED_RESOLUTION_ENTRY_KV_ROWS);
+        state.cparams.fused_kv_rows_decode = rows.takes_decode;
+        state.cparams.fused_kv_rows_prompt = rows.takes_prompt;
+        // Whether two slots may share the cells of a unified cache: every attention layer of the graph has the row-list
+        // form. That holds for the plain form too, which stands in where the device has no row-list kernel, so it is
+        // asked of the row lists' probe graph and not of the device.
+        if (rows.present && state.cparams.kv_unified) {
+            resolution.kv_cells_shareable = rows_graph_only_row_lists;
         }
         state.cparams.auto_fkvr = false;
     }
@@ -4082,12 +4154,15 @@ sched_reserve_result llama_context::sched_reserve_transaction() {
         }
 
         if (cparams.auto_fkvr) {
-            kv_rows_active = storage.resolution.kv_rows_active;
+            kv_cells_shareable = storage.resolution.kv_cells_shareable;
         }
         cparams.flash_attn         = storage.cparams.flash_attn;
         cparams.auto_fa            = storage.cparams.auto_fa;
         cparams.fused_kv_rows      = storage.cparams.fused_kv_rows;
         cparams.auto_fkvr          = storage.cparams.auto_fkvr;
+
+        cparams.fused_kv_rows_decode = storage.cparams.fused_kv_rows_decode;
+        cparams.fused_kv_rows_prompt = storage.cparams.fused_kv_rows_prompt;
         cparams.fused_dsv4_hc_pre  = storage.cparams.fused_dsv4_hc_pre;
         cparams.fused_dsv4_hc_comb = storage.cparams.fused_dsv4_hc_comb;
         cparams.fused_dsv4_hc_post = storage.cparams.fused_dsv4_hc_post;
@@ -4388,7 +4463,7 @@ sched_reserve_result llama_context::sched_reserve_impl(sched_reserve_mode mode, 
     resolve_fused_ops(state, mctx.get(), n_seqs);
     fused_resolution_report(*state.resolution);
     if (resolving_rows) {
-        kv_rows_active = state.resolution->kv_rows_active;
+        kv_cells_shareable = state.resolution->kv_cells_shareable;
     }
 
     // A planned reserve can already have resolved AUTO in its successful MEASURE.
@@ -9406,8 +9481,8 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
 }
 
-bool llama_uses_kv_rows(const llama_context * ctx) {
-    return ctx->uses_kv_rows();
+bool llama_can_share_kv_cells(const llama_context * ctx) {
+    return ctx->can_share_kv_cells();
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {
