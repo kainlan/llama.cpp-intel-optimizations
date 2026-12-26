@@ -10,6 +10,7 @@
 #include "mmvq-launch-geometry.hpp"  // Row padding for the sub-group-per-row launches
 #include "moe-layer-plan.hpp"
 #include "moe-mmvq-tables.hpp"
+#include "moe-rows-decode.hpp"
 #include "moe-xmx-fused.hpp"
 #include "quantize.hpp"
 #include "quants.hpp"
@@ -2022,8 +2023,11 @@ static void mxfp4_moe_tg_reuse_append_ready_dep(std::vector<sycl::event> & deps)
 }
 
 static void * mxfp4_moe_tg_reuse_get_or_alloc_q8(sycl::queue * stream, int device, size_t required_size) {
-    auto & cache = g_mxfp4_moe_tg_reuse;
-    if (cache.q8_handle.valid() && cache.q8_capacity >= required_size && cache.q8_device == device) {
+    auto &     cache = g_mxfp4_moe_tg_reuse;
+    const auto action =
+        ggml_sycl::moe_reuse_buffer_action_for(cache.q8_handle.valid(), cache.q8_device == device, cache.q8_capacity,
+                                               required_size, ggml_sycl_graph_recording_active());
+    if (action == ggml_sycl::MOE_REUSE_BUFFER_REUSE) {
         return mxfp4_moe_tg_reuse_q8_ptr(device);
     }
     // Replacing a cold/undersized cache owner must not free storage still used
@@ -2036,6 +2040,12 @@ static void * mxfp4_moe_tg_reuse_get_or_alloc_q8(sycl::queue * stream, int devic
     cache.q8_handle   = {};
     cache.q8_capacity = 0;
     cache.q8_device   = -1;
+    // A buffer that grows can still be read by queued kernels after its artifact was dropped, and then it has no ready
+    // event (a pass of more rows than any before it): a barrier on the queue outlasts them.
+    if (retired_owner.valid() && action == ggml_sycl::MOE_REUSE_BUFFER_GROW_BEHIND_QUEUE) {
+        ggml_sycl::retain_handles_until_event(std::vector<ggml_sycl::mem_handle>{ retired_owner },
+                                              stream->ext_oneapi_submit_barrier());
+    }
     if (retired_owner.valid() && retired_event_set) {
         std::vector<ggml_sycl::mem_handle> retired_handles;
         retired_handles.push_back(std::move(retired_owner));
@@ -2076,9 +2086,16 @@ static void * mxfp4_moe_tg_reuse_get_or_alloc_device_scratch(sycl::queue *      
     if (required_size == 0) {
         return nullptr;
     }
-    if (handle.valid() && capacity >= required_size && owner_device == device) {
+    const auto action = ggml_sycl::moe_reuse_buffer_action_for(handle.valid(), owner_device == device, capacity,
+                                                               required_size, ggml_sycl_graph_recording_active());
+    if (action == ggml_sycl::MOE_REUSE_BUFFER_REUSE) {
         auto resolved = handle.resolve(device);
         return resolved ? resolved.ptr : nullptr;
+    }
+    // Queued pack and GEMM kernels may still read the old buffer.
+    if (action == ggml_sycl::MOE_REUSE_BUFFER_GROW_BEHIND_QUEUE) {
+        ggml_sycl::retain_handles_until_event(std::vector<ggml_sycl::mem_handle>{ handle },
+                                              stream->ext_oneapi_submit_barrier());
     }
     handle       = {};
     capacity     = 0;
@@ -2130,10 +2147,12 @@ static bool mxfp4_moe_tg_reuse_can_use(int                           device,
     const bool gate_up_pair = (cache.role == mxfp4_moe_role::GATE && role == mxfp4_moe_role::UP) ||
                               (cache.role == mxfp4_moe_role::UP && role == mxfp4_moe_role::GATE);
     const bool exact_role = cache.role == role && role == mxfp4_moe_role::DOWN && cache.layout == layout;
+    const ggml_sycl::moe_q8_artifact_shape held{ cache.ne10, cache.total_src1_rows, cache.ne10_padded,
+                                                 cache.q8_1_row_size, cache.q8_bytes };
+    const ggml_sycl::moe_q8_artifact_shape wanted{ ne10, total_src1_rows, ne10_padded, q8_1_row_size, q8_bytes };
     return (gate_up_pair || exact_role) && cache.device == device && cache.layer == layer &&
-           cache.src1_handle.stable_identity_equal(src1_handle) && cache.ne10 == ne10 &&
-           cache.total_src1_rows == total_src1_rows && cache.ne10_padded == ne10_padded &&
-           cache.q8_1_row_size == q8_1_row_size && cache.q8_bytes >= q8_bytes && cache.layout == layout;
+           cache.src1_handle.stable_identity_equal(src1_handle) && cache.layout == layout &&
+           ggml_sycl::moe_q8_artifact_shape_matches(held, wanted);
 }
 
 bool ggml_sycl_moe_down_sum_cached_q8_capacity_ok(const ggml_tensor *           down_weight,
@@ -19676,38 +19695,39 @@ bool mmvq_moe_prompt_q8_preflight(ggml_backend_sycl_context &     ctx,
     return true;
 }
 
-bool mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(ggml_backend_sycl_context &   ctx,
-                                                  const ggml_tensor *           gate_weight,
-                                                  const ggml_tensor *           up_weight,
-                                                  const ggml_tensor *           src1,
-                                                  ggml_tensor *                 glu_dst,
-                                                  const void * const *          gate_ptrs_device,
-                                                  const void * const *          up_ptrs_device,
-                                                  const int32_t *               ids_device,
-                                                  const float *                 gate_bias_device,
-                                                  const float *                 up_bias_device,
-                                                  int64_t                       gate_bias_nb1,
-                                                  int64_t                       up_bias_nb1,
-                                                  int                           n_gpu_entries,
-                                                  int64_t                       n_ids,
-                                                  int64_t                       ids_nb0,
-                                                  int64_t                       ids_nb1,
-                                                  int                           glu_op,
-                                                  float                         alpha,
-                                                  float                         limit,
-                                                  ggml_layout_mode              weight_layout,
-                                                  const ggml_sycl::mem_handle * glu_dst_handle_override,
-                                                  bool                          direct_xmx_eligible,
-                                                  bool                          xmx_tiled_grouped_eligible,
-                                                  ggml_tensor *                 gate_tmp,
-                                                  ggml_tensor *                 up_tmp,
-                                                  const int32_t *               ids_host,
-                                                  int64_t                       ids_host_count,
-                                                  sycl::event *                 completion_event,
-                                                  bool *                        completion_event_set,
+bool mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(ggml_backend_sycl_context &            ctx,
+                                                  const ggml_tensor *                    gate_weight,
+                                                  const ggml_tensor *                    up_weight,
+                                                  const ggml_tensor *                    src1,
+                                                  ggml_tensor *                          glu_dst,
+                                                  const void * const *                   gate_ptrs_device,
+                                                  const void * const *                   up_ptrs_device,
+                                                  const int32_t *                        ids_device,
+                                                  const float *                          gate_bias_device,
+                                                  const float *                          up_bias_device,
+                                                  int64_t                                gate_bias_nb1,
+                                                  int64_t                                up_bias_nb1,
+                                                  int                                    n_gpu_entries,
+                                                  int64_t                                n_ids,
+                                                  int64_t                                ids_nb0,
+                                                  int64_t                                ids_nb1,
+                                                  int                                    glu_op,
+                                                  float                                  alpha,
+                                                  float                                  limit,
+                                                  ggml_layout_mode                       weight_layout,
+                                                  const ggml_sycl::mem_handle *          glu_dst_handle_override,
+                                                  bool                                   direct_xmx_eligible,
+                                                  bool                                   xmx_tiled_grouped_eligible,
+                                                  ggml_tensor *                          gate_tmp,
+                                                  ggml_tensor *                          up_tmp,
+                                                  const int32_t *                        ids_host,
+                                                  int64_t                                ids_host_count,
+                                                  sycl::event *                          completion_event,
+                                                  bool *                                 completion_event_set,
                                                   ggml_sycl::moe_fused::SubmitRecorder * write_recorder,
-                                                  const std::vector<sycl::event> * deps,
-                                                  const mxfp4_moe_prompt_q8_preflight * prompt_q8_preflight) {
+                                                  const std::vector<sycl::event> *       deps,
+                                                  const mxfp4_moe_prompt_q8_preflight *  prompt_q8_preflight,
+                                                  bool                                   rows_decode) {
     if (completion_event_set) {
         *completion_event_set = false;
     }
@@ -19895,8 +19915,12 @@ bool mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(ggml_backend_sycl_context &   
         }
     }
 
-    const bool tg_profile     = mmvq_moe_tg_profile_enabled() && ne12 == 1;
-    const bool pp_profile     = mmvq_moe_pp_profile_enabled() && ne12 > 1;
+    // A pass of a few rows on the decode route (rows_decode, moe-rows-decode.hpp) takes the kernels of the one-row
+    // decode, so each row has the bits the one-row decode gives it. The row count does not say which route a call is:
+    // the prompt route calls this with several rows too.
+    const bool decode_rows    = ne12 == 1 || rows_decode;
+    const bool tg_profile     = mmvq_moe_tg_profile_enabled() && decode_rows;
+    const bool pp_profile     = mmvq_moe_pp_profile_enabled() && !decode_rows;
     const bool detail_profile = tg_profile || pp_profile;
     auto       t_quant_begin  = std::chrono::high_resolution_clock::now();
     if (detail_profile) {
@@ -20678,7 +20702,7 @@ bool mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(ggml_backend_sycl_context &   
                     stream, ctx.device, b_bytes, reuse.dpas_b_capacity, reuse.dpas_b_device, reuse.dpas_b_handle));
                 float *  y_scales = static_cast<float *>(mxfp4_moe_tg_reuse_get_or_alloc_device_scratch(
                     stream, ctx.device, y_bytes, reuse.dpas_y_capacity, reuse.dpas_y_device, reuse.dpas_y_handle));
-                if (ne12 == 1 && b_packed && y_scales &&
+                if (decode_rows && b_packed && y_scales &&
                     mxfp4_moe_xmx_tiled_pack_q8_allowed(single_xmx_gateup_requested)) {
                     const bool aggressive_partial_artifact =
                         aggressive_tg_cfg.eligible && partial_device_grouped_route && aggressive_down_q8 != nullptr &&
@@ -20688,7 +20712,7 @@ bool mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(ggml_backend_sycl_context &   
 
                     ggml_sycl::test_moe_gateup_singlecol_policy_input singlecol_policy_in{};
                     singlecol_policy_in.env_enabled         = mxfp4_moe_gateup_singlecol_enabled();
-                    singlecol_policy_in.is_tg               = ne12 == 1 && !pp_profile;
+                    singlecol_policy_in.is_tg               = decode_rows && !pp_profile;
                     singlecol_policy_in.packed_q8_m2_route  = !aggressive_partial_artifact;
                     singlecol_policy_in.has_gate_up_handles = gate_ptrs_device && up_ptrs_device;
                     singlecol_policy_in.graph_recording     = ggml_sycl_graph_recording_active();
