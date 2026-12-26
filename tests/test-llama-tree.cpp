@@ -1304,11 +1304,13 @@ static void test_plain_beside_sampled(llama_model * model, bool fa) {
           "common_sampler_sample() did not take the sampled token");
 }
 
-// the token that a chain which runs on the CPU takes from a row of logits
-static llama_token sample_row(llama_sampler * smpl, const std::vector<float> & logits) {
+// the token that a chain which runs on the CPU takes from the logits of the ids, in their order
+static llama_token sample_row(llama_sampler *                  smpl,
+                              const std::vector<float> &       logits,
+                              const std::vector<llama_token> & ids) {
     std::vector<llama_token_data> data;
-    for (size_t id = 0; id < logits.size(); ++id) {
-        data.push_back({ (llama_token) id, logits[id], 0.0f });
+    for (const llama_token id : ids) {
+        data.push_back({ id, logits[id], 0.0f });
     }
 
     llama_token_data_array cur = { data.data(), data.size(), -1, false };
@@ -1321,18 +1323,17 @@ static llama_token sample_row(llama_sampler * smpl, const std::vector<float> & l
     return res;
 }
 
-// llama.h: a chain with a dist stage chooses for every row of its sequence, and each row takes one draw, as with the
-// same chain on the CPU
+// llama.h: a chain with a dist stage chooses for every row of its sequence, and each row takes one draw. The candidates
+// of a top_k on the device are in no order (ggml.h), so the CPU draw is made over the same list
 static void test_rows_beyond_chains_dist(llama_model * model, bool fa) {
-    const auto make_chain = [] {
-        llama_sampler_ptr res(llama_sampler_chain_init(llama_sampler_chain_default_params()));
-        llama_sampler_chain_add(res.get(), llama_sampler_init_top_k(4));
-        llama_sampler_chain_add(res.get(), llama_sampler_init_dist(1));
-        return res;
-    };
+    const uint32_t k = 4;
 
-    llama_sampler_ptr smpl = make_chain();
-    llama_sampler_ptr cpu  = make_chain();
+    llama_sampler_ptr smpl(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(smpl.get(), llama_sampler_init_top_k(k));
+    llama_sampler_chain_add(smpl.get(), llama_sampler_init_dist(1));
+
+    llama_sampler_ptr cpu(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(cpu.get(), llama_sampler_init_dist(1));
 
     llama_sampler_seq_config config = { 0, smpl.get() };
 
@@ -1369,8 +1370,23 @@ static void test_rows_beyond_chains_dist(llama_model * model, bool fa) {
                 return;
             }
 
+            const llama_token * data   = llama_get_sampled_candidates_ith(ctx.get(), i);
+            const uint32_t      n_data = llama_get_sampled_candidates_count_ith(ctx.get(), i);
+            CHECK(data != nullptr && n_data == k, "row %zu of %zu: %u candidates", i, n, n_data);
+            if (data == nullptr || n_data != k) {
+                return;
+            }
+
+            const std::vector<llama_token> ids(data, data + n_data);
+            std::vector<float>             sorted = want[i];
+            std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+            for (const llama_token id : ids) {
+                CHECK(want[i][id] >= sorted[k - 1] - tolerance, "row %zu of %zu: candidate %d is not in the top %u", i,
+                      n, id, k);
+            }
+
             const llama_token got = llama_sampler_sample(smpl.get(), ctx.get(), i);
-            const llama_token exp = sample_row(cpu.get(), want[i]);
+            const llama_token exp = sample_row(cpu.get(), want[i], ids);
             CHECK(got == exp, "row %zu of %zu: token %d, the chain on the CPU takes %d", i, n, got, exp);
         }
     }
@@ -1456,7 +1472,11 @@ static void test_failed_reserve(llama_model * model, bool fa) {
     llama_sampler_ptr smpl(llama_sampler_chain_init(llama_sampler_chain_default_params()));
     llama_sampler_chain_add(smpl.get(), llama_sampler_init(&failing_sampler_i, nullptr));
 
-    llama_context_ptr ctx = make_context(model, fa);
+    // room for the rows of the sampled batch, or the decode refuses it before any reserve
+    llama_context_params cp  = context_params(fa);
+    cp.n_outputs_max_per_seq = 8;
+
+    llama_context_ptr ctx = make_context(model, cp);
     llama_context_ptr ref = make_context(model, fa);
 
     std::mt19937 rng(14);
