@@ -222,13 +222,19 @@ def weight_layout_violations(source: str) -> list[str]:
     # a gate on the return) -- this is what makes it correct for any
     # extra=nullptr device-resident alias (the removed kmeq materialization
     # route built them; llama.cpp-9qjy).
+    # llama.cpp-ppzd: the one condition on that return is the order the own range holds. A null-extra alias and a
+    # view answer as before; a whole tensor reordered in its own range is not handed out as AOS.
     if device_idx != -1:
+        fast_path = body[device_idx:recording_idx] if recording_idx > device_idx else body[device_idx:]
         aos_return = re.search(
-            r"if \(resolved == GGML_LAYOUT_AOS\) \{.*?return const_cast<void \*>\(src_ptr\);\s*\}",
-            body[device_idx:], re.S,
+            r"if \(resolved == GGML_LAYOUT_AOS &&\s*"
+            r"\(tensor->view_src \|\| ggml_sycl_own_range_layout\(tensor\) == GGML_LAYOUT_AOS\)\) \{"
+            r".*?return const_cast<void \*>\(src_ptr\);\s*\}",
+            fast_path, re.S,
         )
         if not aos_return:
-            found.append("the device-resident fast path no longer returns src_ptr unconditionally for AOS")
+            found.append("the device-resident fast path does not return src_ptr for AOS exactly when the own range "
+                         "is AOS or the tensor is a view")
 
     return found
 
@@ -292,6 +298,50 @@ def fallback_return_violations(source: str) -> list[str]:
     return found
 
 
+def fallback_layout_violations(source: str) -> list[str]:
+    """llama.cpp-ppzd: the generic fallback asks for the order a device weight is loaded in. Asking AOS for an SOA or
+    coalesced weight is refused by the getter, and before that it renamed the weight's bytes AOS."""
+    body = function_or_none(source, MUL_MAT_DISPATCH_FN)
+    if body is None:
+        return [f"{MUL_MAT_DISPATCH_FN} is missing"]
+    code = re.sub(r"\s+", "", re.sub(r"//[^\n]*", "", body))
+    return [
+        what
+        for statement, what in (
+            ("const ggml_sycl::resolved_ptr fallback_loaded = ggml_sycl_resolve(src0, ctx.device);",
+             "the fallback reads what the weight is loaded as"),
+            ("fallback_loaded && fallback_loaded.on_device && (fallback_loaded.layout == GGML_LAYOUT_SOA || "
+             "fallback_loaded.layout == GGML_LAYOUT_COALESCED);", "a device SOA or coalesced weight is reordered"),
+            ("fallback_reordered ? static_cast<layout_mode>(fallback_loaded.layout) : GGML_LAYOUT_AOS;",
+             "the request is the loaded order"),
+            ("ggml_sycl_op_mul_mat_sycl, fallback_layout)) {", "the call passes that order"),
+        )
+        if re.sub(r"\s+", "", statement) not in code
+    ]
+
+
+def test_generic_blas_fallback_asks_for_the_loaded_layout() -> None:
+    source = SOURCE.read_text()
+    assert fallback_layout_violations(source) == []
+    for old, new in (
+        ("fallback_reordered ? static_cast<layout_mode>(fallback_loaded.layout) : GGML_LAYOUT_AOS",
+         "GGML_LAYOUT_AOS"),
+        ("fallback_loaded.layout == GGML_LAYOUT_COALESCED", "false"),
+        ("                                                        fallback_layout)) {",
+         "                                                        GGML_LAYOUT_AOS)) {"),
+    ):
+        assert source.count(old) == 1, f"mutation target not unique: {old!r}"
+        assert fallback_layout_violations(source.replace(old, new, 1)), f"not caught: {old!r} -> {new!r}"
+
+
+def test_an_aos_request_for_a_reordered_own_range_is_not_answered_with_it() -> None:
+    source = SOURCE.read_text()
+    old = "(tensor->view_src || ggml_sycl_own_range_layout(tensor) == GGML_LAYOUT_AOS)) {"
+    assert source.count(old) == 1
+    mutated = source.replace(old, "true) {", 1)
+    assert any("does not return src_ptr for AOS exactly" in v for v in weight_layout_violations(mutated))
+
+
 def test_weight_layout_device_resident_path_precedes_recording_gate() -> None:
     assert weight_layout_violations(SOURCE.read_text()) == []
 
@@ -339,7 +389,7 @@ def test_mutations_are_witnessed() -> None:
     # exact form the code had before this round's fix).
     discarded = source.replace(
         "if (!ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_sycl,\n"
-        "                                                        GGML_LAYOUT_AOS)) {\n"
+        "                                                        fallback_layout)) {\n"
         "                GGML_ABORT(\n"
         "                    \"[MUL_MAT] generic BLAS fallback did not compute %s (type=%d, recording=%d) -- dst was left \"\n"
         "                    \"unwritten instead of silently succeeding; see llama.cpp-dyi3\",\n"

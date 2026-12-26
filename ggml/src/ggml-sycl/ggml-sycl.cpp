@@ -53133,7 +53133,11 @@ void * ggml_sycl_get_weight_layout_ptr(const ggml_tensor * tensor, int device, l
                 ggml_sycl_warn_short_layout_record(tensor, resolved, extra->layout.size, need_size);
             }
         }
-        if (resolved == GGML_LAYOUT_AOS) {
+        // llama.cpp-ppzd: a whole tensor whose own range holds another order is not handed out as AOS: the caller
+        // would read it with an AOS kernel, and the record written here would name the wrong order from then on. A
+        // view keeps the pointer: the Q8_0 arm addresses one matrix of an SOA root by AOS offset arithmetic.
+        if (resolved == GGML_LAYOUT_AOS &&
+            (tensor->view_src || ggml_sycl_own_range_layout(tensor) == GGML_LAYOUT_AOS)) {
             if (auto * extra = static_cast<ggml_tensor_extra_gpu *>(tensor->extra)) {
                 ggml_sycl_update_layout_from_cache(extra, tensor, device, resolved, const_cast<void *>(src_ptr),
                                                    src_size, xmx_info, onednn_pack_m);
@@ -66723,6 +66727,23 @@ template <typename call_t> static void ggml_sycl_op_mul_mat_call(call_t && call)
     }
 }
 
+// llama.cpp-ppzd: reports, once per weight, that mul_mat found no pointer to the weight in the order its kernel
+// asked for. The dispatch then tries other routes and names at most the last of them, so without this line the cause
+// of a slow or refused product is not in the log. Bounded and logged outside the mutex, as
+// ggml_sycl_warn_short_layout_record is.
+static void ggml_sycl_warn_no_weight_pointer(const ggml_tensor * tensor, ggml_layout_mode layout, int device) {
+    static std::mutex                      warned_mutex;
+    static std::unordered_set<std::string> warned_keys;
+    {
+        std::lock_guard<std::mutex> lock(warned_mutex);
+        if (warned_keys.size() >= k_short_record_warn_names || !warned_keys.insert(tensor->name).second) {
+            return;
+        }
+    }
+    GGML_LOG_WARN("[MUL_MAT] layout %s unavailable for %s on device %d\n", ggml_sycl_layout_mode_name(layout),
+                  tensor->name[0] != '\0' ? tensor->name : "(unnamed)", device);
+}
+
 template <template <int> typename quantize_f>
 
 static bool ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx,
@@ -67077,8 +67098,7 @@ static bool ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx,
                 }
 
                 if (!dev[i].src0_dd) {
-                    GGML_SYCL_DEBUG("[MUL_MAT] layout=%d unavailable for tensor=%s on device=%d\n", (int) src0_layout,
-                                    src0->name, i);
+                    ggml_sycl_warn_no_weight_pointer(src0, src0_layout, i);
                     return false;
                 }
                 GGML_SYCL_DEBUG("[MUL_MAT] src0 device=%d ptr=%p (tensor=%s layout=%d)\n", i, (void *) dev[i].src0_dd,
@@ -88967,7 +88987,15 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
             fallback_decision.valid       = true;
             fallback_decision.backend     = ggml_sycl::MatmulBackend::LegacyKernel;
             fallback_decision.kernel      = ggml_sycl_mul_mat_kernel::ONEDNN_AOS;
-            fallback_decision.layout      = GGML_LAYOUT_AOS;
+            // llama.cpp-ppzd: a device weight that is loaded SOA or coalesced is asked for in that order. The arm's
+            // converters read it, and the getter hands out no AOS pointer to such a range.
+            const ggml_sycl::resolved_ptr fallback_loaded = ggml_sycl_resolve(src0, ctx.device);
+            const bool                    fallback_reordered =
+                fallback_loaded && fallback_loaded.on_device &&
+                (fallback_loaded.layout == GGML_LAYOUT_SOA || fallback_loaded.layout == GGML_LAYOUT_COALESCED);
+            const layout_mode fallback_layout =
+                fallback_reordered ? static_cast<layout_mode>(fallback_loaded.layout) : GGML_LAYOUT_AOS;
+            fallback_decision.layout      = fallback_layout;
             fallback_decision.onednn_path = ggml_sycl::OneDnnPath::DequantFp16;
             trace_decision("dispatch-generic-blas-fallback", fallback_decision);
             // The fallback's f16 dequant draws from the planned dense buffers; a breach must name this caller.
@@ -88988,7 +89016,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
             // strictly better than deterministic wrong output that survives
             // every other instrument, which is what happened.
             if (!ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_sycl,
-                                                        GGML_LAYOUT_AOS)) {
+                                                        fallback_layout)) {
                 GGML_ABORT(
                     "[MUL_MAT] generic BLAS fallback did not compute %s (type=%d, recording=%d) -- dst was left "
                     "unwritten instead of silently succeeding; see llama.cpp-dyi3",
