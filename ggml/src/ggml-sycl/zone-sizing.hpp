@@ -25,7 +25,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -1406,6 +1408,12 @@ struct zone_arena_ensure_options {
     // never to another zone. What the call did is written here. Unset, an arena that holds every zone is kept as built
     // however much larger it is: a later, smaller plan beside a live one must not shrink it.
     zone_arena_give_back * give_back          = nullptr;
+    // The ceiling on the DIRECT Graph-scratch cap, 0 for none, when the caller sets one (llama.cpp-ufix): a load's entry
+    // ensure asks for none, and unified_cache_plan_draft_scratch_cap asks for a smaller cap for an announced draft that
+    // does not fit. The cap sizes the ONEDNN zone and splits the attention ops of every model planned under it, so it
+    // moves only where nothing points into the arena (zone_arena_rebuild_allowed) and then rebuilds it, also one whose
+    // zones are large enough. Unset, or where something points into the arena, the ceiling stays.
+    std::optional<size_t>  graph_direct_cap_ceiling;
 };
 
 // Whether a rebuild of the arena that something live blocks can be answered by keeping the zones as they are: SCRATCH
@@ -1458,6 +1466,31 @@ zone_onednn_plan zone_onednn_plan_keep_short(const zone_onednn_plan & held,
 // cannot raise the Graph floor of a zone nothing rebuilt. `held_bytes` 0 is unset, and `current_bytes` is stored. A
 // rebuilt arena stores the current figure outright. Pure.
 size_t zone_graph_direct_cap_snapshot_kept(size_t held_bytes, size_t current_bytes);
+
+// llama.cpp-ufix: the Graph scratch one query row of the attention takes against every key: an f32 score and an f16
+// probability per head and key, for the wider of the two head classes (the SWA one reads its window). The SDPA execute
+// splits an op by rows and never a row. Pure.
+size_t zone_onednn_graph_row_bytes(uint32_t n_head_ctx_max,
+                                   uint32_t n_head_swa_max,
+                                   uint32_t n_swa,
+                                   uint32_t n_ubatch,
+                                   uint32_t n_ctx);
+
+// llama.cpp-ufix: the DIRECT Graph-scratch cap a load takes beside an announced draft model of `draft_bytes`.
+// `base_cap` is the cap it takes without one, and `kept_at(cap)` says what the load's plan at `cap` keeps for the
+// draft, moving to that plan first where it is not the one held; nothing when the load cannot take `cap`. Smaller
+// attention scratch costs prompt speed at long prompts, so only a draft that does not fit gets it, and only one that it
+// makes fit: the first of 512 and 256 MiB under `base_cap` at which the whole draft is kept, else `base_cap`, asked
+// again so that the plan held is its plan. A cap that does not hold two rows of `row_bytes` is not asked
+// (fattn-onednn.cpp splits an op at half the cap).
+size_t zone_draft_scratch_cap(size_t                                               base_cap,
+                              size_t                                               row_bytes,
+                              size_t                                               draft_bytes,
+                              const std::function<std::optional<size_t>(size_t)> & kept_at);
+
+// llama.cpp-ufix: about how many of a draft model's `n_layer` layers do not fit the card when `missing_bytes` of it do
+// not: whole layers of the mean size, `layer_weight_bytes` over `n_layer`. 0 when the layers are unknown.
+uint32_t zone_draft_layers_short(size_t missing_bytes, size_t layer_weight_bytes, uint32_t n_layer);
 
 // Whether a call that kept a zone short (ONEDNN or RUNTIME, each with its own latch) logs its WARN: once per load
 // transaction and device. `latched_txn` is the load the device's last WARN of that kind was for. A load's stage plans

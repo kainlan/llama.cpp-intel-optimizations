@@ -5090,7 +5090,7 @@ set_tests_properties(test-sycl-two-model-placement PROPERTIES
 # OpenCL CPU device.
 # And its --zones-* cases: the zones a target builds for the draft model loaded after it (llama.cpp-5ozz), each on its
 # own arena on the OpenCL CPU device.
-foreach(two_model_case arena zones-q4 zones-row)
+foreach(two_model_case arena zones-q4 zones-row zones-cap)
     add_test(NAME test-sycl-two-model-placement-${two_model_case}
         COMMAND test-sycl-two-model-placement --${two_model_case})
     set_tests_properties(test-sycl-two-model-placement-${two_model_case} PROPERTIES

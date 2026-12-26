@@ -425,6 +425,21 @@ The rule is `placement_plan_keep_draft_room()`, in one place for the single- and
   whole chunks and the lazy tables' room, is checked on the finished plan: when it is over its host budget with the
   context's host-tier KV, or a lazy table refuses it (before the routed experts' pin is withdrawn for it), the planner
   makes the plan again with no room, and the draft does without.
+- A draft that does not fit the kept room gets smaller attention scratch, where that makes it fit (llama.cpp-ufix). The
+  ONEDNN zone holds the oneDNN Graph floor, which the DIRECT cap bounds (1 GiB on these cards), and the dispatcher
+  splits every attention op into chunks of half the cap. Where the single-card plan keeps less than the announced bytes,
+  the load rebuilds the arena for a cap of 512 MiB, then 256 MiB, plans again, and takes the first at which the whole
+  draft is kept (`zone_draft_scratch_cap`). Where neither is enough it goes back to the default cap, so that a draft
+  that gets no place from it costs the prompt nothing, and one WARN names the bytes missing and about how many of the
+  draft's layers run on the CPU. A cap that does not hold two rows of scores is not taken (32 heads at a context of 1M
+  cells: 384 MiB). Every reader takes the cap from `unified_cache::onednn_graph_scratch_direct_cap()`: the zone floor,
+  the chunking, the allocator's headroom and the context's fit check. It holds as long as anything points into the
+  arena, so the draft's load and a second context keep it, and the next load into a free arena starts without it.
+  `GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB` overrides it. Smaller scratch costs long prompts speed (B70,
+  `llama-bench -n 0`, 14336 tokens: Mistral 7B -9.6 % at 256 and -2.4 % at 512, Glimmer 30B Q8_0 -1.2 % at 256). The
+  two-card planner does not do this. What is kept is a plan's figure: tails at arena chunk ends, a fragmented shared
+  zone and a larger micro-batch chosen later are not charged, so a tensor of the draft can still land on the CPU, and
+  the draft's own load report shows it.
 - The kept room is recorded on the plan (`placement_plan::draft_kept_for`). While the draft is announced, the pipeline
   ring decision, the dense second-copy headroom, a probe's KV fit and the prompt ring's admission leave it out. The
   plan's forecast of the context's host-tier KV (`kv_context_host_bytes`) counts the room as free, because the context's
@@ -1424,7 +1439,9 @@ ticket reproduced on:
   1 GiB until the first successful
   `ensure_planned_arena_zones()` and `min(1 GiB, a quarter of the budget
   snapshot that ensure stores)` after it
-  (`GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB` overrides both). The snapshot
+  (`GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB` overrides both). A load beside an
+  announced draft that does not fit holds the cap lower (see "A target's plan
+  leaves room for the draft it starts with", llama.cpp-ufix). The snapshot
   does not rise while the arena is kept: an ensure whose zones already
   hold the plan, and one that keeps a short ONEDNN zone (next paragraph),
   store the lower of the snapshot held and the budget now (0 is unset),

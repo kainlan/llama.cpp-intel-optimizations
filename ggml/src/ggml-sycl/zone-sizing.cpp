@@ -1282,6 +1282,59 @@ size_t zone_graph_direct_cap_snapshot_kept(size_t held_bytes, size_t current_byt
     return held_bytes == 0 ? current_bytes : std::min(held_bytes, current_bytes);
 }
 
+size_t zone_onednn_graph_row_bytes(uint32_t n_head_ctx_max,
+                                   uint32_t n_head_swa_max,
+                                   uint32_t n_swa,
+                                   uint32_t n_ubatch,
+                                   uint32_t n_ctx) {
+    constexpr uint64_t k_cell_bytes = 4 + 2;  // the f32 score and the f16 probability
+    // Widened before the add, as in zone_onednn_graph_scratch_floor_bytes.
+    const uint64_t     window       = std::min<uint64_t>(n_ctx, uint64_t(n_swa) + n_ubatch);
+    const uint64_t     keys         = std::max(uint64_t(n_head_ctx_max) * n_ctx, uint64_t(n_head_swa_max) * window);
+    return static_cast<size_t>(keys * k_cell_bytes);
+}
+
+size_t zone_draft_scratch_cap(size_t                                               base_cap,
+                              size_t                                               row_bytes,
+                              size_t                                               draft_bytes,
+                              const std::function<std::optional<size_t>(size_t)> & kept_at) {
+    constexpr size_t MiB = 1024ull * 1024ull;
+    if (draft_bytes == 0) {
+        return base_cap;
+    }
+    const std::optional<size_t> at_base = kept_at(base_cap);
+    if (!at_base || *at_base >= draft_bytes) {
+        return base_cap;
+    }
+    size_t held = base_cap;
+    for (const size_t cap : { 512 * MiB, 256 * MiB }) {
+        if (cap >= base_cap || cap / 2 < row_bytes) {
+            continue;
+        }
+        const std::optional<size_t> kept = kept_at(cap);
+        if (!kept) {
+            break;
+        }
+        if (*kept >= draft_bytes) {
+            return cap;
+        }
+        held = cap;
+    }
+    if (held != base_cap) {
+        (void) kept_at(base_cap);  // the plan held is the default cap's again
+    }
+    return base_cap;
+}
+
+uint32_t zone_draft_layers_short(size_t missing_bytes, size_t layer_weight_bytes, uint32_t n_layer) {
+    const size_t per_layer = n_layer == 0 ? 0 : layer_weight_bytes / n_layer;
+    if (per_layer == 0) {
+        return 0;
+    }
+    const size_t layers = missing_bytes / per_layer + (missing_bytes % per_layer != 0);
+    return static_cast<uint32_t>(std::min<size_t>(layers, n_layer));
+}
+
 bool zone_kept_onednn_warn_due(uint64_t latched_txn, uint64_t load_txn) {
     return load_txn == 0 || latched_txn != load_txn;
 }

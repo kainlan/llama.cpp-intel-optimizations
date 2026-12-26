@@ -1601,6 +1601,152 @@ void test_zones_hold_the_drafts_wider_row(sycl::queue & q) {
     unified_cache_drop_planned_load_terms(TARGET_OWNER);
 }
 
+constexpr uint32_t CAP_HEADS = 32, CAP_SWA = 2048, CAP_UBATCH = 512, CAP_CTX = 16384;
+
+// A target's load beside the attention scratch cap: one weight, planned by the real planner into the arena as it stands.
+// The plan publishes the attention shape the zones are built for, as a load's plan does.
+placement_plan plan_beside_cap(unified_cache & cache) {
+    placement_kv_info kv{};
+    kv.n_head_ctx_max                                           = CAP_HEADS;
+    kv.n_head_swa_max                                           = CAP_HEADS;
+    kv.n_swa                                                    = CAP_SWA;
+    kv.n_ubatch                                                 = CAP_UBATCH;
+    kv.n_ctx                                                    = CAP_CTX;
+    const std::vector<std::pair<std::string, size_t>> inventory = {
+        { "blk.0.ffn_up.weight", 64 * MIB }
+    };
+    return compute_placement_plan(inventory, cache.arena_total_size(), DEVICE, kv, nullptr, 0, SIZE_MAX);
+}
+
+struct cap_run {
+    placement_plan           plan;
+    bool                     ok      = false;
+    int                      n_plans = 0;  // by the step
+    size_t                   cap     = 0;  // after it
+    zone_sizes               zones   = {};
+    std::vector<std::string> lines;        // the step's own, among those about the draft model
+};
+
+// llama.cpp-ufix: the step that gives an announced draft smaller attention scratch. The Graph shape's floor is far above
+// any cap, so the cap sizes the ONEDNN zone, and what a smaller one gives up the shared zone gets.
+void test_zones_draft_scratch_cap(sycl::queue & q) {
+    set_mock_environment();
+    unsetenv("GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB");
+    set_unified_cache_budget(ZONES_BUDGET);
+    unified_cache * cache = unified_cache_register_for_queue(DEVICE, q);
+    CHECK(cache != nullptr && cache->arena_active(), "the mock cache has an arena");
+    if (cache == nullptr || !cache->arena_active()) {
+        return;
+    }
+    // a small oneDNN pair: the ONEDNN zone is held to a quarter of the budget, and a large one would fill it by itself
+    unified_cache_set_planned_onednn_scratchpad_pair(DEVICE, 16 * MIB, 0);
+    unified_cache_set_planned_onednn_graph_scratch_shape(DEVICE, CAP_HEADS, CAP_HEADS, CAP_SWA, CAP_UBATCH, CAP_CTX);
+    CHECK(unified_cache_ensure_planned_arena_zones(DEVICE), "the target's zones build");
+    const size_t     base_cap = unified_cache_onednn_graph_scratch_direct_cap_bytes(DEVICE);
+    const zone_sizes built    = sizes_of(*cache);
+    CHECK(base_cap > 256 * MIB, "the mock's cap has a smaller one under it");
+
+    // The load's plan with `wanted` bytes of a draft announced (0: none), then the step.
+    const auto run = [&](size_t wanted) {
+        unified_cache_clear_draft_announcement();
+        if (wanted != 0) {
+            unified_cache_announce_draft_model(DEVICE, wanted);
+            unified_cache_announce_draft_layers(800 * MIB, 8);
+        }
+        const planner_published_terms published = planner_published_terms::snapshot(DEVICE);
+        cap_run                       r;
+        r.plan = plan_beside_cap(*cache);
+        g_draft_lines.clear();
+        ggml_log_set(capture_draft_lines, nullptr);
+        zone_arena_refusal refusal;
+        r.ok = unified_cache_plan_draft_scratch_cap(
+            DEVICE, r.plan, published, zone_arena_ensure_options{},
+            [&] {
+                ++r.n_plans;
+                return plan_beside_cap(*cache);
+            },
+            &refusal);
+        ggml_log_set(nullptr, nullptr);
+        for (const std::string & line : g_draft_lines) {
+            if (line.find("attention scratch") != std::string::npos) {
+                r.lines.push_back(line);
+            }
+        }
+        r.cap   = unified_cache_onednn_graph_scratch_direct_cap_bytes(DEVICE);
+        r.zones = sizes_of(*cache);
+        return r;
+    };
+    // What a later load's entry ensure does: no ceiling.
+    const auto ensure_at = [&](size_t ceiling) {
+        zone_arena_ensure_options options;
+        options.graph_direct_cap_ceiling = ceiling;
+        return unified_cache_ensure_planned_arena_zones(DEVICE, nullptr, options);
+    };
+    const auto unmoved = [&](const cap_run & r) {
+        return r.cap == base_cap && r.zones.onednn == built.onednn && r.zones.runtime == built.runtime;
+    };
+    const auto says = [](const cap_run & r, const char * text) {
+        return r.lines.size() == 1 && r.lines[0].rfind("WARN ", 0) == 0 && r.lines[0].find(text) != std::string::npos;
+    };
+    const size_t huge    = 4096 * MIB;
+    const int    n_steps = base_cap > 512 * MIB ? 2 : 1;  // the smaller caps under the mock's own
+
+    const cap_run none = run(0);
+    CHECK(none.ok && none.n_plans == 0 && none.lines.empty() && unmoved(none), "no draft: nothing is done");
+
+    const cap_run never = run(huge);
+    const size_t  room  = never.plan.draft_kept_for(DEVICE);  // what the default cap leaves
+    CHECK(never.ok && unmoved(never) && room != 0, "a draft that no cap makes room for leaves the default cap");
+    CHECK(never.n_plans == n_steps + 1, "each smaller cap was planned, and the default again");
+    CHECK(says(never, "about 8 of its 8 layers"), "one line says how many layers go to the CPU");
+
+    const cap_run exact = run(room);
+    CHECK(exact.ok && exact.n_plans == 0 && exact.lines.empty() && unmoved(exact), "what fits changes nothing");
+    CHECK(exact.plan.draft_kept_for(DEVICE) == room, "and is kept");
+
+    const cap_run over = run(room + 1);
+    CHECK(over.ok && over.cap < base_cap && over.zones.onednn < built.onednn, "one byte more takes a smaller cap");
+    CHECK(over.plan.draft_kept_for(DEVICE) == room + 1, "at which it is kept");
+    CHECK(says(over, "is capped at"), "one line names the cap");
+
+    CHECK(ensure_at(256 * MIB), "the zones at the smallest cap");
+    unified_cache_announce_draft_model(DEVICE, huge);
+    const size_t room_256 = plan_beside_cap(*cache).draft_kept_for(DEVICE);
+    CHECK(ensure_at(0) && unified_cache_onednn_graph_scratch_direct_cap_bytes(DEVICE) == base_cap &&
+              sizes_of(*cache).onednn == built.onednn,
+          "a load into a free arena starts without the ceiling");
+    CHECK(room_256 > room, "the smaller cap gives the shared zone room");
+
+    const cap_run last = run(room_256);
+    CHECK(last.ok && last.cap == 256 * MIB && last.plan.draft_kept_for(DEVICE) == room_256, "just fits at 256");
+    CHECK(ensure_at(0), "back to the default");
+
+    const cap_run short_one = run(room_256 + 1);
+    CHECK(short_one.ok && unmoved(short_one), "one byte short at 256 goes back to the default cap");
+    CHECK(short_one.plan.draft_kept_for(DEVICE) == room, "with the default cap's plan");
+    const size_t layers = (room_256 + 1 - room + 100 * MIB - 1) / (100 * MIB);
+    CHECK(says(short_one, ("about " + std::to_string(std::min<size_t>(layers, 8)) + " of its 8 layers").c_str()),
+          "and the line counts the layers from what is missing there");
+
+    // The cap holds as long as anything points into the arena.
+    const cap_run held_small = run(room + 1);
+    CHECK(held_small.cap < base_cap, "a smaller cap again");
+    {
+        alloc_owner live = hold_arena();
+        CHECK(ensure_at(0) && unified_cache_onednn_graph_scratch_direct_cap_bytes(DEVICE) == held_small.cap,
+              "a load beside a live model keeps its cap");
+    }
+    CHECK(ensure_at(0) && unified_cache_onednn_graph_scratch_direct_cap_bytes(DEVICE) == base_cap &&
+              sizes_of(*cache).onednn == built.onednn,
+          "and the next load into a free arena does not");
+
+    // A live allocation in the arena: nothing is rebuilt under it.
+    alloc_owner   live = hold_arena();
+    const cap_run busy = run(room + 1);
+    CHECK(busy.ok && unmoved(busy), "a held arena keeps its cap and its zones");
+    unified_cache_clear_draft_announcement();
+}
+
 int run_zone_cases(void (*cases)(sycl::queue &)) {
     sycl::queue q(sycl::cpu_selector_v, sycl::property::queue::in_order{});
     if (q.get_device().get_info<sycl::info::device::max_mem_alloc_size>() / 100 * 95 < ZONES_BUDGET) {
@@ -1665,6 +1811,9 @@ int main(int argc, char ** argv) {
     }
     if (argc > 1 && std::strcmp(argv[1], "--zones-row") == 0) {
         return run_zone_cases(test_zones_hold_the_drafts_wider_row);
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--zones-cap") == 0) {
+        return run_zone_cases(test_zones_draft_scratch_cap);
     }
     setenv("GGML_SYCL_STRICT_LEASES", "0", 1);
     test_small_draft_loaded_after_the_target();

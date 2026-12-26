@@ -6207,6 +6207,87 @@ int main() {
         CHECK(unspillable(need, compute, 0, SIZE_MAX) == SIZE_MAX, "a sum that overflows");
     }
 
+    // ---- Case 62: the attention scratch cap a load takes beside an announced draft model (llama.cpp-ufix) ----------
+    {
+        constexpr size_t MiB = 1024ull * 1024ull;
+        using ggml_sycl::zone_draft_layers_short;
+        using ggml_sycl::zone_draft_scratch_cap;
+        using ggml_sycl::zone_onednn_graph_row_bytes;
+        CHECK(zone_onednn_graph_row_bytes(32, 0, 0, 512, 1048576) == 192 * MiB, "a row of a 1M context");
+        CHECK(zone_onednn_graph_row_bytes(0, 32, 2048, 512, 16384) == size_t{ 32 } * 2560 * 6, "a window class");
+        CHECK(zone_onednn_graph_row_bytes(2, 32, 2048, 512, 16384) == size_t{ 32 } * 2560 * 6, "the window is wider");
+        CHECK(zone_onednn_graph_row_bytes(32, 8, 2048, 512, 16384) == size_t{ 32 } * 16384 * 6, "the context is wider");
+
+        // A load that keeps `kept_at_base` for the draft at `base`, and a MiB more for each MiB the cap comes down.
+        // `asked` takes the caps in MiB.
+        std::vector<size_t> asked;
+        const auto          plans = [&asked](size_t base, size_t kept_at_base) {
+            asked.clear();
+            return [&asked, base, kept_at_base](size_t cap) -> std::optional<size_t> {
+                asked.push_back(cap / MiB);
+                return kept_at_base + (base - cap);
+            };
+        };
+        using caps        = std::vector<size_t>;
+        const size_t base = 1024 * MiB;
+        const size_t row  = 1 * MiB;
+        const size_t kept = 776 * MiB;  // the B70 at -c 16384 beside Glimmer Q8
+        CHECK(zone_draft_scratch_cap(base, row, 700 * MiB, plans(base, kept)) == base, "it fits");
+        CHECK((asked == caps{ 1024 }), "and nothing smaller is planned");
+        CHECK(zone_draft_scratch_cap(base, row, kept, plans(base, kept)) == base, "it fits by nothing to spare");
+        CHECK((asked == caps{ 1024 }), "and nothing smaller is planned either");
+        CHECK(zone_draft_scratch_cap(base, row, kept + 1, plans(base, kept)) == 512 * MiB, "short by one byte");
+        CHECK((asked == caps{ 1024, 512 }), "takes the next step");
+        CHECK(zone_draft_scratch_cap(base, row, kept + 512 * MiB, plans(base, kept)) == 512 * MiB, "just fits at 512");
+        CHECK(zone_draft_scratch_cap(base, row, kept + 512 * MiB + 1, plans(base, kept)) == 256 * MiB,
+              "one byte more goes to 256");
+        CHECK((asked == caps{ 1024, 512, 256 }), "after 512");
+        CHECK(zone_draft_scratch_cap(base, row, kept + 768 * MiB, plans(base, kept)) == 256 * MiB, "just fits at 256");
+        CHECK(zone_draft_scratch_cap(base, row, kept + 768 * MiB + 1, plans(base, kept)) == base,
+              "one byte short at 256: the default cap, not 256");
+        CHECK((asked == caps{ 1024, 512, 256, 1024 }), "and the plan held is the default cap's again");
+        CHECK(zone_draft_scratch_cap(base, row, 0, plans(base, kept)) == base, "no draft");
+        CHECK(asked.empty(), "and nothing is planned");
+
+        const size_t long_row = zone_onednn_graph_row_bytes(32, 0, 0, 512, 1048576);
+        CHECK(zone_draft_scratch_cap(base, long_row, 2000 * MiB, plans(base, kept)) == base, "a row of 192 MiB");
+        CHECK((asked == caps{ 1024, 512, 1024 }), "256 does not hold two of them and is not planned");
+        CHECK(zone_draft_scratch_cap(base, long_row, 1200 * MiB, plans(base, kept)) == 512 * MiB, "512 holds two");
+        CHECK(zone_draft_scratch_cap(base, 2 * long_row, 2000 * MiB, plans(base, kept)) == base, "a row of 384 MiB");
+        CHECK((asked == caps{ 1024 }), "no smaller cap holds two of them");
+
+        CHECK(zone_draft_scratch_cap(800 * MiB, row, 900 * MiB, plans(800 * MiB, 500 * MiB)) == 256 * MiB,
+              "a card whose quarter of the budget is under 1024");
+        CHECK((asked == caps{ 800, 512, 256 }), "plans the caps under its own");
+        CHECK(zone_draft_scratch_cap(200 * MiB, row, 900 * MiB, plans(200 * MiB, 500 * MiB)) == 200 * MiB,
+              "a card whose quarter is under every cap keeps it");
+        CHECK((asked == caps{ 200 }), "and plans no other");
+
+        // A cap the load cannot take (something live holds the arena, or GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB) ends
+        // the search.
+        size_t       n_asked = 0;
+        const size_t held    = zone_draft_scratch_cap(base, row, 2000 * MiB, [&](size_t cap) -> std::optional<size_t> {
+            ++n_asked;
+            return cap == base ? std::optional<size_t>(kept) : std::nullopt;
+        });
+        CHECK(held == base && n_asked == 2, "a refused cap leaves the load's own, and no smaller one is asked");
+        asked.clear();
+        const size_t after_one =
+            zone_draft_scratch_cap(base, row, 2000 * MiB, [&](size_t cap) -> std::optional<size_t> {
+                asked.push_back(cap / MiB);
+                return cap == 256 * MiB ? std::nullopt : std::optional<size_t>(kept);
+            });
+        CHECK(after_one == base && (asked == caps{ 1024, 512, 256, 1024 }),
+              "a refusal after a smaller cap was taken goes back to the default");
+
+        CHECK(zone_draft_layers_short(0, 800 * MiB, 8) == 0, "nothing is missing");
+        CHECK(zone_draft_layers_short(1, 800 * MiB, 8) == 1, "one byte is a layer");
+        CHECK(zone_draft_layers_short(100 * MiB, 800 * MiB, 8) == 1, "a layer's bytes");
+        CHECK(zone_draft_layers_short(100 * MiB + 1, 800 * MiB, 8) == 2, "and one more");
+        CHECK(zone_draft_layers_short(3000 * MiB, 800 * MiB, 8) == 8, "never more than there are");
+        CHECK(zone_draft_layers_short(1, 0, 8) == 0 && zone_draft_layers_short(1, 800 * MiB, 0) == 0, "unknown");
+    }
+
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");
     return 0;
 }

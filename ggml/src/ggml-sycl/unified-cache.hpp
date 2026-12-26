@@ -1327,6 +1327,9 @@ struct placement_plan {
     // llama.cpp-wr5u: per device, the room of the shared zone this plan left free for the draft model the process was
     // started with (placement_plan_keep_draft_room). No entry and no KV is charged to it. Empty with none announced.
     std::map<int, size_t> draft_kept_bytes;
+    // llama.cpp-ufix: per device, what the announcement asked of the card when the plan was made, also for a plan that
+    // kept none of it.
+    std::map<int, size_t> draft_wanted_bytes;
     // The planner's own facts behind planning again with no room (placement_plan_draft_room_refused_by_host): none is
     // to be kept, tables were moved to the host for it, and the host could not take the plan as first placed (over its
     // budget with the host-tier KV, or refused by a lazy table; read before a pin is withdrawn).
@@ -1337,6 +1340,11 @@ struct placement_plan {
     size_t draft_kept_for(int device) const {
         const auto it = draft_kept_bytes.find(device);
         return it == draft_kept_bytes.end() ? 0 : it->second;
+    }
+
+    size_t draft_wanted_for(int device) const {
+        const auto it = draft_wanted_bytes.find(device);
+        return it == draft_wanted_bytes.end() ? 0 : it->second;
     }
 
     // The device bytes of routed experts that room cost: the stored bytes a first-fit pack with the room added back
@@ -6448,6 +6456,14 @@ class unified_cache {
     // and the last chunk's buffer fit under it together.
     size_t onednn_graph_scratch_direct_cap() const;
 
+    // llama.cpp-ufix: the cap under `ceiling` (0 none), and the ceiling the arena's zones were sized under
+    // (zone_arena_ensure_options::graph_direct_cap_ceiling). The environment's cap takes none.
+    size_t onednn_graph_scratch_direct_cap_under(size_t ceiling) const;
+
+    size_t onednn_graph_direct_cap_ceiling() const {
+        return onednn_graph_direct_cap_ceiling_bytes_.load(std::memory_order_acquire);
+    }
+
     // llama.cpp-0oxf: how many times the DIRECT Graph-scratch path had to
     // wait for headroom to free up under the cap before it was allowed to
     // allocate -- polling until one of three exit conditions is met: a
@@ -7822,6 +7838,9 @@ class unified_cache {
     // and friends, always under that mutex) do not share a lock, so a plain
     // size_t here would be a data race.
     std::atomic<size_t> onednn_graph_scratch_direct_cap_plan_snapshot_bytes_{ 0 };
+
+    // llama.cpp-ufix: the ceiling on the cap derived from it, 0 for none, as the arena's zones were sized.
+    std::atomic<size_t> onednn_graph_direct_cap_ceiling_bytes_{ 0 };
 
     // Stores the snapshot above for zones kept as they are: the lower of the one held and available_budget() now, 0
     // being unset (zone_graph_direct_cap_snapshot_kept). The cap sizes the oneDNN Graph floor, so a snapshot that rose
@@ -10598,6 +10617,17 @@ bool unified_cache_reserve_compute_arena(int device_id, size_t arena_bytes);
 bool unified_cache_ensure_planned_arena_zones(int                               device_id,
                                               zone_arena_refusal *              refusal = nullptr,
                                               const zone_arena_ensure_options & options = {});
+// llama.cpp-ufix: an announced draft that does not fit beside the attention scratch the target's load takes without it
+// gets smaller scratch where that makes it fit (zone_draft_scratch_cap): the arena, which nothing points into yet, is
+// rebuilt for the smaller cap and the load planned again by `replan`. `plan` is the load's plan at the cap in force and
+// `published_before` the terms as they were before it was made. A WARN line names a smaller cap, or what the draft does
+// not get. False when a rebuild was refused, `refusal` filled, which refuses the load.
+bool unified_cache_plan_draft_scratch_cap(int                                     device_id,
+                                          placement_plan &                        plan,
+                                          const planner_published_terms &         published_before,
+                                          const zone_arena_ensure_options &       load_options,
+                                          const std::function<placement_plan()> & replan,
+                                          zone_arena_refusal *                    refusal);
 
 #if GGML_SYCL_DNNL
 // llama.cpp-0oxf: external entry point for reclaiming (real release) every
@@ -10671,6 +10701,9 @@ size_t unified_cache_kv_weight_capacity(int      device_id,
 void   unified_cache_announce_draft_model(int device_id, size_t bytes);
 void   unified_cache_clear_draft_announcement();
 size_t unified_cache_draft_model_bytes(int device_id);
+// llama.cpp-ufix: the weight bytes in the announced draft model's layers, and how many layers it has, for the line that
+// says how many run on the CPU. Gone with the announcement.
+void   unified_cache_announce_draft_layers(size_t layer_weight_bytes, uint32_t n_layer);
 
 // llama.cpp-ufix: the sequences and the unified and full-window flags the target's context will open with, as the
 // program that announces the draft knows them. While a draft is announced a plan charges its KV at these; n_seq_max 0

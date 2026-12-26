@@ -36,6 +36,12 @@ pins the wiring that test cannot see:
       The question is wired from its proc lookup to the trial (both builds), and it is asked once more after the
       context's final reserve, to warn only;
   S1  the preload does not fill the kept room with a dense WOQ copy;
+  D1  the load stage runs the smaller-attention-scratch step once, after the ring decision and before the plan is taken,
+      with the plan it made last, and refuses the load with it; the load's entry ensure asks for no ceiling; the measure
+      counts the draft's layers and announces them (the step itself: test-sycl-two-model-placement --zones-cap);
+  D2  the environment's cap takes no ceiling; the ceiling moves only where the arena can be rebuilt, a moved cap
+      rebuilds, the teardown asserts that nothing holds the arena, and the step puts the published terms back before it
+      sizes the zones;
   E1  the example that loads its draft through common_init_from_params gives that load no draft of its own.
 
 `--self-test` also runs each witness mutant below in memory and requires the clause it names to report it.
@@ -404,9 +410,56 @@ def check_e1(tree: dict) -> list:
     return []
 
 
+def check_d1(tree: dict) -> list:
+    problems = []
+    backend = flat(tree[BACKEND])
+    if backend.count("unified_cache_plan_draft_scratch_cap(") != 1 or not in_order(
+            backend, "switch (ggml_sycl_stage_drop_displacing_ring(ctx->device, plan_candidate, published_before)) {",
+            "case ggml_sycl_stage_ring_drop::DROPPED: candidate_with_room = false; "
+            "plan_candidate = plan_single_device(candidate_with_room);",
+            "if (!ggml_sycl::unified_cache_plan_draft_scratch_cap( ctx->device, plan_candidate, published_before, "
+            "ggml_sycl_load_arena_options(), [&] { return plan_single_device(candidate_with_room); }, &refusal)) {",
+            "return false; } have_plan = true;"):
+        problems.append("the stage does not run the smaller-scratch step on the plan it takes")
+    entry = body_of(tree[BACKEND], "static bool ggml_sycl_ensure_load_arena_zones(int device, "
+                    "ggml_sycl::zone_arena_refusal & refusal)")
+    if not in_order(entry, "options.graph_direct_cap_ceiling = 0;",
+                    "ggml_sycl::unified_cache_ensure_planned_arena_zones(device, &refusal, options)"):
+        problems.append("a load can start under the ceiling an earlier draft asked for")
+    record = body_of(tree[BACKEND], "void ggml_backend_sycl_record_draft_measure(const ggml_sycl_tensor_inventory * "
+                     "inventory,")
+    needs = body_of(tree[BACKEND], "static void ggml_sycl_announce_draft_zone_needs(int device, "
+                    "const ggml_sycl_draft_measure & measure)")
+    if ('if (t.name.rfind("blk.", 0) == 0) { measure.layer_weight_bytes += t.size;' not in record or
+            "unified_cache_announce_draft_layers(measure.layer_weight_bytes, measure.n_layer);" not in needs):
+        problems.append("the line on what a draft does not get is not told the draft's layers")
+    return problems
+
+
+def check_d2(tree: dict) -> list:
+    problems = []
+    cap = body_of(tree[CACHE], "static size_t onednn_graph_scratch_direct_cap_bytes(size_t plan_time_available_bytes, "
+                  "size_t ceiling = 0)")
+    if not in_order(cap, "if (env_mb >= 0) { return static_cast<size_t>(env_mb) * 1024ull * 1024ull; }",
+                    "return ceiling == 0 ? cap : std::min(cap, ceiling);"):
+        problems.append("a ceiling can lower the cap the environment names")
+    ensure = body_of(tree[CACHE], "bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal * refusal,")
+    if not in_order(ensure, "if (!arena_active() || zone_arena_rebuild_allowed(arena_read_holders(used))) { "
+                    "graph_cap_ceiling = *options.graph_direct_cap_ceiling;",
+                    "if (!surplus_asked && !graph_cap_moves && (zones_sufficient || options.give_back != nullptr)) {"):
+        problems.append("the ceiling moves under a live handle, or a moved cap keeps the arena")
+    if "GGML_ASSERT(zone_arena_rebuild_allowed(holders)); compute_arena_unbind();" not in ensure:
+        problems.append("the teardown does not assert that nothing holds the arena")
+    step = body_of(tree[CACHE], "bool unified_cache_plan_draft_scratch_cap(int device_id,")
+    if not in_order(step, "published_before.restore(device_id);",
+                    "if (!cache->ensure_planned_arena_zones(refusal, options)) {", "plan = replan();"):
+        problems.append("the step sizes the zones with a discarded plan's terms, or does not plan again")
+    return problems
+
+
 CLAUSES = {"C1": check_c1, "C2": check_c2, "C3": check_c3, "C4": check_c4, "B1": check_b1, "P1": check_p1, "P2": check_p2,
            "R1": check_r1, "K1": check_k1, "K2": check_k2, "L1": check_l1, "S1": check_s1,
-           "E1": check_e1}
+           "E1": check_e1, "D1": check_d1, "D2": check_d2}
 
 # (name, clause, file, old, new): `old` must be in the file's text exactly once.
 MUTANTS = [
@@ -523,6 +576,22 @@ MUTANTS = [
      "plan.multi_device);"),
     ("preload-fills-the-kept-room", "S1", BACKEND, "plan_owner->draft_kept_for(device)", "0"),
     ("example-draft-keeps-its-draft", "E1", EXAMPLE, "    params.speculative.draft.mparams = {};\n", ""),
+    ("stage-takes-no-smaller-scratch", "D1", BACKEND,
+     "[&] { return plan_single_device(candidate_with_room); }, &refusal)) {",
+     "[&] { return plan_candidate; }, &refusal)) {"),
+    ("load-starts-under-an-old-ceiling", "D1", BACKEND,
+     "    options.graph_direct_cap_ceiling             = 0;\n", ""),
+    ("draft-layers-not-announced", "D1", BACKEND,
+     "    ggml_sycl::unified_cache_announce_draft_layers(measure.layer_weight_bytes, measure.n_layer);\n", ""),
+    ("ceiling-over-the-environment", "D2", CACHE,
+     "        return static_cast<size_t>(env_mb) * 1024ull * 1024ull;\n    }\n    static constexpr size_t kOneGiB",
+     "        return std::min(ceiling, static_cast<size_t>(env_mb) * 1024ull * 1024ull);\n    }\n"
+     "    static constexpr size_t kOneGiB"),
+    ("ceiling-moves-under-a-live-handle", "D2", CACHE,
+     "if (!arena_active() || zone_arena_rebuild_allowed(arena_read_holders(used))) {", "if (true) {"),
+    ("moved-cap-keeps-the-arena", "D2", CACHE, "!surplus_asked && !graph_cap_moves &&", "!surplus_asked &&"),
+    ("teardown-not-asserted", "D2", CACHE, "        GGML_ASSERT(zone_arena_rebuild_allowed(holders));\n", ""),
+    ("trial-terms-size-the-zones", "D2", CACHE, "            published_before.restore(device_id);\n", ""),
 ]
 
 

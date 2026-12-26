@@ -9001,8 +9001,21 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     // plan and the floor are read once, as one pair: they are what the zone is
     // described by afterwards (the snapshot stored at both successful exits
     // below).
+    // llama.cpp-ufix: the ceiling this sizing is under: the caller's where it names one and nothing points into the
+    // arena, else the held one. A ceiling that moves the cap of a built arena rebuilds it, whatever its zones hold.
+    size_t       graph_cap_ceiling   = 0;
+    bool         graph_cap_moves     = false;
 #if GGML_SYCL_DNNL
-    const size_t graph_direct_cap = onednn_graph_scratch_direct_cap();
+    graph_cap_ceiling = onednn_graph_direct_cap_ceiling();
+    if (options.graph_direct_cap_ceiling && *options.graph_direct_cap_ceiling != graph_cap_ceiling) {
+        size_t used[static_cast<size_t>(vram_zone_id::COUNT)] = {};
+        if (!arena_active() || zone_arena_rebuild_allowed(arena_read_holders(used))) {
+            graph_cap_ceiling = *options.graph_direct_cap_ceiling;
+            graph_cap_moves   = arena_active() && onednn_graph_scratch_direct_cap_under(graph_cap_ceiling) !=
+                                                    onednn_graph_scratch_direct_cap();
+        }
+    }
+    const size_t graph_direct_cap = onednn_graph_scratch_direct_cap_under(graph_cap_ceiling);
 #else
     const size_t graph_direct_cap = 0;
 #endif
@@ -9075,7 +9088,7 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     // A misread can pick another answer than the zone at the decision calls for, or the right one over the wrong
     // capacity, so the error has no fixed direction.
     zone_onednn_pp_admission_next_inputs next_inputs;
-    next_inputs.arena_active       = arena_active();
+    next_inputs.arena_active       = arena_active() && !graph_cap_moves;  // a moved cap rebuilds, as with no arena
     next_inputs.give_back          = options.give_back != nullptr;
     next_inputs.stored             = onednn_zone_plan_load();
     next_inputs.live               = live_plan;
@@ -9216,6 +9229,9 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
         }
 #if GGML_SYCL_DNNL
         onednn_graph_direct_cap_snapshot_keep();
+        if (!graph_cap_moves) {  // a moved cap comes with a rebuild alone
+            onednn_graph_direct_cap_ceiling_bytes_.store(graph_cap_ceiling, std::memory_order_release);
+        }
 #endif
     };
 
@@ -9289,7 +9305,7 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
         // needs larger than built, the arena is kept as built: a give-back never takes the ordinary rebuild, so it
         // never hands the room RUNTIME gives up to another zone (the SCRATCH zone's MoE MMVQ bound is held to the room
         // beside RUNTIME), and its caller reads the WEIGHT zone unchanged.
-        if (!surplus_asked && (zones_sufficient || options.give_back != nullptr)) {
+        if (!surplus_asked && !graph_cap_moves && (zones_sufficient || options.give_back != nullptr)) {
             keep_arena_as_built();
             // The zone is kept as it was built, so it stays described by the larger plan it was built from (its whole
             // pair, with the Graph floor's own maximum): a later, smaller plan (a draft model beside the target) must
@@ -9446,6 +9462,9 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
             zone_capacity(vram_zone_id::SCRATCH) / (1024.0 * 1024.0), scratch_zone / (1024.0 * 1024.0),
             zone_capacity(vram_zone_id::ONEDNN) / (1024.0 * 1024.0), onednn_zone / (1024.0 * 1024.0),
             zone_capacity(vram_zone_id::RUNTIME) / (1024.0 * 1024.0), runtime_zone / (1024.0 * 1024.0));
+        // llama.cpp-ufix: every path on which something holds the arena has returned above. A rebuild never takes a
+        // zone from under a live handle.
+        GGML_ASSERT(zone_arena_rebuild_allowed(holders));
         compute_arena_unbind();
         if (!arena_destroy()) {
             // The reserve below would take the arena it failed to tear down for a fresh one and answer for zones it
@@ -9491,6 +9510,7 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
     // The zones were rebuilt for this plan, so the DIRECT cap's snapshot is the budget it was planned with, whether
     // that is above or below the one held (see keep_arena_as_built above for why it is a snapshot).
     onednn_graph_scratch_direct_cap_plan_snapshot_bytes_.store(available_budget(), std::memory_order_release);
+    onednn_graph_direct_cap_ceiling_bytes_.store(graph_cap_ceiling, std::memory_order_release);
 #endif
     store_scratch_planned(true);
     onednn_zone_plan_store(live_plan);
@@ -16580,7 +16600,7 @@ int64_t unified_cache_onednn_graph_live_draws() noexcept {
 // bytes, and the timeouts around it. See onednn_graph_scratch_wait_for_direct_headroom_locked()
 // for the mechanism this backs and the root cause it closes (a B50 GPU page
 // fault/segfault under host CPU contention).
-static size_t onednn_graph_scratch_direct_cap_bytes(size_t plan_time_available_bytes) {
+static size_t onednn_graph_scratch_direct_cap_bytes(size_t plan_time_available_bytes, size_t ceiling = 0) {
     static const long env_mb = [] {
         const char * env = std::getenv("GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB");
         if (env && env[0] != '\0') {
@@ -16595,13 +16615,10 @@ static size_t onednn_graph_scratch_direct_cap_bytes(size_t plan_time_available_b
         return static_cast<size_t>(env_mb) * 1024ull * 1024ull;
     }
     static constexpr size_t kOneGiB = 1024ull * 1024ull * 1024ull;
-    if (plan_time_available_bytes == 0) {
-        // Arena never (successfully) planned for this device -- fall back to
-        // the flat 1 GiB default rather than a 0-byte cap that would refuse
-        // every DIRECT allocation outright.
-        return kOneGiB;
-    }
-    return std::min(kOneGiB, plan_time_available_bytes / 4);
+    // Arena never (successfully) planned for this device: the flat 1 GiB default rather than a 0-byte cap that would
+    // refuse every DIRECT allocation outright.
+    const size_t cap = plan_time_available_bytes == 0 ? kOneGiB : std::min(kOneGiB, plan_time_available_bytes / 4);
+    return ceiling == 0 ? cap : std::min(cap, ceiling);
 }
 
 void unified_cache::onednn_graph_direct_cap_snapshot_keep() {
@@ -16614,9 +16631,13 @@ void unified_cache::onednn_graph_direct_cap_snapshot_keep() {
     }
 }
 
-size_t unified_cache::onednn_graph_scratch_direct_cap() const {
+size_t unified_cache::onednn_graph_scratch_direct_cap_under(size_t ceiling) const {
     return onednn_graph_scratch_direct_cap_bytes(
-        onednn_graph_scratch_direct_cap_plan_snapshot_bytes_.load(std::memory_order_acquire));
+        onednn_graph_scratch_direct_cap_plan_snapshot_bytes_.load(std::memory_order_acquire), ceiling);
+}
+
+size_t unified_cache::onednn_graph_scratch_direct_cap() const {
+    return onednn_graph_scratch_direct_cap_under(onednn_graph_direct_cap_ceiling());
 }
 
 size_t unified_cache_onednn_graph_scratch_direct_cap_bytes(int device_id) {
@@ -31025,9 +31046,14 @@ struct draft_announcement {
     std::map<int, onednn_needs>          onednn;
     uint64_t                             terms_generation = 1;  // of unified_cache_draft_terms_owner()
     // the target context's shape (unified_cache_announce_target_kv_shape), n_seq_max 0 when it was not told
-    uint32_t                             target_n_seq_max  = 0;
-    bool                                 target_kv_unified = false;
-    bool                                 target_swa_full   = false;
+    uint32_t                             target_n_seq_max   = 0;
+    bool                                 target_kv_unified  = false;
+    bool                                 target_swa_full    = false;
+    // the draft's layers, for the line on what it does not get (unified_cache_announce_draft_layers)
+    size_t                               layer_weight_bytes = 0;
+    uint32_t                             n_layer            = 0;
+    // set while unified_cache_plan_draft_scratch_cap plans loads it may discard, which say nothing on the draft's room
+    bool                                 quiet              = false;
 };
 
 draft_announcement & the_draft_announcement() {
@@ -31061,7 +31087,9 @@ void unified_cache_clear_draft_announcement() {
         announcement.bytes.clear();
         announcement.logged.clear();
         announcement.onednn.clear();
-        announcement.target_n_seq_max = 0;
+        announcement.target_n_seq_max   = 0;
+        announcement.layer_weight_bytes = 0;
+        announcement.n_layer            = 0;
         ++announcement.terms_generation;
     }
     // The announced part of each device's hold goes last, after the owner is retired: a publish on another thread has
@@ -31127,9 +31155,133 @@ size_t unified_cache_draft_model_bytes(int device_id) {
 static void log_draft_room_once(int device_id, const std::string & line) {
     draft_announcement &        announcement = the_draft_announcement();
     std::lock_guard<std::mutex> lock(announcement.mutex);
-    if (announcement.logged[device_id].insert(line).second) {
+    if (!announcement.quiet && announcement.logged[device_id].insert(line).second) {
         GGML_LOG_WARN("%s\n", line.c_str());
     }
+}
+
+void unified_cache_announce_draft_layers(size_t layer_weight_bytes, uint32_t n_layer) {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    announcement.layer_weight_bytes = layer_weight_bytes;
+    announcement.n_layer            = n_layer;
+}
+
+#if GGML_SYCL_DNNL
+// The widest query row of attention scratch (zone_onednn_graph_row_bytes) of the shape planned for `device_id` and of
+// the announced draft's.
+static size_t onednn_graph_row_bytes_planned(int device_id) {
+    onednn_graph_scratch_planned_shape shapes[2];
+    shapes[0] = unified_cache_get_planned_onednn_graph_scratch_shape(device_id);
+    {
+        draft_announcement &        announcement = the_draft_announcement();
+        std::lock_guard<std::mutex> lock(announcement.mutex);
+        const auto                  it = announcement.onednn.find(device_id);
+        if (it != announcement.onednn.end()) {
+            shapes[1] = it->second.graph;
+        }
+    }
+    size_t row = 0;
+    for (const onednn_graph_scratch_planned_shape & s : shapes) {
+        row = std::max(row,
+                       zone_onednn_graph_row_bytes(s.n_head_ctx_max, s.n_head_swa_max, s.n_swa, s.n_ubatch, s.n_ctx));
+    }
+    return row;
+}
+
+static void draft_room_quiet(bool quiet) {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    announcement.quiet = quiet;
+}
+#endif
+
+bool unified_cache_plan_draft_scratch_cap(int                                     device_id,
+                                          placement_plan &                        plan,
+                                          const planner_published_terms &         published_before,
+                                          const zone_arena_ensure_options &       load_options,
+                                          const std::function<placement_plan()> & replan,
+                                          zone_arena_refusal *                    refusal) {
+#if GGML_SYCL_DNNL
+    const size_t    wanted = plan.draft_wanted_for(device_id);
+    unified_cache * cache  = get_existing_unified_cache_for_device(device_id);
+    if (wanted == 0 || plan.draft_kept_for(device_id) >= wanted || cache == nullptr || !cache->arena_active()) {
+        return true;
+    }
+    const size_t base_cap     = cache->onednn_graph_scratch_direct_cap();
+    const size_t base_zone    = cache->zone_capacity(vram_zone_id::ONEDNN);
+    const size_t base_ceiling = cache->onednn_graph_direct_cap_ceiling();
+    bool         refused      = false;
+    const auto   kept_at      = [&](size_t cap) -> std::optional<size_t> {
+        if (refused) {
+            return std::nullopt;
+        }
+        if (cap != cache->onednn_graph_scratch_direct_cap()) {
+            const size_t ceiling = cap == base_cap ? base_ceiling : cap;
+            if (cache->onednn_graph_scratch_direct_cap_under(ceiling) == cache->onednn_graph_scratch_direct_cap()) {
+                return std::nullopt;  // GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB names the cap
+            }
+            zone_arena_ensure_options options = load_options;
+            options.graph_direct_cap_ceiling  = ceiling;
+            published_before.restore(device_id);
+            if (!cache->ensure_planned_arena_zones(refusal, options)) {
+                refused = true;
+                return std::nullopt;
+            }
+            plan = replan();  // the terms went back, so the load is planned again whether or not the cap moved
+            if (cache->onednn_graph_scratch_direct_cap() > cap) {
+                return std::nullopt;  // something points into the arena
+            }
+        }
+        return plan.draft_kept_for(device_id);
+    };
+    draft_room_quiet(true);
+    const size_t cap = zone_draft_scratch_cap(base_cap, onednn_graph_row_bytes_planned(device_id), wanted, kept_at);
+    draft_room_quiet(false);
+    if (refused) {
+        return false;
+    }
+
+    constexpr double mb = 1024.0 * 1024.0;
+    char             line[384];
+    if (cap != base_cap) {
+        std::snprintf(
+            line, sizeof(line),
+            "[PLACEMENT] device %d: the oneDNN attention scratch is capped at %.0f MB instead of %.0f MB "
+            "for the draft model, so that the plan keeps the %.1f MB it asks for on the card (the oneDNN zone is %.1f "
+            "MB instead of %.1f MB); long prompts are processed a little slower",
+            device_id, cache->onednn_graph_scratch_direct_cap() / mb, base_cap / mb, wanted / mb,
+            cache->zone_capacity(vram_zone_id::ONEDNN) / mb, base_zone / mb);
+    } else {
+        size_t   layer_weight_bytes = 0;
+        uint32_t n_layer            = 0;
+        {
+            draft_announcement &        announcement = the_draft_announcement();
+            std::lock_guard<std::mutex> lock(announcement.mutex);
+            layer_weight_bytes = announcement.layer_weight_bytes;
+            n_layer            = announcement.n_layer;
+        }
+        const size_t   missing  = wanted - std::min(wanted, plan.draft_kept_for(device_id));
+        const uint32_t layers   = zone_draft_layers_short(missing, layer_weight_bytes, n_layer);
+        char           part[64] = "part of it runs";
+        if (layers != 0) {
+            std::snprintf(part, sizeof(part), "about %u of its %u layers run", layers, n_layer);
+        }
+        std::snprintf(line, sizeof(line),
+                      "[PLACEMENT] device %d: %.1f MB short for the draft model, and no smaller oneDNN attention "
+                      "scratch makes room for all of it: %s on the CPU and the scratch stays at %.0f MB",
+                      device_id, std::ceil(missing * 10 / mb) / 10, part, base_cap / mb);
+    }
+    log_draft_room_once(device_id, line);
+#else
+    GGML_UNUSED(device_id);
+    GGML_UNUSED(plan);
+    GGML_UNUSED(published_before);
+    GGML_UNUSED(load_options);
+    GGML_UNUSED(replan);
+    GGML_UNUSED(refusal);
+#endif
+    return true;
 }
 
 size_t unified_cache_kv_weight_capacity(int      device_id,
@@ -40850,7 +41002,11 @@ static void placement_plan_keep_draft_room(placement_plan & plan,
                                            size_t           host_budget,
                                            size_t &         remaining,
                                            size_t *         per_device_vram = nullptr) {
-    const size_t wanted = plan.no_draft_room ? 0 : unified_cache_draft_model_bytes(device_id);
+    const size_t announced = unified_cache_draft_model_bytes(device_id);
+    if (announced != 0) {
+        plan.draft_wanted_bytes[device_id] = announced;
+    }
+    const size_t wanted = plan.no_draft_room ? 0 : announced;
     if (wanted == 0) {
         return;
     }

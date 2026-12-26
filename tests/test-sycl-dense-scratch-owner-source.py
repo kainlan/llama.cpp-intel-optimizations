@@ -875,7 +875,7 @@ MOVE_INPUT_CAPACITY = "next_inputs.capacity_bytes = zone_capacity(vram_zone_id::
 MOVE_INPUT_ZONE = "next_inputs.planned_zone_bytes = onednn_zone;"
 MOVE_INPUT_GIVE_BACK = "next_inputs.give_back = options.give_back != nullptr;"
 MOVE_IN_ENSURE = ("zone_onednn_pp_admission_next_inputs next_inputs; "
-                  "next_inputs.arena_active = arena_active(); " + MOVE_INPUT_GIVE_BACK + " "
+                  "next_inputs.arena_active = arena_active() && !graph_cap_moves; " + MOVE_INPUT_GIVE_BACK + " "
                   "next_inputs.stored = onednn_zone_plan_load(); next_inputs.live = live_plan; "
                   + MOVE_INPUT_CAPACITY + " " + MOVE_INPUT_ZONE + " "
                   "const size_t admission_move = planned_dense_scratch_admission_move(dev_id, "
