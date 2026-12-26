@@ -151,6 +151,8 @@ HELD_PAIR = "const size_t held_pair = arena_held_onednn_pair_bytes();"
 KEEP_CALL = f"const bool reservation_only = {KEEP_FN}(live_plan, arena_zones, need, held_pair, !defer_keep, "
 KEPT_RETURN = "if (reservation_only && !defer_keep) {"
 DEFERRED_MARK = "refusal->keep_deferred = (reservation_only && defer_keep) || runtime_keep_deferred;"
+# A lone ring defers the RUNTIME keep whether or not the other zones hold: the ask after its last resort decides.
+RUNTIME_DEFERRED = "if (ring_can_go) { runtime_keep_deferred = true; } else {"
 PLAN_LOCK = "std::lock_guard<std::mutex> lock(onednn_zone_plan_mutex_);"
 SHORT_RULE = "zone_onednn_plan_keep_short(onednn_zone_plan_, live, have.onednn, held_pair_bytes)"
 ONLY_RULE = (
@@ -298,7 +300,8 @@ def claim_ring_alone_defers_the_keep(uc: str) -> bool:
     if BLOCKED not in ensure:
         return False
     blocked = block_at(ensure, ensure.index(BLOCKED) + len(BLOCKED) - 1)
-    return ordered(blocked, DEFER, KEEP_CALL, KEPT_RETURN) and blocked.count(DEFERRED_MARK) == 1
+    return (RUNTIME_DEFERRED in ensure and ordered(blocked, DEFER, KEEP_CALL, KEPT_RETURN)
+            and blocked.count(DEFERRED_MARK) == 1)
 
 
 def claim_one_rule_decides_the_keep(uc: str, gs: str) -> bool:
@@ -652,6 +655,9 @@ def test_witnesses():
     only_fails(mutate_in(UC, ENSURE_SIG, DEFER, "const bool defer_keep = false;"), GS, "ring")
     # A deferred keep the caller is never told about: the kept ring would refuse a load it could keep.
     only_fails(mutate_in(UC, ENSURE_SIG, DEFERRED_MARK, ""), GS, "ring")
+    # The RUNTIME keep deferred only where the other zones hold: a second zone that could be kept refuses the load.
+    only_fails(mutate_in(UC, ENSURE_SIG, "runtime_keep_deferred = true;",
+                         "runtime_keep_deferred = arena_zones.onednn >= onednn_zone;"), GS, "ring")
     # The maximum floor stored for a kept zone: the Graph room would read larger than the zone holds.
     only_fails(mutate_in(UC, KEEP_SIG, SHORT_RULE, "zone_onednn_plan_keep(onednn_zone_plan_, live)"), GS, "rule")
     # The keep stored even when the caller defers it.

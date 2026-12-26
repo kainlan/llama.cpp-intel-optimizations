@@ -3519,6 +3519,8 @@ lifecycle::SlotToken unified_cache_get_planned_context_model(int device_id, uint
 // (planned_load_terms::set).
 // `contexts` is how many contexts the load measured the term over (the target, and an MTP head's draft when counted).
 // Each draws its own scratch, so the requirement, the hold and the rung readers hold one set of the model's for each.
+// Beside an announced draft with terms on the device it is stored as 1: the draft model has the speculative context, so
+// the head's never opens (common_speculative_init_result).
 bool     unified_cache_set_planned_compute_term(int                  device_id,
                                                 lifecycle::SlotToken owner,
                                                 size_t               bytes,
@@ -3590,15 +3592,20 @@ bool             unified_cache_dense_scratch_runtime_fit(int                  de
 // The (bytes, owner) pair moves as one unit behind a mutex.
 // The device's hold is the SUM of what each context last set (llama.cpp-5ozz): every context holds its own set, so a
 // second context's publish adds its bytes and takes over the owner, and a release gives back only that context's
-// bytes. `bytes` is the setting context's own part, `owner` the context whose ledger the hold now is.
+// bytes. `bytes` is the setting context's own part, `owner` the context whose ledger the hold now is. While a draft is
+// announced the hold also has the draft's set, a part no context owns (unified_cache_hold_announced_draft_scratch).
 uint64_t unified_cache_mint_planned_scratch_owner();
 void     unified_cache_set_planned_scratch_hold(int device_id, size_t bytes, uint64_t owner);
 // The bytes `owner` itself last set, 0 with none.
 size_t           unified_cache_get_planned_scratch_hold_part(int device_id, uint64_t owner);
 size_t   unified_cache_get_planned_scratch_hold(int device_id);
-// The part of the hold that is not `model`'s: what the other models' contexts last set, and what those models have
-// still to open. A rung of `model`'s moves its own part alone (ggml_sycl_hold_plan_at).
+// The part of the hold that is not `model`'s: what the other models' contexts last set, what those models have still to
+// open, and the set of an announced draft, before the hold has its part as after. A rung of `model`'s moves its own
+// part alone (ggml_sycl_hold_plan_at).
 size_t   unified_cache_get_planned_scratch_hold_of_others(int device_id, lifecycle::SlotToken model);
+// llama.cpp-5ozz: adds the announced draft's set on `device_id` to the hold, and takes it away again with no
+// announcement. The recorded owner does not change. unified_cache_clear_draft_announcement() drops it on every device.
+void                 unified_cache_hold_announced_draft_scratch(int device_id);
 void     unified_cache_get_planned_scratch_hold_state(int device_id, size_t * bytes, uint64_t * owner);
 bool     unified_cache_release_planned_scratch_hold(int device_id, uint64_t owner);
 // The scheduler compute-buffer requests the device has been asked for, PER RUNG (per n_ubatch): the largest one made

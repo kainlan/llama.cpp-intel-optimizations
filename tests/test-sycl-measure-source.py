@@ -525,7 +525,7 @@ _TXN = "sched_reserve_result llama_context::sched_reserve_transaction()"
 # every flag the measure resolves; the GDN and LID flags left with their probes in the 19bc41dbb merge, and the
 # K/V-rows and top-k-mask flags arrived with theirs
 _FLAGS = [
-    "flash_attn", "auto_fa", "fused_kv_rows", "auto_fkvr",
+    "flash_attn", "auto_fa", "fused_kv_rows", "auto_fkvr", "fused_kv_rows_decode", "fused_kv_rows_prompt",
     "fused_dsv4_hc_pre", "fused_dsv4_hc_comb", "fused_dsv4_hc_post", "auto_fhc",
     "fused_top_k_mask", "auto_ftkm", "fused_conv_2d_dw", "auto_fcdw",
 ]
@@ -593,6 +593,7 @@ def test_transaction_mutants():
         ("the measure runs on the context's own cparams", "sched_measure_storage storage(cparams);", "sched_measure_storage storage(llama_cparams{});"),
         ("the resolution never reported", "fused_resolution_report(storage.resolution);", ""),
         ("a resolved flag dropped", "cparams.fused_kv_rows = storage.cparams.fused_kv_rows;", ""),
+        ("a shape fact dropped", "cparams.fused_kv_rows_prompt = storage.cparams.fused_kv_rows_prompt;", ""),
         ("top-k probe flag dropped", "cparams.auto_ftkm = storage.cparams.auto_ftkm;", ""),
         ("PLE convolution choice dropped", "cparams.fused_conv_2d_dw = storage.cparams.fused_conv_2d_dw;", ""),
         ("PLE probe flag dropped", "cparams.auto_fcdw = storage.cparams.auto_fcdw;", ""),

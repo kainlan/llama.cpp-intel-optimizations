@@ -1273,6 +1273,10 @@ struct planned_scratch_hold_state {
 
 static planned_scratch_hold_state g_planned_scratch_hold_state[GGML_SYCL_MAX_DEVICES];
 
+// llama.cpp-5ozz: the id of the announced draft's part of the hold (unified_cache_hold_announced_draft_scratch); no
+// context is minted it.
+static constexpr uint64_t k_announced_hold_id = UINT64_MAX;
+
 // `state.hold` from `state.parts`, saturating. Called with `state.mutex` held.
 static void planned_scratch_hold_sum_locked(planned_scratch_hold_state & state) {
     size_t total = 0;
@@ -3328,13 +3332,14 @@ static void planned_dense_scratch_publish_locked(int device_id) {
     const bool f16_valid = f16_n_ubatch <= UINT32_MAX &&
                            zone_dequant_f16_plan_bytes(f16_weights, f16_per_tok, static_cast<uint32_t>(f16_n_ubatch),
                                                        &src0_bytes, &src1_bytes, f16_head);
+    // The count first: a context's draw reads it after the figures, so a figure of two models names two.
+    uint32_t n_owners = 0;
+    owners.for_each_owner(device_id, [&](lifecycle::SlotToken) { ++n_owners; });
+    g_planned_dense_scratch_owners[device_id].store(n_owners, std::memory_order_release);
     g_planned_dense_scratch_n_ubatch[device_id][0].store(
         q8_n_ubatch <= UINT32_MAX ? static_cast<uint32_t>(q8_n_ubatch) : 0, std::memory_order_release);
     g_planned_dense_scratch_n_ubatch[device_id][1].store(
         f16_n_ubatch <= UINT32_MAX ? static_cast<uint32_t>(f16_n_ubatch) : 0, std::memory_order_release);
-    uint32_t n_owners = 0;
-    owners.for_each_owner(device_id, [&](lifecycle::SlotToken) { ++n_owners; });
-    g_planned_dense_scratch_owners[device_id].store(n_owners, std::memory_order_release);
     g_planned_mmq_src1_scratch_bytes[device_id].store(q8_valid ? q8_bytes : 0, std::memory_order_release);
     g_planned_dequant_f16_src0_bytes[device_id].store(f16_valid ? src0_bytes : 0, std::memory_order_release);
     g_planned_dequant_f16_src1_bytes[device_id].store(f16_valid ? src1_bytes : 0, std::memory_order_release);
@@ -3418,12 +3423,18 @@ bool unified_cache_set_planned_compute_term(int                  device_id,
     if (!zone_block_bytes(nextn_bytes, &nextn)) {
         return false;
     }
-    const planned_load_term_value values[] = {
-        { planned_load_term::COMPUTE,                bytes    },
-        { planned_load_term::DENSE_SCRATCH_CONTEXTS, contexts },
-        { planned_load_term::NEXTN_DEV_BYTES,        nextn    },
-    };
+    // An announced draft is the model the speculative code opens its context on, so the MTP head of the model it is
+    // announced beside gets none: that second context would be held for and never open. The draft has its own terms.
+    const lifecycle::SlotToken draft = unified_cache_draft_terms_owner();
     return planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) {
+        size_t     unused = 0;
+        const bool announced =
+            g_planned_load_terms.owners.get(device_id, draft, planned_load_term::DENSE_SCRATCH_N_UBATCH, &unused);
+        const planned_load_term_value values[] = {
+            { planned_load_term::COMPUTE,                bytes                    },
+            { planned_load_term::DENSE_SCRATCH_CONTEXTS, announced ? 1 : contexts },
+            { planned_load_term::NEXTN_DEV_BYTES,        nextn                    },
+        };
         return g_planned_load_terms.owners.set(device_id, owner, values, 3, replaced);
     });
 }
@@ -3832,6 +3843,13 @@ planned_dense_scratch_plan unified_cache_get_planned_context_dense_scratch(int d
     if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
         return plan;
     }
+    plan.q8_bytes       = unified_cache_get_planned_mmq_src1_scratch_bytes(device_id);
+    plan.f16_src0_bytes = unified_cache_get_planned_dequant_f16_buffer_bytes(device_id, false);
+    plan.f16_src1_bytes = unified_cache_get_planned_dequant_f16_buffer_bytes(device_id, true);
+    plan.q8_n_ubatch    = unified_cache_get_planned_dense_scratch_n_ubatch(device_id, false);
+    plan.f16_n_ubatch   = unified_cache_get_planned_dense_scratch_n_ubatch(device_id, true);
+    // Read after the figures: the publish stores the count before them, so a merge that grew to two models is never
+    // taken for one model's. A model that leaves can still give one draw the old merge, which the zone was sized for.
     if (g_planned_dense_scratch_owners[device_id].load(std::memory_order_acquire) > 1) {
         std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
         lifecycle::SlotToken        owner{};
@@ -3839,11 +3857,6 @@ planned_dense_scratch_plan unified_cache_get_planned_context_dense_scratch(int d
             return planned_dense_scratch_owner_plan_locked(device_id, owner);
         }
     }
-    plan.q8_bytes       = unified_cache_get_planned_mmq_src1_scratch_bytes(device_id);
-    plan.f16_src0_bytes = unified_cache_get_planned_dequant_f16_buffer_bytes(device_id, false);
-    plan.f16_src1_bytes = unified_cache_get_planned_dequant_f16_buffer_bytes(device_id, true);
-    plan.q8_n_ubatch    = unified_cache_get_planned_dense_scratch_n_ubatch(device_id, false);
-    plan.f16_n_ubatch   = unified_cache_get_planned_dense_scratch_n_ubatch(device_id, true);
     return plan;
 }
 
@@ -3904,6 +3917,17 @@ template <typename F> static size_t planned_unopened_scratch_locked(int device_i
         }
     });
     const zone_scratch_totals total = zone_model_scratch_totals(unopened.model, unopened.count);
+    return zone_saturating_add(total.dense, zone_saturating_add(total.host_scatter, total.qwen4_gdn));
+}
+
+// The set the announced draft's context will draw on `device_id` (llama.cpp-5ozz), from the terms its announcement
+// stored: 0 with none. No context is open for it and none is recorded, so neither the unopened scratch nor a context's
+// part has it. Takes g_planned_load_terms.mutex, past the announcement's own.
+static size_t planned_announced_draft_scratch(int device_id) {
+    const lifecycle::SlotToken  draft = unified_cache_draft_terms_owner();
+    std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
+    const zone_model_scratch    model = planned_model_scratch_locked(device_id, draft);
+    const zone_scratch_totals   total = zone_model_scratch_totals(&model, 1);
     return zone_saturating_add(total.dense, zone_saturating_add(total.host_scatter, total.qwen4_gdn));
 }
 
@@ -4389,6 +4413,24 @@ size_t unified_cache_get_planned_scratch_hold_part(int device_id, uint64_t owner
     return it == state.parts.end() ? 0 : it->second;
 }
 
+// llama.cpp-5ozz: the announced draft has no context while the target's compute buffers are placed, and a buffer placed
+// then may never move, so its set is held for it. The recorded owner, its records and its latches stay the publishing
+// context's. With no announcement the plan is zero and the part goes.
+void unified_cache_hold_announced_draft_scratch(int device_id) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    const size_t                 bytes = planned_announced_draft_scratch(device_id);
+    planned_scratch_hold_state & state = g_planned_scratch_hold_state[device_id];
+    std::lock_guard<std::mutex>  lock(state.mutex);
+    if (bytes != 0) {
+        state.parts[k_announced_hold_id] = bytes;
+    } else {
+        state.parts.erase(k_announced_hold_id);
+    }
+    planned_scratch_hold_sum_locked(state);
+}
+
 size_t unified_cache_get_planned_scratch_hold(int device_id) {
     if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
         return 0;
@@ -4430,9 +4472,13 @@ size_t unified_cache_get_planned_scratch_hold_of_others(int device_id, lifecycle
         std::lock_guard<std::mutex>  lock(state.mutex);
         parts = state.parts;
     }
+    // From the terms, not from the part: a rung is asked for before the first publish sets the part, and has to be
+    // told the same figure as after it. No context is recorded for the part, so the loop below passes it over.
+    const size_t                announced = planned_announced_draft_scratch(device_id);
     std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
-    size_t                      total = planned_unopened_scratch_locked(
-        device_id, [&](lifecycle::SlotToken owner) { return planned_owner_is(owner, &model); });
+    size_t                      total = zone_saturating_add(
+        announced, planned_unopened_scratch_locked(
+                       device_id, [&](lifecycle::SlotToken owner) { return planned_owner_is(owner, &model); }));
     for (const auto & part : parts) {
         lifecycle::SlotToken holder{};
         if (g_planned_load_terms.owners.context_owner(device_id, part.first, &holder) &&
@@ -9579,7 +9625,7 @@ bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal *             
                                                  zone_arena_kept_runtime_need(arena_zones.runtime, runtime_zone, unspillable);
         if (kept != runtime_zone) {
             if (ring_can_go) {
-                runtime_keep_deferred = arena_zones.scratch >= scratch_zone && arena_zones.onednn >= onednn_zone;
+                runtime_keep_deferred = true;  // the ask after the ring's last resort decides, the other zones included
             } else {
                 runtime_zone_asked = runtime_zone;
                 runtime_zone       = kept;
@@ -31288,6 +31334,12 @@ void unified_cache_clear_draft_announcement() {
     const lifecycle::SlotToken owner = unified_cache_draft_terms_owner();
     // The terms first, with the announcement's lock free: the table has its own.
     (void) unified_cache_drop_planned_load_terms(owner);
+    // And the announced part of each device's hold, whose mutex is a leaf.
+    for (planned_scratch_hold_state & state : g_planned_scratch_hold_state) {
+        std::lock_guard<std::mutex> hold_lock(state.mutex);
+        state.parts.erase(k_announced_hold_id);
+        planned_scratch_hold_sum_locked(state);
+    }
     draft_announcement &        announcement = the_draft_announcement();
     std::lock_guard<std::mutex> lock(announcement.mutex);
     announcement.bytes.clear();
@@ -42199,9 +42251,10 @@ placement_plan compute_placement_plan(const std::vector<placement_tensor_info> &
 
             // The RUNTIME charge holds the dense buffers themselves. A compute request they displace
             // needs different room: first the shared zone, then outside the arena. Leave the part the
-            // resolved external headroom cannot cover before packing whole layers. Read the same merged
-            // owner plan as the runtime fit; a load has no compute request record yet. The MoE ring has
-            // its own admission and loans, and the diagnostic pinned-KV order is left alone.
+            // resolved external headroom cannot cover before packing whole layers. Read the device's merged
+            // plan, one set with each input's largest over the models; the runtime fit asks for this model's
+            // own set beside the others'. A load has no compute request record yet. The MoE ring has its own
+            // admission and loans, and the diagnostic pinned-KV order is left alone.
             // A dry run has no load transaction and did not publish its own dense inputs. It must not
             // displace weights on the strength of an unrelated model's hold alone.
             if (kv_info.lazy_load_txn != 0 && n_experts == 0 && !planner_kv_pin_device_enabled() &&

@@ -359,7 +359,7 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
-    int32_t tree_n    = 0;      // draft-dflash2: nodes of the candidate tree verified per round (0 - draft a chain)
+    int32_t tree_n    = 0;  // draft-dflash2: most nodes of the candidate tree verified per round (0 - draft a chain)
     float   tree_temp = 2.0f;   // softmax temperature over the drafter's scores when the tree is built
 
     std::string dump_path;      // draft-dflash2: file that gets each round's candidates and the target's verdict

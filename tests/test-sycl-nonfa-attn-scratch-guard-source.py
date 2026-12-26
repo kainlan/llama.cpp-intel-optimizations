@@ -644,6 +644,19 @@ def _ctor_body_norm(ctx_norm: str) -> str:
     return ctx_norm[ctor_start:dtor_start]
 
 
+def _resolve_body_norm(ctx_norm: str) -> str:
+    """resolve_fused_ops() from its signature to its closing brace. Not a fixed number of characters: a longer
+    function would push the calls looked for past the window, and past it a "must NOT call" check reads nothing."""
+    start = ctx_norm.find("void llama_context::resolve_fused_ops(")
+    assert start != -1, "resolve_fused_ops() definition not found"
+    depth = 0
+    for i in range(ctx_norm.index("{", start), len(ctx_norm)):
+        depth += {"{": 1, "}": -1}.get(ctx_norm[i], 0)
+        if depth == 0:
+            return ctx_norm[start : i + 1]
+    raise AssertionError("resolve_fused_ops() has no closing brace")
+
+
 _CTOR_FULL_PUBLISH = "sycl_publish_runtime_context(cparams.flash_attn);"
 _NARROW_RECHECK = "sycl_recheck_runtime_context_flash_attn();"
 
@@ -684,15 +697,12 @@ def test_auto_flash_attn_resolution_rechecks_the_guard():
         "it is where n_ctx/n_ubatch are established for the first time -- and must NOT call the narrow "
         "re-check, which would skip the KV replan/MMID reaccount a first-time call needs"
     )
-    resolve_start = ctx_norm.find("void llama_context::resolve_fused_ops(")
-    assert resolve_start != -1, "resolve_fused_ops() definition not found"
-
     # resolve_fused_ops() calls the NARROW re-check, inside the same
     # if (cparams.auto_fa) block that resolves flash_attn, so it fires
     # exactly once, right when the real value becomes known -- and must NOT
     # call the full-transaction helper (that would needlessly re-run KV/MMID
     # work resolve_fused_ops() has no reason to touch).
-    resolve_body = ctx_norm[resolve_start : resolve_start + 4000]
+    resolve_body = _resolve_body_norm(ctx_norm)
     # the reserve state's cparams: resolve_fused_ops() reads them through it
     assert re.search(r"if \(state\.cparams\.auto_fa\) \{[^}]*resolve\([^;]*flash_attn[^;]*;[^}]*"
                       r"sycl_recheck_runtime_context_flash_attn\(\);", resolve_body), (

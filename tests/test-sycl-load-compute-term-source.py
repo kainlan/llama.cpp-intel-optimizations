@@ -296,18 +296,23 @@ def claim_publish_is_the_merge_with_release(cache: str) -> bool:
 
 
 _SETTER_BODY = ("{ size_t nextn = 0; if (!zone_block_bytes(nextn_bytes, &nextn)) { return false; } "
+                "const lifecycle::SlotToken draft = unified_cache_draft_terms_owner(); "
+                "return planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) { "
+                "size_t unused = 0; "
+                "const bool announced = g_planned_load_terms.owners.get(device_id, draft, "
+                "planned_load_term::DENSE_SCRATCH_N_UBATCH, &unused); "
                 "const planned_load_term_value values[] = { "
                 "{ planned_load_term::COMPUTE, bytes }, "
-                "{ planned_load_term::DENSE_SCRATCH_CONTEXTS, contexts }, "
+                "{ planned_load_term::DENSE_SCRATCH_CONTEXTS, announced ? 1 : contexts }, "
                 "{ planned_load_term::NEXTN_DEV_BYTES, nextn }, }; "
-                "return planned_load_terms_store(device_id, owner, [&](planned_load_terms_replaced * replaced) { "
                 "return g_planned_load_terms.owners.set(device_id, owner, values, 3, replaced); }); }")
 
 
 def claim_setter_stores_the_owners_term(cache: str) -> bool:
     """The compute setter is the owner store for the compute term, the number of contexts it covers and the next-n
     rows at the zone's block grain, all in one locked step so no reader sees one without the others, and carries the
-    owner instead of a live flag."""
+    owner instead of a live flag. Beside an announced draft that holds terms on the device it covers one context: the
+    model's own MTP head gets none (the byte cases are test-hold-ledger.cpp's)."""
     return (body(norm(cache), SETTER_SIG) == _SETTER_BODY
             and claim_owner_store_republishes_under_the_lock(cache) and claim_publish_is_the_merge_with_release(cache))
 
@@ -648,6 +653,11 @@ def test_mutant_compute_setter_dropping_the_next_n_rows_fails():
         _once(CACHE, "owners.set(device_id, owner, values, 3, replaced)",
               "owners.set(device_id, owner, values, 2, replaced)",
               within=SETTER_SIG))
+
+
+def test_mutant_compute_setter_counting_a_head_the_announced_draft_replaces_fails():
+    assert not claim_setter_stores_the_owners_term(
+        _once(CACHE, "announced ? 1 : contexts", "contexts", within=SETTER_SIG))
 
 
 def test_mutant_setter_carrying_the_live_flag_fails():

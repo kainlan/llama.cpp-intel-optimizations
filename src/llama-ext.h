@@ -35,7 +35,9 @@ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
-LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
+// Whether two sequences of a unified KV cache may share cells (llama_memory_seq_cp) while both are decoded: every
+// attention layer of the model reads the cells of each sequence.
+LLAMA_API bool llama_can_share_kv_cells(const struct llama_context * ctx);
 
 // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
 // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).

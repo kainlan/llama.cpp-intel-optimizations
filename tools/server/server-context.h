@@ -63,6 +63,10 @@ struct server_context_meta {
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;
 
+// --spec-draft-tree N: the n_slots slots that generate in a round share 2 * (N + 1) rows of its pass. The nodes of the
+// tree of each of them: at least one, at most N
+int32_t server_spec_tree_share(int32_t n_nodes, int32_t n_slots);
+
 struct server_context {
     std::unique_ptr<server_context_impl> impl;
 

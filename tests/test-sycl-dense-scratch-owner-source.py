@@ -193,6 +193,9 @@ UNOPENED_PAUSE_SIG = ("void unified_cache_pause_planned_unopened_hold(int device
 UNOPENED_PAUSE_BODY = ("{ std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex); if "
                        "(g_planned_load_terms.owners.pause_unopened(device_id, model, pause)) { "
                        "planned_unopened_scratch_publish_locked(device_id); } }")
+ANNOUNCED_HOLD_SIG = "void unified_cache_hold_announced_draft_scratch(int device_id) {"
+HOLD_OF_OTHERS_SIG = ("size_t unified_cache_get_planned_scratch_hold_of_others(int device_id, "
+                      "lifecycle::SlotToken model) {")
 UNOPENED_HELD_SIG = "size_t unified_cache_get_planned_unopened_held_bytes(int device_id) {"
 UNOPENED_HELD_BODY = ("{ if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) { return 0; } return "
                       "g_planned_unopened_scratch_bytes[device_id].load(std::memory_order_acquire); }")
@@ -719,6 +722,41 @@ def claim_load_plan_is_keyed_by_the_open_load(sycl: str) -> bool:
 # ---- D8: the runtime-context transaction ----------------------------------------------------------------------------
 
 
+CONTEXT_PLAN_SIG = ("planned_dense_scratch_plan unified_cache_get_planned_context_dense_scratch(int device_id, "
+                    "uint64_t context)")
+
+
+def claim_a_context_draw_reads_the_owner_count_last(cache: str) -> bool:
+    """llama.cpp-5ozz: the publish stores the owner count before every figure and a context's draw loads it after them,
+    so figures merged from two models are never taken for one model's own."""
+    t = norm(cache)
+    return (ordered(body(t, DENSE_PUBLISH_SIG), "g_planned_dense_scratch_owners[device_id].store(n_owners,",
+                    "g_planned_dense_scratch_n_ubatch[device_id][0].store(",
+                    "g_planned_mmq_src1_scratch_bytes[device_id].store(")
+            and ordered(body(t, CONTEXT_PLAN_SIG),
+                        "plan.f16_n_ubatch = unified_cache_get_planned_dense_scratch_n_ubatch(device_id, true);",
+                        "g_planned_dense_scratch_owners[device_id].load(std::memory_order_acquire) > 1"))
+
+
+def claim_the_publish_holds_an_announced_drafts_set(sycl: str) -> bool:
+    """llama.cpp-5ozz: the publish tail holds the announced draft's set beside the context's own part, before the
+    scheduler places the context's compute buffers."""
+    return ordered(body(norm(sycl), TXN_SIG), "ggml_sycl_planned_scratch_hold_refresh(*ctx);",
+                   "ggml_sycl::unified_cache_hold_announced_draft_scratch(ctx->device);")
+
+
+def claim_the_announced_set_is_one_figure(cache: str) -> bool:
+    """llama.cpp-8873: the hold's announced part and the figure a rung is told of the other models read the one figure
+    from the announcement's terms, so a rung asked for before the first publish is told of it too. Each reads it before
+    it takes the lock the figure is under. The byte figures are test-hold-ledger.cpp's."""
+    t = norm(cache)
+    read = "= planned_announced_draft_scratch(device_id);"
+    return (ordered(body(t, ANNOUNCED_HOLD_SIG), "const size_t bytes " + read, "lock(state.mutex);")
+            and ordered(body(t, HOLD_OF_OTHERS_SIG), "const size_t announced " + read,
+                        "lock(g_planned_load_terms.mutex);", "zone_saturating_add(announced,")
+            and t.count(read) == 2)
+
+
 def claim_runtime_txn_replans_the_published_models_own_plan(sycl: str) -> bool:
     """The transaction re-plans the published plan's model's own inputs for its own context, and nothing else in the
     backend re-plans. A successful re-plan logs the context's published n_ubatch, the model's planned n_ubatch and each
@@ -741,7 +779,14 @@ def claim_runtime_txn_replans_the_published_models_own_plan(sycl: str) -> bool:
                         "current_token.owner.generation, (unsigned) model_n_ubatch, (unsigned) "
                         "ggml_sycl::unified_cache_get_planned_dense_scratch_n_ubatch(ctx->device, false), (unsigned) "
                         "ggml_sycl::unified_cache_get_planned_dense_scratch_n_ubatch(ctx->device, true));")
-            and "unified_cache_set_planned_scratch_hold(device, prev_part, owner);" in guard
+            and "unified_cache_dense_scratch_runtime_fit(ctx->device, next_kv_info.n_ubatch, &needed, &zone_capacity, " \
+                "&largest_ub, current_token.owner)" in txn
+            and ordered(guard, "prev_part = ggml_sycl::unified_cache_get_planned_scratch_hold_part(device, owner);",
+                        "unified_cache_get_planned_scratch_hold_state(device, nullptr, &prev_owner);",
+                        "unified_cache_set_planned_scratch_hold(device, 0, owner);",
+                        "unified_cache_set_planned_scratch_hold(device, prev_part, owner);",
+                        "if (prev_owner != owner) { ggml_sycl::unified_cache_set_planned_scratch_hold(device, "
+                        "ggml_sycl::unified_cache_get_planned_scratch_hold_part(device, prev_owner), prev_owner); }")
             and "unified_cache_replan_planned_dense_scratch(" not in guard
             and "n_ubatch" not in guard and "plan_owner" not in guard
             and t.count("unified_cache_replan_planned_dense_scratch(") == 1)
@@ -1146,6 +1191,14 @@ def test_load_plan_is_keyed_by_the_open_load():
 
 def test_runtime_txn_replans_the_published_models_own_plan():
     assert claim_runtime_txn_replans_the_published_models_own_plan(SYCL)
+
+
+def test_a_context_draw_reads_the_owner_count_last():
+    assert claim_a_context_draw_reads_the_owner_count_last(CACHE)
+
+
+def test_the_publish_holds_an_announced_drafts_set():
+    assert claim_the_publish_holds_an_announced_drafts_set(SYCL)
 
 
 def test_decision_is_recorded():
@@ -1837,6 +1890,52 @@ def test_mutant_replan_line_printing_the_published_value_as_the_plan_fails():
         _once(SYCL, "(unsigned long long) current_token.owner.generation, (unsigned) model_n_ubatch,",
               "(unsigned long long) current_token.owner.generation, (unsigned) next_kv_info.n_ubatch,",
               within=TXN_SIG))
+
+
+def test_mutant_txn_fitting_another_owner_fails():
+    assert not claim_runtime_txn_replans_the_published_models_own_plan(
+        _once(SYCL, "&zone_capacity, &largest_ub, current_token.owner)",
+              "&zone_capacity, &largest_ub, ggml_sycl::lifecycle::SlotToken{})", within=TXN_SIG))
+
+
+def test_mutant_guard_not_giving_the_hold_back_to_its_owner_fails():
+    assert not claim_runtime_txn_replans_the_published_models_own_plan(
+        _once(SYCL, "if (prev_owner != owner) {", "if (false) {", within=GUARD_SIG))
+
+
+def test_mutant_guard_restoring_the_sum_as_its_own_part_fails():
+    assert not claim_runtime_txn_replans_the_published_models_own_plan(
+        _once(SYCL, "prev_part = ggml_sycl::unified_cache_get_planned_scratch_hold_part(device, owner);",
+              "prev_part = ggml_sycl::unified_cache_get_planned_scratch_hold(device);", within=GUARD_SIG))
+
+
+def test_mutant_publish_storing_the_owner_count_after_a_figure_fails():
+    store = "g_planned_dense_scratch_owners[device_id].store(n_owners, std::memory_order_release);"
+    last = "g_planned_dense_scratch_invalid[device_id][1].store(!f16_valid, std::memory_order_release);"
+    moved = _once(_once(CACHE, store, "", within=DENSE_PUBLISH_SIG), last, last + " " + store, within=DENSE_PUBLISH_SIG)
+    assert not claim_a_context_draw_reads_the_owner_count_last(moved)
+
+
+def test_the_announced_set_is_one_figure():
+    assert claim_the_announced_set_is_one_figure(CACHE)
+
+
+def test_mutant_a_rung_not_told_of_the_announced_draft_fails():
+    assert not claim_the_announced_set_is_one_figure(
+        _once(CACHE, "const size_t announced = planned_announced_draft_scratch(device_id);",
+              "const size_t announced = 0;", within=HOLD_OF_OTHERS_SIG))
+
+
+def test_mutant_reading_the_announced_set_under_its_lock_fails():
+    read = "const size_t announced = planned_announced_draft_scratch(device_id);"
+    lock = "std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);"
+    assert not claim_the_announced_set_is_one_figure(
+        _once(_once(CACHE, read, "", within=HOLD_OF_OTHERS_SIG), lock, lock + " " + read, within=HOLD_OF_OTHERS_SIG))
+
+
+def test_mutant_publish_without_the_announced_hold_fails():
+    assert not claim_the_publish_holds_an_announced_drafts_set(
+        _once(SYCL, "ggml_sycl::unified_cache_hold_announced_draft_scratch(ctx->device);", "", within=TXN_SIG))
 
 
 def test_mutant_guard_re_planning_an_earlier_n_ubatch_fails():

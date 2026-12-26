@@ -105,26 +105,32 @@ and the target verifies it by rejection sampling.
 #### Candidate tree (`--spec-draft-tree`)
 
 The selector scores several candidates at each drafted position, so the target can check more than one of them in
-a pass. With `--spec-draft-tree N` the draft is a tree of the `N` most probable nodes instead of one chain (`0`, the
-default, keeps chains). A node's probability is the product along its path of the softmax of the selector scores
-divided by `--spec-draft-tree-temp` (default 2.0, above 0). This temperature scales the drafter's scores only, it is
-not the temperature of the request.
+a pass. With `--spec-draft-tree N` the draft is a tree of the most probable nodes instead of one chain (`0`, the
+default, keeps chains), of `N` nodes when one or two slots generate. A node's probability is the product along its
+path of the softmax of the selector scores divided by `--spec-draft-tree-temp` (default 2.0, above 0). This
+temperature scales the drafter's scores only, it is not the temperature of the request.
 
 ```bash
 llama-server -m target.gguf -md DFlash2.gguf \
     --spec-type draft-dflash2 --spec-draft-n-max 7 --spec-draft-tree 15 -fa on --jinja
 ```
 
-The target decodes the last token and the nodes in one pass of `N + 1` rows, then follows the tree with the sampler
+The target decodes the last token and the nodes in one pass, then follows the tree with the sampler
 of the request: each pick that matches a child goes on to it, and the first one that does not is the last token of
 the round. Grammar, penalties and random state advance once for each returned token, so the output is what the
 target alone would produce, greedy or sampled. The drafter is given the accepted path only. `--spec-draft-n-max`
 still sets the size of the drafter's block, and with it the depth of the tree. `--spec-draft-p-min` and
 `--spec-draft-n-min` do not apply to a tree.
 
-A new row count can make a backend compile new kernels, so the pass keeps `N + 1` rows. Near the end of the context
-it takes only the nodes there are cells for, and near the end of `-n` the tree is shallower. When the KV cache has
-no room for a batch with trees, the trees of that round are dropped before anything else is tried.
+The slots that generate in a round share `2 * (N + 1)` rows of its pass: with `K` of them, each gets a tree of
+`min(N, max(1, 2 * (N + 1) / K - 1))` nodes (integer division). With `N` = 15 that is 15 nodes for one or two slots,
+9 for three, 7 for four and 3 for eight. A slot that generates counts also when it drafts a chain or nothing. Idle
+slots, slots that read their prompt, and TTS and realtime slots do not count.
+
+A new row count can make a backend compile new kernels, so the size of a tree changes with that number of slots and
+otherwise only near a limit: near the end of the context it takes only the nodes there are cells for, and near the end
+of `-n` the tree is shallower. When the KV cache has no room for a batch with trees, the trees of that round are
+dropped before anything else is tried.
 
 A slot drafts a chain in place of a tree, and logs the reason once, in these cases:
 
@@ -134,9 +140,11 @@ A slot drafts a chain in place of a tree, and logs the reason once, in these cas
 - the target context undoes tokens by replaying a checkpoint
 - probabilistic draft sampling, synthetic acceptance, or a backend sampler (`--backend-sampling`) on the slot
 - the batch holds other requests and the KV cache is not unified (`-kvu`)
-- the rows of all trees of the round, `N + 1` for each, do not fit in one micro-batch (`-ub`)
-- those rows, with a chain of the longest draft for every other running slot, do not fit in one batch (`-b`), or, with
-  `ngram-copy` in `--spec-type`, in one micro-batch (`-ub`)
+- the rows of the trees of the round, one more than its nodes for each, do not fit in one micro-batch (`-ub`)
+- those rows, with a chain of the longest draft for every other generating slot, do not fit in one batch (`-b`), or,
+  with `ngram-copy` in `--spec-type`, in one micro-batch (`-ub`). With more than one type in `--spec-type`, a slot with
+  a tree counts with its longest chain if that has more rows. Without `ngram-copy`, a tree with no more rows than the
+  chain of its slot is not refused for this
 
 A round drafted by another type in `--spec-type`, such as `ngram-copy`, is a chain. The rank log and
 `--spec-draft-dump` describe chains and leave tree rounds out. In the timings of a response, `draft_n` counts the

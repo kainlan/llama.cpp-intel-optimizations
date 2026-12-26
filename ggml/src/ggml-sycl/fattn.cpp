@@ -2857,7 +2857,11 @@ bool ggml_sycl_flash_attn_ext_supported(const ggml_tensor * dst) {
 
     // Upstream's ggml_flash_attn_ext_rows puts a K/V row list in src[5]. ggml_sycl_fattn_rows() runs such an op, and
     // make_plan() is the one answer for both: the executor aborts on an op it declines. Where the K/V may sit is a
-    // placement question, asked by supports_op.
+    // placement question, asked by supports_op. The kernel takes a few query rows, not a prompt's, and the scheduler
+    // would run a declined op on the CPU. resolve_fused_ops() (src/llama-context.cpp) asks at both sizes and reads a
+    // decline as a capability gap: where the device runs plain flash attention it switches fused_kv_rows off and
+    // attends over the whole unified cache with its mask. k-pool models (Qwen4) keep their lists, and so does a context
+    // whose attention layers all have K/V in host memory.
     if (dst->src[5] != nullptr) {
         return ggml_sycl::qsa_rows::make_plan(dst).accepted;
     }

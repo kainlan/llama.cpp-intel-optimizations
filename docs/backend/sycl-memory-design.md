@@ -463,7 +463,9 @@ All of it goes with the announcement, so the draft's own load reads only its own
 - ONEDNN holds the larger of the two whole pairs and the larger Graph floor (`zone_onednn_plan_keep`).
 - A context claims, draws and holds its own model's plan (`unified_cache_get_planned_context_dense_scratch`), and none
   of it can spill. The zone holds every model's plan once for each context of that model ("Every context of every
-  model", below).
+  model", below). The announced draft counts as a model with one context, and its set is held while the target opens. A
+  DFlash draft without its own head or embeddings reads the target's, which its plan does not count: the graph entry
+  then asks for more than the plan, and RUNTIME serves it or the graph is refused by name.
 - Of the draft's load, RUNTIME is told the dense scratch alone. The draft's MoE, state and non-FA scratch terms (the
   last in SCRATCH) are not announced, so a draft that needs more of one than the target does meets zones sized
   without it.
@@ -3633,7 +3635,8 @@ model with one context (llama.cpp-5ozz). An MTP head in the target's own file is
 
 - *The contexts of a model* are what its load counted (`planned_load_term::DENSE_SCRATCH_CONTEXTS`, from
   `src/llama-load-measure.h`): 2 with an MTP head, else 1. A load that has not said counts as 1. Two models with one
-  context each hold one set each, never two of the larger.
+  context each hold one set each, never two of the larger. A target loaded beside an announced draft counts as 1 even
+  with a head of its own: the speculative code opens its context on the draft model, so the head's never opens.
 - *The plan of a context* is its own model's Q8_1 `src1` buffer, two f16 dequant buffers, host scatter scratch and
   Qwen4 recurrent-layer scratch (`unified_cache_get_planned_model_scratch`). The last two are terms of the model whose
   load placed them (`HOST_SCATTER_BYTES`, `QWEN4_GDN_BYTES`), and leave with it.
@@ -3653,6 +3656,11 @@ model with one context (llama.cpp-5ozz). An MTP head in the target's own file is
   to the second part: its load's zones are still being made. While a runtime-context transaction places its pools, its
   own context's part and what its own model has still to open are not held
   (`unified_cache_pause_planned_unopened_hold`). Every other model's stay held, the unopened contexts included.
+- *An announced draft* has no context and no load yet, so it is a third part of the hold
+  (`unified_cache_hold_announced_draft_scratch`), read from the terms its announcement stored. No transaction leaves it
+  out, a rung's fit is told of it before the first publish as after
+  (`unified_cache_get_planned_scratch_hold_of_others`), and it goes when the announcement is withdrawn, after the
+  target's first context.
 - *What is drawn* is counted against the context's own model only (`ggml_sycl_scratch_drawn_by_others`). A context of
   another model with larger buffers is no share of this one's.
 

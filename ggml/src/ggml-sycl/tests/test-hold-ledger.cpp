@@ -226,14 +226,17 @@ int main() {
         const model_plan glimmer = { 22464, 265814016, 39936, 0, 0, 22464 * 512 + 256 + 265814016 + 39936 * 512 };
         const lifecycle::SlotToken a{ 1, 1 };
         const lifecycle::SlotToken b{ 2, 1 };
-        const auto                 load = [&](lifecycle::SlotToken owner, const model_plan & m, uint32_t contexts) {
+        const auto                 plan_dense = [&](lifecycle::SlotToken owner, const model_plan & m) {
             zone_dequant_f16_inputs f16;
             f16.weight_bytes         = m.f16_weight;
             f16.src1_bytes_per_token = m.f16_row;
-            check(unified_cache_set_planned_compute_term(dev, owner, 0, contexts), "the load counts its contexts");
             check(unified_cache_set_planned_mmq_src1_scratch(dev, owner, m.q8_row, 512) &&
                       unified_cache_set_planned_dequant_f16_scratch(dev, owner, f16, 512),
                   "the load plans its dense scratch");
+        };
+        const auto load = [&](lifecycle::SlotToken owner, const model_plan & m, uint32_t contexts) {
+            check(unified_cache_set_planned_compute_term(dev, owner, 0, contexts), "the load counts its contexts");
+            plan_dense(owner, m);
             unified_cache_set_planned_moe_host_scatter_scratch_bytes(dev, m.scatter, owner);
             unified_cache_set_planned_qwen4_gdn_scratch_bytes(dev, m.gdn, owner);
         };
@@ -354,6 +357,79 @@ int main() {
         }
         check(unified_cache_drop_planned_load_terms(b) && zone() == 2 * one, "one model unloads, the other's stay");
         check(unified_cache_drop_planned_load_terms(a) && zone() == 0, "and nothing is left behind");
+
+        // A draft announced before its target loads is held once, from the terms its announcement stored, until it is
+        // withdrawn; the draft's own load and context then hold the same set.
+        const lifecycle::SlotToken target{ 3, 1 };
+        const lifecycle::SlotToken draft{ 4, 1 };
+        const uint64_t             target_context = unified_cache_mint_planned_scratch_owner();
+        const uint64_t             draft_context  = unified_cache_mint_planned_scratch_owner();
+        const uint64_t             a_context      = unified_cache_mint_planned_scratch_owner();
+        const auto                 held_back      = [&]() {
+            return unified_cache_note_runtime_request(dev, MiB, false);
+        };
+        const auto beside = [&](lifecycle::SlotToken model) {
+            return unified_cache_get_planned_scratch_hold_of_others(dev, model);
+        };
+        plan_dense(unified_cache_draft_terms_owner(), glimmer);
+        check(zone() == glimmer.dense, "an announced draft alone: its one set is in the zone");
+        check(held_back() == 0 && beside(target) == glimmer.dense,
+              "a rung is told of it before a publish has set the part of the hold");
+        unified_cache_hold_announced_draft_scratch(dev);
+        check(held_back() == glimmer.dense && beside(target) == glimmer.dense, "and of the same figure after");
+
+        // Its target has an MTP head of its own, whose context the announced draft takes the place of.
+        load(target, qwen4, 2);
+        check(zone() == one + glimmer.dense, "a target loaded beside it: one set of each");
+        check(unified_cache_replan_planned_dense_scratch(dev, target, target_context, 512, nullptr),
+              "the target's context opens");
+        unified_cache_set_planned_scratch_hold(dev, 7 * MiB, target_context);
+        unified_cache_hold_announced_draft_scratch(dev);
+        check(unified_cache_get_planned_unopened_held_bytes(dev) == 0 && held_back() == 7 * MiB + glimmer.dense &&
+                  beside(target) == glimmer.dense,
+              "the draft's set is held once and the head's not at all");
+        // As ggml_sycl_dense_scratch_txn_guard does it: the context's own part goes with the pause.
+        unified_cache_set_planned_scratch_hold(dev, 0, target_context);
+        check(pause(target, true) == glimmer.dense, "the target's transaction leaves the announced draft its room");
+        check(unified_cache_replan_planned_dense_scratch(dev, target, target_context, 512, nullptr) &&
+                  held_back() == glimmer.dense,
+              "through its own re-plan");
+        unified_cache_set_planned_scratch_hold(dev, 7 * MiB, target_context);
+        check(pause(target, false) == 7 * MiB + glimmer.dense, "and after it");
+
+        const size_t with_draft = zone();
+        unified_cache_clear_draft_announcement();
+        check(zone() == one && held_back() == 7 * MiB && beside(target) == 0,
+              "withdrawn: the draft's set is nowhere, and the target's head has not come back");
+        load(draft, glimmer, 1);
+        check(zone() == with_draft, "the loaded draft asks for the zone the announced one was sized for");
+        check(held_back() == 7 * MiB && beside(target) == 0, "nothing is held for it until its context opens");
+        check(unified_cache_replan_planned_dense_scratch(dev, draft, draft_context, 512, nullptr),
+              "the draft's context opens");
+        unified_cache_set_planned_scratch_hold(dev, 5 * MiB, draft_context);
+        check(held_back() == 12 * MiB && beside(target) == 5 * MiB && beside(draft) == 7 * MiB,
+              "from then on each model is told of the other's part");
+
+        // A model that was live before an announcement keeps the context its own head has still to open.
+        load(a, qwen4, 2);
+        check(unified_cache_replan_planned_dense_scratch(dev, a, a_context, 512, nullptr) &&
+                  unified_cache_get_planned_unopened_held_bytes(dev) == one,
+              "with no draft announced a head's context is counted, and held once its target's is open");
+        plan_dense(unified_cache_draft_terms_owner(), glimmer);
+        unified_cache_hold_announced_draft_scratch(dev);
+        check(held_back() == 12 * MiB + one + glimmer.dense && beside(target) == 5 * MiB + one + glimmer.dense,
+              "a draft announced later is held beside that context, not in its place");
+        unified_cache_clear_draft_announcement();
+        check(held_back() == 12 * MiB + one, "which stays when the announcement goes");
+
+        for (const uint64_t context : { target_context, draft_context, a_context }) {
+            (void) unified_cache_release_planned_scratch_hold(dev, context);
+            check(unified_cache_release_planned_dense_scratch_context(dev, context), "the context goes");
+        }
+        for (const lifecycle::SlotToken owner : { target, draft, a }) {
+            check(unified_cache_drop_planned_load_terms(owner), "the model unloads");
+        }
+        check(zone() == 0 && held_back() == 0, "and nothing is left behind");
     }
 
     printf("PASS: hold ledger\n");
