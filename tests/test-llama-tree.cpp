@@ -1183,7 +1183,10 @@ static void test_sampled_tree(llama_model * model, bool fa, int32_t k) {
             }
 
             for (int32_t i = 0; i < t.n(); ++i) {
-                CHECK(llama_get_logits_ith(ctx.get(), i) == nullptr, "round %d: entry %d copied its logits", round, i);
+                // the accessor gives what the sampler kept: nothing after greedy, and no row of logits
+                const float * kept_logits = llama_get_sampled_logits_ith(ctx.get(), i);
+                CHECK(llama_get_logits_ith(ctx.get(), i) == kept_logits && (kept_logits != nullptr) == (k > 1),
+                        "round %d: entry %d copied its logits", round, i);
 
                 std::vector<llama_token> tokens = prefix;
                 for (int32_t j : t.path(i)) {

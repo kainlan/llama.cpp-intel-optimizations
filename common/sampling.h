@@ -100,11 +100,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 //   k  the graph takes top_k(k) and the CPU chain runs on those k
 // The cases are test_card_choice() in tests/test-sampling.cpp. An exact tie of two logits may then go to the other
 // token, since the CPU chain breaks it by its own candidate order. 0 also for a stage that the function does not name
-int32_t common_sampler_get_card_candidates(
-        const common_params_sampling & params,
-        bool has_grammar,
-        bool has_reasoning_budget,
-        bool has_logit_bias);
+int32_t common_sampler_get_card_candidates(const common_params_sampling & params,
+                                           bool                           has_grammar,
+                                           bool                           has_reasoning_budget,
+                                           bool                           has_logit_bias);
 
 // the same for a built sampler, which knows its grammar, its reasoning budget and the model's suppressed tokens
 int32_t common_sampler_get_card_candidates(const struct common_sampler * gsmpl);
