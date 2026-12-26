@@ -324,8 +324,9 @@ def fallback_arm_reads_violations(source: str) -> list[str]:
             ("const bool whole_weight = ggml_nrows(src0) == src0->ne[1] && "
              "!(src0->buffer && ggml_backend_buffer_is_sycl_split(src0->buffer));",
              "the flat converters take a whole 2-D weight"),
-            ("case GGML_TYPE_Q8_0: return layout == GGML_LAYOUT_SOA || !f16_arm || "
-             "ggml_sycl_q8_0_onednn_coalesced_enabled();", "Q8_0 coalesced needs its converter enabled in the f16 arm"),
+            ("case GGML_TYPE_Q8_0: return layout == GGML_LAYOUT_SOA || "
+             "(whole_weight && (!f16_arm || ggml_sycl_q8_0_onednn_coalesced_enabled()));",
+             "Q8_0 coalesced needs a whole weight, and its converter enabled in the f16 arm"),
             ("case GGML_TYPE_Q4_0: return !f16_arm && whole_weight;", "only the f32 arm reads reordered Q4_0"),
             ("case GGML_TYPE_Q4_K: case GGML_TYPE_Q6_K: return layout == GGML_LAYOUT_SOA && whole_weight;",
              "no arm reads coalesced Q4_K or Q6_K"),
@@ -380,6 +381,7 @@ def test_generic_blas_fallback_asks_only_for_orders_its_arm_reads() -> None:
     for old, new in (
         ("default:\n            return false;", "default:\n            return true;"),
         ("return !f16_arm && whole_weight;", "return whole_weight;"),
+        ("(whole_weight && (", "(true && ("),
     ):
         assert body.count(old) == 1, f"mutation target not unique: {old!r}"
         mutated = source.replace(body, body.replace(old, new, 1), 1)

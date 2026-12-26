@@ -86583,12 +86583,14 @@ static bool ggml_sycl_fallback_arm_reads(const ggml_tensor * src0, const ggml_te
 #else
     const bool f16_arm = false;
 #endif
-    // The flat converters take a whole 2-D weight, and a row-split weight reaches the arm a slice at a time.
+    // The flat and coalesced converters take a whole 2-D weight; a row-split weight reaches the arm in slices.
     const bool whole_weight =
         ggml_nrows(src0) == src0->ne[1] && !(src0->buffer && ggml_backend_buffer_is_sycl_split(src0->buffer));
     switch (src0->type) {
         case GGML_TYPE_Q8_0:
-            return layout == GGML_LAYOUT_SOA || !f16_arm || ggml_sycl_q8_0_onednn_coalesced_enabled();
+            // The coalesced kernels start at row 0 (llama.cpp-zq23); the SOA ones take the row slice.
+            return layout == GGML_LAYOUT_SOA ||
+                   (whole_weight && (!f16_arm || ggml_sycl_q8_0_onednn_coalesced_enabled()));
         case GGML_TYPE_Q4_0:
             return !f16_arm && whole_weight;
         case GGML_TYPE_Q4_K:
