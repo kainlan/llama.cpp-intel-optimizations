@@ -145,6 +145,7 @@
 #include "ggml-sycl/moe-pp-q8-dot.hpp"
 #include "ggml-sycl/moe-resolved-batch.hpp"
 #include "ggml-sycl/moe-ring-consumer.hpp"
+#include "ggml-sycl/moe-rows-decode.hpp"
 #include "ggml-sycl/mul-mat-bf16.hpp"
 #include "ggml-sycl/nonfa-stage.hpp"
 #include "ggml-sycl/norm.hpp"
@@ -96517,6 +96518,760 @@ static sycl::event ggml_sycl_moe_direct_host_scatter(sycl::queue &              
     return last;
 }
 
+// GGML_SYCL_MOE_DECODE_ROWS: the most rows a pass may have and still take the decode route (moe-rows-decode.hpp).
+static int ggml_sycl_moe_decode_rows_max() {
+    static const int rows_max = [] {
+        const char * env    = std::getenv("GGML_SYCL_MOE_DECODE_ROWS");
+        const auto   parsed = ggml_sycl::moe_decode_rows_parse(env);
+        if (parsed.invalid) {
+            GGML_LOG_WARN("[MOE-ROUTE] GGML_SYCL_MOE_DECODE_ROWS=%s is not a row count (0..%d): using %d\n", env,
+                          ggml_sycl::MOE_DECODE_ROWS_MAX_LIMIT, parsed.rows_max);
+        }
+        return parsed.rows_max;
+    }();
+    return rows_max;
+}
+
+// The decode expert dispatch of one MoE layer (llama.cpp-haqk / llama.cpp-unpj RESTORE-T1): the gate node's gate, up
+// and GLU as one launch on the expert layouts as stored, then the down projection from the GLU's Q8 artifact, with the
+// device pointer tables built on a miss. `ne12` is the phase row count, so every phase test here reads 1: the one-row
+// decode passes its row count, and so does a pass of a few rows on the decode route (llama.cpp-g7v8,
+// moe-rows-decode.hpp). Returns true when the gate node is done.
+static bool ggml_sycl_moe_decode_pair_dispatch(ggml_backend_sycl_context &             ctx,
+                                               const ggml_tensor *                     dst,
+                                               const ggml_tensor *                     src0,
+                                               const ggml_tensor *                     src1,
+                                               const ggml_tensor *                     ids,
+                                               const int64_t                           ne12,
+                                               const int                               blk_layer_id,
+                                               const std::vector<int32_t> &            ids_host,
+                                               const bool                              has_override,
+                                               const layout_mode                       override_layout,
+                                               const bool                              rows_route,
+                                               const bool                              b3_segment_timing_enabled,
+                                               std::chrono::steady_clock::time_point & t_s3_end_for_s4) {
+    bool decode_pair_glu_dispatched = false;
+    // llama.cpp-1tjn (B3 rework census, temporary): outer RESTORE-T1 gate true.
+    g_moe_decode_route_census.pair_glu_block_entered.fetch_add(1, std::memory_order_relaxed);
+    // llama.cpp-1tjn (B3 rework census v3, temporary): S2 start -- RESTORE-T1
+    // admission work (pointer-table build/query for gate/up/down) up to
+    // just before the fused GLU dispatch call.
+    const auto t_s2_block_entry =
+        b3_segment_timing_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    auto decode_pair_it = g_moe_gate_up_pairs.find(blk_layer_id);
+    if (decode_pair_it != g_moe_gate_up_pairs.end()) {
+        const moe_gate_up_pair & pair = decode_pair_it->second;
+        // The fused pair has no scale epilogue (ggml_sycl_mul_mat_scale_epilogue).
+        const bool               decode_pair_topology_ok =
+            !moe_gate_up_pair_has_scale(pair) && src0 == pair.gate_weight && dst == pair.gate_dst && pair.up_weight &&
+            pair.up_dst && pair.glu_dst && pair.down_dst && pair.down_weight && pair.src1 == src1 && pair.ids == ids &&
+            pair.gate_index >= 0 && pair.up_index > pair.gate_index && pair.glu_index > pair.up_index &&
+            pair.down_index > pair.glu_index && pair.up_weight->type == GGML_TYPE_MXFP4 &&
+            pair.up_weight->ne[0] == pair.gate_weight->ne[0] && pair.up_weight->ne[1] == pair.gate_weight->ne[1] &&
+            pair.up_weight->ne[2] == pair.gate_weight->ne[2] && pair.glu_dst->ne[2] == src1->ne[2] &&
+            (pair.glu_op == GGML_GLU_OP_SWIGLU || pair.glu_op == GGML_GLU_OP_SWIGLU_OAI) &&
+            !ggml_sycl_moe_precomputed_skip_contains(g_moe_precomputed_mmid_skip, pair.up_dst, ctx.device) &&
+            !ggml_sycl_moe_precomputed_skip_contains(g_moe_precomputed_node_skip, pair.glu_dst, ctx.device);
+        if (decode_pair_topology_ok) {
+            // llama.cpp-1tjn (B3 rework census, temporary).
+            g_moe_decode_route_census.pair_glu_topology_ok.fetch_add(1, std::memory_order_relaxed);
+            // A rows pass keeps the route it has today when any expert of the layer is on the host.
+            if (rows_route && (ggml_sycl_is_host_resident_weight(pair.gate_weight, ctx.stream()) ||
+                               ggml_sycl_is_host_resident_weight(pair.up_weight, ctx.stream()) ||
+                               ggml_sycl_is_host_resident_weight(pair.down_weight, ctx.stream()))) {
+                return false;
+            }
+            ggml_sycl_ensure_weight_on_device(pair.up_weight, ctx.device);
+            auto decode_pair_role_layout = [&](const ggml_tensor * weight) -> layout_mode {
+                const bool  host_resident = ggml_sycl_is_host_resident_weight(weight, ctx.stream());
+                layout_mode layout =
+                    has_override ? override_layout :
+                                   ggml_sycl_select_moe_planned_graph_layout(weight, ctx.device, host_resident, ne12);
+                return ggml_sycl_adjust_layout_for_tensor(weight, layout, ctx.device);
+            };
+            const layout_mode pair_layout = decode_pair_role_layout(pair.gate_weight);
+            const bool        pair_layout_ok =
+                pair_layout == decode_pair_role_layout(pair.up_weight) &&
+                (pair_layout == GGML_LAYOUT_SOA || pair_layout == GGML_LAYOUT_MXFP4_I8 ||
+                 pair_layout == GGML_LAYOUT_XMX_TILED || pair_layout == GGML_LAYOUT_XMX_TILED_BUNDLE4);
+            // The BUNDLE4 gate/up kernel takes one row only.
+            if (rows_route && (!pair_layout_ok || pair_layout == GGML_LAYOUT_XMX_TILED_BUNDLE4)) {
+                return false;
+            }
+
+            const void * const * gate_full_table =
+                pair_layout_ok ? moe_fusion_full_local_ptr_table(pair.gate_weight, ctx.device, pair_layout) : nullptr;
+            const void * const * up_full_table =
+                pair_layout_ok ? moe_fusion_full_local_ptr_table(pair.up_weight, ctx.device, pair_layout) : nullptr;
+
+            // llama.cpp-3hs5: moe_fusion_full_local_ptr_table() above is a pure
+            // QUERY -- it returns non-null only if the per-device pointer table was
+            // ALREADY built (extra->weight().moe_device_table_valid[device] set, every stored
+            // handle resolving at pair_layout). The only production builder,
+            // ggml_sycl_update_moe_ptr_table(), was previously reachable solely from
+            // graph_preload_moe_experts() on the SYCL command-graph path, so on a
+            // default (non-graph) run the table is silently never built and every
+            // fused decode dispatch below falls through. Attempt the build here,
+            // in-line, when the query misses -- env-gated, default ON as of
+            // llama.cpp-3hs5 (verified on B50+B70 hardware: correct output, no
+            // per-token rebuild, tg128 +84% B50 / B70 tg128 crash eliminated).
+            // GGML_SYCL_MOE_PTR_TABLE_DECODE=0 opts back out to the query-only
+            // form above, for bisection.
+            // Mirrors the ONLY production call site (graph_preload_moe_experts(),
+            // ~line 54764): FULL_TABLE coverage (every expert, not a selected-ids
+            // view), exact_layout_required=false (matches every production caller --
+            // the re-query above still enforces an EXACT pair_layout match), and
+            // force_cache_aos/skip_cpu_routed_experts derived from per-weight host
+            // residency, same as that call site's host_weights. Lease retention for
+            // the handles backing the returned pointer table is NOT reimplemented
+            // here: ggml_sycl_update_moe_ptr_table() -> ggml_sycl_set_moe_ptr_table_leases()
+            // already stores them durably in extra->weight().moe_expert_ptrs_leases[device]
+            // (retained-until-event on replacement, since g_ggml_sycl_graph_recording
+            // is false on this path -- see the RESTORE-T1 comment's decode_pair_glu_dispatched
+            // guard above), which is the same mechanism graph_preload_moe_experts()
+            // additionally copies into ctx.graph_moe_expert_leases for graph-replay
+            // lifetime; direct dispatch here submits synchronously within this call
+            // and does not need that second copy. table_event above is chained into
+            // the GLU dispatch's `deps` argument below so kernel submission depends on
+            // the H2D pointer-table copy completing, per the event/ordering contract.
+            static const bool decode_ptr_table_build_enabled = [] {
+                const char * env = std::getenv("GGML_SYCL_MOE_PTR_TABLE_DECODE");
+                return env == nullptr || std::atoi(env) != 0;
+            }();
+            bool                     table_built_gate   = false;
+            bool                     table_built_up     = false;
+            bool                     gate_build_skipped = false;
+            bool                     up_build_skipped   = false;
+            std::vector<sycl::event> ptr_table_build_events;
+            if (pair_layout_ok && decode_ptr_table_build_enabled) {
+                // Build once, not once per token: a SUCCESSFUL build below is picked
+                // up by moe_fusion_full_local_ptr_table()'s own success memoization
+                // (extra->weight().moe_full_local_probe_{generation,layout,ok}[device]), so the
+                // gate_full_table/up_full_table query above this block already returns
+                // non-null on every later call and this if-block is skipped entirely --
+                // no per-token rebuild. What that probe does NOT cover is a PERMANENT
+                // failure, so g_moe_decode_ptr_table_build_failed_generation (keyed on
+                // layer/device/role, valued by moe_expert_storage_generation) guards
+                // against retrying a build that keeps failing every dispatch. A
+                // generation mismatch against a stale failure entry means the weight
+                // was re-materialized since, so the attempt re-arms.
+                auto weight_storage_generation = [](const ggml_tensor * weight) -> uint64_t {
+                    auto * w_extra = weight ? static_cast<ggml_tensor_extra_gpu *>(weight->extra) : nullptr;
+                    return w_extra ? w_extra->weight().moe_expert_storage_generation : 0;
+                };
+                const int64_t gate_fail_key = ggml_sycl::moe_ptr_table_fail_key(
+                    blk_layer_id, ctx.device, ggml_sycl::MOE_PTR_TABLE_GATE, rows_route);
+                const int64_t up_fail_key = ggml_sycl::moe_ptr_table_fail_key(blk_layer_id, ctx.device,
+                                                                              ggml_sycl::MOE_PTR_TABLE_UP, rows_route);
+
+                if (!gate_full_table) {
+                    const uint64_t gate_generation = weight_storage_generation(pair.gate_weight);
+                    const auto     gate_fail_it    = g_moe_decode_ptr_table_build_failed_generation.find(gate_fail_key);
+                    if (gate_fail_it != g_moe_decode_ptr_table_build_failed_generation.end() &&
+                        gate_fail_it->second == gate_generation) {
+                        gate_build_skipped = true;
+                    } else {
+                        const bool host_resident_gate =
+                            ggml_sycl_is_host_resident_weight(pair.gate_weight, ctx.stream());
+                        sycl::event gate_table_event;
+                        // llama.cpp-1tjn (B3 rework census v2, temporary).
+                        g_moe_decode_route_census.pair_glu_ptr_table_rebuild_attempts.fetch_add(
+                            1, std::memory_order_relaxed);
+                        ggml_sycl_note_moe_table_reach("update:ggml_sycl_mul_mat_id/pair_gate", pair.gate_weight,
+                                                       ctx.device);
+                        if (ggml_sycl_update_moe_ptr_table(ctx, pair.gate_weight, ids, pair_layout, &gate_table_event,
+                                                           moe_ptr_table_coverage::FULL_TABLE,
+                                                           /*ids_host_override=*/nullptr,
+                                                           /*skip_device_copy=*/false,
+                                                           /*force_cache_aos=*/host_resident_gate,
+                                                           /*skip_cpu_routed_experts=*/host_resident_gate,
+                                                           /*exact_layout_required=*/false)) {
+                            gate_full_table =
+                                moe_fusion_full_local_ptr_table(pair.gate_weight, ctx.device, pair_layout);
+                        }
+                        table_built_gate = gate_full_table != nullptr;
+                        if (table_built_gate) {
+                            ptr_table_build_events.push_back(gate_table_event);
+                            g_moe_decode_ptr_table_build_failed_generation.erase(gate_fail_key);
+                        } else {
+                            g_moe_decode_ptr_table_build_failed_generation[gate_fail_key] = gate_generation;
+                        }
+                    }
+                }
+                if (!up_full_table) {
+                    const uint64_t up_generation = weight_storage_generation(pair.up_weight);
+                    const auto     up_fail_it    = g_moe_decode_ptr_table_build_failed_generation.find(up_fail_key);
+                    if (up_fail_it != g_moe_decode_ptr_table_build_failed_generation.end() &&
+                        up_fail_it->second == up_generation) {
+                        up_build_skipped = true;
+                    } else {
+                        const bool  host_resident_up = ggml_sycl_is_host_resident_weight(pair.up_weight, ctx.stream());
+                        sycl::event up_table_event;
+                        // llama.cpp-1tjn (B3 rework census v2, temporary).
+                        g_moe_decode_route_census.pair_glu_ptr_table_rebuild_attempts.fetch_add(
+                            1, std::memory_order_relaxed);
+                        ggml_sycl_note_moe_table_reach("update:ggml_sycl_mul_mat_id/pair_up", pair.up_weight,
+                                                       ctx.device);
+                        if (ggml_sycl_update_moe_ptr_table(ctx, pair.up_weight, ids, pair_layout, &up_table_event,
+                                                           moe_ptr_table_coverage::FULL_TABLE,
+                                                           /*ids_host_override=*/nullptr,
+                                                           /*skip_device_copy=*/false,
+                                                           /*force_cache_aos=*/host_resident_up,
+                                                           /*skip_cpu_routed_experts=*/host_resident_up,
+                                                           /*exact_layout_required=*/false)) {
+                            up_full_table = moe_fusion_full_local_ptr_table(pair.up_weight, ctx.device, pair_layout);
+                        }
+                        table_built_up = up_full_table != nullptr;
+                        if (table_built_up) {
+                            ptr_table_build_events.push_back(up_table_event);
+                            g_moe_decode_ptr_table_build_failed_generation.erase(up_fail_key);
+                        } else {
+                            g_moe_decode_ptr_table_build_failed_generation[up_fail_key] = up_generation;
+                        }
+                    }
+                }
+            }
+            const std::vector<sycl::event> * ptr_table_build_deps =
+                ptr_table_build_events.empty() ? nullptr : &ptr_table_build_events;
+
+            const bool full_gpu_cover = gate_full_table != nullptr && up_full_table != nullptr;
+            if (full_gpu_cover) {
+                // llama.cpp-1tjn (B3 rework census, temporary).
+                g_moe_decode_route_census.pair_glu_full_gpu_cover.fetch_add(1, std::memory_order_relaxed);
+            }
+
+            // Per-layer eligible/ineligible split, UNCAPPED (unlike the
+            // budget-limited [MOE-ROW-AGG]/[MOE-XMX-PP-POLICY]-style logs
+            // elsewhere in this file) so a GPU run can distinguish "wiring
+            // never reaches an eligible layer" from "wiring is broken on
+            // layers that ARE eligible" -- llama.cpp-haqk c-request from the
+            // lead. Every gate-node call through this block hits exactly one
+            // fprintf here, once per layer per token.
+            if (ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
+                fprintf(stderr,
+                        "[MOE-DECODE-PAIR-ELIGIBILITY] tensor=%s layer=%d device=%d layout=%s "
+                        "pair_layout_ok=%d full_gpu_cover=%d table_built_gate=%d table_built_up=%d "
+                        "gate_build_skip=%d up_build_skip=%d rows=%lld\n",
+                        pair.gate_weight->name ? pair.gate_weight->name : "?", blk_layer_id, ctx.device,
+                        ggml_sycl_layout_mode_name(pair_layout), pair_layout_ok ? 1 : 0, full_gpu_cover ? 1 : 0,
+                        table_built_gate ? 1 : 0, table_built_up ? 1 : 0, gate_build_skipped ? 1 : 0,
+                        up_build_skipped ? 1 : 0, (long long) ids->ne[1]);
+            }
+
+            // The down table, from the cache or built on a miss. The one-row decode asks after its gate/up launch; a
+            // rows pass asks before it, so that it launches nothing unless all three tables are there.
+            const layout_mode down_layout                = decode_pair_role_layout(pair.down_weight);
+            // llama.cpp-sk67: XMX_TILED admitted -- without this, decode_pair_role_layout()
+            // could select XMX_TILED for down (via ggml_sycl_moe_down_xmx_tiled_enabled(),
+            // default ON as of sk67) while this query stayed gated to SOA/MXFP4_I8, so
+            // down_full_table would stay permanently null and the cached-Q8 dispatch below
+            // would never even be attempted for down -- unlike gate/up's pair_layout_ok
+            // check a few lines above, which already accepts XMX_TILED unconditionally.
+            const bool        down_layout_table_eligible = down_layout == GGML_LAYOUT_SOA ||
+                                                    down_layout == GGML_LAYOUT_MXFP4_I8 ||
+                                                    down_layout == GGML_LAYOUT_XMX_TILED;
+            // llama.cpp-ihqu (c-bnfm): 0d302e41b added an in-line
+            // build-on-miss fallback for gate/up (block above,
+            // ~:65813-65893) but never ported it to down, so
+            // moe_fusion_full_local_ptr_table() -- a pure query --
+            // misses on every non-graph decode call and down fusion
+            // never engages ([MOE-DOWN-CACHED-REJECT] reason=no-down-
+            // full-table, 408/408). Mirror the gate/up block exactly:
+            // attempt ggml_sycl_update_moe_ptr_table() once, re-query
+            // on success, and memoize a permanent failure so a
+            // rebuild isn't retried every token. down_fail_key lives
+            // in a disjoint high bit range from the gate (role bit 0)
+            // / up (role bit 1) keys in
+            // g_moe_decode_ptr_table_build_failed_generation so a
+            // down failure can never alias, or be aliased by, a
+            // gate/up entry for the same layer/device. Fail-open: on
+            // build failure or a re-query miss, down_full_table stays
+            // null and the existing reject/unfused path below runs
+            // exactly as before this change.
+            std::vector<sycl::event> down_ptr_table_build_events;
+            auto                     decode_pair_down_table = [&]() -> const void * const * {
+                const void * const * down_full_table =
+                    down_layout_table_eligible ?
+                                            moe_fusion_full_local_ptr_table(pair.down_weight, ctx.device, down_layout) :
+                                            nullptr;
+                if (!down_full_table && down_layout_table_eligible && pair_layout_ok &&
+                    decode_ptr_table_build_enabled) {
+                    const int64_t down_fail_key = ggml_sycl::moe_ptr_table_fail_key(
+                        blk_layer_id, ctx.device, ggml_sycl::MOE_PTR_TABLE_DOWN, rows_route);
+                    auto * down_w_extra =
+                        pair.down_weight ? static_cast<ggml_tensor_extra_gpu *>(pair.down_weight->extra) : nullptr;
+                    const uint64_t down_generation =
+                        down_w_extra ? down_w_extra->weight().moe_expert_storage_generation : 0;
+                    const auto down_fail_it = g_moe_decode_ptr_table_build_failed_generation.find(down_fail_key);
+                    const bool down_build_skipped =
+                        down_fail_it != g_moe_decode_ptr_table_build_failed_generation.end() &&
+                        down_fail_it->second == down_generation;
+                    if (!down_build_skipped) {
+                        const bool host_resident_down =
+                            ggml_sycl_is_host_resident_weight(pair.down_weight, ctx.stream());
+                        sycl::event down_table_event;
+                        // llama.cpp-1tjn (B3 rework census v2, temporary).
+                        g_moe_decode_route_census.pair_glu_ptr_table_rebuild_attempts.fetch_add(
+                            1, std::memory_order_relaxed);
+                        ggml_sycl_note_moe_table_reach("update:ggml_sycl_mul_mat_id/pair_down", pair.down_weight,
+                                                                           ctx.device);
+                        if (ggml_sycl_update_moe_ptr_table(ctx, pair.down_weight, ids, down_layout, &down_table_event,
+                                                                               moe_ptr_table_coverage::FULL_TABLE,
+                                                                               /*ids_host_override=*/nullptr,
+                                                                               /*skip_device_copy=*/false,
+                                                                               /*force_cache_aos=*/host_resident_down,
+                                                                               /*skip_cpu_routed_experts=*/host_resident_down,
+                                                                               /*exact_layout_required=*/false)) {
+                            down_full_table =
+                                moe_fusion_full_local_ptr_table(pair.down_weight, ctx.device, down_layout);
+                        }
+                        if (down_full_table) {
+                            down_ptr_table_build_events.push_back(down_table_event);
+                            g_moe_decode_ptr_table_build_failed_generation.erase(down_fail_key);
+                        } else {
+                            g_moe_decode_ptr_table_build_failed_generation[down_fail_key] = down_generation;
+                        }
+                    }
+                }
+                return down_full_table;
+            };
+            // A rows pass launches only with the whole layer on the card, and reads its ids here (the one-row
+            // caller has read them).
+            if (rows_route && (!full_gpu_cover || !decode_pair_down_table())) {
+                return false;
+            }
+            std::vector<int32_t> rows_ids_host;
+            if (rows_route && !ggml_sycl_copy_ids_to_host(ctx, ids, rows_ids_host)) {
+                GGML_LOG_ERROR("[MoE] Failed to copy ids to host for %s\n", src0->name ? src0->name : "?");
+                throw ggml_sycl_fallback_error("MUL_MAT_ID expert ID admission failed");
+            }
+
+            const int64_t   n_ids_pair = ids->ne[0];
+            const size_t    ids_n_elem = static_cast<size_t>(n_ids_pair) * static_cast<size_t>(ids->ne[1]);
+            const int32_t * ids_data = rows_route ? rows_ids_host.data() : ids_host.empty() ? nullptr : ids_host.data();
+            const int64_t   gate_up_dispatch_entries = full_gpu_cover ? static_cast<int64_t>(ids_n_elem) : 0;
+
+            sycl::event     ids_copy_event;
+            int64_t         ids_device_nb0 = ids->nb[0];
+            int64_t         ids_device_nb1 = ids->nb[1];
+            const int32_t * ids_device =
+                full_gpu_cover ?
+                    ggml_sycl_get_moe_ids_device_ptr(ctx, ids, &ids_copy_event, &ids_device_nb0, &ids_device_nb1) :
+                    nullptr;
+
+            // XMX_TILED grouped-down eligibility -- restored from the deleted
+            // xmx_tiled_grouped_pp_reason helper (abecb785d^), scoped to decode
+            // here. The env name and gate order are the executable spec pinned
+            // in test-sycl-moe-sequence-graphlet-policy.cpp's grouped-decode
+            // contract.
+            static const int xmx_grouped_pp_enabled = [] {
+                const char * env = std::getenv("GGML_SYCL_MOE_XMX_GROUPED_PP");
+                return env ? std::atoi(env) : 1;
+            }();
+            const bool aggressive_partial_tg_xmx_candidate =
+                !rows_route &&
+                ggml_sycl_moe_aggressive_partial_tg_xmx_supported(pair.gate_weight, ctx.device, ids_n_elem, ne12) &&
+                ggml_sycl_moe_aggressive_partial_tg_xmx_supported(pair.up_weight, ctx.device, ids_n_elem, ne12);
+            const bool aggressive_partial_tg_xmx_route =
+                aggressive_partial_tg_xmx_candidate && pair_layout == GGML_LAYOUT_XMX_TILED;
+            // Selected-expert materialization into the (otherwise-unread, once
+            // gate/up/GLU are all skip-marked below) gate_dst/up_dst buffers is
+            // reserved to the aggressive route, matching the deleted
+            // gate_split_tmp/up_split_tmp gating.
+            const bool allow_gate_up_materialize =
+                pair_layout == GGML_LAYOUT_XMX_TILED && aggressive_partial_tg_xmx_route;
+            ggml_tensor * gate_materialize_tmp = allow_gate_up_materialize ? pair.gate_dst : nullptr;
+            ggml_tensor * up_materialize_tmp   = allow_gate_up_materialize ? pair.up_dst : nullptr;
+
+            // Not for a rows pass (llama.cpp-g7v8): it keeps the kernels of the one-row decode, and its (row, expert)
+            // batches reach the count the grouped kernel needs where one row's do not.
+            const bool grouped_decode_candidate =
+                !rows_route && (moe_grouped_decode_candidate_env_enabled() || aggressive_partial_tg_xmx_route) &&
+                full_gpu_cover && ids_device != nullptr && ids_device_nb0 > 0 && ids_device_nb1 > 0 &&
+                pair.glu_dst->ne[2] <= 1;
+            auto xmx_tiled_grouped_pp_reason_fn = [&]() -> const char * {
+                if (pair_layout != GGML_LAYOUT_XMX_TILED) {
+                    return "not-xmx-tiled";
+                }
+                if (gate_up_dispatch_entries != static_cast<int64_t>(ids_n_elem) || ids_n_elem == 0) {
+                    return "selected-grid";
+                }
+                if (ne12 <= 1 && !grouped_decode_candidate) {
+                    return "not-pp";
+                }
+                if (xmx_grouped_pp_enabled == 0 && !grouped_decode_candidate) {
+                    return "env-disabled";
+                }
+                if (!ids_data) {
+                    return "down-host-ids";
+                }
+                return "eligible";
+            };
+            const char * xmx_tiled_grouped_pp_reason = xmx_tiled_grouped_pp_reason_fn();
+            const bool   xmx_tiled_grouped_eligible  = strcmp(xmx_tiled_grouped_pp_reason, "eligible") == 0;
+
+            // Measured 2026-08-21: enabling this path is a ~2x decode regression
+            // (25.8 vs 12.26 ms/token gate/up) -- kept as parity documentation, not
+            // a speedup; see docs/backend/sycl-env-vars.md and llama.cpp-d0bp c-kobw.
+            // llama.cpp-1tjn (B3 real fix, team-lead diagnosis 2026-08-21):
+            // baseline (79ae63559) computed a real direct_xmx_eligible at
+            // this call site via moe_layer_direct_xmx_check_role() -- see
+            // its ggml-sycl.cpp:60841-60862/61318-61321. The abecb785d
+            // deletion of try_gpu_moe_pair (and this RESTORE-T1 block's
+            // later restoration of the caller-side wiring) replaced that
+            // real computation with a hardcoded false, orphaning the
+            // check (still compiled at moe_layer_direct_xmx_check_role
+            // above; zero call sites existed before this one). The
+            // MXFP4 MoE layout chokepoint (ggml_sycl_select_mxfp4_moe_
+            // layout, common.hpp) is a single per-weight, planning-time
+            // decision shared by PP and decode ("one layout per weight");
+            // under GGML_SYCL_MOE_PP_ONEDNN_F16_BATCHED it holds gate/up
+            // on GGML_LAYOUT_SOA instead of promoting to XMX_TILED, which
+            // makes decode's XMX_TILED-only kernel (used_xmx_tiled_dpas,
+            // mmvq.cpp) structurally unreachable. used_direct_xmx
+            // (mmvq.cpp, gated on weight_layout==GGML_LAYOUT_SOA) is the
+            // one DPAS-class kernel that does NOT require a tiled
+            // materialization -- it is admissible for a SOA-stored
+            // weight. Restored EXACTLY as baseline gated it (same opt-in
+            // envs, no new policy-on special case): this does not change
+            // behavior when GGML_SYCL_DIRECT_XMX_MOE_PROBE and
+            // GGML_SYCL_MOE_DIRECT_XMX_GLU/aggressive-partial-tg are all
+            // unset, matching baseline's own default-env behavior.
+            static const int direct_xmx_probe_enabled = [] {
+                const char * env = std::getenv("GGML_SYCL_DIRECT_XMX_MOE_PROBE");
+                return env ? std::atoi(env) : 0;
+            }();
+            static const int direct_xmx_glu_env_enabled = [] {
+                const char * env = std::getenv("GGML_SYCL_MOE_DIRECT_XMX_GLU");
+                if (env) {
+                    return std::atoi(env);
+                }
+                return moe_aggressive_partial_tg_env_enabled() ? 1 : 0;
+            }();
+            const bool direct_xmx_probe    = direct_xmx_probe_enabled != 0 || direct_xmx_glu_env_enabled != 0;
+            bool       direct_xmx_eligible = false;
+            if (direct_xmx_probe && full_gpu_cover && pair_layout == GGML_LAYOUT_SOA) {
+                moe_layer_decode_role_plan gate_role{};
+                gate_role.weight                    = pair.gate_weight;
+                gate_role.full_table_static_handles = true;
+                moe_layer_decode_role_plan up_role{};
+                up_role.weight                    = pair.up_weight;
+                up_role.full_table_static_handles = true;
+                const auto gate_decision          = moe_layer_direct_xmx_check_role(
+                    gate_role, ctx.device, static_cast<size_t>(gate_up_dispatch_entries), pair_layout);
+                const auto up_decision = moe_layer_direct_xmx_check_role(
+                    up_role, ctx.device, static_cast<size_t>(gate_up_dispatch_entries), pair_layout);
+                direct_xmx_eligible = gate_decision.eligible && up_decision.eligible;
+                if (ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
+                    fprintf(stderr,
+                            "[MOE-DIRECT-XMX-DECODE] tensor=%s layer=%d device=%d layout=%s gate_reason=%s "
+                            "up_reason=%s eligible=%d\n",
+                            pair.gate_weight->name ? pair.gate_weight->name : "?", blk_layer_id, ctx.device,
+                            ggml_sycl_layout_mode_name(pair_layout), gate_decision.reason, up_decision.reason,
+                            direct_xmx_eligible ? 1 : 0);
+                }
+            }
+
+            const bool use_device_grouped_moe_decode =
+                (moe_grouped_decode_candidate_env_enabled() || aggressive_partial_tg_xmx_route) &&
+                xmx_tiled_grouped_eligible && full_gpu_cover && ids_device != nullptr && ids_device_nb0 > 0 &&
+                ids_device_nb1 > 0 && pair_layout == GGML_LAYOUT_XMX_TILED && pair.glu_dst->ne[2] <= 1;
+            const bool use_device_ids_for_pair_glu =
+                use_device_grouped_moe_decode ||
+                (full_gpu_cover && ids_device != nullptr && ids_device_nb0 > 0 && ids_device_nb1 > 0 &&
+                 pair_layout == GGML_LAYOUT_XMX_TILED_BUNDLE4 && pair.glu_dst->ne[2] <= 1);
+            const int32_t * pair_ids_host_arg     = use_device_ids_for_pair_glu ? nullptr : ids_data;
+            const int64_t pair_ids_host_count_arg = use_device_ids_for_pair_glu ? 0 : static_cast<int64_t>(ids_n_elem);
+
+            static const int decode_pair_path_trace_enabled = [] {
+                const char * env = std::getenv("GGML_SYCL_MOE_PATH_TRACE");
+                return env ? std::atoi(env) : 0;
+            }();
+            if (decode_pair_path_trace_enabled != 0 && use_device_ids_for_pair_glu) {
+                // Positive device-id activation diagnostic. use_device_ids_for_pair_glu
+                // is true here via one of two disjuncts; the primary one is:
+                //   xmx_tiled_grouped_eligible && full_gpu_cover && ids_device != nullptr && ids_device_nb0 > 0 && ids_device_nb1 > 0 && pair_layout == GGML_LAYOUT_XMX_TILED && pair.glu_dst->ne[2] <= 1
+                fprintf(stderr, "[MOE-PAIR] cur=%s reason=pair-glu-device-ids layout=%s entries=%lld\n",
+                        src0->name ? src0->name : "?", ggml_sycl_layout_mode_name(pair_layout),
+                        (long long) gate_up_dispatch_entries);
+            }
+
+            if (full_gpu_cover && ids_device != nullptr) {
+                // llama.cpp-2gag: use the SLOW path directly, bypassing
+                // ggml_sycl_resolve_tensor_ptr's tensor->extra->data_handle
+                // fast path. That fast path trusts a DIRECT-kind mem_handle
+                // forever once populated (DIRECT bypasses the generation
+                // check by design), but gate_bias/up_bias's underlying
+                // storage here is a host-staged copy from a TRANSIENT
+                // per-graph/per-token staging pool -- once that pool
+                // reuses the address for a different tenant, the cached
+                // DIRECT handle silently dangles and every later resolve
+                // via the fast path returns foreign data. Proven on
+                // hardware (llama.cpp-2gag): gate_bias_absmean read correct
+                // on the first dispatch then wrong from the second dispatch
+                // onward, with the stale address landing exactly adjacent
+                // to an unrelated staging allocation's TLSF region.
+                // ggml_sycl_get_data_ptr_slow re-derives the pointer fresh
+                // every call (its own memo, g_data_ptr_cache, IS correctly
+                // cleared every graph -- llama.cpp-bgf1). It does NOT
+                // refresh extra->data_handle for non-view tensors
+                // (rev-2gag M2 corrected an overclaim here) -- other
+                // readers are instead protected by the DIRECT-trust gate
+                // in ggml_sycl_resolve_tensor_ptr/ggml_sycl_resolve
+                // (common.hpp, rev-2gag M3), which stops the fast path
+                // from serving a stale DIRECT handle for this tensor
+                // class in the first place.
+                const float * gate_bias_ptr =
+                    pair.gate_bias ?
+                        static_cast<const float *>(ggml_sycl_get_data_ptr_slow(pair.gate_bias, ctx.device)) :
+                        nullptr;
+                const float * up_bias_ptr =
+                    pair.up_bias ? static_cast<const float *>(ggml_sycl_get_data_ptr_slow(pair.up_bias, ctx.device)) :
+                                   nullptr;
+
+                // Q8 artifact wiring (llama.cpp-ihqu): mint stable storage handles for the
+                // GLU intermediate and down destination so the gate/up dispatch can write
+                // its Q8 artifact and the cached-Q8 down consumer can reuse it. Lookup
+                // failure is non-fatal: null overrides fall back to the pre-existing
+                // unfused down path below, exactly as before this change.
+                ggml_sycl_tensor_storage_handle decode_glu_storage{};
+                ggml_sycl_tensor_storage_handle decode_down_storage{};
+                const bool                      decode_q8_handles_ok =
+                    ggml_sycl_find_tensor_storage_handle(pair.glu_dst, ctx.device, &decode_glu_storage) &&
+                    decode_glu_storage.handle.has_stable_owner_identity() &&
+                    ggml_sycl_find_tensor_storage_handle(pair.down_dst, ctx.device, &decode_down_storage) &&
+                    decode_down_storage.handle.has_stable_owner_identity();
+
+                // llama.cpp-2gag (lead-directed): dump the fused GLU dispatch's
+                // actual runtime inputs immediately before the GEMM launch --
+                // settles whether ids_device (the DEVICE-side copy the kernel
+                // reads, separate from the already-verified HOST ids) carries
+                // the same expert selection, and whether the bias/storage-handle
+                // inputs match, instead of more blind code reading.
+                // GGML_SYCL_MOE_GLU_DISPATCH_TRACE=1 traces every layer;
+                // any other non-empty value is a substring filter on the
+                // gate weight's name (e.g. "blk.23.") -- same treatment as
+                // GGML_SYCL_NODE_CHECKSUM_DETAIL (rev-2gag S7; the original
+                // hardcoded "23." also matched blk.123.*).
+                static const char * moe_glu_dispatch_trace_filter = []() -> const char * {
+                    const char * env = std::getenv("GGML_SYCL_MOE_GLU_DISPATCH_TRACE");
+                    if (!env || !env[0] || std::strcmp(env, "0") == 0) {
+                        return nullptr;                            // disabled
+                    }
+                    return std::strcmp(env, "1") == 0 ? "" : env;  // "" = trace every layer
+                }();
+                if (moe_glu_dispatch_trace_filter && pair.gate_weight && pair.gate_weight->name &&
+                    (moe_glu_dispatch_trace_filter[0] == '\0' ||
+                     std::strstr(pair.gate_weight->name, moe_glu_dispatch_trace_filter))) {
+                    static std::atomic<uint64_t> glu_dispatch_launch_seq{ 0 };
+                    const uint64_t       launch_id = glu_dispatch_launch_seq.fetch_add(1, std::memory_order_relaxed);
+                    sycl::queue &        trace_q   = *ctx.stream();
+                    std::vector<int32_t> ids_dump(ids_n_elem);
+                    bool                 ids_read_ok = false;
+                    try {
+                        if (!ids_dump.empty()) {
+                            ggml_sycl::mem_copy_ptr_async(ids_dump.data(), ids_device,
+                                                          ids_dump.size() * sizeof(int32_t), trace_q)
+                                .wait();
+                        }
+                        ids_read_ok = true;
+                    } catch (...) {
+                        ids_read_ok = false;
+                    }
+                    double gate_bias_mean = 0.0, up_bias_mean = 0.0;
+                    if (gate_bias_ptr) {
+                        const size_t       n = static_cast<size_t>(std::min<int64_t>(8, pair.gate_bias->ne[0]));
+                        std::vector<float> gb(n);
+                        try {
+                            ggml_sycl::mem_copy_ptr_async(gb.data(), gate_bias_ptr, n * sizeof(float), trace_q).wait();
+                            for (float v : gb) {
+                                gate_bias_mean += std::fabs(static_cast<double>(v));
+                            }
+                            gate_bias_mean /= std::max<size_t>(1, n);
+                        } catch (...) {
+                        }
+                    }
+                    if (up_bias_ptr) {
+                        const size_t       n = static_cast<size_t>(std::min<int64_t>(8, pair.up_bias->ne[0]));
+                        std::vector<float> ub(n);
+                        try {
+                            ggml_sycl::mem_copy_ptr_async(ub.data(), up_bias_ptr, n * sizeof(float), trace_q).wait();
+                            for (float v : ub) {
+                                up_bias_mean += std::fabs(static_cast<double>(v));
+                            }
+                            up_bias_mean /= std::max<size_t>(1, n);
+                        } catch (...) {
+                        }
+                    }
+                    fprintf(stderr,
+                            "[MOE-GLU-DISPATCH-TRACE] launch=%llu gate=%s ids_device=%p ids_n=%lld "
+                            "ids_read_ok=%d ids=[",
+                            (unsigned long long) launch_id, pair.gate_weight->name, (const void *) ids_device,
+                            (long long) ids_n_elem, (int) ids_read_ok);
+                    for (size_t i = 0; i < ids_dump.size() && i < 16; ++i) {
+                        fprintf(stderr, "%s%d", i ? "," : "", ids_dump[i]);
+                    }
+                    // llama.cpp-2gag: does the "stable storage handle" path
+                    // (glu_dst_handle_override, used when decode_q8_handles_ok)
+                    // resolve to the SAME address as the generic fallback resolve
+                    // the GEMM output write falls back to when it doesn't? If
+                    // these ever disagree, the storage-handle lookup itself is
+                    // the stale/wrong-address mechanism, not just a Q8-artifact
+                    // reuse question.
+                    void * glu_fallback_ptr = ggml_sycl_resolve_tensor_ptr(pair.glu_dst, ctx.device);
+                    fprintf(stderr,
+                            "] gate_bias_ptr=%p gate_bias_absmean=%.6g up_bias_ptr=%p up_bias_absmean=%.6g "
+                            "glu_storage_ptr=%p glu_fallback_ptr=%p ptr_match=%d down_storage_ptr=%p "
+                            "decode_q8_handles_ok=%d\n",
+                            (const void *) gate_bias_ptr, gate_bias_mean, (const void *) up_bias_ptr, up_bias_mean,
+                            decode_glu_storage.handle.resolve(ctx.device).ptr, glu_fallback_ptr,
+                            (int) (decode_glu_storage.handle.resolve(ctx.device).ptr == glu_fallback_ptr),
+                            decode_down_storage.handle.resolve(ctx.device).ptr, (int) decode_q8_handles_ok);
+                }
+
+                sycl::event                           glu_event;
+                bool                                  glu_event_set = false;
+                // llama.cpp-1tjn (B3 rework census v3, temporary): S2 end / S3 start.
+                std::chrono::steady_clock::time_point t_s2_end{};
+                if (b3_segment_timing_enabled) {
+                    t_s2_end = std::chrono::steady_clock::now();
+                    g_moe_decode_route_census.s2_admission_ns.fetch_add(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(t_s2_end - t_s2_block_entry).count(),
+                        std::memory_order_relaxed);
+                    g_moe_decode_route_census.s2_admission_count.fetch_add(1, std::memory_order_relaxed);
+                }
+                // As on the decode direct route: the kernels hold the gate and up tables' cached dispatch
+                // bundles, taken here after both tables were rebuilt and before anything is queued, until they
+                // are done, whether the dispatch reports success, refuses, or throws after it queued work.
+                moe_ptr_table_bundle_hold gate_hold(pair.gate_weight, ctx.device, *ctx.stream());
+                moe_ptr_table_bundle_hold up_hold(pair.up_weight, ctx.device, *ctx.stream());
+                const bool                ok_glu = mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(
+                    ctx, pair.gate_weight, pair.up_weight, src1, pair.glu_dst, gate_full_table, up_full_table,
+                    ids_device, gate_bias_ptr, up_bias_ptr, pair.gate_bias ? pair.gate_bias->nb[1] : 0,
+                    pair.up_bias ? pair.up_bias->nb[1] : 0, static_cast<int>(gate_up_dispatch_entries), n_ids_pair,
+                    ids_device_nb0, ids_device_nb1, pair.glu_op, ggml_get_op_params_f32(pair.glu_dst, 2),
+                    ggml_get_op_params_f32(pair.glu_dst, 3), pair_layout,
+                    decode_q8_handles_ok ? &decode_glu_storage.handle : nullptr, direct_xmx_eligible,
+                    xmx_tiled_grouped_eligible, gate_materialize_tmp, up_materialize_tmp, pair_ids_host_arg,
+                    pair_ids_host_count_arg, &glu_event, &glu_event_set,
+                    /*write_recorder=*/nullptr, ptr_table_build_deps, /*prompt_q8_preflight=*/nullptr, rows_route);
+                // llama.cpp-1tjn (B3 rework census v3, temporary): S3 end / S4 start.
+                if (b3_segment_timing_enabled) {
+                    const auto t_s3_end = std::chrono::steady_clock::now();
+                    g_moe_decode_route_census.s3_dispatch_ns.fetch_add(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(t_s3_end - t_s2_end).count(),
+                        std::memory_order_relaxed);
+                    g_moe_decode_route_census.s3_dispatch_count.fetch_add(1, std::memory_order_relaxed);
+                    t_s3_end_for_s4 = t_s3_end;
+                }
+                {
+                    const sycl::event table_done =
+                        glu_event_set ? glu_event : ctx.stream()->ext_oneapi_submit_barrier();
+                    gate_hold.hold_until(table_done);
+                    up_hold.hold_until(table_done);
+                }
+                if (ok_glu) {
+                    ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_mmid_skip, pair.up_dst, ctx.device);
+                    if (pair.gate_biased) {
+                        ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_node_skip, pair.gate_biased,
+                                                              ctx.device);
+                        ggml_sycl_moe_residual_add_id_skip_insert(pair.gate_biased, ctx.device);
+                    }
+                    if (pair.up_biased) {
+                        ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_node_skip, pair.up_biased, ctx.device);
+                        ggml_sycl_moe_residual_add_id_skip_insert(pair.up_biased, ctx.device);
+                    }
+                    ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_node_skip, pair.glu_dst, ctx.device);
+                    if (glu_event_set) {
+                        // Every completion event of the pair GLU dispatch is submitted on ctx.stream().
+                        ggml_sycl_set_tensor_ready_event(pair.glu_dst, ctx.device, glu_event, ctx.stream());
+                    }
+
+                    // Down: attempt the cached-Q8 consumer that pairs with the GLU
+                    // dispatch's optional Q8 artifact write. When decode_q8_handles_ok,
+                    // glu_dst_handle_override above is the minted handle for pair.glu_dst,
+                    // so fused_glu_q8_candidate inside the GLU call can fire and produce
+                    // the artifact this call reuses via "reuse-q8". When the handle lookup
+                    // failed (decode_q8_handles_ok false), the overrides stay null and this
+                    // call fails closed to "reuse-q8" exactly as before, so pair.down_dst
+                    // proceeds through the existing, unmodified decode path below.
+                    const void * const *             down_full_table = decode_pair_down_table();
+                    const std::vector<sycl::event> * down_ptr_table_build_deps =
+                        down_ptr_table_build_events.empty() ? nullptr : &down_ptr_table_build_events;
+
+                    const bool cached_q8_needs_host_grouping = down_layout == GGML_LAYOUT_XMX_TILED &&
+                                                               !g_ggml_sycl_graph_recording &&
+                                                               !use_device_ids_for_pair_glu;
+                    const int32_t * down_ids_host_for_cached_q8 = cached_q8_needs_host_grouping ? ids_data : nullptr;
+                    const int64_t   down_ids_host_count_for_cached_q8 =
+                        cached_q8_needs_host_grouping ? static_cast<int64_t>(ids_n_elem) : 0;
+                    // llama.cpp-y0it: decode_pair_glu_dispatched used to be set
+                    // (and this call return, below) UNCONDITIONALLY once this
+                    // whole ok_glu block was reached, regardless of whether down
+                    // was actually computed -- a refused down dispatch (missing
+                    // full_table, or the dispatcher itself rejecting for shape/
+                    // caps/alloc reasons) still marked this call "handled" and
+                    // returned, leaving pair.down_dst's output silently
+                    // uncomputed. ok_down is hoisted out of the `if
+                    // (down_full_table)` scope below so both rejection routes
+                    // (no table at all, or a rejected dispatch attempt) leave it
+                    // false. gate/up/glu are unaffected either way: their
+                    // skip-marks above already fired unconditionally on ok_glu,
+                    // so this flag change never causes them to be redispatched
+                    // -- it only decides whether THIS call's own return (which
+                    // would otherwise skip this node's normal fallback
+                    // computation) is safe to take.
+                    bool ok_down = false;
+                    if (down_full_table) {
+                        sycl::event down_event;
+                        bool        down_event_set = false;
+
+                        // As for the gate and up tables above, taken after the down table's rebuild.
+                        moe_ptr_table_bundle_hold down_hold(pair.down_weight, ctx.device, *ctx.stream());
+                        ok_down = mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4(
+                            ctx, pair.down_weight, pair.glu_dst, pair.down_dst, down_full_table, ids_device,
+                            static_cast<int>(gate_up_dispatch_entries), n_ids_pair, ids_device_nb0, ids_device_nb1,
+                            down_layout, decode_q8_handles_ok ? &decode_glu_storage.handle : nullptr,
+                            decode_q8_handles_ok ? &decode_down_storage.handle : nullptr, down_ids_host_for_cached_q8,
+                            down_ids_host_count_for_cached_q8, down_ptr_table_build_deps, &down_event, &down_event_set,
+                            rows_route);
+                        {
+                            const sycl::event table_done =
+                                down_event_set ? down_event : ctx.stream()->ext_oneapi_submit_barrier();
+                            down_hold.hold_until(table_done);
+                        }
+                        if (ok_down) {
+                            ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_mmid_skip, pair.down_dst,
+                                                                  ctx.device);
+                            if (down_event_set) {
+                                // The cached-Q8 down dispatch submits on ctx.stream().
+                                ggml_sycl_set_tensor_ready_event(pair.down_dst, ctx.device, down_event, ctx.stream());
+                            }
+                        }
+                    } else if (decode_pair_path_trace_enabled != 0) {
+                        fprintf(stderr,
+                                "[MOE-DOWN-CACHED-REJECT] reason=no-down-full-table layer-tensor=%s layout=%s\n",
+                                pair.down_weight->name ? pair.down_weight->name : "?",
+                                ggml_sycl_layout_mode_name(down_layout));
+                    }
+                    // A rows pass has done the gate node once its GLU is launched: a down that was refused is the down
+                    // node's own work, which is not skip-marked, so it computes it from pair.glu_dst.
+                    decode_pair_glu_dispatched = rows_route || ok_down;
+                    if (rows_route && ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
+                        static std::atomic<int> rows_log{ 0 };
+                        if (rows_log.fetch_add(1, std::memory_order_relaxed) < 256) {
+                            GGML_LOG_INFO("[MOE-ROUTE] decode rows tensor=%s device=%d layout=%s rows=%lld down=%d\n",
+                                          src0->name, ctx.device, ggml_sycl_layout_mode_name(pair_layout),
+                                          (long long) ids->ne[1], ok_down ? 1 : 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return decode_pair_glu_dispatched;
+}
+
 static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst) try {
     ggml_sycl_test_inject_device_lost("mmid");
     // A node's second pass on the direct MMID route (ggml_sycl_mul_mat_id_with_direct_reentry) is the node its first
@@ -96916,6 +97671,46 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
 
     layout_mode override_layout    = GGML_LAYOUT_AOS;
     const bool  has_override       = ggml_sycl_layout_override_active(override_layout);
+
+    // A pass of a few rows (llama.cpp-g7v8, moe-rows-decode.hpp) runs the one-row decode's expert kernels on the
+    // layouts as stored, ahead of the prompt admission below. The gate node starts it and computes up, GLU and down with
+    // it. A declined pass takes the routes below unchanged.
+    {
+        const int                          rows_layer = parse_layer_id_from_name(src0->name ? src0->name : "");
+        const auto                         rows_pair  = g_moe_gate_up_pairs.find(rows_layer);
+        ggml_sycl::moe_rows_decode_request rows_request;
+        rows_request.rows     = ne12;
+        rows_request.rows_max = ggml_sycl_moe_decode_rows_max();
+        if (rows_pair != g_moe_gate_up_pairs.end()) {
+            rows_request.model_kind = ggml_sycl::moe_rows_model_kind_of(
+                src0->type, rows_pair->second.glu_op, rows_pair->second.gate_bias && rows_pair->second.up_bias);
+        }
+        rows_request.gate_node         = src0->name && strstr(src0->name, "ffn_gate");
+        rows_request.graph_recording   = g_ggml_sycl_graph_recording;
+        rows_request.layout_override   = has_override;
+        rows_request.xmx_forced        = ggml_sycl_xmx_moe_forced();
+        rows_request.multi_device      = g_moe_multi_gpu_active.load(std::memory_order_acquire);
+        rows_request.activation_packed = src1->type == GGML_TYPE_F32 && ne11 == 1 && src1->nb[0] == sizeof(float) &&
+                                         src1->nb[1] == static_cast<size_t>(ne10) * sizeof(float) &&
+                                         src1->nb[2] == src1->nb[1];
+        // A pass of several rows counts as a prompt for the placement's layout switch, so under it the experts are in the
+        // prompt layout here, and building the decode tables would convert them. That answer costs a cache lookup and
+        // two environment reads: it is asked only for a pass that would take the route without it.
+        if (ggml_sycl::moe_rows_decode_admissible(rows_request)) {
+            rows_request.phase_layouts = ggml_sycl_moe_runtime_phase_materialization_enabled(ctx.device);
+        }
+        if (rows_layer >= 0 && ggml_sycl::moe_rows_decode_admissible(rows_request)) {
+            std::chrono::steady_clock::time_point unused_t_s3_end{};
+            const std::vector<int32_t>            no_ids_host;
+            if (ggml_sycl_moe_decode_pair_dispatch(ctx, dst, src0, src1, ids,
+                                                   ggml_sycl::moe_rows_decode_phase_rows(ne12, true), rows_layer,
+                                                   no_ids_host, has_override, override_layout, /*rows_route=*/true,
+                                                   /*b3_segment_timing_enabled=*/false, unused_t_s3_end)) {
+                ctx.moe_graphs_disabled_once = true;
+                return;
+            }
+        }
+    }
 
     // plan Task 10 (llama.cpp-3460): true when the batched executor takes this prompt op's layer with its host experts
     // read from the stream ring (moe_stream_phase::executor_claims): the ring's index build recorded the staged claim
@@ -98991,700 +99786,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx, ggml_tensor * 
     auto t_s3_end_for_s4 = std::chrono::steady_clock::time_point{};
     if (ne12 == 1 && !g_ggml_sycl_graph_recording && !xmx_moe_forced && src0->type == GGML_TYPE_MXFP4 &&
         blk_layer_id >= 0 && is_gate_subop) {
-        // llama.cpp-1tjn (B3 rework census, temporary): outer RESTORE-T1 gate true.
-        g_moe_decode_route_census.pair_glu_block_entered.fetch_add(1, std::memory_order_relaxed);
-        // llama.cpp-1tjn (B3 rework census v3, temporary): S2 start -- RESTORE-T1
-        // admission work (pointer-table build/query for gate/up/down) up to
-        // just before the fused GLU dispatch call.
-        const auto t_s2_block_entry =
-            b3_segment_timing_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        auto decode_pair_it = g_moe_gate_up_pairs.find(blk_layer_id);
-        if (decode_pair_it != g_moe_gate_up_pairs.end()) {
-            const moe_gate_up_pair & pair = decode_pair_it->second;
-            // The fused pair has no scale epilogue (ggml_sycl_mul_mat_scale_epilogue).
-            const bool               decode_pair_topology_ok =
-                !moe_gate_up_pair_has_scale(pair) && src0 == pair.gate_weight && dst == pair.gate_dst &&
-                pair.up_weight && pair.up_dst && pair.glu_dst && pair.down_dst && pair.down_weight &&
-                pair.src1 == src1 && pair.ids == ids && pair.gate_index >= 0 && pair.up_index > pair.gate_index &&
-                pair.glu_index > pair.up_index && pair.down_index > pair.glu_index &&
-                pair.up_weight->type == GGML_TYPE_MXFP4 && pair.up_weight->ne[0] == pair.gate_weight->ne[0] &&
-                pair.up_weight->ne[1] == pair.gate_weight->ne[1] && pair.up_weight->ne[2] == pair.gate_weight->ne[2] &&
-                pair.glu_dst->ne[2] == src1->ne[2] &&
-                (pair.glu_op == GGML_GLU_OP_SWIGLU || pair.glu_op == GGML_GLU_OP_SWIGLU_OAI) &&
-                !ggml_sycl_moe_precomputed_skip_contains(g_moe_precomputed_mmid_skip, pair.up_dst, ctx.device) &&
-                !ggml_sycl_moe_precomputed_skip_contains(g_moe_precomputed_node_skip, pair.glu_dst, ctx.device);
-            if (decode_pair_topology_ok) {
-                // llama.cpp-1tjn (B3 rework census, temporary).
-                g_moe_decode_route_census.pair_glu_topology_ok.fetch_add(1, std::memory_order_relaxed);
-                ggml_sycl_ensure_weight_on_device(pair.up_weight, ctx.device);
-                auto decode_pair_role_layout = [&](const ggml_tensor * weight) -> layout_mode {
-                    const bool  host_resident = ggml_sycl_is_host_resident_weight(weight, ctx.stream());
-                    layout_mode layout        = has_override ? override_layout :
-                                                               ggml_sycl_select_moe_planned_graph_layout(weight, ctx.device,
-                                                                                                         host_resident, ne12);
-                    return ggml_sycl_adjust_layout_for_tensor(weight, layout, ctx.device);
-                };
-                const layout_mode pair_layout = decode_pair_role_layout(pair.gate_weight);
-                const bool        pair_layout_ok =
-                    pair_layout == decode_pair_role_layout(pair.up_weight) &&
-                    (pair_layout == GGML_LAYOUT_SOA || pair_layout == GGML_LAYOUT_MXFP4_I8 ||
-                     pair_layout == GGML_LAYOUT_XMX_TILED || pair_layout == GGML_LAYOUT_XMX_TILED_BUNDLE4);
-
-                const void * const * gate_full_table =
-                    pair_layout_ok ? moe_fusion_full_local_ptr_table(pair.gate_weight, ctx.device, pair_layout) :
-                                     nullptr;
-                const void * const * up_full_table =
-                    pair_layout_ok ? moe_fusion_full_local_ptr_table(pair.up_weight, ctx.device, pair_layout) : nullptr;
-
-                // llama.cpp-3hs5: moe_fusion_full_local_ptr_table() above is a pure
-                // QUERY -- it returns non-null only if the per-device pointer table was
-                // ALREADY built (extra->weight().moe_device_table_valid[device] set, every stored
-                // handle resolving at pair_layout). The only production builder,
-                // ggml_sycl_update_moe_ptr_table(), was previously reachable solely from
-                // graph_preload_moe_experts() on the SYCL command-graph path, so on a
-                // default (non-graph) run the table is silently never built and every
-                // fused decode dispatch below falls through. Attempt the build here,
-                // in-line, when the query misses -- env-gated, default ON as of
-                // llama.cpp-3hs5 (verified on B50+B70 hardware: correct output, no
-                // per-token rebuild, tg128 +84% B50 / B70 tg128 crash eliminated).
-                // GGML_SYCL_MOE_PTR_TABLE_DECODE=0 opts back out to the query-only
-                // form above, for bisection.
-                // Mirrors the ONLY production call site (graph_preload_moe_experts(),
-                // ~line 54764): FULL_TABLE coverage (every expert, not a selected-ids
-                // view), exact_layout_required=false (matches every production caller --
-                // the re-query above still enforces an EXACT pair_layout match), and
-                // force_cache_aos/skip_cpu_routed_experts derived from per-weight host
-                // residency, same as that call site's host_weights. Lease retention for
-                // the handles backing the returned pointer table is NOT reimplemented
-                // here: ggml_sycl_update_moe_ptr_table() -> ggml_sycl_set_moe_ptr_table_leases()
-                // already stores them durably in extra->weight().moe_expert_ptrs_leases[device]
-                // (retained-until-event on replacement, since g_ggml_sycl_graph_recording
-                // is false on this path -- see the RESTORE-T1 comment's decode_pair_glu_dispatched
-                // guard above), which is the same mechanism graph_preload_moe_experts()
-                // additionally copies into ctx.graph_moe_expert_leases for graph-replay
-                // lifetime; direct dispatch here submits synchronously within this call
-                // and does not need that second copy. table_event above is chained into
-                // the GLU dispatch's `deps` argument below so kernel submission depends on
-                // the H2D pointer-table copy completing, per the event/ordering contract.
-                static const bool decode_ptr_table_build_enabled = [] {
-                    const char * env = std::getenv("GGML_SYCL_MOE_PTR_TABLE_DECODE");
-                    return env == nullptr || std::atoi(env) != 0;
-                }();
-                bool                     table_built_gate   = false;
-                bool                     table_built_up     = false;
-                bool                     gate_build_skipped = false;
-                bool                     up_build_skipped   = false;
-                std::vector<sycl::event> ptr_table_build_events;
-                if (pair_layout_ok && decode_ptr_table_build_enabled) {
-                    // Build once, not once per token: a SUCCESSFUL build below is picked
-                    // up by moe_fusion_full_local_ptr_table()'s own success memoization
-                    // (extra->weight().moe_full_local_probe_{generation,layout,ok}[device]), so the
-                    // gate_full_table/up_full_table query above this block already returns
-                    // non-null on every later call and this if-block is skipped entirely --
-                    // no per-token rebuild. What that probe does NOT cover is a PERMANENT
-                    // failure, so g_moe_decode_ptr_table_build_failed_generation (keyed on
-                    // layer/device/role, valued by moe_expert_storage_generation) guards
-                    // against retrying a build that keeps failing every dispatch. A
-                    // generation mismatch against a stale failure entry means the weight
-                    // was re-materialized since, so the attempt re-arms.
-                    auto weight_storage_generation = [](const ggml_tensor * weight) -> uint64_t {
-                        auto * w_extra = weight ? static_cast<ggml_tensor_extra_gpu *>(weight->extra) : nullptr;
-                        return w_extra ? w_extra->weight().moe_expert_storage_generation : 0;
-                    };
-                    const int64_t gate_fail_key =
-                        (static_cast<int64_t>(blk_layer_id) << 8) | (static_cast<int64_t>(ctx.device) << 1) | 0;
-                    const int64_t up_fail_key =
-                        (static_cast<int64_t>(blk_layer_id) << 8) | (static_cast<int64_t>(ctx.device) << 1) | 1;
-
-                    if (!gate_full_table) {
-                        const uint64_t gate_generation = weight_storage_generation(pair.gate_weight);
-                        const auto gate_fail_it = g_moe_decode_ptr_table_build_failed_generation.find(gate_fail_key);
-                        if (gate_fail_it != g_moe_decode_ptr_table_build_failed_generation.end() &&
-                            gate_fail_it->second == gate_generation) {
-                            gate_build_skipped = true;
-                        } else {
-                            const bool host_resident_gate =
-                                ggml_sycl_is_host_resident_weight(pair.gate_weight, ctx.stream());
-                            sycl::event gate_table_event;
-                            // llama.cpp-1tjn (B3 rework census v2, temporary).
-                            g_moe_decode_route_census.pair_glu_ptr_table_rebuild_attempts.fetch_add(
-                                1, std::memory_order_relaxed);
-                            ggml_sycl_note_moe_table_reach("update:ggml_sycl_mul_mat_id/pair_gate", pair.gate_weight,
-                                                           ctx.device);
-                            if (ggml_sycl_update_moe_ptr_table(ctx, pair.gate_weight, ids, pair_layout,
-                                                               &gate_table_event, moe_ptr_table_coverage::FULL_TABLE,
-                                                               /*ids_host_override=*/nullptr,
-                                                               /*skip_device_copy=*/false,
-                                                               /*force_cache_aos=*/host_resident_gate,
-                                                               /*skip_cpu_routed_experts=*/host_resident_gate,
-                                                               /*exact_layout_required=*/false)) {
-                                gate_full_table =
-                                    moe_fusion_full_local_ptr_table(pair.gate_weight, ctx.device, pair_layout);
-                            }
-                            table_built_gate = gate_full_table != nullptr;
-                            if (table_built_gate) {
-                                ptr_table_build_events.push_back(gate_table_event);
-                                g_moe_decode_ptr_table_build_failed_generation.erase(gate_fail_key);
-                            } else {
-                                g_moe_decode_ptr_table_build_failed_generation[gate_fail_key] = gate_generation;
-                            }
-                        }
-                    }
-                    if (!up_full_table) {
-                        const uint64_t up_generation = weight_storage_generation(pair.up_weight);
-                        const auto     up_fail_it    = g_moe_decode_ptr_table_build_failed_generation.find(up_fail_key);
-                        if (up_fail_it != g_moe_decode_ptr_table_build_failed_generation.end() &&
-                            up_fail_it->second == up_generation) {
-                            up_build_skipped = true;
-                        } else {
-                            const bool host_resident_up =
-                                ggml_sycl_is_host_resident_weight(pair.up_weight, ctx.stream());
-                            sycl::event up_table_event;
-                            // llama.cpp-1tjn (B3 rework census v2, temporary).
-                            g_moe_decode_route_census.pair_glu_ptr_table_rebuild_attempts.fetch_add(
-                                1, std::memory_order_relaxed);
-                            ggml_sycl_note_moe_table_reach("update:ggml_sycl_mul_mat_id/pair_up", pair.up_weight,
-                                                           ctx.device);
-                            if (ggml_sycl_update_moe_ptr_table(ctx, pair.up_weight, ids, pair_layout, &up_table_event,
-                                                               moe_ptr_table_coverage::FULL_TABLE,
-                                                               /*ids_host_override=*/nullptr,
-                                                               /*skip_device_copy=*/false,
-                                                               /*force_cache_aos=*/host_resident_up,
-                                                               /*skip_cpu_routed_experts=*/host_resident_up,
-                                                               /*exact_layout_required=*/false)) {
-                                up_full_table =
-                                    moe_fusion_full_local_ptr_table(pair.up_weight, ctx.device, pair_layout);
-                            }
-                            table_built_up = up_full_table != nullptr;
-                            if (table_built_up) {
-                                ptr_table_build_events.push_back(up_table_event);
-                                g_moe_decode_ptr_table_build_failed_generation.erase(up_fail_key);
-                            } else {
-                                g_moe_decode_ptr_table_build_failed_generation[up_fail_key] = up_generation;
-                            }
-                        }
-                    }
-                }
-                const std::vector<sycl::event> * ptr_table_build_deps =
-                    ptr_table_build_events.empty() ? nullptr : &ptr_table_build_events;
-
-                const bool full_gpu_cover = gate_full_table != nullptr && up_full_table != nullptr;
-                if (full_gpu_cover) {
-                    // llama.cpp-1tjn (B3 rework census, temporary).
-                    g_moe_decode_route_census.pair_glu_full_gpu_cover.fetch_add(1, std::memory_order_relaxed);
-                }
-
-                // Per-layer eligible/ineligible split, UNCAPPED (unlike the
-                // budget-limited [MOE-ROW-AGG]/[MOE-XMX-PP-POLICY]-style logs
-                // elsewhere in this file) so a GPU run can distinguish "wiring
-                // never reaches an eligible layer" from "wiring is broken on
-                // layers that ARE eligible" -- llama.cpp-haqk c-request from the
-                // lead. Every gate-node call through this block hits exactly one
-                // fprintf here, once per layer per token.
-                if (ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
-                    fprintf(stderr,
-                            "[MOE-DECODE-PAIR-ELIGIBILITY] tensor=%s layer=%d device=%d layout=%s "
-                            "pair_layout_ok=%d full_gpu_cover=%d table_built_gate=%d table_built_up=%d "
-                            "gate_build_skip=%d up_build_skip=%d\n",
-                            pair.gate_weight->name ? pair.gate_weight->name : "?", blk_layer_id, ctx.device,
-                            ggml_sycl_layout_mode_name(pair_layout), pair_layout_ok ? 1 : 0, full_gpu_cover ? 1 : 0,
-                            table_built_gate ? 1 : 0, table_built_up ? 1 : 0, gate_build_skipped ? 1 : 0,
-                            up_build_skipped ? 1 : 0);
-                }
-
-                const int64_t   n_ids_pair = ids->ne[0];
-                const size_t    ids_n_elem = static_cast<size_t>(n_ids_pair) * static_cast<size_t>(ids->ne[1]);
-                const int32_t * ids_data   = ids_host.empty() ? nullptr : ids_host.data();
-                const int64_t   gate_up_dispatch_entries = full_gpu_cover ? static_cast<int64_t>(ids_n_elem) : 0;
-
-                sycl::event     ids_copy_event;
-                int64_t         ids_device_nb0 = ids->nb[0];
-                int64_t         ids_device_nb1 = ids->nb[1];
-                const int32_t * ids_device =
-                    full_gpu_cover ?
-                        ggml_sycl_get_moe_ids_device_ptr(ctx, ids, &ids_copy_event, &ids_device_nb0, &ids_device_nb1) :
-                        nullptr;
-
-                // XMX_TILED grouped-down eligibility -- restored from the deleted
-                // xmx_tiled_grouped_pp_reason helper (abecb785d^), scoped to decode
-                // here. The env name and gate order are the executable spec pinned
-                // in test-sycl-moe-sequence-graphlet-policy.cpp's grouped-decode
-                // contract.
-                static const int xmx_grouped_pp_enabled = [] {
-                    const char * env = std::getenv("GGML_SYCL_MOE_XMX_GROUPED_PP");
-                    return env ? std::atoi(env) : 1;
-                }();
-                const bool aggressive_partial_tg_xmx_candidate =
-                    ggml_sycl_moe_aggressive_partial_tg_xmx_supported(pair.gate_weight, ctx.device, ids_n_elem, ne12) &&
-                    ggml_sycl_moe_aggressive_partial_tg_xmx_supported(pair.up_weight, ctx.device, ids_n_elem, ne12);
-                const bool aggressive_partial_tg_xmx_route =
-                    aggressive_partial_tg_xmx_candidate && pair_layout == GGML_LAYOUT_XMX_TILED;
-                // Selected-expert materialization into the (otherwise-unread, once
-                // gate/up/GLU are all skip-marked below) gate_dst/up_dst buffers is
-                // reserved to the aggressive route, matching the deleted
-                // gate_split_tmp/up_split_tmp gating.
-                const bool allow_gate_up_materialize =
-                    pair_layout == GGML_LAYOUT_XMX_TILED && aggressive_partial_tg_xmx_route;
-                ggml_tensor * gate_materialize_tmp = allow_gate_up_materialize ? pair.gate_dst : nullptr;
-                ggml_tensor * up_materialize_tmp   = allow_gate_up_materialize ? pair.up_dst : nullptr;
-
-                const bool grouped_decode_candidate =
-                    (moe_grouped_decode_candidate_env_enabled() || aggressive_partial_tg_xmx_route) && full_gpu_cover &&
-                    ids_device != nullptr && ids_device_nb0 > 0 && ids_device_nb1 > 0 && pair.glu_dst->ne[2] <= 1;
-                auto xmx_tiled_grouped_pp_reason_fn = [&]() -> const char * {
-                    if (pair_layout != GGML_LAYOUT_XMX_TILED) {
-                        return "not-xmx-tiled";
-                    }
-                    if (gate_up_dispatch_entries != static_cast<int64_t>(ids_n_elem) || ids_n_elem == 0) {
-                        return "selected-grid";
-                    }
-                    if (ne12 <= 1 && !grouped_decode_candidate) {
-                        return "not-pp";
-                    }
-                    if (xmx_grouped_pp_enabled == 0 && !grouped_decode_candidate) {
-                        return "env-disabled";
-                    }
-                    if (!ids_data) {
-                        return "down-host-ids";
-                    }
-                    return "eligible";
-                };
-                const char * xmx_tiled_grouped_pp_reason = xmx_tiled_grouped_pp_reason_fn();
-                const bool   xmx_tiled_grouped_eligible  = strcmp(xmx_tiled_grouped_pp_reason, "eligible") == 0;
-
-                // Measured 2026-08-21: enabling this path is a ~2x decode regression
-                // (25.8 vs 12.26 ms/token gate/up) -- kept as parity documentation, not
-                // a speedup; see docs/backend/sycl-env-vars.md and llama.cpp-d0bp c-kobw.
-                // llama.cpp-1tjn (B3 real fix, team-lead diagnosis 2026-08-21):
-                // baseline (79ae63559) computed a real direct_xmx_eligible at
-                // this call site via moe_layer_direct_xmx_check_role() -- see
-                // its ggml-sycl.cpp:60841-60862/61318-61321. The abecb785d
-                // deletion of try_gpu_moe_pair (and this RESTORE-T1 block's
-                // later restoration of the caller-side wiring) replaced that
-                // real computation with a hardcoded false, orphaning the
-                // check (still compiled at moe_layer_direct_xmx_check_role
-                // above; zero call sites existed before this one). The
-                // MXFP4 MoE layout chokepoint (ggml_sycl_select_mxfp4_moe_
-                // layout, common.hpp) is a single per-weight, planning-time
-                // decision shared by PP and decode ("one layout per weight");
-                // under GGML_SYCL_MOE_PP_ONEDNN_F16_BATCHED it holds gate/up
-                // on GGML_LAYOUT_SOA instead of promoting to XMX_TILED, which
-                // makes decode's XMX_TILED-only kernel (used_xmx_tiled_dpas,
-                // mmvq.cpp) structurally unreachable. used_direct_xmx
-                // (mmvq.cpp, gated on weight_layout==GGML_LAYOUT_SOA) is the
-                // one DPAS-class kernel that does NOT require a tiled
-                // materialization -- it is admissible for a SOA-stored
-                // weight. Restored EXACTLY as baseline gated it (same opt-in
-                // envs, no new policy-on special case): this does not change
-                // behavior when GGML_SYCL_DIRECT_XMX_MOE_PROBE and
-                // GGML_SYCL_MOE_DIRECT_XMX_GLU/aggressive-partial-tg are all
-                // unset, matching baseline's own default-env behavior.
-                static const int direct_xmx_probe_enabled = [] {
-                    const char * env = std::getenv("GGML_SYCL_DIRECT_XMX_MOE_PROBE");
-                    return env ? std::atoi(env) : 0;
-                }();
-                static const int direct_xmx_glu_env_enabled = [] {
-                    const char * env = std::getenv("GGML_SYCL_MOE_DIRECT_XMX_GLU");
-                    if (env) {
-                        return std::atoi(env);
-                    }
-                    return moe_aggressive_partial_tg_env_enabled() ? 1 : 0;
-                }();
-                const bool direct_xmx_probe    = direct_xmx_probe_enabled != 0 || direct_xmx_glu_env_enabled != 0;
-                bool       direct_xmx_eligible = false;
-                if (direct_xmx_probe && full_gpu_cover && pair_layout == GGML_LAYOUT_SOA) {
-                    moe_layer_decode_role_plan gate_role{};
-                    gate_role.weight                    = pair.gate_weight;
-                    gate_role.full_table_static_handles = true;
-                    moe_layer_decode_role_plan up_role{};
-                    up_role.weight                    = pair.up_weight;
-                    up_role.full_table_static_handles = true;
-                    const auto gate_decision          = moe_layer_direct_xmx_check_role(
-                        gate_role, ctx.device, static_cast<size_t>(gate_up_dispatch_entries), pair_layout);
-                    const auto up_decision = moe_layer_direct_xmx_check_role(
-                        up_role, ctx.device, static_cast<size_t>(gate_up_dispatch_entries), pair_layout);
-                    direct_xmx_eligible = gate_decision.eligible && up_decision.eligible;
-                    if (ggml_sycl::ggml_sycl_moe_route_log_enabled()) {
-                        fprintf(stderr,
-                                "[MOE-DIRECT-XMX-DECODE] tensor=%s layer=%d device=%d layout=%s gate_reason=%s "
-                                "up_reason=%s eligible=%d\n",
-                                pair.gate_weight->name ? pair.gate_weight->name : "?", blk_layer_id, ctx.device,
-                                ggml_sycl_layout_mode_name(pair_layout), gate_decision.reason, up_decision.reason,
-                                direct_xmx_eligible ? 1 : 0);
-                    }
-                }
-
-                const bool use_device_grouped_moe_decode =
-                    (moe_grouped_decode_candidate_env_enabled() || aggressive_partial_tg_xmx_route) &&
-                    xmx_tiled_grouped_eligible && full_gpu_cover && ids_device != nullptr && ids_device_nb0 > 0 &&
-                    ids_device_nb1 > 0 && pair_layout == GGML_LAYOUT_XMX_TILED && pair.glu_dst->ne[2] <= 1;
-                const bool use_device_ids_for_pair_glu =
-                    use_device_grouped_moe_decode ||
-                    (full_gpu_cover && ids_device != nullptr && ids_device_nb0 > 0 && ids_device_nb1 > 0 &&
-                     pair_layout == GGML_LAYOUT_XMX_TILED_BUNDLE4 && pair.glu_dst->ne[2] <= 1);
-                const int32_t * pair_ids_host_arg = use_device_ids_for_pair_glu ? nullptr : ids_data;
-                const int64_t   pair_ids_host_count_arg =
-                    use_device_ids_for_pair_glu ? 0 : static_cast<int64_t>(ids_n_elem);
-
-                static const int decode_pair_path_trace_enabled = [] {
-                    const char * env = std::getenv("GGML_SYCL_MOE_PATH_TRACE");
-                    return env ? std::atoi(env) : 0;
-                }();
-                if (decode_pair_path_trace_enabled != 0 && use_device_ids_for_pair_glu) {
-                    // Positive device-id activation diagnostic. use_device_ids_for_pair_glu
-                    // is true here via one of two disjuncts; the primary one is:
-                    //   xmx_tiled_grouped_eligible && full_gpu_cover && ids_device != nullptr && ids_device_nb0 > 0 && ids_device_nb1 > 0 && pair_layout == GGML_LAYOUT_XMX_TILED && pair.glu_dst->ne[2] <= 1
-                    fprintf(stderr, "[MOE-PAIR] cur=%s reason=pair-glu-device-ids layout=%s entries=%lld\n",
-                            src0->name ? src0->name : "?", ggml_sycl_layout_mode_name(pair_layout),
-                            (long long) gate_up_dispatch_entries);
-                }
-
-                if (full_gpu_cover && ids_device != nullptr) {
-                    // llama.cpp-2gag: use the SLOW path directly, bypassing
-                    // ggml_sycl_resolve_tensor_ptr's tensor->extra->data_handle
-                    // fast path. That fast path trusts a DIRECT-kind mem_handle
-                    // forever once populated (DIRECT bypasses the generation
-                    // check by design), but gate_bias/up_bias's underlying
-                    // storage here is a host-staged copy from a TRANSIENT
-                    // per-graph/per-token staging pool -- once that pool
-                    // reuses the address for a different tenant, the cached
-                    // DIRECT handle silently dangles and every later resolve
-                    // via the fast path returns foreign data. Proven on
-                    // hardware (llama.cpp-2gag): gate_bias_absmean read correct
-                    // on the first dispatch then wrong from the second dispatch
-                    // onward, with the stale address landing exactly adjacent
-                    // to an unrelated staging allocation's TLSF region.
-                    // ggml_sycl_get_data_ptr_slow re-derives the pointer fresh
-                    // every call (its own memo, g_data_ptr_cache, IS correctly
-                    // cleared every graph -- llama.cpp-bgf1). It does NOT
-                    // refresh extra->data_handle for non-view tensors
-                    // (rev-2gag M2 corrected an overclaim here) -- other
-                    // readers are instead protected by the DIRECT-trust gate
-                    // in ggml_sycl_resolve_tensor_ptr/ggml_sycl_resolve
-                    // (common.hpp, rev-2gag M3), which stops the fast path
-                    // from serving a stale DIRECT handle for this tensor
-                    // class in the first place.
-                    const float * gate_bias_ptr =
-                        pair.gate_bias ?
-                            static_cast<const float *>(ggml_sycl_get_data_ptr_slow(pair.gate_bias, ctx.device)) :
-                            nullptr;
-                    const float * up_bias_ptr =
-                        pair.up_bias ?
-                            static_cast<const float *>(ggml_sycl_get_data_ptr_slow(pair.up_bias, ctx.device)) :
-                            nullptr;
-
-                    // Q8 artifact wiring (llama.cpp-ihqu): mint stable storage handles for the
-                    // GLU intermediate and down destination so the gate/up dispatch can write
-                    // its Q8 artifact and the cached-Q8 down consumer can reuse it. Lookup
-                    // failure is non-fatal: null overrides fall back to the pre-existing
-                    // unfused down path below, exactly as before this change.
-                    ggml_sycl_tensor_storage_handle decode_glu_storage{};
-                    ggml_sycl_tensor_storage_handle decode_down_storage{};
-                    const bool                      decode_q8_handles_ok =
-                        ggml_sycl_find_tensor_storage_handle(pair.glu_dst, ctx.device, &decode_glu_storage) &&
-                        decode_glu_storage.handle.has_stable_owner_identity() &&
-                        ggml_sycl_find_tensor_storage_handle(pair.down_dst, ctx.device, &decode_down_storage) &&
-                        decode_down_storage.handle.has_stable_owner_identity();
-
-                    // llama.cpp-2gag (lead-directed): dump the fused GLU dispatch's
-                    // actual runtime inputs immediately before the GEMM launch --
-                    // settles whether ids_device (the DEVICE-side copy the kernel
-                    // reads, separate from the already-verified HOST ids) carries
-                    // the same expert selection, and whether the bias/storage-handle
-                    // inputs match, instead of more blind code reading.
-                    // GGML_SYCL_MOE_GLU_DISPATCH_TRACE=1 traces every layer;
-                    // any other non-empty value is a substring filter on the
-                    // gate weight's name (e.g. "blk.23.") -- same treatment as
-                    // GGML_SYCL_NODE_CHECKSUM_DETAIL (rev-2gag S7; the original
-                    // hardcoded "23." also matched blk.123.*).
-                    static const char * moe_glu_dispatch_trace_filter = []() -> const char * {
-                        const char * env = std::getenv("GGML_SYCL_MOE_GLU_DISPATCH_TRACE");
-                        if (!env || !env[0] || std::strcmp(env, "0") == 0) {
-                            return nullptr;                            // disabled
-                        }
-                        return std::strcmp(env, "1") == 0 ? "" : env;  // "" = trace every layer
-                    }();
-                    if (moe_glu_dispatch_trace_filter && pair.gate_weight && pair.gate_weight->name &&
-                        (moe_glu_dispatch_trace_filter[0] == '\0' ||
-                         std::strstr(pair.gate_weight->name, moe_glu_dispatch_trace_filter))) {
-                        static std::atomic<uint64_t> glu_dispatch_launch_seq{ 0 };
-                        const uint64_t                launch_id =
-                            glu_dispatch_launch_seq.fetch_add(1, std::memory_order_relaxed);
-                        sycl::queue &         trace_q = *ctx.stream();
-                        std::vector<int32_t>  ids_dump(ids_n_elem);
-                        bool                   ids_read_ok = false;
-                        try {
-                            if (!ids_dump.empty()) {
-                                ggml_sycl::mem_copy_ptr_async(ids_dump.data(), ids_device,
-                                                              ids_dump.size() * sizeof(int32_t), trace_q)
-                                    .wait();
-                            }
-                            ids_read_ok = true;
-                        } catch (...) {
-                            ids_read_ok = false;
-                        }
-                        double gate_bias_mean = 0.0, up_bias_mean = 0.0;
-                        if (gate_bias_ptr) {
-                            const size_t        n = static_cast<size_t>(std::min<int64_t>(8, pair.gate_bias->ne[0]));
-                            std::vector<float> gb(n);
-                            try {
-                                ggml_sycl::mem_copy_ptr_async(gb.data(), gate_bias_ptr, n * sizeof(float), trace_q)
-                                    .wait();
-                                for (float v : gb) {
-                                    gate_bias_mean += std::fabs(static_cast<double>(v));
-                                }
-                                gate_bias_mean /= std::max<size_t>(1, n);
-                            } catch (...) {
-                            }
-                        }
-                        if (up_bias_ptr) {
-                            const size_t        n = static_cast<size_t>(std::min<int64_t>(8, pair.up_bias->ne[0]));
-                            std::vector<float> ub(n);
-                            try {
-                                ggml_sycl::mem_copy_ptr_async(ub.data(), up_bias_ptr, n * sizeof(float), trace_q)
-                                    .wait();
-                                for (float v : ub) {
-                                    up_bias_mean += std::fabs(static_cast<double>(v));
-                                }
-                                up_bias_mean /= std::max<size_t>(1, n);
-                            } catch (...) {
-                            }
-                        }
-                        fprintf(stderr,
-                                "[MOE-GLU-DISPATCH-TRACE] launch=%llu gate=%s ids_device=%p ids_n=%lld "
-                                "ids_read_ok=%d ids=[",
-                                (unsigned long long) launch_id, pair.gate_weight->name, (const void *) ids_device,
-                                (long long) ids_n_elem, (int) ids_read_ok);
-                        for (size_t i = 0; i < ids_dump.size() && i < 16; ++i) {
-                            fprintf(stderr, "%s%d", i ? "," : "", ids_dump[i]);
-                        }
-                        // llama.cpp-2gag: does the "stable storage handle" path
-                        // (glu_dst_handle_override, used when decode_q8_handles_ok)
-                        // resolve to the SAME address as the generic fallback resolve
-                        // the GEMM output write falls back to when it doesn't? If
-                        // these ever disagree, the storage-handle lookup itself is
-                        // the stale/wrong-address mechanism, not just a Q8-artifact
-                        // reuse question.
-                        void * glu_fallback_ptr = ggml_sycl_resolve_tensor_ptr(pair.glu_dst, ctx.device);
-                        fprintf(stderr,
-                                "] gate_bias_ptr=%p gate_bias_absmean=%.6g up_bias_ptr=%p up_bias_absmean=%.6g "
-                                "glu_storage_ptr=%p glu_fallback_ptr=%p ptr_match=%d down_storage_ptr=%p "
-                                "decode_q8_handles_ok=%d\n",
-                                (const void *) gate_bias_ptr, gate_bias_mean, (const void *) up_bias_ptr,
-                                up_bias_mean, decode_glu_storage.handle.resolve(ctx.device).ptr, glu_fallback_ptr,
-                                (int) (decode_glu_storage.handle.resolve(ctx.device).ptr == glu_fallback_ptr),
-                                decode_down_storage.handle.resolve(ctx.device).ptr, (int) decode_q8_handles_ok);
-                    }
-
-                    sycl::event                           glu_event;
-                    bool                                  glu_event_set = false;
-                    // llama.cpp-1tjn (B3 rework census v3, temporary): S2 end / S3 start.
-                    std::chrono::steady_clock::time_point t_s2_end{};
-                    if (b3_segment_timing_enabled) {
-                        t_s2_end = std::chrono::steady_clock::now();
-                        g_moe_decode_route_census.s2_admission_ns.fetch_add(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(t_s2_end - t_s2_block_entry).count(),
-                            std::memory_order_relaxed);
-                        g_moe_decode_route_census.s2_admission_count.fetch_add(1, std::memory_order_relaxed);
-                    }
-                    // As on the decode direct route: the kernels hold the gate and up tables' cached dispatch
-                    // bundles, taken here after both tables were rebuilt and before anything is queued, until they
-                    // are done, whether the dispatch reports success, refuses, or throws after it queued work.
-                    moe_ptr_table_bundle_hold gate_hold(pair.gate_weight, ctx.device, *ctx.stream());
-                    moe_ptr_table_bundle_hold up_hold(pair.up_weight, ctx.device, *ctx.stream());
-                    const bool                ok_glu = mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(
-                        ctx, pair.gate_weight, pair.up_weight, src1, pair.glu_dst, gate_full_table, up_full_table,
-                        ids_device, gate_bias_ptr, up_bias_ptr, pair.gate_bias ? pair.gate_bias->nb[1] : 0,
-                        pair.up_bias ? pair.up_bias->nb[1] : 0, static_cast<int>(gate_up_dispatch_entries), n_ids_pair,
-                        ids_device_nb0, ids_device_nb1, pair.glu_op, ggml_get_op_params_f32(pair.glu_dst, 2),
-                        ggml_get_op_params_f32(pair.glu_dst, 3), pair_layout,
-                        decode_q8_handles_ok ? &decode_glu_storage.handle : nullptr, direct_xmx_eligible,
-                        xmx_tiled_grouped_eligible, gate_materialize_tmp, up_materialize_tmp, pair_ids_host_arg,
-                        pair_ids_host_count_arg, &glu_event, &glu_event_set,
-                        /*write_recorder=*/nullptr, ptr_table_build_deps);
-                    // llama.cpp-1tjn (B3 rework census v3, temporary): S3 end / S4 start.
-                    if (b3_segment_timing_enabled) {
-                        const auto t_s3_end = std::chrono::steady_clock::now();
-                        g_moe_decode_route_census.s3_dispatch_ns.fetch_add(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(t_s3_end - t_s2_end).count(),
-                            std::memory_order_relaxed);
-                        g_moe_decode_route_census.s3_dispatch_count.fetch_add(1, std::memory_order_relaxed);
-                        t_s3_end_for_s4 = t_s3_end;
-                    }
-                    {
-                        const sycl::event table_done =
-                            glu_event_set ? glu_event : ctx.stream()->ext_oneapi_submit_barrier();
-                        gate_hold.hold_until(table_done);
-                        up_hold.hold_until(table_done);
-                    }
-                    if (ok_glu) {
-                        ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_mmid_skip, pair.up_dst, ctx.device);
-                        if (pair.gate_biased) {
-                            ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_node_skip, pair.gate_biased,
-                                                                  ctx.device);
-                            ggml_sycl_moe_residual_add_id_skip_insert(pair.gate_biased, ctx.device);
-                        }
-                        if (pair.up_biased) {
-                            ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_node_skip, pair.up_biased,
-                                                                  ctx.device);
-                            ggml_sycl_moe_residual_add_id_skip_insert(pair.up_biased, ctx.device);
-                        }
-                        ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_node_skip, pair.glu_dst, ctx.device);
-                        if (glu_event_set) {
-                            // Every completion event of the pair GLU dispatch is submitted on ctx.stream().
-                            ggml_sycl_set_tensor_ready_event(pair.glu_dst, ctx.device, glu_event, ctx.stream());
-                        }
-
-                        // Down: attempt the cached-Q8 consumer that pairs with the GLU
-                        // dispatch's optional Q8 artifact write. When decode_q8_handles_ok,
-                        // glu_dst_handle_override above is the minted handle for pair.glu_dst,
-                        // so fused_glu_q8_candidate inside the GLU call can fire and produce
-                        // the artifact this call reuses via "reuse-q8". When the handle lookup
-                        // failed (decode_q8_handles_ok false), the overrides stay null and this
-                        // call fails closed to "reuse-q8" exactly as before, so pair.down_dst
-                        // proceeds through the existing, unmodified decode path below.
-                        const layout_mode    down_layout = decode_pair_role_layout(pair.down_weight);
-                        // llama.cpp-sk67: XMX_TILED admitted -- without this, decode_pair_role_layout()
-                        // could select XMX_TILED for down (via ggml_sycl_moe_down_xmx_tiled_enabled(),
-                        // default ON as of sk67) while this query stayed gated to SOA/MXFP4_I8, so
-                        // down_full_table would stay permanently null and the cached-Q8 dispatch below
-                        // would never even be attempted for down -- unlike gate/up's pair_layout_ok
-                        // check a few lines above, which already accepts XMX_TILED unconditionally.
-                        const bool           down_layout_table_eligible = down_layout == GGML_LAYOUT_SOA ||
-                                                                down_layout == GGML_LAYOUT_MXFP4_I8 ||
-                                                                down_layout == GGML_LAYOUT_XMX_TILED;
-                        const void * const * down_full_table =
-                            down_layout_table_eligible ?
-                                moe_fusion_full_local_ptr_table(pair.down_weight, ctx.device, down_layout) :
-                                nullptr;
-
-                        // llama.cpp-ihqu (c-bnfm): 0d302e41b added an in-line
-                        // build-on-miss fallback for gate/up (block above,
-                        // ~:65813-65893) but never ported it to down, so
-                        // moe_fusion_full_local_ptr_table() -- a pure query --
-                        // misses on every non-graph decode call and down fusion
-                        // never engages ([MOE-DOWN-CACHED-REJECT] reason=no-down-
-                        // full-table, 408/408). Mirror the gate/up block exactly:
-                        // attempt ggml_sycl_update_moe_ptr_table() once, re-query
-                        // on success, and memoize a permanent failure so a
-                        // rebuild isn't retried every token. down_fail_key lives
-                        // in a disjoint high bit range from the gate (role bit 0)
-                        // / up (role bit 1) keys in
-                        // g_moe_decode_ptr_table_build_failed_generation so a
-                        // down failure can never alias, or be aliased by, a
-                        // gate/up entry for the same layer/device. Fail-open: on
-                        // build failure or a re-query miss, down_full_table stays
-                        // null and the existing reject/unfused path below runs
-                        // exactly as before this change.
-                        std::vector<sycl::event> down_ptr_table_build_events;
-                        if (!down_full_table && down_layout_table_eligible && pair_layout_ok &&
-                            decode_ptr_table_build_enabled) {
-                            const int64_t down_fail_key = (INT64_C(1) << 48) |
-                                                          (static_cast<int64_t>(blk_layer_id) << 8) |
-                                                          (static_cast<int64_t>(ctx.device) << 1);
-                            auto *         down_w_extra = pair.down_weight ?
-                                                              static_cast<ggml_tensor_extra_gpu *>(pair.down_weight->extra) :
-                                                              nullptr;
-                            const uint64_t down_generation =
-                                down_w_extra ? down_w_extra->weight().moe_expert_storage_generation : 0;
-                            const auto down_fail_it =
-                                g_moe_decode_ptr_table_build_failed_generation.find(down_fail_key);
-                            const bool down_build_skipped =
-                                down_fail_it != g_moe_decode_ptr_table_build_failed_generation.end() &&
-                                down_fail_it->second == down_generation;
-                            if (!down_build_skipped) {
-                                const bool host_resident_down =
-                                    ggml_sycl_is_host_resident_weight(pair.down_weight, ctx.stream());
-                                sycl::event down_table_event;
-                                // llama.cpp-1tjn (B3 rework census v2, temporary).
-                                g_moe_decode_route_census.pair_glu_ptr_table_rebuild_attempts.fetch_add(
-                                    1, std::memory_order_relaxed);
-                                ggml_sycl_note_moe_table_reach("update:ggml_sycl_mul_mat_id/pair_down",
-                                                               pair.down_weight, ctx.device);
-                                if (ggml_sycl_update_moe_ptr_table(ctx, pair.down_weight, ids, down_layout,
-                                                                   &down_table_event,
-                                                                   moe_ptr_table_coverage::FULL_TABLE,
-                                                                   /*ids_host_override=*/nullptr,
-                                                                   /*skip_device_copy=*/false,
-                                                                   /*force_cache_aos=*/host_resident_down,
-                                                                   /*skip_cpu_routed_experts=*/host_resident_down,
-                                                                   /*exact_layout_required=*/false)) {
-                                    down_full_table =
-                                        moe_fusion_full_local_ptr_table(pair.down_weight, ctx.device, down_layout);
-                                }
-                                if (down_full_table) {
-                                    down_ptr_table_build_events.push_back(down_table_event);
-                                    g_moe_decode_ptr_table_build_failed_generation.erase(down_fail_key);
-                                } else {
-                                    g_moe_decode_ptr_table_build_failed_generation[down_fail_key] = down_generation;
-                                }
-                            }
-                        }
-                        const std::vector<sycl::event> * down_ptr_table_build_deps =
-                            down_ptr_table_build_events.empty() ? nullptr : &down_ptr_table_build_events;
-
-                        const bool cached_q8_needs_host_grouping = down_layout == GGML_LAYOUT_XMX_TILED &&
-                                                                   !g_ggml_sycl_graph_recording &&
-                                                                   !use_device_ids_for_pair_glu;
-                        const int32_t * down_ids_host_for_cached_q8 =
-                            cached_q8_needs_host_grouping ? ids_data : nullptr;
-                        const int64_t down_ids_host_count_for_cached_q8 =
-                            cached_q8_needs_host_grouping ? static_cast<int64_t>(ids_n_elem) : 0;
-                        // llama.cpp-y0it: decode_pair_glu_dispatched used to be set
-                        // (and this call return, below) UNCONDITIONALLY once this
-                        // whole ok_glu block was reached, regardless of whether down
-                        // was actually computed -- a refused down dispatch (missing
-                        // full_table, or the dispatcher itself rejecting for shape/
-                        // caps/alloc reasons) still marked this call "handled" and
-                        // returned, leaving pair.down_dst's output silently
-                        // uncomputed. ok_down is hoisted out of the `if
-                        // (down_full_table)` scope below so both rejection routes
-                        // (no table at all, or a rejected dispatch attempt) leave it
-                        // false. gate/up/glu are unaffected either way: their
-                        // skip-marks above already fired unconditionally on ok_glu,
-                        // so this flag change never causes them to be redispatched
-                        // -- it only decides whether THIS call's own return (which
-                        // would otherwise skip this node's normal fallback
-                        // computation) is safe to take.
-                        bool ok_down = false;
-                        if (down_full_table) {
-                            sycl::event down_event;
-                            bool        down_event_set = false;
-
-                            // As for the gate and up tables above, taken after the down table's rebuild.
-                            moe_ptr_table_bundle_hold down_hold(pair.down_weight, ctx.device, *ctx.stream());
-                            ok_down = mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4(
-                                ctx, pair.down_weight, pair.glu_dst, pair.down_dst, down_full_table, ids_device,
-                                static_cast<int>(gate_up_dispatch_entries), n_ids_pair, ids_device_nb0, ids_device_nb1,
-                                down_layout, decode_q8_handles_ok ? &decode_glu_storage.handle : nullptr,
-                                decode_q8_handles_ok ? &decode_down_storage.handle : nullptr,
-                                down_ids_host_for_cached_q8, down_ids_host_count_for_cached_q8,
-                                down_ptr_table_build_deps, &down_event, &down_event_set);
-                            {
-                                const sycl::event table_done =
-                                    down_event_set ? down_event : ctx.stream()->ext_oneapi_submit_barrier();
-                                down_hold.hold_until(table_done);
-                            }
-                            if (ok_down) {
-                                ggml_sycl_moe_precomputed_skip_insert(g_moe_precomputed_mmid_skip, pair.down_dst,
-                                                                      ctx.device);
-                                if (down_event_set) {
-                                    // The cached-Q8 down dispatch submits on ctx.stream().
-                                    ggml_sycl_set_tensor_ready_event(pair.down_dst, ctx.device, down_event,
-                                                                     ctx.stream());
-                                }
-                            }
-                        } else if (decode_pair_path_trace_enabled != 0) {
-                            fprintf(stderr,
-                                    "[MOE-DOWN-CACHED-REJECT] reason=no-down-full-table layer-tensor=%s layout=%s\n",
-                                    pair.down_weight->name ? pair.down_weight->name : "?",
-                                    ggml_sycl_layout_mode_name(down_layout));
-                        }
-                        decode_pair_glu_dispatched = ok_down;
-                    }
-                }
-            }
-        }
+        decode_pair_glu_dispatched = ggml_sycl_moe_decode_pair_dispatch(
+            ctx, dst, src0, src1, ids, ne12, blk_layer_id, ids_host, has_override, override_layout,
+            /*rows_route=*/false, b3_segment_timing_enabled, t_s3_end_for_s4);
     }
     if (decode_pair_glu_dispatched) {
         // llama.cpp-1tjn (B3 rework census v3, temporary): S4 = everything

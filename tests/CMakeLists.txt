@@ -604,6 +604,22 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     set_tests_properties(test-sycl-moe-hybrid-record PROPERTIES LABELS "sycl;moe;hostonly" TIMEOUT 30)
 endif()
 
+# Which MXFP4 MoE passes of a few rows take the decode expert route (llama.cpp-g7v8), and the decode state the row
+# count keys. ggml-sycl/moe-rows-decode.hpp takes only enum values from ggml.h, so the test links nothing.
+if (GGML_SYCL AND NOT GGML_BACKEND_DL)
+    add_executable(test-sycl-moe-rows-decode test-sycl-moe-rows-decode.cpp)
+    target_include_directories(test-sycl-moe-rows-decode PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src
+                                                                 ${CMAKE_SOURCE_DIR}/ggml/include)
+    add_test(NAME test-sycl-moe-rows-decode COMMAND test-sycl-moe-rows-decode)
+    set_tests_properties(test-sycl-moe-rows-decode PROPERTIES LABELS "sycl;moe;hostonly" TIMEOUT 30)
+endif()
+
+# The same route from a prompt: a last micro-batch of a few rows after full ones. It loads a GPT-OSS model onto the GPU
+# (argument or LLAMACPP_TEST_MODELFILE; skips without one), so it carries the model label and no sweep runs it.
+if (GGML_SYCL AND NOT GGML_BACKEND_DL)
+    llama_build_and_test(test-sycl-moe-rows-prompt-tail.cpp LABEL "model sycl moe g7v8")
+endif()
+
 # The copy-on-write chunked vector the placement plan's entries live in: a copy shares its chunks, a write clones only
 # the chunk it lands in, and a const read clones nothing. ggml-sycl/cow-chunked-vector.hpp includes only the standard
 # library, so the test links nothing: no SYCL runtime is loaded and no device is opened.

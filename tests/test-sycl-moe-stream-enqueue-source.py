@@ -226,7 +226,8 @@ TRACE_FMT = "[MOE-EXEC-TRACE] stage window layer %d role %s phase %zu: %d items 
 TRACE_EMIT = "log_->trace_sink(log_->sink_ctx, line);"
 
 # Waits in ggml_sycl_mul_mat_id at master 84fb449da, counted on the normalized body: 5 `.wait()`, 3 `->wait()`,
-# 8 `wait_and_throw()`. The prompt phase adds none.
+# 8 `wait_and_throw()`. The prompt phase adds none. Three of them (the pair GLU's traced bias copies) are in the
+# decode pair dispatch, which ggml_sycl_mul_mat_id calls (llama.cpp-g7v8), so the count is over both bodies.
 MASTER_MMID_WAITS = 16
 MMID_WAIT_RE = re.compile(r"\.wait\(\)|->wait\(\)|\bwait_and_throw\(\)")
 ANY_WAIT_RE = re.compile(r"\bwait\s*\(|\bwait_and_throw\s*\(")
@@ -466,9 +467,13 @@ def test_phase_wait_mutants():
     assert not claim_phase_never_waits(mutate(PHASE, RETAIN, RETAIN + " ccs_->wait_and_throw();"))
 
 
+PAIR_DISPATCH_SIG = "static bool ggml_sycl_moe_decode_pair_dispatch("
+
+
 def claim_mul_mat_id_waits_unchanged(sycl: str) -> bool:
-    b = body(norm(sycl), MMID_SIG)
-    return bool(b) and len(MMID_WAIT_RE.findall(b)) == MASTER_MMID_WAITS
+    n = norm(sycl)
+    bodies = [body(n, MMID_SIG), body(n, PAIR_DISPATCH_SIG)]
+    return all(bodies) and sum(len(MMID_WAIT_RE.findall(b)) for b in bodies) == MASTER_MMID_WAITS
 
 
 def test_mul_mat_id_waits_unchanged():
@@ -482,6 +487,8 @@ def test_mul_mat_id_waits_unchanged():
 def test_mul_mat_id_wait_mutants():
     assert not claim_mul_mat_id_waits_unchanged(mutate(SYCL, SNAPSHOT, SNAPSHOT + " ctx.stream()->wait();"))
     assert not claim_mul_mat_id_waits_unchanged(mutate(SYCL, SNAPSHOT, SNAPSHOT + " ctx.stream()->wait_and_throw();"))
+    pair_anchor = "ggml_sycl_ensure_weight_on_device(pair.up_weight, ctx.device);"
+    assert not claim_mul_mat_id_waits_unchanged(mutate(SYCL, pair_anchor, pair_anchor + " ctx.stream()->wait();"))
 
 
 def claim_phase_queries_no_status_and_casts_no_const(phase: str) -> bool:
