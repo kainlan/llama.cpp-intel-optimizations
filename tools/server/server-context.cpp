@@ -1279,6 +1279,10 @@ private:
     // the most nodes of the tree a drafting round offers the target, 0 if the drafter cannot build one
     int32_t spec_tree_n = 0;
 
+    // --spec-draft-sampling coupled: what cannot use it is logged once
+    bool coupled_backend_logged = false;
+    bool coupled_draw_logged    = false;
+
     // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
     bool can_share_prompt = false;
 
@@ -2426,6 +2430,11 @@ private:
             }
         }
 
+        // --spec-draft-sampling coupled: the draw of the request, with or without a drafter. Not with synthetic
+        // acceptance, whose accepted tokens are no picks of the target and would not count as output positions
+        task.params.sampling.coupled = params_base.speculative.draft.coupled &&
+            !(spec && !common_speculative_get_synth_probs(spec.get()).empty());
+
         // initialize samplers
         if (task.need_sampling()) {
             try {
@@ -2445,6 +2454,27 @@ private:
 
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
+
+            // a backend sampler draws with its own random numbers
+            if (use_backend_sampling && common_sampler_is_coupled(slot.smpl.get())) {
+                use_backend_sampling = false;
+                if (!coupled_backend_logged) {
+                    SLT_WRN(slot, "%s",
+                            "coupled draft sampling draws on the CPU, backend sampling is off for such requests\n");
+                    coupled_backend_logged = true;
+                }
+            }
+
+            const auto & sparams = task.params.sampling;
+            const bool own_draw = sparams.mirostat != 0 ||
+                std::count(sparams.samplers.begin(), sparams.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) > 0;
+            if (sparams.coupled && sparams.temp > 0.0f && own_draw && !coupled_draw_logged) {
+                SLT_WRN(
+                    slot, "%s",
+                    "coupled draft sampling does not apply to mirostat and adaptive-p: such a sampler draws as always "
+                    "and its drafts stay greedy\n");
+                coupled_draw_logged = true;
+            }
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
@@ -4333,6 +4363,9 @@ private:
 
                         const bool spec_reject = slot.use_spec_rejection();
 
+                        // a coupled drafter needs the seed the target's sampler draws with, also a random one
+                        const bool coupled = common_sampler_is_coupled(slot.smpl.get());
+
                         auto & dparams = common_speculative_get_draft_params(spec.get(), slot.id);
 
                         dparams = {
@@ -4344,8 +4377,12 @@ private:
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .seed     = */ coupled ? common_sampler_get_seed(slot.smpl.get()) :
+                                                         slot.task->params.sampling.seed,
                         };
+                        if (coupled) {
+                            dparams.coupled_pos = common_sampler_get_pos(slot.smpl.get());
+                        }
 
                         if (spec_tree_n > 0) {
                             // the anchor and the nodes need a cell each, and one more is left for a context shift
