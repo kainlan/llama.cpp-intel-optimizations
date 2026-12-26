@@ -204,6 +204,8 @@ from the card's cache. Over distinct weights the probe's kernel has reached at m
 and take about 50 ms at the backend's. Both ran with the same split and prefetch, so the cause is the kernel program or its build; it is not found yet.
 Joining the products that read one activation into one launch is estimated to bring about 33 ms. Q8_0 through oneDNN reads distinct weights at 549 to
 587 GB/s on this card, so the memory allows more than this kernel gets yet. Closing that difference belongs to package 1.
+**Later the same day:** the difference between probe and backend was a 64-bit division in the kernel. Without it, and with one activation scale per 256
+columns, the best measured rates are 478 to 543 GB/s on the large weights, about 32 ms of products for 16 rows. One launch for a whole group gains under 1 ms.
 
 The budget has no slack at 16 rows. Two things give some: rounds with fewer rows where the draft is weak (the reference checks 4 rows in 27.9 ms),
 and better drafts per row (package 6). Each package reports its line of this table, and one that misses it says what holds it. The run is not done while R14
