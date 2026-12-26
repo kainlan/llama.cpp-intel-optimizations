@@ -139905,16 +139905,20 @@ static void ggml_sycl_announce_draft_zone_needs(int device, const ggml_sycl_draf
         device, (measure.pair.weights_bytes + measure.pair.activations_bytes) / (1024.0 * 1024.0));
 }
 
-void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
-                                            const size_t *             bytes,
-                                            size_t                     n_devs,
-                                            size_t                     n_kv_layers,
-                                            size_t                     n_weights) {
+void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t *        devs,
+                                            const size_t *                    bytes,
+                                            size_t                            n_devs,
+                                            size_t                            n_kv_layers,
+                                            size_t                            n_weights,
+                                            const ggml_sycl_target_kv_shape * target) {
     sycl_module_mutation_guard module_guard;
     if (!module_guard) {
         return;
     }
     ggml_sycl::unified_cache_clear_draft_announcement();
+    if (target != nullptr) {
+        ggml_sycl::unified_cache_announce_target_kv_shape(target->n_seq_max, target->kv_unified, target->swa_full);
+    }
     ggml_sycl_draft_measure &   measure = ggml_sycl_the_draft_measure();
     std::lock_guard<std::mutex> measure_lock(measure.mutex);
     measure.open = false;

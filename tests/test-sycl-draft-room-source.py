@@ -182,13 +182,15 @@ def check_c3(tree: dict) -> list:
             "{ return; }") not in ctor:
         problems.append("a model-only load, a run without a draft model or a CPU-only target announces one")
     if not in_order(ctor, "try {", "common_draft_model_measure(params, mparams, cparams, log_level);",
-                    "announce = proc;",
-                    "proc(draft.devs.data(), draft.bytes.data(), draft.devs.size(), draft.n_layer, draft.n_weights);",
+                    "const ggml_sycl_target_kv_shape target = { cparams.n_seq_max, cparams.kv_unified, "
+                    "cparams.swa_full };", "announce = proc;",
+                    "proc(draft.devs.data(), draft.bytes.data(), draft.devs.size(), draft.n_layer, draft.n_weights, "
+                    "&target);",
                     "} catch (const std::exception & e) {", "LOG_WRN("):
         problems.append("a failed measurement does not warn and load without the announcement, or a throw from the "
                         "announcement call leaves it in place")
     dtor = body_of(tree[COMMON], "~common_draft_announcement()")
-    if "if (announce != nullptr) { announce(nullptr, nullptr, 0, 0, 0); }" not in dtor:
+    if "if (announce != nullptr) { announce(nullptr, nullptr, 0, 0, 0, nullptr); }" not in dtor:
         problems.append("the announcement is not taken back when its scope ends")
     if "common_draft_announcement(const common_draft_announcement &) = delete;" not in common:
         problems.append("the announcement can be copied, which would take it back early")
@@ -214,7 +216,9 @@ def check_b1(tree: dict) -> list:
     if proc not in flat(tree[BACKEND]):
         problems.append("the backend does not hand the announcement out by proc address")
     body = body_of(tree[BACKEND], "void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,")
-    if not in_order(body, "ggml_sycl::unified_cache_clear_draft_announcement();", "for (size_t i = 0; i < n_devs;",
+    if not in_order(body, "ggml_sycl::unified_cache_clear_draft_announcement();",
+                    "ggml_sycl::unified_cache_announce_target_kv_shape(target->n_seq_max, target->kv_unified, "
+                    "target->swa_full);", "for (size_t i = 0; i < n_devs;",
                     "ggml_backend_dev_backend_reg(devs[i]) == ggml_backend_sycl_reg()",
                     "ggml_sycl::unified_cache_announce_draft_model(ctx->device, bytes[i] + rounding);"):
         problems.append("the announcement does not replace the earlier one with the SYCL devices' bytes")
@@ -426,12 +430,16 @@ MUTANTS = [
      " || (mparams.n_gpu_layers == 0 && params.devices.empty())", ""),
     ("announced-after-the-call", "C3", COMMON,
      "        announce = proc;  // first, so that a throw inside the call still takes the announcement back\n"
-     "        proc(draft.devs.data(), draft.bytes.data(), draft.devs.size(), draft.n_layer, draft.n_weights);\n",
-     "        proc(draft.devs.data(), draft.bytes.data(), draft.devs.size(), draft.n_layer, draft.n_weights);\n"
+     "        proc(draft.devs.data(), draft.bytes.data(), draft.devs.size(), draft.n_layer, draft.n_weights, &target);\n",
+     "        proc(draft.devs.data(), draft.bytes.data(), draft.devs.size(), draft.n_layer, draft.n_weights, &target);\n"
      "        announce = proc;\n"),
     ("measured-with-a-context", "C1", COMMON,
      "common_measure_model_memory(dft.params.model.get_paths(),", "dft.measure_with_context("),
-    ("never-taken-back", "C3", COMMON, "            announce(nullptr, nullptr, 0, 0, 0);\n", ""),
+    ("never-taken-back", "C3", COMMON, "            announce(nullptr, nullptr, 0, 0, 0, nullptr);\n", ""),
+    ("told-one-sequence", "C3", COMMON, "{ cparams.n_seq_max, cparams.kv_unified,", "{ 1, cparams.kv_unified,"),
+    ("target-shape-dropped", "B1", BACKEND,
+     "        ggml_sycl::unified_cache_announce_target_kv_shape(target->n_seq_max, target->kv_unified, "
+     "target->swa_full);\n", ""),
     ("measurement-failure-throws", "C3", COMMON,
      "    } catch (const std::exception & e) {\n        LOG_WRN(\"%s: could not measure the draft model",
      "    } catch (const std::bad_alloc & e) {\n        LOG_WRN(\"%s: could not measure the draft model"),

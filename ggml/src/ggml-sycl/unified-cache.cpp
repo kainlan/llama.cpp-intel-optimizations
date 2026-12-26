@@ -4951,10 +4951,19 @@ onednn_graph_scratch_planned_shape unified_cache_plan_onednn_graph_scratch_shape
     return shape;
 }
 
+static const ggml_sycl_placement_envelope * placement_open_target_context(placement_kv_info &                  kv,
+                                                                          const ggml_sycl_placement_envelope * envelope,
+                                                                          ggml_sycl_placement_envelope &       opened);
+
 onednn_graph_scratch_planned_shape unified_cache_publish_planned_onednn_graph_scratch_shape(
     int                                  device_id,
-    const placement_kv_info &            kv_info,
-    const ggml_sycl_placement_envelope * envelope) {
+    const placement_kv_info &            load_kv_info,
+    const ggml_sycl_placement_envelope * load_envelope) {
+    // llama.cpp-ufix: of the context as an announced draft's target opens it, as the plan reads it, so a stage's write
+    // ahead of its zones equals the plan's
+    placement_kv_info                        kv_info = load_kv_info;
+    ggml_sycl_placement_envelope             opened{};
+    const ggml_sycl_placement_envelope *     envelope = placement_open_target_context(kv_info, load_envelope, opened);
     const onednn_graph_scratch_planned_shape shape = unified_cache_plan_onednn_graph_scratch_shape(kv_info, envelope);
     unified_cache_set_planned_onednn_graph_scratch_shape(device_id, shape.n_head_ctx_max, shape.n_head_swa_max,
                                                          shape.n_swa, shape.n_ubatch, shape.n_ctx);
@@ -31015,6 +31024,10 @@ struct draft_announcement {
     std::map<int, std::set<std::string>> logged;
     std::map<int, onednn_needs>          onednn;
     uint64_t                             terms_generation = 1;  // of unified_cache_draft_terms_owner()
+    // the target context's shape (unified_cache_announce_target_kv_shape), n_seq_max 0 when it was not told
+    uint32_t                             target_n_seq_max  = 0;
+    bool                                 target_kv_unified = false;
+    bool                                 target_swa_full   = false;
 };
 
 draft_announcement & the_draft_announcement() {
@@ -31030,6 +31043,14 @@ void unified_cache_announce_draft_model(int device_id, size_t bytes) {
     announcement.bytes[device_id] = bytes;
 }
 
+void unified_cache_announce_target_kv_shape(uint32_t n_seq_max, bool kv_unified, bool swa_full) {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    announcement.target_n_seq_max  = n_seq_max;
+    announcement.target_kv_unified = kv_unified;
+    announcement.target_swa_full   = swa_full;
+}
+
 void unified_cache_clear_draft_announcement() {
     const lifecycle::SlotToken owner = unified_cache_draft_terms_owner();
     // The terms first, with the announcement's lock free: the table has its own.
@@ -31040,6 +31061,7 @@ void unified_cache_clear_draft_announcement() {
         announcement.bytes.clear();
         announcement.logged.clear();
         announcement.onednn.clear();
+        announcement.target_n_seq_max = 0;
         ++announcement.terms_generation;
     }
     // The announced part of each device's hold goes last, after the owner is retired: a publish on another thread has
@@ -41532,19 +41554,56 @@ static void hold_moe_stream_ring_room(placement_plan &                       pla
                       unsettled, displaced / mb, placed_with / mb, groups_with, placed_without / mb, groups_without);
 }
 
+// llama.cpp-ufix: beside an announced draft a plan charges the KV the target's context will open with. A load is told
+// the context's size and micro-batch and not its sequences, and planned one: with more, the context's window KV was
+// larger than the plan's and came out of the room kept for the draft. Writes the announced shape over `kv` and returns
+// the envelope to plan with: `envelope`, or `opened` made from it. With no announced shape both stay as they are.
+static const ggml_sycl_placement_envelope * placement_open_target_context(placement_kv_info &                  kv,
+                                                                          const ggml_sycl_placement_envelope * envelope,
+                                                                          ggml_sycl_placement_envelope &       opened) {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    if (announcement.bytes.empty() || announcement.target_n_seq_max == 0) {
+        return envelope;
+    }
+    kv.n_seq_max  = announcement.target_n_seq_max;
+    kv.kv_unified = announcement.target_kv_unified;
+    kv.swa_full   = announcement.target_swa_full;
+    // llama pads each split stream's share of the context to 256 cells (llama_cparams_set_sequence_layout), so n_seq_max
+    // streams can hold more than n_ctx_context, which is padded for one.
+    if (!kv.kv_unified) {
+        kv.n_ctx_context = GGML_PAD(kv.n_ctx_context / kv.n_seq_max, 256u) * kv.n_seq_max;
+    }
+    if (envelope == nullptr) {
+        return nullptr;
+    }
+    opened           = *envelope;
+    opened.n_seq_max = announcement.target_n_seq_max;
+    return &opened;
+}
+
 placement_plan compute_placement_plan(const std::vector<placement_tensor_info> & tensor_inventory,
                                       size_t                                     vram_budget,
                                       int                                        device_id,
-                                      const placement_kv_info &                  kv_info,
-                                      const ggml_sycl_placement_envelope *       envelope,
+                                      const placement_kv_info &                  load_kv_info,
+                                      const ggml_sycl_placement_envelope *       load_envelope,
                                       int                                        n_experts,
                                       size_t                                     host_budget,
                                       const ring_lease *                         coverage_pin) {
+    placement_kv_info                    kv_info = load_kv_info;
+    ggml_sycl_placement_envelope         opened{};
+    const ggml_sycl_placement_envelope * envelope = placement_open_target_context(kv_info, load_envelope, opened);
     if (envelope != nullptr) {
         GGML_LOG_INFO(
             "[PLACEMENT] envelope (from sycl-snapshot): n_ctx=%u n_ubatch=%u n_seq_max=%u flash_attn_type=%s\n",
             envelope->n_ctx, envelope->n_ubatch, envelope->n_seq_max,
             placement_envelope_fa_name(envelope->flash_attn_type));
+    }
+    if (envelope != load_envelope) {
+        GGML_LOG_INFO(
+            "[PLACEMENT] a draft model is announced: the KV is charged as the target's context opens it (n_seq_max=%u "
+            "kv_unified=%d swa_full=%d)\n",
+            kv_info.n_seq_max, kv_info.kv_unified ? 1 : 0, kv_info.swa_full ? 1 : 0);
     }
     const planner_published_terms terms_before_plan = planner_published_terms::snapshot(device_id);
     placement_plan                plan;
@@ -43149,8 +43208,8 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
                                          const std::vector<placement_tensor_info> & tensor_inventory,
                                          int                                        n_layers,
                                          multi_gpu_mode                             mode,
-                                         const placement_kv_info &                  kv_info,
-                                         const ggml_sycl_placement_envelope *       envelope,
+                                         const placement_kv_info &                  load_kv_info,
+                                         const ggml_sycl_placement_envelope *       load_envelope,
                                          int                                        n_experts,
                                          size_t                                     host_budget,
                                          const ring_lease *                         coverage_pin) {
@@ -43158,9 +43217,12 @@ placement_plan compute_multi_device_plan(const std::vector<device_budget> &     
     if (device_budgets.size() <= 1) {
         const int    dev    = device_budgets.empty() ? 0 : device_budgets[0].device_id;
         const size_t budget = device_budgets.empty() ? 0 : device_budgets[0].vram_budget;
-        return compute_placement_plan(tensor_inventory, budget, dev, kv_info, envelope, n_experts, host_budget,
-                                      coverage_pin);
+        return compute_placement_plan(tensor_inventory, budget, dev, load_kv_info, load_envelope, n_experts,
+                                      host_budget, coverage_pin);
     }
+    placement_kv_info                    kv_info = load_kv_info;
+    ggml_sycl_placement_envelope         opened{};
+    const ggml_sycl_placement_envelope * envelope = placement_open_target_context(kv_info, load_envelope, opened);
 
     const size_t n_devs = device_budgets.size();
 

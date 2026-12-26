@@ -406,9 +406,15 @@ Where the announced figure can be off:
 
 The rule is `placement_plan_keep_draft_room()`, in one place for the single- and multi-device planners:
 
-- The plan is first the one the target gets alone. Then weights that are only gathered from (`get_rows_only`, the token
-  table) move to the host until the zone has the announced room free: the smallest one that covers what is short, else
-  the largest, and again.
+- The plan is first the one the target gets alone, with its KV charged as its context will open it (next point). Then
+  weights that are only gathered from (`get_rows_only`, the token table) move to the host until the zone has the
+  announced room free: the smallest one that covers what is short, else the largest, and again.
+- A load is told the context's size and micro-batch and not the rest of its KV shape, so it planned one sequence. A
+  context with more allocates a larger window KV, and the difference came out of the kept room (Glimmer 30B Q8_0 at
+  `-c 16384 -np 4` on the B70: 244 MB of it). The announcement therefore also carries the sequences and the unified and
+  full-window flags (`ggml_sycl_target_kv_shape`), and while it stands the target's plan charges its KV at them
+  (`placement_open_target_context`); one INFO line says so (llama.cpp-ufix). Split streams are also padded as llama pads
+  them, each sequence's share to 256 cells.
 - Nothing else moves. A draft that costs the target a layer, a layer's KV or an expert is worse than one without room,
   so what the tables cannot free the draft does without. The room is kept beside the KV's allocation slack
   (`kv_alloc_slack_per_layer`, 64 KiB for each KV layer on the device): the planner charges a KV layer its bytes, and

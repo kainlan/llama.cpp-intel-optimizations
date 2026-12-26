@@ -1029,6 +1029,97 @@ void test_draft_room_gives_way_to_kv(mock_arena & m) {
     unified_cache_clear_draft_announcement();
 }
 
+// llama.cpp-ufix: the target's context opens with more sequences than the load is told, so its window KV is larger
+// than one sequence's, and the difference came out of the room kept for the draft. With the context's shape announced,
+// the kept room is still free once that context holds its KV.
+void test_draft_room_charges_the_kv_the_context_opens_with(mock_arena & m) {
+    constexpr uint32_t SEQS = 4, CONTEXT = 2048;
+    m.cache->begin_model_load(0);
+    unified_cache_clear_draft_announcement();
+
+    placement_kv_info load = target_kv(KV_N_CTX);
+    load.layer_kind.assign(8, GGML_SYCL_KV_LAYER_SWA);
+    load.n_swa                = 128;
+    load.n_ctx_context        = CONTEXT;
+    placement_kv_info context = load;  // as the context is built
+    context.n_ctx             = CONTEXT;
+    context.n_seq_max         = SEQS;
+    context.kv_unified        = true;
+    size_t demand             = 0;
+    for (uint32_t l = 0; l < 8; ++l) {
+        demand += context.kv_bytes_for_layer(l) + kv_alloc_slack_per_layer;
+    }
+
+    ggml_sycl_placement_envelope envelope{};
+    envelope.n_seq_max = 1;              // what a load is told
+    auto inventory     = target_inventory(m, REST_ROOMY_MB, "attn_q");
+    inventory.erase(inventory.begin());  // token_embd.weight
+    const auto plan = [&]() {
+        return compute_placement_plan(inventory, MOCK_BUDGET, DEVICE, load, &envelope, 0, SIZE_MAX);
+    };
+    const auto plan_two = [&]() {
+        const std::vector<device_budget> two = {
+            { DEVICE,     MOCK_BUDGET, MOCK_BUDGET, 1.0, true  },
+            { DEVICE + 1, 0,           MOCK_BUDGET, 1.0, false },
+        };
+        return compute_multi_device_plan(two, inventory, 8, multi_gpu_mode::HYBRID, load, &envelope, 0, SIZE_MAX);
+    };
+    const auto left_after_context = [&](const placement_plan & p) {
+        return kv_draft_room_left(p.draft_kept_for(DEVICE), kv_headroom_of(m, p), demand);
+    };
+
+    unified_cache_announce_draft_model(DEVICE, m.scaled(1000));  // more than the plan leaves
+    const placement_plan blind     = plan();
+    const placement_plan blind_two = plan_two();
+    CHECK(blind.draft_kept_for(DEVICE) > 0 && left_after_context(blind) < blind.draft_kept_for(DEVICE),
+          "control: told one sequence, the context's KV takes from the kept room");
+    unified_cache_announce_target_kv_shape(SEQS, true, false);
+    const placement_plan told = plan();
+    CHECK(told.planner_n_seq_max == SEQS && told.planner_kv_unified, "the plan is made for the context's shape");
+    CHECK(told.draft_kept_for(DEVICE) > 0 && left_after_context(told) == told.draft_kept_for(DEVICE),
+          "the context's KV takes nothing of the kept room");
+    CHECK(residencies(told) == residencies(blind), "and the charge moves no weight");
+    const placement_plan told_two = plan_two();
+    CHECK(told_two.planner_n_seq_max == SEQS &&
+              told_two.device_kv_vram_bytes(DEVICE) > blind_two.device_kv_vram_bytes(DEVICE),
+          "the plan for two devices charges the window at the context's sequences too");
+
+    // Split streams: llama pads each sequence's share to 256 cells, so 3 sequences of a 600-cell context hold 3 x 256.
+    // Small enough that its KV leaves the draft some of the room, so the room is what shows the cells charged.
+    placement_kv_info split = load;
+    split.layer_kind.assign(8, GGML_SYCL_KV_LAYER_FULL);
+    split.n_swa                     = 0;
+    split.n_ctx                     = KV_N_CTX / 4;
+    split.n_ctx_context             = 600;
+    placement_kv_info split_context = split;
+    split_context.n_ctx             = 3 * 256;
+    split_context.n_seq_max         = 3;
+    split_context.kv_unified        = false;
+    size_t split_demand             = 0;
+    for (uint32_t l = 0; l < 8; ++l) {
+        split_demand += split_context.kv_bytes_for_layer(l) + kv_alloc_slack_per_layer;
+    }
+    unified_cache_announce_target_kv_shape(3, false, false);
+    const placement_plan padded = compute_placement_plan(inventory, MOCK_BUDGET, DEVICE, split, &envelope, 0, SIZE_MAX);
+    CHECK(padded.draft_kept_for(DEVICE) > 0 &&
+              kv_draft_room_left(padded.draft_kept_for(DEVICE), kv_headroom_of(m, padded), split_demand) ==
+                  padded.draft_kept_for(DEVICE),
+          "split streams are charged the cells llama pads them to");
+    // the stage publishes the attention shape ahead of its plan and sizes the zones from it: the same cells
+    CHECK(
+        unified_cache_publish_planned_onednn_graph_scratch_shape(DEVICE, split, &envelope).n_ctx == split_context.n_ctx,
+        "and the attention scratch shape ahead of the plan is of those cells");
+
+    // the shape counts only beside an announced draft, and goes with the announcement
+    unified_cache_clear_draft_announcement();
+    unified_cache_announce_target_kv_shape(SEQS, true, false);
+    CHECK(plan().planner_n_seq_max == 1, "without a draft the plan is the one it was");
+    unified_cache_clear_draft_announcement();
+    unified_cache_announce_draft_model(DEVICE, 1);
+    CHECK(plan().planner_n_seq_max == 1, "a withdrawn announcement forgets the shape");
+    unified_cache_clear_draft_announcement();
+}
+
 // The plan's forecast of the context's host-tier KV (kv_context_host_bytes) is what the runtime's fit keeps on the
 // host: that context's KV may take the room kept for the draft, so the forecast counts the room as free. A plan that
 // holds a context room leaves the draft only what that room did not take, so the two meet where the room is refused by
@@ -1545,6 +1636,7 @@ int run_arena_cases() {
     test_draft_room_picks_tables(m);
     test_draft_room_leaves_the_kv_slack(m);
     test_draft_room_gives_way_to_kv(m);
+    test_draft_room_charges_the_kv_the_context_opens_with(m);
     test_draft_room_host_kv_forecast(m);
     test_draft_room_on_a_full_host(m);
     test_draft_room_host_budget(m);

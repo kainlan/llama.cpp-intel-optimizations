@@ -10671,6 +10671,11 @@ size_t unified_cache_kv_weight_capacity(int      device_id,
 void   unified_cache_announce_draft_model(int device_id, size_t bytes);
 void   unified_cache_clear_draft_announcement();
 size_t unified_cache_draft_model_bytes(int device_id);
+
+// llama.cpp-ufix: the sequences and the unified and full-window flags the target's context will open with, as the
+// program that announces the draft knows them. While a draft is announced a plan charges its KV at these; n_seq_max 0
+// leaves a plan as it is. unified_cache_clear_draft_announcement() forgets them.
+void                 unified_cache_announce_target_kv_shape(uint32_t n_seq_max, bool kv_unified, bool swa_full);
 // llama.cpp-5ozz: what the announced draft's own load will ask of the zones. The target's zones cannot be rebuilt
 // once it is live, so they are sized to hold both: the draft's dense scratch inputs are stored in the owner table
 // under unified_cache_draft_terms_owner(), and its oneDNN pair and Graph shape here. All are dropped by
