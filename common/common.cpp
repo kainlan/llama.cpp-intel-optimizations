@@ -2005,8 +2005,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         cparams.samplers   = pimpl->samplers_seq_config.data();
         cparams.n_samplers = pimpl->samplers_seq_config.size();
     } else if (params.card_sampling && !cparams.embeddings) {
-        // the context takes these chains now, so that it plans its memory with them. Not with embeddings, whose
-        // tasks take a chain out again
+        // the context takes these chains now, so that it plans its memory with them. Not with embeddings, where the server
+        // uses none
         const int32_t candidates = common_sampler_get_card_candidates(pimpl->samplers[0].get());
         const int32_t n_seq      = std::min((int32_t) cparams.n_seq_max, params.n_parallel);
 
@@ -2029,6 +2029,10 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         cparams.n_samplers     = 0;
         pimpl->card_candidates = 0;
         pimpl->card_chains.clear();
+        // the configs of those slots name the freed chains
+        for (int32_t i = 0; i < (int32_t) cparams.n_seq_max; ++i) {
+            pimpl->samplers_seq_config[i].sampler = common_sampler_get(pimpl->samplers[i].get());
+        }
 
         lctx = llama_init_from_model(model, cparams);
     }

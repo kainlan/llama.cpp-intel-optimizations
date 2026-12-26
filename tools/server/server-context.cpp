@@ -1312,7 +1312,7 @@ private:
     // --spec-draft-sampling coupled: what cannot use it is logged once
     bool coupled_backend_logged = false;
     bool coupled_draw_logged    = false;
-    bool card_off               = false;  // a compute failed with a card chain: no slot gets one until a reload
+    bool card_off               = false;  // no card chain until a reload: embeddings, or a failed compute
 
     // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
     bool can_share_prompt = false;
@@ -1559,9 +1559,11 @@ private:
         }
 
         params_base.card_sampling = true;  // the card chooses the token, see set_card_candidates()
-        card_off                  = false;
 
         llama_init = common_init_from_params(params_base);
+
+        // an embedding reads a row for every token: with a chain set, each of them would also take room for sampled rows
+        card_off = params_base.embedding;
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -5386,7 +5388,8 @@ private:
         });
 
         // -2 is a failed allocation too, and the card chains need memory of their own: take them out and go on with
-        // the whole row. The next decode reserves again
+        // the whole row. The next decode reserves again. If a later micro-batch failed, the retry is refused, since the
+        // earlier ones are in the memory: the request fails, the next one works
         if (ret == -2 &&
             std::any_of(slots.begin(), slots.end(), [](const auto & s) { return s.card_candidates > 0; })) {
             SRV_WRN("%s", "decode failed with the choice of the token in the graph, it is off until the next load\n");
