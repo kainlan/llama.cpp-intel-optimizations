@@ -97,9 +97,9 @@ struct spec_coupled_smpls {
 // output position is known here. With the drafter's scores read as the target's logits, its best guess is
 // argmax(score + T * g), so T * g is added to the score of every candidate at every position, after every predecessor.
 // The chain then takes the best of these, as a greedy chain takes the best score. A tree ranks them by the softmax at
-// --spec-draft-tree-temp, which reads that temperature as the drafter's error in score units: a child that wins under
-// the drafter's scores with this noise is more likely than the softmax of its score says, the more so the larger T is
-// against the error. As T goes to 0 both are the greedy draft.
+// --spec-draft-tree-temp: the probability that a child wins if the target's logit is the drafter's score plus that
+// temperature times a Gumbel error. Noise that sets a child apart from its siblings makes it more likely than its score
+// alone says, noise that brings them together less likely. As T goes to 0 both are the greedy draft.
 static void spec_add_noise(
         std::vector<float> & dst,
         const float * rows,
@@ -118,6 +118,33 @@ static void spec_add_noise(
             }
         }
     }
+}
+
+// --spec-draft-p-min of a coupled draft, for the drafters that sample their tokens: the probability of the drafted
+// token among the drafter's scores with the noise, as the dflash2 chain reads it. cur_p holds draft logit / T and the
+// pick is the best of draft logit / T + g, so the scores with the noise are T times those sums
+static float spec_coupled_p(
+        const common_sampler * smpl,
+        const llama_token_data_array & cur_p,
+        llama_token id,
+        const common_speculative_draft_params & dp) {
+    const int32_t pos = common_sampler_get_pos(smpl);
+
+    std::vector<double> value(cur_p.size);
+    double value_id = 0.0;
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        value[i] = cur_p.data[i].logit + common_sampler_gumbel(dp.seed, pos, cur_p.data[i].id, 0);
+        if (cur_p.data[i].id == id) {
+            value_id = value[i];
+        }
+    }
+
+    // id has the largest value, so no term overflows
+    double sum = 0.0;
+    for (const double v : value) {
+        sum += std::exp(dp.temp * (v - value_id));
+    }
+    return (float) (1.0 / sum);
 }
 
 const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
@@ -529,7 +556,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 const llama_token id    = drawn ? id_sampled : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                const float p = dparams.at(seq_id).coupled_pos >= 0 && params.p_min > 0.0f ?
+                    spec_coupled_p(smpl, *cur_p, id, dparams.at(seq_id)) : cur_p->data[0].p;
+                if (p < params.p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2688,7 +2717,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const llama_token id    = drawn ? id_sampled : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                const float p = dparams.at(seq_id).coupled_pos >= 0 && params.p_min > 0.0f ?
+                    spec_coupled_p(smpl, *cur_p, id, dparams.at(seq_id)) : cur_p->data[0].p;
+                if (p < params.p_min) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
