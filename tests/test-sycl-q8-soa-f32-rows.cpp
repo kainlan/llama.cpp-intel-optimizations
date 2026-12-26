@@ -13,6 +13,8 @@
 // Run:  ONEAPI_DEVICE_SELECTOR=opencl:cpu ./build/bin/test-sycl-q8-soa-f32-rows
 // Exit 77 when no SYCL CPU device with fp16 is visible; a skip is not a pass.
 
+// block_q8_0, the reference layout.
+#define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
 #include "ggml-sycl/q8-scale-plane.hpp"
 #include "ggml-sycl/q8-soa-f32-rows.hpp"

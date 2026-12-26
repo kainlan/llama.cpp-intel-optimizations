@@ -65509,9 +65509,9 @@ static void ggml_sycl_dequant_q8_0_soa_to_f32(ggml_backend_sycl_context &     ct
                                               int64_t                         row_diff,
                                               float *                         dst_f32,
                                               const queue_ptr &               stream) {
-    void *                 plane    = nullptr;
-    ggml_sycl::mem_handle  owner    = ggml_sycl_own_soa_plane(src0, ctx.device, loaded, &plane);
-    const sycl::usm::alloc ptr_type = plane ? ggml_sycl_get_alloc_type(plane) : sycl::usm::alloc::unknown;
+    void *                 plane       = nullptr;
+    ggml_sycl::mem_handle  plane_owner = ggml_sycl_own_soa_plane(src0, ctx.device, loaded, &plane);
+    const sycl::usm::alloc ptr_type    = plane ? ggml_sycl_get_alloc_type(plane) : sycl::usm::alloc::unknown;
     if (ptr_type != sycl::usm::alloc::device && ptr_type != sycl::usm::alloc::shared) {
         const char * reason = "mul_mat's fp32 arm: the Q8_0 SOA plane has no device owner the arm can hold";
         GGML_LOG_ERROR("[SYCL] %s: %s\n", reason, src0->name);
@@ -65529,8 +65529,8 @@ static void ggml_sycl_dequant_q8_0_soa_to_f32(ggml_backend_sycl_context &     ct
     });
     // The owner is held until the kernel's reads complete. Recording lands it in the graph's sink for the graph's life;
     // the event is unused there.
-    sycl::event       read_done = g_ggml_sycl_graph_recording ? sycl::event{} : kernel;
-    ggml_sycl::retain_handles_until_event({ std::move(owner) }, std::move(read_done));
+    sycl::event       plane_read_done = g_ggml_sycl_graph_recording ? sycl::event{} : kernel;
+    ggml_sycl::retain_handles_until_event({ std::move(plane_owner) }, std::move(plane_read_done));
 }
 
 static ggml_sycl::zone_onednn_pp_chunks ggml_sycl_q4_0_chunked_f16_weight(const ggml_tensor * src0, int device);

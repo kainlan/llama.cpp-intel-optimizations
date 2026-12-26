@@ -1022,10 +1022,12 @@ set_tests_properties(test-sycl-q8-soa-fp16-sg4-eligible PROPERTIES LABELS "main;
 
 # llama.cpp-ppzd: the Q8_0 SOA read of MUL_MAT's fp32 dequant arm (ggml-sycl/q8-soa-f32-rows.hpp) against ggml's own
 # Q8_0 dequantisation. It builds the kernel for itself and runs it on the SYCL CPU device: no model, no card and no
-# backend library. The op through the backend is in test-sycl-q8-0-soa-kbn-backend.
+# backend library. The op through the backend is in test-sycl-q8-0-soa-kbn-backend. Do not link ggml here: that
+# brings in libggml-sycl, whose image of this inline kernel has the same name and carries a GPU-only build option
+# that the CPU compiler rejects.
 if (GGML_SYCL)
     add_executable(test-sycl-q8-soa-f32-rows test-sycl-q8-soa-f32-rows.cpp)
-    target_link_libraries(test-sycl-q8-soa-f32-rows PRIVATE ggml ggml-base)
+    target_link_libraries(test-sycl-q8-soa-f32-rows PRIVATE ggml-base)
     target_include_directories(test-sycl-q8-soa-f32-rows PRIVATE
         ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
     target_compile_options(test-sycl-q8-soa-f32-rows PRIVATE "-fsycl" "-Wno-narrowing")
