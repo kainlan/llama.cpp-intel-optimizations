@@ -7166,13 +7166,16 @@ if (IntelSYCL_FOUND)
 endif()
 set_target_properties(test-sycl-dflash-conv-device PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_test(NAME test-sycl-dflash-conv-device COMMAND test-sycl-dflash-conv-device)
-set_tests_properties(test-sycl-dflash-conv-device PROPERTIES
+# the same cases with the site's mask bit cleared: it must not run, and its totals must not move
+add_test(NAME test-sycl-dflash-conv-device-masked COMMAND test-sycl-dflash-conv-device)
+set_tests_properties(test-sycl-dflash-conv-device test-sycl-dflash-conv-device-masked PROPERTIES
     LABELS "sycl;fusion;device;B70;model"
     SKIP_RETURN_CODE 77
     RUN_SERIAL TRUE
     ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
     TIMEOUT 600
 )
+set_property(TEST test-sycl-dflash-conv-device-masked APPEND PROPERTY ENVIRONMENT "GGML_SYCL_FUSION_MASK=0xFFFFF7FF")
 
 # The 8-bit FFN kernels (q4-int8-prompt.cpp, llama.cpp-s9j7) on the B70: the quantiser, the joint gate+up+SwiGLU
 # kernel and the down kernel against the host reference of the trial, over random, extreme and zero-block

@@ -15,6 +15,13 @@
 // Every decline here is at one row, where it is expected, so no decline may reach the log at WARN. The path's own WARN
 // must reach it, which shows the log is watched.
 //
+// A recorded arm runs the chain as a check batch, which the backend treats as decode and records, on a backend of its
+// own. The first run is a warm-up and the second records, both walked; the third and fourth must add nothing to the
+// site's totals, which shows a replay, and every run must give the bytes of the ops on new inputs.
+//
+// With bit 11 of GGML_SYCL_FUSION_MASK cleared (a second ctest registration) the site must not run at all, and the
+// totals must stay where they are.
+//
 // The builder takes the hidden rows as the first operand of each product (it took the weights before). A third graph
 // holds the ops in the old order, and it must equal the reference byte for byte too.
 //
@@ -34,6 +41,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -299,6 +307,47 @@ int chain_splits(ggml_backend_t sycl_backend, ggml_tensor * base, int64_t n_bloc
     return ggml_backend_sched_get_n_splits(sched.get());
 }
 
+// The chain as a check batch: the backend records the graph and replays it. Returns the number of failed checks.
+int check_recorded(ggml_tensor * base, int64_t n_blocks, int64_t block, bool masked) {
+    // a backend of its own, so the warm-up and the recording do not depend on what ran before
+    std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_sycl_init(0), &ggml_backend_free);
+    require(backend != nullptr, "SYCL backend init failed");
+    ggml_backend_reg_t reg  = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend.get()));
+    using set_check_batch_t = void (*)(ggml_backend_t, bool);
+    auto set_check_batch    = reinterpret_cast<set_check_batch_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_set_check_batch"));
+    require(set_check_batch != nullptr, "the backend has no ggml_backend_sycl_set_check_batch");
+
+    const int64_t cols = base->ne[0];
+    const int64_t rows = n_blocks * block;
+    chain_graph   ref(backend.get(), base, n_blocks, block, 0, READER_NONE, DFLASH_CONV_SECOND_READER_WALL);
+    chain_graph   fused(backend.get(), base, n_blocks, block, 0, READER_NONE, DFLASH_CONV_WHOLE);
+
+    xorshift g;
+    g.s += 1;
+    uint64_t walked[4] = {};
+    size_t   bad       = 0;
+    for (int run = 0; run < 4; ++run) {
+        const inputs in     = { "recorded", values(g, size_t(cols * rows), 0),
+                                values(g, size_t(2 * kernel * cols / group_size * rows), 0), values(g, size_t(cols), 0) };
+        const auto   want   = ref.run(backend.get(), in);
+        const totals before = totals::now();
+        set_check_batch(backend.get(), true);
+        const auto got = fused.run(backend.get(), in);
+        set_check_batch(backend.get(), false);
+        const totals after = totals::now();
+        walked[run]        = after.fused - before.fused;
+        size_t first       = 0;
+        bad += differing(got, want, first) + (after.declined - before.declined);
+    }
+    const uint64_t total = walked[0] + walked[1] + walked[2] + walked[3];
+    const bool     ok    = bad == 0 && (masked ? total == 0 : total >= 1 && walked[2] == 0 && walked[3] == 0);
+    std::fprintf(stderr, "recorded: cols %4lld blocks %lld x %2lld: differ=%zu walks %d %d %d %d%s\n", (long long) cols,
+                 (long long) n_blocks, (long long) block, bad, (int) walked[0], (int) walked[1], (int) walked[2],
+                 (int) walked[3], ok ? "" : "  FAIL");
+    return ok ? 0 : 1;
+}
+
 // the backend's log lines that name this site, by kind
 struct site_log {
     int active   = 0;
@@ -322,7 +371,9 @@ int main() {
             std::fprintf(stderr, "SKIP: no usable SYCL device\n");
             return LLAMA_TEST_EXIT_SKIP;
         }
-        site_log log;
+        const char * mask   = std::getenv("GGML_SYCL_FUSION_MASK");
+        const bool   masked = mask && (std::strtoul(mask, nullptr, 0) & (1ul << 11)) == 0;
+        site_log     log;
         ggml_log_set(site_log::take, &log);
         std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(ggml_backend_sycl_init(0),
                                                                             &ggml_backend_free);
@@ -407,10 +458,11 @@ int main() {
 
                         const bool ref_ran_ops =
                             before_fused.fused == before_ref.fused && before_fused.declined == before_ref.declined;
-                        const bool site_ran = declines ? after_fused.fused == before_fused.fused &&
-                                                             after_fused.declined > before_fused.declined :
-                                                         after_fused.fused > before_fused.fused &&
-                                                             after_fused.declined == before_fused.declined;
+                        // three runs, and each either ran the site or declined it
+                        const uint64_t want_fused    = masked || declines ? 0 : 3;
+                        const uint64_t want_declined = !masked && declines ? 3 : 0;
+                        const bool     site_ran      = after_fused.fused - before_fused.fused == want_fused &&
+                                              after_fused.declined - before_fused.declined == want_declined;
 
                         // Negative control: another coefficient for tap 0 of group 0, row 0, on this side.
                         bool control = true;
@@ -425,12 +477,13 @@ int main() {
                         if (!ok) {
                             ++failed;
                         }
+                        const char * const arm = masked ? "ops" : declines ? "declined" : "one launch";
                         std::fprintf(
                             stderr,
                             "cols %4lld blocks %lld x %2lld side %d %-8s: %s differ=%zu operand_order_differ=%zu"
                             "%s%s%s\n",
                             (long long) cols, (long long) shape.n_blocks, (long long) shape.block, side,
-                            reader_names[after], declines ? "declined" : "one launch", bad, order_bad,
+                            reader_names[after], arm, bad, order_bad,
                             ref_ran_ops ? "" : "  FAIL: the reference ran the site",
                             site_ran ? "" : "  FAIL: the site did not run as expected",
                             control ? "" : "  FAIL: a changed coefficient changed nothing");
@@ -439,10 +492,17 @@ int main() {
             }
         }
 
+        {
+            weight base(backend.get(), 6656);
+            failed += check_recorded(base.t, 1, 16, masked);
+            failed += check_recorded(base.t, 2, 8, masked);
+            cases += 2;
+        }
+
         ggml_log_set(nullptr, nullptr);
-        if (log.active != 1 || log.declined != 0) {
-            std::fprintf(stderr, "FAIL: WARN lines of the site: %d path active (want 1), %d declined (want 0)\n",
-                         log.active, log.declined);
+        if (log.active != (masked ? 0 : 1) || log.declined != 0) {
+            std::fprintf(stderr, "FAIL: WARN lines of the site: %d path active (want %d), %d declined (want 0)\n",
+                         log.active, masked ? 0 : 1, log.declined);
             return 1;
         }
         if (failed) {
