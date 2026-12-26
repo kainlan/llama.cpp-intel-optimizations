@@ -430,9 +430,12 @@ def check_d1(tree: dict) -> list:
                      "inventory,")
     needs = body_of(tree[BACKEND], "static void ggml_sycl_announce_draft_zone_needs(int device, "
                     "const ggml_sycl_draft_measure & measure)")
-    if ('if (t.name.rfind("blk.", 0) == 0) { measure.layer_weight_bytes += t.size;' not in record or
-            "unified_cache_announce_draft_layers(measure.layer_weight_bytes, measure.n_layer);" not in needs):
-        problems.append("the line on what a draft does not get is not told the draft's layers")
+    if (('measure.weight_bytes += t.size; if (t.name.rfind("blk.", 0) == 0) { measure.layer_weight_bytes += t.size; '
+         "measure.n_layer = std::max(measure.n_layer, "
+         "static_cast<uint32_t>(std::atoi(t.name.c_str() + 4)) + 1);") not in record or
+            "unified_cache_announce_draft_layers(measure.weight_bytes, measure.layer_weight_bytes, measure.n_layer);"
+            not in needs):
+        problems.append("the cap choice and the line on what a draft does not get are not told the draft's layers")
     return problems
 
 
@@ -582,7 +585,8 @@ MUTANTS = [
     ("load-starts-under-an-old-ceiling", "D1", BACKEND,
      "    options.graph_direct_cap_ceiling             = 0;\n", ""),
     ("draft-layers-not-announced", "D1", BACKEND,
-     "    ggml_sycl::unified_cache_announce_draft_layers(measure.layer_weight_bytes, measure.n_layer);\n", ""),
+     "    ggml_sycl::unified_cache_announce_draft_layers(measure.weight_bytes, measure.layer_weight_bytes, "
+     "measure.n_layer);\n", ""),
     ("ceiling-over-the-environment", "D2", CACHE,
      "        return static_cast<size_t>(env_mb) * 1024ull * 1024ull;\n    }\n    static constexpr size_t kOneGiB",
      "        return std::min(ceiling, static_cast<size_t>(env_mb) * 1024ull * 1024ull);\n    }\n"

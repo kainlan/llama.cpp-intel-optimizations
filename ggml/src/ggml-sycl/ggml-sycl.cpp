@@ -18085,8 +18085,8 @@ static bool compute_and_store_plan_for_inventory(ggml_backend_sycl_context * ctx
             case ggml_sycl_stage_ring_drop::REFUSED:
                 return false;
         }
-        // llama.cpp-ufix: an announced draft that does not fit gets smaller attention scratch where that makes it fit,
-        // and the load is planned again for it.
+        // llama.cpp-ufix: an announced draft that does not fit gets smaller attention scratch where that keeps more of
+        // it on the card, and the load is planned again for it.
         if (!ggml_sycl::unified_cache_plan_draft_scratch_cap(
                 ctx->device, plan_candidate, published_before, ggml_sycl_load_arena_options(),
                 [&] { return plan_single_device(candidate_with_room); }, &refusal)) {
@@ -139869,7 +139869,8 @@ struct ggml_sycl_draft_measure {
     ggml_sycl::zone_onednn_pp_pair                pair;
     ggml_sycl::onednn_graph_scratch_planned_shape graph;
     uint32_t                                      n_ubatch = 0;
-    // the draft's weights in its "blk." layers, and how many layers
+    // the draft's weights, those in its "blk." layers, and how many layers it has
+    size_t                                        weight_bytes       = 0;
     size_t                                        layer_weight_bytes = 0;
     uint32_t                                      n_layer            = 0;
 };
@@ -139900,9 +139901,11 @@ void ggml_backend_sycl_record_draft_measure(const ggml_sycl_tensor_inventory *  
     }
     const std::vector<ggml_sycl::placement_tensor_info> detail = ggml_sycl_inventory_planner_detail(inventory);
     measure.maxima             = ggml_sycl::zone_scoped_maxima(ggml_sycl::unified_cache_adapt_zone_inventory(detail));
+    measure.weight_bytes       = 0;
     measure.layer_weight_bytes = 0;
     measure.n_layer            = 0;
     for (const ggml_sycl::placement_tensor_info & t : detail) {
+        measure.weight_bytes += t.size;
         if (t.name.rfind("blk.", 0) == 0) {
             measure.layer_weight_bytes += t.size;
             measure.n_layer = std::max(measure.n_layer, static_cast<uint32_t>(std::atoi(t.name.c_str() + 4)) + 1);
@@ -139922,7 +139925,7 @@ static void ggml_sycl_announce_draft_zone_needs(int device, const ggml_sycl_draf
     const ggml_sycl::lifecycle::SlotToken owner = ggml_sycl::unified_cache_draft_terms_owner();
     (void) ggml_sycl_plan_load_dense_scratch(device, owner, measure.maxima, measure.n_ubatch);
     ggml_sycl::unified_cache_announce_draft_onednn(device, measure.pair, measure.graph);
-    ggml_sycl::unified_cache_announce_draft_layers(measure.layer_weight_bytes, measure.n_layer);
+    ggml_sycl::unified_cache_announce_draft_layers(measure.weight_bytes, measure.layer_weight_bytes, measure.n_layer);
     GGML_LOG_INFO(
         "[SYCL-PLAN] draft model on device %d: its load will ask a oneDNN pair of %.1f MB and dense scratch of its "
         "own, which the target's zones are sized to hold too\n",

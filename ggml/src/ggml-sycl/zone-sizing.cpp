@@ -1297,6 +1297,7 @@ size_t zone_onednn_graph_row_bytes(uint32_t n_head_ctx_max,
 size_t zone_draft_scratch_cap(size_t                                               base_cap,
                               size_t                                               row_bytes,
                               size_t                                               draft_bytes,
+                              const zone_draft_layers &                            layers,
                               const std::function<std::optional<size_t>(size_t)> & kept_at) {
     constexpr size_t MiB = 1024ull * 1024ull;
     if (draft_bytes == 0) {
@@ -1306,11 +1307,18 @@ size_t zone_draft_scratch_cap(size_t                                            
     if (!at_base || *at_base >= draft_bytes) {
         return base_cap;
     }
-    size_t held = base_cap;
+    // the draft's whole layers on the card when it keeps `kept` bytes for it
+    const auto on_card = [&](size_t kept) {
+        return layers.n_layer - zone_draft_layers_short(kept, layers);
+    };
+    size_t   best        = base_cap;
+    uint32_t best_layers = on_card(*at_base);
+    size_t   asked       = base_cap;
     for (const size_t cap : { 512 * MiB, 256 * MiB }) {
         if (cap >= base_cap || cap / 2 < row_bytes) {
             continue;
         }
+        asked                            = cap;
         const std::optional<size_t> kept = kept_at(cap);
         if (!kept) {
             break;
@@ -1318,21 +1326,25 @@ size_t zone_draft_scratch_cap(size_t                                            
         if (*kept >= draft_bytes) {
             return cap;
         }
-        held = cap;
+        // Where no cap keeps all of it: the most whole layers, a tie to the larger cap. This comparison is the choice.
+        if (on_card(*kept) > best_layers) {
+            best        = cap;
+            best_layers = on_card(*kept);
+        }
     }
-    if (held != base_cap) {
-        (void) kept_at(base_cap);  // the plan held is the default cap's again
+    if (asked != best) {
+        (void) kept_at(best);  // the plan held is the chosen cap's
     }
-    return base_cap;
+    return best;
 }
 
-uint32_t zone_draft_layers_short(size_t missing_bytes, size_t layer_weight_bytes, uint32_t n_layer) {
-    const size_t per_layer = n_layer == 0 ? 0 : layer_weight_bytes / n_layer;
-    if (per_layer == 0) {
+uint32_t zone_draft_layers_short(size_t card_bytes, const zone_draft_layers & draft) {
+    if (draft.layer_weight_bytes == 0 || draft.n_layer == 0 || card_bytes >= draft.weight_bytes) {
         return 0;
     }
-    const size_t layers = missing_bytes / per_layer + (missing_bytes % per_layer != 0);
-    return static_cast<uint32_t>(std::min<size_t>(layers, n_layer));
+    const uint64_t scaled = uint64_t(draft.weight_bytes - card_bytes) * draft.n_layer;
+    const uint64_t layers = scaled / draft.layer_weight_bytes + (scaled % draft.layer_weight_bytes != 0);
+    return static_cast<uint32_t>(std::min<uint64_t>(layers, draft.n_layer));
 }
 
 bool zone_kept_onednn_warn_due(uint64_t latched_txn, uint64_t load_txn) {

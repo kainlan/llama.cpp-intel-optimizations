@@ -16,6 +16,8 @@
 //   ONEAPI_DEVICE_SELECTOR=opencl:cpu ./build/bin/test-sycl-two-model-placement --arena
 //   ONEAPI_DEVICE_SELECTOR=opencl:cpu ./build/bin/test-sycl-two-model-placement --zones-q4
 //   ONEAPI_DEVICE_SELECTOR=opencl:cpu ./build/bin/test-sycl-two-model-placement --zones-row
+//   ONEAPI_DEVICE_SELECTOR=opencl:cpu ./build/bin/test-sycl-two-model-placement --zones-cap
+//   ONEAPI_DEVICE_SELECTOR=opencl:cpu ./build/bin/test-sycl-two-model-placement --zones-cap-named <MB>
 
 #include "common.hpp"
 #include "ggml-backend-impl.h"
@@ -34,7 +36,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <sycl/sycl.hpp>
 #include <utility>
@@ -1084,6 +1088,23 @@ void test_draft_room_charges_the_kv_the_context_opens_with(mock_arena & m) {
               told_two.device_kv_vram_bytes(DEVICE) > blind_two.device_kv_vram_bytes(DEVICE),
           "the plan for two devices charges the window at the context's sequences too");
 
+    // A named micro-batch: a window layer holds it beside the window. Its KV is more than this target leaves, so on a
+    // smaller one, where some room is still kept beside it.
+    auto smaller = target_inventory(m, REST_ROOMY_MB - 600, "attn_q");
+    smaller.erase(smaller.begin());  // token_embd.weight
+    const size_t demand_planning = demand;
+    load.n_ubatch_context        = 1024;
+    context.n_ubatch             = 1024;
+    demand                       = 0;
+    for (uint32_t l = 0; l < 8; ++l) {
+        demand += context.kv_bytes_for_layer(l) + kv_alloc_slack_per_layer;
+    }
+    CHECK(demand > demand_planning, "control: the named micro-batch makes the window larger");
+    const placement_plan wide = compute_placement_plan(smaller, MOCK_BUDGET, DEVICE, load, &envelope, 0, SIZE_MAX);
+    CHECK(wide.draft_kept_for(DEVICE) > 0 && left_after_context(wide) == wide.draft_kept_for(DEVICE),
+          "and the micro-batch the caller named");
+    load.n_ubatch_context = 0;
+
     // Split streams: llama pads each sequence's share to 256 cells, so 3 sequences of a 600-cell context hold 3 x 256.
     // Small enough that its KV leaves the draft some of the room, so the room is what shows the cells charged.
     placement_kv_info split = load;
@@ -1624,57 +1645,87 @@ struct cap_run {
     int                      n_plans = 0;  // by the step
     size_t                   cap     = 0;  // after it
     zone_sizes               zones   = {};
-    std::vector<std::string> lines;        // the step's own, among those about the draft model
+    std::vector<std::string> lines;        // the step's own on the attention scratch
+    std::vector<std::string> room_lines;   // and on the room kept for the draft
 };
+
+// The arena of the --zones-cap cases: a target's zones at DEVICE for the attention shape of plan_beside_cap().
+unified_cache * cap_zones(sycl::queue & q) {
+    set_unified_cache_budget(ZONES_BUDGET);
+    unified_cache * cache = unified_cache_register_for_queue(DEVICE, q);
+    CHECK(cache != nullptr && cache->arena_active(), "the mock cache has an arena");
+    if (cache == nullptr || !cache->arena_active()) {
+        return nullptr;
+    }
+    // a small oneDNN pair: the ONEDNN zone is held to a quarter of the budget, and a large one would fill it by itself
+    unified_cache_set_planned_onednn_scratchpad_pair(DEVICE, 16 * MIB, 0);
+    unified_cache_set_planned_onednn_graph_scratch_shape(DEVICE, CAP_HEADS, CAP_HEADS, CAP_SWA, CAP_UBATCH, CAP_CTX);
+    CHECK(unified_cache_ensure_planned_arena_zones(DEVICE), "the target's zones build");
+    return cache;
+}
+
+// The load's plan with `wanted` bytes of a draft of `n_layer` layers announced (0: none), then the step. `on_replan`,
+// when set, is what a load's replan does beside the plan.
+cap_run run_cap_step(unified_cache &                               cache,
+                     size_t                                        wanted,
+                     uint32_t                                      n_layer,
+                     const std::function<void(placement_plan &)> & on_replan) {
+    unified_cache_clear_draft_announcement();
+    if (wanted != 0) {
+        unified_cache_announce_draft_model(DEVICE, wanted);
+        unified_cache_announce_draft_layers(wanted, wanted, n_layer);  // layers' weights and nothing else
+    }
+    const planner_published_terms published = planner_published_terms::snapshot(DEVICE);
+    cap_run                       r;
+    r.plan = plan_beside_cap(cache);
+    g_draft_lines.clear();
+    ggml_log_set(capture_draft_lines, nullptr);
+    zone_arena_refusal refusal;
+    r.ok = unified_cache_plan_draft_scratch_cap(
+        DEVICE, r.plan, published, zone_arena_ensure_options{},
+        [&] {
+            ++r.n_plans;
+            placement_plan next = plan_beside_cap(cache);
+            if (on_replan) {
+                on_replan(next);
+            }
+            return next;
+        },
+        &refusal);
+    ggml_log_set(nullptr, nullptr);
+    for (const std::string & line : g_draft_lines) {
+        if (line.find("attention scratch") != std::string::npos) {
+            r.lines.push_back(line);
+        } else if (line.find("of the shared zone free for the draft model") != std::string::npos) {
+            r.room_lines.push_back(line);
+        }
+    }
+    r.cap   = unified_cache_onednn_graph_scratch_direct_cap_bytes(DEVICE);
+    r.zones = sizes_of(cache);
+    return r;
+}
+
+// One WARN about the attention scratch, holding `text`.
+bool says(const cap_run & r, const char * text) {
+    return r.lines.size() == 1 && r.lines[0].rfind("WARN ", 0) == 0 && r.lines[0].find(text) != std::string::npos;
+}
 
 // llama.cpp-ufix: the step that gives an announced draft smaller attention scratch. The Graph shape's floor is far above
 // any cap, so the cap sizes the ONEDNN zone, and what a smaller one gives up the shared zone gets.
 void test_zones_draft_scratch_cap(sycl::queue & q) {
     set_mock_environment();
     unsetenv("GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB");
-    set_unified_cache_budget(ZONES_BUDGET);
-    unified_cache * cache = unified_cache_register_for_queue(DEVICE, q);
-    CHECK(cache != nullptr && cache->arena_active(), "the mock cache has an arena");
-    if (cache == nullptr || !cache->arena_active()) {
+    unified_cache * cache = cap_zones(q);
+    if (cache == nullptr) {
         return;
     }
-    // a small oneDNN pair: the ONEDNN zone is held to a quarter of the budget, and a large one would fill it by itself
-    unified_cache_set_planned_onednn_scratchpad_pair(DEVICE, 16 * MIB, 0);
-    unified_cache_set_planned_onednn_graph_scratch_shape(DEVICE, CAP_HEADS, CAP_HEADS, CAP_SWA, CAP_UBATCH, CAP_CTX);
-    CHECK(unified_cache_ensure_planned_arena_zones(DEVICE), "the target's zones build");
     const size_t     base_cap = unified_cache_onednn_graph_scratch_direct_cap_bytes(DEVICE);
     const zone_sizes built    = sizes_of(*cache);
     CHECK(base_cap > 256 * MIB, "the mock's cap has a smaller one under it");
 
-    // The load's plan with `wanted` bytes of a draft announced (0: none), then the step.
-    const auto run = [&](size_t wanted) {
-        unified_cache_clear_draft_announcement();
-        if (wanted != 0) {
-            unified_cache_announce_draft_model(DEVICE, wanted);
-            unified_cache_announce_draft_layers(800 * MIB, 8);
-        }
-        const planner_published_terms published = planner_published_terms::snapshot(DEVICE);
-        cap_run                       r;
-        r.plan = plan_beside_cap(*cache);
-        g_draft_lines.clear();
-        ggml_log_set(capture_draft_lines, nullptr);
-        zone_arena_refusal refusal;
-        r.ok = unified_cache_plan_draft_scratch_cap(
-            DEVICE, r.plan, published, zone_arena_ensure_options{},
-            [&] {
-                ++r.n_plans;
-                return plan_beside_cap(*cache);
-            },
-            &refusal);
-        ggml_log_set(nullptr, nullptr);
-        for (const std::string & line : g_draft_lines) {
-            if (line.find("attention scratch") != std::string::npos) {
-                r.lines.push_back(line);
-            }
-        }
-        r.cap   = unified_cache_onednn_graph_scratch_direct_cap_bytes(DEVICE);
-        r.zones = sizes_of(*cache);
-        return r;
+    std::function<void(placement_plan &)> on_replan;
+    const auto                            run = [&](size_t wanted, uint32_t n_layer = 8) {
+        return run_cap_step(*cache, wanted, n_layer, on_replan);
     };
     // What a later load's entry ensure does: no ceiling.
     const auto ensure_at = [&](size_t ceiling) {
@@ -1685,20 +1736,20 @@ void test_zones_draft_scratch_cap(sycl::queue & q) {
     const auto unmoved = [&](const cap_run & r) {
         return r.cap == base_cap && r.zones.onednn == built.onednn && r.zones.runtime == built.runtime;
     };
-    const auto says = [](const cap_run & r, const char * text) {
-        return r.lines.size() == 1 && r.lines[0].rfind("WARN ", 0) == 0 && r.lines[0].find(text) != std::string::npos;
-    };
     const size_t huge    = 4096 * MIB;
     const int    n_steps = base_cap > 512 * MIB ? 2 : 1;  // the smaller caps under the mock's own
 
     const cap_run none = run(0);
     CHECK(none.ok && none.n_plans == 0 && none.lines.empty() && unmoved(none), "no draft: nothing is done");
 
-    const cap_run never = run(huge);
+    // a draft of one layer: no cap adds a whole one
+    const cap_run never = run(huge, 1);
     const size_t  room  = never.plan.draft_kept_for(DEVICE);  // what the default cap leaves
-    CHECK(never.ok && unmoved(never) && room != 0, "a draft that no cap makes room for leaves the default cap");
+    CHECK(never.ok && unmoved(never) && room != 0, "a draft that no cap adds a layer of leaves the default cap");
     CHECK(never.n_plans == n_steps + 1, "each smaller cap was planned, and the default again");
-    CHECK(says(never, "about 8 of its 8 layers"), "one line says how many layers go to the CPU");
+    CHECK(says(never, "keeps another layer") && says(never, "about 1 of its 1 layers"),
+          "one line says how many layers go to the CPU");
+    CHECK(never.room_lines.empty(), "and the plans tried say nothing of the room");
 
     const cap_run exact = run(room);
     CHECK(exact.ok && exact.n_plans == 0 && exact.lines.empty() && unmoved(exact), "what fits changes nothing");
@@ -1708,6 +1759,8 @@ void test_zones_draft_scratch_cap(sycl::queue & q) {
     CHECK(over.ok && over.cap < base_cap && over.zones.onednn < built.onednn, "one byte more takes a smaller cap");
     CHECK(over.plan.draft_kept_for(DEVICE) == room + 1, "at which it is kept");
     CHECK(says(over, "is capped at"), "one line names the cap");
+    CHECK(over.room_lines.size() == 1 && over.room_lines[0].find("runs on the CPU") == std::string::npos,
+          "and the plan taken says what it keeps");
 
     CHECK(ensure_at(256 * MIB), "the zones at the smallest cap");
     unified_cache_announce_draft_model(DEVICE, huge);
@@ -1721,12 +1774,75 @@ void test_zones_draft_scratch_cap(sycl::queue & q) {
     CHECK(last.ok && last.cap == 256 * MIB && last.plan.draft_kept_for(DEVICE) == room_256, "just fits at 256");
     CHECK(ensure_at(0), "back to the default");
 
-    const cap_run short_one = run(room_256 + 1);
-    CHECK(short_one.ok && unmoved(short_one), "one byte short at 256 goes back to the default cap");
-    CHECK(short_one.plan.draft_kept_for(DEVICE) == room, "with the default cap's plan");
-    const size_t layers = (room_256 + 1 - room + 100 * MIB - 1) / (100 * MIB);
-    CHECK(says(short_one, ("about " + std::to_string(std::min<size_t>(layers, 8)) + " of its 8 layers").c_str()),
-          "and the line counts the layers from what is missing there");
+    // Short at every cap, with layers small enough that the smaller cap keeps more of them.
+    const cap_run part = run(room_256 + 1, 64);
+    CHECK(part.ok && part.cap == 256 * MIB && part.plan.draft_kept_for(DEVICE) == room_256,
+          "one byte short at 256: it still keeps more layers there");
+    CHECK(says(part, "is capped at 256 MB") && says(part, "still 0.1 MB short") &&
+              says(part, "about 1 of its 64 layers have their weights on the CPU"),
+          "and the line names the cap, what is short and the layers on the CPU");
+    CHECK(part.room_lines.size() == 1 && part.room_lines[0].find("runs on the CPU") != std::string::npos,
+          "with the line of the plan taken");
+    CHECK(ensure_at(0), "back to the default again");
+
+    // The same draft in one layer: no cap adds one.
+    const cap_run whole = run(room_256 + 1, 1);
+    CHECK(whole.ok && unmoved(whole) && whole.plan.draft_kept_for(DEVICE) == room, "the default cap and its plan");
+
+    // A trial rebuild whose teardown refuses before it frees anything: the arena stays, and the load goes on.
+    unified_cache_test_fail_next_arena_drain();
+    const cap_run refused = run(room + 1);
+    unified_cache_test_disarm_arena_teardown_failures();
+    CHECK(refused.ok && unmoved(refused) && refused.n_plans == 1, "the load goes on at the default cap, planned again");
+    CHECK(refused.plan.draft_kept_for(DEVICE) == room, "with the plan of that cap");
+    CHECK(says(refused, "cannot be made smaller for it here") && says(refused, "the scratch stays at"),
+          "one line says so");
+
+    // The rebuild back to the default refuses, after a smaller cap that added nothing: the load goes on at that cap.
+    on_replan = [armed = false](placement_plan &) mutable {
+        if (!armed) {
+            armed = true;
+            unified_cache_test_fail_next_arena_drain();
+        }
+    };
+    const cap_run stuck = run(room_256 + 1, 1);
+    on_replan           = nullptr;
+    unified_cache_test_disarm_arena_teardown_failures();
+    CHECK(stuck.ok && stuck.cap == 256 * MIB && stuck.n_plans == 2 && stuck.plan.draft_kept_for(DEVICE) == room_256,
+          "the cap and the plan stay as the last rebuild left them");
+    CHECK(says(stuck, "is capped at 256 MB"), "and the line names the cap in force");
+    CHECK(ensure_at(0), "back to the default after it");
+
+    // A plan at a smaller cap that asks the RUNTIME zone to grow for a named micro-batch's ring is not taken.
+    on_replan = [&](placement_plan & p) {
+        if (unified_cache_onednn_graph_scratch_direct_cap_bytes(DEVICE) < base_cap) {
+            p.explicit_ubatch.action = pp_moe_onednn_explicit_ubatch_action::GROW_ZONE;
+        }
+    };
+    const cap_run grow = run(room + 1);
+    on_replan          = nullptr;
+    CHECK(grow.ok && unmoved(grow) && grow.plan.draft_kept_for(DEVICE) == room, "the default cap stays");
+    CHECK(says(grow, "cannot be made smaller for it here"), "and the line says so");
+
+    // A replan that throws leaves the draft room's lines printing.
+    on_replan = [](placement_plan &) {
+        throw std::runtime_error("a replan that fails");
+    };
+    bool threw = false;
+    try {
+        (void) run(room + 1);
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    on_replan = nullptr;
+    CHECK(threw, "control: the replan threw");
+    g_draft_lines.clear();
+    ggml_log_set(capture_draft_lines, nullptr);
+    unified_cache_announce_draft_model(DEVICE, huge - MIB);
+    (void) plan_beside_cap(*cache);
+    ggml_log_set(nullptr, nullptr);
+    CHECK(g_draft_lines.size() == 1, "the next plan's line is printed");
+    CHECK(ensure_at(0), "back to the default at the end of it");
 
     // The cap holds as long as anything points into the arena.
     const cap_run held_small = run(room + 1);
@@ -1744,6 +1860,23 @@ void test_zones_draft_scratch_cap(sycl::queue & q) {
     alloc_owner   live = hold_arena();
     const cap_run busy = run(room + 1);
     CHECK(busy.ok && unmoved(busy), "a held arena keeps its cap and its zones");
+    unified_cache_clear_draft_announcement();
+}
+
+// llama.cpp-ufix: under a cap the environment names, the step tries none and says so. The variable is read once a
+// process, so this is a case of its own, set before the first read.
+void test_zones_draft_scratch_cap_named(sycl::queue & q) {
+    set_mock_environment();
+    const size_t    named = std::strtoull(std::getenv("GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB"), nullptr, 10) * MIB;
+    unified_cache * cache = cap_zones(q);
+    if (cache == nullptr) {
+        return;
+    }
+    const zone_sizes built = sizes_of(*cache);
+    const cap_run    r     = run_cap_step(*cache, 4096 * MIB, 8, nullptr);
+    CHECK(r.ok && r.n_plans == 0 && r.cap == named && r.zones.onednn == built.onednn, "nothing is tried");
+    CHECK(says(r, "cannot be made smaller for it here"), "and the line does not say a smaller cap was tried");
+    CHECK(says(r, "the scratch stays at") == (named != 0), "a scratch with no cap is not said to stay at one");
     unified_cache_clear_draft_announcement();
 }
 
@@ -1814,6 +1947,10 @@ int main(int argc, char ** argv) {
     }
     if (argc > 1 && std::strcmp(argv[1], "--zones-cap") == 0) {
         return run_zone_cases(test_zones_draft_scratch_cap);
+    }
+    if (argc > 2 && std::strcmp(argv[1], "--zones-cap-named") == 0) {
+        setenv("GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB", argv[2], 1);
+        return run_zone_cases(test_zones_draft_scratch_cap_named);
     }
     setenv("GGML_SYCL_STRICT_LEASES", "0", 1);
     test_small_draft_loaded_after_the_target();

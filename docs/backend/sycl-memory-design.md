@@ -403,6 +403,11 @@ Where the announced figure can be off:
 - `-ngld` and `-otd` change what the measure counts, and the draft's own plan does not read them, so with either one set
   the room can be too small.
 - `examples/speculative` loads its draft with the target's cache types and micro-batch, not the draft's.
+- The target's own KV can differ from what the plan charges. The planner always charges F16, so with `-ctk` / `-ctv`
+  q8_0 is charged too much and f32 too little. Classifier-free guidance doubles the sequences and makes the KV unified
+  after the announcement. HY_V4_FLASH with split streams is made unified by the context. Recurrent state is not in this
+  charge: the load's measure reserves it in the RUNTIME zone, and that measure runs at one sequence. None of these gives
+  wrong tokens: the context places its own KV, and the draft gets less room, or the target keeps room it does not use.
 
 The rule is `placement_plan_keep_draft_room()`, in one place for the single- and multi-device planners:
 
@@ -413,8 +418,8 @@ The rule is `placement_plan_keep_draft_room()`, in one place for the single- and
   context with more allocates a larger window KV, and the difference came out of the kept room (Glimmer 30B Q8_0 at
   `-c 16384 -np 4` on the B70: 244 MB of it). The announcement therefore also carries the sequences and the unified and
   full-window flags (`ggml_sycl_target_kv_shape`), and while it stands the target's plan charges its KV at them
-  (`placement_open_target_context`); one INFO line says so (llama.cpp-ufix). Split streams are also padded as llama pads
-  them, each sequence's share to 256 cells.
+  and at the micro-batch the caller named (`placement_open_target_context`); an INFO line at each plan says so
+  (llama.cpp-ufix). Split streams are also padded as llama pads them, each sequence's share to 256 cells.
 - Nothing else moves. A draft that costs the target a layer, a layer's KV or an expert is worse than one without room,
   so what the tables cannot free the draft does without. The room is kept beside the KV's allocation slack
   (`kv_alloc_slack_per_layer`, 64 KiB for each KV layer on the device): the planner charges a KV layer its bytes, and
@@ -425,21 +430,32 @@ The rule is `placement_plan_keep_draft_room()`, in one place for the single- and
   whole chunks and the lazy tables' room, is checked on the finished plan: when it is over its host budget with the
   context's host-tier KV, or a lazy table refuses it (before the routed experts' pin is withdrawn for it), the planner
   makes the plan again with no room, and the draft does without.
-- A draft that does not fit the kept room gets smaller attention scratch, where that makes it fit (llama.cpp-ufix). The
-  ONEDNN zone holds the oneDNN Graph floor, which the DIRECT cap bounds (1 GiB on these cards), and the dispatcher
-  splits every attention op into chunks of half the cap. Where the single-card plan keeps less than the announced bytes,
-  the load rebuilds the arena for a cap of 512 MiB, then 256 MiB, plans again, and takes the first at which the whole
-  draft is kept (`zone_draft_scratch_cap`). Where neither is enough it goes back to the default cap, so that a draft
-  that gets no place from it costs the prompt nothing, and one WARN names the bytes missing and about how many of the
-  draft's layers run on the CPU. A cap that does not hold two rows of scores is not taken (32 heads at a context of 1M
-  cells: 384 MiB). Every reader takes the cap from `unified_cache::onednn_graph_scratch_direct_cap()`: the zone floor,
-  the chunking, the allocator's headroom and the context's fit check. It holds as long as anything points into the
-  arena, so the draft's load and a second context keep it, and the next load into a free arena starts without it.
-  `GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB` overrides it. Smaller scratch costs long prompts speed (B70,
-  `llama-bench -n 0`, 14336 tokens: Mistral 7B -9.6 % at 256 and -2.4 % at 512, Glimmer 30B Q8_0 -1.2 % at 256). The
-  two-card planner does not do this. What is kept is a plan's figure: tails at arena chunk ends, a fragmented shared
-  zone and a larger micro-batch chosen later are not charged, so a tensor of the draft can still land on the CPU, and
-  the draft's own load report shows it.
+- A draft that does not fit the kept room gets smaller attention scratch, where that keeps more of it on the card
+  (llama.cpp-ufix). The ONEDNN zone holds the oneDNN Graph floor, which the DIRECT cap bounds (1 GiB on these cards),
+  and the dispatcher splits every attention op into chunks of half the cap. Where the single-card plan keeps less than
+  the announced bytes, the load rebuilds the arena for a cap of 512 MiB, then 256 MiB, plans again, and takes the first
+  at which the whole draft is kept (`zone_draft_scratch_cap`). Where neither is enough it takes the one that keeps the
+  most whole draft layers on the card, a tie going to the larger cap: a draft that does not fit whole still gets 512 or
+  768 MiB more of the card, and each layer there saves every drafted token its CPU time (B70, Glimmer 30B Q8_0 at
+  `-c 16384 -np 4`: decode 36 / 27 / 22 t/s at 512 against 30 / 24 / 20 at 1024, with 525 MiB of the draft's weights
+  still on the CPU). The layers are counted from the weights, at their mean size, because the draft's own plan gives
+  weights the card before context (measured there: 4, 2 and 1 of its 5 layers on the CPU at 1024, 512 and 256, as the
+  count says; 256 generated 14 to 22 % faster than 512, with no loss in prompt speed). A cap that adds no whole layer is
+  not taken and the default stays. One WARN names the cap taken, the bytes still missing and about how many of the
+  draft's layers have their weights on the CPU. A cap that does not hold two rows of scores is not taken (32 heads at a
+  context of 1M cells: 384 MiB). Every reader takes the cap from `unified_cache::onednn_graph_scratch_direct_cap()`: the
+  zone floor, the chunking, the allocator's headroom and the context's fit check. It holds as long as anything points
+  into the arena, so the draft's load and a second context keep it, and the next load into a free arena starts without
+  it. Two cases keep it longer, at the cost of long prompts' speed only: a later two-card load resets it on its first
+  card alone, and an arena that only the PP MoE ring holds keeps it until the ring goes. A trial rebuild whose teardown
+  refuses before it frees anything ends the search, and the load goes on with the arena and the cap as they were. A plan
+  at a smaller cap that asks for the RUNTIME zone to grow for a named micro-batch's ring is not taken: the stage grows
+  that zone before this step, and nothing does after. `GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB` overrides the cap. Smaller
+  scratch costs prompts of more than a few thousand tokens speed (B70, `llama-bench -n 0`, 14336 tokens: Mistral 7B
+  -9.6 % at 256 and -2.4 % at 512, Glimmer 30B Q8_0 -1.2 % at 256; longer prompts were not measured). The two-card
+  planner does not do this. What is kept is a plan's figure: tails at arena chunk ends, a fragmented shared zone and a
+  larger micro-batch chosen later are not charged, so a tensor of the draft can still land on the CPU, and the draft's
+  own load report shows it.
 - The kept room is recorded on the plan (`placement_plan::draft_kept_for`). While the draft is announced, the pipeline
   ring decision, the dense second-copy headroom, a probe's KV fit and the prompt ring's admission leave it out. The
   plan's forecast of the context's host-tier KV (`kv_context_host_bytes`) counts the room as free, because the context's
@@ -447,9 +463,10 @@ The rule is `placement_plan_keep_draft_room()`, in one place for the single- and
 - Only the single-card planner holds a context room (`hold_kv_context_room`), so on two cards the context's KV can take
   the kept room.
 - The draft's room may cost the target speed, never a context. So KV that grows at the context past what the load planned
-  (more sequences, an SWA model) is fitted against the whole live room, in a publish and in the dry run, and the `-c`
-  hints quote that room. A layer's KV goes to the host only when the whole room does not hold it, as without a draft: a
-  target layer's KV on the host costs CPU attention for every token, and a draft layer on the host costs less.
+  (more sequences or a larger micro-batch where no announcement carried them) is fitted against the whole live room, in
+  a publish and in the dry run, and the `-c` hints quote that room. A layer's KV goes to the host only when the whole
+  room does not hold it, as without a draft: a target layer's KV on the host costs CPU attention for every token, and a
+  draft layer on the host costs less.
 - The same holds for the prompt ring (`pp_moe_onednn_admit_ring_beside_draft`). It is admitted beside the kept room. A
   publish whose ring that refuses is admitted once more with the room free, and takes from it what the ring holds in the
   KV zone and the compute-buffer reserve it was admitted with, so a later read admits the same ring. A ring refused both

@@ -1476,21 +1476,32 @@ size_t zone_onednn_graph_row_bytes(uint32_t n_head_ctx_max,
                                    uint32_t n_ubatch,
                                    uint32_t n_ctx);
 
-// llama.cpp-ufix: the DIRECT Graph-scratch cap a load takes beside an announced draft model of `draft_bytes`.
-// `base_cap` is the cap it takes without one, and `kept_at(cap)` says what the load's plan at `cap` keeps for the
-// draft, moving to that plan first where it is not the one held; nothing when the load cannot take `cap`. Smaller
-// attention scratch costs prompt speed at long prompts, so only a draft that does not fit gets it, and only one that it
-// makes fit: the first of 512 and 256 MiB under `base_cap` at which the whole draft is kept, else `base_cap`, asked
-// again so that the plan held is its plan. A cap that does not hold two rows of `row_bytes` is not asked
-// (fattn-onednn.cpp splits an op at half the cap).
+// llama.cpp-ufix: the announced draft model's weights: all of them, those in its "blk." layers, and how many layers
+// there are. The rest of its announced bytes is its context.
+struct zone_draft_layers {
+    size_t   weight_bytes       = 0;
+    size_t   layer_weight_bytes = 0;
+    uint32_t n_layer            = 0;
+};
+
+// llama.cpp-ufix: about how many of the draft's layers do not fit when the card has `card_bytes` for it. The draft's
+// own plan gives weights the card before context, so only the weights count, in layers of the mean weight size. 0 when
+// the layers are unknown.
+uint32_t zone_draft_layers_short(size_t card_bytes, const zone_draft_layers & draft);
+
+// llama.cpp-ufix: the DIRECT Graph-scratch cap a load takes beside an announced draft model of `draft_bytes`, weights
+// and context. `base_cap` is the cap it takes without one, and `kept_at(cap)` says what the load's plan at `cap` keeps
+// for the draft, moving to that plan first where it is not the one held; nothing when the load cannot take `cap`.
+// Smaller attention scratch costs prompt speed at long prompts, so only a draft that does not fit gets it, and only
+// where it keeps more of the draft on the card: the first of 512 and 256 MiB under `base_cap` at which all of it is
+// kept, else the one that keeps the most whole layers there (a tie to the larger cap), else `base_cap`. The plan held
+// at the return is that cap's. A cap that does not hold two rows of `row_bytes` is not asked (fattn-onednn.cpp splits
+// an op at half the cap).
 size_t zone_draft_scratch_cap(size_t                                               base_cap,
                               size_t                                               row_bytes,
                               size_t                                               draft_bytes,
+                              const zone_draft_layers &                            layers,
                               const std::function<std::optional<size_t>(size_t)> & kept_at);
-
-// llama.cpp-ufix: about how many of a draft model's `n_layer` layers do not fit the card when `missing_bytes` of it do
-// not: whole layers of the mean size, `layer_weight_bytes` over `n_layer`. 0 when the layers are unknown.
-uint32_t zone_draft_layers_short(size_t missing_bytes, size_t layer_weight_bytes, uint32_t n_layer);
 
 // Whether a call that kept a zone short (ONEDNN or RUNTIME, each with its own latch) logs its WARN: once per load
 // transaction and device. `latched_txn` is the load the device's last WARN of that kind was for. A load's stage plans

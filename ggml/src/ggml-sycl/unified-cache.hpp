@@ -730,9 +730,10 @@ struct placement_kv_info {
     // default false, matching llama's own default). Selects which of the
     // two SWA sizing modes kv_layer_bytes_for_kind() uses -- see that
     // function's own comment for the full derivation. This is a RUNTIME
-    // property (like n_seq_max above), never known at model load time;
-    // only the runtime transaction body (ggml_sycl_run_runtime_context_transaction(),
-    // ggml-sycl.cpp) sets it.
+    // property (like n_seq_max above), not told to a load; the runtime
+    // transaction body (ggml_sycl_run_runtime_context_transaction(),
+    // ggml-sycl.cpp) sets it, and so does a plan beside an announced draft
+    // model (placement_open_target_context).
     bool                  kv_unified   = false;
     // llama.cpp-uajm: mirrors llama_context_params::swa_full (include/llama.h).
     // When set, llama_kv_cache_iswa::llama_kv_cache_iswa()
@@ -743,7 +744,7 @@ struct placement_kv_info {
     // overflows at context init. Default false matches common/common.h's
     // default (every CLI tool); llama_context_default_params() sets TRUE,
     // so raw-API consumers hit the other mode. Like kv_unified above this
-    // is a RUNTIME property only the runtime transaction body sets.
+    // is a RUNTIME property, set in the same two places.
     bool                  swa_full     = false;
     // llama.cpp-o3a0: max query-head count across all oneDNN-eligible layers
     // (0 if unknown/unset), split by attention window class -- see
@@ -870,6 +871,9 @@ struct placement_kv_info {
     // above stays the load's planning shape. When it is non-zero it is also the plan's context micro-batch
     // (placement_plan::context_n_ubatch, which the oneDNN Graph scratch floor is sized for), held to the context.
     uint32_t                           n_ubatch_context = 0;
+    // llama.cpp-ufix: the micro-batch the KV at n_ctx_context is sized for, where the plan charges it as the context
+    // opens it (placement_open_target_context); 0 = the planning n_ubatch. A window layer holds one beside its window.
+    uint32_t                           kv_context_n_ubatch = 0;
     // The RUNTIME zone room the PP MoE oneDNN scratch ring of that micro-batch needs above the default ring's zone. The
     // backend fills it on the single-device path before each plan (unified_cache_explicit_ubatch_room()); it is invalid
     // when no micro-batch above n_ubatch was named, the model has no ring, or there is no arena. The planner weighs it
@@ -949,7 +953,7 @@ struct placement_kv_info {
     size_t kv_bytes_per_swa_layer() const { return kv_bytes_per_swa_layer(n_ctx); }
 
     // A representative SWA layer at a context of `ctx` tokens; 0 when the model has no window.
-    size_t kv_bytes_per_swa_layer(uint32_t ctx) const {
+    size_t kv_bytes_per_swa_layer(uint32_t ctx, uint32_t ubatch = 0) const {
         if (!valid() || ctx == 0 || n_swa == 0) {
             return 0;
         }
@@ -964,8 +968,8 @@ struct placement_kv_info {
         // kv_bytes_for_layer() below once layer_kind/layer_k_width/
         // layer_v_width are populated.
         // Tensor per layer: K=[n_embd_k_gqa, size_swa] + V=[n_embd_v_gqa, size_swa], both fp16.
-        return kv_layer_bytes_for_kind(GGML_SYCL_KV_LAYER_SWA, n_embd_k_gqa, n_embd_v_gqa, ctx, n_swa, n_ubatch,
-                                       n_seq_max, kv_unified, swa_full);
+        return kv_layer_bytes_for_kind(GGML_SYCL_KV_LAYER_SWA, n_embd_k_gqa, n_embd_v_gqa, ctx, n_swa,
+                                       ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, swa_full);
     }
 
     // llama.cpp-3aos: the one per-layer source of truth -- both the
@@ -981,39 +985,39 @@ struct placement_kv_info {
     // The argument is a KV cache slot; a weight layer's total over its slots is kv_bytes_for_phys_layer().
     size_t kv_bytes_for_layer(uint32_t slot) const { return kv_bytes_for_layer_at(slot, n_ctx); }
 
-    // KV cache slot `slot`'s KV at a context of `ctx` tokens, every other input of the shape as this struct carries
-    // it. The planner sizes the KV room of the context the model opens with from it (llama.cpp-8ecj), so that room and
-    // the per-slot charge above come from the same rule.
-    size_t kv_bytes_for_layer_at(uint32_t slot, uint32_t ctx) const {
+    // KV cache slot `slot`'s KV at a context of `ctx` tokens and a micro-batch of `ubatch` (0: n_ubatch), every other
+    // input of the shape as this struct carries it. The planner sizes the KV room of the context the model opens with
+    // from it (llama.cpp-8ecj), so that room and the per-slot charge above come from the same rule.
+    size_t kv_bytes_for_layer_at(uint32_t slot, uint32_t ctx, uint32_t ubatch = 0) const {
         if (!valid() || ctx == 0) {
             return 0;
         }
         if (has_per_layer_kv_truth(slot)) {
             return kv_layer_bytes_for_kind(layer_kind[slot], layer_k_width[slot], layer_v_width[slot], ctx, n_swa,
-                                           n_ubatch, n_seq_max, kv_unified, swa_full) +
-                   kv_idx_bytes_for_layer_at(slot, ctx);
+                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, swa_full) +
+                   kv_idx_bytes_for_layer_at(slot, ctx, ubatch);
         }
         if (kv_shape_slot_count(layer_kind, layer_k_width, layer_v_width) != 0) {
             return 0;  // A weight outside the slot table has no KV, even under the identity map.
         }
-        return is_swa_layer(static_cast<int>(slot)) ? kv_bytes_per_swa_layer(ctx) : kv_bytes_per_layer(ctx);
+        return is_swa_layer(static_cast<int>(slot)) ? kv_bytes_per_swa_layer(ctx, ubatch) : kv_bytes_per_layer(ctx);
     }
 
     // The indexer keys of layer `il` at `ctx` tokens: the same cells as the layer's K/V, K only. Part of
     // kv_bytes_for_layer_at(), which is what every budget charges. The allocator sizes the indexer buffer apart from
     // the K/V one through placement_plan::kv_idx_size_for_layer(), not through this helper (llama.cpp-8ecj).
-    size_t kv_idx_bytes_for_layer_at(uint32_t il, uint32_t ctx) const {
+    size_t kv_idx_bytes_for_layer_at(uint32_t il, uint32_t ctx, uint32_t ubatch = 0) const {
         if (!valid() || ctx == 0 || !has_per_layer_kv_truth(il) || idx_k_width(il) == 0) {
             return 0;
         }
-        return kv_layer_bytes_for_kind(layer_kind[il], idx_k_width(il), 0, ctx, n_swa, n_ubatch, n_seq_max, kv_unified,
-                                       swa_full);
+        return kv_layer_bytes_for_kind(layer_kind[il], idx_k_width(il), 0, ctx, n_swa, ubatch != 0 ? ubatch : n_ubatch,
+                                       n_seq_max, kv_unified, swa_full);
     }
 
     // What the context the model opens with needs on top of the KV charged at n_ctx for layer `il`: 0 when that
     // context is unknown or no larger.
     size_t kv_context_extra_bytes_for_layer(uint32_t il) const {
-        const size_t at_context = kv_bytes_for_layer_at(il, n_ctx_context);
+        const size_t at_context = kv_bytes_for_layer_at(il, n_ctx_context, kv_context_n_ubatch);
         const size_t charged    = kv_bytes_for_layer(il);
         return at_context > charged ? at_context - charged : 0;
     }
@@ -1330,6 +1334,9 @@ struct placement_plan {
     // llama.cpp-ufix: per device, what the announcement asked of the card when the plan was made, also for a plan that
     // kept none of it.
     std::map<int, size_t> draft_wanted_bytes;
+    // llama.cpp-ufix: per device, the plan's WARN line about that room. A plan made while the lines are held back (a
+    // trial of unified_cache_plan_draft_scratch_cap) logs it only if it is the load's in the end.
+    std::map<int, std::string> draft_room_lines;
     // The planner's own facts behind planning again with no room (placement_plan_draft_room_refused_by_host): none is
     // to be kept, tables were moved to the host for it, and the host could not take the plan as first placed (over its
     // budget with the host-tier KV, or refused by a lazy table; read before a pin is withdrawn).
@@ -10618,10 +10625,12 @@ bool unified_cache_ensure_planned_arena_zones(int                               
                                               zone_arena_refusal *              refusal = nullptr,
                                               const zone_arena_ensure_options & options = {});
 // llama.cpp-ufix: an announced draft that does not fit beside the attention scratch the target's load takes without it
-// gets smaller scratch where that makes it fit (zone_draft_scratch_cap): the arena, which nothing points into yet, is
-// rebuilt for the smaller cap and the load planned again by `replan`. `plan` is the load's plan at the cap in force and
-// `published_before` the terms as they were before it was made. A WARN line names a smaller cap, or what the draft does
-// not get. False when a rebuild was refused, `refusal` filled, which refuses the load.
+// gets smaller scratch where that keeps more of it (zone_draft_scratch_cap): the arena, which nothing points into yet,
+// is rebuilt for the smaller cap and the load planned again by `replan`. `plan` is the load's plan at the cap in force
+// and `published_before` the terms as they were before it was made. A WARN line names a smaller cap and what the draft
+// does not get. A rebuild whose teardown refused before it freed anything ends the step: the arena and its cap are as
+// they were, `plan` is made for them, and the load goes on. False when a rebuild left no arena to load into, `refusal`
+// filled, which refuses the load.
 bool unified_cache_plan_draft_scratch_cap(int                                     device_id,
                                           placement_plan &                        plan,
                                           const planner_published_terms &         published_before,
@@ -10701,9 +10710,10 @@ size_t unified_cache_kv_weight_capacity(int      device_id,
 void   unified_cache_announce_draft_model(int device_id, size_t bytes);
 void   unified_cache_clear_draft_announcement();
 size_t unified_cache_draft_model_bytes(int device_id);
-// llama.cpp-ufix: the weight bytes in the announced draft model's layers, and how many layers it has, for the line that
-// says how many run on the CPU. Gone with the announcement.
-void   unified_cache_announce_draft_layers(size_t layer_weight_bytes, uint32_t n_layer);
+// llama.cpp-ufix: the announced draft model's weight bytes, those in its "blk." layers and how many layers it has, for
+// the choice of its attention scratch cap and the line that says how many have their weights on the CPU. Gone with the
+// announcement.
+void   unified_cache_announce_draft_layers(size_t weight_bytes, size_t layer_weight_bytes, uint32_t n_layer);
 
 // llama.cpp-ufix: the sequences and the unified and full-window flags the target's context will open with, as the
 // program that announces the draft knows them. While a draft is announced a plan charges its KV at these; n_seq_max 0
