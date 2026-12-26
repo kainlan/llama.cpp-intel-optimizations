@@ -5,8 +5,9 @@
 // Each weight is multiplied by two rows at a time (one graph of two-row products, so that every row is in one of them)
 // and by M rows, for M from 2 to 63 (the row counts around the split table's steps for the large shapes). Row r of
 // every M-row product must have the bits that row r has in its two-row product. Selected outputs are compared with
-// ggml's dequantisation of the bytes times the activations rounded to int8 with one fp16 scale a row, which is what the
-// route computes. The route trace and the route's product counter must show that the int4 kernels ran. A product of one
+// ggml's dequantisation of the bytes times the activations rounded to int8 with one scale per 256 columns, as upstream's
+// quantize_row_q8_K_ref rounds them, which is what the route computes. An activation 100 times its neighbours must not
+// cost the other columns their steps, as one scale a row would. The route trace and the route's product counter must show that the int4 kernels ran. A product of one
 // row, a weight with one unequal sub-scale, and a weight written again in part must not take the route.
 //
 // Graph cases: several weights times one activation, a refused one among them, and command-graph replay of a decode
@@ -22,14 +23,12 @@
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
+#include "ggml-quants.h"  // quantize_row_q8_K_ref, block_q4_K
 #include "ggml-sycl.h"
 #include "ggml-sycl/ggml-sycl-test.hpp"
 #include "ggml.h"
 #include "sycl-selector-fallback.hpp"
 #include "test-skip.h"
-
-#define GGML_COMMON_DECL_C  // block.d and block.dmin
-#include "ggml-common.h"
 
 #include <unistd.h>
 
@@ -90,7 +89,8 @@ weight_bytes make_mixed_weight(int64_t k, int64_t n, uint32_t seed) {
     return w;
 }
 
-// `rows` rows of k values, each row with a magnitude of its own. Row 0 is all zero.
+// `rows` rows of k values, the magnitude changing with the row and with each 256 columns, so that a scale taken from
+// another row or block is far off. Row 0 is all zero.
 std::vector<float> make_activations(int64_t k, int64_t rows, uint32_t seed) {
     std::vector<float>                    x(static_cast<size_t>(k * rows), 0.0f);
     std::mt19937                          rng(seed);
@@ -98,30 +98,50 @@ std::vector<float> make_activations(int64_t k, int64_t rows, uint32_t seed) {
     for (int64_t r = 1; r < rows; ++r) {
         const float magnitude = 0.25f * static_cast<float>(1 + r % 7);
         for (int64_t i = 0; i < k; ++i) {
-            x[static_cast<size_t>(r * k + i)] = magnitude * value(rng);
+            x[static_cast<size_t>(r * k + i)] = magnitude * static_cast<float>(1 + (i / QK + r) % 3) * value(rng);
+        }
+    }
+    return x;
+}
+
+// The activations as the route sees them: int8 with one scale per 256 columns, rounded by upstream's reference.
+std::vector<float> round_per_block(std::vector<float> x, int64_t k, int64_t rows) {
+    std::vector<block_q8_K> blocks(static_cast<size_t>(rows * (k / QK)));
+    for (int64_t r = 0; r < rows; ++r) {
+        quantize_row_q8_K_ref(x.data() + r * k, blocks.data() + r * (k / QK), k);
+    }
+    for (int64_t i = 0; i < rows * k; ++i) {
+        const block_q8_K & b      = blocks[static_cast<size_t>(i / QK)];
+        x[static_cast<size_t>(i)] = b.d * static_cast<float>(b.qs[i % QK]);
+    }
+    return x;
+}
+
+// The outlier case's control: the same int8 with one scale for a whole row.
+std::vector<float> round_per_row(std::vector<float> x, int64_t k, int64_t rows) {
+    for (int64_t r = 0; r < rows; ++r) {
+        float * row  = x.data() + r * k;
+        float   amax = 0.0f;
+        for (int64_t i = 0; i < k; ++i) {
+            amax = std::max(amax, std::fabs(row[i]));
+        }
+        for (int64_t i = 0; amax > 0.0f && i < k; ++i) {
+            row[i] = std::nearbyint(row[i] * (127.0f / amax)) * (amax / 127.0f);
         }
     }
     return x;
 }
 
 // What a product is compared with: ggml's dequantised weight rows 0, step, 2 * step, ... times the activations,
-// which `rounded` first rounds to int8 with the fp16 scale amax / 127 of each row, as the route does.
+// which `rounded` first rounds as the route does.
 std::vector<double> reference(const weight_bytes &       w,
                               int64_t                    step,
                               const std::vector<float> & x,
                               int64_t                    rows,
                               bool                       rounded) {
     std::vector<float> act(x.begin(), x.begin() + static_cast<size_t>(rows * w.k));
-    for (int64_t r = 0; rounded && r < rows; ++r) {
-        float * row  = act.data() + r * w.k;
-        float   amax = 0.0f;
-        for (int64_t i = 0; i < w.k; ++i) {
-            amax = std::max(amax, std::fabs(row[i]));
-        }
-        const float s = ggml_fp16_to_fp32(ggml_fp32_to_fp16(std::max(amax / 127.0f, 0x1p-24f)));
-        for (int64_t i = 0; i < w.k; ++i) {
-            row[i] = s * std::min(127.0f, std::max(-127.0f, std::nearbyint(row[i] / s)));
-        }
+    if (rounded) {
+        act = round_per_block(std::move(act), w.k, rows);
     }
     const size_t        row_bytes = ggml_row_size(GGML_TYPE_Q4_K, w.k);
     const int64_t       refs      = (w.n + step - 1) / step;
@@ -493,6 +513,55 @@ void run_rows_case(ggml_backend_t               backend,
     report(label + text, "");
 }
 
+// An activation of 300 in each row but the first, over a weight block of zeros: the product is then all in how the other
+// columns are rounded. One scale per 256 columns keeps their steps; the control, one scale a row, does not.
+void run_outlier_case(ggml_backend_t backend) {
+    const std::string label = "outlier";
+    const int64_t     k = 1280, n = 128, m = 8, big = 2;
+    weight_bytes      bytes = make_weight(k, n, 17);
+    for (int64_t o = 0; o < n; ++o) {
+        const size_t at = static_cast<size_t>(o * (k / QK) + big) * sizeof(block_q4_K);
+        std::memset(bytes.blocks.data() + at, 0, sizeof(block_q4_K));
+    }
+    std::vector<float> x = make_activations(k, m, 19);
+    for (int64_t r = 1; r < m; ++r) {
+        x[static_cast<size_t>(r * k + big * QK + 7)] = 300.0f;
+    }
+    fixture       fx;
+    ggml_tensor * w   = fx.weight(bytes, "blk.2.attn_q.weight");
+    ggml_tensor * in  = fx.input(k, m, "in");
+    ggml_tensor * out = fx.product(w, in, "out");
+    ggml_cgraph * g   = fx.graph({ out });
+    fx.alloc(backend);
+    set_rows(in, x, 0);
+    const computed got = compute(backend, g);
+    if (!got.ok || got.products != 1 || int4_line(got.trace, "out").empty()) {
+        report(label, "the product did not run on the int4 route" + declines(got.trace));
+        return;
+    }
+    const std::vector<float>  product = read(out);
+    const std::vector<double> exact   = reference(bytes, 1, x, m, false);
+    const double              error   = worst_row_error(product, n, reference(bytes, 1, x, m, true), 1, m);
+    if (!(error <= 1e-4)) {
+        report(label, "the product is " + std::to_string(error) + " (rms) off the reference");
+        return;
+    }
+    const std::vector<double> coarse = reference(bytes, 1, round_per_row(x, k, m), m, false);
+    const double              off    = worst_row_error(product, n, exact, 1, m);
+    const double control = worst_row_error(std::vector<float>(coarse.begin(), coarse.end()), n, exact, 1, m);
+    if (!(off <= 2e-2)) {
+        report(label, "the product is " + std::to_string(off) + " (rms) off the exact one");
+        return;
+    }
+    if (!(control > 0.1)) {
+        report(label, "control: one scale a row is only " + std::to_string(control) + " (rms) off the exact product");
+        return;
+    }
+    char text[96];
+    std::snprintf(text, sizeof(text), " off_exact=%.4f one_scale_a_row=%.4f", off, control);
+    report(label + text, "");
+}
+
 // A weight with one unequal sub-scale, and a weight written again in part, are not the route's: it neither runs them
 // nor says it declined them.
 void run_refusal_case(ggml_backend_t backend) {
@@ -705,6 +774,7 @@ int main(int, char ** argv) {
     run_rows_case(backend, 6656, 4096, steps, 97);
     run_rows_case(backend, 6656, 19968, steps, 997);
     run_rows_case(backend, 19968, 6656, steps, 331);
+    run_outlier_case(backend);
     run_refusal_case(backend);
     run_group_case(backend);
     for (const int64_t batch : { 5, 16, 33 }) {
