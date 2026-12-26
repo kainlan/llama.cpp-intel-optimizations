@@ -171,6 +171,10 @@ DROP_RE_ENSURE = ("if (!ggml_sycl::unified_cache_ensure_planned_arena_zones(devi
 DROP_REFUSE = ('GGML_LOG_ERROR("%s\\n", ggml_sycl::zone_arena_refusal_text(refusal).c_str()); '
                "return ggml_sycl_stage_ring_drop::REFUSED; }")
 DROP_PROPAGATE = "case ggml_sycl_stage_ring_drop::REFUSED: return false; }"
+# llama.cpp-ufix: the step that gives an announced draft smaller attention scratch sizes the zones again
+DRAFT_CAP_ENSURE = ("if (!ggml_sycl::unified_cache_plan_draft_scratch_cap( ctx->device, plan_candidate, published_before, "
+                    "ggml_sycl_load_arena_options(), [&] { return plan_single_device(candidate_with_room); }, "
+                    "&refusal)) {")
 
 
 def claim_no_abort_on_the_path(gs: str) -> bool:
@@ -186,11 +190,12 @@ def claim_every_ensure_refuses_by_name(gs: str) -> bool:
     drop = fn_body(c, DROP_SIG)
     return (ordered(body, "ggml_sycl::zone_arena_refusal refusal;", ENTRY_ENSURE, REFUSE)
             and ordered(body, "published_before.restore(ctx->device);", FALLBACK_ENSURE, REFUSE)
+            and ordered(body, DRAFT_CAP_ENSURE + " " + REFUSE)
             and ordered(drop, "ggml_sycl::zone_arena_refusal refusal;", DROP_ENSURE + " " + DROP_REFUSE)
             and ordered(drop, DROP_ENSURE, "ggml_sycl::zone_arena_refusal refusal;", DROP_RE_ENSURE + " " + DROP_REFUSE)
             and drop.count("unified_cache_ensure_planned_arena_zones(") == 2
             and drop.count("ggml_sycl_stage_ring_drop::REFUSED") == 2 and body.count(DROP_PROPAGATE) == 2
-            and body.count("return false;") == 4 and body.rstrip("} ").endswith("return true;"))
+            and body.count("return false;") == 5 and body.rstrip("} ").endswith("return true;"))
 
 
 # The stage's per-device calls and what each does with a refused plan. The late refusal is read before the staged
@@ -632,6 +637,16 @@ def test_witness_fallback_ensure_plans_on():
     body = fn_body(c, COMPUTE_SIG)
     k = body.find(FALLBACK_ENSURE)
     assert k != -1, "witness anchor: the fallback ensure"
+    tail = body[k:].replace("return false; }", "}", 1)
+    m = c.replace(body, body[:k] + tail, 1)
+    assert not claim_every_ensure_refuses_by_name(m)
+
+
+def test_witness_draft_cap_refusal_plans_on():
+    c = code(GS)
+    body = fn_body(c, COMPUTE_SIG)
+    k = body.find(DRAFT_CAP_ENSURE)
+    assert k != -1, "witness anchor: the draft cap step"
     tail = body[k:].replace("return false; }", "}", 1)
     m = c.replace(body, body[:k] + tail, 1)
     assert not claim_every_ensure_refuses_by_name(m)
