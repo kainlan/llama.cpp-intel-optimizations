@@ -156,6 +156,7 @@ class ServerProcess:
     media_allow_private_urls: bool = False
     allow_unauthenticated_tools: bool = False
     backend_sampling: bool = False
+    samplers: str | None = None
     gcp_compat: bool = False
     server_tools: str | None = None
     server_tools_runtime: str | None = None
@@ -383,6 +384,8 @@ class ServerProcess:
             server_args.extend(["--mcp-servers-json", self.mcp_servers_json])
         if self.backend_sampling:
             server_args.append("--backend_sampling")
+        if self.samplers:
+            server_args.extend(["--samplers", self.samplers])
         if self.gcp_compat:
             env["AIP_MODE"] = "PREDICTION"
             env["AIP_HTTP_PORT"] = str(self.server_port)

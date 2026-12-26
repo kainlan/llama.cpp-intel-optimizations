@@ -387,13 +387,17 @@ def test_slots_with_different_settings_each_get_their_own(tmp_path):
     {"grammar": "root ::= [0-9]+"},
     {"n_probs": 3},
 ])
-def test_backend_sampling_server_takes_any_first_request(extra):
+def test_backend_sampling_server_takes_any_first_request(extra, tmp_path):
     # the chains that --backend-sampling installs at context creation go before a request that cannot use one
     global server
     server.model_draft = None
     server.spec_type = None
     server.backend_sampling = True
+    # the graph has no form of dry, second in the default order, so that chain would choose no token there
+    server.samplers = "top_k;temperature"
     server.n_slots = 2
+    server.debug = True
+    server.log_path = str(tmp_path / "server.log")
     server.start()
 
     body = completion(0, **extra)
@@ -403,12 +407,22 @@ def test_backend_sampling_server_takes_any_first_request(extra):
         assert_probs(body, 3)
         assert completion(1)["tokens"] == body["tokens"]
 
+    server.stop()
+    # a device that refuses a sampler of the chain only warns, and then the chain at creation chose no token
+    with open(server.log_path) as f:
+        assert "does not have support for op" not in f.read()
 
-def test_embedding_server_still_drafts_for_a_greedy_request():
+
+def test_embedding_server_still_drafts_for_a_greedy_request(tmp_path):
     global server
     server.server_embeddings = True
     server.pooling = "none"
     server.n_slots = 1
+    server.debug = True
+    server.log_path = str(tmp_path / "server.log")
     server.start()
 
     assert completion(0)["timings"]["draft_n"] > 0
+
+    server.stop()
+    assert card_candidates(server.log_path, 0) == [0]
