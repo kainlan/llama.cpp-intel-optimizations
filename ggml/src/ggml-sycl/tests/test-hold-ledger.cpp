@@ -261,6 +261,20 @@ int main() {
         check(zone() == 2 * one + glimmer.dense, "two models, one with two contexts: that one twice");
         check(unified_cache_get_planned_scratch_totals(dev).contexts == 3, "three contexts are counted");
 
+        // A scratch term a model's load stored under its key is not one of the device's start values: putting those
+        // back leaves it alone, and a snapshot taken for the model puts it back.
+        const load_published_terms before = load_published_terms::snapshot(dev, a);
+        unified_cache_set_planned_qwen4_gdn_scratch_bytes(dev, 4096, a);
+        load_published_terms{}.restore(dev);
+        check(load_published_terms::snapshot(dev, a).differing(before) == LOAD_PUBLISHED_GROUP_QWEN4_GDN &&
+                  unified_cache_get_planned_qwen4_gdn_scratch_bytes(dev, a) == 4096,
+              "the start values are not the model's own term");
+        before.restore(dev);
+        check(load_published_terms::snapshot(dev, a).differing(before) == 0 &&
+                  unified_cache_get_planned_qwen4_gdn_scratch_bytes(dev, a) == qwen4.gdn &&
+                  unified_cache_get_planned_qwen4_gdn_scratch_bytes(dev) == 0,
+              "the model's snapshot puts it back, and gives the device none");
+
         // The draft context an open model still has to open is held for it, whoever published last.
         check(unified_cache_get_planned_unopened_held_bytes(dev) == 0, "no context is open, nothing is held yet");
         const uint64_t a_target = unified_cache_mint_planned_scratch_owner();

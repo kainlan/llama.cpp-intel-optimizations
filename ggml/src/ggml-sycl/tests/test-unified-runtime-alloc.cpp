@@ -2833,6 +2833,8 @@ static bool fresh_published_terms_are_the_default(int device) {
     unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, 8192);
     unified_cache_set_planned_moe_mmvq_scratch_bytes(device, 16 * mib);
     unified_cache_set_planned_moe_mmid_device_pool_bytes(device, 32 * mib);
+    unified_cache_set_planned_qwen4_gdn_scratch_bytes(device, 4096);
+    unified_cache_set_planned_flash_attn_off(device, true);
     const uint32_t published = load_published_terms::snapshot(device).differing(start);
     start.restore(device);
     const uint32_t restored = load_published_terms::snapshot(device).differing(start);
