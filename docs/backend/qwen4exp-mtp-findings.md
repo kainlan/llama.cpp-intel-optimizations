@@ -378,9 +378,10 @@ p05 timings are unreliable). Keep the `S > ~1.2x` bar for deciding whether to wi
 
 ## Qwen4-35B-A3B-Unbound v1.2 Q8_0: the head inside the file (llama.cpp-1cvc)
 
-Status: measured on 2026-12-24 and 2026-12-25. **On the B70, MTP makes decode slower at every draft length: 0.49x to 0.74x
-of plain decode.** Acceptance is high; the cost of a check batch of 2 to 4 tokens is what loses. The plan's bar of 1.1x is
-missed, so package 7 (`llama.cpp-1yvn`) waits for the owner.
+Status: measured on 2026-12-24 and 2026-12-25. **On the B70, MTP with three drafted tokens runs at 1.08x of plain decode at
+`fae10baf3e`.** Before check batches took the decode route it was slower at every draft length (0.49x to 0.74x). Acceptance is
+high; the cost of a check batch of 2 to 4 tokens is what limits it. The plan's bar of 1.1x is missed, so the second part of
+package 7 (`llama.cpp-1yvn`: the KV room and GPU attention for check batches) waits for the owner.
 
 ### How the head is loaded
 
