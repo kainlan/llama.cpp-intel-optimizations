@@ -1360,6 +1360,7 @@ struct placement_plan {
     // token copies a few rows of it, and the draft's room takes those first (placement_plan_keep_draft_room).
     // Routed experts are left out too: an expert on the host is a planned placement that the host executes, and a few
     // more of them on the card do not pay for smaller attention scratch where the draft gains nothing.
+    // The KV part has the 6 MiB of padding a host slot is charged, and is 0 for a multi-device plan.
     size_t target_host_read_bytes() const {
         size_t bytes = kv_context_host_bytes;
         for (size_t i = 0; i < entries.size(); ++i) {
@@ -10643,10 +10644,10 @@ bool unified_cache_ensure_planned_arena_zones(int                               
                                               const zone_arena_ensure_options & options = {});
 // llama.cpp-ufix: an announced draft that does not fit beside the attention scratch the target's load takes without it
 // gets smaller scratch where that keeps more of the two models on the card, the target first
-// (zone_draft_scratch_cap): the arena, which nothing points into yet,
-// is rebuilt for the smaller cap and the load planned again by `replan`. `plan` is the load's plan at the cap in force
-// and `published_before` the terms as they were before it was made. A WARN line names a smaller cap and what the draft
-// does not get. A rebuild whose teardown refused before it freed anything ends the step: the arena and its cap are as
+// (zone_draft_scratch_cap): the arena, which nothing points into yet, is rebuilt for the smaller cap and the load
+// planned again by `replan`. `plan` is the load's plan at the cap in force and `published_before` the terms as they were
+// before it was made. A WARN line names a smaller cap, what more of the target it keeps and what the draft does not get.
+// A rebuild whose teardown refused before it freed anything ends the step: the arena and its cap are as
 // they were, `plan` is made for them, and the load goes on. False when a rebuild left no arena to load into, `refusal`
 // filled, which refuses the load.
 bool unified_cache_plan_draft_scratch_cap(int                                     device_id,

@@ -1908,7 +1908,7 @@ void test_zones_draft_scratch_cap(sycl::queue & q) {
     // Both gain: the target's KV comes back to the card, and the draft keeps more of its layers.
     const cap_run both = run_cap_step(*cache, room_256 + 1, 64, on_replan, 0, 300 * MIB);
     CHECK(both.ok && both.cap == 256 * MIB, "a target with KV on the host takes a smaller cap");
-    CHECK(says(both, "for the draft model") && says(both, "it also keeps 300.0 MB more of the target on the card"),
+    CHECK(says(both, "for the draft model") && says(both, "it also keeps about 300 MB more of the target on the card"),
           "and the line says what the target gets");
     CHECK(!says(both, "drafting can then be slower"), "with layers on the card nothing says drafting is slower");
     CHECK(ensure_at(0), "back to the default after both");

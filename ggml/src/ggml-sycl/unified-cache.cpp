@@ -31293,15 +31293,22 @@ bool unified_cache_plan_draft_scratch_cap(int                                   
         const size_t target_gain = base_target - std::min(base_target, plan.target_host_read_bytes());
         const bool   draft_gain  = missing == 0 || layers < zone_draft_layers_short(base_kept, draft_layers);
         const double zone_mb     = cache->zone_capacity(vram_zone_id::ONEDNN) / mb;
+        // Smaller scratch slows long prompts, but less than the part of the target it brings back to the card would.
+        const char * slows = "prompts of more than a few thousand tokens are processed slower";
+        if (target_gain != 0) {
+            slows =
+                "smaller scratch by itself slows prompts of more than a few thousand tokens, but that part of the "
+                "target on the CPU would slow every token";
+        }
+        const char * replaces = "; this plan replaces the ones in the [PLACEMENT] lines above";
         if (target_gain != 0 && !draft_gain) {  // the smaller scratch is for the target's sake alone
             std::snprintf(line, sizeof(line),
                           "[PLACEMENT] device %d: the oneDNN attention scratch is capped at %.0f MB instead of %.0f MB "
-                          "beside the draft model, so that %.1f MB more of the target stays on the card (the oneDNN "
-                          "zone is %.1f MB instead of %.1f MB); prompts of more than a few thousand tokens are "
-                          "processed slower; %.1f MB of the %.1f MB asked for the draft model is missing: %s on the "
-                          "CPU%s",
-                          device_id, cap / mb, base_cap / mb, target_gain / mb, zone_mb, base_zone / mb, short_mb,
-                          wanted / mb, part, slower);
+                          "beside the draft model, so that about %.0f MB more of the target stays on the card (the "
+                          "oneDNN zone is %.1f MB instead of %.1f MB); %s; %.1f MB of the %.1f MB asked for the draft "
+                          "model is missing: %s on the CPU%s%s",
+                          device_id, cap / mb, base_cap / mb, target_gain / mb, zone_mb, base_zone / mb, slows,
+                          short_mb, wanted / mb, part, slower, replaces);
         } else {
             char what[192];
             if (missing == 0) {
@@ -31314,14 +31321,14 @@ bool unified_cache_plan_draft_scratch_cap(int                                   
             }
             char target_too[96] = "";
             if (target_gain != 0) {
-                std::snprintf(target_too, sizeof(target_too), "; it also keeps %.1f MB more of the target on the card",
-                              target_gain / mb);
+                std::snprintf(target_too, sizeof(target_too),
+                              "; it also keeps about %.0f MB more of the target on the card", target_gain / mb);
             }
             std::snprintf(line, sizeof(line),
                           "[PLACEMENT] device %d: the oneDNN attention scratch is capped at %.0f MB instead of %.0f MB "
-                          "for the draft model, %s (the oneDNN zone is %.1f MB instead of %.1f MB); prompts of more "
-                          "than a few thousand tokens are processed slower%s%s",
-                          device_id, cap / mb, base_cap / mb, what, zone_mb, base_zone / mb, target_too, slower);
+                          "for the draft model, %s (the oneDNN zone is %.1f MB instead of %.1f MB)%s; %s%s%s",
+                          device_id, cap / mb, base_cap / mb, what, zone_mb, base_zone / mb, target_too, slows, slower,
+                          replaces);
         }
     } else {
         const char * why = "the oneDNN attention scratch cannot be made smaller for it here";
