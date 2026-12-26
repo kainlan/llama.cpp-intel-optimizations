@@ -412,6 +412,12 @@ extern "C" {
         // context resolves it; the load cannot know that, and the context's own memory check covers what the zone
         // lacks. The context may still be created with either.
         enum llama_flash_attn_type flash_attn_type_hint;
+
+        // The type of the context the caller creates for this model. A placement hint for the load's measure of
+        // that context. LLAMA_CONTEXT_TYPE_MTP, for a draft model in a file of its own, measures the draft context
+        // alone. LLAMA_CONTEXT_TYPE_DEFAULT measures a default context, and a second, MTP one when load_mtp is
+        // set and the model has a draft head.
+        enum llama_context_type ctx_type_hint;
     };
 
     struct llama_sampler_seq_config {

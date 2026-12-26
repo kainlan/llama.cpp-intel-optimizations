@@ -355,11 +355,11 @@ def claim_envelope_keeps_no_context(model: str) -> bool:
 
 def claim_api_carries_the_hint(llama_h: str, model: str) -> bool:
     """llama_model_params carries the hint after the booleans, followed only by the micro-batch, rollback-sequence, batch
-    sequence-count, KV and flash-attention hints, and each defaults to no request (0, AUTO)."""
-    return ("bool load_mtp; uint32_t n_ctx_hint; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; uint32_t kv_hint; enum llama_flash_attn_type flash_attn_type_hint; };" in norm(llama_h)
+    sequence-count, KV, flash-attention and context-type hints, and each defaults to no request (0, AUTO, DEFAULT)."""
+    return ("bool load_mtp; uint32_t n_ctx_hint; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; uint32_t kv_hint; enum llama_flash_attn_type flash_attn_type_hint; enum llama_context_type ctx_type_hint; };" in norm(llama_h)
             and re.search(r"/\*\.load_mtp\s*=\*/\s*false,\s*/\*\.n_ctx_hint\s*=\*/\s*0,"
                           r"\s*/\*\.n_ubatch_hint\s*=\*/\s*0,\s*/\*\.n_rs_seq_hint\s*=\*/\s*0,"
-                          r"\s*/\*\.n_batch_hint\s*=\*/\s*0,\s*/\*\.n_seq_max_hint\s*=\*/\s*0,\s*/\*\.kv_hint\s*=\*/\s*0,\s*/\*\.flash_attn_type_hint\s*=\*/\s*LLAMA_FLASH_ATTN_TYPE_AUTO,\s*\};", model) is not None)
+                          r"\s*/\*\.n_batch_hint\s*=\*/\s*0,\s*/\*\.n_seq_max_hint\s*=\*/\s*0,\s*/\*\.kv_hint\s*=\*/\s*0,\s*/\*\.flash_attn_type_hint\s*=\*/\s*LLAMA_FLASH_ATTN_TYPE_AUTO,\s*/\*\.ctx_type_hint\s*=\*/\s*LLAMA_CONTEXT_TYPE_DEFAULT,\s*\};", model) is not None)
 
 
 COMMON_SIG = "struct llama_model_params common_model_params_to_llama(common_params & params)"
@@ -672,8 +672,8 @@ def test_mutant_envelope_carries_the_hint_fails():
 
 def test_mutant_api_hint_not_last_fails():
     assert not claim_api_carries_the_hint(
-        _once(LLAMA_H, "bool load_mtp; uint32_t n_ctx_hint; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; uint32_t kv_hint; enum llama_flash_attn_type flash_attn_type_hint; };",
-              "uint32_t n_ctx_hint; bool load_mtp; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; uint32_t kv_hint; enum llama_flash_attn_type flash_attn_type_hint; };"), MODEL)
+        _once(LLAMA_H, "bool load_mtp; uint32_t n_ctx_hint; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; uint32_t kv_hint; enum llama_flash_attn_type flash_attn_type_hint; enum llama_context_type ctx_type_hint; };",
+              "uint32_t n_ctx_hint; bool load_mtp; uint32_t n_ubatch_hint; uint32_t n_rs_seq_hint; uint32_t n_batch_hint; uint32_t n_seq_max_hint; uint32_t kv_hint; enum llama_flash_attn_type flash_attn_type_hint; enum llama_context_type ctx_type_hint; };"), MODEL)
 
 
 def test_mutant_common_drops_the_hint_fails():

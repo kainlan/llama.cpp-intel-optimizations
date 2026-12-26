@@ -1206,7 +1206,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
                 inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
         cb(sel, "indexer_sel", il);
 
-        // probed with the row-list attention: a backend without the op keeps the mask path
+        // probed with the row-list attention: only a landing on another device than the CPU switches the lists off
         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
         res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel,       il});
 

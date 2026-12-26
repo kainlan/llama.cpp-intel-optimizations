@@ -1086,6 +1086,41 @@ static void test_draft_context_counted_with_the_head_only() {
     CHECK(asked.empty(), "a failed target measure");
 }
 
+// The contexts a load counts per device are the ones that will be opened (llama_model_params::ctx_type_hint).
+static void test_load_counts_the_contexts_that_will_be_opened() {
+    struct load_case {
+        const char *            name;
+        enum llama_context_type hint;
+        uint32_t                n_layer_nextn;
+        uint32_t                contexts;
+    };
+
+    const load_case cases[] = {
+        { "a draft file with a trunk and a head",             LLAMA_CONTEXT_TYPE_MTP,     1, 1 },
+        { "a target with its own head and no separate draft", LLAMA_CONTEXT_TYPE_DEFAULT, 1, 2 },
+        { "a draft without a head",                           LLAMA_CONTEXT_TYPE_MTP,     0, 1 },
+    };
+    for (const auto & c : cases) {
+        std::vector<enum llama_context_type> asked;
+        const auto                           measure = [&](const llama_load_measure_shape & s) {
+            asked.push_back(llama_load_measure_context_params(s).ctx_type);
+            llama_load_measure_result r;
+            r.ok      = true;
+            r.devices = { draft_case_device(0, 400, 5) };
+            return r;
+        };
+        const llama_load_measure_shape shape = llama_load_measure_shape_resolve(4096, 512, 262144, 0, c.hint);
+        llama_load_measure_result      r     = measure(shape);  // the stage's own measure
+        llama_load_measure_count_draft(r, true, c.n_layer_nextn, shape, measure, 0, 128);
+        CHECK(!asked.empty() && asked[0] == c.hint, "%s: the stage measures the hinted context type", c.name);
+        CHECK(r.devices.size() == 1 && r.devices[0].contexts == c.contexts && asked.size() == c.contexts,
+              "%s: %u context(s), %zu measure(s), want %u", c.name, r.devices[0].contexts, asked.size(), c.contexts);
+        // the next-n rows are charged by a load with a head, whether or not a second context was measured
+        CHECK(r.devices[0].nextn_dev_bytes == (c.n_layer_nextn != 0 ? 128u : 0u), "%s: %zu next-n bytes", c.name,
+              r.devices[0].nextn_dev_bytes);
+    }
+}
+
 static void test_refusal_text() {
     CHECK(llama_load_measure_refusal_text(GGML_SYCL_MEASURE_STAGE_PROBE, 2, "r") ==
               "[LOAD-PLAN] compute-slot measure failed at probe on device 2: r (refused)",
@@ -1377,6 +1412,7 @@ int main() {
     test_measure_params_tie_to_the_ladder();
     test_measure_kv_shape();
     test_draft_context_counted_with_the_head_only();
+    test_load_counts_the_contexts_that_will_be_opened();
     test_measure_n_ctx();
     test_measure_requested_context();
     test_measure_shape_resolve();

@@ -1177,6 +1177,9 @@ struct llama_model {
     // llama_model_params::flash_attn_type_hint, for the SYCL placement envelope.
     llama_flash_attn_type get_flash_attn_type_hint() const { return params.flash_attn_type_hint; }
 
+    // llama_model_params::ctx_type_hint, for the load-time measures.
+    llama_context_type get_ctx_type_hint() const { return params.ctx_type_hint; }
+
 protected:
     llama_memory_i::layer_filter_cb memory_attn_filter(const llama_memory_params & params, const memory_layers & layers) const;
 

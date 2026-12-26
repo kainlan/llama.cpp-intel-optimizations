@@ -3634,9 +3634,12 @@ model with one context (llama.cpp-5ozz). An MTP head in the target's own file is
 (llama.cpp-9gah). One rule covers both: **a model's plan times that model's contexts, summed over the models.**
 
 - *The contexts of a model* are what its load counted (`planned_load_term::DENSE_SCRATCH_CONTEXTS`, from
-  `src/llama-load-measure.h`): 2 with an MTP head, else 1. A load that has not said counts as 1. Two models with one
-  context each hold one set each, never two of the larger. A target loaded beside an announced draft counts as 1 even
-  with a head of its own: the speculative code opens its context on the draft model, so the head's never opens.
+  `src/llama-load-measure.h`): 2 with an MTP head, else 1. A draft model in a file of its own counts as 1 even with
+  a head: its load says that its one context is the MTP draft (`llama_model_params::ctx_type_hint`). A load that has
+  not said counts as 1. Two models with one context each hold one set each, never two of the larger. On a device
+  where an announced draft has dense inputs, the target counts as 1 even with a head of its own: the speculative code
+  opens its context on the draft model, so the head's never opens. On a device where the draft has none, the target's
+  head is still counted, and its set is held there though it never opens.
 - *The plan of a context* is its own model's Q8_1 `src1` buffer, two f16 dequant buffers, host scatter scratch and
   Qwen4 recurrent-layer scratch (`unified_cache_get_planned_model_scratch`). The last two are terms of the model whose
   load placed them (`HOST_SCATTER_BYTES`, `QWEN4_GDN_BYTES`), and leave with it.
@@ -3657,8 +3660,9 @@ model with one context (llama.cpp-5ozz). An MTP head in the target's own file is
   own context's part and what its own model has still to open are not held
   (`unified_cache_pause_planned_unopened_hold`). Every other model's stay held, the unopened contexts included.
 - *An announced draft* has no context and no load yet, so it is a third part of the hold
-  (`unified_cache_hold_announced_draft_scratch`), read from the terms its announcement stored. No transaction leaves it
-  out, a rung's fit is told of it before the first publish as after
+  (`unified_cache_hold_announced_draft_scratch`), read from the terms its announcement stored. The target's first
+  transaction sets it when it publishes, after its pools are placed and before its compute buffers; a later
+  transaction finds it set and does not leave it out. A rung's fit is told of it before the first publish as after
   (`unified_cache_get_planned_scratch_hold_of_others`), and it goes when the announcement is withdrawn, after the
   target's first context.
 - *What is drawn* is counted against the context's own model only (`ggml_sycl_scratch_drawn_by_others`). A context of
@@ -6091,8 +6095,9 @@ through the probe reservation and the admitted record to the late check. A mutan
 **The device next-n rows of an MTP head** (`llama.cpp-9gah`). The target context of a model with an MTP head allocates
 `h_nextn_dev`, `n_embd_nextn` x (`n_batch` + `n_seq_max`) F32 values, in the RUNTIME zone after both contexts.
 
-- A load that announces the head (`llama_model_params::load_mtp`) and counts the draft context in the compute term plans
-  those bytes too, rounded to the zone's block grain. The batch and the sequence count come from
+- A load that announces the head (`llama_model_params::load_mtp`) and whose compute term counts the draft context (the
+  second one, or the only one under `ctx_type_hint`, where the draft model's load charges the rows the target draws)
+  plans those bytes too, rounded to the zone's block grain. The batch and the sequence count come from
   `llama_model_params::n_batch_hint` and `n_seq_max_hint`, 0 meaning the context default, with the batch bounded by the
   measure's context size. `llama_h_nextn_dev_rows` is the one row count, read by the plan and by the allocation.
 - The RUNTIME requirement adds the term after the state term, and the `Runtime zone raised` line prints it as

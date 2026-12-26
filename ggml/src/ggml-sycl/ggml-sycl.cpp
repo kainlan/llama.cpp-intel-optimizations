@@ -21955,7 +21955,7 @@ static bool ggml_sycl_dense_scratch_context_refused(int                         
 // changes nothing, so its guard is inert. The guard zeroes this context's own part and puts it back, then makes the
 // owner it found the recorded owner again, with that owner's part as it stands. What `model`, the transaction's own, has
 // still to open is left out of the hold for as long as the guard lives, on every exit; another model's contexts, open or
-// not, and an announced draft keep theirs.
+// not, keep theirs, and so does an announced draft once a publish has set its part.
 // llama.cpp-45qo: the guard restores only the hold. The model's re-plan records this context's n_ubatch as the value
 // it last published; a rollback leaves that value in place until the context's next publish replaces it or the
 // context is destroyed and its value is removed.

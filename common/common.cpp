@@ -1256,7 +1256,8 @@ struct common_draft_model {
         mparams(common_model_params_to_llama(params)),
         cparams(common_context_params_to_llama(params)) {
         if (spec_mtp) {
-            cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            cparams.ctx_type      = LLAMA_CONTEXT_TYPE_MTP;
+            mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP;
         }
         cparams.n_rs_seq = 0;
     }
