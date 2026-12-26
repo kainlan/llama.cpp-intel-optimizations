@@ -686,7 +686,9 @@ static void llama_sampler_chain_apply(struct llama_sampler * smpl, llama_token_d
 
     time_meas tm(chain->t_sample_us, chain->params.no_perf);
 
-    bool is_backend = chain->is_init;
+    // a chain of greedy and top_k may get a row that its backend stages did not see (LLAMA_SAMPLING_CHAINS_MAX). On what
+    // they kept, both change nothing, so all of its stages run
+    bool is_backend = chain->is_init && !llama_sampler_chain_is_per_row(smpl);
 
     for (auto & smpl : chain->samplers) {
         if (is_backend && smpl.is_backend) {
@@ -1673,6 +1675,11 @@ bool llama_sampler_chain_is_per_row(const llama_sampler * smpl) {
     }
 
     return !chain->samplers.empty();
+}
+
+uint32_t llama_sampler_chain_n_rows_max(const llama_sampler * smpl, uint32_t n_outputs_max_per_seq) {
+    return llama_sampler_chain_is_per_row(smpl) ? std::min(n_outputs_max_per_seq, LLAMA_SAMPLING_CHAINS_MAX) :
+                                                  n_outputs_max_per_seq;
 }
 
 // top-p

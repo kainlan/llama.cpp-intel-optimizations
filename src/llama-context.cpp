@@ -2370,8 +2370,9 @@ llama_context::llama_context(
         // by name, with the -ub that fits, instead.
         //
         // The gap, not covered here: a lazy re-reserve LATER (sched_need_reserve set by an adapter change, a changed
-        // backend sampler, a toggled embeddings or causal mode) makes new compute buffers this check never sees. The hold-induced spill of
-        // those is checked by nobody until the next context-init; tracked separately, not handled here.
+        // backend sampler, a toggled embeddings or causal mode) makes new compute buffers this check never sees. The
+        // hold-induced spill of those is checked by nobody until the next context-init; tracked separately, not handled
+        // here.
         //
         // Skipped when the trial just passed the same check for this very sched (sycl_hold_spill_validated_ub): the
         // two readings of the live free memory can differ at the margin, and the ladder's winner must not be
@@ -6894,7 +6895,9 @@ static void copy_tensor_async_rows(
     }
 }
 
-static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
+static bool needs_raw_logits(const llama_ubatch &                            ubatch,
+                             const std::map<llama_seq_id, llama_sampler *> & samplers,
+                             uint32_t                                        n_outputs_max_per_seq) {
     std::map<llama_seq_id, uint32_t> n_rows;
 
     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
@@ -6903,7 +6906,9 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
         }
 
         // a row beyond the chains of its sequence has no choice of a backend sampler
-        if (samplers.count(ubatch.seq_id[i][0]) > 0 && ++n_rows[ubatch.seq_id[i][0]] > LLAMA_SAMPLING_CHAINS_MAX) {
+        const auto first = samplers.find(ubatch.seq_id[i][0]);
+        if (first != samplers.end() &&
+            ++n_rows[first->first] > llama_sampler_chain_n_rows_max(first->second, n_outputs_max_per_seq)) {
             return true;
         }
 
@@ -7350,7 +7355,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        if (logits.data && t_logits && n_outputs > 0 &&
+            needs_raw_logits(ubatch, sampling.samplers, cparams.n_outputs_max_per_seq)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -7880,8 +7886,8 @@ uint32_t llama_context::graph_max_nodes() const {
 
     // the chains of every sampler, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
-        res +=
-            llama_sampler_backend_n_nodes(sampler) * std::min(cparams.n_outputs_max_per_seq, LLAMA_SAMPLING_CHAINS_MAX);
+        res += llama_sampler_backend_n_nodes(sampler) *
+               llama_sampler_chain_n_rows_max(sampler, cparams.n_outputs_max_per_seq);
     }
 
     if (cparams.training) {

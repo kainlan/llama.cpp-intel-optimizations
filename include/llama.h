@@ -490,7 +490,8 @@ extern "C" {
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
         // note: the samplers must be sampler chains (i.e. use llama_sampler_chain_init)
-        // a backend sampler chooses for at most 32 rows of its sequence in a ubatch, further rows are read back whole
+        // a chain of greedy and top_k samplers only chooses for at most 32 rows of its sequence in a ubatch, further rows
+        // are read back whole. Any other chain chooses for every row
         struct llama_sampler_seq_config * samplers;
         size_t                            n_samplers;
 

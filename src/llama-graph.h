@@ -1159,10 +1159,6 @@ struct llm_graph_attn_rel {
     ggml_tensor * kv_pos;  // I32 [n_kv, n_stream], -1 for an empty cell
 };
 
-// the most chains build_sampling() makes per sequence. An output row beyond them gets no choice from a backend sampler:
-// the whole row is read back. 32 is twice the rows of a drafting round here (a draft of 15 and one more)
-static constexpr uint32_t LLAMA_SAMPLING_CHAINS_MAX = 32;
-
 struct llm_graph_context {
     const llama_model & model;
 

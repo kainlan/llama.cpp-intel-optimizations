@@ -5008,11 +5008,11 @@ void llm_graph_context::build_sampling() const {
 
     static const std::vector<uint32_t> no_rows;
 
-    // every sampler builds the same number of chains, like the reserve, so the graph keeps its topology
-    // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
-    const uint32_t n_chains = std::min(cparams.n_outputs_max_per_seq, LLAMA_SAMPLING_CHAINS_MAX);
-
     for (const auto & [seq_id, sampler] : samplers) {
+        // the number depends on the sampler alone, like the reserve, so the graph keeps its topology whatever rows the
+        // ubatch outputs: a chain without a row works on the first row and is not selected
+        const uint32_t n_chains = llama_sampler_chain_n_rows_max(sampler, cparams.n_outputs_max_per_seq);
+
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
 
