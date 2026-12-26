@@ -722,6 +722,40 @@ def assert_statements(body, statements, what):
         assert squash(statement) in squash(body), f"{what} must contain the whole statement {statement!r}"
 
 
+GETTER_SIG = ("void * ggml_sycl_get_weight_layout_ptr(const ggml_tensor * tensor, int device, layout_mode target, "
+              "bool prefer_host)")
+
+
+def own_range_record_violations(body):
+    """llama.cpp-ppzd: a weight reordered in its own range records ggml_nbytes, without the row pad a separate copy
+    carries, so the getter must ask such a record for the tensor's bytes, and must name one it finds too short."""
+    code = squash(body)
+    return [
+        what
+        for statement, what in (
+            ("const bool own_range_soa = resolved == GGML_LAYOUT_SOA && extra->layout.data_ptr == tensor->data && "
+             "src_ptr == tensor->data;", "an own-range record is the tensor's bytes, read where they are"),
+            ("const size_t need_size = own_range_soa ? src_size : dst_size;", "an own-range record needs no row pad"),
+            ("if (extra->layout.size >= need_size) {", "the record is measured against the size it needs"),
+            ("ggml_sycl_warn_short_layout_record(tensor, resolved, extra->layout.size, need_size);",
+             "a record too short to use is named"),
+        )
+        if squash(statement) not in code
+    ]
+
+
+def test_q8_0_soa_record_in_the_tensors_own_range_needs_no_row_pad():
+    body = function_body(backend, GETTER_SIG)
+    assert own_range_record_violations(body) == []
+    for old, new in (
+        ("extra->layout.size >= need_size", "extra->layout.size >= dst_size"),
+        ("own_range_soa ? src_size : dst_size", "dst_size"),
+        ("ggml_sycl_warn_short_layout_record(tensor, resolved, extra->layout.size, need_size);", ""),
+    ):
+        assert old in body, f"mutation target missing: {old!r}"
+        assert own_range_record_violations(body.replace(old, new, 1)), f"not caught: {old!r} -> {new!r}"
+
+
 def test_planner_walk_and_dispatch_share_one_served_rule():
     assert_statements(
         function_body(backend, RULE_SIG),

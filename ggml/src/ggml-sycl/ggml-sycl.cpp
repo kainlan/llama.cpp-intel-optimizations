@@ -52913,6 +52913,29 @@ static size_t ggml_sycl_xmx_gemm_tiled_bytes(const ggml_tensor * tensor, int dev
 
 static int64_t ggml_sycl_onednn_pack_m_for_tensor(const ggml_tensor * tensor);
 
+// llama.cpp-ppzd: reports, once per tensor, a layout record that names the asked layout and device but is too short
+// to be used. The getter then looks elsewhere and may find nothing, and an operator that gets no pointer declines
+// without a line of its own. At most k_short_record_warn_names tensors are remembered. The line is logged after the
+// mutex is released: the log callback may be the user's and must not run under a backend lock.
+constexpr size_t k_short_record_warn_names = 64;
+
+static void ggml_sycl_warn_short_layout_record(const ggml_tensor * tensor,
+                                               layout_mode         layout,
+                                               size_t              recorded,
+                                               size_t              wanted) {
+    static std::mutex                      warned_mutex;
+    static std::unordered_set<std::string> warned_keys;
+    {
+        std::lock_guard<std::mutex> lock(warned_mutex);
+        if (warned_keys.size() >= k_short_record_warn_names || !warned_keys.insert(tensor->name).second) {
+            return;
+        }
+    }
+    GGML_LOG_WARN("[SYCL] layout record of %s (layout %s) holds %zu bytes, %zu wanted: not used\n",
+                  tensor->name[0] != '\0' ? tensor->name : "(unnamed)", ggml_sycl_layout_mode_name(layout), recorded,
+                  wanted);
+}
+
 void * ggml_sycl_get_weight_layout_ptr(const ggml_tensor * tensor, int device, layout_mode target) {
     return ggml_sycl_get_weight_layout_ptr(tensor, device, target, false);
 }
@@ -53093,11 +53116,21 @@ void * ggml_sycl_get_weight_layout_ptr(const ggml_tensor * tensor, int device, l
     // residency is always asked of the cache below.
     if (src_is_device && !request_prefer_host) {
         if (auto * extra = static_cast<ggml_tensor_extra_gpu *>(tensor->extra)) {
+            // llama.cpp-ppzd: set_tensor reorders a weight inside the tensor's own range and records
+            // ggml_nbytes. dst_size adds the buffer type's row pad when ne[0] % 512 != 0, which such a record
+            // never reaches: only a separate copy carries the pad in its size. The pad still exists behind the
+            // range (get_alloc_size), and no kernel needs a value in it.
+            const bool own_range_soa =
+                resolved == GGML_LAYOUT_SOA && extra->layout.data_ptr == tensor->data && src_ptr == tensor->data;
+            const size_t need_size = own_range_soa ? src_size : dst_size;
             if (resolved != GGML_LAYOUT_ONEDNN_WOQ && extra->layout.data_ptr != nullptr &&
-                extra->layout.mode == resolved && extra->layout.device_id == device && extra->layout.size >= dst_size) {
-                ggml_sycl_update_layout_from_cache(extra, tensor, device, resolved, extra->layout.data_ptr,
-                                                   extra->layout.size, xmx_info, onednn_pack_m);
-                return extra->layout.data_ptr;
+                extra->layout.mode == resolved && extra->layout.device_id == device) {
+                if (extra->layout.size >= need_size) {
+                    ggml_sycl_update_layout_from_cache(extra, tensor, device, resolved, extra->layout.data_ptr,
+                                                       extra->layout.size, xmx_info, onednn_pack_m);
+                    return extra->layout.data_ptr;
+                }
+                ggml_sycl_warn_short_layout_record(tensor, resolved, extra->layout.size, need_size);
             }
         }
         if (resolved == GGML_LAYOUT_AOS) {
