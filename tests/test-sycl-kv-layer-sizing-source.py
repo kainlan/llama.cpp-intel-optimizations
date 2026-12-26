@@ -265,7 +265,8 @@ def kv_bytes_for_layer_violations(source: str) -> list[str]:
     # context the model opens with; kv_bytes_for_layer() charges it at the planned n_ctx.
     if not re.search(r"return\s+kv_bytes_for_layer_at\(\s*slot\s*,\s*n_ctx\s*\)\s*;", delegate):
         found.append("kv_bytes_for_layer does not forward to kv_bytes_for_layer_at at n_ctx")
-    body = function_or_none(source, "size_t kv_bytes_for_layer_at(uint32_t slot, uint32_t ctx) const")
+    body = function_or_none(source,
+                            "size_t kv_bytes_for_layer_at(uint32_t slot, uint32_t ctx, uint32_t ubatch = 0) const")
     if body is None:
         return found + ["placement_kv_info::kv_bytes_for_layer_at is missing"]
     # A real CALL, not merely a comment mentioning the function's name --
@@ -613,9 +614,9 @@ def test_mutation_kv_bytes_for_layer_stops_forwarding_kv_unified_is_witnessed() 
     hpp = UNIFIED_CACHE_HPP.read_text()
     mutated = hpp.replace(
         "return kv_layer_bytes_for_kind(layer_kind[slot], layer_k_width[slot], layer_v_width[slot], ctx, n_swa,\n"
-        "                                           n_ubatch, n_seq_max, kv_unified, swa_full) +",
+        "                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, swa_full) +",
         "return kv_layer_bytes_for_kind(layer_kind[slot], layer_k_width[slot], layer_v_width[slot], ctx, n_swa,\n"
-        "                                           n_ubatch, n_seq_max, false, swa_full) +", 1)
+        "                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, false, swa_full) +", 1)
     _assert_witnessed(hpp, mutated, kv_bytes_for_layer_violations, "without forwarding kv_unified",
                       "kv_bytes_for_layer stops forwarding kv_unified")
 
@@ -624,9 +625,9 @@ def test_mutation_kv_bytes_for_layer_stops_forwarding_swa_full_is_witnessed() ->
     hpp = UNIFIED_CACHE_HPP.read_text()
     mutated = hpp.replace(
         "return kv_layer_bytes_for_kind(layer_kind[slot], layer_k_width[slot], layer_v_width[slot], ctx, n_swa,\n"
-        "                                           n_ubatch, n_seq_max, kv_unified, swa_full) +",
+        "                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, swa_full) +",
         "return kv_layer_bytes_for_kind(layer_kind[slot], layer_k_width[slot], layer_v_width[slot], ctx, n_swa,\n"
-        "                                           n_ubatch, n_seq_max, kv_unified, false);", 1)
+        "                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, false);", 1)
     _assert_witnessed(hpp, mutated, kv_bytes_for_layer_violations, "without forwarding swa_full",
                       "kv_bytes_for_layer stops forwarding swa_full")
 

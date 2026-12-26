@@ -578,7 +578,10 @@ def test_witness_scratch_tail_sums_inline():
 
 # ---- a blocked rebuild keeps the zone and says so ----
 
-KEEP_BINDS = "{ compute_arena_bind(); } #if GGML_SYCL_DNNL onednn_graph_direct_cap_snapshot_keep(); #endif };"
+KEEP_BINDS = ("{ compute_arena_bind(); } #if GGML_SYCL_DNNL onednn_graph_direct_cap_snapshot_keep(); "
+              # llama.cpp-ufix: and the ceiling on the attention scratch the kept zones are under
+              "if (!graph_cap_moves) { onednn_graph_direct_cap_ceiling_bytes_.store(graph_cap_ceiling, "
+              "std::memory_order_release); } #endif };")
 KEEP_DEF = ("const auto keep_arena_as_built = [&]() { store_scratch_planned(false); "
             "if (!compute_arena_ptr_ || !vram_owns(compute_arena_ptr_)) "
             + KEEP_BINDS)
