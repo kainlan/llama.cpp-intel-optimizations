@@ -14965,9 +14965,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q5_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 21, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
-    // Q8_0 weight with an accumulator precision: a small shape and a vision encoder's ffn_down
+    // Q8_0 weight with an accumulator precision: more than 2048 columns, where the SYCL backend once left its
+    // quantized kernel for a path that could not read the weight, and a vision encoder's ffn_down
     for (ggml_prec prec : { GGML_PREC_BF16, GGML_PREC_F32 }) {
-        test_cases.emplace_back(new test_mul_mat_prec_acc(GGML_TYPE_Q8_0, 48, 40, 224, prec));
+        test_cases.emplace_back(new test_mul_mat_prec_acc(GGML_TYPE_Q8_0, 48, 2056, 224, prec));
         test_cases.emplace_back(new test_mul_mat_prec_acc(GGML_TYPE_Q8_0, 1536, 400, 8960, prec));
     }
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
