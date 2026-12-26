@@ -4339,16 +4339,20 @@ bool common_spec_default_mtp(const common_spec_default_mtp_facts & facts) {
 common_spec_default_mtp_facts common_spec_default_mtp_read(const common_params & params, llama_example program) {
     const auto & spec = params.speculative;
 
-    common_spec_default_mtp_facts facts;
-    facts.program = program;
     // a type that did not come from the default is the user's: --spec-type, --spec-default, or a caller's own
     const std::vector<common_speculative_type> plain = { COMMON_SPECULATIVE_TYPE_NONE };
-    facts.explicit_type = spec.types_set || (!spec.types_defaulted && spec.types != plain);
-    facts.has_draft_model = spec.has_dft();
-    facts.embedding       = params.embedding || (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED &&
-                                           params.pooling_type != LLAMA_POOLING_TYPE_NONE);
+
+    const bool embedding_pooling = params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED &&
+                                   params.pooling_type != LLAMA_POOLING_TYPE_NONE;
     // as for the draft announcement: no device layers and no device named leaves nothing on SYCL
-    facts.on_sycl = !(params.n_gpu_layers == 0 && params.devices.empty()) && common_devices_use_sycl(params.devices);
+    const bool no_device_layers = params.n_gpu_layers == 0 && params.devices.empty();
+
+    common_spec_default_mtp_facts facts;
+    facts.program         = program;
+    facts.explicit_type   = spec.types_set || (!spec.types_defaulted && spec.types != plain);
+    facts.has_draft_model = spec.has_dft();
+    facts.embedding       = params.embedding || embedding_pooling;
+    facts.on_sycl         = !no_device_layers && common_devices_use_sycl(params.devices);
 
     if (!params.model.path.empty()) {
         const common_gguf_info info = common_get_gguf_info(params.model.path);

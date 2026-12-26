@@ -29,24 +29,26 @@ static common_spec_default_mtp_facts applies() {
 
 static void test_rule() {
     using facts = common_spec_default_mtp_facts;
+
     struct row {
         const char *                 name;
         std::function<void(facts &)> change;
         bool                         expected;
     };
+
     const std::vector<row> rows = {
-        { "server",       [](facts &)     {},                                       true  },
-        { "cli",          [](facts & f)   { f.program = LLAMA_EXAMPLE_CLI; },        true  },
-        { "bench",        [](facts & f)   { f.program = LLAMA_EXAMPLE_BENCH; },      false },
-        { "completion",   [](facts & f)   { f.program = LLAMA_EXAMPLE_COMPLETION; }, false },
-        { "speculative",  [](facts & f)   { f.program = LLAMA_EXAMPLE_SPECULATIVE; }, false },
-        { "explicit",     [](facts & f)   { f.explicit_type = true; },               false },
-        { "draft file",   [](facts & f)   { f.has_draft_model = true; },             false },
-        { "embedding",    [](facts & f)   { f.embedding = true; },                   false },
-        { "other arch",   [](facts & f)   { f.arch = "gpt-oss"; },                   false },
-        { "qwen3 moe",    [](facts & f)   { f.arch = "qwen3moe"; },                  false },
-        { "no head",      [](facts & f)   { f.has_mtp_head = false; },               false },
-        { "not on sycl",  [](facts & f)   { f.on_sycl = false; },                    false },
+        { "server",      [](facts &) {},                                                  true  },
+        { "cli",         [](facts & f) { f.program                = LLAMA_EXAMPLE_CLI; }, true  },
+        { "bench",       [](facts & f) { f.program = LLAMA_EXAMPLE_BENCH; },              false },
+        { "completion",  [](facts & f) { f.program = LLAMA_EXAMPLE_COMPLETION; },         false },
+        { "speculative", [](facts & f) { f.program = LLAMA_EXAMPLE_SPECULATIVE; },        false },
+        { "explicit",    [](facts & f) { f.explicit_type = true; },                       false },
+        { "draft file",  [](facts & f) { f.has_draft_model = true; },                     false },
+        { "embedding",   [](facts & f) { f.embedding = true; },                           false },
+        { "other arch",  [](facts & f) { f.arch = "gpt-oss"; },                           false },
+        { "qwen3 moe",   [](facts & f) { f.arch = "qwen3moe"; },                          false },
+        { "no head",     [](facts & f) { f.has_mtp_head = false; },                       false },
+        { "not on sycl", [](facts & f) { f.on_sycl = false; },                            false },
     };
     for (const auto & r : rows) {
         facts f = applies();
@@ -86,7 +88,7 @@ static common_params parse(std::vector<std::string> args) {
         argv.push_back(a.data());
     }
     common_params params;
-    const bool ok = common_params_parse((int) argv.size(), argv.data(), params, LLAMA_EXAMPLE_SERVER);
+    const bool    ok = common_params_parse((int) argv.size(), argv.data(), params, LLAMA_EXAMPLE_SERVER);
     assert(ok);
     return params;
 }
@@ -117,18 +119,18 @@ static void test_explicit() {
 }
 
 struct header {
-    const char * arch       = "qwen4exp";
-    uint32_t     nextn      = 1;
-    bool         tensor     = true;
+    const char * arch        = "qwen4exp";
+    uint32_t     nextn       = 1;
+    bool         tensor      = true;
     uint16_t     split_count = 0;
 };
 
 static common_spec_default_mtp_facts read_file(const header & h) {
     const std::string path = (std::filesystem::temp_directory_path() / "test-spec-default.gguf").string();
 
-    ggml_init_params ip = { 1024 * 1024, nullptr, false };
-    ggml_context_ptr ctx(ggml_init(ip));
-    gguf_context_ptr gguf(gguf_init_empty());
+    ggml_init_params  ip = { 1024 * 1024, nullptr, false };
+    ggml_context_ptr  ctx(ggml_init(ip));
+    gguf_context_ptr  gguf(gguf_init_empty());
     const std::string arch = h.arch;
     gguf_set_val_str(gguf.get(), "general.architecture", h.arch);
     gguf_set_val_u32(gguf.get(), (arch + ".block_count").c_str(), 3);
@@ -149,7 +151,7 @@ static common_spec_default_mtp_facts read_file(const header & h) {
 
     common_params params;
     params.model.path = path;
-    const auto facts = common_spec_default_mtp_read(params, LLAMA_EXAMPLE_CLI);
+    const auto facts  = common_spec_default_mtp_read(params, LLAMA_EXAMPLE_CLI);
     std::filesystem::remove(path);
     return facts;
 }
@@ -169,7 +171,7 @@ static void test_read() {
     stripped.tensor = false;
     assert(!read_file(stripped).has_mtp_head);
 
-    header split = stripped;  // the weights can be in a later file
+    header split      = stripped;  // the weights can be in a later file
     split.split_count = 2;
     assert(read_file(split).has_mtp_head);
 

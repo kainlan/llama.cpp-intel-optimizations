@@ -421,8 +421,9 @@ struct common_params_speculative_ngram_cache {
 
 struct common_params_speculative {
     std::vector<enum common_speculative_type> types = { COMMON_SPECULATIVE_TYPE_NONE };
-    bool types_set       = false; // --spec-type was given, `none` included
-    bool types_defaulted = false; // types was chosen by common_spec_default_mtp_apply()
+
+    bool types_set       = false;  // --spec-type was given, `none` included
+    bool types_defaulted = false;  // types was chosen by common_spec_default_mtp_apply()
 
     double synth_len = -1.0;
     std::vector<double> synth_rates;
@@ -1079,7 +1080,7 @@ struct common_gguf_info {
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
     bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
     std::string          arch;                                         // general.architecture, empty if unknown
-    bool                 has_mtp_head  = false;                        // nextn blocks, with their weights if unsplit
+    bool                 has_mtp_head = false;                         // nextn blocks, with their weights if unsplit
 };
 
 common_gguf_info common_get_gguf_info(const std::string & fname);

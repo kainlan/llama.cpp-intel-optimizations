@@ -154,12 +154,12 @@ constexpr float   COMMON_SPEC_DEFAULT_MTP_P_MIN = 0.0f;
 
 struct common_spec_default_mtp_facts {
     llama_example program         = LLAMA_EXAMPLE_COMMON;
-    bool          explicit_type   = false; // the user chose a type
-    bool          has_draft_model = false; // the user named a draft model file
-    bool          embedding       = false; // the context serves embeddings or ranking
-    std::string   arch;                    // general.architecture of the model file
-    bool          has_mtp_head    = false; // the model file carries an MTP head
-    bool          on_sycl         = false; // the model has a SYCL device to run on
+    bool          explicit_type   = false;  // the user chose a type
+    bool          has_draft_model = false;  // the user named a draft model file
+    bool          embedding       = false;  // the context serves embeddings or ranking
+    std::string   arch;                     // general.architecture of the model file
+    bool          has_mtp_head = false;     // the model file carries an MTP head
+    bool          on_sycl      = false;     // the model has a SYCL device to run on
 };
 
 // the rule itself
