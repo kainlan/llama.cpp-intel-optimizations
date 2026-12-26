@@ -503,7 +503,8 @@ static void case_landing_only(const reference & ref) {
     if (!model) {
         return;
     }
-    // the KV in host memory: attention runs there with or without row lists, so the lists stay
+    // the KV in host memory: attention over the lists runs there, so they stay (the plain op could go to the device,
+    // with K/V copied there for every pass)
     g_rows_max                  = 0;
     const context_case      cc  = { k_n_seqs, false, true };
     const llama_context_ptr ctx = build_context(model.get(), cc);

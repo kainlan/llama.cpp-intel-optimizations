@@ -189,6 +189,24 @@ int main() {
     expect("host K: a node without src[1] goes to the capability query",
            llama_fused_cpu_landing_is_placement(&g_dev, unary, fake_capability, true), false);
 
+    // an F32 cache reaches the op through a cast (build_attn_mha): the data is the cast's source, the cast itself has
+    // only compute scratch
+    ggml_tensor * kv_cast   = ggml_cast(ctx, kv_v, GGML_TYPE_F16);
+    ggml_tensor * cast_node = ggml_add(ctx, act, kv_cast);
+
+    place(host_any, dev_compute);
+    kv_cast->buffer = dev_compute;
+    expect("host K: an F32 cache through a cast, the cache in host memory is placement",
+           llama_fused_cpu_landing_is_placement(&g_dev, cast_node, fake_capability, true), true);
+
+    place(dev_any, dev_compute);
+    expect("host K: a cast of a cache on the device is a gap",
+           llama_fused_cpu_landing_is_placement(&g_dev, cast_node, fake_capability, true), false);
+
+    place(host_compute, dev_compute);
+    expect("host K: a cast of host COMPUTE scratch is a gap",
+           llama_fused_cpu_landing_is_placement(&g_dev, cast_node, fake_capability, true), false);
+
     ggml_backend_buffer_free(host_any);
     ggml_backend_buffer_free(host_compute);
     ggml_backend_buffer_free(dev_any);

@@ -12,6 +12,10 @@ typedef bool (*llama_fused_capability_fn)(ggml_backend_dev_t dev, const ggml_ten
 
 // A persistent operand planned in host memory: what it views is in a host buffer that is not compute scratch.
 static inline bool llama_fused_operand_is_host(const ggml_tensor * src) {
+    // an F32 cache reaches the op through a cast (build_attn_mha): the data is the cast's source
+    if (src->op == GGML_OP_CPY && !src->view_src && src->src[0]) {
+        src = src->src[0];
+    }
     const ggml_tensor * data = src->view_src ? src->view_src : src;
     return data->buffer && ggml_backend_buffer_is_host(data->buffer) &&
            ggml_backend_buffer_get_usage(data->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE;
@@ -31,9 +35,10 @@ static inline bool llama_fused_operand_is_host(const ggml_tensor * src) {
 // a planner decision that moved a weight into a device-owned host tier (that operand's buffer is not a host buffer),
 // which is why a backend that has the capability query should export it.
 //
-// `host_kv_is_placement` is for flash attention over K/V row lists (llama.cpp-gvfm): a layer whose K (src[1]) is in
-// host memory runs on the CPU with or without a kernel on its device, so its landing is placement. A backend with no
-// row-list kernel would answer "gap" for it, and the lists would be switched off for a layer that keeps them.
+// `host_kv_is_placement` is for the two forms of flash attention that resolve_fused_ops() compares for the K/V rows
+// switch (llama.cpp-gvfm): where K (src[1]) is in host memory the CPU is the wanted executor, so the landing is no
+// reason to switch the lists off. A backend with no row-list kernel would answer "gap" for it. The switch is one per
+// context: a gap on another layer can turn the lists off for this one too.
 static inline bool llama_fused_cpu_landing_is_placement(ggml_backend_dev_t        dev_layer,
                                                         const ggml_tensor *       node,
                                                         llama_fused_capability_fn capability,

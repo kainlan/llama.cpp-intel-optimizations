@@ -2646,7 +2646,7 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
         const bool kv_rows  = probe.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS;
         const bool by_shape = kv_rows && model.hparams.indexer_kpool == 0;
 
-        const uint32_t n_tokens_probe   = probe.n_tokens_per_seq*n_seqs;
+        const uint32_t n_tokens_probe   = probe.n_tokens_per_seq * n_seqs;
         const uint32_t n_tokens_prompt  = std::min(state.cparams.n_ctx, state.cparams.n_ubatch);
         const uint32_t n_outputs_prompt = std::min(n_tokens_prompt, state.cparams.n_outputs_max);
 

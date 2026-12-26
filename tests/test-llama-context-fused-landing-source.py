@@ -307,7 +307,9 @@ def evaluate(ctx, hdr, be, sh, res, hzp):
         flat_classifier))
     checks["classifier fallback treats a host operand as placement"] = asks_operand and bool(
         re.search(r"ggml_backend_buffer_is_host\s*\(\s*data->buffer\s*\)", operand))
-    checks["classifier looks through views"] = asks_operand and "src->view_src" in operand
+    checks["classifier looks through views"] = asks_operand and "data = src->view_src ? src->view_src : src" in flat_operand
+    checks["classifier looks through a cast"] = asks_operand and bool(re.search(
+        r"if \(src->op == GGML_OP_CPY && !src->view_src && src->src\[0\]\) \{ src = src->src\[0\]; \}", flat_operand))
     checks["classifier ignores compute scratch buffers"] = asks_operand and bool(
         re.search(r"ggml_backend_buffer_get_usage\s*\(\s*data->buffer\s*\)\s*!=\s*GGML_BACKEND_BUFFER_USAGE_COMPUTE",
                   flat_operand))
@@ -458,6 +460,8 @@ if args.self_test:
          with_(hdr=mutate(sources["hdr"], "ggml_backend_buffer_is_host(data->buffer)", "false"))),
         ("views not followed", "classifier looks through views",
          with_(hdr=mutate(sources["hdr"], "src->view_src ? src->view_src : src", "src"))),
+        ("a cast not followed", "classifier looks through a cast",
+         with_(hdr=mutate(sources["hdr"], "src = src->src[0];", ";"))),
         ("compute scratch counted as placement", "classifier ignores compute scratch buffers",
          with_(hdr=mutate(sources["hdr"], "ggml_backend_buffer_get_usage(data->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE", "true"))),
         ("classifier never says gap", "classifier answers capability gap with false",
