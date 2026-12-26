@@ -293,6 +293,107 @@ void check(sycl::queue & queue, const shape & s) {
     std::printf("OK   %s\n", shape_text(s).c_str());
 }
 
+// a * b + c in double, then to float: the product is exact there. Not std::fma, which icpx's default floating-point
+// model splits into a multiply and an add on the host.
+float fused(const float a, const float b, const float c) {
+    return static_cast<float>(static_cast<double>(a) * static_cast<double>(b) + static_cast<double>(c));
+}
+
+// What lane `lane` of the one-row walk must give, in plain C++: which product of a block each fma takes, the order of the
+// four sums and how they are joined. A launch of one row is every decode step, so a change here changes tokens, and the
+// comparison of several rows with one cannot see it: both sides take the same walk.
+float reference_lane(const block_q4_K * x, const block_q8_1 * y, const int blocks, const int lane) {
+    // The host compiler must take the sums and the products as they are written here. clang-format 19 aligns the
+    // signature above as one of the declarations below when it sees the pragma, hence the guard around it.
+    // clang-format off
+#pragma clang fp reassociate(off) contract(off)
+    // clang-format on
+    const int  pair = (lane % 16) / 4;
+    const int  part = (lane % 16) % 4;
+    const int  s    = 2 * pair;  // sub-block s is in the low nibbles, s + 1 in the high ones
+    const auto term = [&](const int b) {
+        const uint8_t * packed = x[b].scales;
+        int             scale[2], bias[2], dot[2] = { 0, 0 }, sum[2] = { 0, 0 };
+        for (int h = 0; h < 2; ++h) {
+            const int k = s + h;
+            scale[h]    = k < 4 ? packed[k] & 63 : (packed[k + 4] & 15) | ((packed[k - 4] >> 6) << 4);
+            bias[h]     = k < 4 ? packed[k + 4] & 63 : (packed[k + 4] >> 4) | ((packed[k] >> 6) << 4);
+            for (int i = 0; i < 8; ++i) {
+                const int offset = 4 * part + 16 * (i / 4) + i % 4;
+                const int q      = (x[b].qs[32 * pair + offset] >> (4 * h)) & 15;
+                const int a      = y[8 * b + k].qs[offset];
+                dot[h] += q * a;
+                sum[h] += a;
+            }
+        }
+        const float d0 = y[8 * b + s].ds[0];
+        const float d1 = y[8 * b + s + 1].ds[0];
+        const float d  = fused(d0, float(dot[0] * scale[0]), d1 * float(dot[1] * scale[1]));
+        const float m  = fused(d0, float(sum[0] * bias[0]), d1 * float(sum[1] * bias[1]));
+        return fused(float(x[b].dm[0]), d, -(float(x[b].dm[1]) * m));
+    };
+    const int first   = lane / 16;
+    const int steps   = (blocks + 1 - first) / 2;
+    float     sums[4] = {};
+    for (int n = 0; n < steps; ++n) {
+        sums[n < steps / 4 * 4 ? n % 4 : 0] += term(first + 2 * n);
+    }
+    return (sums[0] + sums[1]) + (sums[2] + sums[3]);
+}
+
+// The one-row walk, lane by lane before the sub-group sum, against reference_lane.
+void check_one_row_walk(sycl::queue & queue, const int64_t ncols, const int64_t nrows) {
+    const shape s      = { ncols, nrows, 1, 0, 0, nrows, false };
+    const int   blocks = static_cast<int>(ncols / QK_K);
+
+    std::mt19937                          rng(static_cast<uint32_t>(ncols + nrows));
+    std::uniform_real_distribution<float> value(-1.0f, 1.0f);
+    std::vector<float>                    source(static_cast<size_t>(ncols * nrows));
+    for (float & v : source) {
+        v = value(rng);
+    }
+    std::vector<block_q4_K> weights(static_cast<size_t>(blocks * nrows));
+    ggml_quantize_chunk(GGML_TYPE_Q4_K, source.data(), weights.data(), 0, nrows, ncols, nullptr);
+    std::vector<block_q8_1> activation;
+    std::vector<float>      activation_values;
+    make_activations(ncols, ncols, 1, 11, activation, activation_values);
+
+    block_q4_K * x   = sycl::malloc_device<block_q4_K>(weights.size(), queue);
+    block_q8_1 * y   = sycl::malloc_device<block_q8_1>(activation.size(), queue);
+    float *      out = sycl::malloc_device<float>(static_cast<size_t>(nrows * WARP_SIZE), queue);
+    queue.memcpy(x, weights.data(), weights.size() * sizeof(block_q4_K));
+    queue.memcpy(y, activation.data(), activation.size() * sizeof(block_q8_1));
+    const sycl::range<3> local(1, 1, WARP_SIZE);
+    queue.parallel_for(sycl::nd_range<3>(sycl::range<3>(1, 1, nrows) * local, local),
+                       [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                           const int row  = item.get_group(2);
+                           const int lane = item.get_local_id(2);
+                           float     partial[1];
+                           mmvq_q4_k_aos_walk<1>(x + static_cast<size_t>(row) * blocks, y, 0, blocks, lane, partial);
+                           out[row * WARP_SIZE + lane] = partial[0];
+                       });
+    std::vector<float> got(static_cast<size_t>(nrows * WARP_SIZE));
+    queue.memcpy(got.data(), out, got.size() * sizeof(float));
+    queue.wait_and_throw();
+    sycl::free(x, queue);
+    sycl::free(y, queue);
+    sycl::free(out, queue);
+
+    for (int64_t row = 0; row < nrows; ++row) {
+        for (int lane = 0; lane < WARP_SIZE; ++lane) {
+            const float want = reference_lane(weights.data() + row * blocks, activation.data(), blocks, lane);
+            const float have = got[static_cast<size_t>(row * WARP_SIZE + lane)];
+            if (std::memcmp(&want, &have, sizeof(float)) != 0) {
+                fail(s, "lane " + std::to_string(lane) + " of weight row " + std::to_string(row) +
+                            " does not have the bits of the one-row kernel's order: " + std::to_string(have) + " vs " +
+                            std::to_string(want));
+                return;
+            }
+        }
+    }
+    std::printf("OK   one-row walk K=%lld N=%lld in the written order\n", (long long) ncols, (long long) nrows);
+}
+
 }  // namespace
 
 int main() {
@@ -332,6 +433,11 @@ int main() {
         } catch (const std::exception & e) {
             fail(s, std::string("threw: ") + e.what());
         }
+    }
+
+    // Block counts of the walk's tail (1, 3, 7) and of the drafting weights (26, 78).
+    for (const int64_t blocks : { 1, 3, 7, 26, 78 }) {
+        check_one_row_walk(queue, blocks * QK_K, 16);
     }
 
     if (g_failures != 0) {

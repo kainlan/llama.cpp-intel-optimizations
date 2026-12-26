@@ -4479,8 +4479,9 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     endforeach()
 
     # llama.cpp-612r, llama.cpp-ceoz: which kernel runs a few rows of a Q4_0 or Q4_K weight, by the layout the weight is
-    # stored in, with each result against ggml's own dequantisation. It loads no model. The backend reads
-    # GGML_SYCL_Q4_0_MMVQ_MAX_ROWS once per process, so the binary is registered once per bound.
+    # stored in, with each result against ggml's own dequantisation. It loads no model. The backend reads each row bound
+    # (GGML_SYCL_Q4_0_MMVQ_MAX_ROWS, GGML_SYCL_Q4_K_MMVQ_MAX_ROWS) once per process, so the binary is registered once
+    # per value, which both bounds take.
     add_executable(test-sycl-q4-0-few-rows-backend test-sycl-q4-0-few-rows-backend.cpp)
     target_link_libraries(test-sycl-q4-0-few-rows-backend PRIVATE ggml-sycl-private-fixtures)
     target_include_directories(test-sycl-q4-0-few-rows-backend PRIVATE
@@ -4494,7 +4495,7 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
         add_test(NAME test-sycl-q4-0-few-rows-backend-max${rows} COMMAND $<TARGET_FILE:test-sycl-q4-0-few-rows-backend>)
         set_tests_properties(test-sycl-q4-0-few-rows-backend-max${rows} PROPERTIES
             LABELS "sycl;mmvq;quant;soa;device;gpu-serial"
-            ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_Q4_0_MMVQ_MAX_ROWS=${rows};LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+            ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_Q4_0_MMVQ_MAX_ROWS=${rows};GGML_SYCL_Q4_K_MMVQ_MAX_ROWS=${rows};LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
             RUN_SERIAL TRUE
             SKIP_RETURN_CODE 77
             TIMEOUT 900
