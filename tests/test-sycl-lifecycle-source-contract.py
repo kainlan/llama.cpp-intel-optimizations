@@ -1020,9 +1020,12 @@ def kv_room_recordings_wired(source):
     )
 
 
+# The graph is that of the largest step of a stay, a check batch with every row an output: a smaller one passes every
+# host test, and only costs a new plan at each change of the row count.
 def kv_room_reserved_in_room_form(source):
     body = _definition_body(source, "void llama_context::reserve_kv_room(")
-    return re.search(r"room->set_form\(LLAMA_KV_FORM_ROOM\);\s*reserved = graph_reserve\(", body) is not None
+    return re.search(r"room->set_form\(LLAMA_KV_FORM_ROOM\);\s*reserved\s*=\s*graph_reserve\(\s*"
+                     r"llama_kv_room_steps::MAX_ROWS\s*,\s*1\s*,\s*llama_kv_room_steps::MAX_ROWS\s*,", body) is not None
 
 
 # The backend's side of the decode KV room. test-kv-region-registry drives the slot table and the hold, not their
@@ -2048,7 +2051,8 @@ checks = {
     # Only a SYCL backend records graphs, so no test without a device reaches this hook.
     "the decode KV room's release drops the graph recordings of the backends": kv_room_recordings_wired(context_cpp),
     # On a CPU buffer both forms reserve the same graph, so no test without a device tells them apart.
-    "the decode KV room's graph is reserved in room form": kv_room_reserved_in_room_form(context_cpp),
+    "the decode KV room's graph is reserved in room form, for its largest step":
+        kv_room_reserved_in_room_form(context_cpp),
     **_kv_decode_room_claims(backend_active, llama_active),
 }
 failed = [name for name, ok in checks.items() if not ok]
@@ -2190,11 +2194,16 @@ for name, anchor, replacement in kv_room_wire_mutants:
     if kv_room_recordings_wired(context_cpp.replace(anchor, replacement, 1)):
         mutant_failures.append(name + ": bypass was not detected")
 
-anchor = "        room->set_form(LLAMA_KV_FORM_ROOM);\n        reserved = graph_reserve("
-if anchor not in context_cpp:
-    mutant_failures.append("the room's graph is reserved in host form: anchor missing")
-elif kv_room_reserved_in_room_form(context_cpp.replace(anchor, anchor.replace("_ROOM", "_HOST"), 1)):
-    mutant_failures.append("the room's graph is reserved in host form: bypass was not detected")
+for name, anchor, replacement in (
+    ("the room's graph is reserved in host form",
+     "        room->set_form(LLAMA_KV_FORM_ROOM);\n", "        room->set_form(LLAMA_KV_FORM_HOST);\n"),
+    ("the room's graph is reserved for one row",
+     "graph_reserve(llama_kv_room_steps::MAX_ROWS, 1, llama_kv_room_steps::MAX_ROWS,", "graph_reserve(1, 1, 1,"),
+):
+    if anchor not in context_cpp:
+        mutant_failures.append(name + ": anchor missing")
+    elif kv_room_reserved_in_room_form(context_cpp.replace(anchor, replacement)):
+        mutant_failures.append(name + ": bypass was not detected")
 
 # Negative controls for "cache exit path makes no device lookup": each restores one lookup on the exit path in an
 # in-memory copy of the cache and asserts the claim names the function it went into.
