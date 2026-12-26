@@ -261,7 +261,7 @@ EXEC_PTR_USES = (
     "dequantize_row_mxfp4_soa_to_fp16_rowmajor(expert.ptr,",
     "const void * expert_src = expert.ptr;",
     "ggml_sycl::pp_q8_dot(*stream, expert.ptr, src1_original,",
-    "append_pp_log_entries(pp_local_entries_for_log, expert.row_begin, expert.row_end, expert.expert_id, expert.ptr,",
+    "append_pp_log_entries(host ? pp_host_entries_for_log : pp_local_entries_for_log, expert.row_begin, expert.row_end, expert.expert_id, expert.ptr,",
 )
 EXEC_SRC_USES = (
     "dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor(expert_src,",
@@ -881,7 +881,11 @@ def test_executor_reads_staged_slots_mutants():
 # the resident claim at the MMVQ-probe skip and at the prompt route, so the op reaches the batched executor in the
 # non-hybrid world.
 STAGED_LAYER_DECL = "bool pp_onednn_batched_claims_staged_layer = false;"
+# The Q8 tail split is priced from the captured ids before the phase decides the layer, for begin_layer to read.
 STAGED_LAYER_BEGIN = ("if (ids->ne[1] > 1 && ggml_sycl_moe_stream_prepare(ctx, src0, ids, stream_call)) { "
+                      "if (stream_call.op.q8_hybrid && stream_call.op.n_tokens < 512) { "
+                      "stream_call.op.q8_tail = ggml_sycl::moe_stream_q8_tail_split("
+                      "prompt_ids_snapshot, stream_call.op.n_tokens, stream_call.op.q8_pct); } "
                       "ctx.moe_stream->begin_layer(")
 STAGED_LAYER_SET = ("pp_onednn_batched_claims_staged_layer = !mmid_second_pass && "
                     "ctx.moe_stream->executor_claims(stream_call.layer);")

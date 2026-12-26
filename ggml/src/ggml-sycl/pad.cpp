@@ -58,13 +58,14 @@ static void pad_f32_sycl(const float *src, float *dst, const int lp0,
                          dpct::queue_ptr stream) {
     int num_blocks = (ne0 + SYCL_PAD_BLOCK_SIZE - 1) / SYCL_PAD_BLOCK_SIZE;
     dpct::dim3 gridDim(num_blocks, ne1, ne2 * ne3);
-    stream->parallel_for(
-        sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE),
-                          sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> item_ct1) {
-            pad_f32(src, dst, lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3, ne0, ne1,
-                    ne2, ne3, item_ct1);
-        });
+    ggml_sycl_profile_op(*stream, "sycl.pad", [&] {
+        return stream->parallel_for(sycl::nd_range<3>(gridDim * sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE),
+                                                      sycl::range<3>(1, 1, SYCL_PAD_BLOCK_SIZE)),
+                                    [=](sycl::nd_item<3> item_ct1) {
+                                        pad_f32(src, dst, lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3, ne0, ne1, ne2, ne3,
+                                                item_ct1);
+                                    });
+    });
 }
 
 void ggml_sycl_op_pad(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor dst) {

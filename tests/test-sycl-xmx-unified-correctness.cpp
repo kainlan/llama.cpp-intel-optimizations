@@ -192,7 +192,7 @@ static run_status run_backend_matmul(ggml_backend_t       backend,
     ggml_tensor * out_mat = ggml_mul_mat(ctx, weight, input);
     ggml_set_name(out_mat, "xmx_out");
 
-    // Enlarge the graph past MIN_GRAPH_NODES so it takes the same graph-eligible
+    // Enlarge the graph past ggml_sycl_graph_min_nodes() so it takes the same graph-eligible
     // path production does.  13 nodes total (1 MUL_MAT + 12 SCALE).  The node
     // count is no longer load-bearing for the precondition -- that moved to
     // weight residency below -- so growing it is safe; it will still never

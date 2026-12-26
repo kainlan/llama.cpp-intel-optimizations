@@ -37,6 +37,7 @@ Every clause has a mutant that must fail it. Host-only; collected by pytest.
 
 import importlib.util
 import re
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +45,7 @@ CONTEXT_CPP = (ROOT / "src/llama-context.cpp").read_text()
 CONTEXT_H = (ROOT / "src/llama-context.h").read_text()
 
 _spec = importlib.util.spec_from_file_location("reserve_state_gate", ROOT / "tests/test-sycl-reserve-state-source.py")
+assert _spec is not None and isinstance(_spec.loader, SourceFileLoader)
 _gate = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_gate)
 
@@ -525,7 +527,7 @@ _TXN = "sched_reserve_result llama_context::sched_reserve_transaction()"
 _FLAGS = [
     "flash_attn", "auto_fa", "fused_kv_rows", "auto_fkvr", "fused_kv_rows_decode", "fused_kv_rows_prompt",
     "fused_dsv4_hc_pre", "fused_dsv4_hc_comb", "fused_dsv4_hc_post", "auto_fhc",
-    "fused_top_k_mask", "auto_ftkm",
+    "fused_top_k_mask", "auto_ftkm", "fused_conv_2d_dw", "auto_fcdw",
 ]
 
 
@@ -557,6 +559,24 @@ def txn_ok(code: str) -> bool:
     return b.endswith(alloc) and b.index(alloc) > b.index(z("storage.cparams.auto_fhc;"))
 
 
+def test_qwen4_ple_im2col_disables_both_flags_before_measurement():
+    # Runtime-only selection would let the planner reserve a different graph.
+    code = code_of(CONTEXT_CPP)
+    selection = z('''
+        cparams.fused_conv_2d_dw = true;
+        cparams.auto_fcdw = hparams.ple_conv_kernel > 0;
+        if (model.arch == LLM_ARCH_QWEN4EXP && cparams.auto_fcdw) {
+            const char * im2col = getenv("LLAMA_QWEN4_PLE_IM2COL");
+            if (im2col && strcmp(im2col, "1") == 0) {
+                cparams.fused_conv_2d_dw = false;
+                cparams.auto_fcdw = false;
+    ''')
+    assert code.count(selection) == 1
+    for flag in ('fused_conv_2d_dw', 'auto_fcdw'):
+        changed = mutate(selection, f'cparams.{flag} = false;', '')
+        assert selection not in code.replace(selection, changed, 1)
+
+
 def test_transaction_measures_publishes_then_allocates():
     assert txn_ok(code_of(CONTEXT_CPP))
 
@@ -574,7 +594,9 @@ def test_transaction_mutants():
         ("the resolution never reported", "fused_resolution_report(storage.resolution);", ""),
         ("a resolved flag dropped", "cparams.fused_kv_rows = storage.cparams.fused_kv_rows;", ""),
         ("a shape fact dropped", "cparams.fused_kv_rows_prompt = storage.cparams.fused_kv_rows_prompt;", ""),
-        ("the last resolved flag dropped", "cparams.auto_ftkm = storage.cparams.auto_ftkm;", ""),
+        ("top-k probe flag dropped", "cparams.auto_ftkm = storage.cparams.auto_ftkm;", ""),
+        ("PLE convolution choice dropped", "cparams.fused_conv_2d_dw = storage.cparams.fused_conv_2d_dw;", ""),
+        ("PLE probe flag dropped", "cparams.auto_fcdw = storage.cparams.auto_fcdw;", ""),
         ("a resolved flag applied twice", "cparams.auto_fa = storage.cparams.auto_fa;", "cparams.auto_fa = storage.cparams.auto_fa; cparams.auto_fa = storage.cparams.auto_fa;"),
     ]
     for name, old, new in mutants:

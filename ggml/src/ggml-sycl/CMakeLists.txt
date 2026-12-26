@@ -2665,6 +2665,35 @@ set_tests_properties(sycl-dsv4-hc-kernels PROPERTIES
     TIMEOUT 300
 )
 
+# llama.cpp-i7kf: the SYCL "ggml_internal_top_k_rows" (the row lists of the Qwen4 decode room) against the CPU op, bit
+# for bit. --rule runs the per-entry rule by a host loop and creates no SYCL object; without it the kernel runs on the
+# opencl:cpu device. Same link-only options as the test above.
+add_executable(test-sycl-top-k-rows
+    tests/test-sycl-top-k-rows.cpp
+)
+target_include_directories(test-sycl-top-k-rows PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+target_compile_options(test-sycl-top-k-rows PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+target_link_options(test-sycl-top-k-rows PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+target_link_libraries(test-sycl-top-k-rows PRIVATE ggml-base ggml-cpu)
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-top-k-rows PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+set_target_properties(test-sycl-top-k-rows PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME sycl-top-k-rows-rule COMMAND test-sycl-top-k-rows --rule)
+add_test(NAME sycl-top-k-rows COMMAND test-sycl-top-k-rows)
+set_tests_properties(sycl-top-k-rows-rule sycl-top-k-rows PROPERTIES
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    # the kernel run exits 77 when no opencl:cpu device is visible
+    SKIP_RETURN_CODE 77
+    LABELS "sycl;hostonly"
+    TIMEOUT 300
+)
+
 # llama.cpp-f04t: the linear kernel ggml_sycl_op_unary uses for a contiguous src and dst gives the same bits as the
 # strided generic kernel, for every op that goes through it, F32 and F16. The kernels and functors are header-only
 # (unary-op-kernels.hpp), so the test compiles the SAME code element_wise.cpp launches. It allocates a few MB of USM on
@@ -2707,6 +2736,7 @@ set_tests_properties(sycl-unary-contiguous PROPERTIES
 add_executable(test-sycl-kv-layer-sizing
     tests/test-sycl-kv-layer-sizing.cpp
     kv-tier-manager.cpp
+    kv-runtime-demotion.cpp
 )
 target_include_directories(test-sycl-kv-layer-sizing PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -2823,8 +2853,9 @@ set_tests_properties(sycl-kv-runtime-demotion PROPERTIES
     TIMEOUT 60
 )
 
-# KV region registry, scope and guard (llama.cpp-moua L3c): header-only
-# (kv-region-registry.hpp), SYCL-free like test-kv-runtime-demotion above, so it
+# KV region registry, scope and guard (llama.cpp-moua L3c) and the decode room's
+# slot table: header-only (kv-region-registry.hpp, kv-decode-room-slots.hpp),
+# SYCL-free like test-kv-runtime-demotion above, so it
 # needs neither SYCL_LINK_ONLY_TEST_OPTIONS nor ggml-base. The tests run threads
 # (the scope is thread_local, the lock witness is per thread), hence Threads.
 add_executable(test-kv-region-registry
@@ -2876,8 +2907,8 @@ set_tests_properties(sycl-stage-trace-sampling PROPERTIES
 # registry's guarantees -- the slot table's shared_lock pin in claim(), the slot
 # spin lock's acquire/release ordering and the generation read under that lock --
 # are visible only as data races, so a plain build passes a regression of any of
-# them. The closure is the one header (kv-region-registry.hpp) and the test, both
-# compiled into this target with -fsanitize=thread; nothing prebuilt (ggml-sycl,
+# them. The closure is the test and the headers it includes, all compiled into
+# this target with -fsanitize=thread; nothing prebuilt (ggml-sycl,
 # the SYCL runtime) is linked, so no un-instrumented object can hide a race.
 # detect_deadlocks=0: the suite's descending-order lock controls are deliberate
 # lock-order inversions, which TSan's deadlock detector would report on a clean
@@ -3068,6 +3099,52 @@ set_tests_properties(sycl-fattn-rel-bucket PROPERTIES
     LABELS "sycl;fattn;hostonly"
     TIMEOUT 60
 )
+
+# llama.cpp-pdlw: the plan of the row-list flash attention (fattn-qsa-rows.hpp). SYCL-free header, no -fsycl; reads
+# tensor headers only. ggml-base builds the tensors.
+add_executable(test-sycl-fattn-qsa-rows-plan
+    tests/test-sycl-fattn-qsa-rows-plan.cpp
+)
+target_include_directories(test-sycl-fattn-qsa-rows-plan PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+target_link_libraries(test-sycl-fattn-qsa-rows-plan PRIVATE ggml-base)
+add_test(NAME sycl-fattn-qsa-rows-plan COMMAND test-sycl-fattn-qsa-rows-plan)
+set_tests_properties(sycl-fattn-qsa-rows-plan PROPERTIES
+    LABELS "sycl;fattn;hostonly"
+    TIMEOUT 60
+)
+
+# llama.cpp-pdlw: the row-list flash attention on a card, against the CPU backend and the masked kernel. With --time it
+# prints the kernel's median device time on the timed cases. No model; it allocates about 1 GB of device buffers, so it is
+# serial and outside the default sweep (mem-handle).
+if (NOT GGML_BACKEND_DL)
+    add_executable(test-sycl-fattn-qsa-rows
+        tests/test-sycl-fattn-qsa-rows.cpp
+    )
+    target_include_directories(test-sycl-fattn-qsa-rows PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(test-sycl-fattn-qsa-rows PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+    target_link_options(test-sycl-fattn-qsa-rows PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+    target_link_libraries(test-sycl-fattn-qsa-rows PRIVATE ggml-base ggml ggml-sycl)
+    set_target_properties(test-sycl-fattn-qsa-rows PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME sycl-fattn-qsa-rows COMMAND test-sycl-fattn-qsa-rows)
+    set_tests_properties(sycl-fattn-qsa-rows PROPERTIES
+        LABELS "sycl;fattn;device;mem-handle;gpu-serial"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77
+        TIMEOUT 300
+    )
+else()
+    add_test(NAME sycl-fattn-qsa-rows COMMAND ${CMAKE_COMMAND} -E echo
+             "not built: needs -DGGML_BACKEND_DL=OFF (test links ggml-sycl directly)")
+    set_tests_properties(sycl-fattn-qsa-rows PROPERTIES
+        DISABLED TRUE
+        LABELS "sycl;fattn;device;mem-handle;not-built")
+endif()
 
 # llama.cpp-36j0: the MoE executor's per-layer cost. The header includes only
 # ggml.h, kv-room-cost.hpp and the STL: host-only, no -fsycl, links only
@@ -4417,6 +4494,13 @@ set_tests_properties(sycl-layout-choice PROPERTIES
     ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_Q8_DENSE_AOS=0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
     TIMEOUT 180
 )
+# The one case that needs the AOS opt-in, which the process reads once (llama.cpp-2ca6).
+add_test(NAME sycl-layout-choice-q8-dense-aos COMMAND test-sycl-layout-choice unnamed-dense-under-aos)
+set_tests_properties(sycl-layout-choice-q8-dense-aos PROPERTIES
+    LABELS "sycl;layout;planner;tdd"
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_Q8_DENSE_AOS=1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 60
+)
 
 # Test: mem_handle::resolve() is a MUTATING operation on shared state
 # (llama.cpp-c48l).  extra->data_handle[dev] is resolved concurrently by every
@@ -5347,6 +5431,20 @@ set_tests_properties(test-sycl-dnnl-decline-fallthrough PROPERTIES
 )
 
 if (GGML_SYCL_F16 AND GGML_SYCL_DNNL)
+    add_test(NAME test-sycl-f16-dot4-decline COMMAND test-sycl-dnnl-decline-fallthrough --dot4)
+    set_tests_properties(test-sycl-f16-dot4-decline PROPERTIES
+        LABELS "sycl;device;mem-handle;gpu-serial;decline"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;GGML_SYCL_DISABLE_GRAPH=1;GGML_SYCL_F16_DOT4=tiled"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77
+        TIMEOUT 180)
+
+    # Manual exact-bit diagnostic. Do not enroll this in a model or device sweep.
+    add_executable(test-q4r-shared-gate EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-q4r-shared-gate.cpp)
+    target_compile_options(test-q4r-shared-gate PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+    target_link_options(test-q4r-shared-gate PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+    target_link_libraries(test-q4r-shared-gate PRIVATE ggml-base ggml ggml-sycl)
+
     add_executable(test-sycl-f16-dot4 ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-f16-dot4.cpp)
     target_compile_options(test-sycl-f16-dot4 PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
     target_link_options(test-sycl-f16-dot4 PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
@@ -6205,6 +6303,53 @@ ggml_sycl_add_fattn_masked_arm(force-tile GGML_SYCL_FA_FORCE_PATH=tile)
 # t0f4's acceptance removes the DISABLED property.
 ggml_sycl_add_fattn_masked_arm(default)
 set_tests_properties(test-sycl-fattn-masked-nonfinite-default PROPERTIES DISABLED TRUE)
+endif() # static SYCL backend fixture
+
+if (NOT GGML_BACKEND_DL)
+# Q4R K1 (llama.cpp-xtyg): CPU/GPU parity of the Qwen4 attention layer, stage by stage, with no model.
+# The SYCL binary opens a device, so it is NOT registered as a ctest: the lead runs it by hand under
+# GPU.lock with a pinned selector (docs/design/sycl-kv-commits-with-fill.md, "K1: GPU attention parity").
+# The host-only binary is the same source built with K1_NO_SYCL and no -fsycl; it runs the comparator
+# self-test and the CPU-only plumbing control and opens no backend device.
+add_executable(test-sycl-fattn-cpu-gpu-parity
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-fattn-cpu-gpu-parity.cpp
+)
+target_include_directories(test-sycl-fattn-cpu-gpu-parity PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-sycl-fattn-cpu-gpu-parity PRIVATE "-fsycl" "-Wno-narrowing")
+target_link_options(test-sycl-fattn-cpu-gpu-parity PRIVATE "-fsycl")
+target_compile_definitions(test-sycl-fattn-cpu-gpu-parity PRIVATE
+    GGML_SYCL_WARP_SIZE=32
+    GGML_SYCL_DNNL=${GGML_SYCL_DNNL}
+)
+target_link_libraries(test-sycl-fattn-cpu-gpu-parity PRIVATE ggml-base ggml ggml-cpu ggml-sycl)
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-fattn-cpu-gpu-parity PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+
+add_executable(test-sycl-fattn-cpu-gpu-parity-hostonly
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-fattn-cpu-gpu-parity.cpp
+)
+target_include_directories(test-sycl-fattn-cpu-gpu-parity-hostonly PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+target_compile_definitions(test-sycl-fattn-cpu-gpu-parity-hostonly PRIVATE K1_NO_SYCL)
+target_link_libraries(test-sycl-fattn-cpu-gpu-parity-hostonly PRIVATE ggml-base ggml ggml-cpu)
+
+foreach(k1_mode self-test cpu-pair)
+    add_test(NAME test-sycl-fattn-cpu-gpu-parity-${k1_mode}
+        COMMAND test-sycl-fattn-cpu-gpu-parity-hostonly --${k1_mode})
+    set_tests_properties(test-sycl-fattn-cpu-gpu-parity-${k1_mode} PROPERTIES
+        LABELS "sycl;fattn;numerics;hostonly"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        TIMEOUT 300
+        SKIP_RETURN_CODE 77
+    )
+endforeach()
 endif() # static SYCL backend fixture
 
 if (NOT GGML_BACKEND_DL)
@@ -9593,6 +9738,35 @@ if (BUILD_TESTING AND NOT GGML_BACKEND_DL)
         # the reason or pass, never abort (llama.cpp-n8da).
         ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;GGML_SYCL_OP_TIMEOUT_MS=110000"
         TIMEOUT 120)
+
+    # A marked check batch of 1 to 4 tokens through the decode routes: experts split between the card and the host by
+    # the device expert group cap (hybrid route), or all on the card (direct route). Each loads a planned model onto
+    # the card, so it carries "cache" and runs by name or in the serial cache pass. --plant-wrong-row-order is the
+    # negative control of both, run by hand.
+    add_executable(test-moe-check-batch-device
+        tests/test-moe-check-batch-device.cpp)
+    target_include_directories(test-moe-check-batch-device PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
+    target_link_libraries(test-moe-check-batch-device PRIVATE
+        ggml-sycl-private-fixtures)
+    set_target_properties(test-moe-check-batch-device PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME sycl-moe-check-batch-device COMMAND test-moe-check-batch-device)
+    add_test(NAME sycl-moe-check-batch-device-all-on-card COMMAND test-moe-check-batch-device --all-on-card)
+    set_tests_properties(sycl-moe-check-batch-device PROPERTIES
+        LABELS "sycl;moe;device;cache;production-route"
+        SKIP_RETURN_CODE 77
+        RUN_SERIAL TRUE
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;GGML_SYCL_OP_TIMEOUT_MS=110000"
+        TIMEOUT 180)
+    set_tests_properties(sycl-moe-check-batch-device-all-on-card PROPERTIES
+        LABELS "sycl;moe;device;cache;production-route"
+        SKIP_RETURN_CODE 77
+        RUN_SERIAL TRUE
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;GGML_SYCL_OP_TIMEOUT_MS=110000"
+        TIMEOUT 180)
 
     # llama.cpp-moua L4 step 3c: a context's held host-tier reservation and the claim scope, through the public
     # entry points on a real backend.  Megabyte-scale allocations only.

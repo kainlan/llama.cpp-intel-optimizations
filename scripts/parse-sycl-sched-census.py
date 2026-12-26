@@ -579,14 +579,19 @@ def transfer_ledger(lines, manifest, placement):
                 key = layer, r['tensor'], r['owner'], r['bytes']
                 require_trace(r['ready_upper_ns'] <= graph['logits_upper_ns'], 'completion after consumer')
                 require_trace(r['bytes'] == 32 * graph['tokens'] or (layer == 39 and r['bytes'] == 32), 'ID size')
-                if r['mode'] == 'reuse':
+                if r['mode'] == 'device':
+                    # A successful direct MMVQ consumes the strided IDs on this device. This marker
+                    # does not populate a host snapshot or prove a device completion time.
+                    require_trace(r['bytes'] == 32 and not r['physical'] and
+                                  (graph['tokens'] == 1 or (layer == 39 and graph['output'])),
+                                  'unexpected direct ID consumption')
+                elif r['mode'] == 'reuse':
                     require_trace(key in fills and not r['physical'], 'unmatched reuse')
                 else:
                     require_trace(r['mode'] in ('chain', 'refresh') and r['physical'] == {'D2H': r['bytes']},
                                   'missing or excess ID transfer')
                     id_bytes += r['bytes']
-                    if r['mode'] == 'refresh':
-                        fills.add(key)
+                    fills.add(key)  # a chain copy is the one later projections of the layer reuse
                 fingerprint.append([s['split'], r['tensor'], r['consumer'], r['owner'], r['mode'], r['bytes']])
         require_trace(len(roles) == 120 or (not graph['output'] and len(roles) == 117 and
                       all(layer < 39 for layer, _ in roles)), 'incomplete layer coverage')

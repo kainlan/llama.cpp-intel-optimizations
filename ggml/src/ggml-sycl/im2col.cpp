@@ -16,6 +16,7 @@
 #include <type_traits>  // For std::is_same_v
 
 #include "ggml.h"
+#include "sycl-kernel-profiler.hpp"
 
 template <typename T>
 static void im2col_kernel(const float * x, T * dst, int64_t batch_offset, int64_t offset_delta, int64_t IC, int64_t IW,
@@ -70,9 +71,12 @@ static void im2col_sycl_internal(const float * x, T * dst, int64_t IW, int64_t I
 
     const int64_t CHW = IC * KH * KW;
 
-    stream->parallel_for(sycl::nd_range<3>(block_nums * local_range, local_range), [=](sycl::nd_item<3> item_ct1) {
-        im2col_kernel<T>(x, dst, batch_offset, offset_delta, IC, IW, IH, OH, OW, KW, KH, parallel_elements, CHW, s0, s1,
-                         p0, p1, d0, d1, item_ct1);
+    ggml_sycl_profile_op(*stream, "sycl.im2col", [&] {
+        return stream->parallel_for(sycl::nd_range<3>(block_nums * local_range, local_range),
+                                    [=](sycl::nd_item<3> item_ct1) {
+                                        im2col_kernel<T>(x, dst, batch_offset, offset_delta, IC, IW, IH, OH, OW, KW, KH,
+                                                         parallel_elements, CHW, s0, s1, p0, p1, d0, d1, item_ct1);
+                                    });
     });
 }
 

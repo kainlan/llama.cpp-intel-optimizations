@@ -474,7 +474,9 @@ def direct_violations(src: dict[str, str]) -> list[str]:
     body = direct[try_at:]
     order = [find(body, needle) for needle in (
         "ggml_sycl_moe_direct_host_gather(", "mmvq_submit_q1_nvfp4_aos_id_admitted(",
-        "ggml_sycl_moe_direct_host_launch(", "sycl::event final = ggml_sycl::mem_copy_ptr_async(dst_device_base",
+        "ggml_sycl_moe_direct_host_launch(",
+        'sycl::event final = ggml_sycl_profile_op(*exact_queue, "sycl.copy.mul_mat_id", [&] { '
+        "return ggml_sycl::mem_copy_ptr_async(dst_device_base",
         "ggml_sycl_moe_direct_host_join(", "ggml_sycl_moe_direct_host_scatter(", "terminal->arm(last);")]
     if any(at < 0 for at in order) or order != sorted(order):
         found.append("terminal-order: the try body is not gather, kernel, launch, output copy, join, scatter, then "

@@ -33,6 +33,8 @@ repeat a GPU load of a test, or run B50 Qwen3.8. Pick **one** mode for both arms
   Each logical batch's final position requires a route, even before the end of the prompt.
   The comparator reports the first differing prompt route and checks the last position against step 0.
   Both inputs must have this file or neither (legacy captures). Don't count the last position twice.
+  Each subsequent decode call must deliver one top-k row for every layer, in layer order. A second
+  layer-zero callback cannot restart a step. Missing, duplicate, stale or multirow evidence fails capture.
 - `prefill`: like `layers`, plus `prefill.bin`, little-endian FP32 in [layer, position, width]
   order for the first micro-batch. Excludes the final layer because it can be cropped away.
   Requires `prefill_rows = min(ubatch, prompt length)` and a complete prompt-route history.
@@ -51,6 +53,11 @@ legacy captures), including cumulative times at 32/128/512 predictions when avai
 prefill and the first four decode intervals, it reports count, median and p95 (sorted index
 `floor(0.95 * count)`); an empty sample has null percentiles. These are diagnostics even on
 divergent captures, not a speed comparison. Keep them separate from untraced benchmarks.
+
+`LLAMA_FIXED_PREFIX_QUEUED_STEP=1` checks the teardown. After the rows and the manifest are written, the probe
+submits the last target as one more step and frees the context without reading its logits. The log then has
+`one queued step left at teardown`. The files are the same with and without it. Exit 0 and a clean kernel log are
+the pass.
 
 New manifests also include `prefill_steady_us`, a **process-local** anchor. For a single-device
 diagnostic, run `scripts/parse-sycl-profile-ledger.py --fixed-prefix OUT/manifest.json RAW.json`
@@ -173,6 +180,110 @@ deltas are zero. Missing or unmatched evidence exits 2. `layers` and `prefill` r
 both prompt route histories. `plain` checks logits but **cannot certify routes**;
 collect separate matched route evidence. None of these checks qualifies speed.
 
+### Model-free Q4R prerequisite (`hgx4`)
+
+`test-q4r-dot4-device` is a manual Linux target, not a CTest or benchmark.
+It does **not** load Qwen. The existing `test-sycl-f16-dot4 --check-ple` checks a different control
+(`capture` versus `tiled`). Here the same private binary must run in two fresh, separately guarded
+B70 processes. Each needs lead supervision, global `GPU.lock`, normal pre/postflight, the backing
+monitor and a VALID bench guard per [host safety](sycl-host-safety.md). No recovery override,
+automatic second arm, retry, or model launch. Stop on any discrepancy, including a skip.
+
+- First arm: `--write-serial REF/ref.bin`, an exclusive new file in the serial evidence directory.
+  Review and independently pin its receipt **before** considering `--check-tiled REF/ref.bin` in
+  a different evidence directory. Use canonical absolute paths. Do not overwrite a failed reference.
+- Both use exactly the checker's `PROBE_ENV`: B70 `level_zero:0`, Sysman on, graphs off,
+  DOT4 `tiled`, placement and zero-allocation tracing on. Leave src1 plane sizing, profiling,
+  module overrides and loader injection unset. Check the linkage audit and actual loaded modules.
+- Both price 2,048 channels for PP, largest graph first. With no model plan the src1 holding must
+  reach 8 MiB once, with no growth in an op. Serial converts one channel per GEMM; tiled uses 2,048.
+  At 512 and 230 tokens, run five changing inputs per binding, then repeat with new pointers and
+  negated weights while the first allocation is live. On each original PP binding the first-execute
+  refusal must fall through before any write; the second-execute refusal must fail after one returned
+  event, with no partial readback. The next graph must succeed. Decode uses one 8,192-channel GEMM
+  on both bindings. The 30 graphs produce 28 complete F32 outputs (219,152,384 bytes). Require exact
+  bytes, including signed zero, and clean queue drains and teardown. PP trace counts are 131,074
+  serial or 66 tiled, including the two partial prefixes, **not** the fallback GEMMs.
+
+For **offline** review use `python3 scripts/check-q4r-receipt.py --probe --reference "$REF"`
+with `--reference-sha "$REVIEWED_REFERENCE_SHA"`; add `--replay "$OUT" --replay-sha "$REVIEWED_REPLAY_SHA"`
+only with real second-arm evidence. Use the sidecar and build formats below with `trace` set to
+`dot4`, `role` set to the literal arm flag and `files` covering `guard`, `stderr`, `inner.rc`,
+`outer.rc`, `env`, `hashes` and `ref.bin` (the same serial file for both). The guard command is
+`python3 -B …/monitor.py ARM_DIR …/test-q4r-dot4-device ROLE REF/ref.bin`; here the monitor takes
+**the arm directory itself**. Preserve stdout between the guard header and monitor peak line.
+A serial-only pass checks a candidate reference, not equality. Neither result establishes model
+placement, expert routes, 1M-context behavior or speed.
+
+### Private Q4R carrier and offline review
+
+The [isolated DOT4 control](../plans/2026-12-20-q4r-isolated-dot4-control.md) is a correctness
+experiment, **not a benchmark**. The manual Linux `test-q4r-fixed-prefix`
+target embeds a private SYCL backend. It takes six positional arguments: a fresh absolute output
+directory, `-` or an independently reviewed reference directory, `serial-reference` or `tiled-replay`,
+the grouped manifest, the plain wallref rows and the prompt file. It fixes `layers` mode and the
+common arguments internally. Unlike the ordinary CLI it rejects a changed historical prediction or
+logit row before proceeding. On drift it reports the zero-based step, expected and actual greedy IDs,
+and the first differing vocabulary index and FP32 bit patterns (or `logits=equal` for ID-only drift).
+The failed row is not written. `dot4.json` is written only after context and model destruction, the
+backend shutdown and final failure-latch check. A manifest without that file is not a valid arm.
+Run each arm in a fresh process after its own checks. No automated retries.
+
+**Split policy (`llama.cpp-26jm`).** The carrier's eval callback slices every split, and the carrier runs
+with graphs off, so without help every piece would run direct and fused. The plain run fused a keyed
+split only on the first sight of its key and walked it node by node once it recorded. After the warmup
+the carrier arms [`q4r-split-policy.hpp`](../../ggml/src/ggml-sycl/tests/q4r-split-policy.hpp): the
+backend registers each whole split from `graph_optimize`, takes the plain slot key on it at its first
+piece, and runs all its pieces fused or node by node as the plain state machine says. Prompt steps are
+never changed. A lost or unfinished split, a changed node list, a cut between two fusable nodes, a
+per-node decision the direct path did not run, or step counters other than the archived plain profile
+(41 warmups at step 1, 41 records at step 2, ten of each at steps 27 and 28, 41 keyed calls per decode
+step) stop the capture; stderr carries one `[Q4R-SPLIT-POLICY]` line per step. The node walk runs
+without a command-graph recording, so ops that branch on the recording state are not covered by any
+offline check: `test-q4r-split-policy-device` (one guarded B70 process, graphs on, no arguments)
+compares a sliced split under the policy with the same split warmed, recorded and replayed through the
+plain keyed slot, bit for bit, with an unpolicied sliced arm as the control. Host test:
+`test-q4r-split-policy`; offline check against the archive: `qwen4-b70-drift.py`.
+
+Offline (no model or device), `test-q4r-history` takes only the last three files. The Python gates
+are cumulative: `scripts/check-q4r-projection.py` checks history and traced data, while
+`scripts/check-q4r-receipt.py` also checks the private witness, plan, raw prompt submissions,
+executor summary, scratch and guard. The live log must start its DOT4 records with the two-token
+warmup (graph 1, 8,192 channels, 131,072 bytes, not recording). This runs before witness binding:
+it is neither a prompt tile nor one of the 131 traced calls. The logger writes a line's prefix and its
+message separately, so a record can land between them (`1.35.399.430 W [SYCL-Q4R-PLAN] ...`). The
+checker gives that one prefix back to the next line that is not a record, which must have none of its
+own, and refuses every other text before a record. Never edit the log. The test prints nothing to
+stdout, so the guard must hold no line between its header and the monitor peak line, with one exception:
+a single UCX `inotify_add_watch(/run/user/N/ucx) failed: No space left on device` line, which means the
+host has no inotify watches left. Run the latter checker first for the reference alone:
+
+```bash
+python3 scripts/check-q4r-receipt.py --ra16 "$RA16_JSON" --wallref "$PLAIN_ROWS" \
+    --reference "$REF" --reference-sha "$REVIEWED_REFERENCE_SHA"
+```
+
+Only after an independent replay, add `--replay "$OUT" --replay-sha "$REVIEWED_REPLAY_SHA"`.
+The SHA arguments are **external pins** for the respective `receipt.json` bytes. Hashing an
+untrusted receipt at comparison time does not establish provenance. Retain the original canonical
+capture paths: moving or renaming a directory invalidates the path binding. Each sidecar is an
+object with exactly `capture` (that absolute path), `role`, `reference` (null for serial, reviewed
+reference receipt SHA for replay), and `files` (basename to SHA-256 for each file in the checker's
+`FILES`). The measurement owner must preserve the monitor's unmodified `stderr`, `guard`, `inner.rc`
+and `outer.rc` beside the capture, and supply `hashes`, `env`, and the usual six-field `evidence.json`.
+
+- `hashes` is the sorted build digest list above. `env` is canonical JSON containing `card` (PCI BDF),
+  `driver` (exact version string), `trace` (`layers`), `profiler` (false), and `environment` (sorted
+  `NAME=value` entries as in the checker's `ENV`). Hash the actual inventory and settings, not the template.
+- Placement is canonical JSON with `host_kv_layers` and `plan`, the sorted list of all raw plan
+  payloads without `[SYCL-Q4R-PLAN] `, including duplicates. After matching both frames to the
+  witness, normalize `model/load/slot/generation` to `1/1/0/1`. Both frames must match the full
+  expected geometry, not just the resident count. The checker reconstructs this digest independently.
+- Review actual loaded modules, driver, shard bytes, monitor identity, pre/postflight, backing recovery,
+  kernel errors and guard custody independently. The checker cannot authenticate a producer or prove
+  the absence of unlogged failures. It requires the `python3 -B …/monitor.py` guard format, with the
+  parent of the capture as the monitor directory. It does not execute commands from the evidence.
+
 ### Historical B70 grouped control (`ra16`)
 
 [Grouped result](data/qwen-tp42-qualification.md#reuse-host-q8-row-tiles-ra16),
@@ -198,6 +309,18 @@ Archived SHA-256 values from `tp42-ra16/logs/grouped.{run,hashes}`:
 
 These historical hashes are not a complete sidecar or a new reference run.
 
+### Reconstructing the grouped graph after the QSA and PLE changes
+
+The historical environment alone no longer selects the historical graph. In the
+[Q4R diagnostic](data/qwen4-b70-roofline.md#guarded-diagnostics-not-speed-results),
+`LLAMA_KV_ROWS_DISABLE=1` restored dense QSA masks and the expert cutoff. It did
+not restore the logits. Adding `LLAMA_QWEN4_PLE_IM2COL=1` selected the existing
+im2col + matmul PLE path before measurement and allocation, avoiding the CPU
+direct depthwise convolution. Only the literal `1` opts in for Qwen4Exp with a
+PLE convolution. The K/V row switch tests presence, not value. **Unset both**
+for rollback; do not infer support for a new default. The im2col arm grew the
+F16 activation scratch beyond its planned size (`llama.cpp-woon`).
+
 ## Qwen4 transfer and resident projection diagnostics
 
 For a predeclared **plain** B70 Qwen4 Q8_0 diagnostic, set `GGML_SYCL_MOE_IDS_COPY_TRACE=5`
@@ -217,6 +340,14 @@ assumes 40 layers and eight int32 IDs per token. A copy of a view counts only wh
 resolved leg. A reused snapshot is not another DMA. A worker's `ready_upper_ns` includes all job
 inputs. Host waits are interval unions, not device time. Outside-split waits and unmatched bytes
 are separate; no observed copy waits in a graph means insufficient evidence, not zero cost.
+
+For the transfer join, use `--fixed-prefix --transfer-log RUN.stderr --placement DIGEST`
+with the manifest and raw JSON. `graph_safe_labels` covers the entire profiler file,
+not just timed steps. A `graph_recording=0` return label must have one matching
+mem-ops event by device, size, node and all device stamps. Only the latter counts
+as a copy. Unplaced `graph_recording=1` labels are not replay counts or timings;
+the total stays unknown. Do not enable copy-queue profiling to fill missing BCS
+stamps on this card.
 
 The second command also requires raw kernel profile JSON with profiling timestamps from that
 invocation. It brackets resident prompt projections from one gate refresh end to the next.

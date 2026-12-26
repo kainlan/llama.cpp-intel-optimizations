@@ -1330,8 +1330,13 @@ ggml_backend_t ggml_backend_init_best(void) {
 
 // Dynamic loading
 ggml_backend_reg_t ggml_backend_load(const char * path) {
+#ifdef GGML_PRIVATE_STATIC_REGISTRY
+    GGML_UNUSED(path);
+    return nullptr;
+#else
     if (g_external_hook_depth == 0 && g_external_hook_active.load(std::memory_order_acquire) != 0) return nullptr;
     return get_reg().load_backend(path, false);
+#endif
 }
 
 ggml_backend_unload_result ggml_backend_unload_checked(ggml_backend_reg_t reg) {
@@ -1523,11 +1528,16 @@ void ggml_backend_load_all() {
 }
 
 void ggml_backend_load_all_from_path(const char * dir_path) {
-#ifdef NDEBUG
-    bool silent = true;
+#ifdef GGML_PRIVATE_STATIC_REGISTRY
+    // Argument parsing calls load_all even in non-DL builds. Never discover a
+    // second backend via the executable directory, cwd or environment.
+    GGML_UNUSED(dir_path);
 #else
+#    ifdef NDEBUG
+    bool silent = true;
+#    else
     bool silent = false;
-#endif
+#    endif
 
     const bool disable_device_backends = ggml_backend_device_backends_disabled();
 
@@ -1555,4 +1565,5 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
     if (backend_path) {
         ggml_backend_load(backend_path);
     }
+#endif
 }

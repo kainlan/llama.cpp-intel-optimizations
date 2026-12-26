@@ -27,6 +27,7 @@ FIXTURE = r'''
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include "host-zone-kinds.hpp"
 using namespace ggml_sycl;
 #define GGML_LOG_WARN(...) std::printf(__VA_ARGS__)

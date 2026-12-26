@@ -1,10 +1,16 @@
 // Decode/prompt classification of a backend-scheduler split. A split is
 // classified from its batch evidence: a dense MUL_MAT's src1 rows or a
-// MUL_MAT_ID's routed-token count. ggml-sycl/graph-phase.hpp is SYCL-free, so
-// this builds synthetic graphs on a no-alloc ggml context and needs no device.
+// MUL_MAT_ID's routed-token count, unless llama marked the graph as a check
+// batch, which is decode at any row count. The graph's replay key is here too,
+// because a check batch and a one-token decode must never share a recording.
+// ggml-sycl/graph-phase.hpp and graph-signature.hpp are SYCL-free, so this
+// builds synthetic graphs on a no-alloc ggml context and needs no device.
+#include "../src/llama-check-batch.h"
 #include "ggml-sycl/graph-phase.hpp"
+#include "ggml-sycl/graph-signature.hpp"
 
 #include <cstdio>
+#include <stdexcept>
 
 #define CHECK(cond, msg)                      \
     do {                                      \
@@ -74,7 +80,7 @@ struct graph_fixture {
         ggml_build_forward_expand(graph, ggml_add(ctx, ggml_rms_norm(ctx, a, 1e-6f), b));
     }
 
-    bool is_decode(bool previous) const {
+    bool is_decode(bool previous, bool check_batch = false) const {
         ggml_tensor * nodes[64];
         const int     n = ggml_graph_n_nodes(graph);
         if (n > 64) {
@@ -83,7 +89,16 @@ struct graph_fixture {
         for (int i = 0; i < n; ++i) {
             nodes[i] = ggml_graph_node(graph, i);
         }
-        return ggml_sycl::graph_phase_is_decode(nodes, n, previous);
+        return ggml_sycl::graph_phase_is_decode(nodes, n, previous, check_batch);
+    }
+
+    uint64_t signature() const {
+        ggml_tensor * nodes[64];
+        const int     n = ggml_graph_n_nodes(graph);
+        for (int i = 0; i < n && i < 64; ++i) {
+            nodes[i] = ggml_graph_node(graph, i);
+        }
+        return n <= 64 ? ggml_sycl::graph_structure_signature(nodes, n, 0) : 0;
     }
 };
 
@@ -182,6 +197,111 @@ int test_non_token_gathers_are_not_evidence() {
     return 0;
 }
 
+int test_marked_check_batch_is_decode() {
+    for (int64_t rows = 2; rows <= 4; ++rows) {
+        graph_fixture moe;
+        moe.add_moe(rows);
+        CHECK(moe.is_decode(false, true), "a marked split routing 2 to 4 tokens is decode");
+        CHECK(!moe.is_decode(true, false), "the same split unmarked is a prompt");
+
+        graph_fixture dense;
+        dense.add_dense(rows);
+        CHECK(dense.is_decode(false, true), "a marked split with a dense MUL_MAT of 2 to 4 rows is decode");
+
+        graph_fixture tail;
+        tail.add_elementwise(rows);
+        CHECK(tail.is_decode(false, true), "a marked split with no matmul is decode");
+    }
+    return 0;
+}
+
+int test_signature_separates_row_counts() {
+    uint64_t seen[4] = {};
+    for (int rows = 1; rows <= 4; ++rows) {
+        graph_fixture g;
+        g.add_moe(rows);
+        g.add_dense(rows);
+        seen[rows - 1] = g.signature();
+
+        graph_fixture same;
+        same.add_moe(rows);
+        same.add_dense(rows);
+        CHECK(same.signature() == seen[rows - 1], "two graphs of one structure share a replay key");
+    }
+    for (int i = 0; i < 4; ++i) {
+        for (int j = i + 1; j < 4; ++j) {
+            CHECK(seen[i] != seen[j], "graphs that differ in row count have different replay keys");
+        }
+    }
+    return 0;
+}
+
+int test_check_batch_rule() {
+    // (batch tokens, batch outputs, ubatch tokens, ubatch sequences, causal, embeddings, token tree, experts)
+    for (uint32_t n = 2; n <= 4; ++n) {
+        CHECK(llama_is_check_batch(n, n, n, 1, true, false, false, true),
+              "2 to 4 tokens of one sequence, every one with an output, are a check batch");
+    }
+    CHECK(llama_is_check_batch(4, 4, 2, 1, true, false, false, true),
+          "a ubatch of a check batch split in two is still one");
+    CHECK(!llama_is_check_batch(1, 1, 1, 1, true, false, false, true), "one token is plain decode, not a check batch");
+    CHECK(!llama_is_check_batch(5, 5, 5, 1, true, false, false, true), "five tokens are a prompt");
+    CHECK(!llama_is_check_batch(515, 1, 3, 1, true, false, false, true),
+          "a 3-token prompt remainder stays on the prompt path");
+    CHECK(!llama_is_check_batch(3, 1, 3, 1, true, false, false, true), "a 3-token prompt with one output is a prompt");
+    CHECK(!llama_is_check_batch(4, 4, 4, 4, true, false, false, true),
+          "four sequences decoding one token each are not marked");
+    CHECK(!llama_is_check_batch(3, 3, 3, 1, true, true, false, true), "an embedding batch is not marked");
+    CHECK(!llama_is_check_batch(3, 3, 3, 1, false, false, false, true), "a non-causal batch is not marked");
+    for (uint32_t n = 2; n <= 4; ++n) {
+        CHECK(!llama_is_check_batch(n, n, n, 1, true, false, true, true), "a token tree is not marked at any size");
+    }
+    for (uint32_t n = 2; n <= 4; ++n) {
+        CHECK(!llama_is_check_batch(n, n, n, 1, true, false, false, false),
+              "a model without experts is not marked, its few rows stay on the prompt path");
+    }
+    return 0;
+}
+
+// The first split of a qwen4exp draft call projects 4 rows per token.
+int test_draft_call_rule() {
+    graph_fixture g;
+    g.add_dense(4);
+    CHECK(!g.is_decode(true, false), "4 rows of one draft token read as a prompt without the mark");
+    CHECK(g.is_decode(true, llama_is_draft_call(true, 1, 1)), "a one-token draft step is decode");
+    for (uint32_t n = 2; n <= 4; n++) {
+        CHECK(llama_is_draft_call(true, n, 1), "a draft context's catch-up on a checked batch is decode");
+        CHECK(!llama_is_draft_call(false, n, 1), "a target's few tokens are not a draft call");
+    }
+    CHECK(!llama_is_draft_call(true, 5, 1), "five tokens in a draft context are a prompt");
+    CHECK(!llama_is_draft_call(true, 4, 2), "several sequences of several tokens are not marked");
+    CHECK(!llama_is_draft_call(false, 1, 1), "a target context's token is classified by its graph");
+    return 0;
+}
+
+// The mark ends with its ubatch, also when the computation throws.
+int test_mark_is_scoped() {
+    bool       marked = false;
+    const auto set    = [&](bool on) {
+        marked = on;
+    };
+    bool seen = false;
+    {
+        const llama_check_batch_mark mark(set, true);
+        seen = marked;
+    }
+    CHECK(seen && !marked, "the mark holds inside its scope and is off after it");
+    seen = false;
+    try {
+        const llama_check_batch_mark mark(set, true);
+        seen = marked;
+        throw std::runtime_error("compute");
+    } catch (const std::runtime_error &) {
+    }
+    CHECK(seen && !marked, "a throw takes the mark off");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -192,6 +312,11 @@ int main() {
     rc |= test_no_evidence_keeps_phase();
     rc |= test_lookup_evidence();
     rc |= test_non_token_gathers_are_not_evidence();
+    rc |= test_marked_check_batch_is_decode();
+    rc |= test_signature_separates_row_counts();
+    rc |= test_check_batch_rule();
+    rc |= test_draft_call_rule();
+    rc |= test_mark_is_scoped();
     if (rc == 0) {
         std::printf("test-sycl-graph-phase: all checks passed\n");
     }

@@ -27,10 +27,9 @@ static void kernel_ssm_conv(
     const range<1> global_range(num_work_groups * work_group_size);
     const range<1> local_range(work_group_size);
 
-    q.submit([&](handler &h) {
-        h.parallel_for(
-            nd_range<1>(global_range, local_range),
-            [=](nd_item<1> item) {
+    ggml_sycl_profile_op(q, "sycl.ssm_conv", [&] {
+        return q.submit([&](handler & h) {
+            h.parallel_for(nd_range<1>(global_range, local_range), [=](nd_item<1> item) {
                 const size_t idx = item.get_global_id(0);
                 if (idx >= total_work) {
                     return;
@@ -58,8 +57,8 @@ static void kernel_ssm_conv(
                     static_cast<size_t>(channel);
 
                 dst_data[dst_idx] = sumf;
-            }
-        );
+            });
+        });
     });
 }
 

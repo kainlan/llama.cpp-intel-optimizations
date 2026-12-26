@@ -1,5 +1,7 @@
 #include "conv2d-dw.hpp"
 
+#include "sycl-kernel-profiler.hpp"
+
 struct conv2d_dw_params {
     int in_w, in_h;
     int out_w, out_h;
@@ -107,10 +109,11 @@ static void conv2d_dw_sycl(const float * x_d, const float * w_d, float * y_d,
     const int num_blocks = (total + SYCL_CONV2D_DW_BLOCK_SIZE - 1) / SYCL_CONV2D_DW_BLOCK_SIZE;
     const sycl::range<3> block_dims(1, 1, SYCL_CONV2D_DW_BLOCK_SIZE);
     const sycl::range<3> block_nums(1, 1, num_blocks);
-    stream->parallel_for(sycl::nd_range<3>(block_nums * block_dims, block_dims),
-        [=](sycl::nd_item<3> item_ct1) {
-            conv2d_dw_kernel<Layout>(x_d, w_d, y_d, p, item_ct1);
-        });
+    ggml_sycl_profile_op(*stream, "sycl.conv2d_dw", [&] {
+        return stream->parallel_for(
+            sycl::nd_range<3>(block_nums * block_dims, block_dims),
+            [=](sycl::nd_item<3> item_ct1) { conv2d_dw_kernel<Layout>(x_d, w_d, y_d, p, item_ct1); });
+    });
 }
 
 void ggml_sycl_op_conv2d_dw(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {

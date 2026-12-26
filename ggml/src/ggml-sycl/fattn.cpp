@@ -14,6 +14,7 @@
 #include "fattn-esimd-f16.hpp"
 #include "fattn-mma.hpp"
 #include "fattn-onednn.hpp"
+#include "fattn-qsa-rows-kernel.hpp"
 #include "fattn-tile-f16.hpp"
 #include "fattn-tile.hpp"
 #include "fattn-v2-esimd.hpp"
@@ -1519,10 +1520,12 @@ void ggml_sycl_v2_pre_allocate_buffers(ggml_backend_sycl_context & ctx, ggml_cgr
 
     // Pre-fill identity block table (needed for graph recording)
     // This is a kernel launch, which is fine during graph recording prep
-    ctx.stream()->parallel_for<class fattn_v2_fill_block_table_kernel>(
-        sycl::range<1>(block_table_size), [block_table_ptr = v2_auto.block_table](sycl::id<1> idx) {
-            block_table_ptr[idx] = static_cast<int32_t>(idx[0]);
-        });
+    ggml_sycl_profile_op(*ctx.stream(), "sycl.fattn_setup", [&] {
+        return ctx.stream()->parallel_for<class fattn_v2_fill_block_table_kernel>(
+            sycl::range<1>(block_table_size), [block_table_ptr = v2_auto.block_table](sycl::id<1> idx) {
+                block_table_ptr[idx] = static_cast<int32_t>(idx[0]);
+            });
+    });
 
     // Wait for pre-allocation to complete before graph recording starts
     ctx.stream()->wait();
@@ -2852,14 +2855,15 @@ bool ggml_sycl_flash_attn_ext_supported(const ggml_tensor * dst) {
         return false;
     }
 
-    // Upstream's ggml_flash_attn_ext_rows puts a K/V row list in src[5]. No route here reads one, so decline it and a
-    // row list never reaches a kernel that would ignore it. A decline alone does not stop llama_context from building
-    // the lists: the scheduler would run the op on the CPU. resolve_fused_ops() (src/llama-context.cpp) reads the
+    // Upstream's ggml_flash_attn_ext_rows puts a K/V row list in src[5]. ggml_sycl_fattn_rows() runs such an op, and
+    // make_plan() is the one answer for both: the executor aborts on an op it declines. Where the K/V may sit is a
+    // placement question, asked by supports_op. The kernel takes a few query rows, not a prompt's, and the scheduler
+    // would run a declined op on the CPU. resolve_fused_ops() (src/llama-context.cpp) asks at both sizes and reads a
     // decline as a capability gap: where the device runs plain flash attention it switches fused_kv_rows off and
     // attends over the whole unified cache with its mask. k-pool models (Qwen4) keep their lists, and so does a context
     // whose attention layers all have K/V in host memory.
     if (dst->src[5] != nullptr) {
-        return false;
+        return ggml_sycl::qsa_rows::make_plan(dst).accepted;
     }
 
     // Upstream's compact bias (ggml_flash_attn_ext_set_bias: src[6] bias, src[7] optional bias rows, no src[8]) has no
@@ -3851,6 +3855,112 @@ static void ggml_sycl_flash_attn_ext_dispatch_ncols(ggml_backend_sycl_context & 
 #undef DISPATCH_NCOLS_CTX_ACC_VARIANT
 }
 
+// The staged device copy of a graph input while a command graph records, nullptr otherwise.
+static const char * ggml_sycl_fattn_graph_input_ptr(ggml_backend_sycl_context & ctx,
+                                                    const ggml_tensor *         tensor,
+                                                    int                         device) {
+    if (!ggml_sycl_graph_recording_this_thread() || !tensor || !(tensor->flags & GGML_TENSOR_FLAG_INPUT) ||
+        !tensor->name[0]) {
+        return nullptr;
+    }
+    void * staged_ptr = nullptr;
+    // llama.cpp-dyi3: keyed on tensor identity, not name -- see the
+    // comment on graph_input_staging in common.hpp.
+    if (ctx.graph_input_stage_lookup(tensor, ggml_nbytes(tensor), device, nullptr, &staged_ptr) && staged_ptr) {
+        return static_cast<const char *>(staged_ptr);
+    }
+    return nullptr;
+}
+
+// FLASH_ATTN_EXT over a K/V row list (src[5]), see fattn-qsa-rows.hpp. supports_op admits src[5] only where
+// make_plan() accepts, so an op the plan declines here was sent past supports_op: a caller error.
+static void ggml_sycl_fattn_rows(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor safe_dst) {
+    namespace qsa = ggml_sycl::qsa_rows;
+
+    const ggml_tensor * dst  = safe_dst.raw();
+    const qsa::plan     plan = qsa::make_plan(dst);
+    if (!plan.accepted) {
+        GGML_ABORT("SYCL flash attention over K/V rows declines this op: %s\n", qsa::reason_name(plan.why));
+    }
+
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+    const int           device  = ctx.device;
+    sycl::queue *       stream  = ctx.stream();
+    auto &              stage   = ctx.fattn_buffers.operand_stage;
+
+    // mask and row list are host graph inputs: the kernel reads device copies
+    const char * mask_ptr = ggml_sycl_fattn_graph_input_ptr(ctx, mask, device);
+    if (!mask_ptr) {
+        mask_ptr = ggml_sycl_fattn_mask_stage_once(ctx, mask, device, stream);
+    }
+    if (!mask_ptr) {
+        // this writes the first mask slot, which mask_reuse[0] names: a later op must not reuse it
+        stage.mask_reuse[0] = {};
+        mask_ptr            = ggml_sycl_fattn_operand_stage_src(stage, stage.mask, mask, device, stream, "mask");
+    }
+    const char * rows_ptr = ggml_sycl_fattn_graph_input_ptr(ctx, kv_rows, device);
+    if (!rows_ptr) {
+        // the rel_q_pos slot: an op has a row list or a rel bias, never both
+        rows_ptr = ggml_sycl_fattn_operand_stage_src(stage, stage.rel_q_pos, kv_rows, device, stream, "kv_rows");
+    }
+
+    auto q = safe_dst.src(0);
+    auto k = safe_dst.src(1);
+    auto v = safe_dst.src(2);
+
+    qsa::args args{};
+    args.q     = static_cast<const char *>(q.resolve_ptr());
+    args.qnb1  = q.raw()->nb[1];
+    args.qnb2  = q.raw()->nb[2];
+    args.qnb3  = q.raw()->nb[3];
+    args.q_f16 = q.raw()->type == GGML_TYPE_F16;
+    args.k     = static_cast<const char *>(k.resolve_ptr());
+    args.knb1  = k.raw()->nb[1];
+    args.knb2  = k.raw()->nb[2];
+    args.v     = static_cast<const char *>(v.resolve_ptr());
+    args.vnb1  = v.raw()->nb[1];
+    args.vnb2  = v.raw()->nb[2];
+    args.mask  = mask_ptr;
+    args.mnb1  = mask->nb[1];
+    args.mnb2  = mask->nb[2];
+    args.mnb3  = mask->nb[3];
+    args.mne2  = mask->ne[2];
+    args.mne3  = mask->ne[3];
+    args.rows  = rows_ptr;
+    args.rnb1  = kv_rows->nb[1];
+    args.n_kv  = k.raw()->ne[1];
+    args.dst   = safe_dst.resolve_as<float>();
+    memcpy(&args.scale, (const float *) dst->op_params + 0, sizeof(float));
+    GGML_ASSERT(args.q && args.k && args.v && args.dst && (plan.n_cells == 0 || (args.mask && args.rows)));
+
+    // Graph replay compares these with the op's operands, the list and mask included, and re-records on a change.
+    if (ggml_sycl_graph_recording_this_thread() && ctx.fa_graph_ptrs_recording) {
+        ggml_backend_sycl_context::fa_graph_ptr_snapshot snap;
+        snap.q    = args.q;
+        snap.k    = args.k;
+        snap.v    = args.v;
+        snap.dst  = args.dst;
+        snap.mask = mask_ptr;
+        snap.rows = rows_ptr;
+        for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+            snap.q_ne[i]    = q.raw()->ne[i];
+            snap.k_ne[i]    = k.raw()->ne[i];
+            snap.v_ne[i]    = v.raw()->ne[i];
+            snap.dst_ne[i]  = dst->ne[i];
+            snap.mask_ne[i] = mask->ne[i];
+            snap.rows_ne[i] = kv_rows->ne[i];
+        }
+        ctx.fa_graph_ptrs.push_back(snap);
+    }
+    // Verified replay-safe (fa_decode_kernel_observation); like every family there, counted on a decode shape only.
+    if (q.raw()->ne[1] <= 1) {
+        ctx.fa_decode_kernel_obs.observe("qsa_rows");
+    }
+
+    qsa::launch(*stream, plan, args);
+}
+
 // Main flash attention entry point
 void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor safe_dst) {
     GGML_SYCL_PROFILE_SCOPE_FA("flash_attn");
@@ -3878,6 +3988,10 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
 #endif
 
     const ggml_tensor * dst = safe_dst.raw();
+    if (dst->src[5]) {
+        ggml_sycl_fattn_rows(ctx, safe_dst);
+        return;
+    }
     auto                Q_t = safe_dst.src(0);
     auto                K_t = safe_dst.src(1);
     auto                V_t = safe_dst.src(2);
@@ -4008,17 +4122,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
     }
     params.V                    = static_cast<const char *>(V_t.resolve_ptr());
     auto graph_input_device_ptr = [&](const ggml_tensor * tensor) -> const char * {
-        if (!ggml_sycl_graph_recording_this_thread() || !tensor || !(tensor->flags & GGML_TENSOR_FLAG_INPUT) ||
-            !tensor->name[0]) {
-            return nullptr;
-        }
-        void * staged_ptr = nullptr;
-        // llama.cpp-dyi3: keyed on tensor identity, not name -- see the
-        // comment on graph_input_staging in common.hpp.
-        if (ctx.graph_input_stage_lookup(tensor, ggml_nbytes(tensor), device, nullptr, &staged_ptr) && staged_ptr) {
-            return static_cast<const char *>(staged_ptr);
-        }
-        return nullptr;
+        return ggml_sycl_fattn_graph_input_ptr(ctx, tensor, device);
     };
     // llama.cpp-15li2 CRIT-1: FA's src[4] (`sinks`) is a per-layer WEIGHT
     // for GPT-OSS; with host-planned layers it resolves to host-pinned
@@ -4633,15 +4737,19 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_t
             if (use_v2_dispatch && v2_auto.block_table && v2_auto.seq_lens) {
                 // Fill identity block table: block_table[i] = i
                 // Use a kernel for efficiency (parallel fill)
-                ctx.stream()->parallel_for<class fattn_v2_fill_block_table_runtime_kernel>(
-                    sycl::range<1>(block_table_size), [block_table_ptr = v2_auto.block_table](sycl::id<1> idx) {
-                        block_table_ptr[idx] = static_cast<int32_t>(idx[0]);
-                    });
+                ggml_sycl_profile_op(*ctx.stream(), "sycl.fattn_setup", [&] {
+                    return ctx.stream()->parallel_for<class fattn_v2_fill_block_table_runtime_kernel>(
+                        sycl::range<1>(block_table_size), [block_table_ptr = v2_auto.block_table](sycl::id<1> idx) {
+                            block_table_ptr[idx] = static_cast<int32_t>(idx[0]);
+                        });
+                });
 
                 // Fill seq_lens: all sequences have the same context length
-                ctx.stream()->parallel_for<class fattn_v2_fill_seq_lens_kernel>(
-                    sycl::range<1>(seq_lens_size), [seq_lens_ptr = v2_auto.seq_lens, ctx_len = max_context_len](
-                                                       sycl::id<1> idx) { seq_lens_ptr[idx] = ctx_len; });
+                ggml_sycl_profile_op(*ctx.stream(), "sycl.fattn_setup", [&] {
+                    return ctx.stream()->parallel_for<class fattn_v2_fill_seq_lens_kernel>(
+                        sycl::range<1>(seq_lens_size), [seq_lens_ptr = v2_auto.seq_lens, ctx_len = max_context_len](
+                                                           sycl::id<1> idx) { seq_lens_ptr[idx] = ctx_len; });
+                });
 
                 // Note: In-order queue ensures parallel_for fills complete before V2 kernel
 

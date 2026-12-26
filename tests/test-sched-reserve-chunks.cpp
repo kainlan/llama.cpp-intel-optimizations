@@ -49,6 +49,8 @@ static test_graph make_graph(const std::vector<size_t> & input_bytes) {
     for (size_t bytes : input_bytes) {
         ggml_tensor * x = ggml_new_tensor_1d(g.ctx.get(), GGML_TYPE_F32, (int64_t) (bytes / 4));
         ggml_set_input(x);
+        // Keep the inputs live: ADD may otherwise reuse a zero-offset view and hide the second chunk.
+        ggml_set_output(x);
         g.inputs.push_back(x);
         if (!acc) {
             acc = x;
@@ -112,7 +114,46 @@ static bool requests_fit(const std::vector<size_t> & requests, const std::vector
     return true;
 }
 
+// A node pinned to a backend the scheduler would not choose: the measured size of each backend is the size a
+// reserve of the same graph then allocates.
+static int check_pin_survives_measure() {
+    auto a = dummy_sched_backend::make(/*max_buffer_size=*/1 << 20);
+    auto b = dummy_sched_backend::make(/*max_buffer_size=*/1 << 20);
+
+    ggml_backend_t             backends[2] = { &a->backend, &b->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &a->buffer_type, &b->buffer_type };
+
+    size_t measured[2] = {};
+    size_t reserved[2] = {};
+    for (bool measure : { true, false }) {
+        ggml_backend_sched_t sched = ggml_backend_sched_new(backends, bufts, 2, 64, false, false);
+        CHECK(sched != nullptr, "setup: the pin scheduler must be created");
+
+        ggml_backend_sched_reset(sched);
+        test_graph g = make_graph({ 256, 256 });
+        ggml_backend_sched_set_tensor_backend(sched, ggml_graph_node(g.graph, -1), &a->backend);
+        if (measure) {
+            ggml_backend_sched_reserve_size(sched, g.graph, measured);
+        } else {
+            CHECK(ggml_backend_sched_reserve(sched, g.graph), "setup: the reserve must succeed");
+            for (int i = 0; i < 2; i++) {
+                reserved[i] = ggml_backend_sched_get_buffer_size(sched, backends[i]);
+            }
+        }
+        ggml_backend_sched_free(sched);
+    }
+
+    CHECK(reserved[0] != 0, "control: the reserve places the pinned node on the first backend");
+    CHECK(measured[0] == reserved[0], "the first backend: measured size is the reserved size");
+    CHECK(measured[1] == reserved[1], "the second backend: measured size is the reserved size");
+    return 0;
+}
+
 int main() {
+    if (check_pin_survives_measure() != 0) {
+        return 1;
+    }
+
     // The planner's bound on the chunk count is the allocator's own, not a second copy.
     CHECK(ggml_gallocr_max_chunks() == MAX_CHUNKS, "the allocator reports the chunk bound the planner uses");
 
@@ -131,6 +172,7 @@ int main() {
         // Measure: the layout of each graph, read straight after its reserve_size.
         std::vector<layout> measured;
         for (const std::vector<size_t> * shape : { &pp_shape, &tg_shape, &pp_shape }) {
+            ggml_backend_sched_reset(sched);
             test_graph g = make_graph(*shape);
             size_t     sizes[1];
             ggml_backend_sched_reserve_size(sched, g.graph, sizes);
@@ -159,6 +201,7 @@ int main() {
         // The query's arguments: max truncates what is written but not what is returned, and a NULL
         // max_chunk_size_out is allowed.
         {
+            ggml_backend_sched_reset(sched);
             test_graph g = make_graph(pp_shape);
             size_t     sizes[1];
             ggml_backend_sched_reserve_size(sched, g.graph, sizes);
@@ -255,6 +298,7 @@ int main() {
         ggml_backend_sched_t       sched       = ggml_backend_sched_new(backends, bufts, 1, 64, false, false);
         CHECK(sched != nullptr, "setup: the scheduler must be created");
 
+        ggml_backend_sched_reset(sched);
         test_graph g = make_graph({ 8, 96, 96 });
         size_t     sizes[1];
         ggml_backend_sched_reserve_size(sched, g.graph, sizes);
@@ -424,6 +468,7 @@ int main() {
         ggml_backend_sched_t       sched       = ggml_backend_sched_new(backends, bufts, 2, 64, false, false);
         CHECK(sched != nullptr, "setup: the shared-buffer-type scheduler must be created");
 
+        ggml_backend_sched_reset(sched);
         test_graph g = make_graph({ 8, 8, 8, 40 });
         size_t     sizes[2];
         ggml_backend_sched_reserve_size(sched, g.graph, sizes);

@@ -139,18 +139,22 @@ inline bool llama_sycl_l4_record_compute_term(const llama_sycl_l4_procs & procs,
 }
 
 // The load's compute reservation (llama.cpp-p6i0): the probe measure's per-chunk peaks for one device, handed to the
-// backend at its width. False is "not reserved", and a null proc reads as it: the load goes on with its compute buffer
-// unplanned, as it did before the entry existed.
+// backend at its width, with the number of contexts the peaks cover and the h_nextn device rows of an MTP head (0
+// for none). False is "not reserved", and a null proc reads
+// as it: the load goes on with its compute buffer unplanned, as it did before the entry existed.
 inline bool llama_sycl_l4_reserve_compute_term(const llama_sycl_l4_procs & procs,
                                                struct ggml_sycl_load_txn   txn,
                                                int32_t                     device,
                                                const std::vector<size_t> & chunk_bytes,
-                                               uint32_t                    n_ctx) {
+                                               uint32_t                    n_ctx,
+                                               uint32_t                    n_contexts,
+                                               uint64_t                    nextn_bytes = 0) {
     if (procs.reserve_term == nullptr || chunk_bytes.size() > UINT32_MAX) {
         return false;
     }
     const std::vector<uint64_t> chunks(chunk_bytes.begin(), chunk_bytes.end());
-    return procs.reserve_term(txn, device, chunks.data(), static_cast<uint32_t>(chunks.size()), n_ctx);
+    return procs.reserve_term(txn, device, chunks.data(), static_cast<uint32_t>(chunks.size()), n_ctx, n_contexts,
+                              nextn_bytes);
 }
 
 // The load's state reservation (llama.cpp-p6i0): the context memory the probe measure placed on one device's plain

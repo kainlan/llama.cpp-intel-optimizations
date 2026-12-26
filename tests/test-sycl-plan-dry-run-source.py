@@ -1279,7 +1279,7 @@ def test_the_restore_check_sees_a_term_dropped_from_the_helper():
     # The helper's restore no longer writes the host scatter term: the dry run leaves it as its plan wrote it.
     uc = read(SYCL / "unified-cache.cpp")
     restore = body(uc, HELPER_RESTORE)
-    setter = "unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, scatter);"
+    setter = "unified_cache_set_planned_moe_host_scatter_scratch_bytes(device, scatter, owner);"
     assert setter in restore, "witness anchor: the helper's restore does not write the host scatter term"
     _, missing = saved_state_name_and_missing(sycl_cpp(), uc.replace(restore, restore.replace(setter, ""), 1))
     assert missing == ["unified_cache_set_planned_moe_host_scatter_scratch_bytes"], missing

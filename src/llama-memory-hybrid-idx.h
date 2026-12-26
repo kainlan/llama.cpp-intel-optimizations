@@ -58,6 +58,9 @@ public:
 
     llama_memory_context_ptr init_reserve(uint32_t n_streams) override;
 
+    // The worst case of a step in the room: one stream, the room's cells. Only with a room.
+    llama_memory_context_ptr init_reserve_room();
+
     llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) override;
 
     void clear(bool data) override;
@@ -81,6 +84,13 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
+    // A second set of K and V, n_cells cells a layer in buffers of buft, that a decode step, of one token or a check
+    // batch, runs on (llama_kv_room). False, and no room, if the caches cannot have one. The constructor asks the
+    // backend for the buffer type; this is also the test's way in.
+    bool room_create(ggml_backend_buffer_type_t buft, uint32_t n_cells);
+
+    llama_kv_room * get_room() const { return room.get(); }
+
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
@@ -100,6 +110,9 @@ public:
     // A stream of N cells gives N / kpool pools while each cell has one sequence. Sequences that share cells
     // (seq_cp in a unified cache, tokens of several sequences) each list the shared pools: then it is per sequence.
     uint32_t kpool_n_max() const;
+
+    // The same bound for a reserve over n_streams streams of the cache's own, 1 <= n_streams <= n_stream.
+    uint32_t kpool_n_max(uint32_t n_streams) const;
 
     // Set when kpool_n_max() grew: the context must reserve its worst-case graph again.
     bool kpool_reserve_stale() const { return kpool_stale; }
@@ -130,6 +143,8 @@ private:
     const llama_hparams hparams_idx;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    std::unique_ptr<llama_kv_room> room;
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
@@ -202,6 +217,12 @@ public:
     bool next()  override;
     bool apply() override;
 
+    // of a worst-case context: its graph spans at most n_cells cells of the K and V of both parts
+    void cap_reserve(uint32_t n_cells);
+
+    // The K and V tensors the graph of the current ubatch names: the host ones, or the decode room's.
+    llama_kv_form get_kv_form() const;
+
     llama_memory_status get_status() const override;
 
     //
@@ -246,7 +267,11 @@ private:
 
     // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
     struct kpool_state;
+
+    bool                room_apply();
+    void                room_form_reset() const;
     kpool_state kpool_build_sizes() const;
+    void kpool_init_reserve(uint32_t n_streams);
     void kpool_build_state(const llama_ubatch & ubatch);
     const kpool_state & kpool_cur() const;
 

@@ -891,7 +891,7 @@ logits byte-identical. Same ten host KV layers, 52 ring / 18 CPU, 5268 MiB,
 
 ### Overlap PLE reads and graph allocation (`a16n`)
 
-`af73846e55`, `LLAMA_QWEN4_PLE_OVERLAP=1` (off by default). After the KV update
+`af73846e55`, `LLAMA_QWEN4_PLE_OVERLAP=1` (off by default then, on since llama.cpp-u1qn). After the KV update
 and graph build, prepare the STORAGE rows in the input's host scratch while
 the scheduler allocates the graph on the calling thread. Join even on allocation
 failure. Only the caller publishes the tensor, and a failed read is consumed
@@ -1226,6 +1226,11 @@ Separate hash checks covered forced collisions, equal and distinct weight
 slices, aliases across expert IDs and first rejection. This does not cover
 all handle kinds or predict model wall; no production change. Local fixture,
 commands and results: `.codescout/measurements/tp42-vt8t/`.
+
+Decision (`kw3u`, 2026-12-23): not admitted, and the opt-in `GGML_SYCL_MOE_INDEXED_LEASES`
+path is removed; the linear scan with full stable identity equality is the only path.
+The 4.6 ms saved per 92 builds is about 15 ms over three projections and 25 layers, 0.3% of a
+5,158 ms prompt, below the 198 ms that two prompt times of one build differed by.
 
 ### Qwen4 B70: issue prefetch after queuing staged readers (`o8wr`)
 

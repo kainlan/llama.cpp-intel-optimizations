@@ -127,7 +127,9 @@ def top_spans(c):
     for head_at, o, e in out:
         semi = max(c.rfind(";", 0, o), c.rfind("}", 0, o))
         fixed.append((max(head_at, semi + 1), o, e))
-    _SPAN_CACHE.clear()
+    # The last few texts only: a mutant sweep hands over a new copy of one file each time.
+    while len(_SPAN_CACHE) >= 8:
+        _SPAN_CACHE.pop(next(iter(_SPAN_CACHE)))
     _SPAN_CACHE[key] = (c, fixed)
     return fixed
 
@@ -136,6 +138,8 @@ def func_bodies(c, name):
     """Bodies (open, close) of every top-level definition whose declarator names `name` (qualified or not)."""
     out = []
     for head, o, e in top_spans(c):
+        if c.find(name, head, o) < 0:
+            continue
         header = c[head:o]
         # strip preprocessor lines
         header = re.sub(r"(?m)^\s*#.*$", "", header)
@@ -147,6 +151,8 @@ def func_bodies(c, name):
 
 def struct_body(c, name):
     for head, o, e in top_spans(c):
+        if c.find(name, head, o) < 0:
+            continue
         if re.search(r"\b(struct|class)\s+" + re.escape(name) + r"\b[^;(]*$", re.sub(r"(?m)^\s*#.*$", "", c[head:o])):
             return (o, e)
     return None

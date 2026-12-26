@@ -428,6 +428,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # log lines, the real context's compute peak. CPU only, tiny synthetic models. `model` as above.
     llama_build_and_test(test-measure-context.cpp LABEL model)
 
+    # The k-pool sizes of a per-stream reserve context, on a tiny CPU qwen4exp model. `model` as above.
+    llama_build_and_test(test-memory-hybrid-idx-reserve.cpp LABEL model)
+
     # llama.cpp-gvfm: a device without the K/V row-list op switches it off and attention stays on the device. Tiny
     # synthetic models on a fake device backed by the CPU. `model` as above.
     llama_build_and_test(test-llama-fused-kv-rows.cpp LABEL model)
@@ -435,6 +438,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # A tree of candidate tokens decoded in one pass, against ordinary chains, on a tiny CPU model (d9ds).
     # `model` as above; "--device NAME" runs the same checks on a GPU, by hand.
     llama_build_and_test(test-llama-tree.cpp LABEL model)
+
+    # A rejected draft leaves no trace in the decode room (1yvn), on a tiny CPU model. `model` as above; with "-m MODEL"
+    # the same arms run on a card, by hand.
+    llama_build_and_test(test-kv-room-check-arms.cpp LABEL model)
 endif()
 
 llama_build(test-llama-archs.cpp)
@@ -510,9 +517,58 @@ set_tests_properties(test-llama-context PROPERTIES
 
 llama_build(test-fusion.cpp)
 
-# The model probe is manual. Only route packing and offline comparisons run under CTest.
+# The model probes are manual. Only host checks run under CTest.
 llama_build(test-fixed-prefix.cpp)
 llama_build_and_test(test-fixed-prefix-routes.cpp LABEL "host")
+
+add_executable(test-q4r-dot4-witness test-q4r-dot4-witness.cpp)
+target_compile_features(test-q4r-dot4-witness PRIVATE cxx_std_17)
+llama_test(test-q4r-dot4-witness LABEL "host")
+
+# The private capture's split policy (llama.cpp-26jm): no backend, device or model.
+add_executable(test-q4r-split-policy test-q4r-split-policy.cpp)
+target_compile_features(test-q4r-split-policy PRIVATE cxx_std_17)
+llama_test(test-q4r-split-policy LABEL "host")
+
+# Do not use llama_build: this probe must neither install nor link llama-common.
+if (TARGET llama-common-q4r)
+    # Keep the carrier's C++ SYCL flags off the C implementation.
+    add_library(q4r-sha256 OBJECT EXCLUDE_FROM_ALL ../vendor/hash/sha256/sha256.c)
+    target_include_directories(q4r-sha256 PRIVATE ../vendor/hash)
+    add_executable(test-q4r-history EXCLUDE_FROM_ALL test-q4r-history.cpp $<TARGET_OBJECTS:q4r-sha256>)
+    target_compile_features(test-q4r-history PRIVATE cxx_std_17)
+    target_link_libraries(test-q4r-history PRIVATE vendor::nlohmann)
+    add_executable(test-q4r-fixed-prefix EXCLUDE_FROM_ALL test-fixed-prefix.cpp $<TARGET_OBJECTS:q4r-sha256>)
+    target_include_directories(test-q4r-fixed-prefix PRIVATE ../src)
+    target_compile_features(test-q4r-fixed-prefix PRIVATE cxx_std_17)
+    target_compile_definitions(test-q4r-fixed-prefix PRIVATE GGML_SYCL_Q4R_PRIVATE=1)
+    target_link_libraries(test-q4r-fixed-prefix PRIVATE llama-common-q4r ggml-sycl-private-fixtures)
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        set(q4r_carriers test-q4r-fixed-prefix)
+        if (TARGET test-sycl-f16-dot4)
+            add_executable(test-q4r-dot4-device EXCLUDE_FROM_ALL test-sycl-f16-dot4.cpp)
+            target_compile_features(test-q4r-dot4-device PRIVATE cxx_std_17)
+            target_compile_definitions(test-q4r-dot4-device PRIVATE GGML_SYCL_Q4R_FIXTURE=1 GGML_SYCL_PRIVATE_TESTING=1)
+            target_link_libraries(test-q4r-dot4-device PRIVATE ggml-sycl-private-fixtures ggml-cpu)
+            list(APPEND q4r_carriers test-q4r-dot4-device)
+        endif()
+        if (TARGET ggml-sycl-private-fixtures)
+            # The split policy's one guarded B70 check (llama.cpp-26jm). Manual: never under CTest.
+            add_executable(test-q4r-split-policy-device EXCLUDE_FROM_ALL test-q4r-split-policy-device.cpp)
+            target_compile_features(test-q4r-split-policy-device PRIVATE cxx_std_17)
+            target_compile_definitions(test-q4r-split-policy-device PRIVATE GGML_SYCL_PRIVATE_TESTING=1)
+            target_link_libraries(test-q4r-split-policy-device PRIVATE ggml-sycl-private-fixtures ggml-cpu)
+            list(APPEND q4r_carriers test-q4r-split-policy-device)
+        endif()
+        foreach(carrier IN LISTS q4r_carriers)
+            add_custom_command(TARGET ${carrier} POST_BUILD
+                COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-private-carrier-linkage.py
+                        $<TARGET_FILE:${carrier}>
+                VERBATIM)
+        endforeach()
+    endif()
+endif()
 
 # Gates the results table of test-llama-archs against the log output it shares a stream with
 # (llama.cpp-to9m). Registered unconditionally and outside the block above: it drives the
@@ -629,6 +685,18 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     add_test(NAME test-sycl-cow-chunked-vector COMMAND test-sycl-cow-chunked-vector)
     set_tests_properties(test-sycl-cow-chunked-vector PROPERTIES LABELS "sycl;hostonly" TIMEOUT 30)
 endif()
+
+# Which Qwen4 MoE blocks the one-launch decode chain takes and why it declines the others (ggml-sycl/qwen4-decode-moe.hpp).
+# The plan part needs no SYCL, so the test builds graphs and links ggml-base only: no SYCL runtime, no device.
+llama_build_and_test(test-sycl-qwen4-decode-moe-plan.cpp LABEL "sycl hostonly" LINK ggml-base)
+target_include_directories(test-sycl-qwen4-decode-moe-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src
+                                                                  ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
+
+# The same for the two fused ranges of a resident Qwen4 recurrent layer (ggml-sycl/qwen4-decode-gdn.hpp), and their
+# kernels' arithmetic against the ggml CPU ops, which needs ggml-cpu.
+llama_build_and_test(test-sycl-qwen4-decode-gdn-plan.cpp LABEL "sycl hostonly" LINK ggml-cpu ggml-base)
+target_include_directories(test-sycl-qwen4-decode-gdn-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src
+                                                                  ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
 
 # The in-place compaction the unified cache's deferred-free walks drop their ready entries with: one pass, survivors in
 # order, each drop destroyed as soon as its visit returns true. ggml-sycl/vector-compact.hpp includes only the standard
@@ -851,6 +919,36 @@ if (GGML_SYCL AND GGML_SYCL_GRAPH AND NOT GGML_BACKEND_DL)
     target_compile_options(test-sycl-q4-projections PRIVATE "-fsycl")
     target_link_options(test-sycl-q4-projections PRIVATE "-fsycl")
     set_tests_properties(test-sycl-q4-projections PROPERTIES
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77)
+endif()
+
+# The fused Qwen4 decode MoE block on a device (ggml-sycl/qwen4-decode-moe.cpp) against the separate kernels and a float
+# reference. Synthetic Q8_0 weights in the shipped shapes, no model load; about 2 GB of device memory.
+if (GGML_SYCL AND GGML_SYCL_GRAPH AND NOT GGML_BACKEND_DL)
+    llama_build_and_test(test-sycl-qwen4-decode-moe.cpp LABEL "sycl gpu-serial" LINK ggml-sycl ggml-base)
+    target_include_directories(test-sycl-qwen4-decode-moe PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src
+                                                                  ${CMAKE_SOURCE_DIR}/ggml/src/ggml-sycl
+                                                                  ${CMAKE_SOURCE_DIR}/ggml/include)
+    target_compile_definitions(test-sycl-qwen4-decode-moe PRIVATE GGML_SYCL_GRAPH GGML_SYCL_WARP_SIZE=32)
+    target_compile_options(test-sycl-qwen4-decode-moe PRIVATE "-fsycl")
+    target_link_options(test-sycl-qwen4-decode-moe PRIVATE "-fsycl")
+    set_tests_properties(test-sycl-qwen4-decode-moe PROPERTIES
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77)
+endif()
+
+# The fused ranges of a resident Qwen4 recurrent layer (ggml-sycl/qwen4-decode-gdn.cpp) on a device against the separate
+# kernels and the CPU backend. Synthetic weights in the shipped shapes, no model load. The --swap control must exit 3.
+if (GGML_SYCL AND GGML_SYCL_GRAPH AND NOT GGML_BACKEND_DL)
+    llama_build_and_test(test-sycl-qwen4-decode-gdn.cpp LABEL "sycl gpu-serial" LINK ggml-sycl ggml-cpu ggml-base)
+    target_include_directories(test-sycl-qwen4-decode-gdn PRIVATE ${CMAKE_SOURCE_DIR}/ggml/include)
+    target_compile_definitions(test-sycl-qwen4-decode-gdn PRIVATE GGML_SYCL_GRAPH GGML_SYCL_WARP_SIZE=32)
+    target_compile_options(test-sycl-qwen4-decode-gdn PRIVATE "-fsycl")
+    target_link_options(test-sycl-qwen4-decode-gdn PRIVATE "-fsycl")
+    set_tests_properties(test-sycl-qwen4-decode-gdn PROPERTIES
         ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1"
         RUN_SERIAL TRUE
         SKIP_RETURN_CODE 77)
@@ -2158,6 +2256,19 @@ if (GGML_SYCL AND Python3_Interpreter_FOUND)
         TIMEOUT 60
     )
 endif()
+
+# Every device command of the SYCL op files carries a kernel profiler label, and the decode ledger that reads those
+# names. Text and canned captures only: no device, no model.
+if (Python3_Interpreter_FOUND)
+    add_test(NAME test-sycl-kernel-labels
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-kernel-labels.py)
+    add_test(NAME test-qwen4-decode-ledger
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-qwen4-decode-ledger.py)
+    set_tests_properties(test-sycl-kernel-labels test-qwen4-decode-ledger PROPERTIES
+        LABELS "sycl;hostonly;python"
+        TIMEOUT 30
+    )
+endif()
 if (GGML_SYCL AND NOT WIN32 AND CMAKE_GENERATOR MATCHES "Ninja" AND Python3_Interpreter_FOUND)
     add_test(NAME test-sycl-device-link-routing
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-device-link-routing.py ${CMAKE_BINARY_DIR})
@@ -2874,6 +2985,18 @@ if (NOT WIN32)
         TIMEOUT 120
     )
 
+    # The Q4R transfer join (scripts/sycl-q4r-copy.py) on synthetic graphs: no device, model or archive.
+    llama_test_cmd(
+        ${LLAMA_PYTHON3}
+        NAME test-sycl-q4r-copy
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-q4r-copy.py
+    )
+    set_tests_properties(test-sycl-q4r-copy PROPERTIES
+        LABELS "sycl;profiling;tdd;python"
+        TIMEOUT 120
+    )
+
     # Gate for sycl-qwen4exp-vehicle-rewrite.py, which writes the census vehicle
     # whose tensor types and layouts the census cannot see. Standard-library Python
     # that runs the script through its /usr/bin/python3 shebang (this host's
@@ -3063,6 +3186,62 @@ if (NOT WIN32)
         SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-profile-ledger-parser.py
         WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
         LABEL "sycl;python;script-gate"
+        TIMEOUT 120
+    )
+    llama_test_pytest(
+        ${LLAMA_PYTHON3}
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-decode-edges.py
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        LABEL "sycl;python;script-gate"
+        TIMEOUT 120
+    )
+    llama_test_pytest(
+        ${LLAMA_PYTHON3}
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-f16-src1-plane.py
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        LABEL "sycl;python;script-gate"
+        TIMEOUT 120
+    )
+    llama_test_pytest(
+        ${LLAMA_PYTHON3}
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-zero-alloc-trace.py
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        LABEL "sycl;python;script-gate"
+        TIMEOUT 120
+    )
+    llama_test_pytest(
+        ${LLAMA_PYTHON3}
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-q4r-capture.py
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        LABEL "sycl;python;script-gate"
+        TIMEOUT 120
+    )
+    llama_test_pytest(
+        ${LLAMA_PYTHON3}
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-q4r-dot4-dispatch.py
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        LABEL "sycl;python;script-gate"
+        TIMEOUT 120
+    )
+    llama_test_pytest(
+        ${LLAMA_PYTHON3}
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-q4r-projection.py
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        LABEL "sycl;python;script-gate"
+        TIMEOUT 120
+    )
+    llama_test_pytest(
+        ${LLAMA_PYTHON3}
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-q4r-receipt.py
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        LABEL "sycl;python;script-gate"
+        TIMEOUT 120
+    )
+    llama_test_pytest(
+        ${LLAMA_PYTHON3}
+        SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/test-kv-type-quality.py
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        LABEL "python;script-gate"
         TIMEOUT 120
     )
     llama_test_pytest(
@@ -4904,6 +5083,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     # and host-only: no device, no model.
     llama_build_and_test(test-sched-reserve-chunks.cpp)
     llama_build_and_test(test-sched-alloc-failure.cpp)
+    if (GGML_CPU AND NOT GGML_BACKEND_DL)
+        llama_build_and_test(test-qwen4-kpool.cpp LABEL "behavior backend" LINK ggml-cpu ggml-base)
+    endif()
     # llama.cpp-pmzl: the classifier resolve_fused_ops() uses to say "placement" or "does not support it" for a fused
     # op that landed on the CPU. Fake device/buffers/tensors only: no backend, no model, no device.
     llama_build_and_test(test-llama-fused-landing.cpp)

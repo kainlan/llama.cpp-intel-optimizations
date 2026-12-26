@@ -18,6 +18,7 @@
 // Nothing is allocated and nothing blocks the host: the launcher submits one kernel on the caller's in-order queue,
 // so it is recordable into a SYCL graph.
 
+#include "sycl-kernel-profiler.hpp"
 #include "top-k-mask-predicate.hpp"
 
 #include <algorithm>
@@ -74,61 +75,63 @@ template <typename T, T NINF> inline sycl::event top_k_mask_submit(sycl::queue &
 
     // Every work-item of a group runs the same rows and reaches every barrier: the row loop depends on the group
     // alone and nothing returns early.
-    return q.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(n_groups * TOP_K_MASK_BLOCK_SIZE), sycl::range<1>(TOP_K_MASK_BLOCK_SIZE)),
-        [=](sycl::nd_item<1> item) {
-            const int64_t lid = item.get_local_id(0);
-            for (int64_t ir = item.get_group(0); ir < n_rows; ir += n_groups) {
-                const int64_t i1 = ir % a.ne1;
-                const int64_t i2 = (ir / a.ne1) % a.ne2;
-                const int64_t i3 = ir / (a.ne1 * a.ne2);
+    return ggml_sycl_profile_op(q, "sycl.top_k_mask", [&] {
+        return q.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_groups * TOP_K_MASK_BLOCK_SIZE), sycl::range<1>(TOP_K_MASK_BLOCK_SIZE)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t lid = item.get_local_id(0);
+                for (int64_t ir = item.get_group(0); ir < n_rows; ir += n_groups) {
+                    const int64_t i1 = ir % a.ne1;
+                    const int64_t i2 = (ir / a.ne1) % a.ne2;
+                    const int64_t i3 = ir / (a.ne1 * a.ne2);
 
-                const T *       mask_row  = mask + (i1 % a.m1) * a.sm1 + (i2 % a.m2) * a.sm2 + (i3 % a.m3) * a.sm3;
-                T *             dst_row   = dst + i1 * a.sd1 + i2 * a.sd2 + i3 * a.sd3;
-                const int32_t * top_k_row = a.top_k + i1 * a.sk1 + i2 * a.sk2 + i3 * a.sk3;
+                    const T *       mask_row  = mask + (i1 % a.m1) * a.sm1 + (i2 % a.m2) * a.sm2 + (i3 % a.m3) * a.sm3;
+                    T *             dst_row   = dst + i1 * a.sd1 + i2 * a.sd2 + i3 * a.sd3;
+                    const int32_t * top_k_row = a.top_k + i1 * a.sk1 + i2 * a.sk2 + i3 * a.sk3;
 
-                for (int64_t c = lid; c < a.n_kv; c += TOP_K_MASK_BLOCK_SIZE) {
-                    dst_row[c] = NINF;
+                    for (int64_t c = lid; c < a.n_kv; c += TOP_K_MASK_BLOCK_SIZE) {
+                        dst_row[c] = NINF;
+                    }
+
+                    // A kept cell written by one work-item must land after the -inf another work-item wrote to the same
+                    // cell. The barrier orders global memory within the group.
+                    sycl::group_barrier(item.get_group());
+
+                    // one work-item per pick or extra cell; a cell kept twice gets the same value
+                    for (int64_t i = lid; i < a.n_top + a.n_extra; i += TOP_K_MASK_BLOCK_SIZE) {
+                        if (i >= a.n_top) {
+                            const int32_t c = a.extra[(i - a.n_top) * a.se0 + i1 * a.se1 + i2 * a.se2 + i3 * a.se3];
+                            if (c >= 0 && c < a.n_kv) {
+                                dst_row[c] = mask_row[c];
+                            }
+                            continue;
+                        }
+
+                        const int32_t p = top_k_row[i * a.sk0];
+                        if (p < 0 || p >= a.n_pick) {
+                            continue;
+                        }
+                        // a NaN score is not above -inf either, so it is not live, as in the CPU reference
+                        if (a.score != nullptr &&
+                            !(a.score[p * a.ss0 + i1 * a.ss1 + i2 * a.ss2 + i3 * a.ss3] > ninf_score)) {
+                            continue;
+                        }
+                        if (a.blocks == nullptr) {
+                            if (p < a.n_kv) {
+                                dst_row[p] = mask_row[p];
+                            }
+                            continue;
+                        }
+                        for (int64_t k = 0; k < a.n_blk; ++k) {
+                            const int32_t c = a.blocks[k * a.sb0 + p * a.sb1];
+                            if (c >= 0 && c < a.n_kv) {
+                                dst_row[c] = mask_row[c];
+                            }
+                        }
+                    }
                 }
-
-                // A kept cell written by one work-item must land after the -inf another work-item wrote to the same
-                // cell. The barrier orders global memory within the group.
-                sycl::group_barrier(item.get_group());
-
-                // one work-item per pick or extra cell; a cell kept twice gets the same value
-                for (int64_t i = lid; i < a.n_top + a.n_extra; i += TOP_K_MASK_BLOCK_SIZE) {
-                    if (i >= a.n_top) {
-                        const int32_t c = a.extra[(i - a.n_top) * a.se0 + i1 * a.se1 + i2 * a.se2 + i3 * a.se3];
-                        if (c >= 0 && c < a.n_kv) {
-                            dst_row[c] = mask_row[c];
-                        }
-                        continue;
-                    }
-
-                    const int32_t p = top_k_row[i * a.sk0];
-                    if (p < 0 || p >= a.n_pick) {
-                        continue;
-                    }
-                    // a NaN score is not above -inf either, so it is not live, as in the CPU reference
-                    if (a.score != nullptr &&
-                        !(a.score[p * a.ss0 + i1 * a.ss1 + i2 * a.ss2 + i3 * a.ss3] > ninf_score)) {
-                        continue;
-                    }
-                    if (a.blocks == nullptr) {
-                        if (p < a.n_kv) {
-                            dst_row[p] = mask_row[p];
-                        }
-                        continue;
-                    }
-                    for (int64_t k = 0; k < a.n_blk; ++k) {
-                        const int32_t c = a.blocks[k * a.sb0 + p * a.sb1];
-                        if (c >= 0 && c < a.n_kv) {
-                            dst_row[c] = mask_row[c];
-                        }
-                    }
-                }
-            }
-        });
+            });
+    });
 }
 
 // Submits the kernel for the cell type in a.type, its event in *out_event when given. Returns false, submitting

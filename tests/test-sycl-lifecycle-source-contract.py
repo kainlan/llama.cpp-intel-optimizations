@@ -45,6 +45,9 @@ saveable_mutating_procs = {
     "ggml_backend_split_buffer_type": "ggml_backend_sycl_split_buffer_type",
     "ggml_backend_tp_buffer_type": "ggml_backend_sycl_tp_buffer_type",
     "ggml_backend_sycl_kv_buffer_type_from_dev": "ggml_backend_sycl_kv_buffer_type_from_dev",
+    "ggml_backend_sycl_kv_room_buffer_type_from_dev": "ggml_backend_sycl_kv_room_buffer_type_from_dev",
+    "ggml_backend_sycl_kv_room_copy": "ggml_backend_sycl_kv_room_copy",
+    "ggml_backend_sycl_kv_room_wait": "ggml_backend_sycl_kv_room_wait",
     "ggml_backend_sycl_push_kv_layer_mask_from_dev": "ggml_backend_sycl_push_kv_layer_mask_from_dev",
     "ggml_backend_sycl_cancel_kv_layer_mask_from_dev": "ggml_backend_sycl_cancel_kv_layer_mask_from_dev",
     "ggml_backend_sycl_kv_host_buffer_type": "ggml_backend_sycl_kv_host_buffer_type",
@@ -671,7 +674,8 @@ OWNING_READER_SITES = {
         # published plan, since every copy to the device refuses without it: one coherent read that decides only the
         # case's verdict.
         "return cache_placement_coherence(fx.cache).coherence == placement_cache_coherence::MATCH;": 1,
-        # test_iq4_move checks the cache against the new publication after the move.
+        # test_iq4_move (ef17da49e4, GGML_SYCL_PRIVATE_TESTING) makes the same check after its one move: a coherent read
+        # that decides only the fixture's verdict.
         "cache_placement_coherence(get_unified_cache_for_device(0)).coherence != placement_cache_coherence::MATCH) {": 1,
     }),
     "ggml/src/ggml-sycl/mmvq.cpp": Counter({
@@ -834,6 +838,10 @@ INTERNAL_WRAPPER_SITES = {
         "static std::shared_ptr<const ggml_sycl::placement_plan> ggml_sycl_global_plan_owner() {": 1,
     }),
     "ggml_sycl_global_plan_snapshot": Counter({
+        # test_iq4_move (ef17da49e4, GGML_SYCL_PRIVATE_TESTING): the plan before and after one move, each held as the
+        # shared_ptr it is compared by, so the first cannot be freed and its address reused by the second.
+        "const auto before = ggml_sycl_global_plan_snapshot();": 1,
+        "const auto now = ggml_sycl_global_plan_snapshot();": 1,
         "const auto active = ggml_sycl_global_plan_snapshot();": 1,
         # ef17da49e4: test_iq4_move holds the old snapshot and verifies it was replaced.
         "const auto before = ggml_sycl_global_plan_snapshot();": 1,
@@ -963,6 +971,125 @@ def _wrapper_sites():
 # and ends at the next column-0 brace a few lines on, so a check of the preload would read none of its body.
 _preload_match = re.search(r"static void ggml_sycl_preload_model_weights\(\)\s*\{.*?\n\}", backend, re.S)
 preload_body = _preload_match.group(0) if _preload_match else ""
+
+
+def _definition_body(source, signature):
+    """The brace body of the definition starting with signature, comments stripped; empty when absent."""
+    active = _strip_cpp_comments(source)
+    start = active.find(signature)
+    return _balanced_body(active, active.find("{", start)) if start >= 0 else ""
+
+
+def kv_room_copies_ok(source):
+    queue_body = _definition_body(source, "static sycl::queue * ggml_sycl_kv_room_queue(int device)")
+    copy_body = _definition_body(source, "bool ggml_backend_sycl_kv_room_copy(")
+    wait_body = _definition_body(source, "bool ggml_backend_sycl_kv_room_wait(")
+    failed_since = "ggml_sycl_async_failure_since(ctx->room_cursor)"
+    # a copy is refused, not queued, once a command on the device has failed
+    refusal = re.search(r"if \([^{;]*" + re.escape(failed_since) + r"[^{;]*\) \{\s*return false;", copy_body)
+    return (
+        "ggml_sycl_execution_queue_for_device(device)" in queue_body
+        and "is_in_order()" in queue_body
+        and "queue_state::recording" in queue_body
+        and refusal is not None
+        and 0 <= copy_body.find("lock(g_sycl_graph_compute_mutex)")
+        < copy_body.find("ggml_sycl_kv_room_queue(ctx->device)")
+        < refusal.start()
+        < copy_body.find("size, *queue)")
+        # the wait's own answer is the failure latch, read after the wait
+        and 0 <= wait_body.find("ggml_sycl_kv_room_queue(ctx->device)")
+        < wait_body.find("ext_oneapi_submit_barrier()")
+        < wait_body.find("wait_and_throw()")
+        < wait_body.find("return !" + failed_since + ";")
+    )
+
+
+def kv_room_recordings_wired(source):
+    wire_body = _definition_body(source, "static void llama_context_wire_kv_room(")
+    hook_body = _definition_body(wire_body, "room->set_drop_recordings(")
+    return (
+        '"ggml_backend_sycl_graph_invalidate"' in wire_body
+        and "recorders.emplace_back(backend.get(), invalidate);" in wire_body
+        and "room->set_drop_recordings([recorders]()" in wire_body
+        and re.search(
+            r"for \(const auto & \[backend, invalidate\] : recorders\) \{\s*"
+            r'invalidate\(backend, "kv-decode-room-release"\);',
+            hook_body,
+        )
+        is not None
+    )
+
+
+# The graph is that of the largest step of a stay, a check batch with every row an output: a smaller one passes every
+# host test, and only costs a new plan at each change of the row count.
+def kv_room_reserved_in_room_form(source):
+    body = _definition_body(source, "void llama_context::reserve_kv_room(")
+    return re.search(r"room->set_form\(LLAMA_KV_FORM_ROOM\);\s*reserved\s*=\s*graph_reserve\(\s*"
+                     r"llama_kv_room_steps::MAX_ROWS\s*,\s*1\s*,\s*llama_kv_room_steps::MAX_ROWS\s*,", body) is not None
+
+
+# The backend's side of the decode KV room. test-kv-region-registry drives the slot table and the hold, not their
+# callers, and no test without a device reaches these, so each is pinned in the source. Comments already stripped.
+def _kv_decode_room_claims(active, llama_active):
+    def body(signature):
+        start = active.find(signature)
+        return _balanced_body(active, active.find("{", start)) if start >= 0 else ""
+
+    slot_alloc = body("static ggml_sycl::kv_region_handle ggml_sycl_kv_decode_room_slot_alloc(")
+    room_open = body("static void ggml_sycl_kv_decode_room_open(")
+    pending = body("static size_t ggml_sycl_kv_decode_room_pending_bytes(")
+    slots_held = body("static bool ggml_sycl_kv_decode_room_slots_held(")
+    pending_slots = body("static std::vector<size_t> ggml_sycl_kv_decode_room_pending_slot_bytes(")
+    multi_stream = re.search(r"if\s*\(\s*!serves\s*\)\s*\{[^{}]*?return;\s*\}", room_open)
+    return {
+        "the KV capacity takes off a decode KV room no context holds yet": re.search(
+            r"const\s+size_t\s+room\s*=\s*ggml_sycl_kv_decode_room_pending_bytes\(\s*plan\s*,\s*device\s*\)\s*;\s*"
+            r"capacity\s*=\s*capacity\s*>\s*room\s*\?\s*capacity\s*-\s*room\s*:\s*0\s*;",
+            body("static size_t ggml_sycl_kv_capacity_live(")) is not None,
+        "the scratch hold's pending KV includes the decode KV room": re.search(
+            r"const\s+size_t\s+kv_pending\s*=[^;]*\+\s*ggml_sycl_kv_decode_room_pending_bytes\(\s*next_plan\s*,"
+            r"\s*ctx->device\s*\)\s*;",
+            body("static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(")) is not None,
+        "a held decode KV room is not taken off again":
+            "static_cast<bool>(ggml_sycl_kv_decode_room_hold(device).held())" in slots_held
+            and "ggml_sycl_kv_decode_room_slots_held(device)" in pending
+            and "ggml_sycl_kv_decode_room_slots_held(device)" in pending_slots,
+        "a context with more streams opens no decode KV room":
+            "serves      = ggml_sycl::kv_decode_room_serves(" in room_open
+            and multi_stream is not None
+            and multi_stream.start() < room_open.find("ggml_sycl::kv_decode_room_table::reserve("),
+        "the planner asks for a decode KV room only for an architecture that builds one": re.search(
+            r"ggml_sycl::kv_decode_room_wanted_cells\(\s*std::getenv\(\s*\"GGML_SYCL_KV_DECODE_ROOM\"\s*\)\s*,"
+            r"\s*inventory->kv_decode_room_arch\s*\)", active) is not None
+            and re.search(r"inventory\.kv_decode_room_arch\s*=\s*llama_kv_room_arch\(\s*arch\s*\)\s*;",
+                          llama_active) is not None,
+        "a decode KV room buffer gives its slot back":
+            "room_table->vacate(room_slot);" in body("~ggml_backend_sycl_buffer_context() {"),
+        "an ended context releases the decode KV room":
+            "ggml_sycl_kv_decode_room_drop(device, context_id);"
+            in body("ggml_backend_sycl_context::~ggml_backend_sycl_context()")
+            and "ggml_sycl_kv_decode_room_drop_ended(ticket.context_id.value);"
+            in body("ggml_backend_sycl_execution_context_finish_drain(")
+            and "ggml_sycl_kv_decode_room_drop_ended(context.value);"
+            in body("ggml_backend_sycl_execution_context_close_if_idle(")
+            and "ggml_sycl_kv_decode_room_drop(device, context_id);"
+            in body("static void ggml_sycl_kv_decode_room_drop_ended("),
+        "the decode KV room's slots are device memory":
+            "constraints.must_device = true;" in re.sub(r"[ \t]+=", " =", slot_alloc)
+            and "constraints.forbid_vram_zone_spill = true;" in slot_alloc,
+    }
+
+
+backend_active = _strip_cpp_comments(backend)
+llama_active = _strip_cpp_comments(llama)
+context_class_body = _definition_body((root / "src/llama-context.h").read_text(), "struct llama_context {")
+context_cpp = _strip_cpp_comments((root / "src/llama-context.cpp").read_text())
+context_memory_creates = list(re.finditer(r"(?<![A-Za-z0-9_])memory\.reset\(model\.create_memory\([^;]*;", context_cpp))
+# Only the state-excess comparison may come between a create and its wiring: test-sycl-load-measure-source keeps
+# that comparison right after the memory.
+context_memory_wire = re.compile(
+    r"\s*(?:#if[^\n]*\n\s*if \([^\n]*\)\s*\{\s*llama_context_sycl_warn_state_excess\([^;]*;\s*\}\s*#endif\s*)?"
+    r"llama_context_wire_kv_room\(memory\.get\(\), backends\);")
 
 checks = {
     "full slot token": re.search(r"struct SlotToken\s*\{\s*uint32_t\s+slot", hpp) is not None
@@ -1910,6 +2037,23 @@ checks = {
     and "M7b" in (root / "ggml/src/ggml-sycl/tests/test-sycl-lifecycle-event-lease.cpp").read_text()
     and "submit_quarantined_invocation(" in execution
     and "M7_SUBMIT_RELEASES_DEVICES_EARLY" in execution,
+    # The room buffers' own stream is not ordered with the graphs, so the copy and its wait go on the graphs' queue,
+    # asked for and submitted under the graph mutex, and both refuse once a command on the device has failed.
+    "decode KV room copies keep their place among the graphs": kv_room_copies_ok(backend),
+    # The room's hook calls into the context's backends, so the guard that runs it has to be destroyed before them:
+    # members go in reverse order of declaration. No test without a model reaches this wiring.
+    "the context releases the decode KV room while its backends live":
+        0 <= context_class_body.find("std::vector<ggml_backend_ptr> backends;")
+        < context_class_body.find("kv_room_release room_release")
+        and "room->drop_recordings()" in _definition_body(context_cpp, "llama_context::kv_room_release::~kv_room_release()")
+        and len(context_memory_creates) > 0
+        and all(context_memory_wire.match(context_cpp, m.end()) for m in context_memory_creates),
+    # Only a SYCL backend records graphs, so no test without a device reaches this hook.
+    "the decode KV room's release drops the graph recordings of the backends": kv_room_recordings_wired(context_cpp),
+    # On a CPU buffer both forms reserve the same graph, so no test without a device tells them apart.
+    "the decode KV room's graph is reserved in room form, for its largest step":
+        kv_room_reserved_in_room_form(context_cpp),
+    **_kv_decode_room_claims(backend_active, llama_active),
 }
 failed = [name for name, ok in checks.items() if not ok]
 
@@ -2018,6 +2162,49 @@ for name, kind, mutated in snapshot_access_mutants:
     if ok:
         mutant_failures.append(name + ": bypass was not detected")
 
+# Negative controls for the decode KV room's failure checks: a copy that queues after a failed command, or a wait that
+# answers true regardless, would let a step leave the room with bytes that were never written.
+kv_room_mutants = (
+    ("the room copy queues after a failed command",
+     "        if (!queue || ggml_sycl_async_failure_since(ctx->room_cursor)) {",
+     "        if (!queue) {"),
+    ("the room wait reports success after a failed command",
+     "    return !ggml_sycl_async_failure_since(ctx->room_cursor);",
+     "    return true;"),
+)
+for name, anchor, replacement in kv_room_mutants:
+    if anchor not in backend:
+        mutant_failures.append(name + ": anchor missing")
+        continue
+    if kv_room_copies_ok(backend.replace(anchor, replacement, 1)):
+        mutant_failures.append(name + ": bypass was not detected")
+
+# The same for the room's release hook: without the invalidation, or without a backend to call, a recording would
+# keep naming the released tensors.
+kv_room_wire_mutants = (
+    ("the room release hook invalidates nothing",
+     '            invalidate(backend, "kv-decode-room-release");\n', ""),
+    ("the room release hook has no backend to invalidate",
+     "            recorders.emplace_back(backend.get(), invalidate);\n", ""),
+)
+for name, anchor, replacement in kv_room_wire_mutants:
+    if anchor not in context_cpp:
+        mutant_failures.append(name + ": anchor missing")
+        continue
+    if kv_room_recordings_wired(context_cpp.replace(anchor, replacement, 1)):
+        mutant_failures.append(name + ": bypass was not detected")
+
+for name, anchor, replacement in (
+    ("the room's graph is reserved in host form",
+     "        room->set_form(LLAMA_KV_FORM_ROOM);\n", "        room->set_form(LLAMA_KV_FORM_HOST);\n"),
+    ("the room's graph is reserved for one row",
+     "graph_reserve(llama_kv_room_steps::MAX_ROWS, 1, llama_kv_room_steps::MAX_ROWS,", "graph_reserve(1, 1, 1,"),
+):
+    if anchor not in context_cpp:
+        mutant_failures.append(name + ": anchor missing")
+    elif kv_room_reserved_in_room_form(context_cpp.replace(anchor, replacement)):
+        mutant_failures.append(name + ": bypass was not detected")
+
 # Negative controls for "cache exit path makes no device lookup": each restores one lookup on the exit path in an
 # in-memory copy of the cache and asserts the claim names the function it went into.
 shutdown_lookup_mutants = (
@@ -2047,6 +2234,48 @@ for name, function, anchor, replacement in shutdown_lookup_mutants:
     caught = _shutdown_path_lookup_failures(cache_cpp.replace(anchor, replacement, 1), cache_hpp, device_pool_hpp)
     if not any(failure.startswith(function + ":") for failure in caught):
         mutant_failures.append(name + ": bypass was not detected")
+# Negative controls for the decode KV room claims: each drops one line from an in-memory copy of the backend. An
+# anchor takes its neighbour with it where the line alone is not unique.
+kv_room_mutants = (
+    ("a decode KV room buffer gives its slot back", "room_table->vacate(room_slot);", ""),
+    ("an ended context releases the decode KV room",
+     "ggml_sycl_kv_decode_room_drop(device, context_id);\n    {", "{"),
+    ("an ended context releases the decode KV room",
+     "ggml_sycl_kv_decode_room_drop_ended(ticket.context_id.value);", ""),
+    ("an ended context releases the decode KV room", "ggml_sycl_kv_decode_room_drop_ended(context.value);", ""),
+    ("an ended context releases the decode KV room",
+     "        ggml_sycl_kv_decode_room_drop(device, context_id);\n    }", "    }"),
+    ("the decode KV room's slots are device memory",
+     "req.intent.constraints.must_device      = true;\n"
+     "    req.intent.constraints.prefer_vram_zone = ggml_sycl::vram_zone_id::KV;",
+     "req.intent.constraints.prefer_vram_zone = ggml_sycl::vram_zone_id::KV;"),
+    ("the decode KV room's slots are device memory",
+     "prefer_vram_zone = ggml_sycl::vram_zone_id::KV;\n"
+     "    req.intent.constraints.forbid_vram_zone_spill = true;",
+     "prefer_vram_zone = ggml_sycl::vram_zone_id::KV;"),
+    ("the KV capacity takes off a decode KV room no context holds yet",
+     "capacity          = capacity > room ? capacity - room : 0;", "capacity          = capacity;"),
+    ("the scratch hold's pending KV includes the decode KV room",
+     " +\n                              ggml_sycl_kv_decode_room_pending_bytes(next_plan, ctx->device)", ""),
+    ("a held decode KV room is not taken off again",
+     "static_cast<bool>(ggml_sycl_kv_decode_room_hold(device).held())", "false"),
+    ("a context with more streams opens no decode KV room", "if (!serves) {", "if (false) {"),
+    ("the planner asks for a decode KV room only for an architecture that builds one",
+     'std::getenv("GGML_SYCL_KV_DECODE_ROOM"), inventory->kv_decode_room_arch)',
+     'std::getenv("GGML_SYCL_KV_DECODE_ROOM"), true)'),
+)
+for claim, anchor, replacement in kv_room_mutants:
+    if backend_active.count(anchor) != 1:
+        mutant_failures.append(claim + ": anchor not unique or missing: " + anchor.strip())
+        continue
+    if _kv_decode_room_claims(backend_active.replace(anchor, replacement, 1), llama_active)[claim]:
+        mutant_failures.append(claim + ": bypass was not detected: " + anchor.strip())
+room_arch_line = "inventory.kv_decode_room_arch = llama_kv_room_arch(arch);"
+room_arch_claim = "the planner asks for a decode KV room only for an architecture that builds one"
+if llama_active.count(room_arch_line) != 1:
+    mutant_failures.append(room_arch_claim + ": anchor not unique or missing: " + room_arch_line)
+elif _kv_decode_room_claims(backend_active, llama_active.replace(room_arch_line, "", 1))[room_arch_claim]:
+    mutant_failures.append(room_arch_claim + ": bypass was not detected: " + room_arch_line)
 if failed or mutant_failures:
     if failed:
         print("lifecycle source contract failed: " + ", ".join(failed), file=sys.stderr)

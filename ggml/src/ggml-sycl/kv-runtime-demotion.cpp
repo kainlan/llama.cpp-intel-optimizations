@@ -291,7 +291,22 @@ uint32_t kv_largest_fitting_n_ctx(const kv_demotion_input & in, uint32_t n_ctx) 
     });
 }
 
-size_t kv_layers_allocatable(kv_zone_model zone, const std::vector<size_t> & layer_bytes) {
+size_t kv_layers_allocatable(kv_zone_model               zone,
+                             const std::vector<size_t> & layer_bytes,
+                             const std::vector<size_t> & ahead) {
+    if (!ahead.empty()) {
+        kv_zone_model taken = zone;
+        if (kv_layers_allocatable(taken, ahead) == ahead.size()) {
+            for (size_t bytes : ahead) {
+                for (tlsf_allocator & allocator : taken) {
+                    if (allocator.allocate(bytes) != SIZE_MAX) {
+                        break;
+                    }
+                }
+            }
+            zone = std::move(taken);
+        }
+    }
     size_t placed = 0;
     for (size_t bytes : layer_bytes) {
         bool fits = false;
@@ -339,7 +354,7 @@ kv_optional_layout_yield plan_optional_layout_yield(const kv_optional_layouts & 
     kv_optional_layout_yield r;
     std::vector<size_t>      picked;
     std::vector<size_t>      pending;
-    r.kv_layers = kv_layers_allocatable(zone, layer_bytes);
+    r.kv_layers = kv_layers_allocatable(zone, layer_bytes, copies.ahead);
     for (size_t i : order) {
         if (r.kv_layers >= layer_bytes.size()) {
             break;
@@ -347,7 +362,7 @@ kv_optional_layout_yield plan_optional_layout_yield(const kv_optional_layouts & 
         pending.push_back(i);
         std::vector<size_t> trial = picked;
         trial.insert(trial.end(), pending.begin(), pending.end());
-        const size_t trial_placed = kv_layers_allocatable(freed_model(trial), layer_bytes);
+        const size_t trial_placed = kv_layers_allocatable(freed_model(trial), layer_bytes, copies.ahead);
         if (trial_placed <= r.kv_layers) {
             continue;
         }
@@ -360,7 +375,7 @@ kv_optional_layout_yield plan_optional_layout_yield(const kv_optional_layouts & 
                     without.push_back(pending[q]);
                 }
             }
-            if (kv_layers_allocatable(freed_model(without), layer_bytes) >= trial_placed) {
+            if (kv_layers_allocatable(freed_model(without), layer_bytes, copies.ahead) >= trial_placed) {
                 pending.erase(pending.begin() + (std::ptrdiff_t) p);
             } else {
                 ++p;

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Formatting-insensitive source isolation checks and semantic mutation witnesses."""
-from pathlib import Path
+from __future__ import annotations
+
 import re
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = ROOT / "ggml/src/ggml-sycl/moe-resolved-batch.hpp"
@@ -347,6 +349,12 @@ def dispatch_reject_violations(mmvq: str, mmvq_header: str, sycl: str, seam: str
     return failures
 
 
+def stable_lease_guards(header_tokens: list[str]) -> bool:
+    # Sharing a lease requires a full stable-identity comparison, never a pointer or hash match alone.
+    guard = 'if (retained.stable_identity_equal(route.lease)) { route.lease = retained;'
+    return contains_tokens(header_tokens, 'for (const mem_handle & retained : canonical_leases) { ' + guard)
+
+
 def violations(header: str, source: str, host_test: str, mem_handle_source: str) -> list[str]:
     failures: list[str] = []
     required_header = {
@@ -365,7 +373,6 @@ def violations(header: str, source: str, host_test: str, mem_handle_source: str)
         "secondary lease device": "route.lease.device() != route.owning_device",
         "primary plan": "route.planned_device == route.owning_device",
         "opaque proof use": "route.has_authoritative_planned_alternate() && route.planned_on_device && primary",
-        "stable-only sharing": "retained.stable_identity_equal(route.lease)",
         "retained role aggregate": "struct moe_retained_role_bundle",
         "role occurrence alignment": "actual.occurrence != expected.occurrence",
         "role token alignment": "actual.token_index != expected.token_index",
@@ -546,6 +553,8 @@ def violations(header: str, source: str, host_test: str, mem_handle_source: str)
     }
     header_tokens = tokens(header)
     source_tokens = tokens(source)
+    if not stable_lease_guards(header_tokens):
+        failures.append('stable-only sharing')
     for name, pattern in required_header.items():
         if not contains_tokens(header_tokens, pattern):
             failures.append(name)
@@ -934,9 +943,11 @@ def direct_precondition(code: str) -> str:
 # prompt's ne12 tokens alike, in one submit. Each failure message starts with its claim.
 DIRECT_ROUTE_KERNEL_CALL = "mmvq_submit_q1_nvfp4_aos_id_admitted("
 DIRECT_ROUTE_PIECE_LOOP = "for (int64_t piece = 1; piece < activation_pieces; ++piece) {"
-DIRECT_ROUTE_PIECE_COPY = ("dependency = ggml_sycl::mem_copy_ptr_async(activation + first_row * ne10, src1_device_base "
+DIRECT_ROUTE_COPY_LABEL = 'ggml_sycl_profile_op(*exact_queue, "sycl.copy.mul_mat_id", [&] { return '
+DIRECT_ROUTE_PIECE_COPY = ("dependency = " + DIRECT_ROUTE_COPY_LABEL +
+                           "ggml_sycl::mem_copy_ptr_async(activation + first_row * ne10, src1_device_base "
                            "+ (first_row / ne11) * nb12 + (first_row % ne11) * nb11, activation_piece_bytes, "
-                           "*exact_queue, std::vector<sycl::event>{ dependency });")
+                           "*exact_queue, std::vector<sycl::event>{ dependency }); });")
 
 
 def direct_route_input_shape_violations(direct: str) -> list[str]:
@@ -1006,7 +1017,8 @@ def direct_route_input_shape_violations(direct: str) -> list[str]:
         body = tokens(function_definition(post_mark, "try {"))
     except ValueError:
         return failures + ["try: the submit try body was not found"]
-    if not contains_tokens(body, "sycl::event dependency = ggml_sycl::mem_copy_ptr_async(activation, src1_device_base, "
+    if not contains_tokens(body, "sycl::event dependency = " + DIRECT_ROUTE_COPY_LABEL +
+                                 "ggml_sycl::mem_copy_ptr_async(activation, src1_device_base, "
                                  "activation_piece_bytes, *exact_queue,"):
         failures.append("first-copy: the first activation copy is not the first piece")
     if not contains_tokens(body, DIRECT_ROUTE_PIECE_LOOP) or not contains_tokens(body, DIRECT_ROUTE_PIECE_COPY) or \
@@ -1073,7 +1085,7 @@ def test_direct_route_input_shape_mutants_each_fail_their_claim() -> None:
          "piece-copies"),
         ("piece-copies-unchained", "std::vector<sycl::event>{ dependency }", "std::vector<sycl::event>{}",
          "piece-copies"),
-        ("piece-copies-discarded", "dependency = ggml_sycl::mem_copy_ptr_async(activation + first_row",
+        ("piece-copies-discarded", "return ggml_sycl::mem_copy_ptr_async(activation + first_row",
          "(void) ggml_sycl::mem_copy_ptr_async(activation + first_row", "piece-copies"),
         ("extra-flat-copy", DIRECT_ROUTE_PIECE_LOOP,
          "(void) ggml_sycl::mem_copy_ptr_async(activation, src1_device_base, activation_bytes, *exact_queue); "
@@ -1332,6 +1344,14 @@ def test_refusal_behavior_never_publishes_ready_or_reports_success() -> None:
             graph_success = False
         assert not graph_success, refusal
         assert not published, refusal
+
+
+def test_each_lease_lookup_requires_identity_equality() -> None:
+    header = HEADER.read_text()
+    guard = 'if (retained.stable_identity_equal(route.lease))'
+    before, after = header.split(guard)
+    assert stable_lease_guards(tokens(header))
+    assert not stable_lease_guards(tokens(before + 'if (true)' + after))
 
 
 def test_contract_and_mutation_witnesses() -> None:
@@ -1969,6 +1989,69 @@ def test_cpu_dispatch_recipe_job_runs_one_batch() -> None:
     for name, (mutated, n) in mutants.items():
         assert n == 1 and mutated != code, f"mutation changed nothing: {name}"
         assert cpu_dispatch_recipe_batch_violations(mutated), f"mutation survived: {name}"
+
+
+COMMON_HEADER = ROOT / "ggml/src/ggml-sycl/common.hpp"
+
+
+def ids_snapshot_reuse_violations(source: str, common: str) -> list[str]:
+    """The reuse decision of the graph-local ID snapshot the gate, up and down roles share (llama.cpp-0tli).
+
+    The key is the ids tensor's identity, device and view offset; a held entry answers on its element count; the graph
+    boundary waits for a pending copy and drops every entry. Shape, stride, contents, the replan epoch, the queue and a
+    replay are not in the key, so the boundary is the only thing that retires a snapshot.
+    """
+    found: list[str] = []
+    key_builder = function_definition(
+        source, "static bool ggml_sycl_make_context_moe_ids_content_cache_key(")
+    for field in ("tensor_key.tensor = ids;", "tensor_key.device = device;", "tensor_key.view_offs = view_offs;",
+                  "tensor_key.use_tensor = true;"):
+        if not has_tokens(key_builder, field):
+            found.append(f"key builder lost: {field}")
+    key = common[common.index("struct moe_ids_cache_key {"):]
+    equal = function_definition(key, "bool operator==(const moe_ids_cache_key & other) const")
+    for term in ("device != other.device", "view_offs != other.view_offs", "tensor == other.tensor"):
+        if not has_tokens(equal, term):
+            found.append(f"key equality lost: {term}")
+    hasher = function_definition(key, "size_t operator()(const moe_ids_cache_key & key) const")
+    for term in ("std::hash<int>()(key.device)", "std::hash<size_t>()(key.view_offs)"):
+        if not has_tokens(hasher, term):
+            found.append(f"key hash lost: {term}")
+    entry = function_definition(source, "bool matches(const ggml_tensor * ids) const")
+    if not has_tokens(entry, "return n_elements == expected && host_ids.size() == expected;"):
+        found.append("entry no longer answers on its element count")
+    # The forward declaration ends in `;`, the definition in `{`.
+    refresh_head = re.search(r"static bool ggml_sycl_refresh_moe_ids_cache\([^;{]*\)\s*\{", source)
+    assert refresh_head, "the snapshot refresh definition is gone"
+    refresh = function_definition(source[refresh_head.start():], refresh_head.group(0))
+    hit = refresh.find("entry.matches(ids)")
+    copy = refresh.find("ggml_sycl_copy_ids_to_host(")
+    if hit < 0 or copy < 0 or hit > copy:
+        found.append("a held snapshot is not asked before the copy")
+    boundary = function_definition(source, "static void ggml_sycl_moe_ids_cache_new_graph() {")
+    wait = boundary.find("entry.wait();")
+    clear = boundary.find("g_moe_ids_d2h_cache.clear();")
+    if wait < 0 or clear < 0 or wait > clear:
+        found.append("the graph boundary does not wait for a pending copy before it drops the snapshots")
+    return found
+
+
+def test_ids_snapshot_reuse_key_and_graph_boundary() -> None:
+    source = SOURCE.read_text()
+    common = COMMON_HEADER.read_text()
+    assert not ids_snapshot_reuse_violations(source, common)
+    mutants = {
+        "key-drops-view-offset": (source, "tensor_key.view_offs  = view_offs;", ""),
+        "equality-drops-device": (common, "if (device != other.device || ", "if ("),
+        "entry-ignores-count": (source, "return n_elements == expected && host_ids.size() == expected;",
+                                "return true;"),
+        "boundary-keeps-snapshots": (source, "g_moe_ids_d2h_cache.clear();", ""),
+    }
+    for name, (text, old, new) in mutants.items():
+        assert old in text, f"mutation changed nothing: {name}"
+        mutated = text.replace(old, new, 1)
+        args = (source, mutated) if text is common else (mutated, common)
+        assert ids_snapshot_reuse_violations(*args), f"mutation survived: {name}"
 
 
 if __name__ == "__main__":

@@ -185,12 +185,14 @@ def claim_every_aliasing_model_names_its_layers(models_h: str, model_srcs: dict)
 
 
 INVENTORY_STRUCT = "struct ggml_sycl_tensor_inventory {"
-INV_TAIL = "uint32_t n_ubatch_measure; const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; }"
+INV_TAIL = ("uint32_t n_ubatch_measure; const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; "
+            "bool kv_decode_room_arch; uint8_t kv_decode_room_hints; }")
 HEADER_PINS = (
     "static_assert(sizeof(ggml_sycl_tensor_inventory) == 224,",
     "static_assert(offsetof(ggml_sycl_tensor_inventory, n_ubatch_context) == 188,",
     "static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys) == 208,",
     "static_assert(offsetof(ggml_sycl_tensor_inventory, kv_layer_phys_count) == 216,",
+    "static_assert(offsetof(ggml_sycl_tensor_inventory, kv_decode_room_arch) == 220,",
     "static_assert(offsetof(ggml_sycl_tensor_inventory, n_ubatch_measure) == 204,",
 )
 BACKEND_PINS = HEADER_PINS + (
@@ -202,8 +204,8 @@ BACKEND_PINS = HEADER_PINS + (
 
 
 def claim_map_is_appended_and_pinned(sycl_h: str, sycl: str) -> bool:
-    """The map ends the struct, after the measured micro-batch, and both sides of the dlopen boundary pin the new size and
-    every offset that existed before it, so growing the struct moved nothing."""
+    """The map follows the measured micro-batch and only the decode-room flag follows the map. Both sides of the dlopen
+    boundary pin the size and every offset that existed before, so growing the struct moved nothing."""
     h = norm(sycl_h)
     at = h.find(INVENTORY_STRUCT)
     inv = body(h[at:], "struct ggml_sycl_tensor_inventory") if at >= 0 else ""
@@ -444,8 +446,9 @@ def test_mutant_one_builder_drops_the_map_fails():
 
 def test_mutant_map_inserted_before_the_micro_batch_fails():
     """Inserted instead of appended: n_ubatch_measure would move from the offset the consumer reads."""
-    h = _once(SYCL_H, "uint32_t n_ubatch_measure; const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; }",
-              "const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; uint32_t n_ubatch_measure; }")
+    h = _once(SYCL_H, INV_TAIL,
+              "const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; uint32_t n_ubatch_measure; "
+              "bool kv_decode_room_arch; uint8_t kv_decode_room_hints; }")
     assert not claim_map_is_appended_and_pinned(h, SYCL)
 
 

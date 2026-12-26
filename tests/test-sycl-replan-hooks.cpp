@@ -12,6 +12,10 @@
 // What a recorded graph does under the clear, and which queues the wait reaches, is
 // lead-run on a card (gate 30 censuses the queue list).
 //
+// The last device arm is the decode KV room's copies (llama.cpp-ov7m): each keeps its
+// place among the commands of the graphs' queue, and after a command there fails the
+// wait and every later copy say so.
+//
 // Usage:
 //   ./build/bin/test-sycl-replan-hooks                                   # refusals only
 //   GGML_SYCL_TEST_REPLAN_DEVICE=1 ONEAPI_DEVICE_SELECTOR=level_zero:1 \
@@ -22,9 +26,11 @@
 #include "ggml-sycl.h"
 #include "test-skip.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace {
 
@@ -41,6 +47,84 @@ int g_failures = 0;
 typedef bool (*sync_fn)(ggml_backend_t);
 typedef void (*invalidate_fn)(ggml_backend_t, const char *);
 typedef ggml_backend_t (*measure_init_fn)(int);
+
+// A graph step is stood in for by a slow host task before its write, so a copy that did not keep its place among the
+// graphs' commands would run first.
+constexpr size_t ROOM_BYTES = 1 << 20;
+constexpr int    DELAY_MS   = 200;
+
+// A host failure latches the device for the rest of the process's contexts, so this arm runs last.
+void check_kv_room_copies(ggml_backend_t backend) {
+    CHECK(ggml_backend_sycl_test_kv_room_open(backend, ROOM_BYTES), "a decode KV room opens on the device");
+
+    uint32_t                   n_cells = 0;
+    ggml_backend_buffer_type_t room_buft =
+        ggml_backend_sycl_kv_room_buffer_type_from_dev(ggml_backend_get_device(backend), &n_cells);
+    CHECK(room_buft != nullptr && n_cells > 0, "the held room has a buffer type");
+    if (!room_buft) {
+        return;
+    }
+    ggml_backend_buffer_t room_buf = ggml_backend_buft_alloc_buffer(room_buft, ROOM_BYTES);
+    ggml_backend_buffer_t host_buf =
+        ggml_backend_buft_alloc_buffer(ggml_backend_sycl_host_buffer_type(), 2 * ROOM_BYTES);
+    CHECK(room_buf != nullptr && host_buf != nullptr, "a room buffer and a host buffer allocate");
+    ggml_init_params params{ 3 * ggml_tensor_overhead(), nullptr, /*no_alloc=*/true };
+    ggml_context *   ctx = ggml_init(params);
+    if (!room_buf || !host_buf || !ctx) {
+        return;
+    }
+    ggml_tensor * room     = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, ROOM_BYTES);
+    ggml_tensor * host_in  = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, ROOM_BYTES);
+    ggml_tensor * host_out = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, ROOM_BYTES);
+    char *        host     = static_cast<char *>(ggml_backend_buffer_get_base(host_buf));
+    ggml_backend_tensor_alloc(room_buf, room, ggml_backend_buffer_get_base(room_buf));
+    ggml_backend_tensor_alloc(host_buf, host_in, host);
+    ggml_backend_tensor_alloc(host_buf, host_out, host + ROOM_BYTES);
+
+    const std::vector<uint8_t> first(ROOM_BYTES, 0x11), step(ROOM_BYTES, 0x22), pushed(ROOM_BYTES, 0x33);
+    std::vector<uint8_t>       out(ROOM_BYTES);
+    const auto                 read_out = [&]() {
+        ggml_backend_tensor_get(host_out, out.data(), 0, ROOM_BYTES);
+        return out;
+    };
+
+    ggml_backend_tensor_set(host_in, first.data(), 0, ROOM_BYTES);
+    CHECK(ggml_backend_sycl_kv_room_copy(host_in, room, 0, ROOM_BYTES), "a copy into the room is queued");
+    CHECK(ggml_backend_sycl_kv_room_copy(room, host_out, 0, ROOM_BYTES), "a copy out of the room is queued");
+    CHECK(ggml_backend_sycl_kv_room_wait(room_buf), "the copies ran");
+    CHECK(read_out() == first, "the bytes went into the room and came back");
+
+    // out of the room, behind a step that writes it: the copy sees the write
+    CHECK(ggml_backend_sycl_test_kv_room_delayed_write(room, step.data(), ROOM_BYTES, DELAY_MS, /*fail=*/false),
+          "a slow step is queued");
+    CHECK(ggml_backend_sycl_kv_room_copy(room, host_out, 0, ROOM_BYTES), "a copy out is queued behind the step");
+    CHECK(ggml_backend_sycl_kv_room_wait(room_buf), "the step and the copy ran");
+    CHECK(read_out() == step, "a copy out of the room sees the step queued before it");
+
+    // into the room, behind a step that writes it: the copy wins
+    ggml_backend_tensor_set(host_in, pushed.data(), 0, ROOM_BYTES);
+    CHECK(ggml_backend_sycl_test_kv_room_delayed_write(room, step.data(), ROOM_BYTES, DELAY_MS, /*fail=*/false),
+          "a slow step is queued");
+    CHECK(ggml_backend_sycl_kv_room_copy(host_in, room, 0, ROOM_BYTES), "a copy in is queued behind the step");
+    CHECK(ggml_backend_sycl_kv_room_copy(room, host_out, 0, ROOM_BYTES), "a copy out is queued behind the copy in");
+    CHECK(ggml_backend_sycl_kv_room_wait(room_buf), "the step and the copies ran");
+    CHECK(read_out() == pushed, "a copy into the room is not overwritten by the step queued before it");
+
+    // a command that fails: the wait says so, and no copy is queued after it
+    CHECK(ggml_backend_sycl_test_kv_room_delayed_write(room, step.data(), ROOM_BYTES, DELAY_MS, /*fail=*/true),
+          "a failing step is queued");
+    (void) ggml_backend_sycl_kv_room_copy(room, host_out, 0, ROOM_BYTES);
+    CHECK(!ggml_backend_sycl_kv_room_wait(room_buf), "the wait reports the failed command");
+    CHECK(!ggml_backend_sycl_kv_room_copy(room, host_out, 0, ROOM_BYTES),
+          "a copy out is refused after a failed command");
+    CHECK(!ggml_backend_sycl_kv_room_copy(host_in, room, 0, ROOM_BYTES), "a copy in is refused after a failed command");
+    CHECK(!ggml_backend_sycl_kv_room_wait(room_buf), "the room's wait keeps reporting it");
+
+    ggml_free(ctx);
+    ggml_backend_buffer_free(room_buf);
+    ggml_backend_buffer_free(host_buf);
+    ggml_backend_sycl_test_kv_room_close(backend);
+}
 
 }  // namespace
 
@@ -148,6 +232,7 @@ int main() {
     backend = ggml_backend_sycl_init(0);
     CHECK(backend != nullptr, "a SYCL backend still initialises after a measure backend was freed");
     if (backend) {
+        check_kv_room_copies(backend);
         ggml_backend_free(backend);
     }
 

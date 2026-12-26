@@ -28,20 +28,22 @@ inline void ggml_sycl_op_fill(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
     switch (dst->type) {
         case GGML_TYPE_F32:
-            stream->parallel_for(
-                sycl::nd_range<1>(num_blocks * SYCL_FILL_BLOCK_SIZE, SYCL_FILL_BLOCK_SIZE),
-                [=](sycl::nd_item<1> item) {
-                    fill_kernel(static_cast<float *>(dst_d), k, value, item);
-                });
+            ggml_sycl_profile_op(*stream, "sycl.fill", [&] {
+                return stream->parallel_for(
+                    sycl::nd_range<1>(num_blocks * SYCL_FILL_BLOCK_SIZE, SYCL_FILL_BLOCK_SIZE),
+                    [=](sycl::nd_item<1> item) { fill_kernel(static_cast<float *>(dst_d), k, value, item); });
+            });
             break;
         case GGML_TYPE_F16:
             {
                 sycl::half h_value = sycl::half(value);
-                stream->parallel_for(
-                    sycl::nd_range<1>(num_blocks * SYCL_FILL_BLOCK_SIZE, SYCL_FILL_BLOCK_SIZE),
-                    [=](sycl::nd_item<1> item) {
-                        fill_kernel(static_cast<sycl::half *>(dst_d), k, h_value, item);
-                    });
+                ggml_sycl_profile_op(*stream, "sycl.fill", [&] {
+                    return stream->parallel_for(
+                        sycl::nd_range<1>(num_blocks * SYCL_FILL_BLOCK_SIZE, SYCL_FILL_BLOCK_SIZE),
+                        [=](sycl::nd_item<1> item) {
+                            fill_kernel(static_cast<sycl::half *>(dst_d), k, h_value, item);
+                        });
+                });
             }
             break;
         default:

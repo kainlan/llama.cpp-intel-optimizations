@@ -379,9 +379,82 @@ bool within(const std::vector<float> & got, const std::vector<float> & ref, doub
     return ok;
 }
 
+// Separate --dot4 arm: a weight buffer is required to admit DOT4, unlike the KQ arms.
+// A pre-query and four tile executions consult the seam. A first-tile decline must fall
+// through to the per-channel loop. Once a tile has written, only graph failure is safe.
+bool check_dot4(ggml_backend_t backend) {
+    constexpr int64_t channels = 8192;
+    constexpr int64_t tokens   = 129;  // first tiled width
+    const char *      site     = "dnnl_gemm";
+    ggml_context *    weights  = ggml_init({ ggml_tensor_overhead() * 2, nullptr, true });
+    ggml_context *    ctx =
+        ggml_init({ ggml_tensor_overhead() * 8 + ggml_graph_overhead_custom(8, false), nullptr, true });
+    GGML_ASSERT(weights && ctx);
+    auto * w = ggml_new_tensor_4d(weights, GGML_TYPE_F16, 4, 1, channels, 1);
+    auto * x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, tokens, channels, 1);
+    auto * y = ggml_mul_mat(ctx, w, x);
+    ggml_set_name(w, "blk.1.probe.weight");
+    ggml_set_input(x);
+    ggml_set_output(y);
+    auto * graph = ggml_new_graph_custom(ctx, 8, false);
+    ggml_build_forward_expand(graph, y);
+    auto * buft = ggml_backend_sycl_buffer_type(0);
+    auto * wb   = ggml_backend_alloc_ctx_tensors_from_buft(weights, buft);
+    auto * buf  = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    GGML_ASSERT(wb && buf);
+    ggml_backend_buffer_set_usage(wb, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    std::vector<ggml_fp16_t> a(ggml_nelements(w), ggml_fp32_to_fp16(1.f));
+    std::vector<float>       b(ggml_nelements(x));
+    std::vector<float>       result(ggml_nelements(y));
+    ggml_backend_tensor_set(w, a.data(), 0, ggml_nbytes(w));
+    bool ok   = true;
+    // Vary exactly representable inputs on each run so stale output cannot pass. End with a
+    // successful graph on the same backend, including after the last tile's forced refusal.
+    int  pass = 0;
+    for (int inject : { 0, 2, 3, 4, 5, 0 }) {
+        ++pass;
+        for (size_t i = 0; i < b.size(); ++i) {
+            b[i] = float(pass + (i / 4) % 127);
+        }
+        ggml_backend_tensor_set(x, b.data(), 0, ggml_nbytes(x));
+        ggml_sycl_test_scratchpad_sites_reset();
+        GGML_ASSERT(ggml_sycl_test_inject_scratchpad_decline(site, inject));
+        const ggml_status status = ggml_backend_graph_compute(backend, graph);
+        ggml_backend_synchronize(backend);
+        uint64_t calls, declined, engaged;
+        GGML_ASSERT(ggml_sycl_test_scratchpad_site_counts(site, &calls, &declined, &engaged));
+        const bool     partial  = inject > 2;
+        const uint64_t expected = partial ? inject - 2 : (inject == 2 ? channels : 4);
+        ok = status == (partial ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS) && declined == (inject ? 1u : 0u) &&
+             engaged == expected && calls == 1 + declined + engaged && !ggml_sycl::test_backend_has_exec_graph(backend);
+        if (ok && !partial) {
+            ggml_backend_tensor_get(y, result.data(), 0, ggml_nbytes(y));
+            for (size_t i = 0; i < result.size(); ++i) {
+                if (result[i] != 4.f * b[4 * i]) {
+                    fprintf(stderr, "DOT4 mismatch at %zu: got %g expected %g\n", i, result[i], 4.f * b[4 * i]);
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        printf("DOT4 inject=%d status=%d calls=%llu declined=%llu engaged=%llu ok=%d\n", inject, (int) status,
+               (unsigned long long) calls, (unsigned long long) declined, (unsigned long long) engaged, ok);
+        if (!ok) {
+            break;
+        }
+    }
+    ggml_sycl_test_scratchpad_sites_reset();
+    ggml_backend_buffer_free(buf);
+    ggml_backend_buffer_free(wb);
+    ggml_free(ctx);
+    ggml_free(weights);
+    return ok;
+}
+
 }  // namespace
 
-int main(int, char ** argv) {
+int main(int argc, char ** argv) {
     // See tests/sycl-selector-fallback.hpp: a plain setenv() in main() is too late for libccl's static initializer.
     sycl_test_selector_fallback(argv, "level_zero:1");
 
@@ -391,6 +464,11 @@ int main(int, char ** argv) {
                 "SKIP: no SYCL GPU device available -- NO DEVICE WORK WAS PERFORMED.\n"
                 "      source /opt/intel/oneapi/setvars.sh --force and re-run.\n");
         return LLAMA_TEST_EXIT_SKIP;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--dot4") == 0) {
+        const bool passed = check_dot4(backend);
+        ggml_backend_free(backend);
+        return passed ? 0 : 1;
     }
     bool ok = true;
     // A negative after_n is not "never" and not "the first call": the seam refuses it, and an unknown site too.

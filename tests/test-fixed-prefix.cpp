@@ -4,12 +4,17 @@
 #include "fixed-prefix-routes.hpp"
 #include "ggml-backend.h"
 #include "llama.h"
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+#    include "q4r-capture.hpp"
+#endif
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -30,8 +35,11 @@ static void require(bool ok, const char * message) {
 static int metadata_count(const llama_model * model, const char * key) {
     char      value[32];
     const int n = llama_model_meta_val_str(model, key, value, sizeof(value));
-    require(n > 0 && size_t(n) < sizeof(value), "missing qwen4exp expert metadata");
-    return std::stoi(value);
+    require(n > 0 && size_t(n) < sizeof(value), "missing qwen4exp metadata");
+    int        count;
+    const auto result = std::from_chars(value, value + n, count);
+    require(result.ec == std::errc{} && result.ptr == value + n, "invalid qwen4exp metadata");
+    return count;
 }
 
 // A callback splits and synchronizes the graph. Keep this off the ordinary logits path.
@@ -40,25 +48,35 @@ struct layer_trace {
     struct layer {
         std::vector<float>   residual;
         std::vector<int32_t> ids;
+        int64_t              pending_rows = 0;
     };
 
     std::vector<layer>           layers;
     std::optional<prompt_routes> routes;
+    decode_routes                step{ 0 };
     std::vector<int32_t>         staging;
     std::ofstream                prefill_file;
     std::vector<float>           prefill_buffer;
     size_t                       prefill_rows = 0;
     size_t                       next_layer   = 0;
-    int                          width   = 0;
-    int                          experts = 0;
-    int                          used    = 0;
-    bool                         invalid = false;
+    int                          n_embd       = 0;
+    int                          channels     = 0;
+    int                          width        = 0;
+    int                          experts      = 0;
+    int                          used         = 0;
+    bool                         invalid      = false;
 
     void init(const llama_model * model) {
-        width   = llama_model_n_embd_out(model);
+        // Qwen4Exp names l_last before the final mixer, with all hyper-connection channels.
+        n_embd   = llama_model_n_embd(model);
+        channels = metadata_count(model, "qwen4exp.hyper_connection.count");
+        width    = llama_model_n_embd_nextn(model);
+        require(n_embd > 0 && channels > 1 && int64_t(n_embd) * channels == width &&
+                    size_t(width) <= SIZE_MAX / sizeof(float),
+                "invalid qwen4exp residual width");
         experts = metadata_count(model, "qwen4exp.expert_count");
         used    = metadata_count(model, "qwen4exp.expert_used_count");
-        require(width > 0 && used > 0 && used <= experts, "invalid trace shape");
+        require(used > 0 && used <= experts, "invalid trace shape");
         layers.resize(llama_model_n_layer(model));
         require(!layers.empty(), "missing model layers");
         for (auto & l : layers) {
@@ -70,25 +88,29 @@ struct layer_trace {
     static bool observe(ggml_tensor * t, bool ask, void * user) {
         auto & trace = *static_cast<layer_trace *>(user);
         // PP micro-batches with no requested output have empty last-layer tensors.
-        if (trace.layers.empty() || ggml_is_empty(t)) {
+        if (trace.layers.empty() || (trace.routes && ggml_is_empty(t))) {
             return false;
         }
-        int        index = -1;
-        char       extra;
-        const bool route = std::sscanf(t->name, "ffn_moe_topk-%d%c", &index, &extra) == 1;
-        if (!route && std::sscanf(t->name, "l_last-%d%c", &index, &extra) != 1) {
+        const int  topk  = trace_layer_index(t->name, "ffn_moe_topk-");
+        const bool route = topk >= 0;
+        const int  index = route ? topk : trace_layer_index(t->name, "l_last-");
+        if (index < 0) {
             return false;
         }
         if (ask) {
             return true;
         }
-        if (index < 0 || size_t(index) >= trace.layers.size() || !ggml_backend_tensor_has_storage(t)) {
+        if (size_t(index) >= trace.layers.size() || !ggml_backend_tensor_has_storage(t)) {
             trace.invalid = true;
             return true;
         }
-        if (route && index == 0) {
+        if (trace.routes && route && index == 0) {
             // Never fill a missing callback from an earlier prompt micro-batch.
             for (auto & l : trace.layers) {
+                if (l.pending_rows) {
+                    trace.invalid = true;
+                    return true;
+                }
                 l.residual.clear();
                 l.ids.clear();
             }
@@ -97,7 +119,11 @@ struct layer_trace {
         if (route) {
             // Top-k is a strided view of the full argsort. Only the IDs within a row are packed.
             if (t->type != GGML_TYPE_I32 || t->ne[0] != trace.used || t->ne[1] < 1 || t->ne[2] != 1 || t->ne[3] != 1 ||
-                t->nb[0] != sizeof(int32_t)) {
+                t->nb[0] != sizeof(int32_t) || dst.pending_rows) {
+                trace.invalid = true;
+                return true;
+            }
+            if (!trace.routes && !trace.step.add(index, t->ne[1], dst.ids)) {
                 trace.invalid = true;
                 return true;
             }
@@ -118,21 +144,26 @@ struct layer_trace {
                 }
                 std::copy_n(trace.staging.data() + last, trace.used, dst.ids.data());
             } else {
-                ggml_backend_tensor_get(t, dst.ids.data(), (t->ne[1] - 1) * t->nb[1], trace.used * sizeof(int32_t));
+                ggml_backend_tensor_get(t, dst.ids.data(), 0, trace.used * sizeof(int32_t));
             }
+            // The final PP layer may be cropped. Match its own top-k, not the first layer's batch.
+            dst.pending_rows = t->ne[1];
         } else {
             const size_t bytes = trace.width * sizeof(float);
-            if (t->type != GGML_TYPE_F32 || t->ne[0] * t->ne[1] != trace.width || t->ne[2] < 1 || t->ne[3] != 1 ||
-                !ggml_is_contiguous(t)) {
+            // ggml_is_contiguous ignores singleton strides, including the token stride at decode.
+            if (t->type != GGML_TYPE_F32 || t->ne[0] != trace.n_embd || t->ne[1] != trace.channels || t->ne[2] < 1 ||
+                t->ne[2] != dst.pending_rows || t->ne[3] != 1 || size_t(t->ne[2]) > SIZE_MAX / bytes ||
+                !ggml_is_contiguous(t) || t->nb[0] != sizeof(float) || t->nb[2] != bytes ||
+                t->nb[3] != bytes * t->ne[2] || ggml_nbytes(t) != t->nb[3]) {
                 trace.invalid = true;
                 return true;
             }
+            dst.pending_rows = 0;
             dst.residual.resize(trace.width);
             if (trace.prefill_rows && trace.next_layer < trace.layers.size() - 1) {
                 auto &       buffer = trace.prefill_buffer;
                 const size_t size   = buffer.size() * sizeof(float);
-                if (size_t(index) != trace.next_layer || size_t(t->ne[2]) != trace.prefill_rows ||
-                    ggml_nbytes(t) != size) {
+                if (size_t(index) != trace.next_layer || size_t(t->ne[2]) != trace.prefill_rows || t->nb[3] != size) {
                     trace.invalid = true;
                     return true;
                 }
@@ -143,7 +174,7 @@ struct layer_trace {
                 std::copy_n(buffer.end() - trace.width, trace.width, dst.residual.data());
                 ++trace.next_layer;
             } else {
-                ggml_backend_tensor_get(t, dst.residual.data(), ggml_nbytes(t) - bytes, bytes);
+                ggml_backend_tensor_get(t, dst.residual.data(), t->nb[3] - bytes, bytes);
             }
         }
         return true;
@@ -152,7 +183,7 @@ struct layer_trace {
     void write(std::ostream & rows) {
         require(!invalid, "unexpected layer tensor");
         for (auto & l : layers) {
-            require(!l.residual.empty() && !l.ids.empty(), "missing layer or route callback");
+            require(!l.pending_rows && !l.residual.empty() && !l.ids.empty(), "missing layer or route callback");
             require(std::all_of(l.residual.begin(), l.residual.end(), [](float x) { return std::isfinite(x); }),
                     "nonfinite layer output");
             for (auto it = l.ids.begin(); it != l.ids.end(); ++it) {
@@ -258,6 +289,20 @@ static void capture(common_params & params, const fs::path & out, const json & r
     };
     std::vector<int64_t> elapsed_us;
     elapsed_us.reserve(steps);
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+    q4r::bind_model(*model, settings);
+    // Armed after the warmup: from here each split gets the arithmetic the plain run gave it (q4r-split-policy.hpp).
+    require(q4r::splits.arm(q4r::plain_split_profile()), "Q4R: split policy already armed");
+    require(steps == 128 && q4r::capture.begin(0, int(prompt.size())) && q4r::splits.begin_step(0, int(prompt.size())),
+            "Q4R: invalid prefill phase");
+    // Report before the logit oracle, so a policy failure is not read as drift.
+    const auto end_split_step = [](size_t i) {
+        if (!q4r::splits.end_step(int(i))) {
+            throw std::runtime_error("Q4R: split policy: " + q4r::splits.reason());
+        }
+        std::fprintf(stderr, "%s\n", q4r::splits.step_line(int(i)).c_str());
+    };
+#endif
     const auto prefill = clock::now();
     for (size_t pos = 0; pos < prompt.size(); pos += batch_size) {
         const size_t count = std::min<size_t>(batch_size, prompt.size() - pos);
@@ -272,7 +317,16 @@ static void capture(common_params & params, const fs::path & out, const json & r
     }
     for (size_t i = 0; i < steps; ++i) {
         if (i > 0) {
+            if (trace_layers) {
+                trace.step = decode_routes(trace.layers.size());
+            }
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+            require(q4r::capture.begin(int(i), 1) && q4r::splits.begin_step(int(i), 1), "Q4R: invalid decode phase");
+#endif
             decode(&targets[i - 1], 1);  // never feed the candidate's prediction
+            if (trace_layers) {
+                require(!trace.invalid && trace.step.complete(), "invalid or incomplete decode routes");
+            }
         }
         const float * logits = llama_get_logits_ith(ctx, -1);
         elapsed_us.push_back(std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - prefill).count());
@@ -289,6 +343,11 @@ static void capture(common_params & params, const fs::path & out, const json & r
         require(logits && std::all_of(logits, logits + n_vocab, [](float x) { return std::isfinite(x); }),
                 "missing or nonfinite logits");
         greedy.push_back(std::max_element(logits, logits + n_vocab) - logits);
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+        require(q4r::capture.end(), "Q4R: incomplete PLE execution or uncovered drain");
+        end_split_step(i);
+        q4r::oracle->verify(i, greedy.back(), logits, n_vocab);
+#endif
         rows.write(reinterpret_cast<const char *>(logits), n_vocab * sizeof(float));
         trace.write(rows);
         if (!replay) {
@@ -299,6 +358,9 @@ static void capture(common_params & params, const fs::path & out, const json & r
         }
     }
     rows.close();
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+    require(q4r::splits.complete(), "Q4R: split policy incomplete");
+#endif
     const json manifest = {
         { "version", 1 },
         { "startup_us", std::chrono::duration_cast<std::chrono::microseconds>(prefill - start).count() },
@@ -318,9 +380,26 @@ static void capture(common_params & params, const fs::path & out, const json & r
     file << manifest << '\n';
     file.close();
     std::fprintf(stderr, "fixed-prefix: %zu input tokens, %zu predictions\n", prompt.size(), targets.size());
+#if !defined(GGML_SYCL_Q4R_PRIVATE)
+    // Teardown check: everything is recorded, so submit one more step and free the context without reading its logits.
+    const char * queued = std::getenv("LLAMA_FIXED_PREFIX_QUEUED_STEP");
+    if (queued && std::string(queued) == "1") {
+        require(prompt.size() + targets.size() <= llama_n_ctx_seq(ctx), "no cell left for the queued step");
+        decode(&targets.back(), 1);
+        std::fprintf(stderr, "fixed-prefix: one queued step left at teardown\n");
+    }
+#endif
 }
 
 int main(int argc, char ** argv) {
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+    const std::string mode = "layers";
+    if (argc != 7) {
+        std::fprintf(stderr, "usage: %s OUT REF_OR_- serial-reference|tiled-replay RA16_JSON WALLREF_BIN PROMPT\n",
+                     argv[0]);
+        return 2;
+    }
+#else
     const std::string mode = argc >= 4 ? argv[3] : "";
     if (argc < 5 || (mode != "plain" && mode != "layers" && mode != "prefill")) {
         std::fprintf(stderr,
@@ -328,23 +407,31 @@ int main(int argc, char ** argv) {
                      argv[0]);
         return 2;
     }
+#endif
     int  status      = 1;
     bool initialized = false;
     try {
         const int one = 1;
         require(sizeof(float) == 4 && *reinterpret_cast<const unsigned char *>(&one) == 1,
                 "requires little-endian FP32");
-        const fs::path out    = argv[1];
-        const fs::path input  = argv[2];
+        const fs::path out   = argv[1];
+        const fs::path input = argv[2];
         json           ref;
         if (input != "-") {
             ref = json::parse(std::ifstream(input / "manifest.json"));
             require(ref.is_object(), "invalid reference");
         }
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+        q4r::configure(argv, ref);
+#endif
         common_init();
         common_params params;
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+        q4r::parse(params, argv);
+#else
         argv[3] = argv[0];
         require(common_params_parse(argc - 3, argv + 3, params, LLAMA_EXAMPLE_COMPLETION), "invalid parameters");
+#endif
         require(params.n_predict > 0 && !params.prompt.empty() && params.sampling.temp == 0 &&
                     params.conversation_mode == COMMON_CONVERSATION_MODE_DISABLED,
                 "specify a prompt, positive cap, --temp 0 and -no-cnv");
@@ -353,6 +440,11 @@ int main(int argc, char ** argv) {
         initialized = true;
         llama_numa_init(params.numa);
         capture(params, out, ref, mode);
+#if defined(GGML_SYCL_Q4R_PRIVATE)
+        llama_backend_free();
+        initialized = false;
+        q4r::publish(out, argv[3]);
+#endif
         status = 0;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "fixed-prefix: %s\n", e.what());

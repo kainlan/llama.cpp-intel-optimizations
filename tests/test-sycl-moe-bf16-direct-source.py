@@ -155,7 +155,9 @@ ARM_FN = "ggml_sycl_mul_mat_id_bf16_grouped"
 ARM_FN_HEAD = f"static bool {ARM_FN}(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {{"
 ARM_DECLINES_PREDICATE = "returndecline(moe_bf16_grouped_decline::PREDICATE);"
 ARM_TRY = f"if ({ARM_FN}(ctx, dst)) {{ ready_guard.published = true; return; }}"
-ROUTE_BODY = re.sub(r"\s+", "", ARM_TRY) + f"{ROUTE_FN}(ctx,dst);return;"
+# The decode census (llama.cpp-idae) names the block's route: no BF16 node leaves this block for another one.
+CENSUS_MARK = "moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_BF16);"
+ROUTE_BODY = CENSUS_MARK + re.sub(r"\s+", "", ARM_TRY) + f"{ROUTE_FN}(ctx,dst);return;"
 ARM_ENABLED = "ggml_sycl_moe_bf16_grouped_enabled()"
 ARM_ENABLED_HEAD = f"static bool {ARM_ENABLED} {{"
 ARM_ENABLED_PARTS = ("static const bool enabled = [", 'std::getenv("GGML_SYCL_MOE_BF16_GROUPED")', "return enabled;")
@@ -480,7 +482,7 @@ def claim_c_route_position(s):
         fails.append("the route is not after the extra ensure block and ahead of MMID_SCHED, yx28 and the weight ensure")
     body = braced_body(sycl, ROUTE_IF, head)
     if body is None or tight(body) != ROUTE_BODY:
-        fails.append(f"the route block is not exactly `if ({ARM_FN}(ctx, dst)) {{ ready_guard.published = true; "
+        fails.append(f"the route block is not exactly `{CENSUS_MARK} if ({ARM_FN}(ctx, dst)) {{ ready_guard.published = true; "
                      f"return; }} {ROUTE_FN}(ctx, dst); return;`")
     return fails
 
@@ -942,7 +944,7 @@ MUTANTS = [
      "if (src0->buffer == nullptr) { return false; }"),
     ("b", "sycl", None, f" && !{PREDICATE}(op, device)) {{", ") {"),
     ("c", "sycl", None, ROUTE_IF, "if (true) {"),
-    ("c", "sycl", None, f"{ROUTE_IF} {ARM_TRY} {ROUTE_FN}(ctx, dst); return; }}", ""),
+    ("c", "sycl", None, f"{ROUTE_IF} {CENSUS_MARK} {ARM_TRY} {ROUTE_FN}(ctx, dst); return; }}", ""),
     ("c", "sycl", ROUTE_IF, ROUTE_FN + "(ctx, dst); return; }", ROUTE_FN + "(ctx, dst); }"),
     # The arm never asked; the arm's node left without dst's ready event; the route run again after the arm ran.
     ("c", "sycl", ROUTE_IF, ARM_TRY + " ", ""),

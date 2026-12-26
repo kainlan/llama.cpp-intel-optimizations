@@ -9,6 +9,7 @@
 #include "gguf.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "test-skip.h"
 
 #include <algorithm>
 #include <array>
@@ -1186,5 +1187,12 @@ int main(void) {
     llama_backend_free();
     printf("%d passed, %d failed\n", n_ok, n_fail);
 
-    return n_fail == 0 ? 0 : 1;
+    if (n_fail > 0) {
+        return 1;
+    }
+    if (n_ok == 0) {
+        printf("SKIP: no device ran a test\n");
+        return LLAMA_TEST_EXIT_SKIP;
+    }
+    return 0;
 }

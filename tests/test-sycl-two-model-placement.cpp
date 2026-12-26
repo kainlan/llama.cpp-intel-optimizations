@@ -1560,7 +1560,7 @@ void test_zones_of_the_q4_pair(sycl::queue & q) {
                                            2 * unified_cache_get_planned_dequant_f16_scratch_bytes(DEVICE) >
                                        after.runtime,
           "the two own sets fit the kept zone, two of the device's largest do not");
-    CHECK(unified_cache_get_planned_dense_scratch_models_bytes(DEVICE) == both, "the models' sets, summed");
+    CHECK(unified_cache_get_planned_scratch_totals(DEVICE).dense_models == both, "the models' sets, summed");
 
     size_t   asked = 0, capacity = 0;
     uint32_t largest = 0;
@@ -1617,7 +1617,7 @@ void test_zones_hold_the_drafts_wider_row(sycl::queue & q) {
                            unified_cache_get_planned_dequant_f16_scratch_bytes(DEVICE);
     CHECK(unified_cache_get_planned_runtime_zone_requirement(DEVICE, &need) &&
               zone_runtime_unspillable_bytes(
-                  need, 0, one_set, unified_cache_get_planned_dense_scratch_models_bytes(DEVICE), &unspillable) &&
+                  need, 0, one_set, unified_cache_get_planned_scratch_totals(DEVICE).dense_models, &unspillable) &&
               unspillable > need && unspillable <= built.runtime && unspillable > built.runtime - 256,
           "and it needs all of that zone");
     unified_cache_drop_planned_load_terms(DRAFT_OWNER);

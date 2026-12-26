@@ -436,11 +436,14 @@ static void check_shapes(const char * arch_name, const config & cfg, llama_conte
                   "%s/%s: layer %d indexer K bytes", arch_name, cfg.name, il);
             CHECK(v == nullptr && sh.n_embd_v_gqa == 0, "%s/%s: layer %d: the indexer holds a V (n_embd_v_gqa=%u)",
                   arch_name, cfg.name, il, sh.n_embd_v_gqa);
-            // from the model, not from the indexer hparams the shapes are derived with
-            CHECK(sh.n_head_kv == 1 && sh.n_embd_head_k == model.hparams.indexer_head_size &&
-                      sh.n_embd_k_gqa == model.hparams.indexer_head_size,
+            // from the model, not from the indexer hparams the shapes are derived with. A k-pool indexer caches its
+            // raw key and the pooled key side by side: qwen4exp's definition (models/qwen4exp.cpp) is "raw key |
+            // pooled key", two indexer_head_size-wide halves; every other indexer here caches one key.
+            const uint32_t idx_halves = model.arch == LLM_ARCH_QWEN4EXP ? 2 : 1;
+            const uint32_t idx_width  = model.hparams.indexer_head_size * idx_halves;
+            CHECK(sh.n_head_kv == 1 && sh.n_embd_head_k == idx_width && sh.n_embd_k_gqa == idx_width,
                   "%s/%s: layer %d indexer head geometry %u x %u, want 1 x %u", arch_name, cfg.name, il, sh.n_head_kv,
-                  sh.n_embd_head_k, model.hparams.indexer_head_size);
+                  sh.n_embd_head_k, idx_width);
             n_idx_layers_equal++;
         }
         fprintf(stderr, "  %s/%s kind=%s: %d of %d layers hold an indexer K\n", arch_name, cfg.name, mv.kind.c_str(),

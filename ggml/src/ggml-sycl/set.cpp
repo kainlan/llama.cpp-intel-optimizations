@@ -65,11 +65,10 @@ void ggml_sycl_op_set(ggml_backend_sycl_context& ctx, ggml_sycl::sycl_tensor dst
     const size_t grid_size = ((total_threads + SYCL_SET_BLOCK_SIZE - 1) / SYCL_SET_BLOCK_SIZE) * SYCL_SET_BLOCK_SIZE;
 
     // Copy src0 to dst if not inplace
-    stream->parallel_for(
-        nd_range<1>(range<1>(grid_size), range<1>(SYCL_SET_BLOCK_SIZE)),
-        [=](nd_item<1> item) {
-            set_f32(src1_ptr, dst_ptr,
-                ne[0], ne[1], ne[2], ne[3],
-                nb, src_nb, offset_elem, item); }
-    );
+    ggml_sycl_profile_op(*stream, "sycl.set", [&] {
+        return stream->parallel_for(
+            nd_range<1>(range<1>(grid_size), range<1>(SYCL_SET_BLOCK_SIZE)), [=](nd_item<1> item) {
+                set_f32(src1_ptr, dst_ptr, ne[0], ne[1], ne[2], ne[3], nb, src_nb, offset_elem, item);
+            });
+    });
 }

@@ -13,7 +13,8 @@
 //       scope, and a report that throws is handed to the lost callback without a terminate;
 //   (8) llama.cpp-gvfm: the K/V rows entry from its two probed shapes (on only if the device takes
 //       both, both facts kept), the lines of a switch-off for a capability gap, and the refused entry
-//       against the plain form's probes (off only if that leaves fewer layers on the CPU).
+//       against the plain form's probes (off only if that leaves fewer layers on the CPU);
+//   (9) llama.cpp-u1qn: LLAMA_QWEN4_PLE_OVERLAP is on unless it is "0".
 
 #include "../src/llama-fused-resolution.h"
 
@@ -423,6 +424,12 @@ static void case_8_kv_rows_shapes() {
                   enabled_line });
 }
 
+// (9) LLAMA_QWEN4_PLE_OVERLAP is off only for "0"
+static void case_9_ple_overlap() {
+    CHECK(ple_overlap_enabled(nullptr) && ple_overlap_enabled("") && ple_overlap_enabled("1"), "overlap on");
+    CHECK(!ple_overlap_enabled("0"), "overlap off");
+}
+
 int main() {
     case_1_empty();
     case_2_partial();
@@ -432,6 +439,7 @@ int main() {
     case_6_text();
     case_7_guard();
     case_8_kv_rows_shapes();
+    case_9_ple_overlap();
 
     if (n_failed != 0) {
         fprintf(stderr, "%d check(s) failed\n", n_failed);

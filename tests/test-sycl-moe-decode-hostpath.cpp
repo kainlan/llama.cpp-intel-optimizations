@@ -77,12 +77,86 @@ static int test_direct_stamp() {
     return 0;
 }
 
+// A marked check batch of 2 to 4 rows takes the decode routes; no other multi-row op does.
+static int test_direct_request_check_batch() {
+    using ggml_sycl::moe_decode_direct_request_admissible;
+    for (int64_t rows = 0; rows <= 5; ++rows) {
+        for (int marked = 0; marked <= 1; ++marked) {
+            ggml_sycl::moe_decode_direct_request r = decode_request();
+            r.src1_tokens                          = rows;
+            r.ids_tokens                           = rows;
+            r.check_batch                          = marked != 0;
+            const bool want                        = rows == 1 || (marked != 0 && rows >= 2 && rows <= 4);
+            if (moe_decode_direct_request_admissible(r) != want) {
+                std::printf("FAILED: %d rows, %s: want %s\n", static_cast<int>(rows),
+                            marked ? "marked a check batch" : "not marked", want ? "admitted" : "refused");
+                return 1;
+            }
+        }
+    }
+
+    ggml_sycl::moe_decode_direct_request r = decode_request();
+    r.check_batch                          = true;
+    r.src1_tokens                          = 3;
+    r.ids_tokens                           = 2;
+    CHECK(!moe_decode_direct_request_admissible(r), "activation rows and routed rows must agree");
+
+    r              = decode_request();
+    r.check_batch  = true;
+    r.src1_tokens  = 3;
+    r.ids_tokens   = 3;
+    r.ids_selected = 0;
+    CHECK(!moe_decode_direct_request_admissible(r), "no selected experts means nothing to dispatch");
+    r.ids_selected    = 10;
+    r.graph_recording = true;
+    CHECK(!moe_decode_direct_request_admissible(r), "graph recording keeps its own MoE handling for a check batch");
+    r.graph_recording = false;
+    r.layout_override = true;
+    CHECK(!moe_decode_direct_request_admissible(r), "a layout override keeps the retained route for a check batch");
+    r.layout_override        = false;
+    r.dedicated_decode_route = true;
+    CHECK(!moe_decode_direct_request_admissible(r), "types with their own decode executor keep it for a check batch");
+    return 0;
+}
+
+// The rows of a check batch that routed to one host expert are one CPU job's work: the grouped list keeps them
+// together, in row order.
+static int test_host_slots_group_by_expert() {
+    using ggml_sycl::moe_host_slot;
+    int                        w[2]      = {};
+    const void * const         host_w[4] = { &w[0], nullptr, &w[1], nullptr };
+    const int32_t              ids[8]    = { 2, 0, 1, 2, 0, 3, 2, 0 };  // 4 rows of 2
+    int32_t                    flags[8]  = {};
+    std::vector<moe_host_slot> slots;
+    CHECK(ggml_sycl::moe_host_slots_from_ids(ids, 8, host_w, 4, flags, slots), "in-range ids are accepted");
+    ggml_sycl::moe_host_slots_group_by_expert(slots);
+
+    CHECK(slots.size() == 6, "grouping neither drops nor adds a host slot");
+    for (size_t i = 0; i < slots.size(); ++i) {
+        CHECK(slots[i].slot >= 0 && slots[i].slot < 8 && slots[i].expert == ids[slots[i].slot] &&
+                  flags[slots[i].slot] == 1,
+              "each entry still names a flagged slot and the expert that slot routed to");
+    }
+    int runs = 1;
+    for (size_t i = 1; i < slots.size(); ++i) {
+        if (slots[i].expert != slots[i - 1].expert) {
+            ++runs;
+        } else {
+            CHECK(slots[i].slot > slots[i - 1].slot, "one expert's rows stay in row order");
+        }
+    }
+    CHECK(runs == 2, "each host expert's slots are adjacent");
+    return 0;
+}
+
 // Stand-ins for graph nodes: only their identity matters.
 static const int k_gate_dst  = 0;
 static const int k_up_dst    = 0;
 static const int k_src1      = 0;
 static const int k_next_src1 = 0;
 static const int k_down_dst  = 0;
+static const int k_ids       = 0;
+static const int k_next_ids  = 0;
 
 static int test_direct_retry_cap() {
     using ggml_sycl::moe_decode_direct_stamp_current;
@@ -285,6 +359,89 @@ static int test_shared_activation() {
     ggml_sycl::moe_shared_act_record cleared = r;
     cleared.valid                            = false;
     CHECK(!moe_shared_act_reusable(cleared, up_query()), "a cleared record is never reused");
+    return 0;
+}
+
+// Gate copied the layer's routed ids once; up and down may share that copy.
+static ggml_sycl::moe_shared_ids_record ids_record() {
+    ggml_sycl::moe_shared_ids_record r;
+    r.ids_tensor     = &k_ids;
+    r.graph_epoch    = 2;
+    r.serial         = 7;
+    r.scatter_serial = 9;
+    r.view_offset    = 64;
+    r.bytes          = 32;
+    r.count          = 8;
+    r.device         = 0;
+    r.valid          = true;
+    return r;
+}
+
+static ggml_sycl::moe_shared_ids_query ids_query() {
+    ggml_sycl::moe_shared_ids_query q;
+    q.ids_tensor     = &k_ids;
+    q.same_source    = true;
+    q.graph_epoch    = 2;
+    q.staging_serial = 7;
+    q.scatter_serial = 9;
+    q.view_offset    = 64;
+    q.bytes          = 32;
+    q.count          = 8;
+    q.device         = 0;
+    return q;
+}
+
+static int test_shared_ids() {
+    using ggml_sycl::moe_shared_ids_reusable;
+    const ggml_sycl::moe_shared_ids_record r = ids_record();
+    ggml_sycl::moe_shared_ids_query        q = ids_query();
+    CHECK(moe_shared_ids_reusable(r, q), "up reuses the ids gate copied when no scatter came between");
+
+    q                          = ids_query();
+    q.scatter_serial           = 10;
+    q.own_input_after_scatters = true;
+    CHECK(moe_shared_ids_reusable(r, q), "down reuses them past its own flush: its activation copy is the later wait");
+
+    q            = ids_query();
+    q.ids_tensor = &k_next_ids;
+    CHECK(!moe_shared_ids_reusable(r, q), "the same location holding another layer's ids is not the copied ids");
+    q             = ids_query();
+    q.same_source = false;
+    CHECK(!moe_shared_ids_reusable(r, q), "a different ids storage needs its own copy");
+    q             = ids_query();
+    q.view_offset = 0;
+    CHECK(!moe_shared_ids_reusable(r, q), "another view of the buffer is another set of ids");
+    q       = ids_query();
+    q.bytes = 16;
+    CHECK(!moe_shared_ids_reusable(r, q), "a different byte size is a different copy");
+    q       = ids_query();
+    q.count = 4;
+    CHECK(!moe_shared_ids_reusable(r, q), "a different id count is a different copy");
+    q             = ids_query();
+    q.graph_epoch = 3;
+    CHECK(!moe_shared_ids_reusable(r, q), "ids from an earlier graph compute are stale");
+    q        = ids_query();
+    q.device = 1;
+    CHECK(!moe_shared_ids_reusable(r, q), "another device has its own staging");
+    q                = ids_query();
+    q.scatter_serial = 10;
+    CHECK(!moe_shared_ids_reusable(r, q),
+          "a scatter after the copy breaks the pool ordering unless the op has a later input copy");
+    q                = ids_query();
+    q.staging_serial = 8;
+    CHECK(!moe_shared_ids_reusable(r, q), "a refill of the staging voids the copy the record names");
+    q                          = ids_query();
+    q.staging_serial           = 8;
+    q.own_input_after_scatters = true;
+    CHECK(!moe_shared_ids_reusable(r, q), "a later input copy never revives a refilled staging");
+    ggml_sycl::moe_shared_ids_record cleared = r;
+    cleared.valid                            = false;
+    CHECK(!moe_shared_ids_reusable(cleared, ids_query()), "a cleared record is never reused");
+    ggml_sycl::moe_shared_ids_record unset = r;
+    unset.ids_tensor                       = nullptr;
+    q                                      = ids_query();
+    q.ids_tensor                           = nullptr;
+    CHECK(!moe_shared_ids_reusable(unset, q), "a record with no source is never reused");
     return 0;
 }
 
@@ -643,9 +800,10 @@ static int test_host_slots_from_ids() {
 int main() {
     if (test_direct_request() != 0 || test_direct_stamp() != 0 || test_direct_layout() != 0 ||
         test_direct_retry_cap() != 0 || test_pool_ring() != 0 || test_gather_runs() != 0 ||
-        test_shared_activation() != 0 || test_shared_act_sibling() != 0 || test_sibling_pending() != 0 ||
-        test_glu_input_host_produced() != 0 || test_wait_census_classes() != 0 || test_cpu_job_order() != 0 ||
-        test_host_slots_from_ids() != 0) {
+        test_shared_activation() != 0 || test_shared_ids() != 0 || test_shared_act_sibling() != 0 ||
+        test_sibling_pending() != 0 || test_glu_input_host_produced() != 0 || test_wait_census_classes() != 0 ||
+        test_cpu_job_order() != 0 || test_host_slots_from_ids() != 0 || test_direct_request_check_batch() != 0 ||
+        test_host_slots_group_by_expert() != 0) {
         return 1;
     }
     std::printf("OK: moe decode host path decisions\n");

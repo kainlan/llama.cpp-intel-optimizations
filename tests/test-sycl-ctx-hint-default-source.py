@@ -387,7 +387,8 @@ INV_TAIL = ("uint32_t kv_layer_count; uint32_t n_ctx_context; const uint32_t * k
             "bool n_ctx_context_is_default; bool use_mmap_resolved; bool use_mlock_resolved; "
             "uint8_t host_weight_layout; uint32_t n_ubatch_context; "
             "const struct ggml_sycl_lazy_table_info * lazy_tables; uint32_t lazy_table_count; "
-            "uint32_t n_ubatch_measure; const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; }")
+            "uint32_t n_ubatch_measure; const int32_t * kv_layer_phys; uint32_t kv_layer_phys_count; "
+            "bool kv_decode_room_arch; uint8_t kv_decode_room_hints; }")
 SIZE_PINS = (
     "static_assert(sizeof(ggml_sycl_tensor_inventory) == 224,",
     "static_assert(offsetof(ggml_sycl_tensor_inventory, n_ctx_context_is_default) == 184,",
@@ -406,9 +407,9 @@ KV_FIELD = "bool n_ctx_context_is_default = false;"
 
 def claim_backend_carries_the_source(sycl_h: str, sycl: str, cache_hpp: str) -> bool:
     """The provenance is appended after the indexer widths (libllama's storage inputs, the named micro-batch, the lazy
-    tables and the slot-to-layer map follow it), with the size pins moved to match; the backend copies it once, next to
-    the context, into a KV input that defaults to a named context: the copy is in the KV intake, and the stage hands the
-    intake g_placement_kv_info."""
+    tables, the slot-to-layer map and the decode-room flag follow it), with the size pins moved to match; the backend
+    copies it once, next to the context, into a KV input that defaults to a named context: the copy is in the KV
+    intake, and the stage hands the intake g_placement_kv_info."""
     h = norm(sycl_h)
     at = h.find(INVENTORY_STRUCT)
     inv = body(h[at:], "struct ggml_sycl_tensor_inventory") if at >= 0 else ""

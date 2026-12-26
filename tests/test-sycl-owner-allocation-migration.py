@@ -169,8 +169,9 @@ COMMON_IMPL_CODE = _blank_comments(COMMON_IMPL)
 # function's body cut out, so the baseline stays at the reviewed 24 runtime sites. Each name must be listed once.
 # Each named function must hold exactly one owner-first allocation, refuse on failure (the `if (!allocation)` branch
 # must contain a return or throw token -- textual, so a return in a nested lambda or a string literal satisfies it --
-# or, braceless, be a return or throw statement itself; a sole GGML_ABORT call also refuses), and hand the owner over only
-# through mem_handle::from_owned_alloc, with no legacy unified_alloc( / from_legacy_owned_alloc in it. A function named
+# or be nothing but one GGML_ABORT( call, or, braceless, be a return, throw or GGML_ABORT( statement itself; an empty one
+# does not count), and hand the owner over only through mem_handle::from_owned_alloc, with no legacy unified_alloc( /
+# from_legacy_owned_alloc and no raw SYCL allocation or free in it. A function named
 # ggml_backend_sycl_test_* is a PRIVATE_TESTING seam and must sit inside an `#if defined(GGML_SYCL_PRIVATE_TESTING)`
 # block; several hooks may share one block. A function with any other name is production code, needs no guard, and
 # is not required to have one. The next adder is the L4 lane (impl/moua-l4).
@@ -199,13 +200,19 @@ NAMED_OWNER_FIRST_SITES = (
      "the NVFP4 resident decode route's per-node Q8_1 input slice (must_device, SCRATCH zone, spill forbidden), held "
      "in the node's retention until the kernel's event, which drains the stream first on any exit that did not "
      "publish it; a refused allocation declines the node to the admitted route, handed over via from_owned_alloc"),
-    ("ggml_sycl_mul_mat_scale_epilogue",
-     "No-spill SCRATCH copy: aborts on failure; from_owned_alloc keeps the block until the epilogue event."),
     ("ggml_backend_sycl_kv_host_buffer_type_alloc_buffer",
      "llama.cpp-ip6l (Inkling Task 31a): SYCL_KV_Host's buffer, one HOST_CPU mapping (must_host_cpu, role KV, "
      "category KV_CACHE, cohort kv_host_buffer) owned by the buffer's serial and charged to the host ledger, never "
      "the pinned pool; the buffer holds the mem_handle until its free_buffer; refuses on failure, handed over via "
      "from_owned_alloc"),
+    ("ggml_sycl_mul_mat_scale_epilogue",
+     "the device copy of a host-resident matmul scale (must_device, SCRATCH zone, spill forbidden), held in the "
+     "epilogue's list until its event; a refused block aborts, as the epilogue has no other route, handed over via "
+     "from_owned_alloc"),
+    ("ggml_sycl_kv_decode_room_slot_alloc",
+     "llama.cpp-0f3w: one layer slot of the decode KV's device room (must_device, role KV, KV zone, spill forbidden), "
+     "its mem_handle held by the device's kv_decode_room_table until the last context that joined the room ends; "
+     "refuses on failure, handed over via from_owned_alloc"),
 )
 
 
@@ -244,8 +251,9 @@ def inside_private_testing(code: str, position: int) -> bool:
 
 def refusal_branch_refuses(body: str, start: int) -> bool:
     """The statement `if (!allocation)` that begins at `start` in `body` refuses. Either a braced block (matched from
-    its own `{`) containing a return or throw TOKEN or just a GGML_ABORT call, or a braceless statement that is itself
-    a return or throw. Textual: a return inside a nested lambda or a string literal in the block also satisfies it.
+    its own `{`) containing a return or throw TOKEN or nothing but one GGML_ABORT call, or a braceless single
+    statement, up to its `;`, that is itself a return, throw or GGML_ABORT (which never returns). Textual: a return
+    inside a nested lambda or a string literal in the block also satisfies it.
     Anything that does not parse as one of those two shapes is False, never an exception."""
     head = re.compile(r"if\s*\(\s*!\s*allocation\s*\)\s*").match(body, start)
     if head is None:
@@ -266,9 +274,17 @@ def refusal_branch_refuses(body: str, start: int) -> bool:
     semicolon = body.find(";", index)
     if semicolon < 0:
         return False
-    return re.match(r"(return|throw)\b", body[index:semicolon]) is not None
+    return re.match(r"(return\b|throw\b|GGML_ABORT\()", body[index:semicolon]) is not None
 
 
+# A named body is cut out of every census below, so a raw SYCL allocation in one has to be refused here.
+RAW_SYCL_ALLOC = re.compile(r"\b(?:aligned_alloc|malloc)_(?:device|host|shared)\b|\bsycl::(?:malloc|aligned_alloc|free)\b")
+with gate("the raw SYCL allocation pattern of the named-site rule"):
+    for _raw in ("sycl::malloc_device<char>(n, q)", "malloc_host(n, q)", "sycl::aligned_alloc_shared(64, n, q)",
+                 "sycl::free(p, q)", "sycl::malloc(n, q, kind)"):
+        assert RAW_SYCL_ALLOC.search(_raw), _raw
+    for _fine in ("unified_allocate_owner(req)", "unified_free(p)", "from_owned_alloc(std::move(allocation.owner))"):
+        assert not RAW_SYCL_ALLOC.search(_fine), _fine
 with gate("only an unconditional abort statement counts as an abort refusal"):
     assert refusal_branch_refuses('if (!allocation) { GGML_ABORT("no block"); }', 0)
     assert not refusal_branch_refuses('if (!allocation) { if (debug) GGML_ABORT("no block"); }', 0)
@@ -287,13 +303,14 @@ with gate("every named owner-first site in ggml-sycl.cpp is a guarded, owner-fir
         _body = RUNTIME_CODE[_start:_end]
         assert _body.count("unified_allocate_owner(") == 1, "%s: not exactly one owner-first allocation" % _function
         assert "unified_alloc(" not in _body and "from_legacy_owned_alloc" not in _body, _function
+        assert not RAW_SYCL_ALLOC.search(_body), "%s: a raw SYCL allocation or free in a named site" % _function
         _allocation = _body.find("unified_allocate_owner(")
         _refused    = _body.find("if (!allocation)", max(_allocation, 0))
         assert _refused >= 0, "%s: no `if (!allocation)` refusal after the allocation" % _function
         _wrapped    = _body.find("from_owned_alloc(std::move(allocation.owner)", _refused)
         assert _wrapped >= 0, "%s: the owner is not handed over via from_owned_alloc after the refusal check" % _function
         assert _allocation < _refused < _wrapped, "%s: allocate, refuse-check, from_owned_alloc out of order" % _function
-        assert refusal_branch_refuses(_body, _refused), "%s: the `if (!allocation)` branch does not return or throw" % _function
+        assert refusal_branch_refuses(_body, _refused), "%s: the `if (!allocation)` branch does not return, throw or abort" % _function
         if _function.startswith("ggml_backend_sycl_test_"):
             assert inside_private_testing(RUNTIME_CODE, _start), \
                 "%s is a test seam outside GGML_SYCL_PRIVATE_TESTING" % _function
@@ -1114,7 +1131,7 @@ def check_segmented_call_ends(code: str) -> list:
         problems.append("end does not publish and release every device's host-attention slot")
     for name, body, first_use in (("record", record, "moe_graph_collect_dispatch_indices(cgraph)"),
                                   ("replay", replay, "while (seg_idx <"),
-                                  ("keyed record", keyed_record, "moe_graph_keyed_plan(cgraph)"),
+                                  ("keyed record", keyed_record, "moe_graph_keyed_plan(sycl_ctx, cgraph)"),
                                   ("keyed replay", keyed_replay, "while (seg_idx <")):
         at = body.find("moe_graph_segmented_call_begin(sycl_ctx, cgraph);")
         use = body.find(first_use)
@@ -1560,6 +1577,17 @@ def check_keyed_slot_input_staging(code: str, common: str) -> list:
                      r"moe_graph_replay_segment_slot\(", compute):
         problems.append("a replay does not drop a slot whose inputs stage elsewhere, then refresh its inputs, "
                         "before replaying it")
+    # llama.cpp-87g7: the plan takes a fused Qwen4 block out of the recorded runs by where its experts are, which the
+    # slot key does not say, so a replan drops the slot. llama.cpp-5zwi: only a graph that holds such a block.
+    if not re.search(r"\}\s*else if \(!moe_segment_slot_plan_current\(\*slot\)\)\s*\{\s*"
+                     r"GGML_SYCL_DEBUG\([^\n]*\);\s*sycl_ctx->moe_segment_slots\.forget\(slot_key\);\s*"
+                     r"compute_impl_unlocked\(\);\s*\}", compute) or \
+            not re.search(r"slot\.plan_epoch\s*= ggml_sycl::moe_route_table_current_replan_epoch\(\);\s*"
+                          r"slot\.plan_by_residency\s*= ggml_sycl_qwen4_decode_moe_in_graph\(cgraph\);\s*"
+                          r"const std::vector<moe_graph_keyed_item> plan\s*= moe_graph_keyed_plan\(", code):
+        problems.append("a replay does not drop a slot planned before a replan")
+    if "return !slot.plan_by_residency || slot.plan_epoch == ggml_sycl::moe_route_table_current_replan_epoch();" not in code:
+        problems.append("a replan does not drop exactly the slots whose plan depends on where the experts are")
     return problems
 
 
@@ -1576,7 +1604,14 @@ with gate('keyed-slot-input-staging'):
          r"\3\2\1"),
         ("replay skips the check", "runtime", r"else if \(!moe_segment_slot_staging_matches\(sycl_ctx, cgraph, \*slot\)\)",
          "else if (false)"),
-        ("mismatch keeps the slot", "runtime", r"\n\s*sycl_ctx->moe_segment_slots\.forget\(slot_key\);", ""),
+        ("mismatch keeps the slot", "runtime",
+         r"(input staging changed under a slot; re-recording\\n\"\);)\s*sycl_ctx->moe_segment_slots\.forget\(slot_key\);",
+         r"\1"),
+        ("replan keeps the slot", "runtime",
+         r"(replan under a slot; re-recording\\n\"\);)\s*sycl_ctx->moe_segment_slots\.forget\(slot_key\);", r"\1"),
+        ("replan is not checked", "runtime", r"!moe_segment_slot_plan_current\(\*slot\)", "false"),
+        ("a replan drops every model's slots", "runtime", r"return !slot\.plan_by_residency \|\| slot\.plan_epoch", "return slot.plan_epoch"),
+        ("a Qwen4 plan is not marked", "runtime", r"\n    slot\.plan_by_residency +=[^\n]*", ""),
         ("check ignores identity", "runtime", r" \|\|\s*\(rec\.valid\(\) && !rec\.stable_identity_equal\(now\)\)", ""),
         ("replay without the input refresh", "runtime",
          r"(compute_impl_unlocked\(\);\s*\}\s*else\s*\{)\s*moe_segment_slot_refresh_inputs\(sycl_ctx, cgraph, \*slot\);", r"\1"),

@@ -293,10 +293,11 @@ COMMITTED = "if (result.committed) {"
 RESTORE_SIG = "static void ggml_sycl_load_published_terms_restore(uint64_t txn) noexcept"
 RECORD_RESTORE_SIG = "void load_published_record::restore(int device) const noexcept"
 TERMS_RESTORE_SIG = "void load_published_terms::restore(int device, uint32_t groups) const noexcept"
-TERMS_SNAPSHOT_SIG = "load_published_terms load_published_terms::snapshot(int device)"
+TERMS_SNAPSHOT_SIG = "load_published_terms load_published_terms::snapshot(int device, lifecycle::SlotToken owner)"
 DIFFERING_SIG = "uint32_t load_published_terms::differing(const load_published_terms & other) const"
 TAKE_GROUPS_SIG = "void load_published_terms::take_groups(const load_published_terms & from, uint32_t groups)"
-PLANNER_SNAPSHOT_SIG = "planner_published_terms planner_published_terms::snapshot(int device)"
+PLANNER_SNAPSHOT_SIG = ("planner_published_terms planner_published_terms::snapshot(int device, "
+                        "lifecycle::SlotToken owner)")
 RECORD_NOTE_SIG = ("void load_published_record::note(const load_published_terms & before, "
                    "const load_published_terms & after)")
 PUBLISH_SIGS = (
@@ -350,6 +351,7 @@ PLANNER_SETTERS = {
     "unified_cache_set_planned_moe_host_scatter_scratch_bytes",
     "unified_cache_set_planned_moe_mmvq_scratch_bytes",
     "unified_cache_set_planned_moe_mmid_device_pool_bytes",
+    "unified_cache_set_planned_qwen4_gdn_scratch_bytes",
 }
 # The pair's setter stores the halves and then their total as the sum. The terms' restore stores each under its own
 # group: the halves on their own and the sum by its own setter, so the record can leave the sum out of what it puts back
@@ -426,6 +428,7 @@ KNOWN_GROUP_STORES = (
     ("LOAD_PUBLISHED_GROUP_MOE_MMVQ", "unified_cache_set_planned_moe_mmvq_scratch_bytes("),
     ("LOAD_PUBLISHED_GROUP_FLASH_ATTN", "unified_cache_set_planned_flash_attn_off("),
     ("LOAD_PUBLISHED_GROUP_MOE_MMID", "unified_cache_set_planned_moe_mmid_device_pool_bytes("),
+    ("LOAD_PUBLISHED_GROUP_QWEN4_GDN", "unified_cache_set_planned_qwen4_gdn_scratch_bytes("),
 )
 CALL_RE = re.compile(r"\b\w+\(")
 # The record's zone-plan arm: the plan goes back by a test against what this load left in it.
@@ -504,7 +507,8 @@ def data_members(uh: str, struct: str) -> list:
 
 def claim_every_member_is_read_written_and_compared(uh: str, uc: str) -> bool:
     """Each member of load_published_terms is read by the snapshot, compared by differing, taken by take_groups and
-    stored by the restore, and so is each member of the planner's terms it holds."""
+    stored by the restore, and so is each member of the planner's terms it holds. `owner` is no term but the key two of
+    them are read and stored under: the snapshot takes it, and the restore stores both under it."""
     u = code(uc)
     snapshot = fn_body(u, TERMS_SNAPSHOT_SIG)
     differing = fn_body(u, DIFFERING_SIG)
@@ -526,11 +530,18 @@ def claim_every_member_is_read_written_and_compared(uh: str, uc: str) -> bool:
         if not (has(snapshot, rf"\bterms\.{m} = ") and has(differing, rf"\bother\.{m}\b")
                 and has(take, rf"\b{m} = from\.{m};") and has(restore, rf"\b{m}\b")):
             return False
+    if not ("owner" in planner and "terms.owner = owner;" in planner_snapshot
+            and all(f"unified_cache_get_planned_{t}_scratch_bytes(device, owner)" in planner_snapshot
+                    and f"unified_cache_set_planned_{t}_scratch_bytes(device, planner.{m}, planner.owner);" in restore
+                    for t, m in (("moe_host_scatter", "scatter"), ("qwen4_gdn", "qwen4_gdn")))):
+        return False
     for m in planner:
+        if m == "owner":
+            continue
         if not (has(planner_snapshot, rf"\bterms\.{m} = ") and has(differing, rf"\bb\.{m}\b")
                 and has(take, rf"\bplanner\.{m} = from\.planner\.{m};") and has(restore, rf"\bplanner\.{m}\b")):
             return False
-    return "terms.planner = planner_published_terms::snapshot(device);" in snapshot
+    return "terms.planner = planner_published_terms::snapshot(device, owner);" in snapshot
 
 
 # Every planned-term setter the cache declares or defines (its header, and the cache's own file for a file-local one),
@@ -1048,6 +1059,16 @@ def test_witness_take_groups_skips_a_member():
 
 def test_witness_restore_skips_a_planner_member():
     m = mutate_in(UC, TERMS_RESTORE_SIG, "planner.scatter", "0")
+    assert not claim_every_member_is_read_written_and_compared(UH, m)
+
+
+def test_witness_restore_stores_an_owners_term_under_no_owner():
+    m = mutate_in(UC, TERMS_RESTORE_SIG, "planner.scatter, planner.owner", "planner.scatter")
+    assert not claim_every_member_is_read_written_and_compared(UH, m)
+
+
+def test_witness_snapshot_reads_an_owners_term_under_no_owner():
+    m = mutate_in(UC, PLANNER_SNAPSHOT_SIG, "qwen4_gdn_scratch_bytes(device, owner)", "qwen4_gdn_scratch_bytes(device)")
     assert not claim_every_member_is_read_written_and_compared(UH, m)
 
 

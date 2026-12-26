@@ -789,8 +789,118 @@ static inline bool moe_stream_q8_batch(uint32_t tokens) {
     return tokens >= 128 && tokens <= 512;
 }
 
-static inline size_t moe_stream_q8_gpu_target(size_t rows) {
-    return (rows * 67 + 99) / 100;
+// The GPU's share of a packed hybrid layer-batch's routed rows, in percent. 67 is the shipped rule.
+static constexpr unsigned MOE_STREAM_Q8_GPU_PCT = 67;
+
+// llama.cpp-csxv: a timing diagnostic, never a default. A comma list of percents that replaces 67 for the host-backed
+// layers that take the packed hybrid path, rotated over (layer, prompt batch). Unset or empty keeps 67 everywhere.
+static constexpr const char * MOE_STREAM_Q8_SPLIT_ENV      = "GGML_SYCL_MOE_Q8_SPLIT_PCT";
+// Each value must leave at least one expert on each side of the boundary for any routing that spreads rows over more
+// than a few experts (below 10 or above 90 the tail or the prefix is a handful of rows), and the ring serves the GPU
+// prefix a window at a time at any size. A boundary that still leaves no expert on a side is refused downstream: the
+// tail weigh declines it and the executor keeps all-dot.
+static constexpr unsigned     MOE_STREAM_Q8_SPLIT_PCT_MIN  = 10;
+static constexpr unsigned     MOE_STREAM_Q8_SPLIT_PCT_MAX  = 90;
+static constexpr size_t       MOE_STREAM_Q8_SPLIT_LIST_MAX = 8;
+
+struct moe_stream_q8_pct_list {
+    std::vector<unsigned> pct;                // empty: unset, every layer-batch uses MOE_STREAM_Q8_GPU_PCT
+    bool                  malformed = false;  // the text was refused; pct is empty
+};
+
+// "50,67,80": two to eight integers in [MIN, MAX] with at least two distinct values, so every layer and batch sees
+// a change. Anything else is malformed and acts as unset.
+static inline moe_stream_q8_pct_list moe_stream_q8_pct_parse(const char * text) {
+    moe_stream_q8_pct_list out;
+    if (text == nullptr || text[0] == '\0') {
+        return out;
+    }
+    std::vector<unsigned> values;
+    const char *          p = text;
+    for (;;) {
+        if (*p < '0' || *p > '9') {
+            out.malformed = true;
+            return out;
+        }
+        unsigned long v = 0;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10 + static_cast<unsigned long>(*p - '0');
+            if (v > 1000) {
+                out.malformed = true;
+                return out;
+            }
+            ++p;
+        }
+        if (v < MOE_STREAM_Q8_SPLIT_PCT_MIN || v > MOE_STREAM_Q8_SPLIT_PCT_MAX ||
+            values.size() == MOE_STREAM_Q8_SPLIT_LIST_MAX) {
+            out.malformed = true;
+            return out;
+        }
+        values.push_back(static_cast<unsigned>(v));
+        if (*p == '\0') {
+            break;
+        }
+        if (*p != ',') {
+            out.malformed = true;
+            return out;
+        }
+        ++p;
+    }
+    bool distinct = false;
+    for (const unsigned v : values) {
+        distinct = distinct || v != values.front();
+    }
+    if (values.size() < 2 || !distinct) {
+        out.malformed = true;
+        return out;
+    }
+    out.pct = std::move(values);
+    return out;
+}
+
+// The one source of a layer-batch's percent: computed once when the op is prepared, kept on the op, and read by the
+// tail admission and by the executor's packing for gate, up and down alike. `batch` is the dense prompt-batch ordinal.
+static inline unsigned moe_stream_q8_pct_for(const moe_stream_q8_pct_list & list, int layer, uint64_t batch) {
+    if (list.pct.empty()) {
+        return MOE_STREAM_Q8_GPU_PCT;
+    }
+    return list.pct[(static_cast<uint64_t>(layer < 0 ? 0 : layer) + batch) % list.pct.size()];
+}
+
+// Dense prompt micro-batch ordinal, by the phase's own rule (moe_stream_ubatch_starts). A micro-batch spans several
+// graphs (one per scheduler split, ten on Qwen4), so the graph sequence alone would count splits.
+struct moe_stream_q8_batch_counter {
+    bool     live       = false;
+    int      last_layer = -1;
+    uint64_t last_seq   = 0;
+    uint64_t ordinal    = 0;
+
+    uint64_t of(int layer, uint64_t graph_seq) {
+        if (moe_stream_ubatch_starts(live, layer, last_layer, graph_seq, last_seq)) {
+            ordinal += live ? 1 : 0;
+            live = true;
+        }
+        last_layer = layer;
+        last_seq   = graph_seq;
+        return ordinal;
+    }
+};
+
+static inline size_t moe_stream_q8_gpu_target(size_t rows, unsigned pct = MOE_STREAM_Q8_GPU_PCT) {
+    return (rows * pct + 99) / 100;
+}
+
+// The executor's boundary: how many leading slots of its packed table hold fewer than the target's rows before them.
+// slot_base_row[i] is the first packed row of the i-th slot, slots in descending row count.
+static inline size_t moe_stream_q8_executor_boundary(const std::vector<size_t> & slot_base_row,
+                                                     size_t                      active_count,
+                                                     size_t                      rows_total,
+                                                     unsigned                    pct) {
+    size_t first = 0;
+    while (first < active_count && slot_base_row[first] < moe_stream_q8_gpu_target(rows_total, pct)) {
+        ++first;
+    }
+    return first;
 }
 
 struct moe_stream_q8_split {
@@ -800,7 +910,9 @@ struct moe_stream_q8_split {
 };
 
 // Count only the already captured ids. The stream decision never retains a pointer to the snapshot.
-static inline moe_stream_q8_split moe_stream_q8_tail_split(const std::vector<int32_t> & ids, uint32_t tokens) {
+static inline moe_stream_q8_split moe_stream_q8_tail_split(const std::vector<int32_t> & ids,
+                                                           uint32_t                     tokens,
+                                                           unsigned                     pct = MOE_STREAM_Q8_GPU_PCT) {
     if (!moe_stream_q8_batch(tokens) || tokens == 512 || ids.size() != tokens * 8) {
         return {};
     }
@@ -817,10 +929,30 @@ static inline moe_stream_q8_split moe_stream_q8_tail_split(const std::vector<int
         split.touched += counts[id]++ == 0;
     }
     std::sort(counts, counts + 256, [](uint32_t a, uint32_t b) { return a > b; });
-    while (split.gpu_rows < moe_stream_q8_gpu_target(ids.size())) {
+    while (split.gpu_rows < moe_stream_q8_gpu_target(ids.size(), pct)) {
         split.gpu_rows += counts[split.gpu_experts++];
     }
     return split;
+}
+
+// The one WARN line per affected layer-batch (docs/backend/sycl-env-vars.md). `adm_*` are the tail admission's
+// numbers, the rest the executor's, so a parser can check that the two agree.
+static inline int moe_stream_q8_split_line(char *                      buf,
+                                           size_t                      size,
+                                           int                         layer,
+                                           uint64_t                    batch,
+                                           uint64_t                    graph_seq,
+                                           uint32_t                    tokens,
+                                           unsigned                    pct,
+                                           const moe_stream_q8_split & adm,
+                                           size_t                      gpu_experts,
+                                           size_t                      gpu_rows,
+                                           size_t                      rows) {
+    return std::snprintf(buf, size,
+                         "[MOE-Q8-SPLIT] layer=%d batch=%llu graph_seq=%llu tokens=%u pct=%u adm_experts=%zu "
+                         "adm_gpu_rows=%zu gpu_experts=%zu gpu_rows=%zu rows=%zu\n",
+                         layer, static_cast<unsigned long long>(batch), static_cast<unsigned long long>(graph_seq),
+                         tokens, pct, adm.gpu_experts, adm.gpu_rows, gpu_experts, gpu_rows, rows);
 }
 
 // Full-ring pricing charges every touched matrix to PCIe. A packed tail transfers only the
@@ -891,6 +1023,9 @@ struct moe_stream_op {
     std::weak_ptr<const placement_plan> late_plan;
     bool q8_hybrid = false;  // automatic policy only; never override an explicit CPU or ring decision
     moe_stream_q8_split q8_tail;
+    // llama.cpp-csxv: the GPU row percent of this layer-batch, set once where the op is prepared (default 67).
+    unsigned            q8_pct   = MOE_STREAM_Q8_GPU_PCT;
+    uint64_t            q8_batch = 0;  // the dense prompt-batch ordinal q8_pct was rotated by; 0 when unset
 };
 
 // A partially resident layer needs its existing device GEMM grouping and CPU island.

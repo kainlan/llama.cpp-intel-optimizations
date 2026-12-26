@@ -1,10 +1,49 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
+
+// Match graph_get_cb's canonical nonnegative decimal suffix. A wrapping scanf conversion
+// could otherwise make a malformed callback satisfy a missing layer.
+inline int trace_layer_index(std::string_view name, std::string_view prefix) {
+    if (name.substr(0, prefix.size()) != prefix) {
+        return -1;
+    }
+    name.remove_prefix(prefix.size());
+    if (name.empty() || name.front() == '-' || (name.size() > 1 && name.front() == '0')) {
+        return -1;
+    }
+    int        index;
+    const auto end    = name.data() + name.size();
+    const auto result = std::from_chars(name.data(), end, index);
+    return result.ec == std::errc{} && result.ptr == end ? index : -1;
+}
+
+// One witness per single-token decode. Only the caller can start a new step, never a callback.
+struct decode_routes {
+    explicit decode_routes(size_t layers) : layers(layers) {}
+
+    bool add(size_t layer, size_t count, const std::vector<int32_t> & ids) {
+        if (invalid || layer != next || layer >= layers || count != 1 || !ids.empty()) {
+            invalid = true;
+            return false;
+        }
+        ++next;
+        return true;
+    }
+
+    bool complete() const { return !invalid && layers > 0 && next == layers; }
+
+  private:
+    size_t layers;
+    size_t next    = 0;
+    bool   invalid = false;
+};
 
 // Single-sequence, token-major prompt history. Qwen can crop the final layer to output rows.
 // An absent last-layer decision must never count as an expert hit or a migration opportunity.

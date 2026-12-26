@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cfloat>
+#include "sycl-kernel-profiler.hpp"
 
 // =============================================================================
 // FP8 KV Cache Quantization
@@ -404,18 +405,17 @@ void launch_quantize_kv_fp8(
     sycl::range<3> grid(1, num_kv_heads, num_tokens);
     sycl::range<3> block(1, 1, FP8_NTHREADS);
 
-    stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> shared_acc(sycl::range<1>(num_warps), cgh);
+    ggml_sycl_profile_op(*stream, "sycl.kv_quant", [&] {
+        return stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> shared_acc(sycl::range<1>(num_warps), cgh);
 
-        cgh.parallel_for(
-            sycl::nd_range<3>(grid * block, block),
-            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(FP8_WARP_SIZE)]] {
-                float * shared = shared_acc.get_multi_ptr<sycl::access::decorated::no>().get();
-                quantize_kv_fp8_kernel<D>(
-                    kv_fp8, scales, kv, slot_mapping,
-                    num_tokens, num_kv_heads, block_size,
-                    item, shared);
-            });
+            cgh.parallel_for(sycl::nd_range<3>(grid * block, block),
+                             [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(FP8_WARP_SIZE)]] {
+                                 float * shared = shared_acc.get_multi_ptr<sycl::access::decorated::no>().get();
+                                 quantize_kv_fp8_kernel<D>(kv_fp8, scales, kv, slot_mapping, num_tokens, num_kv_heads,
+                                                           block_size, item, shared);
+                             });
+        });
     });
 }
 
@@ -444,19 +444,18 @@ void launch_attention_fp8(
     sycl::range<3> grid(1, num_seqs, num_heads);
     sycl::range<3> block(1, 1, FP8_NTHREADS);
 
-    stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> shared_acc(sycl::range<1>(shared_size), cgh);
+    ggml_sycl_profile_op(*stream, "fattn.fp8", [&] {
+        return stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> shared_acc(sycl::range<1>(shared_size), cgh);
 
-        cgh.parallel_for(
-            sycl::nd_range<3>(grid * block, block),
-            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(FP8_WARP_SIZE)]] {
-                float * shared = shared_acc.get_multi_ptr<sycl::access::decorated::no>().get();
-                attention_fp8_kernel<D>(
-                    out, Q, K_fp8, V_fp8, K_scales, V_scales, scale,
-                    block_tables, context_lens,
-                    num_heads, num_kv_heads, block_size, max_blocks_per_seq,
-                    item, shared);
-            });
+            cgh.parallel_for(sycl::nd_range<3>(grid * block, block),
+                             [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(FP8_WARP_SIZE)]] {
+                                 float * shared = shared_acc.get_multi_ptr<sycl::access::decorated::no>().get();
+                                 attention_fp8_kernel<D>(out, Q, K_fp8, V_fp8, K_scales, V_scales, scale, block_tables,
+                                                         context_lens, num_heads, num_kv_heads, block_size,
+                                                         max_blocks_per_seq, item, shared);
+                             });
+        });
     });
 }
 

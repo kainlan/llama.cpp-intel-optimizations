@@ -39,6 +39,7 @@
 #include "presets.hpp"
 #include "q8-dense-layout-rule.hpp"
 #include "queue-profiling.hpp"
+#include "qwen4-decode-gdn.hpp"
 #include "soa-reorder-types.hpp"
 #include "sycl-kernel-profiler.hpp"
 #include "sycl_hw.hpp"
@@ -6590,6 +6591,9 @@ struct ggml_sycl_dequant_f16_retire_marker_kernel;
 // Kernel name for the marker that retires a grown host-expert MoE scatter scratch backing (llama.cpp-cre6).
 struct ggml_sycl_moe_host_scatter_retire_marker_kernel;
 
+// Kernel name for the marker that retires a grown fused Qwen4 recurrent-layer scratch block (qwen4-decode-gdn.hpp).
+struct ggml_sycl_qwen4_gdn_retire_marker_kernel;
+
 // Counters for one planned RUNTIME-zone scratch slot (llama.cpp-479i). They exist so a normal run can PROVE the
 // planned buffer was used, at WARN level (INFO is invisible at default verbosity): a perplexity that is the same
 // with the arm on and off proves nothing about whether the arm ran.
@@ -6637,6 +6641,8 @@ struct planned_scratch_stats {
 // A buffer shared across ops is race-free only on an in-order queue, where op N+1's producer is ordered after op
 // N's consumer. ctx.stream(device, idx) returns one in-order queue for every idx, so this holds for every path
 // that reaches here; the assertion turns a future out-of-order queue into a stop instead of a data race.
+//
+// `cascade_step` is the request's intent constraint of that name: the caller has a next path for a refusal.
 template <typename MarkerKernel>
 inline void * ggml_sycl_runtime_scratch_ensure(ggml_sycl::mem_handle & backing,
                                                size_t &                capacity,
@@ -6644,7 +6650,8 @@ inline void * ggml_sycl_runtime_scratch_ensure(ggml_sycl::mem_handle & backing,
                                                int                     device,
                                                sycl::queue &           queue,
                                                const char *            cohort,
-                                               bool *                  grew = nullptr) {
+                                               bool *                  grew         = nullptr,
+                                               bool                    cascade_step = false) {
     if (grew) {
         *grew = false;
     }
@@ -6666,6 +6673,7 @@ inline void * ggml_sycl_runtime_scratch_ensure(ggml_sycl::mem_handle & backing,
     req.intent.category                           = ggml_sycl::runtime_category::STAGING;
     req.intent.cohort_id                          = cohort;
     req.intent.constraints.must_device            = true;
+    req.intent.constraints.cascade_step           = cascade_step;
     req.intent.constraints.prefer_vram_zone       = ggml_sycl::vram_zone_id::RUNTIME;
     req.intent.constraints.forbid_vram_zone_spill = true;
     ggml_sycl::allocation_result allocation       = ggml_sycl::unified_allocate_owner(req);
@@ -7347,6 +7355,11 @@ struct ggml_backend_sycl_context {
     // (graph-phase.hpp). Atomic because the classification runs before graph_mutex is taken.
     std::atomic<bool> graph_phase_is_decode{ false };
 
+    // llama's mark for the graphs of a check batch (ggml_backend_sycl_set_check_batch): 2 to 4 rows of one sequence
+    // of a model with experts, which take the decode route (graph-phase.hpp). An MTP draft context's calls of 1 to 4
+    // tokens carry it too. Read on the thread that computes the graph.
+    std::atomic<bool> check_batch{ false };
+
     // Set per graph_compute call under graph_mutex, before the graph-entry walks: this split may go into a command
     // graph (ggml_sycl_split_may_be_recorded). A product of few Q8_0 rows then keeps MMVQ (llama.cpp-jn7l).
     bool graph_may_be_recorded = false;
@@ -7408,6 +7421,9 @@ struct ggml_backend_sycl_context {
         std::vector<int>                   boundary_nodes;  // dispatched directly between segments
         std::vector<int32_t>               input_refs;      // graph inputs: leaf i as i, node n src j as -(n*S+j)-1
         int                                graphed_segments = 0;
+        uint64_t                           plan_epoch        = 0;  // replan epoch at the plan
+        // The graph holds a Qwen4 MoE block, whose place in the plan follows its experts: a replan retires the slot.
+        bool                               plan_by_residency = false;
     };
 
     struct moe_graph_moe_dispatch {
@@ -8124,11 +8140,11 @@ struct ggml_backend_sycl_context {
 
         planned_scratch_stats & stats(int device) { return slot(device).stats; }
 
-        void * ensure_buffer(size_t required_size, int device, sycl::queue & queue) {
+        void * ensure_buffer(size_t required_size, int device, sycl::queue & queue, bool cascade_step = false) {
             slot_t & s    = slot(device);
             bool     grew = false;
             void *   ptr  = ggml_sycl_runtime_scratch_ensure<RetireMarkerKernel>(
-                s.backing_handle, s.backing_capacity, required_size, device, queue, cohort_id, &grew);
+                s.backing_handle, s.backing_capacity, required_size, device, queue, cohort_id, &grew, cascade_step);
             if (grew) {
                 s.stats.allocs++;
             }
@@ -8157,6 +8173,20 @@ struct ggml_backend_sycl_context {
     planned_runtime_scratch_t<ggml_sycl_moe_host_scatter_retire_marker_kernel> moe_host_scatter_scratch{
         "moe-host-scatter"
     };
+
+    // Per-context, per-device scratch of the two fused Qwen4 recurrent-layer stages (qwen4-decode-gdn.hpp), recorded
+    // and eager alike: a recorded graph keeps its address, so the block is claimed whole, at
+    // unified_cache_get_planned_qwen4_gdn_scratch_bytes(), when the runtime-context transaction publishes
+    // (ggml_sycl_qwen4_gdn_claim_plan). The stages share it because the context's stream is in order, a graph's
+    // launches are chained and a replay is submitted to that stream. A context with no plan for it claims it at the
+    // first stage.
+    planned_runtime_scratch_t<ggml_sycl_qwen4_gdn_retire_marker_kernel> qwen4_gdn_scratch{ "qwen4-gdn-decode" };
+
+    // What those stages did in this context, logged as one line when it ends.
+    ggml_sycl::qwen4_gdn::stage_counts qwen4_gdn_counts;
+
+    // A stage was refused the block: the context does not ask again (the claim at plan publish still may).
+    bool qwen4_gdn_scratch_refused = false;
 
     // One WARN-level line per planned scratch cohort and device that was used (uses, allocs, capacity against the
     // plan, peak demand). Emitted once, at teardown, so a normal run proves the planned buffers were exercised.
@@ -8578,6 +8608,12 @@ struct ggml_backend_sycl_context {
             // resolution via the shared graph-input-staging mechanism in fattn.cpp), verified individually
             // rather than inherited from D<=256's clearance.
             D512_TILE,
+            // The row-list kernel (FLASH_ATTN_EXT with src[5], fattn-qsa-rows.cpp), llama.cpp-i7kf. It meets the
+            // same conditions: one submit with no wait() or allocation, operands (the list and its mask included) at
+            // fixed addresses or in pre-staged input copies, and graph_fa_ptrs_match compares their pointers and
+            // shapes, so a moved or resized one is recorded again. A list or mask that a device op writes keeps its
+            // address and is read in place; the recorded op that writes it runs first in every replay.
+            QSA_ROWS,
             // Anything else (oneDNN SDPA, VEC safe-decode, XMX, ...): unverified, keeps auto-engagement
             // disabled.
             OTHER,
@@ -8585,6 +8621,7 @@ struct ggml_backend_sycl_context {
 
         uint64_t esimd_partitioned_count = 0;
         uint64_t d512_tile_count         = 0;
+        uint64_t qsa_rows_count          = 0;
         uint64_t other_kernel_count      = 0;
 
         static kernel_family classify(const char * kernel) {
@@ -8593,6 +8630,9 @@ struct ggml_backend_sycl_context {
             }
             if (std::strcmp(kernel, "d512_tile") == 0) {
                 return kernel_family::D512_TILE;
+            }
+            if (std::strcmp(kernel, "qsa_rows") == 0) {
+                return kernel_family::QSA_ROWS;
             }
             return kernel_family::OTHER;
         }
@@ -8608,6 +8648,9 @@ struct ggml_backend_sycl_context {
                 case kernel_family::D512_TILE:
                     d512_tile_count++;
                     break;
+                case kernel_family::QSA_ROWS:
+                    qsa_rows_count++;
+                    break;
                 case kernel_family::OTHER:
                     other_kernel_count++;
                     break;
@@ -8618,7 +8661,7 @@ struct ggml_backend_sycl_context {
         // and every one of them reached a kernel in the verified-safe
         // allowlist above.
         bool all_verified_safe() const {
-            return (esimd_partitioned_count + d512_tile_count) > 0 && other_kernel_count == 0;
+            return (esimd_partitioned_count + d512_tile_count + qsa_rows_count) > 0 && other_kernel_count == 0;
         }
     };
     fa_decode_kernel_observation fa_decode_kernel_obs;
@@ -8665,6 +8708,10 @@ struct ggml_backend_sycl_context {
         const void * rel_kv_pos                   = nullptr;
         int64_t      rel_table_ne[GGML_MAX_DIMS]  = { 0, 0, 0, 0 };
         int64_t      rel_kv_pos_ne[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
+
+        // the K/V row list (src[5]): a replay reads the list it recorded, not the one the op has now
+        const void * rows                   = nullptr;
+        int64_t      rows_ne[GGML_MAX_DIMS] = { 0, 0, 0, 0 };
     };
 
     std::vector<fa_graph_ptr_snapshot> fa_graph_ptrs;

@@ -15,7 +15,12 @@ ROOT = Path(__file__).resolve().parents[1]
 CMAKE = ROOT / "ggml/src/ggml-sycl/CMakeLists.txt"
 # The registered production-route device tests that set the watchdog. Membership is by name, not by label: a new
 # user is added here on purpose, never by acquiring a label.
-TEST_NAMES = ("sycl-q1-nvfp4-admitted-device", "sycl-moe-bf16-direct-device")
+TEST_NAMES = (
+    "sycl-q1-nvfp4-admitted-device",
+    "sycl-moe-bf16-direct-device",
+    "sycl-moe-check-batch-device",
+    "sycl-moe-check-batch-device-all-on-card",
+)
 WATCHDOG_ENV = "GGML_SYCL_OP_TIMEOUT_MS"
 EXPECTED_WATCHDOG_MS = 110_000
 MIN_CTEST_MARGIN_MS = 10_000

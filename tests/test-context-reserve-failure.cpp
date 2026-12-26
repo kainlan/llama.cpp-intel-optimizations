@@ -7,18 +7,23 @@
 //
 // The failure is injected below the context, as test-context-update-failure does: the CPU device's
 // get_buffer_type is replaced, in this process only, by a wrapper that forwards to the CPU buffer type and
-// refuses every allocation request while armed. Setting sched_need_reserve makes the next call build a fresh
-// scheduler and reserve it, which always asks the buffer type for a compute buffer, so arming refuses the
-// reserve. No export, environment variable or user-facing knob is involved: a PRIVATE_TESTING export lives only in
-// the private-fixture builds of the backend and libllama cannot see it.
+// refuses every allocation request while armed. Toggling causal attention through the public API makes the next
+// call reserve again. A context with no SYCL backend keeps its scheduler across a reserve, so a worst case that
+// fits the compute buffer it already holds would ask for nothing and nothing could be refused. The wrapper
+// therefore pads every graph input from the moment it is armed (the backend lets only a tensor with no op, a
+// quantized one and a few named ops report more than their own bytes), and the reserve must ask for a larger buffer.
+// sched_need_reserve is private, so the test counts what the reserve logs: a completed reserve and a failed one
+// each print one line. No export, environment variable or user-facing knob is involved: a PRIVATE_TESTING export
+// lives only in the private-fixture builds of the backend and libllama cannot see it.
 //
-// Per call (decode, then encode): armed, the call returns -2 and the wrapper refused at least one request (else
-// the arm is VOID); sched_need_reserve is still set; disarmed, the next call returns 0 and clears the flag.
+// Per call (decode, then encode): armed, the call returns -2, the wrapper refused at least one request (else
+// the arm is VOID) and it was the reserve that failed, not the graph allocation after it; disarmed, the next call
+// returns 0 and completes a reserve (the flag was left set); the call after that returns 0 and runs none (the
+// recovering call cleared the flag).
 // Nothing terminates. This test loads a model, so it is lead-run, pinned to the discrete cards:
 //   ONEAPI_DEVICE_SELECTOR=level_zero:0,1 ./build/bin/test-context-reserve-failure
 
 #include "../ggml/src/ggml-backend-impl.h"
-#include "../src/llama-context.h"
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -50,14 +55,17 @@ struct refusing_buft {
     ggml_backend_buffer_type_t inner = nullptr;
     ggml_backend_buffer_type   self  = {};
 
-    bool    armed      = false;  // while armed the requests are counted, and refused from refuse_at on
-    int64_t refuse_at  = -1;  // refuse every request from this index on, among those made while armed; -1 refuses none
-    int     n_requests = 0;   // requests made while armed
-    int     n_refused  = 0;
-    int     n_requests_all = 0;  // requests ever, armed or not (the on-path control)
+    bool    armed          = false;  // while armed the requests are counted, and refused from refuse_at on
+    int64_t refuse_at      = -1;     // refuse every armed request from this index on; -1 refuses none
+    int     n_requests     = 0;      // requests made while armed
+    int     n_refused      = 0;
+    int     n_requests_all = 0;      // requests ever, armed or not (the on-path control)
+
+    bool pad_inputs = false;         // add input_pad bytes to each graph input; set by arm, cleared per fixture
 
     void arm(int64_t refuse_index) {
         armed      = true;
+        pad_inputs = true;
         refuse_at  = refuse_index;
         n_requests = 0;
         n_refused  = 0;
@@ -70,6 +78,9 @@ struct refusing_buft {
 };
 
 static refusing_buft g_buft;
+
+// more than the whole compute buffer of either fixture (about 0.1 and 1.1 MiB)
+static constexpr size_t input_pad = 4u * 1024 * 1024;
 
 static const char * rb_name(ggml_backend_buffer_type_t) {
     return "refusing_buft";
@@ -96,7 +107,8 @@ static size_t rb_max_size(ggml_backend_buffer_type_t) {
 }
 
 static size_t rb_alloc_size(ggml_backend_buffer_type_t, const ggml_tensor * tensor) {
-    return ggml_backend_buft_get_alloc_size(g_buft.inner, tensor);
+    const bool pad = g_buft.pad_inputs && tensor->op == GGML_OP_NONE;
+    return ggml_backend_buft_get_alloc_size(g_buft.inner, tensor) + (pad ? input_pad : 0);
 }
 
 static bool rb_is_host(ggml_backend_buffer_type_t) {
@@ -105,6 +117,17 @@ static bool rb_is_host(ggml_backend_buffer_type_t) {
 
 static ggml_backend_buffer_type_t rb_dev_get_buffer_type(ggml_backend_dev_t) {
     return &g_buft.self;
+}
+
+// the reserves the context ran, read from the lines it logs
+static int n_reserve_done   = 0;
+static int n_reserve_failed = 0;
+
+static void count_reserves(ggml_log_level, const char * text, void *) {
+    const std::string line = text;
+    n_reserve_done += line.find("reserve took") != std::string::npos;
+    n_reserve_failed += line.find("sched_reserve_nothrow:") != std::string::npos;
+    fputs(text, stderr);
 }
 
 static void install_refusing_buft() {
@@ -190,6 +213,9 @@ static int encode_n(llama_context * ctx, int n, int first_token) {
 template <typename Call> static void run_call(const char * name, llm_arch arch, Call call) {
     fprintf(stderr, "--- %s\n", name);
     g_buft.disarm();
+    g_buft.pad_inputs = false;
+    n_reserve_done    = 0;
+    n_reserve_failed  = 0;
 
     fixture    fx;
     const bool built = build_fixture(fx, arch);
@@ -200,11 +226,16 @@ template <typename Call> static void run_call(const char * name, llm_arch arch, 
     CHECK(g_buft.n_requests_all > 0,
           "%s: VOID: the wrapper saw no allocation while the fixture was built, it is not on the scheduler's path",
           name);
+    CHECK(n_reserve_done > 0, "%s: VOID: no line of a completed reserve while the fixture was built", name);
     CHECK(call(fx.ctx.get(), 4, 0) == 0, "%s: the control call on a healthy context failed", name);
-    CHECK(!fx.ctx->sched_need_reserve, "%s: a context that just ran a call still wants a reserve", name);
 
-    // the next call builds a fresh scheduler and reserves it
-    fx.ctx->sched_need_reserve = true;
+    // the quiet control: a call with nothing to reserve runs no reserve
+    n_reserve_done = n_reserve_failed = 0;
+    CHECK(call(fx.ctx.get(), 4, 4) == 0, "%s: the second control call failed", name);
+    CHECK(n_reserve_done + n_reserve_failed == 0, "%s: a call with nothing to reserve ran a reserve", name);
+
+    // the next call reserves again
+    llama_set_causal_attn(fx.ctx.get(), false);
 
     g_buft.arm(0);
     const int rc      = call(fx.ctx.get(), 4, 8);
@@ -213,14 +244,22 @@ template <typename Call> static void run_call(const char * name, llm_arch arch, 
 
     CHECK(refused >= 1, "%s: %d requests were refused, want at least 1 (VOID if 0)", name, refused);
     CHECK(rc == -2, "%s: returned %d after a refused reserve, want -2", name, rc);
-    CHECK(fx.ctx->sched_need_reserve, "%s: sched_need_reserve was not left set, the next call would not reserve", name);
+    CHECK(n_reserve_failed == 1 && n_reserve_done == 0, "%s: %d failed and %d completed reserves, want 1 and 0", name,
+          n_reserve_failed, n_reserve_done);
 
-    const int rc2 = call(fx.ctx.get(), 4, 16);
+    n_reserve_done = n_reserve_failed = 0;
+    const int rc2                     = call(fx.ctx.get(), 4, 16);
     CHECK(rc2 == 0, "%s: the call after the refusal returned %d, want 0", name, rc2);
-    CHECK(!fx.ctx->sched_need_reserve, "%s: the recovering call did not clear sched_need_reserve", name);
+    CHECK(n_reserve_done == 1, "%s: the call after the refusal completed %d reserves, want 1", name, n_reserve_done);
+
+    n_reserve_done = n_reserve_failed = 0;
+    const int rc3                     = call(fx.ctx.get(), 4, 20);
+    CHECK(rc3 == 0, "%s: the call after the recovery returned %d, want 0", name, rc3);
+    CHECK(n_reserve_done + n_reserve_failed == 0, "%s: the recovering call left the reserve pending", name);
 }
 
 int main() {
+    llama_log_set(count_reserves, nullptr);
     install_refusing_buft();
 
     run_call("decode", LLM_ARCH_LLAMA, decode_n);

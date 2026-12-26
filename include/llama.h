@@ -333,6 +333,10 @@ extern "C" {
         ggml_backend_buffer_type_t buft;
     };
 
+    // llama_model_params::kv_hint. Bit 2 is not used: flash attention has a hint of its own (flash_attn_type_hint).
+#define LLAMA_KV_HINT_SPLIT_STREAMS 1  // the context will have more than one KV stream (not kv_unified)
+#define LLAMA_KV_HINT_NOT_F16       4  // the K or the V cache type is not F16
+
     struct llama_model_params {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)
         ggml_backend_dev_t * devices;
@@ -385,12 +389,35 @@ extern "C" {
         // context may still be created with any n_ubatch.
         uint32_t n_ubatch_hint;
 
+        // the sequences the caller is about to create its context with for partial rollback of recurrent state
+        // (llama_context_params::n_rs_seq), 0 = none. A placement hint: a backend that plans device memory at load
+        // (SYCL) sizes the context state with it. The context may still be created with any n_rs_seq.
+        uint32_t n_rs_seq_hint;
+
+        // the logical batch and the number of sequences the caller is about to create its context with
+        // (llama_context_params::n_batch, n_seq_max), 0 = the context defaults. Placement hints: a backend that plans
+        // device memory at load (SYCL) sizes the MTP head's device rows with them. The context may still be created
+        // with any other values.
+        uint32_t n_batch_hint;
+        uint32_t n_seq_max_hint;
+
+        // LLAMA_KV_HINT_* bits: what the caller already knows about the KV cache of the context it is about to create
+        // that a backend's load-time placement cannot read from the model. A clear bit is "not known". A placement
+        // hint: the context may still be created any other way.
+        uint32_t kv_hint;
+
         // the flash_attn_type the caller is about to create its context with (llama_context_params::flash_attn_type).
         // A placement hint, read only when it is DISABLED: a backend that places weights at load (SYCL) then plans a
-        // larger per-op scratch zone, for attention without flash attention. AUTO can still turn out off when the
+        // larger per-op scratch zone, for attention without flash attention, and no decode KV room. AUTO can still turn out off when the
         // context resolves it; the load cannot know that, and the context's own memory check covers what the zone
         // lacks. The context may still be created with either.
         enum llama_flash_attn_type flash_attn_type_hint;
+
+        // The type of the context the caller creates for this model. A placement hint for the load's measure of
+        // that context. LLAMA_CONTEXT_TYPE_MTP, for a draft model in a file of its own, measures the draft context
+        // alone. LLAMA_CONTEXT_TYPE_DEFAULT measures a default context, and a second, MTP one when load_mtp is
+        // set and the model has a draft head.
+        enum llama_context_type ctx_type_hint;
     };
 
     struct llama_sampler_seq_config {

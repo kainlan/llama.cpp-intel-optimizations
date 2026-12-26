@@ -535,6 +535,163 @@ static void check_run_paths() {
     }
 }
 
+// the bytes a context's memory holds, over every buffer type it uses
+static size_t memory_bytes_of(const llama_context & ctx) {
+    size_t total = 0;
+    if (ctx.get_memory() != nullptr) {
+        for (const auto & [buft, size] : ctx.get_memory()->memory_breakdown()) {
+            total += size;
+        }
+    }
+    return total;
+}
+
+// A context that rolls recurrent state back (n_rs_seq, an MTP or other draft) holds more state than one that does not.
+// The load plans that memory from a measure context, so the measure at the caller's n_rs_seq_hint must report the
+// bytes the real context then allocates.
+static void check_rs_seq_state(llm_arch arch) {
+    const char * name = llm_arch_name(arch);
+
+    fixture fx;
+    if (!build_model(fx, arch)) {
+        CHECK(false, "%s: the model did not build", name);
+        return;
+    }
+    const llama_model & model = *fx.model;
+
+    llama_context_params cp = make_params(true);
+    cp.n_rs_seq             = 3;
+    llama_context_ptr real(llama_init_from_model(fx.model.get(), cp));
+    CHECK(real != nullptr, "%s: no real context", name);
+    if (!real) {
+        return;
+    }
+
+    const auto measured_state = [&](uint32_t n_rs_seq_hint) -> size_t {
+        const llama_load_measure_shape shape =
+            llama_load_measure_shape_resolve(cp.n_ctx, cp.n_ubatch, model.hparams.n_ctx_train, n_rs_seq_hint);
+        llama_measure_context_args args = cpu_args();
+        llama_context              measure(model, llama_load_measure_context_params(shape), &args);
+        return memory_bytes_of(measure);
+    };
+
+    const size_t real_state = memory_bytes_of(*real);
+    const size_t hinted     = measured_state(cp.n_rs_seq);
+    const size_t unhinted   = measured_state(0);
+    CHECK(unhinted < real_state, "%s: VOID, n_rs_seq does not grow the state: %zu against %zu", name, unhinted,
+          real_state);
+    CHECK(hinted == real_state, "%s: the load plans %zu bytes of context state, the context holds %zu", name, hinted,
+          real_state);
+}
+
+// A qwen4exp file that holds the MTP head and no trunk layer (llama.cpp-25du): the saved synthetic model without its
+// trunk blocks, trunk mixer and PLE table, and, as conversion/qwen4exp.py writes such a file, without the PLE keys.
+static std::string write_qwen4exp_head_only_file() {
+    gguf_context_ptr kv = get_gguf_ctx(LLM_ARCH_QWEN4EXP, true);
+    gguf_set_val_u32(kv.get(), "qwen4exp.nextn_predict_layers", 1);
+
+    llama_model_params mp                   = llama_model_default_params();
+    mp.progress_callback                    = silent_model_load_progress;
+    static ggml_backend_dev_t no_devices[1] = { nullptr };
+    mp.devices                              = no_devices;
+    mp.n_gpu_layers                         = 0;
+    mp.load_mtp                             = true;
+
+    tensor_data_params tp        = { 1234, 0.1f };
+    const std::string  full_path = "test-measure-context-qwen4exp-full.gguf";
+    const std::string  head_path = "test-measure-context-qwen4exp-head.gguf";
+    {
+        llama_model_ptr full(llama_model_init_from_user(kv.get(), set_tensor_data, &tp, mp));
+        if (full == nullptr) {
+            return "";
+        }
+        llama_model_save_to_file(full.get(), full_path.c_str());
+    }
+
+    ggml_context *   data   = nullptr;
+    gguf_init_params params = { /*.no_alloc =*/false, /*.ctx =*/&data };
+    gguf_context_ptr saved(gguf_init_from_file(full_path.c_str(), params));
+    if (saved == nullptr) {
+        return "";
+    }
+    ggml_context_ptr data_ptr(data);
+
+    // the next-n block is the last one
+    const int n_trunk = (int) gguf_get_val_u32(kv.get(), gguf_find_key(kv.get(), "qwen4exp.block_count")) - 1;
+
+    gguf_context_ptr head(gguf_init_empty());
+    gguf_set_kv(head.get(), kv.get());
+    for (int64_t i = gguf_get_n_kv(head.get()) - 1; i >= 0; --i) {
+        const std::string key = gguf_get_key(head.get(), i);
+        if (key.find(".ple.") != std::string::npos ||
+            key.find(".embedding_length_per_layer_input") != std::string::npos) {
+            gguf_remove_key(head.get(), key.c_str());
+        }
+    }
+    for (int64_t i = 0; i < gguf_get_n_tensors(saved.get()); ++i) {
+        const std::string name  = gguf_get_tensor_name(saved.get(), i);
+        const bool        block = name.compare(0, 4, "blk.") == 0;
+        const bool        keep  = block ?
+                                      name.find(".nextn.") != std::string::npos || atoi(name.c_str() + 4) == n_trunk :
+                                      name.compare(0, 9, "output_hc") != 0 && name.compare(0, 19, "per_layer_token_emb") != 0;
+        if (keep) {
+            gguf_add_tensor(head.get(), ggml_get_tensor(data, name.c_str()));
+        }
+    }
+    const bool written = gguf_write_to_file(head.get(), head_path.c_str(), false);
+    std::remove(full_path.c_str());
+    return written ? head_path : "";
+}
+
+// As a main model the head-only file is refused at load, with the reason; as a draft (the MTP hint) it loads.
+static void check_qwen4exp_head_only_load() {
+    const std::string path = write_qwen4exp_head_only_file();
+    CHECK(!path.empty(), "the head-only fixture was not written");
+    if (path.empty()) {
+        return;
+    }
+
+    struct load_case {
+        const char *       name;
+        bool               load_mtp;
+        llama_context_type hint;
+        bool               loads;
+    };
+
+    const load_case cases[] = {
+        { "a main model",                     false, LLAMA_CONTEXT_TYPE_DEFAULT, false },
+        { "a main model that keeps the head", true,  LLAMA_CONTEXT_TYPE_DEFAULT, false },
+        { "a draft",                          true,  LLAMA_CONTEXT_TYPE_MTP,     true  },
+    };
+    for (const load_case & c : cases) {
+        llama_model_params mp                   = llama_model_default_params();
+        mp.progress_callback                    = silent_model_load_progress;
+        static ggml_backend_dev_t no_devices[1] = { nullptr };
+        mp.devices                              = no_devices;
+        mp.n_gpu_layers                         = 0;
+        mp.load_mtp                             = c.load_mtp;
+        mp.ctx_type_hint                        = c.hint;
+
+        log_capture log;
+        log.start();
+        llama_model_ptr model(llama_model_load_from_file(path.c_str(), mp));
+        log.stop();
+
+        CHECK((model != nullptr) == c.loads, "%s: loaded %d", c.name, (int) (model != nullptr));
+        for (const std::string & line : log.lines) {
+            if (line.find("error") != std::string::npos) {
+                fprintf(stderr, "%s: %s", c.name, line.c_str());
+            }
+        }
+        bool named = false;
+        for (const std::string & line : log.lines) {
+            named = named || line.find("no trunk layers") != std::string::npos;
+        }
+        CHECK(named == !c.loads, "%s: the refusal names the missing trunk %d", c.name, (int) named);
+    }
+    std::remove(path.c_str());
+}
+
 int main() {
     // qwen4exp: llama_memory_hybrid_idx, whose indexer cache the measure builds on dummies like the others
     static const llm_arch archs[] = { LLM_ARCH_LLAMA, LLM_ARCH_GEMMA3, LLM_ARCH_MAMBA, LLM_ARCH_QWEN35,
@@ -551,6 +708,8 @@ int main() {
         }
     }
     check_run_paths();
+    check_rs_seq_state(LLM_ARCH_QWEN4EXP);
+    check_qwen4exp_head_only_load();
 
     // every memory kind without a no_alloc form: the architectures that reach one. A kind no fixture
     // reaches is covered by test-layer-shapes' by-kind table; this arm shows the measure's own mapping.

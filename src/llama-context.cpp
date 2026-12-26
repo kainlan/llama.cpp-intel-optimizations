@@ -8,6 +8,7 @@
 #include "llama-arch.h"
 #include "llama-auto-ubatch.h"
 #include "llama-batch.h"
+#include "llama-check-batch.h"
 #include "llama-context-tenant.h"
 #include "llama-ext.h"
 #include "llama-fused-landing.h"
@@ -19,6 +20,7 @@
 #include "llama-kv-cache.h"
 #include "llama-load-measure.h"
 #include "llama-measure-plan.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -26,6 +28,7 @@
 #include "llama-residency-fixpoint.h"
 #include "llama-sampler.h"
 #include "llama.h"
+#include "models/qwen4-kpool.h"
 
 #include <algorithm>
 #include <chrono>
@@ -179,6 +182,63 @@ static void * llama_context_sycl_proc_addr(ggml_backend_dev_t dev, const char * 
         return nullptr;
     }
     return ggml_backend_reg_get_proc_address(reg, name);
+}
+
+// the decode room of the KV, only the hybrid memory with the indexer has one
+static llama_kv_room * llama_context_kv_room(llama_memory_t memory) {
+    const auto * mem = dynamic_cast<const llama_memory_hybrid_idx *>(memory);
+    return mem != nullptr ? mem->get_room() : nullptr;
+}
+
+// what a graph updates in place besides the KV: the recurrent states
+static std::vector<ggml_tensor *> llama_context_recurrent_state(llama_memory_t memory) {
+    std::vector<ggml_tensor *> res;
+    if (const auto * mem = dynamic_cast<const llama_memory_hybrid *>(memory)) {
+        const llama_memory_recurrent * recr = mem->get_mem_recr();
+        for (const auto * list : { &recr->r_l, &recr->s_l, &recr->p_l, &recr->spk_l, &recr->spv_l, &recr->spgb_l }) {
+            std::copy_if(list->begin(), list->end(), std::back_inserter(res), [](ggml_tensor * t) { return t; });
+        }
+    }
+    return res;
+}
+
+// The graph recordings of the SYCL backends name the decode room's tensors: its release drops them.
+static void llama_context_wire_kv_room(llama_memory_t memory, const std::vector<ggml_backend_ptr> & backends) {
+    llama_kv_room * room = llama_context_kv_room(memory);
+    if (room == nullptr) {
+        return;
+    }
+    using invalidate_t = void (*)(ggml_backend_t, const char *);
+    std::vector<std::pair<ggml_backend_t, invalidate_t>> recorders;
+    for (const auto & backend : backends) {
+        auto invalidate = reinterpret_cast<invalidate_t>(
+            llama_context_sycl_proc_addr(ggml_backend_get_device(backend.get()), "ggml_backend_sycl_graph_invalidate"));
+        if (invalidate != nullptr) {
+            recorders.emplace_back(backend.get(), invalidate);
+        }
+    }
+    room->set_drop_recordings([recorders]() {
+        for (const auto & [backend, invalidate] : recorders) {
+            invalidate(backend, "kv-decode-room-release");
+        }
+    });
+
+    // the count of one library, for the graphs that the thread of the decode submits
+    using submits_t = uint64_t (*)();
+    for (const auto & backend : backends) {
+        auto submits = reinterpret_cast<submits_t>(llama_context_sycl_proc_addr(
+            ggml_backend_get_device(backend.get()), "ggml_backend_sycl_graph_exec_submits"));
+        if (submits != nullptr) {
+            room->set_submit_count(submits);
+            break;
+        }
+    }
+}
+
+llama_context::kv_room_release::~kv_room_release() {
+    if (llama_kv_room * room = llama_context_kv_room(memory.get())) {
+        room->drop_recordings();
+    }
 }
 
 static bool llama_context_backend_is_sycl(ggml_backend_t backend) {
@@ -728,9 +788,9 @@ static std::string llama_context_sycl_compute_refusal_text(const std::vector<ggm
     return text;
 }
 
-// llama.cpp-kpjw: opens the SYCL backend's scheduler-compute scope for its lifetime (see
-// llama_context::sycl_compute_scope_fn). A null function (no SYCL backend, or a library without the export) opens
-// nothing.
+// llama.cpp-kpjw: opens one of the SYCL backend's allocation scopes for its lifetime: the scheduler-compute scope (see
+// llama_context::sycl_compute_scope_fn) or the next-n rows' scope (llama_context::h_nextn_dev_alloc). A null function
+// (no SYCL backend, or a library without the export) opens nothing.
 struct sycl_compute_scope_guard {
     void (*fn)(bool);
 
@@ -1501,7 +1561,9 @@ llama_context::llama_context(
     if (model.arch == LLM_ARCH_DFLASH && params.ctx_other != nullptr &&
             params.ctx_other->get_model().hparams.n_pos_per_embd() > 1 &&
             hparams.rope_type == LLAMA_ROPE_TYPE_NEOX && model.layers[0].rope_freqs == nullptr) {
-        LLAMA_LOG_WARN("%s: DFlash draft has no rope sections but the target uses M-RoPE, using [%u, 0, 0, 0]\n", __func__, hparams.n_rot_full / 2);
+        if (!measure_only) {
+            LLAMA_LOG_WARN("%s: DFlash draft has no rope sections but the target uses M-RoPE, using [%u, 0, 0, 0]\n", __func__, hparams.n_rot_full / 2);
+        }
         auto & hparams_mut = const_cast<llama_model &>(model).hparams;
         hparams_mut.rope_sections = { (int) hparams.n_rot_full / 2, 0, 0, 0 };
         hparams_mut.rope_type     = llama_model_rope_type(&model);
@@ -1570,9 +1632,25 @@ llama_context::llama_context(
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
 
+    // The CPU reduction pins five ops of a layer whose key cache is host data; the layer decides, not the sequence count.
+    if (model.arch == LLM_ARCH_QWEN4EXP) {
+        cparams.qwen4_kpool_cpu = qwen4_kpool_cpu_enabled(getenv("LLAMA_QWEN4_KPOOL_CPU"));
+    }
+
     // only the PLE conv uses it, skip the probe for the other models
     cparams.fused_conv_2d_dw = true;
     cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
+    // Select the pre-fusion PLE graph before both placement measurement and runtime reservation.
+    if (model.arch == LLM_ARCH_QWEN4EXP && cparams.auto_fcdw) {
+        const char * im2col = getenv("LLAMA_QWEN4_PLE_IM2COL");
+        if (im2col && strcmp(im2col, "1") == 0) {
+            cparams.fused_conv_2d_dw = false;
+            cparams.auto_fcdw        = false;
+            if (!measure_only) {
+                LLAMA_LOG_INFO("%s: LLAMA_QWEN4_PLE_IM2COL=1, using im2col for PLE convolution\n", __func__);
+            }
+        }
+    }
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -1943,6 +2021,11 @@ llama_context::llama_context(
                 if (ggml_backend_set_n_threads_fn) {
                     set_n_threads_fns.emplace_back(backend.get(), ggml_backend_set_n_threads_fn);
                 }
+                auto set_check_batch_fn =
+                    (set_check_batch_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_set_check_batch");
+                if (set_check_batch_fn) {
+                    set_check_batch_fns.emplace_back(backend.get(), set_check_batch_fn);
+                }
             }
         }
 
@@ -2228,6 +2311,7 @@ llama_context::llama_context(
                                                  memory->memory_breakdown(), cparams.n_seq_max);
         }
 #endif
+        llama_context_wire_kv_room(memory.get(), backends);
     }
 
     // the measure-only context's one MEASURE, on a scheduler of its own: no ALLOC, no ladder, no publish
@@ -3864,7 +3948,9 @@ void llama_context::sched_new(sched_reserve_state & state, const sched_params & 
     if (parent != nullptr) {
         sched_child = true;
 
-        LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context\n", __func__);
+        if (!measure_only) {
+            LLAMA_LOG_INFO("%s: sharing the compute buffers of the parent context\n", __func__);
+        }
 
         // the first reservation can grow the shared compute buffers
         sched_sync_family();
@@ -3944,7 +4030,9 @@ llama_context * llama_context::sched_shared_parent() const {
 
     // a draft graph can overwrite the experts that the parent keeps between decode steps
     if (parent->moe_cache && parent->moe_cache->borrow_active()) {
-        LLAMA_LOG_INFO("%s: the MoE cache uses the parent compute buffers, not sharing them\n", __func__);
+        if (!measure_only) {
+            LLAMA_LOG_INFO("%s: the MoE cache uses the parent compute buffers, not sharing them\n", __func__);
+        }
         return nullptr;
     }
 
@@ -3955,7 +4043,9 @@ llama_context * llama_context::sched_shared_parent() const {
     // the meta backend (split mode tensor) keeps the per-device tensors of a graph in the compute buffer and recycles them
     // when it builds another graph, so every allocation in a shared buffer would force both contexts to rebuild their graphs
     if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || parent->get_model().split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-        LLAMA_LOG_INFO("%s: split mode tensor, not sharing the parent compute buffers\n", __func__);
+        if (!measure_only) {
+            LLAMA_LOG_INFO("%s: split mode tensor, not sharing the parent compute buffers\n", __func__);
+        }
         return nullptr;
     }
 
@@ -3967,7 +4057,9 @@ llama_context * llama_context::sched_shared_parent() const {
     }
 
     if (!ok) {
-        LLAMA_LOG_INFO("%s: the parent context uses other backends, not sharing its compute buffers\n", __func__);
+        if (!measure_only) {
+            LLAMA_LOG_INFO("%s: the parent context uses other backends, not sharing its compute buffers\n", __func__);
+        }
         return nullptr;
     }
 
@@ -4472,6 +4564,7 @@ sched_reserve_result llama_context::sched_reserve_impl(sched_reserve_mode mode, 
         mctx.reset();
         memory.reset();
         memory.reset(model.create_memory(params_mem, state.cparams));
+        llama_context_wire_kv_room(memory.get(), backends);
         mctx = memory->init_full();
         if (!mctx) {
             return { sched_reserve_status::FAILED, "failed to initialize memory with transposed V" };
@@ -5260,8 +5353,8 @@ static llama_sycl_l4_procs llama_load_stage_procs(const llama_model & model) {
 // One load stage's measure, shared by the probe, admitted and late stages: the weights' stand-ins, the measure at
 // `stage` and its trace. A result that is not `ok` measured nothing the stage can fold, and carries why (a refused
 // stand-in buffer refuses by name like any measure failure). The stand-ins are size-0 buffers that only let the
-// measure context see a buffer on every weight, so they end with the measure. Each stage keeps its gate before this
-// and its fold after it.
+// measure context see a buffer on every weight, so they end with the measure. A loaded MTP head adds the draft
+// context's measure to the target's. Each stage keeps its gate before this and its fold after it.
 static llama_load_measure_result llama_load_stage_measure(const llama_model &                            model,
                                                           const llama_load_measure_shape &               shape,
                                                           uint64_t                                       load_txn,
@@ -5273,8 +5366,27 @@ static llama_load_measure_result llama_load_stage_measure(const llama_model &   
         out.refusal = llama_load_measure_refusal_text(stage, -1, "a weight stand-in buffer was refused");
         return out;
     }
-    llama_load_measure_result measured = llama_load_measure(model, shape, load_txn, stage);
+    llama_load_measure_result measured   = llama_load_measure(model, shape, load_txn, stage);
+    ggml_backend_dev_t        output     = model.dev_output();
+    int32_t                   output_dev = -1;
+    size_t                    nextn      = 0;
+    if (output != nullptr && llama_context_dev_is_sycl(output)) {
+        output_dev = llama_context_sycl_device_index(output, -1);
+        nextn      = llama_load_measure_nextn_dev_bytes(
+            model.hparams.n_embd_nextn(), model.get_n_batch_hint(), model.get_n_seq_max_hint(), shape.n_ctx,
+            ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(output)));
+    }
+    llama_load_measure_count_draft(
+        measured, model.get_load_mtp(), model.hparams.n_layer_nextn, shape,
+        [&](const llama_load_measure_shape & draft_shape) {
+            return llama_load_measure(model, draft_shape, load_txn, stage);
+        },
+        output_dev, nextn);
     llama_load_measure_log_trace(measured);
+    if (!measured.draft_uncounted.empty()) {
+        LLAMA_LOG_WARN("[LOAD-PLAN] the draft context is not counted in the compute term: %s\n",
+                       measured.draft_uncounted.c_str());
+    }
     return measured;
 }
 
@@ -6083,10 +6195,27 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(), cparams.n_batch + cparams.n_seq_max);
+    h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_nextn(),
+                                     llama_h_nextn_dev_rows(cparams.n_batch, cparams.n_seq_max));
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 
-    buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(), ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
+    // A SYCL load planned RUNTIME room for these rows; the buffer allocated inside the backend's scope takes it
+    void (*nextn_scope)(bool) = nullptr;
+#if defined(GGML_USE_SYCL) || defined(GGML_BACKEND_DL)
+    if (llama_context_dev_is_sycl(h_nextn_dev_dev)) {
+#    ifdef GGML_USE_SYCL
+        nextn_scope = &ggml_backend_sycl_planned_nextn_alloc_scope;
+#    else
+        nextn_scope = reinterpret_cast<void (*)(bool)>(
+            llama_context_sycl_proc_addr(h_nextn_dev_dev, "ggml_backend_sycl_planned_nextn_alloc_scope"));
+#    endif
+    }
+#endif
+    {
+        sycl_compute_scope_guard scope(nextn_scope);  // the same enter/leave guard, on the next-n rows' scope
+        buf_h_nextn_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_h_nextn_dev.get(),
+                                                                       ggml_backend_dev_buffer_type(h_nextn_dev_dev)));
+    }
     if (!buf_h_nextn_dev) {
         return fail("failed to allocate the h_nextn device buffer");
     }
@@ -6315,11 +6444,102 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+void llama_context::reserve_kv_room(llama_kv_room * room, const char * why) {
+    auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    GGML_ASSERT(mem != nullptr);
+
+    sched_sync_family();
+
+    std::vector<size_t> sizes_prev;
+    for (ggml_backend_t backend : backend_ptrs) {
+        sizes_prev.push_back(ggml_backend_sched_get_buffer_size(sched.get(), backend));
+    }
+
+    const llama_kv_form form = room->get_form();
+
+    bool reserved = false;
+    try {
+        const llama_memory_context_ptr mctx = mem->init_reserve_room();
+        room->set_form(LLAMA_KV_FORM_ROOM);
+        // the largest step of a stay: a check batch, every row an output
+        reserved =
+            graph_reserve(llama_kv_room_steps::MAX_ROWS, 1, llama_kv_room_steps::MAX_ROWS, mctx.get()) != nullptr;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+    }
+    // the reserve context left the host form behind
+    room->set_form(form);
+
+    if (!reserved) {
+        // the step still allocates its own graph, the next decode reserves the host worst case again
+        LLAMA_LOG_ERROR("%s: failed to reserve the graph of the decode room\n", __func__);
+        sched_need_reserve = true;
+        return;
+    }
+    kv_room_planned = true;
+
+    std::string sizes;
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        const size_t size = ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[i]);
+        if (size > sizes_prev[i]) {
+            backend_buf_exp_size[i] = size;
+        }
+        sizes += format(", %s compute %.2f -> %.2f MiB", ggml_backend_buft_name(backend_buft[i]),
+                        sizes_prev[i] / 1024.0 / 1024.0, size / 1024.0 / 1024.0);
+    }
+    LLAMA_LOG_WARN("llama_kv_room: %s: graph reserved at %u cells%s\n", why, room->get_n_cells(), sizes.c_str());
+}
+
+void llama_context::set_check_batch(bool check_batch) {
+    for (const auto & [backend, set_fn] : set_check_batch_fns) {
+        set_fn(backend, check_batch);
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    llama_kv_room * room_before      = llama_context_kv_room(memory.get());
+    const bool      room_was_running = room_before != nullptr && room_before->get_stay().is_running();
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    llama_kv_room * room = llama_context_kv_room(memory.get());
+
+    // apply() has chosen the form of this ubatch: a stay that begins, or a reserve since the last one, plans the room
+    if (room != nullptr && mctx != nullptr && room->get_form() == LLAMA_KV_FORM_ROOM) {
+        const bool entered = !room_was_running;
+        if (entered || !kv_room_planned) {
+            reserve_kv_room(room, entered ? "move in" : "reserve again");
+        }
+    }
+
+    // the shadow of the decode room (GGML_SYCL_KV_DECODE_ROOM_SHADOW): graphs of this ubatch that run before its own
+    if (room != nullptr && mctx != nullptr && room->shadow_due()) {
+        const auto pass = [&](llama_kv_form form, ggml_backend_sched_eval_callback eval, void * eval_data) {
+            room->set_form(form);
+
+            auto * pass_res = get_gf_res_prev();
+            pass_res->reset();
+            ggml_backend_sched_reset(sched.get());
+            ggml_backend_sched_set_eval_callback(sched.get(), eval, eval_data);
+
+            auto * pass_gf = model.build_graph(graph_params(pass_res, ubatch, mctx, gtype));
+            if (!pass_gf || !pass_res->allocate_with_inputs(&ubatch, [&] { return sched_alloc_graph(pass_gf); })) {
+                return false;
+            }
+            pass_res->set_inputs(&ubatch);
+            if (pass_res->inputs_failed() || graph_compute(pass_res->get_gf(), false) != GGML_STATUS_SUCCESS) {
+                return false;
+            }
+            ggml_backend_sched_synchronize(sched.get());
+            return true;
+        };
+        gf_res_prev_active = nullptr;  // the passes use its graph, the step builds its own again
+        room->shadow_step(llama_context_recurrent_state(memory.get()), pass);
+        room->set_form(LLAMA_KV_FORM_ROOM);
     }
 
     auto * res = get_gf_res_prev();
@@ -6358,6 +6578,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        std::vector<const ggml_tensor *> sources;
+        if (room != nullptr) {
+            sources = llama_sched_copies_sources(gf);
+        }
+
         if (!res->allocate_with_inputs(&ubatch, [&] { return sched_alloc_graph(gf); })) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
@@ -6366,6 +6591,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
+        }
+
+        if (room != nullptr) {
+            gf_prev_copies = llama_sched_copies_count(gf, sources);
         }
 
         gf_res_prev_active = res;
@@ -6387,11 +6616,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
+    const bool     count_step   = room != nullptr && (ubatch.n_tokens == 1 || room->is_check_batch());
+    const uint64_t submits_from = count_step ? room->count_submits() : 0;
+
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    if (count_step) {
+        room->note_step(ubatch.n_tokens, ggml_backend_sched_get_n_splits(sched.get()), gf_prev_copies,
+                        room->count_submits() - submits_from);
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -7033,7 +7270,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        const bool check_batch =
+            llama_is_check_batch(n_tokens_all, n_outputs_all, ubatch.n_tokens, ubatch.n_seqs_unq, cparams.causal_attn,
+                                 cparams.embeddings, !balloc->get_parents().empty(), model.hparams.n_expert > 0);
+        const bool draft_call =
+            llama_is_draft_call(cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP, n_tokens_all, ubatch.n_seqs_unq);
+
+        const llm_graph_result * res = nullptr;
+        {
+            const llama_check_batch_mark mark([this](bool on) { set_check_batch(on); }, check_batch || draft_call);
+
+            // the decode room admits a check batch by its mark; a draft call is none
+            const llama_check_batch_mark mark_room(
+                [this](bool on) {
+                    if (llama_kv_room * room = llama_context_kv_room(memory.get())) {
+                        room->set_check_batch(on);
+                    }
+                },
+                check_batch);
+
+            res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        }
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -7745,6 +8002,11 @@ ggml_cgraph * llama_context::graph_reserve(sched_reserve_state &          state,
     }
 
     ggml_backend_sched_reset(state.sched.get());
+
+    // this reserve replaces the plan of the decode room, if there was one
+    if (!state.measure) {
+        kv_room_planned = false;
+    }
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
     for (auto & res : state.gf_res_prev) {

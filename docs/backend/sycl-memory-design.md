@@ -511,17 +511,11 @@ and its Graph-scratch shape. The dense inputs are stored in the planned-term tab
 All of it goes with the announcement, so the draft's own load reads only its own figures.
 
 - ONEDNN holds the larger of the two whole pairs and the larger Graph floor (`zone_onednn_plan_keep`).
-- RUNTIME's requirement counts one dense set, each input's maximum over the models, so the widest Q8_1 row of either is
-  paired with the largest micro-batch of either. No context holds that set. A context claims, draws and holds its own
-  model's plan (`unified_cache_get_planned_context_dense_scratch`), and since none of those can spill, the zone holds
-  their sum: the sizing raises it to the sum where that is more than the one set and the compute term
-  (`zone_runtime_unspillable_bytes`), a kept zone is checked against it, a new context must fit its own plan beside the
-  other models' (`unified_cache_dense_scratch_runtime_fit`), and the hold is the sum of what each context has not drawn
-  and, while a draft is announced, the draft's set (`unified_cache_hold_announced_draft_scratch`), so that the target's
-  compute buffers leave it room. The sum has one set per model: two contexts of one model (an MTP draft context made
-  from the target's own model) draw two, and the second is not counted. A DFlash draft without its own head or
-  embeddings reads the target's, which its plan does not count: the graph entry then asks for more than the plan, and
-  RUNTIME serves it or the graph is refused by name.
+- A context claims, draws and holds its own model's plan (`unified_cache_get_planned_context_dense_scratch`), and none
+  of it can spill. The zone holds every model's plan once for each context of that model ("Every context of every
+  model", below). The announced draft counts as a model with one context, and its set is held while the target opens. A
+  DFlash draft without its own head or embeddings reads the target's, which its plan does not count: the graph entry
+  then asks for more than the plan, and RUNTIME serves it or the graph is refused by name.
 - Of the draft's load, RUNTIME is told the dense scratch alone. The draft's MoE, state and non-FA scratch terms (the
   last in SCRATCH) are not announced, so a draft that needs more of one than the target does meets zones sized
   without it.
@@ -745,6 +739,16 @@ is left; the ring then needs the loan below. The staged-type mask the room is
 sized over is the type half of the executor's staged claim: the mask and the
 claim ask one helper, `ggml_sycl_moe_pp_batched_claims_staged_type`, and the
 backend fills the mask, with the group cap, where it copies the inventory in.
+
+**What "free for KV" holds at context open (llama.cpp-67su).** The figure in the KV re-placement line is the shared
+zone's live free bytes, less a decode KV room that no context holds yet. It is not spare room. With Qwen4-35B Q8_0
+on the B70 at the full context (run of `f69e79844f`, no decode room), its 87.2 MiB were three load-plan terms: the
+72.25 MiB ring room above (68 slots of 1,114,112 B, allocated at each prompt), the 12.5 MiB of device KV charged at
+the planning `n_ctx` of 512 (10 layers of 1,310,720 B, never allocated because this context's KV went to host), and
+the 2.5 MiB the triplet pack left, less than one 3,342,336 B triplet. The same sum gives the 84.9 MiB of the decode
+room run and the 85.9 MiB of the older 6,604-triplet run, with remainders of 0.1 and 1.2 MiB. The pack may not count
+the ring room: the prompt's reserve would then be refused. It does not count the 12.5 MiB either, because the plan
+is made before the context's shape is known.
 
 **The loan and the refill.** A loan lends resident expert triplets to the ring
 when the planned room is not held or falls short.
@@ -2275,10 +2279,10 @@ those with no caller today included; a new `moe_ptrs_ptr(` site; a new dispatch-
 bundle, or one whose retain of its kind is gone; a table read or built in `mmvq.cpp`, or a call of the MMVQ entry (R1)
 that is not behind its caller's null check, or an entry that no longer refuses a null table; R5d's block becoming
 reachable; a break in R12's owner chain or in R13's; a new `return` or `throw` in R13's executor after its first repack;
-in R2, R5a, R8, R9 or R10, a `moe_ptr_table_bundle_hold` no longer declared directly before the dispatch, on the weight
-whose table it reads, a hold statement that no longer hands each hold its dispatch's event (R2 and R8-R10: or a barrier
-on `ctx.stream()`), a condition or an exit put before that statement, or a reader back on a snapshot of its own; in R1,
-a hold no longer declared in the entry's own block directly before its compact-list build, a `return false;`,
+in R2, R5a, R8, R9, R10 or R14, a `moe_ptr_table_bundle_hold` no longer declared directly before the dispatch, on the
+weight whose table it reads, a hold statement that no longer hands each hold its dispatch's event (R2 and R8-R10: or a
+barrier on `ctx.stream()`), a condition or an exit put before that statement, or a reader back on a snapshot of its own;
+in R1, a hold no longer declared in the entry's own block directly before its compact-list build, a `return false;`,
 `return true;`, `throw`, `goto` or `co_return` added between the hold and its hand-off (a `return` of a computed value
 is not read), or a hand-off that no longer hands the hold, and the compact list's snapshot, one barrier in that block
 after the kernel switch (a submission added after the hand-off is not read); a change to that hold's type (in
@@ -2290,8 +2294,8 @@ that no longer drops the cached bundle; a change to R13's lease hold, whose row 
 can return or throw having dropped replaced leases (its restore guard and its reserve are pinned by text); in
 `try_xmx_sorted_moe` (R3), a cache view, a read of the storage records' payload by expert or a per-expert dispatch (the
 removed R3b), a refusal after the last fused attempt that is gone or followed by more work, or a failing exit that no
-longer holds the batch's leases and the owned scratch behind its barrier before the scratch is released. The cover
-forms read are a `retain_handles_until_event` call or a dispatch-bundle snapshot in the bodies of R8-R10's dispatchers,
+longer holds the batch's leases and the owned scratch behind its barrier before the scratch is released. The cover forms
+read are a `retain_handles_until_event` call or a dispatch-bundle snapshot in the bodies of R8-R10's dispatchers,
 whatever then holds the snapshot's handles; a catch, a drain, a retain, a publication with
 `retain_handles_until_event_or_keep` or a `keep_handles_after_failed_wait` in R13's executor; and an object of R5b's
 retention guard type in any function, or of `moe_ptr_table_bundle_hold` in any function of the backend's production
@@ -2309,16 +2313,17 @@ the case. Row R13 and "R13's exits" are a second: they are read at the tip of th
 (`llama.cpp-4zsk`). Rows R5a, R8, R9 and R10 are a fourth: they are read at the tip of the branch that adds the decode
 readers' bundle hold (`llama.cpp-xhqt`), except the hold type's own line. Rows P7, R1, R2 and R5c, and that line
 (`common.hpp` 2469), are a fifth: they are read at the tip of the branch that adds the prompt readers' holds and moves
-the type to `common.hpp` (`llama.cpp-9c1l`). Row R3b, the failing-exit sentences of row R3, and the two paragraphs
-"Where a table's contents come from" and "A slot as a counted holder" give no line numbers: they name functions and
-quote the code. The paragraphs are read at master d4afdf0442; row R3b and R3's failing-exit sentences at the tip of
-the branch that removes R3b (`llama.cpp-qt6x`).
-Every other row keeps the numbers read at the anchor above. Cites are `gs` = `ggml/src/ggml-sycl/ggml-sycl.cpp`,
-`uc`/`uh` = `unified-cache.cpp`/`.hpp`, `mw` = `moe-mmid-workspace.cpp`. Lines drift: re-find each by its function.
+the type to `common.hpp` (`llama.cpp-9c1l`). Rows R3b and R14, the failing-exit sentences of row R3, and the two
+paragraphs "Where a table's contents come from" and "A slot as a counted holder" give no line numbers: they name
+functions and quote the code. The paragraphs are read at master d4afdf0442; row R3b and R3's failing-exit sentences at
+the tip of the branch that removes R3b (`llama.cpp-qt6x`); row R14 at the tip of the branch that adds the fused decode
+block (`llama.cpp-87g7`). Every other row keeps the numbers read at the anchor above. Cites are `gs` =
+`ggml/src/ggml-sycl/ggml-sycl.cpp`, `uc`/`uh` = `unified-cache.cpp`/`.hpp`, `mw` = `moe-mmid-workspace.cpp`. Lines
+drift: re-find each by its function.
 
 **A barrier grade covers a reader only on the barrier's own queue.** A barrier with no wait list completes after every
 command submitted to its queue before it, and orders nothing on another queue. Every one-queue barrier below (P3, P5,
-R1, R3, R7, R11, and the fallbacks of R2, R5c, R8, R9 and R10) goes on `ctx.stream()`
+R1, R3, R7, R11, the fallbacks of R2, R5c, R8, R9 and R10, and R14's hold destructors) goes on `ctx.stream()`
 (`ggml_backend_sycl_context::stream()` in `common.hpp`: the device's execution queue, or its default queue before the
 cache exists) or on `ggml_sycl_execution_queue_for_device(device)`, which is the same execution queue, and every reader
 row submits its kernel on `ctx.stream()` (R12 through `exact_queue = ctx.stream()`, gs 97454). A reader moved to
@@ -2343,7 +2348,7 @@ another queue loses its barrier cover.
 `ggml_sycl_release_moe_expert_layout_subset` (gs 77782) and by the tiled-target release in phase materialization (gs
 78132). Among their callers is the prompt-down transient SOA release inside `ggml_sycl_mul_mat_id` (gs 100702, 102956).
 A kernel queued before a P10 release is covered only by a lease held elsewhere: its own bundle hold (R1, R2, R5a,
-R8-R10) or bundle or operand retain (R3, R5b, R7); its own record (R11); its own owner (R12, and the prompt fusion
+R8-R10, R14) or bundle or operand retain (R3, R5b, R7); its own record (R11); its own owner (R12, and the prompt fusion
 executor's owner bundle); the per-expert prompt path's own expert leases (R5c, which reads no table: its kernels read
 each expert's own storage, and it retains those leases and a snapshot of the bag before its prompt-down release); or,
 for the prompt-down release in the batched executor, the op's expert leases, which R13's repacks read on the WOQ arm and
@@ -2393,16 +2398,15 @@ Test only: `ggml_sycl_retain_moe_ptr_table_leases_until_event` (gs 74026), whose
 immutable bundle per table and device. When none is cached it builds one under the table's bundle mutex (gs 73963):
 the bag's leases and the table's own handle (a snapshot that compares no identities, gs 73973-73974), then the handle
 of every slot that has one (gs 73975-73981). The slots are there because the bag holds the latest upload's slots only
-(P1), while the full-local table that R5a, R5b and R8-R10 read is checked against the slots, never the bag: every slot
-must hold a handle with identity that resolves on the card in the layout (`moe_fusion_full_local_ptr_table`, gs
+(P1), while the full-local table that R5a, R5b, R8-R10 and R14 read is checked against the slots, never the bag: every
+slot must hold a handle with identity that resolves on the card in the layout (`moe_fusion_full_local_ptr_table`, gs
 74575-74589). A slot an earlier upload wrote is named by the table and leased by nothing in the bag. A slot the latest
-upload wrote is held twice, one extra reference to what the bag keeps alive. A bundle with handles is cached (gs
-73987), so a reader's retain adds one reference to it, not a copy of each handle. An empty one is not cached; a null
-one comes back only when the extra has no weight extension (gs 73959-73961); and
-`retain_shared_handles_until_event_or_keep` holds nothing for either (`mem-handle.cpp` 3022-3028). Every writer of a
-slot drops the cached bundle, so the next reader builds it from the slots as they are then. A drop moves the bundle out
-under the mutex and destroys it after the lock (`common.hpp` 4051-4092); a kernel that retained it keeps its own
-reference.
+upload wrote is held twice, one extra reference to what the bag keeps alive. A bundle with handles is cached (gs 73987),
+so a reader's retain adds one reference to it, not a copy of each handle. An empty one is not cached; a null one comes
+back only when the extra has no weight extension (gs 73959-73961); and `retain_shared_handles_until_event_or_keep` holds
+nothing for either (`mem-handle.cpp` 3022-3028). Every writer of a slot drops the cached bundle, so the next reader
+builds it from the slots as they are then. A drop moves the bundle out under the mutex and destroys it after the lock
+(`common.hpp` 4051-4092); a kernel that retained it keeps its own reference.
 
 | Slot writer | Slot write | Where it drops the cached bundle |
 |---|---|---|
@@ -2426,10 +2430,10 @@ traced. A host chunk lease's copy also takes the pinned pool's mutex (`pinned-po
 so a path that holds the pinned pool's mutex must not take a bundle mutex either; whether one does was not traced. Most
 slot writes do not take the bundle mutex (the bag's writers do); that no slot write runs while a builder reads was not
 traced. Nor was a second window: that no other thread writes a slot between a reader's call of the cached bundle's
-getter, which R1, R2, R5a, R5b and R8-R10 make before their dispatch (R1: before its compact-list build), and the
+getter, which R1, R2, R5a, R5b, R8-R10 and R14 make before their dispatch (R1: before its compact-list build), and the
 dispatch's last read of the table, or the bundle that call built could miss an expert the dispatched kernel reads. For
-R1, R2, R5a and R8-R10 the reader's own thread writes none before the dispatch returns: each hold directly precedes its
-dispatch (R1's, its compact-list build), and neither the dispatchers nor the MMVQ entry write a slot. One it writes
+R1, R2, R5a, R8-R10 and R14 the reader's own thread writes none before the dispatch returns: each hold directly precedes
+its dispatch (R1's, its compact-list build), and neither the dispatchers nor the MMVQ entry write a slot. One it writes
 after that, with the kernel still queued, changes nothing the kernel reads: every write of the table's contents (P1's
 and P2's uploads and the in-place fill of `ggml_sycl_ensure_moe_ptr_table`) is queued on `ctx.stream()`, the in-order
 stream the kernel is on, so it runs after the kernel; a table moved to a new allocation retires the old one behind a
@@ -2458,6 +2462,7 @@ rest on slot writes running on the thread that runs the ops or at graph and mode
 | R11 | Hybrid decode event-chained route (`ggml_sycl_moe_hybrid_decode_event_chained`, gs 93010): the table of its own record (`moe_hybrid_decode_record`, gs 92254-92282), copied into planned scratch (gs 93217) and dispatched by `mmvq_moe_batched_dispatch` (gs 93223) | The record holds every expert's lease; a replaced or patched record's handles are retained behind a barrier on `ctx.stream()` (gs 92889, 92911, 92931, 92968) | **Barrier on the stream**, through its own record. Not the bag, so a P10 release does not touch it. |
 | R12 | MMID direct route in `ggml_sycl_mul_mat_id`: the extra's table from `ggml_sycl_upload_moe_retained_ptr_table_from_batch(..., skip_host=true)` (gs 97415-97420) goes to `mmvq_submit_q1_nvfp4_aos_id_admitted` (gs 97619; `mmvq.cpp` 24584) | Its private table owner holds the table handle and each card operand's lease until the route's terminal host task releases its admission bundle ("R12's owner" below) | **Event-bound**, through its own owner; not the bag, so a P10 release does not touch it |
 | R13 | Prompt oneDNN batched executor of `ggml_sycl_mul_mat_id` (the WOQ repacks and the f16 dequants): a host vector of the experts' pointers (gs 102507-102511) goes to the NVFP4, XMX_TILED or SOA batched repack (gs 102525, 102536, 102541), which copies it by value into kernel arguments (`convert.cpp` 2818-2821, 2686-2689, 2082-2085). On the f16 arm, each expert's pointer goes to its dequant, singly or in a batched launch: the batched dequant (`dequant_phase_batched`, gs 102671-102716) hands `ggml_sycl_dequant_batch_to_fp16` (gs 102701) up to 128 of them in a host array (`dequant_srcs`, gs 102683-102688), and the entry copies them by value into its kernel's arguments (`dequant_src_table`, `convert.cpp` 3139-3147, 3569-3576); no device table holds them. Until `llama.cpp-daee` that dequant read a device table of the pointers, `dequant_src_ptrs_dev`, filled once, or per phase when the window streamed. These lines are read at the tip of the branch that adds the executor's lease hold (`llama.cpp-ll1y`) | Each expert's route lease (a deferred expert's is its ring slot's handle, gs 102913), kept in `active_experts` and held by `lease_hold`, whose type is defined and whose object is declared right after the first-submission mark (gs 102338-102421). On success the leases are retained to the done marker. On any other exit, an exception included, they are retained to a barrier behind the submitted GEMMs ("R13's exits" below) | **Event-bound** on every exit, through the route's own expert leases; not the bag. When the barrier or the publication itself throws on an exception exit, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which); the scratch slot is then settled by the claim's own destructor, as it was before the hold |
+| R14 | The Qwen4 fused decode MoE block, `ggml_sycl_qwen4_decode_moe_try` (`qwen4-decode-moe.cpp`; on unless `GGML_SYCL_QWEN4_FUSED_DECODE=0`): the gate, up and down tables from `ggml_sycl_moe_decode_direct_table` (R8's table source) go to the block's router, gate-up and down launches (`ggml_sycl::qwen4_moe::launch`), of which the last two read them. | Before the launches, one `moe_ptr_table_bundle_hold` per table (gate, up, down) takes that table's cached bundle. Right after the launches, each hold is handed the last launch's event and publishes a copy of its bundle with `retain_shared_handles_until_event_or_keep`. A launch that throws a `sycl::exception` after an earlier one was queued drains the queue inside `launch` (a host wait, on the throwing path alone, which covers the dense weights' leases too) and leaves through the holds' destructors, which hold each bundle to a barrier on `ctx.stream()`. | **Event-bound** (the last launch's event; the launches share one in-order stream), the slots' experts included, on every exit. On an exception, bound to a barrier on the stream. When that barrier or the publication itself throws, **kept** (parked, or leaked), not released, unless not even the leak can be allocated (the hold's ERROR line says which). |
 
 **Why R5d never runs.** `const bool moe_hybrid_with_plan` is declared once (gs 97960). The outer
 `if (moe_hybrid_with_plan) {` (gs 98239-100616) opens a second `if (moe_hybrid_with_plan) {` (gs 98246-99942), so that
@@ -2590,21 +2595,22 @@ queued: an arena-owned entry goes back to its zone at once. Each of the four dec
 and R2, now takes its table's cached bundle into a `moe_ptr_table_bundle_hold` before its dispatch (R1: before its
 compact-list build). Right after the dispatch, whatever it reported, the hold publishes it to the dispatch's event, or,
 for R2 and R8-R10, to a barrier on `ctx.stream()` when the dispatcher set none; R1 hands it one barrier on its stream
-after its kernels. On every other exit, an exception or one of R1's refusals included, the hold's destructor publishes
-it to a barrier on that stream (rows R1, R2, R5a, R8-R10). The bundle holds the bag's leases, the table's own handle and
-every slot's handle ("The cached bundle" above). The slots' handles are what make it every expert the table names: the
-full-local table is checked against the slots, and a slot an earlier upload wrote has no lease in the bag. Neither the
-dispatchers (`mmvq.cpp` names the slots once, a read at 1850; `moe-bf16-direct.cpp` not at all) nor the MMVQ entry, nor
-anything between a hold's declaration and its dispatch writes a slot (the hold directly precedes the dispatch, or R1's
-compact-list build), no other thread writes one there (a premise, not traced, named after the slot-writer table above),
-and every slot writer drops the cached bundle, so the bundle a reader holds was built from the slots its kernel's table
-was uploaded from. The one table write that was taken from the storage records, not the slots (P7's), could not run and
-is removed. A record and its slot need not name the same entry, and do not always: what a table names comes from the
-slots alone ("Where a table's contents come from" below). Each handle in the bundle is a counted holder, so a drop that
-runs before the kernel is done skips the entries it holds (uc 13116), as long as nothing resolves that handle in place
-after its entry was retired ("A slot as a counted holder" below). Whether a layout release can run while one of those
-kernels is queued was not traced; if one does, the held bundle still holds every expert that kernel's table names. R5d
-is still unreachable; made reachable, it needs its own bundle retain.
+after its kernels. R14 takes its three tables' bundles before its first launch and publishes them to the last launch's
+event. On every other exit, an exception or one of R1's refusals included, the hold's destructor publishes
+it to a barrier on that stream (rows R1, R2, R5a, R8-R10, R14). The bundle holds the bag's leases, the table's own
+handle and every slot's handle ("The cached bundle" above). The slots' handles are what make it every expert the table
+names: the full-local table is checked against the slots, and a slot an earlier upload wrote has no lease in the bag.
+Neither the dispatchers (`mmvq.cpp` names the slots once, a read at 1850; `moe-bf16-direct.cpp` not at all) nor the MMVQ
+entry, nor anything between a hold's declaration and its dispatch writes a slot (the hold directly precedes the
+dispatch, or R1's compact-list build), no other thread writes one there (a premise, not traced, named after the
+slot-writer table above), and every slot writer drops the cached bundle, so the bundle a reader holds was built from the
+slots its kernel's table was uploaded from. The one table write that was taken from the storage records, not the slots
+(P7's), could not run and is removed. A record and its slot need not name the same entry, and do not always: what a
+table names comes from the slots alone ("Where a table's contents come from" below). Each handle in the bundle is a
+counted holder, so a drop that runs before the kernel is done skips the entries it holds (uc 13116), as long as nothing
+resolves that handle in place after its entry was retired ("A slot as a counted holder" below). Whether a layout release
+can run while one of those kernels is queued was not traced; if one does, the held bundle still holds every expert that
+kernel's table names. R5d is still unreachable; made reachable, it needs its own bundle retain.
 
 **Where a table's contents come from.** Read at master d4afdf0442, by function and quoted text:
 
@@ -2655,11 +2661,11 @@ slot keeps its count; after the revive a copy answers the same pointer again. No
 generation move for unchanged bytes, and no production retire keeps an entry for a revive (only tests pass
 `expert_retire_revival::REVIVABLE`).
 
-R13 holds its leases on every exit through its lease hold, and R1, R2, R5a and R8-R10 hold their tables' bundles through
-`moe_ptr_table_bundle_hold`, both with no host wait, where R5b's guard and R12's catch drain with a host wait. R3 holds
-its batch's leases and its scratch behind a barrier on every failing return after its token sort was queued,
-through its work hold, with no host wait added, and keeps them (parked, or leaked) when that barrier throws or
-an exception leaves its function; R3b, its per-expert fallback, is removed.
+R13 holds its leases on every exit through its lease hold, and R1, R2, R5a, R8-R10 and R14 hold their tables' bundles
+through `moe_ptr_table_bundle_hold`, both with no host wait, where R5b's guard and R12's catch drain with a host wait.
+R3 holds its batch's leases and its scratch behind a barrier on every failing return after its token sort was queued,
+through its work hold, with no host wait added, and keeps them (parked, or leaked) when that barrier throws or an
+exception leaves its function; R3b, its per-expert fallback, is removed.
 
 ## Epoch-refcounted transient zones (llama.cpp-2757 / iiff Option C)
 
@@ -3672,6 +3678,56 @@ in `zone-sizing.hpp`; read it there rather than restating it here.
 | `onednn_pp_src1_bytes_per_token` | widest f16 src1 row (bytes/token) of the eligible weights the PP scratch takes |
 | `cpu_quant_eligible` | largest tensor the CPU quantization slots can hold |
 | `dma_streamed` | largest tensor the host→device weight stream carries |
+
+The per-token activation figures (this one, the Q8_1 `src1`, the dense f16 `src1` and the BF16 route's row) are bytes
+per activation row, and a weight can run on more than one row per token. The Qwen4 and DeepSeek V4 MTP heads multiply
+`nextn.eh_proj` over all `hc` streams of a token, so a load that asked for the MTP layers marks that weight with
+`rows_per_token = hc` (`ggml_sycl_tensor_info`, set by libllama) and the inventory adapter multiplies each of its
+figures by it (llama.cpp-1bx9). `test-sycl-layout-choice` pins the adapter.
+
+#### Every context of every model (llama.cpp-8873)
+
+Two loads put more than one set of scratch buffers in the RUNTIME zone. A draft model beside its target is a second
+model with one context (llama.cpp-5ozz). An MTP head in the target's own file is a second context of the same model
+(llama.cpp-9gah). One rule covers both: **a model's plan times that model's contexts, summed over the models.**
+
+- *The contexts of a model* are what its load counted (`planned_load_term::DENSE_SCRATCH_CONTEXTS`, from
+  `src/llama-load-measure.h`): 2 with an MTP head, else 1. A draft model in a file of its own counts as 1 even with
+  a head: its load says that its one context is the MTP draft (`llama_model_params::ctx_type_hint`). A load that has
+  not said counts as 1. Two models with one context each hold one set each, never two of the larger. On a device
+  where an announced draft has dense inputs, the target counts as 1 even with a head of its own: the speculative code
+  opens its context on the draft model, so the head's never opens. On a device where the draft has none, the target's
+  head is still counted, and its set is held there though it never opens.
+- *The plan of a context* is its own model's Q8_1 `src1` buffer, two f16 dequant buffers, host scatter scratch and
+  Qwen4 recurrent-layer scratch (`unified_cache_get_planned_model_scratch`). The last two are terms of the model whose
+  load placed them (`HOST_SCATTER_BYTES`, `QWEN4_GDN_BYTES`), and leave with it.
+- *The totals* are `zone_model_scratch_totals`, read through `unified_cache_get_planned_scratch_totals`. The scatter and
+  recurrent-layer totals are in the zone requirement whole. Of the dense buffers the requirement counts, half by half,
+  the most one model asks for all of its contexts, and never less than each input's maximum over the models
+  (`zone_requirement_dense_halves`). With one model that is the total, so a second context is in the requirement and is
+  not added again.
+- *The zone sizing* then raises the zone to the total where the requirement without its compute term leaves less
+  (`zone_runtime_unspillable_bytes`). The compute term is not added to the total, because a compute buffer has a second
+  place and a dense buffer has none. A kept zone is checked against the same figure.
+- *The fit check* sizes one model at a micro-batch for all of its contexts (`zone_dense_scratch_bytes_at`), beside what
+  the other models plan at theirs (`unified_cache_dense_scratch_runtime_fit`). The search for the largest `-ub` that
+  fits uses the same two figures.
+- *The hold* is the sum of what each open context has not drawn, and of the plans of the contexts a load counted and
+  nobody has opened yet (`unified_cache_get_planned_unopened_held_bytes`). A model with no context open adds nothing
+  to the second part: its load's zones are still being made. While a runtime-context transaction places its pools, its
+  own context's part and what its own model has still to open are not held
+  (`unified_cache_pause_planned_unopened_hold`). Every other model's stay held, the unopened contexts included.
+- *An announced draft* has no context and no load yet, so it is a third part of the hold
+  (`unified_cache_hold_announced_draft_scratch`), read from the terms its announcement stored. The target's first
+  transaction sets it when it publishes, after its pools are placed and before its compute buffers; a later
+  transaction finds it set and does not leave it out. A rung's fit is told of it before the first publish as after
+  (`unified_cache_get_planned_scratch_hold_of_others`), and it goes when the announcement is withdrawn, after the
+  target's first context.
+- *What is drawn* is counted against the context's own model only (`ggml_sycl_scratch_drawn_by_others`). A context of
+  another model with larger buffers is no share of this one's.
+
+The announcement of a draft carries its dense inputs alone, so its scatter and recurrent-layer scratch are not known
+until the draft itself loads.
 
 A shape's count is taken over the whole model (`ggml_sycl_tensor_info::model_shape_count`,
 `zone_tensor_desc::model_group_cardinality`), not over the tensors in hand. A late inventory holds only what stayed on
@@ -4808,8 +4864,10 @@ no larger than the one the load sized it for, when it keeps the load's ring (see
   and the all-VRAM `-c` hints also read: the live KV headroom
   (`unified_cache_kv_vram_available()`, read now, so after anything that yielded
   VRAM to KV), plus an admitted context's already-allocated KV, plus this
-  device's ring slots in the KV zone. A refusal names the largest `-ub`
-  (multiple of 32) that fits, as before.
+  device's ring slots in the KV zone, less the bytes of a planned decode KV
+  room whose slots the device does not hold yet (section 8.5 of
+  [sycl-kv-commits-with-fill.md](../design/sycl-kv-commits-with-fill.md)). A
+  refusal names the largest `-ub` (multiple of 32) that fits, as before.
 
 B50 GPT-OSS figures, with 370.8 MB of RUNTIME left after the weight slot:
 
@@ -5221,8 +5279,9 @@ the load too.
 
 A plan that is tried and discarded publishes nothing. While a plan is computed
 the planner publishes terms of its own: the MoE host scatter scratch for the
-experts it moved to host, the MoE CONTROL requirement, the MoE MMID workspace's
-device pools, the MoE batched MMVQ scratch bound, and the oneDNN Graph and
+experts it moved to host, the fused Qwen4 recurrent-layer scratch (opt-in), the
+MoE CONTROL requirement, the MoE MMID workspace's device pools, the MoE batched
+MMVQ scratch bound, and the oneDNN Graph and
 non-FA attention scratch shapes. The plan with the room is discarded here, so
 before the zones are sized the load puts those terms back as they stood before
 it planned with the room (`ggml_sycl::planner_published_terms` in
@@ -5304,7 +5363,8 @@ whatever holds the arena keeps the zones at the size an earlier load gave them,
 and the device-wide terms the load publishes from its inventory before the
 entry check (the PP MoE ring, the PP pipeline scratch) are this load's alone.
 The planner's own terms (the MoE CONTROL requirement, the host scatter scratch,
-the MoE MMID workspace's device pools) are published by the plan after that
+the Qwen4 recurrent-layer scratch, the MoE MMID workspace's device pools) are
+published by the plan after that
 check, so the entry check reads them as they stand: the last plan's on the
 device, or what an uncommitted load put back.
 
@@ -5490,7 +5550,8 @@ The hold is per device, published by the context that owns the buffers
 (`ggml_sycl_planned_scratch_hold_refresh()`) with that context recorded as its owner, falls as the graph-entry walks
 bring each buffer to its plan, and is released by the same context's teardown (`unified_cache_release_planned_scratch_hold`
 gives back only the caller's part, so one context going away cannot drop what another still needs). The device holds the
-sum of what each context last set, since each has buffers of its own (`llama.cpp-5ozz`). The owner is a
+sum of what each context last set, since each has buffers of its own (`llama.cpp-5ozz`), and the plans of the contexts a
+load counted and nobody has opened yet ("Every context of every model", above). The owner is a
 monotonic context id minted at construction (`unified_cache_mint_planned_scratch_owner`), not the context's address,
 which a later context can reuse. The hold bytes, owner, hold-spill counters and the largest-request mark are one
 per-device record behind a mutex, so a set, a release and a take cannot interleave into a torn pair, and one context's
@@ -5589,7 +5650,8 @@ its own. Before this, F3 estimated from a running high-water mark and the driver
 counted spills, and the printed advice from a third walk, so one card could be "fits" to one and "refused" to another
 (B50, Qwen, pinned `-ub 1024`: the refusal named 512, F3 then refused 512).
 The inputs are four facts and nothing else:
-- *The plan* at the rung's `n_ubatch` (`zone_dense_scratch_total_bytes`, the hold).
+- *The plan* at the rung's `n_ubatch` for every context of the context's model (`zone_dense_scratch_bytes_at`), and the
+  hold of the other models' contexts as it stands (`unified_cache_get_planned_scratch_hold_of_others`).
 - *The rung's worst-case request.* The largest spill-capable scheduler compute request the rung itself made, kept per
   `n_ubatch` (`unified_cache_get_hold_rung_requests`) and kept across publishes, so a losing rung's request cannot
   decide another rung and no value carries history from one rung to the next. For a rung nothing has measured it is the
@@ -5770,9 +5832,11 @@ the set of planned buffers, so it would be a second check beside the aggregate o
 
 *Plan inputs are per owner (llama.cpp-45qo).* The per-token and weight maxima and the `n_ubatch` are each model's own
 terms in the planned load terms' owner table (`planned-load-terms.hpp`, canonical contract 12.4), keyed by the model's
-slot and slot generation, which the load-time plan takes from the owner of the load effect the stage holds. The device
-plans each buffer from the largest of each input over the owners on it, so a draft loaded beside a target does not
-shrink the target's plan, and a model live on another device is no part of the merge. An owner's inputs leave with it,
+slot and slot generation, which the load-time plan takes from the owner of the load effect the stage holds. A context
+draws its own owner's plan, and the zone holds every owner's for all of its contexts ("Every context of every model",
+above). The device's own figure for each buffer, from the largest of each input over the owners on it, is a floor of the
+zone requirement, so a draft loaded beside a target does not shrink the target's plan, and a model live on another
+device is no part of the merge. An owner's inputs leave with it,
 at its load's rollback or its slot's release, so a model that unloads while another stays live leaves nothing behind.
 (Until llama.cpp-45qo the inputs were device-global: `zone_dense_scratch_merge_input` kept the larger input while
 another backend context was live and replaced it when none was, so a larger model's inputs outlived it beside a live
@@ -5822,7 +5886,7 @@ larger of the model's current and new values, the load's value included, which h
 ladder settled lower and held a context running below the load's `n_ubatch` to the load's value.
 
 **D2: the plan followed the load-time `n_ubatch`.** Auto-ubatch chooses the real one at context creation, after load.
-The plan is a function of `n_ubatch` (`zone_dense_scratch_total_bytes()`), so the runtime-context transaction, the
+The plan is a function of `n_ubatch` (`zone_dense_scratch_bytes_at()`), so the runtime-context transaction, the
 same transaction that re-plans KV, the non-FA attention scratch and the PP MoE ring and that the auto-ubatch probe
 runs, re-derives it from the inputs the load-time setters were given
 (`unified_cache_replan_planned_dense_scratch()`). That is before any graph records, so it is not growth while
@@ -5905,10 +5969,15 @@ primitive after the walk and building it again fails. The f16 fallback then draw
 not size for that op; it grows inside the RUNTIME zone with a `[SCRATCH]` WARN, or aborts naming the plan when the zone
 cannot hold it or a graph is being recorded.
 
-The planner can also plan a copy that is never drawn. It knows a weight's usage from its name, and it answers AOS for a
-name it does not know; the model loader registers usage from the architecture's tensor list. The shared-expert FFN
-(`ffn_*_shexp`) is the known case: the loader registers it as FFN and loads it SOA, the planner does not know the name,
-so its f16 copy is still reserved although the walk counts nothing for it.
+A weight whose name gives the planner no usage takes the loader's layout rule (`planner_unnamed_dense_layout`,
+`llama.cpp-2ca6`). The planner knows a weight's usage from its name, while the loader registers it from the
+architecture's tensor list and can give a role the name does not show: the shared-expert FFN (`ffn_*_shexp`) is an FFN
+there, an `attn_gate` an attention weight. For such a name the planner claims SOA or COALESCED only where
+`layout_policy` gives the unnamed weight and an FFN weight the same layout, and answers AOS otherwise. For Q8_0 they
+differ under `GGML_SYCL_Q8_DENSE_AOS=1`, and under `GGML_SYCL_Q8_DENSE_LAYOUT=coalesced` at a tile-aligned row width;
+there the f16 copy stays planned, and it is a surplus where the loader did load SOA. At the default settings `test-sycl-layout-choice`
+pins that an `attn_gate` and a `ffn_gate_shexp` Q8_0 weight plan no f16 copy, and its ctest
+`sycl-layout-choice-q8-dense-aos` that they keep it under the AOS setting.
 
 **A Q4_0 weight too large for the planned oneDNN PP pair has no f16 copy either (`llama.cpp-wr5u`).** The pair is
 sized for the per-layer weight families, so a single dense weight can be larger than its weights half: a draft model's
@@ -6081,6 +6150,21 @@ through the probe reservation and the admitted record to the late check. A mutan
   control. A buffer that lands `zone=runtime` beside a nonzero term is the reservation at work. One that lands
   `zone=raw` beside a nonzero term is a reservation that did not hold it.
 
+**The device next-n rows of an MTP head** (`llama.cpp-9gah`). The target context of a model with an MTP head allocates
+`h_nextn_dev`, `n_embd_nextn` x (`n_batch` + `n_seq_max`) F32 values, in the RUNTIME zone after both contexts.
+
+- A load that announces the head (`llama_model_params::load_mtp`) and whose compute term counts the draft context (the
+  second one, or the only one under `ctx_type_hint`, where the draft model's load charges the rows the target draws)
+  plans those bytes too, rounded to the zone's block grain. The batch and the sequence count come from
+  `llama_model_params::n_batch_hint` and `n_seq_max_hint`, 0 meaning the context default, with the batch bounded by the
+  measure's context size. `llama_h_nextn_dev_rows` is the one row count, read by the plan and by the allocation.
+- The RUNTIME requirement adds the term after the state term, and the `Runtime zone raised` line prints it as
+  `nextn_dev=`. A load that announces no head plans none.
+- While no such buffer exists, the bytes are part of the hold that keeps other requests out of the room, and the ring
+  re-plan leaves them. The buffer allocated inside `ggml_backend_sycl_planned_nextn_alloc_scope` draws them, and they are
+  held again once it is freed.
+- A context created with a larger batch or more sequences than the load was told allocates rows the term does not cover.
+
 **What it costs, and where those bytes used to come from.** The compute buffer used to live raw, outside the arena,
 in the external headroom. zhcn D9 found that on the B50 with GPT-OSS, and the B70 logs for Qwen3.8 show the same.
 The external headroom is the driver's working memory, and it is kept whole and disjoint from this term. So the bytes
@@ -6104,9 +6188,9 @@ recovery path: it measures the driver's working set and sizes the headroom from 
   the arena, and the trial accepts both. So a dense auto pick above 512 can land `zone=raw`, in the external headroom.
   That is an open finding, not an invariant of this design, tracked as `llama.cpp-nkr8`. MoE models are capped at 512
   by the picker (`llama_auto_ubatch_moe_ceiling`), so their term is the auto pick's.
-- Every load-time path runs at `n_seq_max` 1 and cannot see the context's sequence count. The probe, the admitted stage
-  and the late check all build their measure context at the caller's context and micro-batch and take every other
-  parameter from the defaults. So the state term holds one sequence's state, and the late check compares one
+- Every load-time measure runs at `n_seq_max` 1. The probe, the admitted stage and the late check all build their
+  measure context at the caller's context and micro-batch and take every other parameter from the defaults. The next-n
+  rows above are the one term sized from the caller's sequence count. So the state term holds one sequence's state, and the late check compares one
   sequence's state with one sequence's state. A context with `-np` above 1 allocates about `n_seq_max` times that
   state, RUNTIME-first and before its compute buffer. The excess takes RUNTIME room from the compute term, and the
   buffer's last chunk can land `zone=raw`. The context constructor names it. Right after its memory exists, it compares
@@ -6118,13 +6202,13 @@ recovery path: it measures the driver's working set and sizes the headroom from 
   `[LOAD-PLAN] state term not planned on device N`, which does not blame the one-sequence measure. It never refuses:
   `-np` is a normal user option, and a context the user asked for is placed and warned, never shrunk or refused.
   `tests/test-sycl-load-measure-source.py` pins the WARN and pins that neither the comparison nor its text helper
-  refuses. The fix is to transport the caller's `n_seq_max` into the load's measure, as `-c` and `-ub` now are. It is
-  tracked as `llama.cpp-0zyy`. The state is summed per buffer type, so a type holding several buffers can round up by
+  refuses. The fix is to give the load's measure the caller's `n_seq_max`, as it has `-c` and `-ub`; the load receives it
+  as `n_seq_max_hint`, which the measure does not use yet. It is tracked as `llama.cpp-0zyy`. The state is summed per buffer type, so a type holding several buffers can round up by
   one grain per extra buffer beyond the term.
 - A second model whose term is larger than the live one's raises the RUNTIME requirement. The late zone rebuild is
   refused while the first model holds allocations, so that load reaches the abort in
   `compute_and_store_plan_for_inventory`. `llama.cpp-ouur` refuses it by name instead.
-- This is a stepping stone. moua L6 retires both planned RUNTIME terms into the `FIRST_CONTEXT` head slot in the
+- This is a stepping stone. moua L6 retires two planned RUNTIME terms into the `FIRST_CONTEXT` head slot in the
   shared zone: the compute term and the recurrent-state term, which the RUNTIME requirement adds after it. Then only
   the bodies of `ggml_backend_sycl_load_reserve_compute_term` and `ggml_backend_sycl_load_reserve_state_term` change.
 
@@ -6137,7 +6221,8 @@ recovery path: it measures the driver's working set and sizes the headroom from 
 
    - **The weights half is exact.** It is the f16 reorder buffer, and the size
      matches what the consumers request to the byte.
-   - **The activations half is the micro-batch times the widest row.** The real
+   - **The activations half is the micro-batch times the widest per-token figure** (a row, times the weight's
+     `rows_per_token`). The real
      buffer is `src1 columns × K × sizeof(f16)` (both callers of
      `acquire_onednn_pp_scratch`), so the plan is `n_ubatch` rows of the widest
      f16 row of the weights the scratch takes, at the micro-batch the Graph

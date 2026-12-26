@@ -1555,13 +1555,32 @@ static bool run_kv_context_host_bytes_device_room_test() {
                 no_hint.get_kv_device(0) == 0 && no_hint.get_kv_device(1) == -1, kv_at_512 + slack);
 
     // A room refused by cost with VRAM left over: (b)'s 1% fill refuses both rooms, and the budget holds all eight
-    // triplets and 3.5 MiB more. The context's 4 MiB fits the 512 KiB at n_ctx 512 and that 3.5 MiB, so none goes to
-    // the host; counted against the KV and the room alone (512 KiB), both layers would.
-    const size_t left_over = 2 * dense_bytes + 2 * kv_at_512 + 8 * triplet_bytes + 2 * full_room;
+    // triplets and 1.5 MiB more, which is less than one 1.75 MiB room, so no room is held for free either
+    // (llama.cpp-idar). Layer 1 goes to the host, and layer 0's 2 MiB fits the 512 KiB at n_ctx 512 and that 1.5 MiB;
+    // counted against the KV and the room alone (512 KiB), both layers would go.
+    const size_t left_over = 2 * dense_bytes + 2 * kv_at_512 + 8 * triplet_bytes + kv_at_4096 - 2 * kv_at_512;
     const auto   refused   = ggml_sycl::compute_placement_plan(inventory(), left_over, 0, moe(4096, 1.0, 1), nullptr,
                                                                n_experts, ggml_sycl::host_ledger_budget());
     expect_host("a refused KV context room leaves the context the VRAM the plan leaves free", refused,
-                refused.kv_context_reserve_bytes == 0 && device_triplets(refused) == 8, 0);
+                refused.kv_context_reserve_bytes == 0 && device_triplets(refused) == 8, kv_at_4096 + slack);
+
+    // The same refusal with room for both rooms, and a gather-only table of one room's size that is placed after them
+    // and before the experts (llama.cpp-c6g7). One room is held for free. The second would send the experts whose
+    // bytes the table then takes to the host.
+    std::vector<ggml_sycl::placement_tensor_info> with_table;
+    for (const auto & [name, bytes] : inventory()) {
+        with_table.push_back(ggml_sycl::placement_tensor_info(name, bytes));
+    }
+    with_table.push_back(ggml_sycl::placement_tensor_info("token_embd.weight", full_room));
+    with_table.back().get_rows_only = true;
+    const size_t two_rooms          = 2 * dense_bytes + 2 * kv_at_512 + 8 * triplet_bytes + 2 * full_room;
+    const auto   table       = ggml_sycl::compute_placement_plan(with_table, two_rooms, 0, moe(4096, 1.0, 1), nullptr,
+                                                                 n_experts, ggml_sycl::host_ledger_budget());
+    const auto * table_entry = table.find_dense_entry("token_embd.weight");
+    expect_host("a KV context room held for free leaves a gather-only table and every expert the device", table,
+                table.kv_context_reserve_bytes == full_room && device_triplets(table) == 8 && table_entry != nullptr &&
+                    table_entry->on_device,
+                kv_at_4096 + slack);
 
     // SWA layers are demoted after the full-attention ones: (f)'s plan refuses both rooms and its five triplets fill
     // the budget. The context's 2 MiB + 768 KiB does not fit the 512 KiB at n_ctx 512, so layer 1 (FULL) goes first
@@ -5606,9 +5625,10 @@ static bool run_single_device_moe_mmid_pool_charge_test() {
 
 // The context's host-tier KV leaves the MMID device pool its VRAM (llama.cpp-fqis): the pool is charged to the plan
 // after the planner's running remainder was last cut, so the estimate takes it off the VRAM the plan leaves free. One
-// NVFP4 layer with the route open carries a pool, and its one FULL layer's room is refused by a 1% fill, so the
-// context's KV past the 256 KiB at n_ctx 512 has that free VRAM alone. A context that fills it exactly stays on the
-// device; one that also takes the pool's bytes goes to the host, which a fit that counted the pool as free would miss.
+// NVFP4 layer with the route open carries a pool, and a 1% fill refuses its one FULL layer's room by price. A context
+// that fills the free VRAM exactly takes nothing from an expert or the pool, so its room is held for free
+// (llama.cpp-idar) and it stays on the device. One that also takes the pool's bytes must be refused, keep the pool and
+// go to the host; a certificate that left the pool out would hold that room and lose the pool (llama.cpp-c9vv).
 static bool run_kv_context_host_bytes_mmid_pool_test() {
     constexpr size_t mib    = 1024u * 1024u;
     constexpr size_t cell   = 512;  // 128 K and 128 V f16 elements a cell
@@ -5643,7 +5663,7 @@ static bool run_kv_context_host_bytes_mmid_pool_test() {
                                                  ggml_sycl::host_ledger_budget());
     };
 
-    const auto   probe     = plan_at(4096);
+    const auto   probe     = plan_at(512);
     const size_t pool      = probe.moe_mmid_device_pool_bytes;
     const size_t free_vram = budget > probe.vram_bytes ? budget - probe.vram_bytes : 0;
     if (pool < cell || free_vram == 0 || probe.kv_context_reserve_bytes != 0 || probe.get_kv_device(0) != 0) {
@@ -5658,14 +5678,15 @@ static bool run_kv_context_host_bytes_mmid_pool_test() {
         const uint32_t n_ctx = static_cast<uint32_t>(512 + (over ? free_vram + pool : free_vram) / cell);
         const auto     plan  = plan_at(n_ctx);
         const size_t   want  = over ? n_ctx * cell + slack : 0;
-        if (plan.vram_bytes != probe.vram_bytes || plan.moe_mmid_device_pool_bytes != pool ||
-            plan.kv_context_reserve_bytes != 0 || plan.kv_context_host_bytes != want) {
+        const size_t   room  = over ? 0 : (n_ctx - 512) * cell;
+        if (plan.vram_bytes != probe.vram_bytes + room || plan.moe_mmid_device_pool_bytes != pool ||
+            plan.kv_context_reserve_bytes != room || plan.kv_context_host_bytes != want) {
             printf(
                 "FAIL: the MMID pool's context host-tier KV at n_ctx %u (%s): host-tier KV %zu (want %zu); vram %zu "
-                "(probe %zu), pool %zu (probe %zu), held room %zu\n",
+                "(probe %zu), pool %zu (probe %zu), held room %zu (want %zu)\n",
                 n_ctx, over ? "the free VRAM and the pool" : "the free VRAM", plan.kv_context_host_bytes, want,
-                plan.vram_bytes, probe.vram_bytes, plan.moe_mmid_device_pool_bytes, pool,
-                plan.kv_context_reserve_bytes);
+                plan.vram_bytes, probe.vram_bytes, plan.moe_mmid_device_pool_bytes, pool, plan.kv_context_reserve_bytes,
+                room);
             ok = false;
         }
     }
@@ -6854,6 +6875,148 @@ static bool run_dense_attention_ffn_layout_test() {
     return true;
 }
 
+// llama.cpp-1bx9: the draft-state projection of an MTP head takes one activation row per hyper-connection stream, so
+// one token feeds its MUL_MAT several rows, and each per-token activation figure of the plan counts all of them.
+static ggml_sycl::placement_tensor_info make_eh_proj(ggml_type type, uint32_t rows_per_token) {
+    ggml_sycl::placement_tensor_info tensor{ "blk.60.nextn.eh_proj.weight", 0 };
+    tensor.type           = type;
+    tensor.ne[0]          = 4096;
+    tensor.ne[1]          = 2048;
+    tensor.ne[2]          = 1;
+    tensor.ne[3]          = 1;
+    tensor.size           = ggml_row_size(type, tensor.ne[0]) * static_cast<size_t>(tensor.ne[1]);
+    tensor.rows_per_token = rows_per_token;
+    return tensor;
+}
+
+static bool run_rows_per_token_plan_test() {
+    static constexpr ggml_type types[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_BF16 };
+
+    bool ok = true;
+    for (const ggml_type type : types) {
+        const auto one  = ggml_sycl::unified_cache_adapt_zone_inventory({ make_eh_proj(type, 1) });
+        const auto four = ggml_sycl::unified_cache_adapt_zone_inventory({ make_eh_proj(type, 4) });
+        if (one.size() != 1 || four.size() != 1) {
+            printf("FAIL: the %s projection must reach the plan\n", ggml_type_name(type));
+            return false;
+        }
+
+        const struct {
+            const char * figure;
+            size_t       one_row;
+            size_t       four_rows;
+        } figures[] = {
+            { "Q8_1 src1",         one[0].mmq_src1_bytes_per_token,                       four[0].mmq_src1_bytes_per_token         },
+            { "f16 src1",          one[0].dequant_f16_src1_bytes_per_token,               four[0].dequant_f16_src1_bytes_per_token },
+            { "f16 src1 fallback", one[0].dequant_f16_if_unsupplied_src1_bytes_per_token,
+             four[0].dequant_f16_if_unsupplied_src1_bytes_per_token                                                                },
+            { "oneDNN pair src1",  one[0].onednn_pp_src1_bytes_per_token,                 four[0].onednn_pp_src1_bytes_per_token   },
+            { "bf16 src1",         one[0].bf16_onednn_src1_bytes_per_token,               four[0].bf16_onednn_src1_bytes_per_token },
+        };
+
+        size_t drawn = 0;
+        for (const auto & f : figures) {
+            drawn += f.one_row != 0;
+            if (f.four_rows != 4 * f.one_row) {
+                printf("FAIL: %s %s is %zu B per token for four rows, expected %zu\n", ggml_type_name(type), f.figure,
+                       f.four_rows, 4 * f.one_row);
+                ok = false;
+            }
+        }
+        if (drawn == 0) {
+            printf("FAIL: the %s projection is marked for no activation buffer\n", ggml_type_name(type));
+            ok = false;
+        }
+    }
+
+    // The reported graph: a 4096-wide Q8_0 projection over four streams beside an 8192-wide dense weight. Its src1 copy
+    // at 512 tokens is 4096 x 4 x 512 f16 values, twice what the widest K alone needs.
+    ggml_sycl::placement_tensor_info wide{ "blk.0.ffn_down.weight", ggml_row_size(GGML_TYPE_Q8_0, 8192) * 2048 };
+    wide.type         = GGML_TYPE_Q8_0;
+    wide.ne[0]        = 8192;
+    wide.ne[1]        = 2048;
+    wide.ne[2]        = 1;
+    wide.ne[3]        = 1;
+    const auto maxima = ggml_sycl::zone_scoped_maxima(
+        ggml_sycl::unified_cache_adapt_zone_inventory({ wide, make_eh_proj(GGML_TYPE_Q8_0, 4) }));
+    size_t src0_bytes = 0;
+    size_t src1_bytes = 0;
+    if (!ggml_sycl::zone_dequant_f16_plan_bytes(
+            maxima.dequant_f16_weight_bytes, maxima.dequant_f16_src1_bytes_per_token, 512, &src0_bytes, &src1_bytes) ||
+        src1_bytes != size_t{ 4096 } * 4 * 512 * sizeof(ggml_fp16_t)) {
+        printf("FAIL: the f16 src1 plan at 512 tokens is %zu B, the projection's op needs %zu\n", src1_bytes,
+               size_t{ 4096 } * 4 * 512 * sizeof(ggml_fp16_t));
+        ok = false;
+    }
+    if (ok) {
+        printf("PASS: the per-token activation figures count a weight's rows per token\n");
+    }
+    return ok;
+}
+
+// llama.cpp-2ca6: a dense weight whose name gives no usage (attn_gate, a shared-expert FFN) still has a layout that the
+// loader gives it, and the plan must ask for that layout before it reserves an f16 weight copy for the weight.
+struct unnamed_dense_case {
+    const char * name;
+    int64_t      k;
+    int64_t      n;
+};
+
+static constexpr unnamed_dense_case unnamed_dense_cases[] = {
+    { "blk.0.attn_gate.weight",      6656, 4096 },
+    { "blk.0.ffn_gate_shexp.weight", 2560, 4096 },
+};
+
+// The f16 weight bytes the plan reserves for one dense Q8_0 weight, expected to be `want`.
+static bool expect_planned_f16_weight(const unnamed_dense_case & c, size_t want) {
+    if (infer_tensor_usage(c.name) != tensor_usage::UNKNOWN) {
+        printf("FAIL: %s is expected to have no usage by name\n", c.name);
+        return false;
+    }
+    ggml_sycl::placement_tensor_info tensor{ c.name, static_cast<size_t>(c.k / 32 * 34 * c.n) };
+    tensor.type      = GGML_TYPE_Q8_0;
+    tensor.ne[0]     = c.k;
+    tensor.ne[1]     = c.n;
+    tensor.ne[2]     = 1;
+    tensor.ne[3]     = 1;
+    const auto zones = ggml_sycl::unified_cache_adapt_zone_inventory({ tensor });
+    if (zones.size() != 1 || zones[0].dequant_f16_src1_bytes_per_token == 0) {
+        printf("FAIL: %s must be planned as a dense Q8_0 MUL_MAT operand\n", c.name);
+        return false;
+    }
+    if (zones[0].dequant_f16_weight_bytes != want) {
+        printf("FAIL: %s plans %zu f16 weight bytes, expected %zu\n", c.name, zones[0].dequant_f16_weight_bytes, want);
+        return false;
+    }
+    return true;
+}
+
+// At the default settings the loader gives these weights SOA, the stored int8 plane the WoQ int8 arm reads, so no f16
+// copy is reserved for them.
+static bool run_unnamed_dense_f16_plan_test() {
+    bool ok = true;
+    for (const unnamed_dense_case & c : unnamed_dense_cases) {
+        ok = expect_planned_f16_weight(c, 0) && ok;
+    }
+    if (ok) {
+        printf("PASS: a dense Q8_0 weight with no usage by name plans no f16 copy when the loader gives it SOA\n");
+    }
+    return ok;
+}
+
+// Under GGML_SYCL_Q8_DENSE_AOS=1 the loader's role for these weights (attention or FFN) loads them AOS, which the name
+// does not show: the plan must keep the f16 copy. Its own ctest, as the setting is read once per process.
+static bool run_unnamed_dense_f16_plan_under_aos_test() {
+    bool ok = true;
+    for (const unnamed_dense_case & c : unnamed_dense_cases) {
+        ok = expect_planned_f16_weight(c, static_cast<size_t>(c.k * c.n) * 2) && ok;
+    }
+    if (ok) {
+        printf("PASS: a dense Q8_0 weight with no usage by name keeps its f16 copy where its role may load it AOS\n");
+    }
+    return ok;
+}
+
 // llama.cpp-o3h1: unit coverage for compute_vram_budget_authority(), THE
 // single source of truth six previously-independent sites (placement
 // planning, arena_reserve()'s physical budget, arena_reserve()'s own since-
@@ -7422,7 +7585,13 @@ static bool run_planned_layout_materializable_test() {
     return true;
 }
 
-int main() {
+int main(int argc, char ** argv) {
+    // ctest sycl-layout-choice-q8-dense-aos runs this case alone, under GGML_SYCL_Q8_DENSE_AOS=1.
+    if (argc > 1 && std::strcmp(argv[1], "unnamed-dense-under-aos") == 0) {
+        const ggml_sycl_device_info              mock_info = make_mock_sycl_info();
+        ggml_sycl::test_sycl_info_override_guard info_guard(mock_info);
+        return run_unnamed_dense_f16_plan_under_aos_test() ? 0 : 1;
+    }
     if (!run_fused_gate_up_role_test()) {
         return 1;
     }
@@ -7452,6 +7621,8 @@ int main() {
         ggml_sycl::test_sycl_info_override_guard info_guard(mock_info);
 
         mock_ok = run_planned_layout_materializable_test() && mock_ok;
+        mock_ok = run_unnamed_dense_f16_plan_test() && mock_ok;
+        mock_ok = run_rows_per_token_plan_test() && mock_ok;
         mock_ok = run_mxfp4_moe_policy_test() && mock_ok;
         mock_ok = run_mxfp4_grouped_dpas_policy_test() && mock_ok;
         mock_ok = run_moe_device_policy_mock_test() && mock_ok;

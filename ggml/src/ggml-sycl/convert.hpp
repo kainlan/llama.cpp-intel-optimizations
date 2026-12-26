@@ -14,6 +14,7 @@
 #define GGML_SYCL_CONVERT_HPP
 
 #include "common.hpp"
+#include "dequant-q8-soa-plan.hpp"
 
 template <typename T>
 using to_t_sycl_t = void (*)(const void * __restrict__ x, T * __restrict__ y, int64_t k, dpct::queue_ptr stream);
@@ -453,7 +454,7 @@ void reorder_q4_0_coalesced_to_soa_sycl(
     dpct::queue_ptr stream);
 
 // True if ggml_sycl_dequant_batch_to_fp16 supports (type, layout).
-// Q8_0 SOA is experimental: GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED=1 enables it.
+// Q8_0 SOA is batched by default: GGML_SYCL_MOE_PP_Q8_0_SOA_BATCHED=0 turns it off.
 bool ggml_sycl_dequant_batch_supports_layout(ggml_type type, layout_mode layout);
 
 // Most experts one ggml_sycl_dequant_batch_to_fp16 launch takes. Their source
@@ -483,7 +484,14 @@ std::optional<sycl::event> ggml_sycl_dequant_batch_to_fp16(sycl::queue &        
                                                            int64_t                          weight_elems,
                                                            int64_t                          ne00,
                                                            int64_t                          ne01,
-                                                           const std::vector<sycl::event> & deps);
+                                                           const std::vector<sycl::event> & deps,
+                                                           ggml_sycl::q8_soa_dequant_variant variant =
+                                                               ggml_sycl::k_q8_soa_dequant_variant);
+
+// The sub-group sizes (bit n = size 1 << n, sizes 16 and 32 only) that ggml_sycl_dequant_batch_to_fp16's Q8_0 SOA
+// variants can require of this queue's device. `variant` above is a test seam: production passes the default, and
+// a variant the launch does not admit (dequant-q8-soa-plan.hpp) runs the reference kernel.
+uint32_t ggml_sycl_q8_soa_dequant_sub_group_mask(sycl::queue & stream);
 
 // Dequantizes one ne00 x ne01 expert matrix from src_device into fp16 at dst,
 // returning the real kernel sycl::event directly without ext_oneapi_get_last_event(),
