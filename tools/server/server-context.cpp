@@ -96,6 +96,12 @@ static void server_fit_ngram_copy(common_params & params) {
     }
 }
 
+int32_t server_spec_tree_share(int32_t n_nodes, int32_t n_slots) {
+    GGML_ASSERT(n_slots > 0);
+    const int64_t n_share = 2 * ((int64_t) n_nodes + 1) / n_slots - 1;
+    return (int32_t) std::min<int64_t>(n_nodes, std::max<int64_t>(1, n_share));
+}
+
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
 static std::vector<llama_token> server_accept_replay(
         common_sampler * smpl,
@@ -1732,8 +1738,10 @@ private:
         if (params_base.speculative.draft.tree_n > 0) {
             if (common_speculative_has_tree(spec.get())) {
                 spec_tree_n = params_base.speculative.draft.tree_n;
-                SRV_INF("speculative decoding verifies trees of %d drafted tokens (temperature %.2f)\n",
-                        spec_tree_n, (double) params_base.speculative.draft.tree_temp);
+                SRV_INF(
+                    "speculative decoding verifies trees of up to %d drafted tokens, fewer when more than two slots "
+                    "generate (temperature %.2f)\n",
+                    spec_tree_n, (double) params_base.speculative.draft.tree_temp);
             } else {
                 SRV_WRN("%s", "--spec-draft-tree needs a draft-dflash2 drafter, drafts stay chains\n");
             }
@@ -4257,9 +4265,7 @@ private:
         std::vector<server_slot *> generating;
         std::vector<server_slot *> drafting;
 
-        int32_t n_tree_slots = 0;  // slots asked for a tree in this round
-
-        // determine which slots are generating and drafting
+        // determine which slots are generating
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
@@ -4277,7 +4283,21 @@ private:
             }
 
             generating.push_back(&slot);
+        });
 
+        // the trees of this round are sized by the number of slots that generate in it, so that is counted first
+        int32_t n_tree_nodes = 0;  // of the tree of each slot
+        int64_t n_rows_trees = 0;  // of the trees asked for
+        int64_t n_rows_round = 0;  // the most that all generating slots add
+        if (spec_tree_n > 0 && !generating.empty()) {
+            n_tree_nodes = server_spec_tree_share(spec_tree_n, (int32_t) generating.size());
+            for (const server_slot * slot : generating) {
+                n_rows_round += spec_chain_rows(*slot);
+            }
+        }
+
+        // determine which of them are drafting
+        iterate(generating, [&](server_slot & slot) {
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
@@ -4328,12 +4348,22 @@ private:
                         };
 
                         if (spec_tree_n > 0) {
-                            const char * reason = spec_tree_refusal(slot, n_tree_slots);
+                            // the anchor and the nodes need a cell each, and one more is left for a context shift
+                            const int32_t n_nodes = std::min(n_tree_nodes, slot.n_ctx - slot.prompt.n_tokens() - 2);
+
+                            // another type of --spec-type can answer for the slot with a chain in place of the tree
+                            const int64_t n_chain = spec_chain_rows(slot);
+                            const int64_t n_rows  = params_base.speculative.types.size() > 1 ?
+                                                        std::max<int64_t>(1 + n_nodes, n_chain) :
+                                                        1 + n_nodes;
+
+                            const char * reason =
+                                spec_tree_refusal(slot, n_rows_trees + 1 + n_nodes, n_rows_round - n_chain + n_rows);
                             if (!reason) {
-                                // the anchor and the nodes need a cell each, and one more is left for a context shift
-                                dparams.tree_nodes  = std::min(spec_tree_n, slot.n_ctx - slot.prompt.n_tokens() - 2);
+                                dparams.tree_nodes  = n_nodes;
                                 dparams.result_tree = &slot.spec_tree;
-                                n_tree_slots++;
+                                n_rows_trees += 1 + n_nodes;
+                                n_rows_round += n_rows - n_chain;
                             } else if (!slot.spec_tree_reason_logged) {
                                 SLT_INF(slot, "drafting a chain, not a tree: %s\n", reason);
                                 slot.spec_tree_reason_logged = true;
@@ -5685,10 +5715,21 @@ private:
         });
     }
 
+    // the most rows that a generating slot adds to the batch without a tree: the token it sampled and a chain, or its
+    // audio rows
+    int64_t spec_chain_rows(const server_slot & slot) const {
+        if (!slot.spec_draft.empty()) {
+            return 1 + slot.spec_draft.size();  // the rest of a draft that a checkpoint replays
+        }
+        const int32_t n_draft = std::min(common_speculative_n_max(spec.get()), slot.get_n_draft_max());
+        return std::max<int64_t>(slot.inp_embd.size() / batch.n_embd, 1 + std::max(0, n_draft));
+    }
+
     // why this slot must draft a chain in this round, NULL if the target can verify a tree for it.
-    // n_tree_slots: the slots already asked for a tree. A decode refuses a tree for the whole batch,
-    // so whatever llama_decode() would refuse must be ruled out here
-    const char * spec_tree_refusal(const server_slot & slot, int32_t n_tree_slots) const {
+    // n_rows_trees: of this tree and the ones asked for before it. n_rows_round: the most that all generating slots add
+    // with those trees and a chain for each other slot. A decode refuses a tree for the whole batch, so whatever
+    // llama_decode() would refuse must be ruled out here
+    const char * spec_tree_refusal(const server_slot & slot, int64_t n_rows_trees, int64_t n_rows_round) const {
         if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART) {
             return "the target context undoes tokens by replaying a checkpoint";
         }
@@ -5709,19 +5750,15 @@ private:
             return "the batch holds other requests and the KV cache is not unified (-kvu)";
         }
         // the trees go first in the batch, each has to be inside one micro-batch
-        const int64_t n_rows = (int64_t) (n_tree_slots + 1) * (1 + spec_tree_n);
-        if (n_rows > (int64_t) llama_n_ubatch(ctx_tgt)) {
+        if (n_rows_trees > (int64_t) llama_n_ubatch(ctx_tgt)) {
             return "the rows of the trees do not fit in one micro-batch (-ub)";
         }
-        // every other running slot can add a chain behind the trees, and the batch has room for n_batch entries. The
+        // every other generating slot can add a chain behind the trees, and the batch has room for n_batch entries. The
         // target checks an ngram-copy chain in one micro-batch, so with that type the chains stay in the first one too
         const auto & types  = params_base.speculative.types;
         const bool has_copy = std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY) != types.end();
-        const int64_t n_running =
-            std::count_if(slots.begin(), slots.end(), [](const auto & s) { return s.state == SLOT_STATE_GENERATING; });
-        const int64_t n_chains = std::max<int64_t>(0, n_running - n_tree_slots - 1);
         const int64_t n_limit  = has_copy ? llama_n_ubatch(ctx_tgt) : llama_n_batch(ctx_tgt);
-        if (n_rows + n_chains * (1 + common_speculative_n_max(spec.get())) > n_limit) {
+        if (n_rows_round > n_limit) {
             return has_copy ? "the rows of the trees and of the other drafts do not fit in one micro-batch (-ub, with "
                               "ngram-copy)" :
                               "the rows of the trees and of the other drafts do not fit in one batch (-b)";

@@ -4418,7 +4418,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--spec-draft-tree"}, "N",
-        string_format("draft-dflash2: the target verifies a tree of N drafted tokens per round instead of a chain "
+        string_format("draft-dflash2: the target verifies a tree of up to N drafted tokens per round instead of a "
+                      "chain; the slots that generate in a round share 2 * (N + 1) rows of its pass "
                       "(default: %d, 0 = off); --spec-draft-p-min and --spec-draft-n-min do not apply to a tree, "
                       "and its rounds are left out of --spec-draft-dump and of the per-depth rank log",
                       params.speculative.draft.tree_n),

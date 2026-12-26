@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -153,11 +154,13 @@ struct server_config {
     int32_t n_parallel  = 1;
     int32_t n_ctx       = 256;   // the training context of the tiny model
     int32_t n_ubatch    = 64;
+    int32_t n_batch     = 64;
     bool    kv_unified  = true;
     bool    preempt     = true;  // --kv-unified-preempt
     bool    probabilistic = false;
     int32_t     cache_ram_mib = 0;     // --cache-ram
     bool        ngram_copy    = false;  // --spec-type ngram-copy,draft-dflash2
+    bool        ngram_simple  = false;  // --spec-type ngram-simple,draft-dflash2, copies of 24 after 2 tokens
     double      synth_len     = -1.0;   // --spec-synth-len
     std::string target;                 // empty: the tiny LLaMA
 };
@@ -177,7 +180,7 @@ struct test_server {
         params.devices                 = { nullptr };
         params.n_gpu_layers            = 0;
         params.n_ctx                   = cfg.n_ctx;
-        params.n_batch                 = 64;
+        params.n_batch                 = cfg.n_batch;
         params.n_ubatch                = cfg.n_ubatch;
         params.n_parallel              = cfg.n_parallel;
         params.kv_unified              = cfg.kv_unified;
@@ -192,6 +195,11 @@ struct test_server {
             params.speculative.types                 = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
             if (cfg.ngram_copy) {
                 params.speculative.types.insert(params.speculative.types.begin(), COMMON_SPECULATIVE_TYPE_NGRAM_COPY);
+            }
+            if (cfg.ngram_simple) {
+                params.speculative.types.insert(params.speculative.types.begin(), COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE);
+                params.speculative.ngram_simple.size_n = 2;
+                params.speculative.ngram_simple.size_m = 24;
             }
             params.speculative.synth_len             = cfg.synth_len;
             params.speculative.draft.mparams.path    = path_draft;
@@ -489,6 +497,186 @@ static void test_two_slots() {
         check_trees(names[i], got[i]);
     }
     CHECK(got[2].stats.n_prompt_cached > 0, "the second turn reused nothing");
+}
+
+// --spec-draft-tree N: the slots that generate in a round share 2 * (N + 1) rows of its pass
+static void test_share_rule() {
+    const struct {
+        int32_t n_nodes;
+        int32_t n_slots;
+        int32_t want;
+    } cases[] = {
+        // one and two slots get the whole tree
+        { 15,        1,   15         },
+        { 15,        2,   15         },
+        { 15,        3,   9          },
+        { 15,        4,   7          },
+        { 15,        5,   5          },
+        { 15,        8,   3          },
+        // a slot drafts one node at least, also when the rows do not go round
+        { 15,        16,  1          },
+        { 15,        32,  1          },
+        { 15,        100, 1          },
+        { 3,         2,   3          },
+        { 3,         4,   1          },
+        { 3,         8,   1          },
+        { 1,         1,   1          },
+        { 1,         2,   1          },
+        { 1,         8,   1          },
+        { INT32_MAX, 1,   INT32_MAX  },
+        { INT32_MAX, 4,   1073741823 },
+    };
+
+    for (const auto & c : cases) {
+        const int32_t got = server_spec_tree_share(c.n_nodes, c.n_slots);
+        CHECK(got == c.want, "%d nodes, %d slots: %d, want %d", c.n_nodes, c.n_slots, got, c.want);
+    }
+}
+
+// an answer of 2 * n_pairs tokens that the grammar ends, so no round of it is near -n, where a tree is shallower
+static request request_pairs(const llama_tokens & prompt, int32_t n_pairs) {
+    request req;
+    req.prompt    = prompt;
+    req.grammar   = "root ::= ([013] [4-7]){" + std::to_string(n_pairs) + "}";
+    req.eos       = true;
+    req.n_predict = -1;
+    return req;
+}
+
+// The requests start to generate in one round and every round of each is a tree. So round r has as many generating
+// slots as there are requests with r rounds or more. share: the nodes of a tree by that number. n_silent: slots that
+// generate in the first round only and draft nothing there
+static void check_shares(const char *                  what,
+                         const std::vector<response> & res,
+                         const std::vector<int32_t> &  share,
+                         size_t                        n_silent = 0) {
+    for (size_t i = 0; i < res.size(); ++i) {
+        const server_slot_stats & stats = res[i].stats;
+        int32_t                   want  = 0;
+        for (int32_t round = 1; round <= (int32_t) stats.n_draft_tree_rounds; ++round) {
+            size_t n_slots = round == 1 ? n_silent : 0;
+            for (const response & other : res) {
+                n_slots += (int32_t) other.stats.n_draft_tree_rounds >= round;
+            }
+            want += share[n_slots];
+        }
+        CHECK(stats.n_draft_tree_rounds > 0, "%s, request %zu: no tree was drafted", what, i);
+        CHECK(stats.n_draft_verif_steps == stats.n_draft_tree_rounds, "%s, request %zu: %d rounds, %d of them trees",
+              what, i, (int) stats.n_draft_verif_steps, (int) stats.n_draft_tree_rounds);
+        CHECK((int32_t) stats.n_draft_tree_nodes == want && stats.n_draft_tokens == stats.n_draft_tree_nodes,
+              "%s, request %zu: %d nodes drafted and %d verified in %d trees, want %d", what, i,
+              (int) stats.n_draft_tokens, (int) stats.n_draft_tree_nodes, (int) stats.n_draft_tree_rounds, want);
+    }
+}
+
+// nodes of each tree by the number of generating slots, for --spec-draft-tree 15
+static const std::vector<int32_t> SHARE_15 = { 0, 15, 15, 9, 7 };
+
+// the requests with trees of 15 against the server without a drafter. Returns the responses with trees
+static std::vector<response> run_shared(const std::string &          what,
+                                        server_config                cfg,
+                                        const std::vector<request> & requests) {
+    cfg.draft = false;
+    std::vector<response> want;
+    {
+        test_server server(cfg);
+        want = run(server, requests);
+    }
+    cfg.draft = true;
+    cfg.tree  = 15;
+    test_server                 server(cfg);
+    const std::vector<response> got = run(server, requests);
+    for (size_t i = 0; i < got.size(); ++i) {
+        const std::string name = what + ", request " + std::to_string(i);
+        print_stats(name.c_str(), got[i]);
+        check_same(name.c_str(), got[i], want[i]);
+    }
+    check_shares(what.c_str(), got, SHARE_15);
+    return got;
+}
+
+// The slots that generate share the rows. The answers have other lengths, so the slots end one after another and the
+// ones left get larger trees, the last one the whole tree again. The server has four slots, the idle ones take nothing.
+// -b and -ub of 32 hold the rows of every share, so there no slot may draft a chain
+static void test_shared_rows() {
+    const int32_t pairs[] = { 40, 24, 12, 6 };
+
+    // n_slots requests whose prompts fill one batch of 16 at most, so that all start to generate in one round
+    const auto make_requests = [](int32_t n_slots, const int32_t * n_pairs) {
+        std::vector<request> res;
+        for (int32_t i = 0; i < n_slots; ++i) {
+            llama_tokens prompt;
+            for (int32_t j = 0; j < 16 / n_slots; ++j) {
+                prompt.push_back(PROMPT_A[(i + j) % PROMPT_A.size()]);
+            }
+            res.push_back(request_pairs(prompt, n_pairs[i]));
+        }
+        return res;
+    };
+
+    for (const int32_t n_batch : { 64, 32 }) {
+        for (int32_t n_slots = 1; n_slots <= 4; ++n_slots) {
+            server_config cfg;
+            cfg.n_parallel = 4;
+            cfg.n_batch    = n_batch;
+            cfg.n_ubatch   = n_batch;
+
+            const std::string           what = std::to_string(n_slots) + " slots, -b " + std::to_string(n_batch);
+            const std::vector<response> got  = run_shared(what, cfg, make_requests(n_slots, pairs));
+            for (size_t i = 1; i < got.size(); ++i) {
+                CHECK(got[i].stats.n_draft_tree_rounds < got[i - 1].stats.n_draft_tree_rounds,
+                      "%s: request %zu did not end before the request before it", what.c_str(), i);
+            }
+        }
+    }
+
+    // a slot that generates takes its share also when it drafts nothing: with -n 2 a request has one token to generate
+    // after its prompt, and no room to draft in that round
+    {
+        server_config cfg;
+        cfg.n_parallel                = 3;
+        cfg.tree                      = 15;
+        std::vector<request> requests = make_requests(3, pairs);
+        requests[2]                   = request();
+        requests[2].prompt            = PROMPT_B;
+        requests[2].prompt.resize(5);
+        requests[2].n_predict = 2;
+
+        test_server                 server(cfg);
+        const std::vector<response> got = run(server, requests);
+        CHECK(got[2].error.empty() && got[2].tokens.size() == 2 && got[2].stats.n_draft_tokens == 0,
+              "a request that drafts nothing: %zu tokens, drafted %d", got[2].tokens.size(),
+              (int) got[2].stats.n_draft_tokens);
+        check_shares("beside a slot that drafts nothing", { got[0], got[1] }, SHARE_15, 1);
+    }
+
+    // a slot that still reads its prompt takes no share: the two long prompts come in over more rounds than the first
+    // answer needs. Counted with it they would leave it 9 nodes
+    server_config cfg;
+    cfg.n_parallel = 3;
+    cfg.n_ctx      = 512;
+    cfg.n_batch    = 32;
+    cfg.n_ubatch   = 32;
+    cfg.tree       = 15;
+
+    std::vector<request> requests = { request_pairs(PROMPT_A, 4) };
+    for (int32_t i = 0; i < 2; ++i) {
+        request req;
+        req.n_predict = 2;
+        for (int32_t j = 0; j < 200; ++j) {
+            const llama_token t = (5 * j + j / 3 + i) % 7;
+            req.prompt.push_back(t == TOK_EOS ? 6 : t);
+        }
+        requests.push_back(req);
+    }
+
+    test_server                 server(cfg);
+    const std::vector<response> got = run(server, requests);
+    print_stats("beside long prompts", got[0]);
+    for (const response & r : got) {
+        CHECK(r.error.empty(), "beside long prompts: %s", r.error.c_str());
+    }
+    check_shares("beside long prompts", { got[0] }, SHARE_15);
 }
 
 // the end-of-sequence token inside a drafted tree, then a second turn on the cache that the stop left behind
@@ -815,7 +1003,8 @@ static void test_prompt_beside() {
     CHECK(n_dropped > 0, "prompt beside a tree: no tree was dropped");
 }
 
-// the trees of four slots fill the batch, the fifth slot still needs its rows
+// Five slots and a tree of 39, a share of 16 rows for each: the trees of three of them and a chain of the longest
+// draft for each of the other two fill the batch
 static void test_full_batch() {
     std::vector<request> requests(5);
     for (size_t i = 0; i < requests.size(); ++i) {
@@ -832,7 +1021,7 @@ static void test_full_batch() {
         want = run(server, requests);
     }
     cfg.draft = true;
-    cfg.tree  = 15;
+    cfg.tree  = 39;
     test_server                 server(cfg);
     const std::vector<response> got = run(server, requests);
 
@@ -961,6 +1150,48 @@ static void test_refusals() {
         }
     }
 
+    {
+        // another type can answer a slot that was asked for a tree with a chain longer than the tree, and then the next
+        // slot must not take its room. The prompt of the first request ends in 1 and the grammar makes it go on with 7,
+        // a pair that is at its start only: ngram-simple copies 24 tokens from there. The second request has room for
+        // a tree of 16 rows next to 16 of the first, not next to its 25
+        request copy;
+        copy.prompt = { 3, 1, 7 };
+        for (int32_t j = 0; j < 27; ++j) {
+            copy.prompt.push_back(3 + j % 3);
+        }
+        copy.prompt.push_back(1);
+        copy.grammar   = "root ::= [7] [0-7]{30}";
+        copy.eos       = true;
+        copy.n_predict = -1;
+        request other;
+        other.prompt    = { 6, 5, 4, 3, 2 };
+        other.n_predict = 9;
+
+        server_config room  = cfg;
+        room.ngram_simple   = true;
+        room.n_batch        = 36;
+        room.n_ubatch       = 36;
+        server_config plain = room;
+        plain.draft         = false;
+        std::vector<response> want;
+        {
+            test_server server(plain);
+            want = run(server, { copy, other });
+        }
+        test_server                 server(room);
+        const std::vector<response> got = run(server, { copy, other });
+        print_stats("long copy", got[0]);
+        print_stats("beside a long copy", got[1]);
+        check_same("long copy", got[0], want[0]);
+        check_same("beside a long copy", got[1], want[1]);
+        CHECK(got[0].stats.n_draft_tokens - got[0].stats.n_draft_tree_nodes >= 24,
+              "long copy: %d tokens drafted, %d of them in trees", (int) got[0].stats.n_draft_tokens,
+              (int) got[0].stats.n_draft_tree_nodes);
+        CHECK(got[1].stats.n_draft_verif_steps > got[1].stats.n_draft_tree_rounds,
+              "beside a long copy: no chain round");
+    }
+
     // targets that cannot have a tree: one undoes tokens by replaying a checkpoint, one has M-RoPE positions
     const struct {
         const char * what;
@@ -1008,6 +1239,8 @@ int main(int argc, char ** argv) {
     write_draft(path_draft);
 
     const std::pair<const char *, void (*)()> tests[] = {
+        { "share rule",        test_share_rule        },
+        { "shared rows",       test_shared_rows       },
         { "same output",       test_same_output       },
         { "two slots",         test_two_slots         },
         { "end of generation", test_end_of_generation },
