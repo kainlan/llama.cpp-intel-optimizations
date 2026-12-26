@@ -65,6 +65,7 @@ struct fused_resolution_entry_data {
     // sequence (decode) and a prompt-size batch. Whether the device takes it at each, and the tokens asked for.
     bool     takes_decode    = false;
     bool     takes_prompt    = false;
+    bool     plain_refused   = false;  // see fused_resolution_keep_rows
     uint32_t n_tokens_decode = 0;
     uint32_t n_tokens_prompt = 0;
 };
@@ -75,9 +76,10 @@ inline bool fused_resolution_takes(const fused_resolution_entry_data & e) {
     return !e.mismatch && e.n_cpu_gaps == 0;
 }
 
-// The K/V rows entry from its two shapes (llama.cpp-gvfm). The op stays on only if the device takes it at both: left
+// The K/V rows entry from its two shapes (llama.cpp-gvfm). The op is taken only if the device takes it at both: left
 // on for a shape it does not take, the row lists put attention on the CPU, while plain flash attention over the whole
-// cache runs on the device. The record is the refused shape's, so that its counts name what was refused.
+// cache runs on the device (fused_resolution_keep_rows is for a device where it does not). The record is the refused
+// shape's, so that its counts name what was refused.
 inline fused_resolution_entry_data fused_resolution_combine_shapes(const fused_resolution_entry_data & decode,
                                                                    uint32_t                            n_tokens_decode,
                                                                    const fused_resolution_entry_data & prompt,
@@ -93,6 +95,13 @@ inline fused_resolution_entry_data fused_resolution_combine_shapes(const fused_r
     e.n_tokens_decode = n_tokens_decode;
     e.n_tokens_prompt = n_tokens_prompt;
     return e;
+}
+
+// The K/V rows entry the device refused stays on where it refuses plain flash attention too: off would move no layer to
+// the device, and the lists read fewer cells than the whole cache.
+inline void fused_resolution_keep_rows(fused_resolution_entry_data & e) {
+    e.enabled       = true;
+    e.plain_refused = true;
 }
 
 struct fused_resolution {
@@ -132,6 +141,19 @@ inline std::vector<fused_resolution_line> fused_resolution_render(const fused_re
                               e.mismatch_probe_dev + " (usually due to missing support)" });
     }
 
+    // the two shapes' answers, where they differ
+    auto by_shape_line = [&]() {
+        auto verdict = [](bool takes) {
+            return std::string(takes ? "supported" : "not supported");
+        };
+        if (e.takes_decode != e.takes_prompt) {
+            lines.push_back({ FUSED_RESOLUTION_LEVEL_WARN,
+                              prefix + ": " + e.probe_name + " by shape: decode (" + std::to_string(e.n_tokens_decode) +
+                                  " tokens) " + verdict(e.takes_decode) + ", prompt (" +
+                                  std::to_string(e.n_tokens_prompt) + " tokens) " + verdict(e.takes_prompt) });
+        }
+    };
+
     if (!e.enabled) {
         // switched off for a capability gap (the K/V rows entry): say what runs instead
         if (!e.mismatch && e.n_cpu_gaps > 0) {
@@ -144,15 +166,7 @@ inline std::vector<fused_resolution_line> fused_resolution_render(const fused_re
             lines.push_back(
                 { FUSED_RESOLUTION_LEVEL_WARN, prefix + ": " + e.probe_name + " not supported, set to disabled" });
         }
-        if (e.takes_decode != e.takes_prompt) {
-            auto verdict = [](bool takes) {
-                return std::string(takes ? "supported" : "not supported");
-            };
-            lines.push_back({ FUSED_RESOLUTION_LEVEL_WARN,
-                              prefix + ": " + e.probe_name + " by shape: decode (" + std::to_string(e.n_tokens_decode) +
-                                  " tokens) " + verdict(e.takes_decode) + ", prompt (" +
-                                  std::to_string(e.n_tokens_prompt) + " tokens) " + verdict(e.takes_prompt) });
-        }
+        by_shape_line();
         return lines;
     }
 
@@ -168,6 +182,11 @@ inline std::vector<fused_resolution_line> fused_resolution_render(const fused_re
                                                            std::to_string(e.n_cpu_gaps) + " layer(s) (e.g. layer " +
                                                            std::to_string(e.cpu_gap_layer) + ") because " +
                                                            e.cpu_gap_dev + " does not support it" });
+    }
+    if (e.plain_refused) {
+        by_shape_line();
+        lines.push_back({ FUSED_RESOLUTION_LEVEL_WARN, prefix + ": " + e.probe_name + " kept: " + e.cpu_gap_dev +
+                                                           " does not support plain flash attention either" });
     }
     lines.push_back({ FUSED_RESOLUTION_LEVEL_INFO, prefix + ": " + e.probe_name + " enabled" });
     return lines;

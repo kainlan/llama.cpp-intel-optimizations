@@ -11,6 +11,7 @@
 //     probes leave nothing behind), and logits equal to a CPU-only context;
 //   - a device with it: on;
 //   - a device that takes it for decode only: off, with both facts recorded and printed;
+//   - a device without plain flash attention either, at one shape or both: on, the lists stay, and the log says why;
 //   - a placement landing (the KV in host memory): on, as before. The fake device has no capability query (llama_context
 //     takes one only from the SYCL registry), so here the classifier's fallback calls a host K placement by itself; the
 //     rule a backend with a query needs is checked by test-llama-fused-landing and its wiring by
@@ -55,6 +56,8 @@ static int n_failed = 0;
 
 // the most query rows (over all streams) the fake device takes the row-list op with; -1: any number
 static int64_t g_rows_max   = -1;
+// the same for the plain op, over the whole cache
+static int64_t g_plain_max  = -1;
 // bytes of the live buffers of the fake buffer type
 static size_t  g_live_bytes = 0;
 
@@ -150,14 +153,17 @@ static ggml_backend_buffer_type_t fake_dev_buft(ggml_backend_dev_t) {
     return &g_buft;
 }
 
-// the CPU's kernels, minus what SYCL lacks too: the k-pool's internal ops, and the row-list op past g_rows_max rows
+// the CPU's kernels, minus what SYCL lacks too: the k-pool's internal ops, and either form of flash attention past its
+// limit of query rows
 static bool fake_dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
     if (op->op == GGML_OP_CUSTOM) {
         return false;
     }
-    if (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[5] != nullptr && g_rows_max >= 0 &&
-        op->src[0]->ne[1] * op->src[0]->ne[3] > g_rows_max) {
-        return false;
+    if (op->op == GGML_OP_FLASH_ATTN_EXT) {
+        const int64_t rows_max = op->src[5] != nullptr ? g_rows_max : g_plain_max;
+        if (rows_max >= 0 && op->src[0]->ne[1] * op->src[0]->ne[3] > rows_max) {
+            return false;
+        }
     }
     return ggml_backend_dev_supports_op(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), op);
 }
@@ -529,6 +535,28 @@ static void case_mixed(const reference & ref) {
     check_results("mixed layers, kernel", model.get(), {}, ref);
 }
 
+// The device has no kernel for plain flash attention either: switching the op off would move nothing to it, so the
+// lists stay. First no kernel for it at all, then one for the decode shape only.
+static void case_no_plain_form(const reference & ref) {
+    llama_model_ptr model = build_model(LLM_ARCH_LLAMA, 99);
+    if (!model) {
+        return;
+    }
+    g_rows_max = 0;
+    for (const int64_t plain_max : { int64_t(0), int64_t(k_n_seqs) }) {
+        g_plain_max           = plain_max;
+        llama_context_ptr ctx = build_context(model.get(), {});
+        if (ctx) {
+            check_flags("no plain form", ctx.get(), { true, false, false, true });
+            CHECK(log_has("Flash Attention over K/V rows executes on CPU for 2 layer(s)") &&
+                      log_has("does not support plain flash attention either") && !log_has(k_line_off),
+                  "no plain form (%lld rows): wrong lines:\n%s", (long long) plain_max, g_log.c_str());
+        }
+        check_results("no plain form", model.get(), {}, ref);
+    }
+    g_plain_max = -1;
+}
+
 static void case_kpool() {
     llama_model_ptr model = build_model(LLM_ARCH_QWEN4EXP, 99);
     if (!model) {
@@ -564,6 +592,7 @@ int main() {
     case_decode_only(ref);
     case_landing_only(ref);
     case_mixed(ref);
+    case_no_plain_form(ref);
     case_kpool();
 
     if (n_failed != 0) {

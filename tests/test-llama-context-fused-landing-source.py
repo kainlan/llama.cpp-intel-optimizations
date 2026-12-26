@@ -32,9 +32,10 @@ Pinned here:
     renderer builds them (the English is not pinned, the WARN level, the counter and the arguments are);
   * one probe's enable/disable decision: a CPU landing does not disable the op, a landing on a non-CPU device does.
     The one exception is flash attention over K/V row lists outside k-pool models (llama.cpp-gvfm): its entry is
-    combined from a decode-shape and a prompt-size probe, a capability gap at either switches it off (plain flash
-    attention then runs on the device), and a host K is placement there. The combination's behaviour is
-    test-fused-resolution-report and test-llama-fused-kv-rows; this gate pins which entry gets it.
+    combined from a decode-shape and a prompt-size probe, a capability gap at either switches it off where the
+    device takes plain flash attention at both (which then runs on the device), and a host K is placement there. The
+    combination's behaviour is test-fused-resolution-report and test-llama-fused-kv-rows; this gate pins which entry
+    gets it.
 
 Run with --self-test to prove every check fires against a mutant of the thing it forbids.
 """
