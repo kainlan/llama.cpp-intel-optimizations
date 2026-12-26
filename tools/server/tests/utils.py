@@ -184,7 +184,7 @@ class ServerProcess:
             self.server_port = int(os.environ["PORT"])
         self.external_server = "DEBUG_EXTERNAL" in os.environ
 
-    def start(self, timeout_seconds: int = DEFAULT_HTTP_TIMEOUT) -> None:
+    def start(self, timeout_seconds: int = DEFAULT_HTTP_TIMEOUT, wait_ready: bool = True) -> None:
         global shared_server
         env = {
             **os.environ,
@@ -425,6 +425,9 @@ class ServerProcess:
         server_instances.add(self)
 
         print(f"server pid={self.process.pid}, pytest pid={os.getpid()}")
+
+        if not wait_ready:
+            return  # the test watches the startup itself
 
         # wait for server to start
         start_time = time.time()
