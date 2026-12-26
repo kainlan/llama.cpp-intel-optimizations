@@ -1272,27 +1272,35 @@ def test_mutant_measure_rides_the_envelope_again_fails():
     ), "the requested shape read from the envelope slipped through"
 
 
-# A draft model in a file of its own is loaded in two places, the fit's params and the speculative init, and both say
-# that the MTP context is the one the load's caller creates (llama_model_params::ctx_type_hint).
+# A draft model in a file of its own is loaded in three places, the fit's params, the speculative init and imatrix, and
+# all say that the MTP context is the one the load's caller creates (llama_model_params::ctx_type_hint). Without it
+# qwen4exp refuses a file that has only a head.
 _FIT_DRAFT_HINT = (
     "if (spec_mtp) { cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP; mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP; }"
 )
 _INIT_DRAFT_HINT = "if (spec_mtp) { mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP; }"
 _INIT_DRAFT_LOAD = "llama_model * model_dft = common_model_load("
+_IMATRIX_DRAFT_LOAD = (
+    "mparams_sidecar.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP; model_draft.reset(llama_model_load_from_file("
+)
 
 
-def draft_hint_ok(common_code: str, speculative_code: str) -> bool:
+def draft_hint_ok(common_code: str, speculative_code: str, imatrix_code: str) -> bool:
     return (z(_FIT_DRAFT_HINT) in common_code
-            and z(_INIT_DRAFT_HINT + " " + _INIT_DRAFT_LOAD) in speculative_code)
+            and z(_INIT_DRAFT_HINT + " " + _INIT_DRAFT_LOAD) in speculative_code
+            and z(_IMATRIX_DRAFT_LOAD) in imatrix_code)
 
 
-def test_both_draft_loads_hint_the_mtp_context():
+def test_every_draft_load_hints_the_mtp_context():
     common = code_of((ROOT / "common/common.cpp").read_text())
     speculative = code_of((ROOT / "common/speculative.cpp").read_text())
-    assert draft_hint_ok(common, speculative)
+    imatrix = code_of((ROOT / "tools/imatrix/imatrix.cpp").read_text())
+    assert draft_hint_ok(common, speculative, imatrix)
     hint = "mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP;"
-    assert not draft_hint_ok(mutate(common, hint, ""), speculative), "the fit's draft params lost the hint"
-    assert not draft_hint_ok(common, mutate(speculative, hint, "")), "the draft's load lost the hint"
+    assert not draft_hint_ok(mutate(common, hint, ""), speculative, imatrix), "the fit's draft params lost the hint"
+    assert not draft_hint_ok(common, mutate(speculative, hint, ""), imatrix), "the draft's load lost the hint"
+    sidecar_hint = "mparams_sidecar.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP;"
+    assert not draft_hint_ok(common, speculative, mutate(imatrix, sidecar_hint, "")), "imatrix's draft lost the hint"
 
 
 if __name__ == "__main__":
