@@ -5917,17 +5917,12 @@ static void mul_mat_vec_q4_K_q8_1_rows_sycl(const void *    vx,
     GGML_ASSERT(ncols % QK_K == 0);
     const sycl::range<3>    local(1, 1, WARP_SIZE);
     const sycl::nd_range<3> range(sycl::range<3>(1, 1, nrows) * local, local);
-    const sycl::device      dev              = stream->get_device();
-    const bool              large_grf_device = dev.is_gpu() && dev.has(sycl::aspect::ext_intel_matrix);
+    // Only a launch that can ask for the 256-register file asks the device whether it has XMX.
+    sycl::device            dev              = stream->get_device();
+    const bool              large_grf_device = rows >= MMVQ_Q4_K_LARGE_GRF_MIN_ROWS && dev.is_gpu() && gpu_has_xmx(dev);
 
-    const std::string profile_metadata =
-        "ncols=" + std::to_string(ncols) + ";nrows=" + std::to_string(nrows) + ";m=" + std::to_string(rows);
-    ggml_sycl_profile_label profile_label =
-        mmvq_profile_label(*stream, "mulmat.mmvq.q4_k_aos", profile_metadata.c_str(), "mulmat");
-    profile_label.bytes = (size_t) ncols * nrows * sizeof(block_q4_K) / QK_K;
-
-    (void) ggml_sycl_profile_submit(*stream, profile_label, [&](sycl::queue & profiled_queue) {
-        return profiled_queue.submit([&](sycl::handler & cgh) {
+    auto submit = [&](sycl::queue & queue) {
+        return queue.submit([&](sycl::handler & cgh) {
             mmvq_with_row_count(rows, [&](auto row_count) {
                 constexpr int ROWS = decltype(row_count)::value;
                 const auto    args = [&](auto kernel) {
@@ -5954,7 +5949,18 @@ static void mul_mat_vec_q4_K_q8_1_rows_sycl(const void *    vx,
                     range, args(mmvq_q4_k_aos_rows_kernel<ROWS, false>{}));
             });
         });
-    });
+    };
+    if (!ggml_sycl_kernel_profile_enabled()) {
+        (void) submit(*stream);
+        return;
+    }
+
+    const std::string profile_metadata =
+        "ncols=" + std::to_string(ncols) + ";nrows=" + std::to_string(nrows) + ";m=" + std::to_string(rows);
+    ggml_sycl_profile_label profile_label =
+        mmvq_profile_label(*stream, "mulmat.mmvq.q4_k_aos", profile_metadata.c_str(), "mulmat");
+    profile_label.bytes = (size_t) ncols * nrows * sizeof(block_q4_K) / QK_K;
+    (void) ggml_sycl_profile_submit(*stream, profile_label, submit);
 }
 
 // Note: total_nrows is the full tensor row count (ne01), nrows is the slice size (row_diff)
