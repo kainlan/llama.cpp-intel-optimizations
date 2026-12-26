@@ -6210,6 +6210,7 @@ int main() {
     // ---- Case 62: the attention scratch cap a load takes beside an announced draft model (llama.cpp-ufix) ----------
     {
         constexpr size_t MiB = 1024ull * 1024ull;
+        using ggml_sycl::zone_draft_cap_plan;
         using ggml_sycl::zone_draft_layers;
         using ggml_sycl::zone_draft_layers_short;
         using ggml_sycl::zone_draft_scratch_cap;
@@ -6224,9 +6225,9 @@ int main() {
         std::vector<size_t> asked;
         const auto          plans = [&asked](size_t base, size_t kept_at_base) {
             asked.clear();
-            return [&asked, base, kept_at_base](size_t cap) -> std::optional<size_t> {
+            return [&asked, base, kept_at_base](size_t cap) -> std::optional<zone_draft_cap_plan> {
                 asked.push_back(cap / MiB);
-                return kept_at_base + (base - cap);
+                return zone_draft_cap_plan{ 0, kept_at_base + (base - cap) };
             };
         };
         using caps            = std::vector<size_t>;
@@ -6290,15 +6291,15 @@ int main() {
         // A cap the load cannot take (something live holds the arena, GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB, a refused
         // rebuild) ends the search, and the cap chosen before it is asked again.
         size_t     n_asked   = 0;
-        const auto only_base = [&](size_t cap) -> std::optional<size_t> {
+        const auto only_base = [&](size_t cap) -> std::optional<zone_draft_cap_plan> {
             ++n_asked;
-            return cap == base ? std::optional<size_t>(kept) : std::nullopt;
+            return cap == base ? std::optional<zone_draft_cap_plan>({ 0, kept }) : std::nullopt;
         };
         const size_t held = zone_draft_scratch_cap(base, row, 2000 * MiB, all(2000 * MiB, layers), only_base);
         CHECK(held == base && n_asked == 3, "a refused cap: no smaller one is asked, and the default is asked again");
-        const auto refused_at_256 = [&](size_t cap) -> std::optional<size_t> {
+        const auto refused_at_256 = [&](size_t cap) -> std::optional<zone_draft_cap_plan> {
             asked.push_back(cap / MiB);
-            return cap == 256 * MiB ? std::nullopt : std::optional<size_t>(kept + (base - cap));
+            return cap == 256 * MiB ? std::nullopt : std::optional<zone_draft_cap_plan>({ 0, kept + (base - cap) });
         };
         asked.clear();
         CHECK(zone_draft_scratch_cap(base, row, 3000 * MiB, all(3000 * MiB, 10), refused_at_256) == 512 * MiB,
@@ -6329,6 +6330,74 @@ int main() {
         CHECK(zone_draft_scratch_cap(base, row, announced, glimmer, plans(base, at_1024)) == 256 * MiB,
               "no cap keeps all of it, and 256 keeps the most layers");
         CHECK((asked == caps{ 1024, 512, 256 }), "and its plan is the one held");
+
+        // The target first. The B70 at -c 16384 -ub 2048 beside Glimmer Q8: at 1024 a target layer of 490 MiB and
+        // 112 MiB of its KV are on the host, at 512 its KV alone, about 96 MiB (an estimate), and at 256 it is whole
+        // with too little to spare for a layer of the draft.
+        std::vector<zone_draft_cap_plan> at;
+        const auto                       listed = [&](size_t cap) -> std::optional<zone_draft_cap_plan> {
+            asked.push_back(cap / MiB);
+            return at[cap == base ? 0 : cap == 512 * MiB ? 1 : 2];
+        };
+        const auto picks = [&](const std::vector<zone_draft_cap_plan> & plans_at) {
+            at = plans_at;
+            asked.clear();
+            return zone_draft_scratch_cap(base, row, announced, glimmer, listed);
+        };
+        const size_t weights = glimmer.weight_bytes;
+        CHECK(picks({
+                  { 602 * MiB, 0         },
+                  { 96 * MiB,  0         },
+                  { 0,         167 * MiB }
+        }) == 256 * MiB,
+              "the cap that keeps the whole target on the card, though no draft layer fits");
+        CHECK((asked == caps{ 1024, 512, 256 }), "and its plan is the one held");
+        CHECK(picks({
+                  { 32 * MiB, 0         },
+                  { 0,        100 * MiB },
+                  { 0,        200 * MiB }
+        }) == 512 * MiB,
+              "no smaller than the target needs where no draft layer is gained");
+        CHECK((asked == caps{ 1024, 512, 256, 512 }), "and the plan held is that cap's");
+        CHECK(picks({
+                  { 0,        100 * MiB  },
+                  { 16 * MiB, 1300 * MiB },
+                  { 16 * MiB, announced  }
+        }) == base,
+              "a draft layer never costs the target one");
+        CHECK((asked == caps{ 1024, 512, 256, 1024 }), "and the plan held is the default cap's");
+        CHECK(picks({
+                  { 32 * MiB, 0         },
+                  { 16 * MiB, announced },
+                  { 0,        announced }
+        }) == 256 * MiB,
+              "all of the draft at 512 does not end the search while the target has bytes on the host");
+        CHECK(picks({
+                  { 32 * MiB, 0         },
+                  { 0,        announced },
+                  { 0,        announced }
+        }) == 512 * MiB,
+              "all of the draft and the whole target");
+        CHECK((asked == caps{ 1024, 512 }), "end it");
+        CHECK(picks({
+                  { 602 * MiB, announced },
+                  { 0,         announced },
+                  { 0,         announced }
+        }) == base,
+              "a draft that fits at the default takes no smaller scratch");
+        CHECK((asked == caps{ 1024 }), "whatever the target has on the host");
+        CHECK(picks({
+                  { 0, 0         },
+                  { 0, weights   },
+                  { 0, announced }
+        }) == 256 * MiB,
+              "all of the draft is more than all of its layers' weights");
+        CHECK(picks({
+                  { 0, 0       },
+                  { 0, weights },
+                  { 0, weights }
+        }) == 512 * MiB,
+              "and layers' weights tie");
     }
 
     std::printf("PASS: zone-sizing structural path-scoped maxima\n");

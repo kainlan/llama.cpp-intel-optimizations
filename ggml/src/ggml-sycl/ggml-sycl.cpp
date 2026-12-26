@@ -18349,6 +18349,8 @@ static int ggml_sycl_compute_placement_plan_early_impl(ggml_backend_t           
     // The early inventory names every weight of the file, the ones the loader will put in a CPU-owned buffer included,
     // so the loader term applies the host weight layout's rule to it (placement_loader_holds_host_dense).
     g_placement_kv_info.load_inventory_unbound = true;
+    // llama.cpp-ufix: the late pass plans the load again with its compute buffer measured, and says what the draft gets.
+    const ggml_sycl::draft_room_quiet_scope draft_room_quiet;
     size_t vram_budget = 0, base_mem = 0, free_mem = 0;
     int    budget_pct = 0;
     compute_vram_budget_for_plan(ctx, vram_budget, budget_pct, base_mem, free_mem);

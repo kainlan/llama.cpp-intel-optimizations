@@ -1334,8 +1334,8 @@ struct placement_plan {
     // llama.cpp-ufix: per device, what the announcement asked of the card when the plan was made, also for a plan that
     // kept none of it.
     std::map<int, size_t> draft_wanted_bytes;
-    // llama.cpp-ufix: per device, the plan's WARN line about that room. A plan made while the lines are held back (a
-    // trial of unified_cache_plan_draft_scratch_cap) logs it only if it is the load's in the end.
+    // llama.cpp-ufix: per device, the plan's WARN line about that room. A plan made while the lines are held back
+    // (draft_room_quiet_scope) logs none: unified_cache_plan_draft_scratch_cap logs the line of the trial it takes.
     std::map<int, std::string> draft_room_lines;
     // The planner's own facts behind planning again with no room (placement_plan_draft_room_refused_by_host): none is
     // to be kept, tables were moved to the host for it, and the host could not take the plan as first placed (over its
@@ -1352,6 +1352,23 @@ struct placement_plan {
     size_t draft_wanted_for(int device) const {
         const auto it = draft_wanted_bytes.find(device);
         return it == draft_wanted_bytes.end() ? 0 : it->second;
+    }
+
+    // llama.cpp-ufix: the bytes of this plan's model that the host holds and a token reads there: the weights it
+    // computes with, and the KV of the context it opens with (kv_context_host_bytes). Weights can be on the host with
+    // no KV beside them: the output tensor, a layer that holds no KV of its own. A gather-only table is left out: a
+    // token copies a few rows of it, and the draft's room takes those first (placement_plan_keep_draft_room).
+    // Routed experts are left out too: an expert on the host is a planned placement that the host executes, and a few
+    // more of them on the card do not pay for smaller attention scratch where the draft gains nothing.
+    size_t target_host_read_bytes() const {
+        size_t bytes = kv_context_host_bytes;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const placement_entry & entry = entries[i];
+            if (!entry.on_device && !entry.get_rows_only && entry.expert_id < 0) {
+                bytes += entry.dst_size;
+            }
+        }
+        return bytes;
     }
 
     // The device bytes of routed experts that room cost: the stored bytes a first-fit pack with the room added back
@@ -10625,7 +10642,8 @@ bool unified_cache_ensure_planned_arena_zones(int                               
                                               zone_arena_refusal *              refusal = nullptr,
                                               const zone_arena_ensure_options & options = {});
 // llama.cpp-ufix: an announced draft that does not fit beside the attention scratch the target's load takes without it
-// gets smaller scratch where that keeps more of it (zone_draft_scratch_cap): the arena, which nothing points into yet,
+// gets smaller scratch where that keeps more of the two models on the card, the target first
+// (zone_draft_scratch_cap): the arena, which nothing points into yet,
 // is rebuilt for the smaller cap and the load planned again by `replan`. `plan` is the load's plan at the cap in force
 // and `published_before` the terms as they were before it was made. A WARN line names a smaller cap and what the draft
 // does not get. A rebuild whose teardown refused before it freed anything ends the step: the arena and its cap are as
@@ -10714,6 +10732,16 @@ size_t unified_cache_draft_model_bytes(int device_id);
 // the choice of its attention scratch cap and the line that says how many have their weights on the CPU. Gone with the
 // announcement.
 void   unified_cache_announce_draft_layers(size_t weight_bytes, size_t layer_weight_bytes, uint32_t n_layer);
+
+// llama.cpp-ufix: holds back the lines on the draft model's room while one lives, for plans that are not the load's in
+// the end: a trial of unified_cache_plan_draft_scratch_cap, and a load's early pass, which its late pass plans again
+// with the compute buffer measured. They nest.
+struct draft_room_quiet_scope {
+    draft_room_quiet_scope();
+    ~draft_room_quiet_scope();
+    draft_room_quiet_scope(const draft_room_quiet_scope &)             = delete;
+    draft_room_quiet_scope & operator=(const draft_room_quiet_scope &) = delete;
+};
 
 // llama.cpp-ufix: the sequences and the unified and full-window flags the target's context will open with, as the
 // program that announces the draft knows them. While a draft is announced a plan charges its KV at these; n_seq_max 0

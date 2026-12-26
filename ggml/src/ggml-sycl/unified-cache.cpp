@@ -31051,8 +31051,8 @@ struct draft_announcement {
     bool                                 target_swa_full    = false;
     // the draft's weights and layers (unified_cache_announce_draft_layers)
     zone_draft_layers                    layers;
-    // set while unified_cache_plan_draft_scratch_cap plans loads it may discard, which say nothing on the draft's room
-    bool                                 quiet              = false;
+    // the draft_room_quiet_scope objects alive: while there is one, no line on the draft's room is logged
+    uint32_t                             n_quiet = 0;
 };
 
 draft_announcement & the_draft_announcement() {
@@ -31088,7 +31088,6 @@ void unified_cache_clear_draft_announcement() {
         announcement.onednn.clear();
         announcement.target_n_seq_max = 0;
         announcement.layers           = {};
-        announcement.quiet            = false;
         ++announcement.terms_generation;
     }
     // The announced part of each device's hold goes last, after the owner is retired: a publish on another thread has
@@ -31154,9 +31153,21 @@ size_t unified_cache_draft_model_bytes(int device_id) {
 static void log_draft_room_once(int device_id, const std::string & line) {
     draft_announcement &        announcement = the_draft_announcement();
     std::lock_guard<std::mutex> lock(announcement.mutex);
-    if (!announcement.quiet && announcement.logged[device_id].insert(line).second) {
+    if (announcement.n_quiet == 0 && announcement.logged[device_id].insert(line).second) {
         GGML_LOG_WARN("%s\n", line.c_str());
     }
+}
+
+draft_room_quiet_scope::draft_room_quiet_scope() {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    ++announcement.n_quiet;
+}
+
+draft_room_quiet_scope::~draft_room_quiet_scope() {
+    draft_announcement &        announcement = the_draft_announcement();
+    std::lock_guard<std::mutex> lock(announcement.mutex);
+    --announcement.n_quiet;
 }
 
 void unified_cache_announce_draft_layers(size_t weight_bytes, size_t layer_weight_bytes, uint32_t n_layer) {
@@ -31187,25 +31198,6 @@ static size_t onednn_graph_row_bytes_planned(int device_id) {
     return row;
 }
 
-static void draft_room_quiet(bool quiet) {
-    draft_announcement &        announcement = the_draft_announcement();
-    std::lock_guard<std::mutex> lock(announcement.mutex);
-    announcement.quiet = quiet;
-}
-
-namespace {
-
-// Holds the draft room's lines back while it lives: the plans made under it are not the load's.
-struct draft_room_quiet_scope {
-    draft_room_quiet_scope() { draft_room_quiet(true); }
-
-    ~draft_room_quiet_scope() { draft_room_quiet(false); }
-
-    draft_room_quiet_scope(const draft_room_quiet_scope &)             = delete;
-    draft_room_quiet_scope & operator=(const draft_room_quiet_scope &) = delete;
-};
-
-}  // namespace
 #endif
 
 bool unified_cache_plan_draft_scratch_cap(int                                     device_id,
@@ -31229,10 +31221,14 @@ bool unified_cache_plan_draft_scratch_cap(int                                   
     const size_t base_cap     = cache->onednn_graph_scratch_direct_cap();
     const size_t base_zone    = cache->zone_capacity(vram_zone_id::ONEDNN);
     const size_t base_ceiling = cache->onednn_graph_direct_cap_ceiling();
-    bool         refused      = false;  // a rebuild left no arena to load into
+    // what the default cap's plan leaves, for the line on what a smaller one changes
+    const size_t base_target  = plan.target_host_read_bytes();
+    const size_t base_kept    = plan.draft_kept_for(device_id);
+    size_t       most_kept    = base_kept;  // by a plan at any cap the load can take
+    bool         refused      = false;      // a rebuild left no arena to load into
     bool         stopped      = false;  // a rebuild's teardown refused and changed nothing
     uint32_t     n_smaller    = 0;      // smaller caps the load was planned at
-    const auto   kept_at      = [&](size_t cap) -> std::optional<size_t> {
+    const auto   plan_at      = [&](size_t cap) -> std::optional<zone_draft_cap_plan> {
         if (refused || stopped) {
             return std::nullopt;
         }
@@ -31266,12 +31262,13 @@ bool unified_cache_plan_draft_scratch_cap(int                                   
             return std::nullopt;
         }
         n_smaller += cap < base_cap;
-        return plan.draft_kept_for(device_id);
+        most_kept = std::max(most_kept, plan.draft_kept_for(device_id));
+        return zone_draft_cap_plan{ plan.target_host_read_bytes(), plan.draft_kept_for(device_id) };
     };
     {
         const draft_room_quiet_scope quiet;
         (void) zone_draft_scratch_cap(base_cap, onednn_graph_row_bytes_planned(device_id), wanted, draft_layers,
-                                      kept_at);
+                                      plan_at);
     }
     if (refused) {
         return false;
@@ -31279,41 +31276,69 @@ bool unified_cache_plan_draft_scratch_cap(int                                   
 
     // The cap in force, which is the one chosen unless a rebuild was refused on the way.
     const size_t     cap      = cache->onednn_graph_scratch_direct_cap();
-    const size_t     missing  = wanted - std::min(wanted, plan.draft_kept_for(device_id));
-    const uint32_t   layers   = zone_draft_layers_short(plan.draft_kept_for(device_id), draft_layers);
+    const size_t     card     = plan.draft_kept_for(device_id);
+    const size_t     missing  = wanted - std::min(wanted, card);
+    const uint32_t   layers   = zone_draft_layers_short(card, draft_layers);
     constexpr double mb       = 1024.0 * 1024.0;
     const double     short_mb = std::ceil(missing * 10 / mb) / 10;  // up, so what is short never reads 0.0
     char             part[64] = "part of it runs";
     if (layers != 0) {
         std::snprintf(part, sizeof(part), "about %u of its %u layers have their weights", layers, draft_layers.n_layer);
     }
-    char line[512];
+    // With no layer on the card a draft token can cost more than the target saves by it.
+    const char * slower =
+        layers != 0 && layers == draft_layers.n_layer ? "; drafting can then be slower than no draft model" : "";
+    char line[768];
     if (cap < base_cap) {
-        char what[192];
-        if (missing == 0) {
-            std::snprintf(what, sizeof(what), "so that the plan keeps the %.1f MB it asks for on the card",
-                          wanted / mb);
+        const size_t target_gain = base_target - std::min(base_target, plan.target_host_read_bytes());
+        const bool   draft_gain  = missing == 0 || layers < zone_draft_layers_short(base_kept, draft_layers);
+        const double zone_mb     = cache->zone_capacity(vram_zone_id::ONEDNN) / mb;
+        if (target_gain != 0 && !draft_gain) {  // the smaller scratch is for the target's sake alone
+            std::snprintf(line, sizeof(line),
+                          "[PLACEMENT] device %d: the oneDNN attention scratch is capped at %.0f MB instead of %.0f MB "
+                          "beside the draft model, so that %.1f MB more of the target stays on the card (the oneDNN "
+                          "zone is %.1f MB instead of %.1f MB); prompts of more than a few thousand tokens are "
+                          "processed slower; %.1f MB of the %.1f MB asked for the draft model is missing: %s on the "
+                          "CPU%s",
+                          device_id, cap / mb, base_cap / mb, target_gain / mb, zone_mb, base_zone / mb, short_mb,
+                          wanted / mb, part, slower);
         } else {
-            std::snprintf(what, sizeof(what), "which is still %.1f MB short of the %.1f MB it asks for: %s on the CPU",
-                          short_mb, wanted / mb, part);
+            char what[192];
+            if (missing == 0) {
+                std::snprintf(what, sizeof(what), "so that the plan keeps the %.1f MB it asks for on the card",
+                              wanted / mb);
+            } else {
+                std::snprintf(what, sizeof(what),
+                              "which is still %.1f MB short of the %.1f MB it asks for: %s on the CPU", short_mb,
+                              wanted / mb, part);
+            }
+            char target_too[96] = "";
+            if (target_gain != 0) {
+                std::snprintf(target_too, sizeof(target_too), "; it also keeps %.1f MB more of the target on the card",
+                              target_gain / mb);
+            }
+            std::snprintf(line, sizeof(line),
+                          "[PLACEMENT] device %d: the oneDNN attention scratch is capped at %.0f MB instead of %.0f MB "
+                          "for the draft model, %s (the oneDNN zone is %.1f MB instead of %.1f MB); prompts of more "
+                          "than a few thousand tokens are processed slower%s%s",
+                          device_id, cap / mb, base_cap / mb, what, zone_mb, base_zone / mb, target_too, slower);
         }
-        std::snprintf(line, sizeof(line),
-                      "[PLACEMENT] device %d: the oneDNN attention scratch is capped at %.0f MB instead of %.0f MB "
-                      "for the draft model, %s (the oneDNN zone is %.1f MB instead of %.1f MB); prompts of more than "
-                      "a few thousand tokens are processed slower",
-                      device_id, cap / mb, base_cap / mb, what, cache->zone_capacity(vram_zone_id::ONEDNN) / mb,
-                      base_zone / mb);
     } else {
-        const char * why       = n_smaller != 0 ? "no smaller oneDNN attention scratch keeps another layer of it on "
-                                                  "the card" :
-                                                  "the oneDNN attention scratch cannot be made smaller for it here";
-        char         stays[64] = "";
+        const char * why = "the oneDNN attention scratch cannot be made smaller for it here";
+        if (n_smaller != 0) {
+            // a smaller cap that kept more of the draft was passed over for what it cost the target
+            why = zone_draft_layers_short(most_kept, draft_layers) < layers ?
+                      "no smaller oneDNN attention scratch keeps another layer of it on the card without leaving more "
+                      "of the target on the CPU" :
+                      "no smaller oneDNN attention scratch keeps another layer of it on the card";
+        }
+        char stays[64] = "";
         if (base_cap != 0) {
             std::snprintf(stays, sizeof(stays), " and the scratch stays at %.0f MB", base_cap / mb);
         }
         std::snprintf(line, sizeof(line),
-                      "[PLACEMENT] device %d: %.1f MB short for the draft model, and %s: %s on the CPU%s", device_id,
-                      short_mb, why, part, stays);
+                      "[PLACEMENT] device %d: %.1f MB short for the draft model, and %s: %s on the CPU%s%s", device_id,
+                      short_mb, why, part, stays, slower);
     }
     log_draft_room_once(device_id, line);
     // the lines of the plan taken were held back with the other trials': the load's plan is this one now

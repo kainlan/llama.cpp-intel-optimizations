@@ -430,19 +430,28 @@ The rule is `placement_plan_keep_draft_room()`, in one place for the single- and
   whole chunks and the lazy tables' room, is checked on the finished plan: when it is over its host budget with the
   context's host-tier KV, or a lazy table refuses it (before the routed experts' pin is withdrawn for it), the planner
   makes the plan again with no room, and the draft does without.
-- A draft that does not fit the kept room gets smaller attention scratch, where that keeps more of it on the card
+- A draft that does not fit the kept room gets smaller attention scratch, where that keeps more on the card
   (llama.cpp-ufix). The ONEDNN zone holds the oneDNN Graph floor, which the DIRECT cap bounds (1 GiB on these cards),
   and the dispatcher splits every attention op into chunks of half the cap. Where the single-card plan keeps less than
-  the announced bytes, the load rebuilds the arena for a cap of 512 MiB, then 256 MiB, plans again, and takes the first
-  at which the whole draft is kept (`zone_draft_scratch_cap`). Where neither is enough it takes the one that keeps the
-  most whole draft layers on the card, a tie going to the larger cap: a draft that does not fit whole still gets 512 or
+  the announced bytes, the load rebuilds the arena for a cap of 512 MiB, then 256 MiB, plans again, and takes, of the
+  three caps, the one that leaves the fewest of the target's bytes on the host: the weights a token computes with there,
+  and the KV of the context it opens with (`placement_plan::target_host_read_bytes`; a gather-only table is not
+  counted). The target comes first because a part of it on the CPU costs every token, drafted or not. Routed experts are
+  not counted: an expert on the host is a planned placement that the host executes, and a few more experts on the card do
+  not pay for what smaller scratch costs where the draft gains nothing. Among equals it takes the cap that keeps the whole
+  draft, else the most whole draft layers on the card, a tie going to the larger cap (`zone_draft_scratch_cap`). A draft
+  that fits at the default cap is left there, whatever the target has on the host. A draft that does not fit whole still
+  gets 512 or
   768 MiB more of the card, and each layer there saves every drafted token its CPU time (B70, Glimmer 30B Q8_0 at
   `-c 16384 -np 4`: decode 36 / 27 / 22 t/s at 512 against 30 / 24 / 20 at 1024, with 525 MiB of the draft's weights
   still on the CPU). The layers are counted from the weights, at their mean size, because the draft's own plan gives
   weights the card before context (measured there: 4, 2 and 1 of its 5 layers on the CPU at 1024, 512 and 256, as the
-  count says; 256 generated 14 to 22 % faster than 512, with no loss in prompt speed). A cap that adds no whole layer is
-  not taken and the default stays. One WARN names the cap taken, the bytes still missing and about how many of the
-  draft's layers have their weights on the CPU. A cap that does not hold two rows of scores is not taken (32 heads at a
+  count says; 256 generated 14 to 22 % faster than 512, with no loss in prompt speed). A cap that brings nothing more of
+  the target to the card and no whole layer of the draft is not taken, and the default stays. One WARN names the cap
+  taken, what more of the target is on the card, the bytes of the draft still missing and about how many of its layers
+  have their weights on the CPU; with none of them on the card it says that drafting can then be slower than no draft
+  model. A load's early pass says nothing of the draft's room: the late pass plans the load again with its compute buffer
+  measured. A cap that does not hold two rows of scores is not taken (32 heads at a
   context of 1M cells: 384 MiB). Every reader takes the cap from `unified_cache::onednn_graph_scratch_direct_cap()`: the
   zone floor, the chunking, the allocator's headroom and the context's fit check. It holds as long as anything points
   into the arena, so the draft's load and a second context keep it, and the next load into a free arena starts without

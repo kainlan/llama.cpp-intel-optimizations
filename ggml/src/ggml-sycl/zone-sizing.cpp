@@ -1294,46 +1294,52 @@ size_t zone_onednn_graph_row_bytes(uint32_t n_head_ctx_max,
     return static_cast<size_t>(keys * k_cell_bytes);
 }
 
-size_t zone_draft_scratch_cap(size_t                                               base_cap,
-                              size_t                                               row_bytes,
-                              size_t                                               draft_bytes,
-                              const zone_draft_layers &                            layers,
-                              const std::function<std::optional<size_t>(size_t)> & kept_at) {
+size_t zone_draft_scratch_cap(size_t                                                            base_cap,
+                              size_t                                                            row_bytes,
+                              size_t                                                            draft_bytes,
+                              const zone_draft_layers &                                         layers,
+                              const std::function<std::optional<zone_draft_cap_plan>(size_t)> & plan_at) {
     constexpr size_t MiB = 1024ull * 1024ull;
     if (draft_bytes == 0) {
         return base_cap;
     }
-    const std::optional<size_t> at_base = kept_at(base_cap);
-    if (!at_base || *at_base >= draft_bytes) {
+    const std::optional<zone_draft_cap_plan> at_base = plan_at(base_cap);
+    if (!at_base || at_base->draft_kept >= draft_bytes) {
         return base_cap;
     }
-    // the draft's whole layers on the card when it keeps `kept` bytes for it
-    const auto on_card = [&](size_t kept) {
-        return layers.n_layer - zone_draft_layers_short(kept, layers);
+    // what a plan leaves off the card of the draft: 0 when all of it is kept, else one more than the whole layers short
+    const auto draft_short = [&](size_t kept) {
+        return kept >= draft_bytes ? 0u : 1u + zone_draft_layers_short(kept, layers);
     };
-    size_t   best        = base_cap;
-    uint32_t best_layers = on_card(*at_base);
-    size_t   asked       = base_cap;
+    // This comparison is the choice: the target's bytes on the host before the draft's layers.
+    const auto better = [&](const zone_draft_cap_plan & a, const zone_draft_cap_plan & b) {
+        if (a.target_host != b.target_host) {
+            return a.target_host < b.target_host;
+        }
+        return draft_short(a.draft_kept) < draft_short(b.draft_kept);
+    };
+    size_t              best      = base_cap;
+    zone_draft_cap_plan best_plan = *at_base;
+    size_t              asked     = base_cap;
     for (const size_t cap : { 512 * MiB, 256 * MiB }) {
         if (cap >= base_cap || cap / 2 < row_bytes) {
             continue;
         }
-        asked                            = cap;
-        const std::optional<size_t> kept = kept_at(cap);
-        if (!kept) {
+        asked                                         = cap;
+        const std::optional<zone_draft_cap_plan> plan = plan_at(cap);
+        if (!plan) {
             break;
         }
-        if (*kept >= draft_bytes) {
-            return cap;
+        if (better(*plan, best_plan)) {  // a tie stays with the larger cap
+            best      = cap;
+            best_plan = *plan;
         }
-        // Where no cap keeps all of it: the most whole layers, a tie to the larger cap. This comparison is the choice.
-        if (on_card(*kept) > best_layers) {
-            best        = cap;
-            best_layers = on_card(*kept);
+        if (best_plan.target_host == 0 && draft_short(best_plan.draft_kept) == 0) {
+            break;  // no smaller cap can better it
         }
     }
     if (asked != best) {
-        (void) kept_at(best);  // the plan held is the chosen cap's
+        (void) plan_at(best);  // the plan held is the chosen cap's
     }
     return best;
 }

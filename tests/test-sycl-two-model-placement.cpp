@@ -798,6 +798,8 @@ void test_draft_room(mock_arena & m) {
     const placement_plan roomy = plan_target(m, REST_ROOMY_MB);
     CHECK(!table_on_device(tight) && table_on_device(roomy), "the table is on the card only where it fits");
     CHECK(tight.draft_kept_bytes.empty() && roomy.draft_kept_bytes.empty(), "no draft announced: nothing is kept");
+    CHECK(tight.target_host_read_bytes() == tight.kv_context_host_bytes,
+          "a gather-only table on the host is not among the bytes a token reads there");
     size_t table_charge = roomy.vram_bytes;
     for (const placement_entry & e : roomy.entries) {
         table_charge -= e.on_device && !e.get_rows_only ? placement_vram_charge_bytes(e.dst_size) : 0;
@@ -1626,17 +1628,44 @@ constexpr uint32_t CAP_HEADS = 32, CAP_SWA = 2048, CAP_UBATCH = 512, CAP_CTX = 1
 
 // A target's load beside the attention scratch cap: one weight, planned by the real planner into the arena as it stands.
 // The plan publishes the attention shape the zones are built for, as a load's plan does.
-placement_plan plan_beside_cap(unified_cache & cache) {
+constexpr size_t CAP_EXPERT = 32 * MIB;
+
+size_t experts_on_card(const placement_plan & plan) {
+    size_t n = 0;
+    for (const placement_entry & e : plan.entries) {
+        n += e.expert_id >= 0 && e.on_device;
+    }
+    return n;
+}
+
+// `n_experts`, when not 0, adds a layer of that many routed experts of CAP_EXPERT each.
+placement_plan plan_beside_cap(unified_cache & cache, size_t second_weight = 0, int n_experts = 0) {
     placement_kv_info kv{};
     kv.n_head_ctx_max                                           = CAP_HEADS;
     kv.n_head_swa_max                                           = CAP_HEADS;
     kv.n_swa                                                    = CAP_SWA;
     kv.n_ubatch                                                 = CAP_UBATCH;
     kv.n_ctx                                                    = CAP_CTX;
-    const std::vector<std::pair<std::string, size_t>> inventory = {
+    std::vector<std::pair<std::string, size_t>> inventory       = {
         { "blk.0.ffn_up.weight", 64 * MIB }
     };
-    return compute_placement_plan(inventory, cache.arena_total_size(), DEVICE, kv, nullptr, 0, SIZE_MAX);
+    if (second_weight != 0) {
+        inventory.emplace_back("blk.1.ffn_up.weight", second_weight);
+    }
+    std::vector<placement_tensor_info> tensors;
+    for (const auto & [name, size] : inventory) {
+        tensors.emplace_back(name, size);
+    }
+    if (n_experts != 0) {
+        placement_tensor_info experts("blk.2.ffn_up_exps.weight", static_cast<size_t>(n_experts) * CAP_EXPERT);
+        experts.type  = GGML_TYPE_F32;
+        experts.ne[0] = 1024;
+        experts.ne[1] = CAP_EXPERT / sizeof(float) / 1024;
+        experts.ne[2] = n_experts;
+        experts.ne[3] = 1;
+        tensors.push_back(experts);
+    }
+    return compute_placement_plan(tensors, cache.arena_total_size(), DEVICE, kv, nullptr, n_experts, SIZE_MAX);
 }
 
 struct cap_run {
@@ -1665,11 +1694,15 @@ unified_cache * cap_zones(sycl::queue & q) {
 }
 
 // The load's plan with `wanted` bytes of a draft of `n_layer` layers announced (0: none), then the step. `on_replan`,
-// when set, is what a load's replan does beside the plan.
+// when set, is what a load's replan does beside the plan. `second_weight` is a second weight of the target,
+// `base_kv_host` is added to the KV the first plan leaves on the host, and `n_experts` as in plan_beside_cap().
 cap_run run_cap_step(unified_cache &                               cache,
                      size_t                                        wanted,
                      uint32_t                                      n_layer,
-                     const std::function<void(placement_plan &)> & on_replan) {
+                     const std::function<void(placement_plan &)> & on_replan,
+                     size_t                                        second_weight = 0,
+                     size_t                                        base_kv_host  = 0,
+                     int                                           n_experts     = 0) {
     unified_cache_clear_draft_announcement();
     if (wanted != 0) {
         unified_cache_announce_draft_model(DEVICE, wanted);
@@ -1677,7 +1710,8 @@ cap_run run_cap_step(unified_cache &                               cache,
     }
     const planner_published_terms published = planner_published_terms::snapshot(DEVICE);
     cap_run                       r;
-    r.plan = plan_beside_cap(cache);
+    r.plan = plan_beside_cap(cache, second_weight, n_experts);
+    r.plan.kv_context_host_bytes += base_kv_host;
     g_draft_lines.clear();
     ggml_log_set(capture_draft_lines, nullptr);
     zone_arena_refusal refusal;
@@ -1685,7 +1719,7 @@ cap_run run_cap_step(unified_cache &                               cache,
         DEVICE, r.plan, published, zone_arena_ensure_options{},
         [&] {
             ++r.n_plans;
-            placement_plan next = plan_beside_cap(cache);
+            placement_plan next = plan_beside_cap(cache, second_weight, n_experts);
             if (on_replan) {
                 on_replan(next);
             }
@@ -1843,6 +1877,94 @@ void test_zones_draft_scratch_cap(sycl::queue & q) {
     ggml_log_set(nullptr, nullptr);
     CHECK(g_draft_lines.size() == 1, "the next plan's line is printed");
     CHECK(ensure_at(0), "back to the default at the end of it");
+
+    // The target first. A second weight of the target that only the 256 MiB cap leaves room for: the cap is taken for
+    // it, though it then takes room the draft had at the default cap.
+    CHECK(ensure_at(512 * MIB), "the zones at 512 MiB");
+    unified_cache_announce_draft_model(DEVICE, huge);
+    const size_t room_512 = plan_beside_cap(*cache).draft_kept_for(DEVICE);
+    CHECK(ensure_at(0), "back to the default for the target's cases");
+    const size_t room_below = std::max(room, room_512);  // the most a cap above 256 MiB leaves
+    CHECK(room_256 > room_below, "256 MiB leaves more than the caps above it");
+    const size_t second = room_below + (room_256 - room_below) / 2;
+
+    unified_cache_clear_draft_announcement();
+    const placement_plan short_target = plan_beside_cap(*cache, second);
+    CHECK(short_target.target_host_read_bytes() == second,
+          "control: at the default cap the second weight is on the host");
+
+    const cap_run taken = run_cap_step(*cache, huge, 1, on_replan, second);
+    CHECK(taken.ok && taken.cap == 256 * MIB && taken.plan.target_host_read_bytes() == 0,
+          "the cap that keeps the whole target on the card");
+    CHECK(taken.plan.draft_kept_for(DEVICE) < room, "though the draft gets less than at the default cap");
+    CHECK(says(taken, "is capped at 256 MB") && says(taken, "beside the draft model") &&
+              says(taken, "more of the target stays on the card") &&
+              says(taken, "asked for the draft model is missing"),
+          "one line says it was taken for the target");
+    CHECK(says(taken, "about 1 of its 1 layers") && says(taken, "drafting can then be slower than no draft model"),
+          "and that with no layer on the card drafting can be slower");
+    CHECK(ensure_at(0), "back to the default after the target's cap");
+
+    // Both gain: the target's KV comes back to the card, and the draft keeps more of its layers.
+    const cap_run both = run_cap_step(*cache, room_256 + 1, 64, on_replan, 0, 300 * MIB);
+    CHECK(both.ok && both.cap == 256 * MIB, "a target with KV on the host takes a smaller cap");
+    CHECK(says(both, "for the draft model") && says(both, "it also keeps 300.0 MB more of the target on the card"),
+          "and the line says what the target gets");
+    CHECK(!says(both, "drafting can then be slower"), "with layers on the card nothing says drafting is slower");
+    CHECK(ensure_at(0), "back to the default after both");
+
+    // A smaller cap that keeps another layer of the draft and leaves more of the target on the host is not taken.
+    on_replan = [&](placement_plan & p) {
+        if (unified_cache_onednn_graph_scratch_direct_cap_bytes(DEVICE) < base_cap) {
+            p.kv_context_host_bytes += MIB;
+        }
+    };
+    const cap_run costs = run(room_256 + 1, 64);
+    on_replan           = nullptr;
+    CHECK(costs.ok && unmoved(costs) && costs.plan.draft_kept_for(DEVICE) == room, "the default cap stays");
+    CHECK(says(costs, "keeps another layer of it on the card without leaving more of the target on the CPU"),
+          "and the line says why");
+    CHECK(!says(never, "without leaving more of the target"), "which it does not say where no cap adds a layer");
+
+    // Routed experts on the host are the plan's own: a smaller cap that would only bring some of them back is not taken.
+    const int n_experts = static_cast<int>(room_256 / CAP_EXPERT) + 16;  // more than any cap leaves room for
+    CHECK(ensure_at(256 * MIB), "the zones at the smallest cap, for the experts");
+    unified_cache_announce_draft_model(DEVICE, huge);
+    const size_t experts_at_256 = experts_on_card(plan_beside_cap(*cache, 0, n_experts));
+    CHECK(ensure_at(0), "back to the default for the experts");
+    const placement_plan experts_at_base = plan_beside_cap(*cache, 0, n_experts);
+    CHECK(experts_on_card(experts_at_base) != 0 && experts_at_256 > experts_on_card(experts_at_base) &&
+              experts_at_256 < static_cast<size_t>(n_experts),
+          "control: experts are on the host at both caps, and the smaller one brings some back");
+    CHECK(experts_at_base.target_host_read_bytes() == 0, "which the target's figure does not count");
+    const cap_run moe = run_cap_step(*cache, huge, 1, on_replan, 0, 0, n_experts);
+    CHECK(moe.ok && moe.cap == base_cap && experts_on_card(moe.plan) == experts_on_card(experts_at_base),
+          "the default cap stays, with its plan");
+    CHECK(says(moe, "keeps another layer of it on the card") && !says(moe, "beside the draft model"),
+          "and the line says that no smaller cap helps the draft");
+    CHECK(ensure_at(0), "back to the default after the experts");
+
+    // The lines on the draft's room are held back while a scope lives. Scopes nest, and forgetting the announcement
+    // ends none.
+    unified_cache_clear_draft_announcement();
+    g_draft_lines.clear();
+    ggml_log_set(capture_draft_lines, nullptr);
+    {
+        const draft_room_quiet_scope outer;
+        {
+            const draft_room_quiet_scope inner;
+        }
+        unified_cache_announce_draft_model(DEVICE, huge - 2 * MIB);
+        (void) plan_beside_cap(*cache);
+        unified_cache_clear_draft_announcement();
+        unified_cache_announce_draft_model(DEVICE, huge - 3 * MIB);
+        (void) plan_beside_cap(*cache);
+    }
+    CHECK(g_draft_lines.empty(), "held back while a scope lives");
+    (void) plan_beside_cap(*cache);
+    ggml_log_set(nullptr, nullptr);
+    CHECK(g_draft_lines.size() == 1, "and printed after");
+    CHECK(ensure_at(0), "back to the default after the scopes");
 
     // The cap holds as long as anything points into the arena.
     const cap_run held_small = run(room + 1);

@@ -1489,19 +1489,26 @@ struct zone_draft_layers {
 // the layers are unknown.
 uint32_t zone_draft_layers_short(size_t card_bytes, const zone_draft_layers & draft);
 
+// llama.cpp-ufix: what a load's plan at one cap leaves: the target's bytes on the host that a token reads there
+// (placement_plan::target_host_read_bytes), and the bytes kept for the draft.
+struct zone_draft_cap_plan {
+    size_t target_host = 0;
+    size_t draft_kept  = 0;
+};
+
 // llama.cpp-ufix: the DIRECT Graph-scratch cap a load takes beside an announced draft model of `draft_bytes`, weights
-// and context. `base_cap` is the cap it takes without one, and `kept_at(cap)` says what the load's plan at `cap` keeps
-// for the draft, moving to that plan first where it is not the one held; nothing when the load cannot take `cap`.
-// Smaller attention scratch costs prompt speed at long prompts, so only a draft that does not fit gets it, and only
-// where it keeps more of the draft on the card: the first of 512 and 256 MiB under `base_cap` at which all of it is
-// kept, else the one that keeps the most whole layers there (a tie to the larger cap), else `base_cap`. The plan held
-// at the return is that cap's. A cap that does not hold two rows of `row_bytes` is not asked (fattn-onednn.cpp splits
-// an op at half the cap).
-size_t zone_draft_scratch_cap(size_t                                               base_cap,
-                              size_t                                               row_bytes,
-                              size_t                                               draft_bytes,
-                              const zone_draft_layers &                            layers,
-                              const std::function<std::optional<size_t>(size_t)> & kept_at);
+// and context. `base_cap` is the cap it takes without one, and `plan_at(cap)` says what the load's plan at `cap` leaves,
+// moving to that plan first where it is not the one held; nothing when the load cannot take `cap`.
+// Smaller attention scratch costs prompt speed at long prompts, so only a load whose draft does not fit at `base_cap`
+// tries it. Of `base_cap` and the caps of 512 and 256 MiB under it, the one taken leaves the fewest of the target's
+// bytes on the host, which a token reads there; among those, it keeps all of the draft, or else the most whole layers
+// of it; a tie goes to the larger cap. The plan held at the return is that cap's. A cap that does not hold two rows of
+// `row_bytes` is not asked (fattn-onednn.cpp splits an op at half the cap).
+size_t zone_draft_scratch_cap(size_t                                                            base_cap,
+                              size_t                                                            row_bytes,
+                              size_t                                                            draft_bytes,
+                              const zone_draft_layers &                                         layers,
+                              const std::function<std::optional<zone_draft_cap_plan>(size_t)> & plan_at);
 
 // Whether a call that kept a zone short (ONEDNN or RUNTIME, each with its own latch) logs its WARN: once per load
 // transaction and device. `latched_txn` is the load the device's last WARN of that kind was for. A load's stage plans

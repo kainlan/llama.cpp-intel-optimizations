@@ -38,7 +38,8 @@ pins the wiring that test cannot see:
   S1  the preload does not fill the kept room with a dense WOQ copy;
   D1  the load stage runs the smaller-attention-scratch step once, after the ring decision and before the plan is taken,
       with the plan it made last, and refuses the load with it; the load's entry ensure asks for no ceiling; the measure
-      counts the draft's layers and announces them (the step itself: test-sycl-two-model-placement --zones-cap);
+      counts the draft's layers and announces them, and the early pass says nothing of the draft's room (the step
+      itself: test-sycl-two-model-placement --zones-cap);
   D2  the environment's cap takes no ceiling; the ceiling moves only where the arena can be rebuilt, a moved cap
       rebuilds, the teardown asserts that nothing holds the arena, and the step puts the published terms back before it
       sizes the zones;
@@ -426,6 +427,10 @@ def check_d1(tree: dict) -> list:
     if not in_order(entry, "options.graph_direct_cap_ceiling = 0;",
                     "ggml_sycl::unified_cache_ensure_planned_arena_zones(device, &refusal, options)"):
         problems.append("a load can start under the ceiling an earlier draft asked for")
+    early = body_of(tree[BACKEND], "static int ggml_sycl_compute_placement_plan_early_impl(")
+    if not in_order(early, "const ggml_sycl::draft_room_quiet_scope draft_room_quiet;",
+                    "if (!compute_and_store_plan_for_inventory(ctx, vram_budget, budget_pct)) {"):
+        problems.append("the early pass says what the draft gets, from a plan the late pass makes again")
     record = body_of(tree[BACKEND], "void ggml_backend_sycl_record_draft_measure(const ggml_sycl_tensor_inventory * "
                      "inventory,")
     needs = body_of(tree[BACKEND], "static void ggml_sycl_announce_draft_zone_needs(int device, "
@@ -582,6 +587,8 @@ MUTANTS = [
     ("stage-takes-no-smaller-scratch", "D1", BACKEND,
      "[&] { return plan_single_device(candidate_with_room); }, &refusal)) {",
      "[&] { return plan_candidate; }, &refusal)) {"),
+    ("early-pass-not-quiet", "D1", BACKEND,
+     "    const ggml_sycl::draft_room_quiet_scope draft_room_quiet;\n", ""),
     ("load-starts-under-an-old-ceiling", "D1", BACKEND,
      "    options.graph_direct_cap_ceiling             = 0;\n", ""),
     ("draft-layers-not-announced", "D1", BACKEND,
