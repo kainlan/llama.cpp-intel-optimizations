@@ -83,7 +83,7 @@ static void test_gumbel() {
     }
     const double mean = sum / N_DRAWS;
     const double var  = sum2 / N_DRAWS - mean * mean;
-    // Euler's constant and pi^2/6, five standard errors wide
+    // Euler's constant and pi^2/6, at least five standard errors wide
     CHECK(std::fabs(mean - 0.577216) < 0.0144, "mean %f", mean);
     CHECK(std::fabs(var - 1.644934) < 0.06, "variance %f", var);
 }
@@ -171,7 +171,7 @@ static double joint(distribution & d, const char * what, int kind) {
         // clang-format off
         switch (kind) {
             case 0: a = d.pick(42, 2 * i);          b = d.pick(42, 2 * i + 1);       break;
-            case 1: a = d.pick((uint32_t) i, 0);    b = d.pick((uint32_t) i + 1, 0); break;
+            case 1: a = d.pick((uint32_t) (2 * i), 0); b = d.pick((uint32_t) (2 * i + 1), 0); break;
             case 2: a = d.pick(42, i);              b = d.pick(42, i, 1);            break;
             case 3: a = d.pick(42, i);              b = d.pick(43, i);               break;
             // the control: both draws read the noise of one position

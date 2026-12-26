@@ -131,7 +131,8 @@ void common_sampling_add_grammar_triggers(common_params_sampling & sampling, con
 //
 // The token at an output position is argmax over the final candidates of log p + g, the Gumbel-max rule: it has the
 // distribution p. g depends on the request's seed, the position and the token only, so a drafter that knows the seed
-// and the position adds the same g to its own scores, and the target's pick never depends on the draft.
+// and the position adds the same g to its own scores. The rule never reads the draft; a backend's logits can still
+// differ in the last bits between batch sizes, which turns a near tie.
 
 // Philox4x32-10, a counter-based generator (Salmon, Moraes, Dror and Shaw, "Parallel random numbers: as easy as
 // 1, 2, 3", SC 2011, the Random123 library). It passes TestU01's BigCrush.

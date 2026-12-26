@@ -357,10 +357,12 @@ the token in the output and the token id (a counter-based generator, Philox4x32-
 the sampler chain, so the output distribution is what it is without the flag, although a given seed gives another
 text. A request without a seed draws its own.
 
-The drafter adds the same noise to its own scores and so agrees with the target more often. The pick of the target
-does not depend on the draft: there is no rejection step, chains and trees are verified as for greedy sampling, and
-with the flag set a seed gives the same text with and without a draft model. This holds as far as the logits are the
-same: a pass over several positions can round differently from a pass over one, which can turn a near tie.
+The drafter adds the same noise to its own scores and so agrees with the target more often. The rule that picks for
+the target does not read the draft: there is no rejection step, chains and trees are verified as for greedy sampling,
+and every token has the distribution of the sampler chain in any case. With the flag set, a seed gives the same text
+with and without a draft model only where the backend gives the same logits for a position whatever the batch size. A
+pass over several positions can round differently from a pass over one, which can turn a near tie, and from that token
+on the two texts differ.
 
 With `T` the temperature of the request:
 
@@ -368,7 +370,8 @@ With `T` the temperature of the request:
   computes the probability of a node from the same sums, the softmax of `(selector score + T * g) /`
   `--spec-draft-tree-temp`. `--spec-draft-p-min` on a chain applies to the scores with the noise.
 - `draft-simple` and `draft-mtp`: a draft token is the one with the largest `draft logit / T + g` of the drafter's
-  10 most probable.
+  10 most probable. `--spec-draft-p-min` applies to the scores with the noise, as on a dflash2 chain: it reads the
+  probability of the draft token among the 10 by the softmax of `draft logit + T * g`.
 - the other types of `--spec-type` draft as they do without the flag, and the server logs that once. The target still
   draws by the rule.
 

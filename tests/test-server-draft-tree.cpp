@@ -167,6 +167,7 @@ struct server_config {
     bool        coupled       = false;  // --spec-draft-sampling coupled
     bool        ctx_shift     = false;  // --context-shift
     bool        draft_simple  = false;  // --spec-type draft-simple, the target as its own draft
+    float       p_min         = 0.0f;   // --spec-draft-p-min
     int32_t     cache_ram_mib = 0;     // --cache-ram
     bool        ngram_copy    = false;  // --spec-type ngram-copy,draft-dflash2
     bool        ngram_simple  = false;  // --spec-type ngram-simple,draft-dflash2, copies of 24
@@ -222,6 +223,7 @@ struct test_server {
             params.speculative.draft.tree_n          = cfg.tree;
             params.speculative.draft.tree_temp       = cfg.tree_temp;
             params.speculative.draft.probabilistic   = cfg.probabilistic;
+            params.speculative.draft.p_min           = cfg.p_min;
             if (cfg.draft_simple) {
                 params.speculative.types              = { COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE };
                 params.speculative.draft.mparams.path = params.model.path;
@@ -1914,6 +1916,67 @@ static void test_coupled_acceptance() {
     }
 }
 
+// --spec-draft-p-min of a coupled draft reads the drafted token's probability with the noise of the draw
+static void test_coupled_p_min() {
+    request req;
+    req.prompt    = PROMPT_A;
+    req.n_predict = -1;
+
+    // as the temperature goes to 0 the noise stops counting: p-min cuts from a coupled draft what it cuts from a greedy
+    // one. The values of p-min cut a part of each drafter's greedy draft
+    const struct {
+        const char * what;
+        bool         draft_simple;
+        float        p_min;
+    } limits[] = {
+        { "p-min, temp near 0, draft-simple",  true,  0.2f  },
+        { "p-min, temp near 0, dflash2 chain", false, 0.99f },
+    };
+    for (const auto & l : limits) {
+        req.temp = 1e-7f;
+        server_config greedy;
+        greedy.draft_simple       = l.draft_simple;
+        server_config greedy_cut  = greedy;
+        greedy_cut.p_min          = l.p_min;
+        server_config coupled_cut = greedy_cut;
+        coupled_cut.coupled       = true;
+
+        const response all  = run_all(greedy, { { "cold", req } })[0];
+        const response want = run_all(greedy_cut, { { "cold", req } })[0];
+        const response got  = run_all(coupled_cut, { { "cold", req } })[0];
+        fprintf(stderr, "%-34s drafted %d with p-min 0, %d greedy and %d coupled with p-min %.2f\n", l.what,
+                (int) all.stats.n_draft_tokens, (int) want.stats.n_draft_tokens, (int) got.stats.n_draft_tokens,
+                l.p_min);
+        check_same(l.what, got, want);
+        CHECK(want.stats.n_draft_tokens > 0 && want.stats.n_draft_tokens < all.stats.n_draft_tokens,
+              "%s: p-min does not cut a part", l.what);
+        CHECK(got.stats.n_draft_tokens == want.stats.n_draft_tokens &&
+                  got.stats.n_draft_accepted == want.stats.n_draft_accepted,
+              "%s: drafted %d and accepted %d, greedy %d and %d", l.what, (int) got.stats.n_draft_tokens,
+              (int) got.stats.n_draft_accepted, (int) want.stats.n_draft_tokens, (int) want.stats.n_draft_accepted);
+    }
+
+    // where the noise counts, the draft tokens that it singles out pass a p-min that the drafter's own probabilities do
+    // not: a greedy draft-simple drafts nothing here
+    for (const float temp : { 0.7f, 1.0f }) {
+        req.temp = temp;
+        server_config coupled;
+        coupled.coupled      = true;
+        coupled.draft_simple = true;
+        server_config cut    = coupled;
+        cut.p_min            = 0.4f;
+        const response all   = run_all(coupled, { { "warm", req } })[0];
+        const response got   = run_all(cut, { { "warm", req } })[0];
+        fprintf(stderr, "p-min, temp %.1f: accepted %d of %d drafted, without it %d of %d, %zu tokens\n", temp,
+                (int) got.stats.n_draft_accepted, (int) got.stats.n_draft_tokens, (int) all.stats.n_draft_accepted,
+                (int) all.stats.n_draft_tokens, got.tokens.size());
+        check_same("p-min, warm", got, all);
+        CHECK(got.stats.n_draft_accepted > 0.35 * got.tokens.size(),
+              "temp %.1f: p-min leaves %d accepted drafts in %zu tokens", temp, (int) got.stats.n_draft_accepted,
+              got.tokens.size());
+    }
+}
+
 // at temperature 0 and in the other modes the flag changes nothing: text, probabilities and draft are those of greedy
 static void test_coupled_temp_0() {
     request greedy;
@@ -1998,6 +2061,16 @@ static void test_coupled_fallbacks() {
     common_log_flush(common_log_main());
     CHECK(count_lines(log_path, "draws as always") == 1, "the fallback was logged %zu times",
           count_lines(log_path, "draws as always"));
+
+    // synthetic acceptance takes tokens that are no picks of the target: the request draws as without the flag
+    {
+        server_config synth = plain;
+        synth.synth_len     = 2.0;
+        server_config both  = synth;
+        both.coupled        = true;
+        check_same("coupled with synthetic acceptance", run_all(both, { { "synthetic", base } })[0],
+                   run_all(synth, { { "synthetic", base } })[0]);
+    }
 
     // a backend sampler would draw with its own noise: the request is sampled on the CPU
     request backend = base;
@@ -2140,6 +2213,7 @@ int main(int argc, char ** argv) {
         { "coupled sampler",     test_coupled_sampler     },
         { "coupled same output", test_coupled_same_output },
         { "coupled acceptance",  test_coupled_acceptance  },
+        { "coupled p-min",       test_coupled_p_min       },
         { "coupled temp 0",      test_coupled_temp_0      },
         { "coupled fallbacks",   test_coupled_fallbacks   },
         { "coupled replay",      test_coupled_replay      },
