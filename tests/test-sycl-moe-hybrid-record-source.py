@@ -843,10 +843,17 @@ def check(backend_raw: str, header_raw: str, docs_raw: str, common_raw: str, log
     if "if (!on) { return; }" not in squash(guard) or squash(guard).count("g_moe_decode_census.record(e);") != 1:
         raise ContractError("FAIL [pin T16]: the guard's destructor does not return at once when off, or does not "
                             "record the entry exactly once")
-    for path in ("PRECOMPUTED_SKIP", "BF16", "NVFP4_RESIDENT", "DEVICE_SCHED", "DIRECT_RESIDENT", "RETAINED",
-                 "PAIR_GLU"):
+    for path in ("PRECOMPUTED_SKIP", "BF16", "NVFP4_RESIDENT", "DEVICE_SCHED", "DIRECT_RESIDENT", "RETAINED"):
         if sq.count(f"moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_{path});") != 1:
             raise ContractError(f"FAIL [pin T16]: the {path} route is not marked at exactly one site")
+    # The pair-GLU route has two call sites of one dispatcher: a pass of a few rows returns as soon as the dispatcher
+    # took it, the one-row pass after its own test further down.
+    pair_mark = "moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_PAIR_GLU);"
+    pair_rows = "unused_t_s3_end)) { " + pair_mark + " ctx.moe_graphs_disabled_once = true; return; }"
+    pair_one = "if (decode_pair_glu_dispatched) { " + pair_mark
+    if sq.count(pair_mark) != 2 or sq.count(pair_rows) != 1 or sq.count(pair_one) != 1:
+        raise ContractError("FAIL [pin T16]: the PAIR_GLU route is not marked at exactly its two call sites, or the "
+                            "rows pass does not return right after its mark")
     # The hybrid route has two call sites, each marking its path only when it takes the op and returning at once:
     # the early one is for the 2 to 4 tokens of a marked check batch alone, the late one for one.
     hybrid_mark = "moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_HYBRID_CHAINED);"
@@ -1338,6 +1345,11 @@ def self_test(raws: dict[str, str]) -> int:
     expect_fail("census-hybrid-late-unmarked", "T16", B, [("    if (" + call + mark, "    if (" + call)])
     expect_fail("census-hybrid-early-ungated", "T16", B,
                 [("    if (ne12 > 1 && ctx.check_batch.load(std::memory_order_relaxed) &&\n", "    if (ne12 > 1 &&\n")])
+    pair = "moe_decode_census_mark(ggml_sycl::MOE_DECODE_CENSUS_PAIR_GLU);\n"
+    expect_fail("census-pair-rows-unmarked", "T16", B,
+                [("                " + pair + "                ctx.moe", "                ctx.moe")])
+    expect_fail("census-pair-one-row-unmarked", "T16", B,
+                [("    if (decode_pair_glu_dispatched) {\n        " + pair, "    if (decode_pair_glu_dispatched) {\n")])
     expect_fail("census-replay-uncounted", "T16", B,
                 [("    moe_decode_census_note_replay();\n    GGML_SYCL_DEBUG", "    GGML_SYCL_DEBUG")])
     expect_fail("census-graph-nodes-uncounted", "T16", B, [("    moe_decode_census_note_graph(cgraph);\n", "")])
