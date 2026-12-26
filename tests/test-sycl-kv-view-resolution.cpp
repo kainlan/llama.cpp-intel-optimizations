@@ -386,11 +386,11 @@ static bool test_f16_remote_dst_publication_sets_producer_handle() {
     ggml_tensor dst;
     init_tensor(dst, "KQ-remote");
     ggml_tensor_extra_gpu dst_extra{};
-    dst.extra                = &dst_extra;
-    dst.data                 = stale_dst_dev0;
-    dst_extra.data_device[0] = stale_dst_dev0;
-    dst_extra.data_handle[0] = ggml_sycl::mem_handle::from_direct(stale_dst_dev0, GGML_LAYOUT_AOS,
-                                                                  /*on_device=*/true, /*device=*/0);
+    dst.extra                     = &dst_extra;
+    dst.data                      = stale_dst_dev0;
+    dst_extra.data_device.slot(0) = stale_dst_dev0;
+    dst_extra.data_handle.slot(0) = ggml_sycl::mem_handle::from_direct(stale_dst_dev0, GGML_LAYOUT_AOS,
+                                                                       /*on_device=*/true, /*device=*/0);
 
     const bool published = ggml_sycl_test_publish_f16_attention_dst(&dst, 1, produced_dev1, sizeof(produced_dev1));
     void *     dev1      = ggml_sycl_resolve_tensor_ptr(&dst, 1);
@@ -439,10 +439,10 @@ static bool test_published_remote_dst_is_authoritative_for_immediate_consumer() 
     dst.extra = &dst_extra;
     rhs.extra = &rhs_extra;
 
-    dst.data                 = stale_dst_dev0;
-    dst_extra.data_device[0] = stale_dst_dev0;
-    dst_extra.data_handle[0] = ggml_sycl::mem_handle::from_direct(stale_dst_dev0, GGML_LAYOUT_AOS,
-                                                                  /*on_device=*/true, /*device=*/0);
+    dst.data                      = stale_dst_dev0;
+    dst_extra.data_device.slot(0) = stale_dst_dev0;
+    dst_extra.data_handle.slot(0) = ggml_sycl::mem_handle::from_direct(stale_dst_dev0, GGML_LAYOUT_AOS,
+                                                                       /*on_device=*/true, /*device=*/0);
     rhs_extra.set_data_device(1, rhs_dev1, GGML_LAYOUT_AOS, true);
 
     const bool published = ggml_sycl_test_publish_f16_attention_dst(&dst, 1, produced_dev1, sizeof(produced_dev1));
@@ -494,14 +494,14 @@ static bool test_remote_view_dst_publication_clears_stale_view_slot() {
     root.extra = &root_extra;
     view.extra = &view_extra;
 
-    root.data                 = stale_root_dev0;
-    view.data                 = stale_view_dev0 + 64;
-    root_extra.data_device[0] = stale_root_dev0;
-    root_extra.data_handle[0] = ggml_sycl::mem_handle::from_direct(stale_root_dev0, GGML_LAYOUT_AOS,
-                                                                   /*on_device=*/true, /*device=*/0);
-    view_extra.data_device[0] = stale_view_dev0 + 64;
-    view_extra.data_handle[0] = ggml_sycl::mem_handle::from_direct(stale_view_dev0 + 64, GGML_LAYOUT_AOS,
-                                                                   /*on_device=*/true, /*device=*/0);
+    root.data                      = stale_root_dev0;
+    view.data                      = stale_view_dev0 + 64;
+    root_extra.data_device.slot(0) = stale_root_dev0;
+    root_extra.data_handle.slot(0) = ggml_sycl::mem_handle::from_direct(stale_root_dev0, GGML_LAYOUT_AOS,
+                                                                        /*on_device=*/true, /*device=*/0);
+    view_extra.data_device.slot(0) = stale_view_dev0 + 64;
+    view_extra.data_handle.slot(0) = ggml_sycl::mem_handle::from_direct(stale_view_dev0 + 64, GGML_LAYOUT_AOS,
+                                                                        /*on_device=*/true, /*device=*/0);
 
     const bool published = ggml_sycl_test_publish_f16_attention_dst(&view, 1, produced_dev1, sizeof(produced_dev1));
     void *     dev0      = ggml_sycl_resolve_tensor_ptr(&view, 0);
@@ -580,10 +580,10 @@ static bool test_simple_consumer_ignores_nonexistent_device_slots() {
     lhs.extra = &lhs_extra;
     rhs.extra = &rhs_extra;
 
-    lhs_extra.data_handle[stale_device] =
+    lhs_extra.data_handle.slot(stale_device) =
         ggml_sycl::mem_handle::from_direct(stale_high_device, GGML_LAYOUT_AOS, true, stale_device);
-    lhs_extra.data_device[stale_device]      = stale_high_device;
-    lhs_extra.data_device_size[stale_device] = sizeof(stale_high_device);
+    lhs_extra.data_device.slot(stale_device)      = stale_high_device;
+    lhs_extra.data_device_size.slot(stale_device) = sizeof(stale_high_device);
     rhs_extra.set_data_device(0, rhs_dev0, GGML_LAYOUT_AOS, true);
 
     ggml_sycl_test_consumer_device_plan plan{};
@@ -702,9 +702,9 @@ static bool test_requested_device_rejects_wrong_owned_root_handle() {
     root.extra = &root_extra;
     view.extra = &view_extra;
 
-    root_extra.data_device[1] = root_dev0;
-    root_extra.data_handle[1] = ggml_sycl::mem_handle::from_direct(root_dev0, GGML_LAYOUT_AOS,
-                                                                   /*on_device=*/true, /*device=*/0);
+    root_extra.data_device.slot(1) = root_dev0;
+    root_extra.data_handle.slot(1) = ggml_sycl::mem_handle::from_direct(root_dev0, GGML_LAYOUT_AOS,
+                                                                        /*on_device=*/true, /*device=*/0);
 
     view.view_src  = &root;
     view.view_offs = 384;
@@ -727,10 +727,10 @@ static bool test_requested_device_rejects_wrong_owned_direct_tensor() {
     init_tensor(tensor, "direct_dev1_tensor");
 
     ggml_tensor_extra_gpu extra{};
-    tensor.extra         = &extra;
-    extra.data_device[0] = tensor_dev1;
-    extra.data_handle[0] = ggml_sycl::mem_handle::from_direct(tensor_dev1, GGML_LAYOUT_AOS,
-                                                              /*on_device=*/true, /*device=*/1);
+    tensor.extra              = &extra;
+    extra.data_device.slot(0) = tensor_dev1;
+    extra.data_handle.slot(0) = ggml_sycl::mem_handle::from_direct(tensor_dev1, GGML_LAYOUT_AOS,
+                                                                   /*on_device=*/true, /*device=*/1);
 
     ggml_sycl_data_ptr_cache_new_graph();
     auto resolved = ggml_sycl_resolve(&tensor, 0);

@@ -382,15 +382,15 @@ def claim_scratch_blocks_only_inside_the_arena(uc: str) -> bool:
 # ---- the handles kept past one use name what keeps them ----
 
 TENSOR_EXTRA_CALLS = (
-    "data_handle[dev] = ggml_sycl::mem_handle::from_chunk_ptr(ptr, dev, layout, on_device, "
+    "data_handle.slot(dev) = ggml_sycl::mem_handle::from_chunk_ptr(ptr, dev, layout, on_device, "
     "ggml_sycl::chunk_lease_site::TENSOR_EXTRA);",
-    "data_handle[dev] = on_device ? ggml_sycl::mem_handle::from_chunk_ptr(ptr, dev, storage_layout, true, "
+    "data_handle.slot(dev) = on_device ? ggml_sycl::mem_handle::from_chunk_ptr(ptr, dev, storage_layout, true, "
     "ggml_sycl::chunk_lease_site::TENSOR_EXTRA) :",
 )
 GS_CALLS = (
     "published_handle = ggml_sycl::mem_handle::from_chunk_ptr(produced_base, target_device, GGML_LAYOUT_AOS, true, "
     "ggml_sycl::chunk_lease_site::TENSOR_EXTRA);",
-    "extra->data_handle[target_device] = ggml_sycl::mem_handle::from_chunk_ptr(staged_base, target_device, "
+    "extra->data_handle.slot(target_device) = ggml_sycl::mem_handle::from_chunk_ptr(staged_base, target_device, "
     "GGML_LAYOUT_AOS, true, ggml_sycl::chunk_lease_site::TENSOR_EXTRA);",
     "entry.lease = ggml_sycl::mem_handle::from_chunk_ptr(ptr, device_id, layout, device_id >= 0, "
     "ggml_sycl::chunk_lease_site::EXPERT_DISPATCH);",

@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Enforces the ggml_tensor_extra_gpu device-index invariant:
 #
-#   every member function that subscripts a [GGML_SYCL_MAX_DEVICES] array must
-#   bound-check the index it uses.
+#   every member function that indexes a per-device member (a
+#   [GGML_SYCL_MAX_DEVICES] array or a ggml_sycl_device_slots) must bound-check
+#   the index it uses.
 #
 # Accepted guards are ggml_sycl_valid_device_index(dev) -- the canonical form --
 # or a comparison against GGML_SYCL_MAX_DEVICES. That second form used to cover
 # two things; a3a390f39 (llama.cpp-uc7s) collapsed the two members carrying the
-# pre-helper inline literal, so clear_data_authority()'s full-range loop bound is
-# now the only reason it is still accepted. Accepted it must stay: tightening
-# this to demand the helper everywhere would fail on correct code.
+# pre-helper inline literal, so a full-range loop bound is now the only reason it
+# is still accepted. Accepted it must stay: tightening this to demand the helper
+# everywhere would fail on correct code.
 #
 # So the script enforces "guarded", not "collapsed". Only a human reviewer
 # enforces "collapsed" -- see the comment above ggml_sycl_valid_device_index in
@@ -208,6 +209,15 @@ BEGIN { instruct = 0; done = 0; depth = 0; fname = ""; body = "" }
         }
     }
 
+    # The same data held as slots: "ggml_sycl_device_slots<type> name;".
+    if (depth == 1 && match(line, /ggml_sycl_device_slots<[^;()]*>[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*;/)) {
+        decl = substr(line, RSTART, RLENGTH)
+        sub(/[[:space:]]*;$/, "", decl)
+        sub(/^.*>[[:space:]]+/, "", decl)
+        arrays[decl] = 1
+        narrays++
+    }
+
     # At struct scope, remember the most recent signature-looking text so that a
     # multi-line parameter list still names the function it belongs to.
     if (depth == 1 && fname == "" && line ~ /[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\(/ && line !~ /^[[:space:]]*(if|for|while|switch|return)\b/) {
@@ -235,8 +245,9 @@ END {
     for (i = 1; i <= nfuncs; i++) {
         hit = ""
         for (arr in arrays) {
-            # <array>[<identifier>] -- any identifier, whatever it is called.
-            if (fbodies[i] ~ ("(^|[^A-Za-z0-9_])" arr "\\[[A-Za-z_][A-Za-z0-9_]*\\]")) { hit = arr; break }
+            # <array>[<identifier>], or <slots>.slot/reset/find(<identifier>) --
+            # any identifier, whatever it is called.
+            if (fbodies[i] ~ ("(^|[^A-Za-z0-9_])" arr "(\\[|\\.(slot|reset|find)\\()[A-Za-z_][A-Za-z0-9_]*(\\]|\\))")) { hit = arr; break }
         }
         if (hit == "") { continue }
         nindexing++
@@ -253,7 +264,7 @@ END {
         }
     }
     if (instruct == 0)  { print "FATAL: struct ggml_tensor_extra_gpu not found -- renamed or moved; this check no longer describes the code"; exit 0 }
-    if (narrays == 0)   { print "FATAL: no [GGML_SYCL_MAX_DEVICES] members found in ggml_tensor_extra_gpu -- pattern stopped matching"; exit 0 }
+    if (narrays == 0)   { print "FATAL: no per-device members found in ggml_tensor_extra_gpu -- pattern stopped matching"; exit 0 }
     if (nfuncs == 0)    { print "FATAL: no member functions parsed out of ggml_tensor_extra_gpu -- pattern stopped matching"; exit 0 }
     if (nindexing == 0) { print "FATAL: no member subscripts a per-device array -- pattern stopped matching"; exit 0 }
     for (i = 1; i <= nbad; i++) { print findings[i] }

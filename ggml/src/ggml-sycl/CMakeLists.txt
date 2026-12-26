@@ -5338,6 +5338,7 @@ endif() # static SYCL backend fixture
 # It needs SYCL_LINK_ONLY_TEST_OPTIONS (-fsycl -Wno-narrowing) per rule 1
 # above solely because common.hpp pulls in SYCL headers for sycl::event and
 # dpct::event_ptr -- there is no device kernel here and no ggml-sycl link.
+# ggml-base is for the GGML_ABORT in device-slots.hpp.
 add_executable(test-sycl-extra-gpu-size
     tests/test-sycl-extra-gpu-size.cpp)
 target_include_directories(test-sycl-extra-gpu-size PRIVATE
@@ -5347,6 +5348,7 @@ target_include_directories(test-sycl-extra-gpu-size PRIVATE
 )
 target_compile_options(test-sycl-extra-gpu-size PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
 target_link_options(test-sycl-extra-gpu-size PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+target_link_libraries(test-sycl-extra-gpu-size PRIVATE ggml-base)
 target_compile_definitions(test-sycl-extra-gpu-size PRIVATE
     GGML_SYCL_WARP_SIZE=32
     GGML_SYCL_DNNL=${GGML_SYCL_DNNL}
