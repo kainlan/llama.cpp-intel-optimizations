@@ -30,8 +30,11 @@ Pinned here:
     it records into a fused_resolution_entry_data and fused_resolution_render prints the record at the publish), so
     the counters, layer and device are pinned where resolve_fused_ops writes the entry and the warnings where the
     renderer builds them (the English is not pinned, the WARN level, the counter and the arguments are);
-  * the enable/disable decision is untouched: a CPU landing never disables the op, a landing on a non-CPU device
-    still does.
+  * one probe's enable/disable decision: a CPU landing does not disable the op, a landing on a non-CPU device does.
+    The one exception is flash attention over K/V row lists outside k-pool models (llama.cpp-gvfm): its entry is
+    combined from a decode-shape and a prompt-size probe, a capability gap at either switches it off (plain flash
+    attention then runs on the device), and a host K is placement there. The combination's behaviour is
+    test-fused-resolution-report and test-llama-fused-kv-rows; this gate pins which entry gets it.
 
 Run with --self-test to prove every check fires against a mutant of the thing it forbids.
 """
@@ -256,6 +259,8 @@ def evaluate(ctx, hdr, be, sh, res, hzp):
         be, r"static\s+bool\s+ggml_sycl_op_is_planned_on_host\s*\([^)]*\)\s*\{") or ""
     render = function_body(
         res, r"inline\s+std::vector<fused_resolution_line>\s+fused_resolution_render\s*\([^)]*\)\s*\{") or ""
+    operand = function_body(hdr, r"static\s+inline\s+bool\s+llama_fused_operand_is_host\s*\([^)]*\)\s*\{") or ""
+    flat_operand = squash(operand)
     flat_resolve = squash(resolve)
     flat_classifier = squash(classifier)
     flat_render = squash(render)
@@ -296,12 +301,15 @@ def evaluate(ctx, hdr, be, sh, res, hzp):
         re.search(r"if\s*\(\s*capability\s*\)\s*\{\s*return\s+capability\s*\(\s*dev_layer\s*,\s*node\s*\)\s*;", flat_classifier))
     checks["classifier fallback asks the layer device supports_op"] = bool(
         re.search(r"ggml_backend_dev_supports_op\s*\(\s*dev_layer\s*,\s*node\s*\)", classifier))
-    checks["classifier fallback treats a host operand as placement"] = bool(
-        re.search(r"ggml_backend_buffer_is_host\s*\(\s*data->buffer\s*\)", classifier))
-    checks["classifier looks through views"] = "src->view_src" in classifier
-    checks["classifier ignores compute scratch buffers"] = bool(
+    asks_operand = bool(re.search(
+        r"if\s*\(\s*node->src\[i\]\s*&&\s*llama_fused_operand_is_host\s*\(\s*node->src\[i\]\s*\)\s*\)\s*\{\s*return\s+true\s*;",
+        flat_classifier))
+    checks["classifier fallback treats a host operand as placement"] = asks_operand and bool(
+        re.search(r"ggml_backend_buffer_is_host\s*\(\s*data->buffer\s*\)", operand))
+    checks["classifier looks through views"] = asks_operand and "src->view_src" in operand
+    checks["classifier ignores compute scratch buffers"] = asks_operand and bool(
         re.search(r"ggml_backend_buffer_get_usage\s*\(\s*data->buffer\s*\)\s*!=\s*GGML_BACKEND_BUFFER_USAGE_COMPUTE",
-                  flat_classifier))
+                  flat_operand))
     checks["classifier answers capability gap with false"] = bool(re.search(r"return\s+false\s*;\s*\}\s*$", classifier))
 
     # --- resolve_fused_ops --------------------------------------------------------------------------------------
@@ -314,8 +322,14 @@ def evaluate(ctx, hdr, be, sh, res, hzp):
                   r"capability_procs\s*\.\s*emplace\s*\(\s*device_layer\s*,\s*llama_context_sycl_capability_proc\s*\(\s*device_layer\s*\)\s*\)",
                   flat_resolve))
     checks["resolve_fused_ops hands the classifier the cached query"] = bool(
-        re.search(r"llama_fused_cpu_landing_is_placement\s*\(\s*device_layer\s*,\s*node\.tensor\s*,\s*capability\s*->\s*second\s*\)",
-                  flat_resolve))
+        re.search(r"llama_fused_cpu_landing_is_placement\s*\(\s*device_layer\s*,\s*node\.tensor\s*,\s*capability\s*->\s*second\s*,"
+                  r"\s*host_kv_is_placement\s*\)", flat_resolve))
+    checks["only the K/V rows entry outside k-pool models is switched off for a capability gap"] = bool(
+        re.search(r"const bool by_shape = kv_rows && model\.hparams\.indexer_kpool == 0 ?;", flat_resolve) and
+        re.search(r"probe_at\s*\(\s*probe\s*,\s*n_tokens_probe\s*,\s*n_tokens_probe\s*,\s*by_shape\s*\)", flat_resolve) and
+        re.search(r"probe_at\s*\(\s*probe\s*,\s*n_tokens_prompt\s*,\s*n_outputs_prompt\s*,\s*by_shape\s*\)", flat_resolve) and
+        re.search(r"if \(by_shape\) \{[^{}]*fused_resolution_combine_shapes\s*\(", flat_resolve) and
+        len(re.findall(r"fused_resolution_combine_shapes\s*\(", flat_resolve)) == 1)
     # The English is not pinned, the shape is: resolve_fused_ops counts each kind of landing into its own entry field,
     # and the renderer gives each its own WARN line, counting only its own landings.
     split = re.search(
@@ -454,11 +468,16 @@ if args.self_test:
         ("capability proc looked up per node", "resolve_fused_ops looks the query up once per layer device",
          with_(ctx=mutate(sources["ctx"], "capability_procs.emplace(device_layer, llama_context_sycl_capability_proc(device_layer))", "capability_procs.emplace(device_layer, llama_context_sycl_capability_proc(nullptr))"))),
         ("capability proc not passed", "resolve_fused_ops hands the classifier the cached query",
-         with_(ctx=mutate(sources["ctx"], "node.tensor, capability->second)", "node.tensor, nullptr)"))),
+         with_(ctx=mutate(sources["ctx"], "node.tensor, capability->second,", "node.tensor, nullptr,"))),
+        ("k-pool models switched off too", "only the K/V rows entry outside k-pool models is switched off for a capability gap",
+         with_(ctx=mutate(sources["ctx"], "kv_rows && model.hparams.indexer_kpool == 0", "kv_rows"))),
+        ("host K not placement at the prompt shape", "only the K/V rows entry outside k-pool models is switched off for a capability gap",
+         with_(ctx=mutate(sources["ctx"], "probe_at(probe, n_tokens_prompt, n_outputs_prompt, by_shape)", "probe_at(probe, n_tokens_prompt, n_outputs_prompt, false)"))),
         ("capability warning loses the device", "capability warning counts the gaps, names the layer and the device",
          with_(res=mutate(sources["res"], "e.cpu_gap_dev + \" does not support it\"", "\" does not support it\""))),
         ("capability warning counts placement landings", "capability warning counts the gaps, names the layer and the device",
-         with_(res=mutate(sources["res"], "std::to_string(e.n_cpu_gaps)", "std::to_string(e.n_cpu_landings)"))),
+         with_(res=mutate(sources["res"], '" executes on CPU for " +\n                                                           std::to_string(e.n_cpu_gaps)',
+                          '" executes on CPU for " +\n                                                           std::to_string(e.n_cpu_landings)'))),
         ("capability line demoted", "capability warning counts the gaps, names the layer and the device",
          with_(res=mutate(sources["res"], "if (e.n_cpu_gaps > 0) {\n        lines.push_back({ FUSED_RESOLUTION_LEVEL_WARN,", "if (e.n_cpu_gaps > 0) {\n        lines.push_back({ FUSED_RESOLUTION_LEVEL_INFO,"))),
         ("a gap counted as a placement landing", "capability warning counts the gaps, names the layer and the device",

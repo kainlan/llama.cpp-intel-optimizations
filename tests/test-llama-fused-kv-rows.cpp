@@ -1,0 +1,563 @@
+// llama.cpp-gvfm: a unified KV cache attends through K/V row lists (ggml_flash_attn_ext_rows). A device that has no
+// kernel for that op must not leave every attention layer on the CPU: llama_context switches the op off, and plain
+// flash attention over the whole cache, with its mask, runs on the device.
+//
+// This runs resolve_fused_ops() as llama_context runs it, on tiny synthetic models and a fake "FAKE" GPU device whose
+// kernels are the CPU's and which takes the row-list op only up to a chosen number of query rows. No GPU is used.
+//
+// The context probes the two shapes it runs the op at, one token for each sequence (decode) and a prompt-size batch,
+// and keeps the op only if the device takes both. Checked here:
+//   - a device without the op: off, as many graph splits and as many device bytes as with LLAMA_KV_ROWS_DISABLE=1 (the
+//     probes leave nothing behind), and logits equal to a CPU-only context;
+//   - a device with it: on;
+//   - a device that takes it for decode only: off, with both facts recorded and printed;
+//   - a placement landing (the KV in host memory): on, as before. The fake device has no capability query (llama_context
+//     takes one only from the SYCL registry), so here the classifier's fallback calls a host K placement by itself; the
+//     rule a backend with a query needs is checked by test-llama-fused-landing and its wiring by
+//     test-llama-context-fused-landing-source.py;
+//   - some layers on the CPU and some on the device: off, and the same logits;
+//   - a k-pool model (Qwen4): unchanged, its row lists stay;
+//   - LLAMA_KV_ROWS_DISABLE: nothing probed.
+
+#include "../ggml/src/ggml-backend-impl.h"
+#include "../src/llama-context.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "ggml-cpu.h"
+#include "ggml.h"
+#include "gguf.h"
+#include "llama-cpp.h"
+#include "llama.h"
+#include "test-tiny-model.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+static int n_failed = 0;
+
+#define CHECK(cond, ...)                                                      \
+    do {                                                                      \
+        if (!(cond)) {                                                        \
+            n_failed++;                                                       \
+            fprintf(stderr, "FAIL %s:%d: %s -- ", __FILE__, __LINE__, #cond); \
+            fprintf(stderr, __VA_ARGS__);                                     \
+            fprintf(stderr, "\n");                                            \
+        }                                                                     \
+    } while (0)
+
+// ---- the fake device ------------------------------------------------------------------------------------------------
+
+// the most query rows (over all streams) the fake device takes the row-list op with; -1: any number
+static int64_t g_rows_max   = -1;
+// bytes of the live buffers of the fake buffer type
+static size_t  g_live_bytes = 0;
+
+static ggml_backend_device      g_dev  = {};
+static ggml_backend_reg         g_reg  = {};
+static ggml_backend_buffer_type g_buft = {};
+
+static const char * fake_buft_name(ggml_backend_buffer_type_t) {
+    return "FAKE";
+}
+
+static void (*g_cpu_free_buffer)(ggml_backend_buffer_t) = nullptr;
+
+static void fake_free_buffer(ggml_backend_buffer_t buffer) {
+    g_live_bytes -= buffer->size;
+    g_cpu_free_buffer(buffer);
+}
+
+// host memory that does not say so: the scheduler then treats it as a device's own memory
+static ggml_backend_buffer_t fake_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    if (buffer != nullptr) {
+        buffer->buft              = buft;
+        g_cpu_free_buffer         = buffer->iface.free_buffer;
+        buffer->iface.free_buffer = fake_free_buffer;
+        g_live_bytes += buffer->size;
+    }
+    return buffer;
+}
+
+static size_t fake_buft_alignment(ggml_backend_buffer_type_t) {
+    return ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type());
+}
+
+static size_t fake_buft_max_size(ggml_backend_buffer_type_t) {
+    return ggml_backend_buft_get_max_size(ggml_backend_cpu_buffer_type());
+}
+
+static bool fake_buft_is_host(ggml_backend_buffer_type_t) {
+    return false;
+}
+
+static const char * fake_backend_name(ggml_backend_t) {
+    return "FAKE";
+}
+
+static void fake_backend_free(ggml_backend_t backend) {
+    ggml_backend_free(static_cast<ggml_backend_t>(backend->context));
+    delete backend;
+}
+
+static enum ggml_status fake_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
+    ggml_backend_t cpu = static_cast<ggml_backend_t>(backend->context);
+    return cpu->iface.graph_compute(cpu, graph);
+}
+
+static const char * fake_dev_name(ggml_backend_dev_t) {
+    return "FAKE";
+}
+
+static const char * fake_dev_description(ggml_backend_dev_t) {
+    return "host test device";
+}
+
+static void fake_dev_memory(ggml_backend_dev_t, size_t * free, size_t * total) {
+    *free  = size_t(1) << 36;
+    *total = size_t(1) << 36;
+}
+
+static enum ggml_backend_dev_type fake_dev_type(ggml_backend_dev_t) {
+    return GGML_BACKEND_DEVICE_TYPE_GPU;
+}
+
+static void fake_dev_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
+    *props             = {};
+    props->name        = fake_dev_name(dev);
+    props->description = fake_dev_description(dev);
+    props->type        = fake_dev_type(dev);
+    fake_dev_memory(dev, &props->memory_free, &props->memory_total);
+}
+
+static ggml_backend_t fake_dev_init(ggml_backend_dev_t dev, const char *) {
+    auto * backend               = new ggml_backend{};
+    backend->iface.get_name      = fake_backend_name;
+    backend->iface.free          = fake_backend_free;
+    backend->iface.graph_compute = fake_graph_compute;
+    backend->device              = dev;
+    backend->context             = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    return backend;
+}
+
+static ggml_backend_buffer_type_t fake_dev_buft(ggml_backend_dev_t) {
+    return &g_buft;
+}
+
+// the CPU's kernels, minus what SYCL lacks too: the k-pool's internal ops, and the row-list op past g_rows_max rows
+static bool fake_dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
+    if (op->op == GGML_OP_CUSTOM) {
+        return false;
+    }
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[5] != nullptr && g_rows_max >= 0 &&
+        op->src[0]->ne[1] * op->src[0]->ne[3] > g_rows_max) {
+        return false;
+    }
+    return ggml_backend_dev_supports_op(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), op);
+}
+
+static bool fake_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
+    return buft == &g_buft;
+}
+
+static bool fake_dev_offload_op(ggml_backend_dev_t, const ggml_tensor *) {
+    return false;
+}
+
+static const char * fake_reg_name(ggml_backend_reg_t) {
+    return "FAKE";
+}
+
+static size_t fake_reg_dev_count(ggml_backend_reg_t) {
+    return 1;
+}
+
+static ggml_backend_dev_t fake_reg_dev(ggml_backend_reg_t, size_t) {
+    return &g_dev;
+}
+
+static void * fake_reg_proc(ggml_backend_reg_t, const char *) {
+    return nullptr;
+}
+
+static void init_fake_device() {
+    g_reg.api_version            = GGML_BACKEND_API_VERSION;
+    g_reg.iface.get_name         = fake_reg_name;
+    g_reg.iface.get_device_count = fake_reg_dev_count;
+    g_reg.iface.get_device       = fake_reg_dev;
+    g_reg.iface.get_proc_address = fake_reg_proc;
+
+    g_buft.iface.get_name      = fake_buft_name;
+    g_buft.iface.alloc_buffer  = fake_alloc_buffer;
+    g_buft.iface.get_alignment = fake_buft_alignment;
+    g_buft.iface.get_max_size  = fake_buft_max_size;
+    g_buft.iface.is_host       = fake_buft_is_host;
+    g_buft.device              = &g_dev;
+
+    g_dev.iface.get_name        = fake_dev_name;
+    g_dev.iface.get_description = fake_dev_description;
+    g_dev.iface.get_memory      = fake_dev_memory;
+    g_dev.iface.get_type        = fake_dev_type;
+    g_dev.iface.get_props       = fake_dev_props;
+    g_dev.iface.init_backend    = fake_dev_init;
+    g_dev.iface.get_buffer_type = fake_dev_buft;
+    g_dev.iface.supports_op     = fake_dev_supports_op;
+    g_dev.iface.supports_buft   = fake_dev_supports_buft;
+    g_dev.iface.offload_op      = fake_dev_offload_op;
+    g_dev.reg                   = &g_reg;
+
+    // the registry admits allocations only on a device it knows (or one with no reg, which llama_context needs)
+    ggml_backend_register(&g_reg);
+}
+
+// ---- models and contexts --------------------------------------------------------------------------------------------
+
+static std::string g_log;
+
+static void capture_log(ggml_log_level, const char * text, void *) {
+    g_log += text;
+}
+
+static bool log_has(const char * needle) {
+    return g_log.find(needle) != std::string::npos;
+}
+
+// the splits of the reserved graph, as sched_reserve prints them; "a / b" when pp and tg differ
+static std::string log_splits() {
+    const std::string key = "splits = ";
+    const size_t      at  = g_log.rfind(key);
+    if (at == std::string::npos) {
+        return "none";
+    }
+    const size_t from = at + key.size();
+    return g_log.substr(from, g_log.find(',', from) - from);
+}
+
+static ggml_backend_dev_t g_devices_fake[2] = { &g_dev, nullptr };
+static ggml_backend_dev_t g_devices_none[1] = { nullptr };
+
+// n_gpu_layers = 0: a CPU-only model, the reference
+static llama_model_ptr build_model(llm_arch arch, int n_gpu_layers) {
+    gguf_context_ptr gguf = get_gguf_ctx(arch, moe_mandatory(arch));
+
+    llama_model_params mp = llama_model_default_params();
+    mp.progress_callback  = silent_model_load_progress;
+    mp.devices            = n_gpu_layers == 0 ? g_devices_none : g_devices_fake;
+    mp.n_gpu_layers       = n_gpu_layers;
+    mp.load_mode          = LLAMA_LOAD_MODE_NONE;
+    mp.use_extra_bufts    = false;
+
+    tensor_data_params tp = { 1234, 0.1f };
+    g_log.clear();
+    llama_model_ptr model(llama_model_init_from_user(gguf.get(), set_tensor_data, &tp, mp));
+    CHECK(model != nullptr, "%s: the model did not build:\n%s", llm_arch_name(arch), g_log.c_str());
+    return model;
+}
+
+static const uint32_t k_n_seqs   = 4;
+static const uint32_t k_n_ubatch = 64;
+
+struct context_case {
+    uint32_t n_seq_max  = k_n_seqs;
+    bool     offload_kv = true;
+    bool     kv_unified = true;
+};
+
+static llama_context_ptr build_context(llama_model * model, const context_case & cc) {
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx                = 256;
+    cp.n_batch              = k_n_ubatch;
+    cp.n_ubatch             = k_n_ubatch;
+    cp.n_seq_max            = cc.n_seq_max;
+    cp.kv_unified           = cc.kv_unified;
+    cp.offload_kqv          = cc.offload_kv;
+    cp.flash_attn_type      = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.n_threads            = 2;
+    cp.n_threads_batch      = 2;
+
+    g_log.clear();
+    llama_context_ptr ctx;
+    try {
+        ctx.reset(llama_init_from_model(model, cp));
+    } catch (const std::exception & e) {
+        CHECK(false, "the context did not build: %s", e.what());
+    }
+    CHECK(ctx != nullptr, "no context");
+    return ctx;
+}
+
+// a prompt for every sequence, one sequence's cells shared with another, then a few decode steps; the logits of
+// every output, in order
+static std::vector<float> run(llama_context * ctx, uint32_t n_seqs, bool share) {
+    std::vector<float> out;
+    const int32_t      n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+
+    llama_batch_ext_ptr  batch(llama_batch_ext_init(ctx));
+    std::vector<int32_t> outputs;  // the entries of the batch that ask for logits
+
+    auto add = [&](llama_token token, llama_pos pos, llama_seq_id seq_id, bool logits) {
+        const int32_t idx = llama_batch_ext_add_token(batch.get(), seq_id, token);
+        CHECK(idx >= 0, "the batch took no entry: %d", idx);
+        llama_batch_ext_set_pos(batch.get(), idx, &pos);
+        llama_batch_ext_set_output_logits(batch.get(), idx, logits);
+        if (logits) {
+            outputs.push_back(idx);
+        }
+    };
+    auto decode = [&]() {
+        const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        CHECK(rc == 0, "llama_process returned %d", rc);
+        for (size_t i = 0; rc == 0 && i < outputs.size(); ++i) {
+            const float * logits = llama_get_logits_ith(ctx, outputs[i]);
+            out.insert(out.end(), logits, logits + n_vocab);
+        }
+        outputs.clear();
+        llama_batch_ext_clear(batch.get());
+    };
+
+    const int n_prompt = 6;
+    for (uint32_t s = 0; s < (share ? 1 : n_seqs); ++s) {
+        for (int p = 0; p < n_prompt; ++p) {
+            add((llama_token) ((7 * s + 3 * p + 1) % n_vocab), p, s, p == n_prompt - 1);
+        }
+    }
+    decode();
+    if (share) {
+        for (uint32_t s = 1; s < n_seqs; ++s) {
+            llama_memory_seq_cp(llama_get_memory(ctx), 0, s, -1, -1);
+        }
+    }
+    for (int step = 0; step < 3; ++step) {
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            add((llama_token) ((11 * s + 5 * step + 2) % n_vocab), n_prompt + step, s, true);
+        }
+        decode();
+    }
+    return out;
+}
+
+static void check_same_logits(const char * what, const std::vector<float> & got, const std::vector<float> & want) {
+    CHECK(got.size() == want.size() && !want.empty(), "%s: %zu logits, the reference has %zu", what, got.size(),
+          want.size());
+    float scale = 0.0f;
+    float diff  = 0.0f;
+    for (size_t i = 0; i < got.size() && i < want.size(); ++i) {
+        scale = std::max(scale, std::fabs(want[i]));
+        diff  = std::max(diff, std::fabs(got[i] - want[i]));
+    }
+    CHECK(scale > 0.0f && diff <= 1e-3f * scale, "%s: logits differ by %g (the largest is %g)", what, diff, scale);
+}
+
+struct flags {
+    bool on;
+    bool decode;
+    bool prompt;
+    bool used;  // llama_uses_kv_rows, the server's gate for prompt sharing
+};
+
+static flags flags_of(const llama_context * ctx) {
+    const llama_cparams & cparams = ctx->get_cparams();
+    return { cparams.fused_kv_rows, cparams.fused_kv_rows_decode, cparams.fused_kv_rows_prompt,
+             llama_uses_kv_rows(ctx) };
+}
+
+static void check_flags(const char * what, const llama_context * ctx, flags want) {
+    const flags got = flags_of(ctx);
+    CHECK(got.on == want.on && got.decode == want.decode && got.prompt == want.prompt && got.used == want.used,
+          "%s: on/decode/prompt/used = %d/%d/%d/%d, want %d/%d/%d/%d", what, got.on, got.decode, got.prompt, got.used,
+          want.on, want.decode, want.prompt, want.used);
+}
+
+static const char * const k_line_off = "set to disabled: attention runs over the whole unified KV cache with its mask";
+static const char * const k_line_on_cpu = "Flash Attention over K/V rows executes on CPU";
+
+// ---- cases ----------------------------------------------------------------------------------------------------------
+
+struct reference {
+    std::vector<float> logits;
+    std::vector<float> logits_shared;
+};
+
+static reference cpu_reference() {
+    reference       ref;
+    llama_model_ptr model = build_model(LLM_ARCH_LLAMA, 0);
+    for (const bool share : { false, true }) {
+        llama_context_ptr ctx = build_context(model.get(), {});
+        if (ctx) {
+            (share ? ref.logits_shared : ref.logits) = run(ctx.get(), k_n_seqs, share);
+        }
+    }
+    return ref;
+}
+
+static void check_results(const char * what, llama_model * model, const context_case & cc, const reference & ref) {
+    for (const bool share : { false, true }) {
+        llama_context_ptr ctx = build_context(model, cc);
+        if (ctx) {
+            check_same_logits(what, run(ctx.get(), k_n_seqs, share), share ? ref.logits_shared : ref.logits);
+        }
+    }
+}
+
+// what the same context reserves when nothing was probed: LLAMA_KV_ROWS_DISABLE
+struct rows_disabled {
+    std::string splits;
+    size_t      bytes = 0;
+};
+
+static rows_disabled reserve_disabled(llama_model * model, const context_case & cc) {
+    rows_disabled res;
+    setenv("LLAMA_KV_ROWS_DISABLE", "1", 1);
+    const size_t      before = g_live_bytes;
+    llama_context_ptr ctx    = build_context(model, cc);
+    if (ctx) {
+        res.splits = log_splits();
+        res.bytes  = g_live_bytes - before;
+        check_flags("LLAMA_KV_ROWS_DISABLE", ctx.get(), { false, false, false, false });
+        CHECK(!log_has("Flash Attention over K/V rows"), "LLAMA_KV_ROWS_DISABLE probed the op:\n%s", g_log.c_str());
+    }
+    unsetenv("LLAMA_KV_ROWS_DISABLE");
+    return res;
+}
+
+// a case where the op must end up off: the splits and the buffer bytes of a context that never probed
+static void check_off(const char *         what,
+                      llama_model *        model,
+                      int64_t              rows_max,
+                      const context_case & cc,
+                      bool                 decode,
+                      bool                 prompt) {
+    g_rows_max                 = rows_max;
+    const rows_disabled plain  = reserve_disabled(model, cc);
+    const size_t        before = g_live_bytes;
+    llama_context_ptr   ctx    = build_context(model, cc);
+    if (!ctx) {
+        return;
+    }
+    check_flags(what, ctx.get(), { false, decode, prompt, false });
+    CHECK(log_has(k_line_off), "%s: the switch-off is not printed:\n%s", what, g_log.c_str());
+    CHECK(!log_has(k_line_on_cpu), "%s: printed as running on the CPU:\n%s", what, g_log.c_str());
+    CHECK(log_splits() == plain.splits, "%s: splits = %s, without row lists %s", what, log_splits().c_str(),
+          plain.splits.c_str());
+    CHECK(g_live_bytes - before == plain.bytes, "%s: the context holds %zu device bytes, without row lists %zu", what,
+          g_live_bytes - before, plain.bytes);
+}
+
+static void case_gap(const reference & ref) {
+    llama_model_ptr model = build_model(LLM_ARCH_LLAMA, 99);
+    if (!model) {
+        return;
+    }
+    check_off("no kernel", model.get(), 0, {}, false, false);
+    check_results("no kernel", model.get(), {}, ref);
+    // a later context of the same model, a draft context for one, resolves for itself
+    check_off("no kernel, one slot", model.get(), 0, { 1, true, true }, false, false);
+}
+
+static void case_supported(const reference & ref) {
+    llama_model_ptr model = build_model(LLM_ARCH_LLAMA, 99);
+    if (!model) {
+        return;
+    }
+    g_rows_max                = -1;
+    const rows_disabled plain = reserve_disabled(model.get(), {});
+    llama_context_ptr   ctx   = build_context(model.get(), {});
+    if (ctx) {
+        check_flags("kernel", ctx.get(), { true, true, true, true });
+        CHECK(log_has("Flash Attention over K/V rows enabled") && !log_has(k_line_off) && !log_has(k_line_on_cpu),
+              "kernel: wrong lines:\n%s", g_log.c_str());
+        CHECK(log_splits() == plain.splits, "kernel: splits = %s, without row lists %s", log_splits().c_str(),
+              plain.splits.c_str());
+    }
+    check_results("kernel", model.get(), {}, ref);
+}
+
+static void case_decode_only(const reference & ref) {
+    llama_model_ptr model = build_model(LLM_ARCH_LLAMA, 99);
+    if (!model) {
+        return;
+    }
+    // 4 sequences of one token are 4 query rows; the prompt-size batch has k_n_ubatch
+    check_off("decode only", model.get(), k_n_seqs, {}, true, false);
+    CHECK(log_has("decode (4 tokens) supported, prompt (64 tokens) not supported"),
+          "decode only: the two shapes are not printed:\n%s", g_log.c_str());
+    check_results("decode only", model.get(), {}, ref);
+}
+
+static void case_landing_only(const reference & ref) {
+    llama_model_ptr model = build_model(LLM_ARCH_LLAMA, 99);
+    if (!model) {
+        return;
+    }
+    // the KV in host memory: attention runs there with or without row lists, so the lists stay
+    g_rows_max                  = 0;
+    const context_case      cc  = { k_n_seqs, false, true };
+    const llama_context_ptr ctx = build_context(model.get(), cc);
+    if (ctx) {
+        check_flags("host KV", ctx.get(), { true, true, true, true });
+        CHECK(log_has("Flash Attention over K/V rows executes on CPU for 2 layer(s)") &&
+                  log_has("the executor follows data placement, not a capability gap") && !log_has(k_line_off),
+              "host KV: wrong lines:\n%s", g_log.c_str());
+    }
+    check_results("host KV", model.get(), cc, ref);
+}
+
+static void case_mixed(const reference & ref) {
+    // layer 0 and its KV stay on the CPU, layer 1 is on the device
+    llama_model_ptr model = build_model(LLM_ARCH_LLAMA, 2);
+    if (!model) {
+        return;
+    }
+    check_off("mixed layers", model.get(), 0, {}, false, false);
+    check_results("mixed layers", model.get(), {}, ref);
+}
+
+static void case_kpool() {
+    llama_model_ptr model = build_model(LLM_ARCH_QWEN4EXP, 99);
+    if (!model) {
+        return;
+    }
+    g_rows_max = 0;
+    // one slot without a unified cache is the k-pool's own way in; four slots come in through the unified cache
+    for (const context_case & cc : {
+             context_case{ 1, true, false },
+             context_case{}
+    }) {
+        llama_context_ptr ctx = build_context(model.get(), cc);
+        if (!ctx) {
+            continue;
+        }
+        const flags got = flags_of(ctx.get());
+        CHECK(got.on && got.decode && got.prompt, "k-pool, %u slot(s): on/decode/prompt = %d/%d/%d, want 1/1/1",
+              cc.n_seq_max, got.on, got.decode, got.prompt);
+        CHECK(log_has("because FAKE does not support it") && log_has("Flash Attention over K/V rows enabled") &&
+                  !log_has(k_line_off) && !log_has("tokens) not supported"),
+              "k-pool, %u slot(s): the lines changed:\n%s", cc.n_seq_max, g_log.c_str());
+    }
+}
+
+int main() {
+    ggml_time_init();
+    init_fake_device();
+    llama_log_set(capture_log, nullptr);
+
+    const reference ref = cpu_reference();
+    case_gap(ref);
+    case_supported(ref);
+    case_decode_only(ref);
+    case_landing_only(ref);
+    case_mixed(ref);
+    case_kpool();
+
+    if (n_failed != 0) {
+        fprintf(stderr, "%d check(s) failed\n", n_failed);
+        return 1;
+    }
+    fprintf(stderr, "OK: flash attention over K/V rows\n");
+    return 0;
+}
