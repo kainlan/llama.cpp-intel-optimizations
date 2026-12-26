@@ -24,21 +24,22 @@ struct dflash_conv_args {
     float *       out1;    // the second product when the ADD is left to the walk, else null
     size_t        coeff_stride;
     size_t        cols;
-    size_t        block_size;
-    size_t        group_size;
+    // 32-bit, for the division and the remainder below: the card has no 64-bit divide and runs one as a long loop
+    uint32_t      block_size;
+    uint32_t      group_size;
     size_t        groups;
     int           taps;
 
     void operator()(sycl::item<2> it) const {
 #pragma clang fp contract(off)
-        const size_t  t      = it.get_id(0);
-        const size_t  ch     = it.get_id(1);
-        const float * row    = coeffs + t * coeff_stride;
-        const size_t  g      = ch / group_size;
-        const float   w0     = row[g] + base[ch];
-        const float   term0  = w0 * hidden[t * cols + ch];
-        float         term1  = 0.f;
-        float         result = term0;
+        const uint32_t t      = uint32_t(it.get_id(0));
+        const uint32_t ch     = uint32_t(it.get_id(1));
+        const float *  row    = coeffs + t * coeff_stride;
+        const uint32_t g      = ch / group_size;
+        const float    w0     = row[g] + base[ch];
+        const float    term0  = w0 * hidden[t * cols + ch];
+        float          term1  = 0.f;
+        float          result = term0;
         if (taps == 2) {
             const float w1 = row[groups + g] + base[cols + ch];
             const float v1 = t % block_size != 0 ? hidden[(t - 1) * cols + ch] : 0.f;
@@ -160,8 +161,8 @@ int ggml_sycl_dflash_conv_dispatch(sycl::queue &                                
     a.base         = base + c.base_offset;
     a.coeff_stride = size_t(2 * c.kernel * c.groups);
     a.cols         = size_t(c.cols);
-    a.block_size   = size_t(c.block_size);
-    a.group_size   = size_t(c.group_size);
+    a.block_size   = uint32_t(c.block_size);
+    a.group_size   = uint32_t(c.group_size);
     a.groups       = size_t(c.groups);
     a.taps         = c.n_taps;
 
