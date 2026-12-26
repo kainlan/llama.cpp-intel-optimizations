@@ -196,13 +196,15 @@ def one_row_violations(source: str) -> list[str]:
 def test_recording_gates_require_one_row() -> None:
     source = GATES.read_text()
     assert one_row_violations(source) == []
+    # patterns, so that a realigned line still matches
     for old, new in (
-        ("const bool coverage_ok = ggml_sycl_fa_one_row(cgraph) && (", "const bool coverage_ok = ("),
-        ("f.fa_mask_sinks_safe = ggml_sycl_fa_one_row(cgraph_) && ", "f.fa_mask_sinks_safe = "),
-        ("node->src[0]->ne[1] > 1) {\n            return false;", "node->src[0]->ne[1] > 4) {\n            return false;"),
+        (r"(const bool coverage_ok\s*=\s*)ggml_sycl_fa_one_row\(cgraph\)\s*&&", r"\1"),
+        (r"(f\.fa_mask_sinks_safe\s*=\s*)ggml_sycl_fa_one_row\(cgraph_\)\s*&&", r"\1"),
+        (r"(node->src\[0\]->ne\[1\] > )1(\) \{\s*return false;)", r"\g<1>4\2"),
     ):
-        assert source.count(old) == 1, f"mutation anchor not unique: {old}"
-        assert one_row_violations(source.replace(old, new)), f"mutation was not witnessed: {new}"
+        mutant, n = re.subn(old, new, source)
+        assert n == 1, f"mutation anchor matched {n} times: {old}"
+        assert one_row_violations(mutant), f"mutation was not witnessed: {old}"
 
 
 def test_decode_kernel_allowlist_is_positive_and_named() -> None:
