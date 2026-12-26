@@ -200,9 +200,12 @@ differs. 3.73 tokens at 105 t/s is a round of 35.5 ms.
 | Feature pass, sampling, commit | in the above | about 4 ms | 0.5 ms | 4 |
 
 **Measured 2026-12-26, after this budget was written** (llama.cpp-54rz, c-rwny): the 590 GB/s came from reading one 15 MB weight again and again, probably
-from the card's cache. Over distinct weights the kernel has reached at most 484 GB/s, so its products take about 37 ms at the best settings found, not 25.
+from the card's cache. Over distinct weights the probe's kernel has reached at most 484 GB/s, so the products would take about 37 ms at its rates, not 25,
+and take about 50 ms at the backend's. Both ran with the same split and prefetch, so the cause is the kernel program or its build; it is not found yet.
 Joining the products that read one activation into one launch is estimated to bring about 33 ms. Q8_0 through oneDNN reads distinct weights at 549 to
 587 GB/s on this card, so the memory allows more than this kernel gets yet. Closing that difference belongs to package 1.
+**Later the same day:** the difference between probe and backend was a 64-bit division in the kernel. Without it, and with one activation scale per 256
+columns, the best measured rates are 478 to 543 GB/s on the large weights, about 32 ms of products for 16 rows. One launch for a whole group gains under 1 ms.
 
 The budget has no slack at 16 rows. Two things give some: rounds with fewer rows where the draft is weak (the reference checks 4 rows in 27.9 ms),
 and better drafts per row (package 6). Each package reports its line of this table, and one that misses it says what holds it. The run is not done while R14
@@ -298,6 +301,10 @@ A 6-bit arm must fail, or the test proves nothing.
 - [ ] `llama-perplexity` on three texts, one of them from outside this repository: the new arm is no further from the exact arm than the CPU backend is.
 - [ ] MANUAL user: has seen the table and said yes before the default changes.
 **Stop rule:** if it fails, the kernel stays off, and f16 activations with the same weight reading are tried once.
+**First result 2026-12-26:** one scale per token fails on text 1: KL 0.0245 against exact f16, same top token 92.1 %, perplexity up 1.2 %; the 6-bit control has
+0.0137. Meta's recipe names this rounding for these weights, so the f16 path is not strictly the truth for this file, but the higher perplexity points the same
+way. Before f16 is tried, the kernel moves to one scale per 256 columns, the CPU backend's rule for Q4_K: fake rounding with it had KL 0.0024 and an unchanged
+perplexity on the same text.
 
 ### Package 3: The route record, and memory planned from it
 

@@ -130,6 +130,13 @@ inline bool ready_queue_identity(const sycl::queue & q, size_t * out) {
 // The result of resolving a mem_handle.  Contains the current pointer and
 // metadata needed by the caller.
 
+// The event a resolved_ptr starts with: one default (complete) event that all of them copy, so that constructing a
+// resolved_ptr, such as the one each mem_handle holds, creates no SYCL event of its own (llama.cpp-lre8).
+inline const sycl::event & no_ready_event() {
+    static const sycl::event * event = new sycl::event();  // never destroyed: a handle may outlive static teardown
+    return *event;
+}
+
 struct resolved_ptr {
     void *           ptr             = nullptr;
     // Number of bytes this resolved view authorizes starting at ptr. Zero means
@@ -138,7 +145,7 @@ struct resolved_ptr {
     ggml_layout_mode layout          = GGML_LAYOUT_AOS;
     bool             on_device       = false;
     bool             has_ready_event = false;
-    sycl::event      ready_event;
+    sycl::event                 ready_event     = no_ready_event();
     // Optional authority retained with a fallback resolution. Consumers that
     // outlive this value must transfer it to graph/event retention.
     std::shared_ptr<mem_handle> retention;

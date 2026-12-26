@@ -421,7 +421,9 @@ void bind_weights(ggml_backend_sycl_context &       ctx,
     };
     const auto expert = [&](const int role, const void * const *& table) {
         ggml_layout_mode layout = GGML_LAYOUT_AOS;
-        table                   = hooks.expert_table(ctx, b.weights[role], f.rows * TOP_K, &layout);
+        // Keyed by the top-K, not the rows, as the MUL_MAT_ID direct route keys it: the table is the same for any row
+        // count, and a key that follows the rows decides again for every expert when the count changes.
+        table                   = hooks.expert_table(ctx, b.weights[role], TOP_K, &layout);
         if (table != nullptr) {
             f.weights[role].layout          = as_layout(layout);
             f.weights[role].on_card         = true;
