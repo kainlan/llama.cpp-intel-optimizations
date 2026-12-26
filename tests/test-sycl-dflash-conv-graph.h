@@ -107,20 +107,23 @@ static inline dflash_conv_graph dflash_conv_build(ggml_context *    ctx,
 }
 
 // PAD over a source with gaps and without, for the SYCL PAD's reads through its source's strides. The view starts one
-// row into its parent where that leaves a row to skip.
+// row into its parent where that leaves a row to skip. A transposed case hands the PAD the view's transpose.
 struct dflash_pad_case {
     const char * name;
     int64_t      parent[4];
     int64_t      view[4];
     int          pad[8];
+    bool         transposed;
 };
 
 static const dflash_pad_case dflash_pad_cases[] = {
-    { "contiguous",               { 8, 5, 3, 2 },   { 8, 5, 3, 2 },   { 1, 2, 3, 1, 2, 1, 1, 2 } },
-    { "gaps between rows",        { 8, 5, 3, 2 },   { 5, 5, 3, 2 },   { 0, 1, 1, 0, 0, 0, 0, 0 } },
-    { "gaps between planes",      { 16, 8, 4, 1 },  { 16, 7, 4, 1 },  { 0, 0, 1, 0, 0, 0, 0, 0 } },
-    { "gaps in every dimension",  { 11, 22, 5, 3 }, { 6, 11, 3, 2 },  { 1, 2, 3, 4, 1, 2, 3, 1 } },
-    { "rows over one work group", { 600, 4, 3, 1 }, { 513, 3, 3, 1 }, { 2, 1, 1, 0, 0, 0, 0, 0 } },
+    { "contiguous",               { 8, 5, 3, 2 },   { 8, 5, 3, 2 },   { 1, 2, 3, 1, 2, 1, 1, 2 }, false },
+    { "gaps between rows",        { 8, 5, 3, 2 },   { 5, 5, 3, 2 },   { 0, 1, 1, 0, 0, 0, 0, 0 }, false },
+    { "gaps between planes",      { 16, 8, 4, 1 },  { 16, 7, 4, 1 },  { 0, 0, 1, 0, 0, 0, 0, 0 }, false },
+    { "gaps in every dimension",  { 11, 22, 5, 3 }, { 6, 11, 3, 2 },  { 1, 2, 3, 4, 1, 2, 3, 1 }, false },
+    { "rows over one work group", { 600, 4, 3, 1 }, { 513, 3, 3, 1 }, { 2, 1, 1, 0, 0, 0, 0, 0 }, false },
+    // one column whose stride along dimension 0 is a whole parent row
+    { "one column, transposed",   { 7, 2, 1, 1 },   { 5, 1, 1, 1 },   { 1, 2, 1, 0, 0, 0, 0, 0 }, true  },
 };
 
 struct dflash_pad_graph {
@@ -135,6 +138,9 @@ static inline dflash_pad_graph dflash_pad_build(ggml_context * ctx, const dflash
     const size_t offset = c.view[1] < c.parent[1] ? g.parent->nb[1] : 0;
     g.view = ggml_view_4d(ctx, g.parent, c.view[0], c.view[1], c.view[2], c.view[3], g.parent->nb[1], g.parent->nb[2],
                           g.parent->nb[3], offset);
-    g.out  = ggml_pad_ext(ctx, g.view, c.pad[0], c.pad[1], c.pad[2], c.pad[3], c.pad[4], c.pad[5], c.pad[6], c.pad[7]);
+    if (c.transposed) {
+        g.view = ggml_transpose(ctx, g.view);
+    }
+    g.out = ggml_pad_ext(ctx, g.view, c.pad[0], c.pad[1], c.pad[2], c.pad[3], c.pad[4], c.pad[5], c.pad[6], c.pad[7]);
     return g;
 }

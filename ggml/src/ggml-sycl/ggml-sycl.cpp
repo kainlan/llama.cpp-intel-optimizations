@@ -123613,8 +123613,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
             // GGML_SYCL_FUSION_SKIP_MUL names a chain that stays unfused, and this site stands for MULs. A result that
             // is still pending is published by the node that consumes it, and only the chain's first node was asked.
-            // Eager walks only: a drafting block is a prompt graph, which is never recorded, and a one-row block is
-            // declined. No graph of the drafter reaches a recording walk with this chain.
+            // Eager walks only. A block of two rows or more is a prompt graph, which is not recorded. A one-row block is a
+            // decode graph and can be recorded: its chain then runs as the ops.
             if (node->op == GGML_OP_CONT && fusion_site_on(11) && !ggml_sycl_graph_recording_this_thread() &&
                 !cpu_offload_active && !host_compute_enabled && !dense_run.ranges_active() && !do_nan_check &&
                 !timeline_spans_enabled && !g_sycl_tp_config.enabled && !g_sycl_tp_config.is_multiprocess &&
