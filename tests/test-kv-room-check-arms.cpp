@@ -15,7 +15,9 @@
 //   lost cell         control: the copy back to the host leaves out one cell of one layer. Must differ
 //
 // Without arguments it runs a tiny model on the CPU. With `-m MODEL` and the options of llama-speculative-simple it
-// loads that model as the example would, which is GPU work, and fails if the context has no room.
+// loads that model as the example would, which is GPU work, and fails if the context has no room. There `-n ROUNDS` asks
+// for more rounds than the default. Each arm also reports the loss of its rows, that is how well they predict the text,
+// and how many top choices it shares with the reference: `never drafted` is the arm to read them on.
 
 #include "../src/llama-context.h"
 #include "../src/llama-io.h"
@@ -38,7 +40,7 @@
 #include <vector>
 
 static constexpr int32_t MAX_ROWS = llama_kv_room_steps::MAX_ROWS;
-static constexpr int     N_ROUNDS = 40;
+static constexpr int     N_ROUNDS = 40;  // unless -n gives another count
 static constexpr int32_t N_PROMPT = 48;
 
 static int n_failed = 0;
@@ -133,14 +135,17 @@ struct arm {
 
     // results
     bool               ok = false;
-    std::vector<float> logits;  // of the kept rows, in the order of the text
-    state_record       state;
+    std::vector<float>       logits;      // of the kept rows, in the order of the text
+    std::vector<llama_token> best;        // the top choice of each of them
+    double                   loss = 0.0;  // of all of them together, in nats
+    state_record             state;
 };
 
 struct subject {
     llama_model *            model = nullptr;
     llama_context_params     cparams;
-    bool                     tiny = false;
+    bool                     tiny     = false;
+    int                      n_rounds = N_ROUNDS;
     std::vector<llama_token> text;
 
     llama_token token(int32_t pos) const { return text[pos % text.size()]; }
@@ -206,6 +211,14 @@ static bool run_arm(const subject & s, arm & a) {
         for (int32_t t = 0; t < n_keep; ++t) {
             const float * row = llama_get_logits_ith(ctx.get(), t);
             a.logits.insert(a.logits.end(), row, row + n_vocab);
+
+            const float * best = std::max_element(row, row + n_vocab);
+            double        sum  = 0.0;
+            for (const float * x = row; x < row + n_vocab; ++x) {
+                sum += std::exp((double) *x - *best);
+            }
+            a.best.push_back(best - row);
+            a.loss += std::log(sum) + *best - row[s.token(pos + t + 1)];
         }
         pos += n_keep;
         if (n_keep == n_tokens) {
@@ -239,7 +252,7 @@ static bool run_arm(const subject & s, arm & a) {
     uint32_t n_by_rows[MAX_ROWS] = {};
     int32_t  n_tokens            = 2;
     int32_t  n_keep              = 1;
-    for (int i = 1; i <= N_ROUNDS; ++i) {
+    for (int i = 1; i <= s.n_rounds; ++i) {
         if (a.drafts) {
             n_by_rows[n_tokens - 1]++;
             if (!step(n_tokens, n_keep)) {
@@ -308,7 +321,7 @@ static bool run_arm(const subject & s, arm & a) {
     if (a.moves) {
         const size_t at = log.text.find("forced moves done: ");
         const int    n  = at == std::string::npos ? 0 : atoi(log.text.c_str() + at + strlen("forced moves done: "));
-        CHECK(n >= N_ROUNDS, "%s: %d forced moves", a.name, n);
+        CHECK(n >= s.n_rounds, "%s: %d forced moves", a.name, n);
     }
 
     a.ok = true;
@@ -355,6 +368,12 @@ static difference compare(const arm & a, const arm & ref, size_t n_vocab) {
     printf("arm %-14s logits: %zu of %zu rows differ, max %g; state: %s, %zu of %zu tensors differ%s\n", a.name,
            d.n_rows, d.n_all, d.max, d.meta ? "other positions or cells" : "same positions and cells", d.n_parts,
            ref.state.parts.size(), d.names.c_str());
+    size_t n_best = 0;
+    for (size_t r = 0; r < d.n_all; ++r) {
+        n_best += a.best[r] == ref.best[r];
+    }
+    printf("arm %-14s loss: %.4f nats a row, the reference %.4f; top choices: %zu of %zu the same\n", a.name,
+           a.loss / d.n_all, ref.loss / d.n_all, n_best, d.n_all);
     fflush(stdout);
     return d;
 }
@@ -484,6 +503,9 @@ static void run_model(int argc, char ** argv) {
         return;
     }
     s.cparams = common_context_params_to_llama(params);
+    if (params.n_predict > 0) {
+        s.n_rounds = params.n_predict;
+    }
     s.text    = common_tokenize(llama_model_get_vocab(s.model), params.prompt, true, true);
     CHECK(s.text.size() >= 64, "a prompt of %zu tokens: name a text of 64 or more with -f", s.text.size());
     if (n_failed > 0) {
