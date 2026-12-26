@@ -1352,8 +1352,9 @@ struct zone_arena_sizes {
 // RESERVE_FAILED, released is the zones of the arena a rebuild destroyed before the reserve failed. At
 // TEARDOWN_REFUSED, teardown is why the teardown refused. Each is 0 or NONE otherwise. keep_deferred is true at
 // REBUILD_HELD when the PP MoE ring alone holds the arena, the caller asked to release it first
-// (zone_arena_ensure_options::ring_release_first), and the zones would otherwise have been kept
-// (zone_arena_shortfall_is_reservation_only): asked again without that request, they are kept.
+// (zone_arena_ensure_options::ring_release_first), and a keep may still serve the load: the ONEDNN zone is short of a
+// reservation alone (zone_arena_shortfall_is_reservation_only), or the RUNTIME zone of the compute term. The ask
+// without that request decides.
 struct zone_arena_refusal {
     zone_arena_refusal_reason   reason = zone_arena_refusal_reason::NONE;
     int                         device = -1;
@@ -1459,11 +1460,11 @@ zone_onednn_plan zone_onednn_plan_keep_short(const zone_onednn_plan & held,
 size_t zone_graph_direct_cap_snapshot_kept(size_t held_bytes, size_t current_bytes);
 
 // Whether a call that kept a zone short (ONEDNN or RUNTIME, each with its own latch) logs its WARN: once per load
-// transaction and device. `latched_txn` is the load the device's last WARN of that kind was for. A load's stage plans in two passes, and a micro-batch's grow leg asks for
-// the zones again, so one kept zone would otherwise warn up to three times. Every call of a staged load carries its
-// transaction, a test's staged load included. A call outside a staged load (`load_txn` 0: a direct planner entry, a
-// test that asks the cache itself, a context's best-effort re-plan, the oneDNN pair's reserve) has no load to latch
-// on, and warns at every keep. Pure.
+// transaction and device. `latched_txn` is the load the device's last WARN of that kind was for. A load's stage plans
+// in two passes, and a micro-batch's grow leg asks for the zones again, so one kept zone would otherwise warn up to
+// three times. Every call of a staged load carries its transaction, a test's staged load included. A call outside a
+// staged load (`load_txn` 0: a direct planner entry, a test that asks the cache itself, a context's best-effort
+// re-plan, the oneDNN pair's reserve) has no load to latch on, and warns at every keep. Pure.
 bool zone_kept_onednn_warn_due(uint64_t latched_txn, uint64_t load_txn);
 
 // The line a model load refused for `refusal` logs, without a newline: the device, each zone's need and have in MB, the

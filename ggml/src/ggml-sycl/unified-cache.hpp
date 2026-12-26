@@ -3363,8 +3363,8 @@ struct planned_dense_scratch_plan {
 // n_ubatch. The device's figures for a context the table does not know, and on a device with one model, where the two
 // are the same.
 planned_dense_scratch_plan unified_cache_get_planned_context_dense_scratch(int device_id, uint64_t context);
-// Every model's own plan on `device_id`, both halves, summed: each model's context holds its own set, so this is what
-// the RUNTIME zone holds with all of them live.
+// Every model's own plan on `device_id`, both halves, summed: one set per model, which is what the RUNTIME zone is
+// sized for. A second context of one model draws a set this does not count.
 size_t                     unified_cache_get_planned_dense_scratch_models_bytes(int device_id);
 // llama.cpp-kpjw: re-derive both dense scratch plans when backend context `context` (its minted planned-scratch id)
 // publishes `n_ubatch`. The runtime-context transaction calls it with the runtime n_ubatch (auto-ubatch picks it after
@@ -3475,12 +3475,16 @@ bool             unified_cache_dense_scratch_runtime_fit(int                  de
 // The (bytes, owner) pair moves as one unit behind a mutex.
 // The device's hold is the SUM of what each context last set (llama.cpp-5ozz): every context holds its own set, so a
 // second context's publish adds its bytes and takes over the owner, and a release gives back only that context's
-// bytes. `bytes` is the setting context's own part, `owner` the context whose ledger the hold now is.
+// bytes. `bytes` is the setting context's own part, `owner` the context whose ledger the hold now is. While a draft is
+// announced the hold also has the draft's set, a part no context owns (unified_cache_hold_announced_draft_scratch).
 uint64_t unified_cache_mint_planned_scratch_owner();
 void     unified_cache_set_planned_scratch_hold(int device_id, size_t bytes, uint64_t owner);
 // The bytes `owner` itself last set, 0 with none.
 size_t           unified_cache_get_planned_scratch_hold_part(int device_id, uint64_t owner);
 size_t   unified_cache_get_planned_scratch_hold(int device_id);
+// llama.cpp-5ozz: adds the announced draft's set on `device_id` to the hold, and takes it away again with no
+// announcement. The recorded owner does not change. unified_cache_clear_draft_announcement() drops it on every device.
+void             unified_cache_hold_announced_draft_scratch(int device_id);
 void     unified_cache_get_planned_scratch_hold_state(int device_id, size_t * bytes, uint64_t * owner);
 bool     unified_cache_release_planned_scratch_hold(int device_id, uint64_t owner);
 // The scheduler compute-buffer requests the device has been asked for, PER RUNG (per n_ubatch): the largest one made
