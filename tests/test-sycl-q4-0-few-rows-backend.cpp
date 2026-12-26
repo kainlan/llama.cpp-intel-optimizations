@@ -1,9 +1,9 @@
 // Backend test of which kernel runs a MUL_MAT of a few rows over a Q4_0 weight (llama.cpp-612r, llama.cpp-typc). A
 // weight stored SOA runs 2 rows up to the bound on MMVQ_SOA, ahead of the unified arm. The bound is 15
 // (k_zone_q4_0_mmvq_max_rows), or GGML_SYCL_Q4_0_MMVQ_MAX_ROWS. A weight stored COALESCED does not take that route.
-// Both MMVQ layouts take up to 8 activation rows in one launch of a multi-row kernel, 9 to 15 rows going out as two
-// launches, and each product is computed a second time with one launch for each row (test_set_mmvq_per_row): the two
-// results must be the same bits.
+// Both MMVQ layouts take up to 8 activation rows in one launch of a multi-row kernel; 9 to 15 rows of an SOA weight go
+// out as two launches. Each product is computed a second time with one launch for each row (test_set_mmvq_per_row): the
+// two results must be the same bits.
 //
 // llama.cpp-ceoz: a Q4_K weight, stored AOS, does the same on MMVQ_AOS, up to 15 rows
 // (GGML_SYCL_Q4_K_MMVQ_MAX_ROWS). Its weights take 1, 7, 26 and 78 blocks a row, and among them are the large matrices

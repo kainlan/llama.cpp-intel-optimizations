@@ -111692,10 +111692,10 @@ static bool ggml_sycl_can_fuse_rmsnorm_mulmat(const ggml_tensor * rms_norm,
     // this decline should be lifted for that specific route at that point
     // -- the fusion itself, and the mmq_generic kernel it uses today, are
     // not the defect; landing on mmq_generic INSTEAD OF a route 7.7x
-    // faster, silently, is. Fusion for M in [8,16) and for weight types
-    // oneDNN PP skips is deliberately preserved by reusing the exact
-    // candidacy predicate rather than a blanket mask/threshold. A Q8_0 weight the WoQ arm serves is the exception: it
-    // declines from 2 rows up, unless the graph may be recorded (llama.cpp-jn7l).
+    // faster, silently, is. Asking the exact candidacy predicate rather than a blanket mask/threshold keeps the
+    // fusion for M in [8,16) and for weight types oneDNN PP skips, except for the products declined above: the rows
+    // the MMVQ rule takes (Q4_0 stored SOA and Q4_K stored AOS, up to 15 rows by default), and a Q8_0 weight the WoQ
+    // arm serves, which declines from 2 rows up unless the graph may be recorded (llama.cpp-jn7l).
     if (ggml_sycl_onednn_pp_candidate(mulmat->src[0], mulmat->src[1], mulmat, device)) {
         return false;
     }
