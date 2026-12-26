@@ -4,9 +4,19 @@
 // the block ggml's CPU quantizer writes, byte for byte, and read back to the same floats. The planner has to count an
 // NVFP4 layer at its own size: 576 B a layer and cell for 8 heads of 64, against 2,048 B in F16. And the row-list
 // attention has to take K and V that are both NVFP4, or both F16, and no mix of the two.
+//
+// The load has to learn of an NVFP4 context before there is one, or the planner holds no decode room for it: -ctk/-ctv
+// are followed through the load's parameters and inventory to the room the planner decides on.
 
+#include "arg.h"
+#include "common.h"
+
+// libllama's header read, an undecorated internal reached the way tests/test-sycl-plan-dry-run-args.cpp reaches it.
+#include "../src/llama-model.h"
 #include "fattn-qsa-rows.hpp"
+#include "ggml-sycl.h"
 #include "ggml.h"
+#include "gguf.h"
 #include "nvfp4-row.hpp"
 #include "unified-cache.hpp"
 
@@ -16,8 +26,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace nvfp4 = ggml_sycl::nvfp4;
@@ -288,6 +300,116 @@ static void test_row_list_plan() {
     }
 }
 
+// A GGUF with the hparams the llama loader requires and one tensor: enough for the header read to hand out the
+// inventory the load's own builder makes.
+static bool write_header_gguf(const std::string & path) {
+    ggml_init_params params = { 1024 * 1024, nullptr, false };
+    ggml_context *   ctx    = ggml_init(params);
+    ggml_tensor *    tensor = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+    ggml_set_name(tensor, "token_embd.weight");
+    std::memset(tensor->data, 0, ggml_nbytes(tensor));
+    gguf_context * gguf = gguf_init_empty();
+    gguf_set_val_str(gguf, "general.architecture", "llama");
+    gguf_set_val_u32(gguf, "llama.context_length", 64);
+    gguf_set_val_u32(gguf, "llama.embedding_length", 16);
+    gguf_set_val_u32(gguf, "llama.block_count", 1);
+    gguf_set_val_u32(gguf, "llama.feed_forward_length", 32);
+    gguf_set_val_u32(gguf, "llama.attention.head_count", 1);
+    gguf_set_val_f32(gguf, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_add_tensor(gguf, tensor);
+    const bool ok = gguf_write_to_file(gguf, path.c_str(), false);
+    gguf_free(gguf);
+    ggml_free(ctx);
+    return ok;
+}
+
+static void record_hints(const ggml_sycl_tensor_inventory * inventory,
+                         const ggml_sycl_placement_envelope *,
+                         void * user_data) {
+    *static_cast<int *>(user_data) = inventory != nullptr ? inventory->kv_decode_room_hints : -1;
+}
+
+// From the command line to the decode room: one full-attention layer of 8 KV heads of 64 whose weights are on the
+// device and whose KV the plan puts in host memory, at a 16,384-cell context.
+static void test_context_types_reach_the_room() {
+    const std::string path = (std::filesystem::temp_directory_path() / "test-sycl-kv-nvfp4-plan.gguf").string();
+    if (!write_header_gguf(path)) {
+        check(false, "the header GGUF was written");
+        return;
+    }
+
+    const struct {
+        const char * type_k;
+        const char * type_v;
+        bool         held;
+        size_t       row_bytes;  // of one cell's K, and of its V, as the plan sizes the context's KV
+    } cases[] = {
+        { "f16",   "f16",   true,  1024 },
+        { "nvfp4", "nvfp4", true,  288  },
+        { "nvfp4", "f16",   false, 1024 },
+        { "f16",   "nvfp4", false, 1024 },
+        { "q8_0",  "q8_0",  false, 1024 },
+    };
+
+    constexpr uint32_t width = 8 * 64;
+    constexpr uint32_t n_ctx = 16384;
+
+    for (const auto & c : cases) {
+        const std::string what = std::string("-ctk ") + c.type_k + " -ctv " + c.type_v;
+
+        std::vector<std::string> words = { "test", "-m", path, "-ctk", c.type_k, "-ctv", c.type_v };
+        std::vector<char *>      argv;
+        for (std::string & word : words) {
+            argv.push_back(&word[0]);
+        }
+        common_params params;
+        if (!common_params_parse(static_cast<int>(argv.size()), argv.data(), params, LLAMA_EXAMPLE_COMMON)) {
+            check(false, (what + ": the arguments parse").c_str());
+            continue;
+        }
+
+        int hints = -1;
+        check(llama_model_sycl_header_inventory(path.c_str(), common_model_params_to_llama(params), record_hints,
+                                                &hints) &&
+                  hints >= 0,
+              (what + ": the header read hands out an inventory").c_str());
+
+        ggml_sycl::placement_kv_info kv;
+        kv.n_layer           = 1;
+        kv.n_embd_k_gqa      = width;
+        kv.n_embd_v_gqa      = width;
+        kv.n_ctx             = n_ctx;
+        kv.n_ctx_context     = n_ctx;
+        kv.layer_kind        = { GGML_SYCL_KV_LAYER_FULL };
+        kv.layer_k_width     = { width };
+        kv.layer_v_width     = { width };
+        kv.decode_room_cells = ggml_sycl::KV_DECODE_ROOM_CELLS;
+        ggml_sycl::placement_kv_apply_hints(kv, static_cast<uint8_t>(hints));
+
+        ggml_sycl::placement_plan plan;
+        plan.layer_device = {
+            { 0, 0 }
+        };
+        plan.kv_device = {
+            { 0, -1 }
+        };
+
+        const ggml_sycl::kv_decode_room room = ggml_sycl::kv_decode_room_plan(
+            ggml_sycl::placement_kv_decode_room_input(plan, kv, 0, size_t(1) << 30, SIZE_MAX));
+
+        check(room.held() == c.held,
+              (what + ": the room is " + ggml_sycl::kv_decode_room_refusal_name(room.refusal)).c_str());
+        if (room.held()) {
+            check(room.slots.size() == 1 && room.slots[0].k_bytes == 8192 * c.row_bytes &&
+                      room.slots[0].v_bytes == 8192 * c.row_bytes,
+                  (what + ": the room's rows are of the context's types").c_str());
+            check(kv.kv_bytes_for_layer_at(0, n_ctx) == 2 * c.row_bytes * n_ctx,
+                  (what + ": the layer's KV is counted in the context's types").c_str());
+        }
+    }
+    std::filesystem::remove(path);
+}
+
 int main() {
     ggml_init_params params = { 16 * 1024 * 1024, nullptr, false };
     ggml_free(ggml_init(params));  // initializes ggml's tables
@@ -295,6 +417,7 @@ int main() {
     test_codec();
     test_planner_bytes();
     test_row_list_plan();
+    test_context_types_reach_the_room();
 
     std::printf("%s\n", n_fail == 0 ? "OK" : "FAILED");
     return n_fail == 0 ? 0 : 1;

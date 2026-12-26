@@ -102,7 +102,7 @@ Opt-in: `-ctk nvfp4 -ctv nvfp4`. Without it the types are F16.
 | card write | `SET_ROWS` F32 to NVFP4, with the codec of `ggml/src/ggml-sycl/nvfp4-row.hpp` |
 | card read | the row-list attention decodes the 64-value blocks in registers |
 | prompt attention | stays on the CPU and reads NVFP4 there |
-| planner | llama names the types with `ggml_backend_sycl_set_context_kv_types`; NVFP4 K and V are counted in blocks, every other type as F16 |
+| planner | at load, `llama_model_params::kv_hint` (the common tools set `LLAMA_KV_HINT_NVFP4` for K and V both NVFP4) sizes the KV and the decode room; at context open llama names the types with `ggml_backend_sycl_set_context_kv_types`. NVFP4 K and V are counted in blocks, every other type as F16 |
 | rotation | ggml counts NVFP4 as quantized, so the Hadamard K/V rotation is on; the room holds a device copy of the matrices |
 | saved state | a state restores into the types it was saved with; otherwise the refusal names both types and the option to set |
 

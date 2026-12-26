@@ -682,7 +682,8 @@ static void llama_model_sycl_populate_inventory(ggml_sycl_tensor_inventory &    
     // whether the planner may reserve device memory for this model's decode KV room
     inventory.kv_decode_room_arch = llama_kv_room_arch(arch);
     static_assert(LLAMA_KV_HINT_SPLIT_STREAMS == GGML_SYCL_KV_HINT_SPLIT_STREAMS &&
-                      LLAMA_KV_HINT_NOT_F16 == GGML_SYCL_KV_HINT_NOT_F16,
+                      LLAMA_KV_HINT_NOT_F16 == GGML_SYCL_KV_HINT_NOT_F16 &&
+                      LLAMA_KV_HINT_NVFP4 == GGML_SYCL_KV_HINT_NVFP4,
                   "llama_model_params::kv_hint bits are the inventory's");
     inventory.kv_decode_room_hints = static_cast<uint8_t>(kv_hint);
 

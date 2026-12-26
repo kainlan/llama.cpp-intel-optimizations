@@ -16681,7 +16681,8 @@ static_assert(offsetof(ggml_sycl_tensor_inventory, kv_decode_room_hints) == 221,
               "kv_decode_room_hints left the padding");
 static_assert(ggml_sycl::KV_DECODE_ROOM_HINT_SPLIT_STREAMS == GGML_SYCL_KV_HINT_SPLIT_STREAMS &&
                   ggml_sycl::KV_DECODE_ROOM_HINT_NO_FLASH_ATTN == GGML_SYCL_KV_HINT_NO_FLASH_ATTN &&
-                  ggml_sycl::KV_DECODE_ROOM_HINT_NOT_F16 == GGML_SYCL_KV_HINT_NOT_F16,
+                  ggml_sycl::KV_DECODE_ROOM_HINT_NOT_F16 == GGML_SYCL_KV_HINT_NOT_F16 &&
+                  ggml_sycl::KV_DECODE_ROOM_HINT_NVFP4 == GGML_SYCL_KV_HINT_NVFP4,
               "the planner's KV hint bits are the inventory's");
 static_assert(sizeof(ggml_sycl_lazy_table_info) == 88, "ggml_sycl_lazy_table_info layout changed");
 static_assert(offsetof(ggml_sycl_lazy_table_info, name) == 0, "lazy table name moved");
@@ -17170,7 +17171,7 @@ static void ggml_sycl_inventory_fill_kv_info(ggml_sycl::placement_kv_info &     
     // read here, the one intake, and only for a model whose architecture builds one; any other plan is unchanged.
     kv.decode_room_cells =
         ggml_sycl::kv_decode_room_wanted_cells(std::getenv("GGML_SYCL_KV_DECODE_ROOM"), inventory->kv_decode_room_arch);
-    kv.decode_room_hints = inventory->kv_decode_room_hints;
+    ggml_sycl::placement_kv_apply_hints(kv, inventory->kv_decode_room_hints);
     // The lazy tables (th32 §4.1), an inventory class of their own: copied here, the one intake, and never into the
     // tensor rows, so no table enters g_tensor_inventory_detail and no zone maximum the rows size ever counts it. Every
     // entry point refuses a count with no array (ggml_sycl_inventory_malformed), so the copy reads what the count

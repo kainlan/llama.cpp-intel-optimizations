@@ -1308,8 +1308,8 @@ common_draft_measure common_draft_model_measure(const common_params &        par
     // a context size that is not given is the one the target was trained with
     dft.cparams.n_ctx =
         cparams.n_ctx != 0 ? cparams.n_ctx : common_model_n_ctx_train(params.model.get_paths(), &mparams, log_level);
-    // The planner that places the draft charges its KV as F16 whatever type it is given (kv_layer_bytes_for_kind in the
-    // SYCL unified cache), so a draft with a quantized KV is announced as large as it is planned.
+    // The draft is announced with an F16 KV: the SYCL planner counts every type but NVFP4 at that size (kv_row_bytes),
+    // and NVFP4 is smaller, so the announced bytes are not below what the draft's own load plans.
     dft.cparams.type_k = GGML_TYPE_F16;
     dft.cparams.type_v = GGML_TYPE_F16;
 
@@ -2408,6 +2408,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     }
     if (params.cache_type_k != GGML_TYPE_F16 || params.cache_type_v != GGML_TYPE_F16) {
         mparams.kv_hint |= LLAMA_KV_HINT_NOT_F16;
+    }
+    // a decode KV room takes NVFP4 rows too, and the KV is then sized at their size
+    if (params.cache_type_k == GGML_TYPE_NVFP4 && params.cache_type_v == GGML_TYPE_NVFP4) {
+        mparams.kv_hint |= LLAMA_KV_HINT_NVFP4;
     }
 
     return mparams;

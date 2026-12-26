@@ -748,8 +748,8 @@ struct placement_kv_info {
     // only the runtime transaction body (ggml_sycl_run_runtime_context_transaction(),
     // ggml-sycl.cpp) sets it.
     bool                  kv_unified   = false;
-    // The K and V element types of the context (-ctk/-ctv), ggml_type. F16 until the runtime transaction sets them;
-    // the indexer's cached keys are F16 whatever these say.
+    // The K and V element types of the context (-ctk/-ctv), ggml_type: at load from the caller's hints
+    // (placement_kv_apply_hints), then the runtime transaction's. The indexer's cached keys are F16 whatever these say.
     ggml_type             type_k           = GGML_TYPE_F16;
     ggml_type             type_v           = GGML_TYPE_F16;
     // llama.cpp-uajm: mirrors llama_context_params::swa_full (include/llama.h).
@@ -1054,6 +1054,15 @@ struct placement_kv_info {
         return bytes;
     }
 };
+
+// What a load is told about its context's KV (ggml_sycl_tensor_inventory::kv_decode_room_hints): the decode room's
+// bits, and the K and V types. A load told of no NVFP4 sizes both as F16. The runtime context transaction sets the
+// context's own types later.
+inline void placement_kv_apply_hints(placement_kv_info & kv, uint8_t hints) {
+    kv.decode_room_hints = hints;
+    kv.type_k            = (hints & KV_DECODE_ROOM_HINT_NVFP4) != 0 ? GGML_TYPE_NVFP4 : GGML_TYPE_F16;
+    kv.type_v            = kv.type_k;
+}
 
 // The slot-to-layer map the planner keeps, from the one an inventory carries (its kv_layer_phys).
 // The map is accepted only when it has one entry per KV slot (kv_layer_phys_count == kv_layer_count) and every entry is

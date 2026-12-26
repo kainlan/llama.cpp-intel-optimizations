@@ -397,6 +397,7 @@ enum ggml_sycl_host_weight_layout {
 #define GGML_SYCL_KV_HINT_SPLIT_STREAMS 1  // more than one KV stream
 #define GGML_SYCL_KV_HINT_NO_FLASH_ATTN 2  // flash attention off
 #define GGML_SYCL_KV_HINT_NOT_F16       4  // K or V is not F16
+#define GGML_SYCL_KV_HINT_NVFP4         8  // K and V are both NVFP4
 
 struct ggml_sycl_tensor_inventory {
     struct ggml_sycl_tensor_info * tensors;
