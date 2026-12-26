@@ -6875,6 +6875,85 @@ static bool run_dense_attention_ffn_layout_test() {
     return true;
 }
 
+// llama.cpp-1bx9: the draft-state projection of an MTP head takes one activation row per hyper-connection stream, so
+// one token feeds its MUL_MAT several rows, and each per-token activation figure of the plan counts all of them.
+static ggml_sycl::placement_tensor_info make_eh_proj(ggml_type type, uint32_t rows_per_token) {
+    ggml_sycl::placement_tensor_info tensor{ "blk.60.nextn.eh_proj.weight", 0 };
+    tensor.type           = type;
+    tensor.ne[0]          = 4096;
+    tensor.ne[1]          = 2048;
+    tensor.ne[2]          = 1;
+    tensor.ne[3]          = 1;
+    tensor.size           = ggml_row_size(type, tensor.ne[0]) * static_cast<size_t>(tensor.ne[1]);
+    tensor.rows_per_token = rows_per_token;
+    return tensor;
+}
+
+static bool run_rows_per_token_plan_test() {
+    static constexpr ggml_type types[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_BF16 };
+
+    bool ok = true;
+    for (const ggml_type type : types) {
+        const auto one  = ggml_sycl::unified_cache_adapt_zone_inventory({ make_eh_proj(type, 1) });
+        const auto four = ggml_sycl::unified_cache_adapt_zone_inventory({ make_eh_proj(type, 4) });
+        if (one.size() != 1 || four.size() != 1) {
+            printf("FAIL: the %s projection must reach the plan\n", ggml_type_name(type));
+            return false;
+        }
+
+        const struct {
+            const char * figure;
+            size_t       one_row;
+            size_t       four_rows;
+        } figures[] = {
+            { "Q8_1 src1",         one[0].mmq_src1_bytes_per_token,                       four[0].mmq_src1_bytes_per_token         },
+            { "f16 src1",          one[0].dequant_f16_src1_bytes_per_token,               four[0].dequant_f16_src1_bytes_per_token },
+            { "f16 src1 fallback", one[0].dequant_f16_if_unsupplied_src1_bytes_per_token,
+             four[0].dequant_f16_if_unsupplied_src1_bytes_per_token                                                                },
+            { "oneDNN pair src1",  one[0].onednn_pp_src1_bytes_per_token,                 four[0].onednn_pp_src1_bytes_per_token   },
+            { "bf16 src1",         one[0].bf16_onednn_src1_bytes_per_token,               four[0].bf16_onednn_src1_bytes_per_token },
+        };
+
+        size_t drawn = 0;
+        for (const auto & f : figures) {
+            drawn += f.one_row != 0;
+            if (f.four_rows != 4 * f.one_row) {
+                printf("FAIL: %s %s is %zu B per token for four rows, expected %zu\n", ggml_type_name(type), f.figure,
+                       f.four_rows, 4 * f.one_row);
+                ok = false;
+            }
+        }
+        if (drawn == 0) {
+            printf("FAIL: the %s projection is marked for no activation buffer\n", ggml_type_name(type));
+            ok = false;
+        }
+    }
+
+    // The reported graph: a 4096-wide Q8_0 projection over four streams beside an 8192-wide dense weight. Its src1 copy
+    // at 512 tokens is 4096 x 4 x 512 f16 values, twice what the widest K alone needs.
+    ggml_sycl::placement_tensor_info wide{ "blk.0.ffn_down.weight", ggml_row_size(GGML_TYPE_Q8_0, 8192) * 2048 };
+    wide.type         = GGML_TYPE_Q8_0;
+    wide.ne[0]        = 8192;
+    wide.ne[1]        = 2048;
+    wide.ne[2]        = 1;
+    wide.ne[3]        = 1;
+    const auto maxima = ggml_sycl::zone_scoped_maxima(
+        ggml_sycl::unified_cache_adapt_zone_inventory({ wide, make_eh_proj(GGML_TYPE_Q8_0, 4) }));
+    size_t src0_bytes = 0;
+    size_t src1_bytes = 0;
+    if (!ggml_sycl::zone_dequant_f16_plan_bytes(
+            maxima.dequant_f16_weight_bytes, maxima.dequant_f16_src1_bytes_per_token, 512, &src0_bytes, &src1_bytes) ||
+        src1_bytes != size_t{ 4096 } * 4 * 512 * sizeof(ggml_fp16_t)) {
+        printf("FAIL: the f16 src1 plan at 512 tokens is %zu B, the projection's op needs %zu\n", src1_bytes,
+               size_t{ 4096 } * 4 * 512 * sizeof(ggml_fp16_t));
+        ok = false;
+    }
+    if (ok) {
+        printf("PASS: the per-token activation figures count a weight's rows per token\n");
+    }
+    return ok;
+}
+
 // llama.cpp-2ca6: a dense weight whose name gives no usage (attn_gate, a shared-expert FFN) still has a layout that the
 // loader gives it, and the plan must ask for that layout before it reserves an f16 weight copy for the weight.
 struct unnamed_dense_case {
@@ -7543,6 +7622,7 @@ int main(int argc, char ** argv) {
 
         mock_ok = run_planned_layout_materializable_test() && mock_ok;
         mock_ok = run_unnamed_dense_f16_plan_test() && mock_ok;
+        mock_ok = run_rows_per_token_plan_test() && mock_ok;
         mock_ok = run_mxfp4_moe_policy_test() && mock_ok;
         mock_ok = run_mxfp4_grouped_dpas_policy_test() && mock_ok;
         mock_ok = run_moe_device_policy_mock_test() && mock_ok;

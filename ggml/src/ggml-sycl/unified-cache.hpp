@@ -515,6 +515,9 @@ struct placement_tensor_info {
     // The model loader's role for the tensor: consumed only by a row gather (GET_ROWS), so no MUL_MAT scratch is
     // planned for it (ggml_sycl_tensor_info::get_rows_only).
     bool        get_rows_only     = false;
+    // Activation rows one token feeds the weight's MUL_MAT (ggml_sycl_tensor_info::rows_per_token); the zone
+    // adapter multiplies the weight's per-token activation figures by it.
+    uint32_t    rows_per_token    = 1;
     // Weights of this type and shape in the whole model (ggml_sycl_tensor_info::model_shape_count); 0 unknown.
     uint16_t    model_shape_count = 0;
 

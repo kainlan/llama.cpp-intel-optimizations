@@ -814,6 +814,38 @@ static void llama_model_sycl_mark_get_rows_only(std::vector<ggml_sycl_tensor_inf
     }
 }
 
+// The MTP heads of qwen4exp and deepseek4 multiply nextn.eh_proj over every one of a token's hyper-connection
+// streams, so the planner's per-token figures for that weight count them all
+// (placement_tensor_info::rows_per_token). Marked only when the load asked for the MTP layers.
+static void llama_model_sycl_mark_rows_per_token(std::vector<ggml_sycl_tensor_info> & tensors,
+                                                 const llama_model_loader &           ml,
+                                                 const llama_model &                  model) {
+    const llama_hparams & hparams = model.hparams;
+    for (ggml_sycl_tensor_info & tensor : tensors) {
+        tensor.rows_per_token = 1;
+    }
+    if (!model.get_load_mtp() || hparams.n_embd_nextn_impl == 0) {
+        return;
+    }
+    const uint32_t rows = hparams.n_embd_nextn_impl / hparams.n_embd;
+    GGML_ASSERT(rows > 0 && rows <= UINT8_MAX);
+    const LLM_TN tn(ml.get_arch());
+    uint32_t     n_marked = 0;
+    for (uint32_t il = hparams.n_layer(); il < hparams.n_layer_all; ++il) {
+        const std::string name = tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", il).str();
+        for (ggml_sycl_tensor_info & tensor : tensors) {
+            if (tensor.name != nullptr && name == tensor.name) {
+                tensor.rows_per_token = static_cast<uint8_t>(rows);
+                n_marked++;
+            }
+        }
+    }
+    if (n_marked > 0) {
+        LLAMA_LOG_INFO("%s: [SYCL] %u MTP projection weight(s) planned at %u activation rows per token\n", __func__,
+                       n_marked, rows);
+    }
+}
+
 // Both inventories carry libllama's resolved storage inputs (design 5efe §4.3): use_mmap after the caps
 // loop, the load mode's mlock, and the host weight layout. The staging proc derives the host-backing fact from them
 // and keeps it on the plan, which every later reader asks; libllama never derives it.
@@ -893,6 +925,7 @@ static bool llama_model_sycl_build_early_inventory(llama_model_loader &         
     }
 
     llama_model_sycl_mark_get_rows_only(out.tensors, ml);
+    llama_model_sycl_mark_rows_per_token(out.tensors, ml, model);
     llama_model_sycl_set_shape_counts(out.tensors, ml);
 
     const uint32_t n_layer = hparams.n_layer();
@@ -997,6 +1030,7 @@ static void llama_model_sycl_set_late_inventory(llama_model_loader & ml,
     }
 
     llama_model_sycl_mark_get_rows_only(tensors, ml);
+    llama_model_sycl_mark_rows_per_token(tensors, ml, model);
     llama_model_sycl_set_shape_counts(tensors, ml);
 
     const uint32_t n_layer = hparams.n_layer();
