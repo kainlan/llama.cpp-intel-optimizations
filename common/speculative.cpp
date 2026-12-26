@@ -33,14 +33,16 @@
 #define SPEC_VOCAB_CHECK_START_TOKEN_ID 5
 
 // Rebuild seq_id's draft sampler at the target's temperature: rejection weighs q against p, so
-// both have to sample alike. Only temp and seed carry over; the draft keeps its own top_k.
+// both have to sample alike, and a coupled draft has to draw as the target does. Only temp and seed carry over; the
+// draft keeps its own top_k.
 static void spec_retune(
         std::vector<common_sampler_ptr> & smpls,
         std::vector<common_params_sampling> & cfg,
         const llama_model * model,
         llama_seq_id seq_id,
         float temp,
-        uint32_t seed) {
+        uint32_t seed,
+        bool coupled = false) {
     if (cfg.size() != smpls.size()) {
         const size_t n_old = cfg.size();
         cfg.resize(smpls.size());
@@ -64,11 +66,58 @@ static void spec_retune(
     sparams.no_perf  = false;
     sparams.top_k    = 10;
     sparams.temp     = cur.temp;
-    // must be explicit, the default reseeds at random; mixed so it differs from the target's
-    sparams.seed     = cur.seed == LLAMA_DEFAULT_SEED ? cur.seed : cur.seed ^ 0x85ebca6bu;
+    // must be explicit, the default reseeds at random; mixed so it differs from the target's, except for the noise
+    // that a coupled draft shares with it
+    sparams.seed     = cur.seed == LLAMA_DEFAULT_SEED || coupled ? cur.seed : cur.seed ^ 0x85ebca6bu;
+    sparams.coupled  = coupled;
     sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
 
     smpls[seq_id].reset(common_sampler_init(model, sparams));
+}
+
+// --spec-draft-sampling coupled: the draft samplers of the drafters that sample their tokens. They draw with the
+// target's noise at the target's temperature, so a draft token is the best of draft logit / T + noise
+struct spec_coupled_smpls {
+    std::vector<common_sampler_ptr>     smpls;
+    std::vector<common_params_sampling> cfg;
+
+    // the sampler of seq_id for a round that starts at output position dp.coupled_pos
+    common_sampler * get(const llama_model * model, uint32_t n_seq, llama_seq_id seq_id,
+                         const common_speculative_draft_params & dp) {
+        smpls.resize(n_seq);
+        spec_retune(smpls, cfg, model, seq_id, dp.temp, dp.seed, true);
+        common_sampler_reset(smpls[seq_id].get());
+        common_sampler_set_pos(smpls[seq_id].get(), dp.coupled_pos);
+        return smpls[seq_id].get();
+    }
+};
+
+// --spec-draft-sampling coupled, for a drafter that scores candidates (rows of k ids and k x k scores, one row per
+// position, stride floats apart). The target takes argmax(logit / T + g) over its candidates, and g of a token at an
+// output position is known here. With the drafter's scores read as the target's logits, its best guess is
+// argmax(score + T * g), so T * g is added to the score of every candidate at every position, after every predecessor.
+// The chain then takes the best of these, as a greedy chain takes the best score. A tree ranks them by the softmax at
+// --spec-draft-tree-temp, which reads that temperature as the drafter's error in score units: a child that wins under
+// the drafter's scores with this noise is more likely than the softmax of its score says, the more so the larger T is
+// against the error. As T goes to 0 both are the greedy draft.
+static void spec_add_noise(
+        std::vector<float> & dst,
+        const float * rows,
+        size_t stride,
+        int32_t n_pos,
+        int32_t k,
+        const common_speculative_draft_params & dp) {
+    dst.assign(rows, rows + (size_t) n_pos * stride);
+    for (int32_t d = 0; d < n_pos; ++d) {
+        float * row = dst.data() + (size_t) d * stride;
+        for (int32_t c = 0; c < k; ++c) {
+            const float g =
+                dp.temp * (float) common_sampler_gumbel(dp.seed, dp.coupled_pos + d, (llama_token) row[c], 0);
+            for (int32_t prev = 0; prev < k; ++prev) {
+                row[k + prev * k + c] += g;
+            }
+        }
+    }
 }
 
 const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
@@ -283,6 +332,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
     std::vector<common_sampler_ptr> smpls;
 
     std::vector<common_params_sampling> smpls_cfg;
+    spec_coupled_smpls                  smpls_coupled;
 
     common_speculative_impl_draft_simple(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE, n_seq, params.draft.n_max)
@@ -411,6 +461,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        std::vector<common_sampler *> round_smpls(n_seq);  // the draft sampler of each sequence
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -436,6 +487,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 common_sampler_reset(smpls[seq_id].get());
             }
 
+            round_smpls[seq_id] = dp.coupled_pos >= 0 ?
+                smpls_coupled.get(llama_get_model(ctx_dft), n_seq, seq_id, dp) : smpls[seq_id].get();
+
             batch.add(dp.id_last, dp.pos0, seq_id, true);
         }
 
@@ -457,7 +511,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                     continue;
                 }
 
-                auto * smpl = smpls[seq_id].get();
+                auto * smpl = round_smpls[seq_id];
 
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_batch, true);
                 ++i_batch;
@@ -471,7 +525,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 }
 
                 // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                const bool        drawn = dparams.at(seq_id).result_q || dparams.at(seq_id).coupled_pos >= 0;
+                const llama_token id    = drawn ? id_sampled : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
                 if (cur_p->data[0].p < params.p_min) {
@@ -1981,12 +2036,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
 
+            // the selector rows from the first drafted position on, which the chain and the tree take
+            const int32_t      n_pos = n_block_tokens - 1;
+            const float *      rows  = lattice + (size_t) (beg + 1) * n_embd_dec;
+            std::vector<float> noisy;
+            if (dp.coupled_pos >= 0) {
+                spec_add_noise(noisy, rows, n_embd_dec, n_pos, selector_top_k, dp);
+                rows = noisy.data();
+            }
+
             if (dp.result_tree && dp.tree_nodes > 0) {
-                // the tree takes the selector rows the chain below walks, from the first drafted position on
-                const int32_t n_pos = n_block_tokens - 1;
                 const int32_t depth = dp.n_max > 0 ? std::min(dp.n_max, n_pos) : n_pos;
-                *dp.result_tree = common_draft_tree_build(lattice + (size_t) (beg + 1) * n_embd_dec, n_embd_dec, n_pos,
-                        selector_top_k, dp.tree_nodes, depth, params.tree_temp);
+                *dp.result_tree = common_draft_tree_build(rows, n_embd_dec, n_pos, selector_top_k, dp.tree_nodes, depth,
+                                                          params.tree_temp);
                 continue;
             }
 
@@ -2004,7 +2066,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
-                const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                const float * row    = rows + (size_t) (i - 1) * n_embd_dec;
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;
 
@@ -2054,7 +2116,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     draft_round & r = rounds[seq_id];
                     r.pos0   = dp.pos0;
                     r.anchor = dp.id_last;
-                    r.rows.insert(r.rows.end(), row, row + top_k + top_k * top_k);
+                    // the selector's own scores, without the noise of a coupled draft
+                    const float * own = lattice + (size_t) (beg + i) * n_embd_dec;
+                    r.rows.insert(r.rows.end(), own, own + top_k + top_k * top_k);
                     r.picked.push_back(predecessor);
                 }
             }
@@ -2211,6 +2275,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<common_sampler_ptr> smpls;
 
     std::vector<common_params_sampling> smpls_cfg;
+    spec_coupled_smpls                  smpls_coupled;
 
     // backend sampler chain per seq, attached to ctx_dft
     std::vector<llama_sampler *> backend_chains;
@@ -2531,6 +2596,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        std::vector<common_sampler *> round_smpls(n_seq);  // the draft sampler of each sequence
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2555,6 +2621,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (!dp.result_q) {
                 common_sampler_reset(smpls[seq_id].get());
             }
+
+            round_smpls[seq_id] = dp.coupled_pos >= 0 ?
+                smpls_coupled.get(llama_get_model(ctx_dft), n_seq, seq_id, dp) : smpls[seq_id].get();
 
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
             batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
@@ -2601,7 +2670,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     continue;
                 }
 
-                auto * smpl = smpls[seq_id].get();
+                auto * smpl = round_smpls[seq_id];
 
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
@@ -2615,7 +2684,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 // add drafted token for each sequence
-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+                const bool        drawn = dparams.at(seq_id).result_q || dparams.at(seq_id).coupled_pos >= 0;
+                const llama_token id    = drawn ? id_sampled : cur_p->data[0].id;
 
                 // only collect very high-confidence draft tokens
                 if (cur_p->data[0].p < params.p_min) {
@@ -3827,6 +3897,24 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 return true;
         }
     });
+
+    if (params.draft.coupled) {
+        std::string greedy;
+        for (const auto & impl : impls) {
+            switch (impl->type) {
+                case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+                    break;
+                default:
+                    greedy += (greedy.empty() ? "" : ", ") + common_speculative_type_to_str(impl->type);
+            }
+        }
+        if (!greedy.empty()) {
+            LOG_WRN("%s: --spec-draft-sampling coupled: %s does not use the noise, its drafts stay as they are\n",
+                    __func__, greedy.c_str());
+        }
+    }
 
     if (params.draft.probabilistic && params.draft.p_min > 0.0f && uses_p_min) {
         LOG_WRN("%s: --spec-draft-p-min %.2f stops sampled drafts early, consider setting it to 0 with --spec-draft-sampling probabilistic\n",

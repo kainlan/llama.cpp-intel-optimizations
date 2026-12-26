@@ -85,6 +85,10 @@ struct common_speculative_draft_params {
     // instead of a chain into result, at most n_max deep; the other implementations draft a chain as always
     int32_t             tree_nodes  = 0;
     common_draft_tree * result_tree = nullptr;
+
+    // >= 0: the target's sampler draws by Gumbel-max (--spec-draft-sampling coupled), and this is the output index of
+    // the first drafted token. temp and seed are then the target's, the seed resolved
+    int32_t coupled_pos = -1;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
