@@ -313,7 +313,8 @@ pass_status run_pass(ggml_backend_sycl_context & ctx,
     const bool  down_ok        = mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4(
         ctx, w.down, pass.glu, pass.down, static_cast<const void * const *>(w.down_soa->data), ids_device, entries,
         N_IDS, pass.ids->nb[0], pass.ids->nb[1], GGML_LAYOUT_SOA, &glu_handle, /*down_dst_handle_override=*/nullptr,
-        /*ids_host=*/nullptr, /*ids_host_count=*/0, /*deps=*/nullptr, &down_event, &down_event_set);
+        /*ids_host=*/nullptr, /*ids_host_count=*/0, /*deps=*/nullptr, &down_event, &down_event_set,
+        /*rows_decode=*/rows > 1);
     ctx.stream()->wait_and_throw();
     if (!down_ok) {
         std::printf("FAIL: the down dispatcher declined a pass of %d rows\n", rows);

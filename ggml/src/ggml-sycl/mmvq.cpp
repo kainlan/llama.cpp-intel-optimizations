@@ -21218,7 +21218,8 @@ bool mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4(ggml_backend_sycl_conte
                                                          int64_t                          ids_host_count,
                                                          const std::vector<sycl::event> * deps,
                                                          sycl::event *                    completion_event,
-                                                         bool *                           completion_event_set) {
+                                                         bool *                           completion_event_set,
+                                                         bool                             rows_decode) {
     if (completion_event_set) {
         *completion_event_set = false;
     }
@@ -21357,7 +21358,8 @@ bool mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4(ggml_backend_sycl_conte
         return true;
     };
 
-    const bool               pp_profile            = mmvq_moe_pp_profile_enabled() && n_tokens > 1;
+    // As in the gate/up dispatcher: a pass of a few rows on the decode route is decode work.
+    const bool               pp_profile            = mmvq_moe_pp_profile_enabled() && n_tokens > 1 && !rows_decode;
     const bool               detail_profile        = mmvq_moe_tg_profile_enabled() || pp_profile;
     double                   profile_group_host_us = 0.0;
     const char *             profile_path          = "down";

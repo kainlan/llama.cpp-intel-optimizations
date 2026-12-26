@@ -6,8 +6,11 @@
 //
 // The prompt route repacks the active experts' weights every pass and runs one GEMM per expert, which is a fixed cost
 // that a pass of a few rows does not repay (measured on the B70, GPT-OSS 20B: a pass of 1 row 16.8 ms, of 2 rows
-// 53.8 ms). Each row of a rows-route pass is computed as the same row alone would be: the activation is quantized
-// block by block within its own row, and the gate-up and down kernels reduce one (row, expert) batch at a time.
+// 53.8 ms). At default settings each row of a rows-route pass is computed as the same row alone would be: the
+// activation is quantized block by block within its own row, and the gate-up and down kernels reduce one (row, expert)
+// batch at a time. Opt-in kernels that exist for one row only can differ (docs/backend/sycl-env-vars.md,
+// GGML_SYCL_MOE_DECODE_ROWS). The packed activation is device scratch that grows with the rows, about 0.2 MiB a row on
+// GPT-OSS 20B, and the load plan does not count it.
 //
 // SYCL-free on purpose, so tests/test-sycl-moe-rows-decode.cpp runs it without a device.
 
@@ -91,8 +94,9 @@ inline bool moe_rows_decode_admissible(const moe_rows_decode_request & r) {
     }
     switch (r.model_kind) {
         case MOE_ROWS_MODEL_GPT_OSS:
-            // By rows alone. The last rows of a prompt take the route too: they are computed as decode rows are, and
-            // it spares them the prompt route's repack.
+            // By rows alone. The last rows of a prompt take the route too, as a small last micro-batch or as the output
+            // rows the last layer keeps of a larger one: they are computed as decode rows are, and it spares them the
+            // prompt route's repack.
             return r.rows > 1 && r.rows <= r.rows_max;
         case MOE_ROWS_MODEL_OTHER:
             break;
@@ -104,6 +108,20 @@ inline bool moe_rows_decode_admissible(const moe_rows_decode_request & r) {
 // them, however many rows it has.
 inline int64_t moe_rows_decode_phase_rows(int64_t rows, bool rows_route) {
     return rows_route ? 1 : rows;
+}
+
+// The tensor a pointer table is built for.
+enum moe_ptr_table_role : int { MOE_PTR_TABLE_GATE = 0, MOE_PTR_TABLE_UP, MOE_PTR_TABLE_DOWN };
+
+// The key under which the decode pair dispatch remembers a table build that failed, so that it is not tried again for
+// every token. A pass of several rows has keys of its own: ggml_sycl_update_moe_ptr_table converts fewer layouts when
+// the ids have several rows (selected_decode_materializable), so its failure must not stop the one-row decode from
+// building the same table.
+inline int64_t moe_ptr_table_fail_key(int layer, int device, moe_ptr_table_role role, bool rows_route) {
+    const int64_t rows_bit = rows_route ? (INT64_C(1) << 49) : 0;
+    const int64_t down_bit = role == MOE_PTR_TABLE_DOWN ? (INT64_C(1) << 48) : 0;
+    const int64_t up_bit   = role == MOE_PTR_TABLE_UP ? 1 : 0;
+    return rows_bit | down_bit | (static_cast<int64_t>(layer) << 8) | (static_cast<int64_t>(device) << 1) | up_bit;
 }
 
 // The part of the decode Q8 artifact's key that the row count changes. mmvq.cpp's reuse store compares it together

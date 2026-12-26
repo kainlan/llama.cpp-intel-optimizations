@@ -5,7 +5,8 @@
 // For tails of 2, 3, 4 and 8 rows the same tokens are decoded twice from an empty memory: as one batch, and as the full
 // micro-batch followed by the tail one token at a time. Every tail row's logits must agree. The two differ in attention
 // too (several rows against one), so agreement is judged against how much two neighbouring positions differ: the error
-// has to be under 1 % of that. A log line proves the tail took the route in the first arm.
+// has to be under 1 % of that. The log has to show the tail on the route in every layer, down included, in the first
+// arm.
 //
 // It loads a model onto the GPU, so it is for the lead session, one run at a time, on a GPT-OSS MXFP4 GGUF:
 //
@@ -34,11 +35,11 @@ namespace {
 constexpr int N_UBATCH = 32;  // the full micro-batch: far above the route's row limit, so it takes the prompt route
 constexpr int MAX_TAIL = 8;
 
-// Rows the decode route reported, by row count.
+// Gate nodes the decode route took with their down projection, by row count.
 int g_route_rows[MAX_TAIL + 1];
 
 void count_route_lines(ggml_log_level level, const char * text, void * /*user_data*/) {
-    if (std::strstr(text, "[MOE-ROUTE] decode rows")) {
+    if (std::strstr(text, "[MOE-ROUTE] decode rows") && std::strstr(text, " down=1")) {
         const char * at   = std::strstr(text, " rows=");
         const int    rows = at ? std::atoi(at + 6) : 0;
         if (rows >= 0 && rows <= MAX_TAIL) {
@@ -138,8 +139,12 @@ int run_tail(llama_context * ctx, const std::vector<llama_token> & tokens, int t
     }
 
     int failures = 0;
-    if (route_lines == 0) {
-        std::printf("FAIL: a tail of %d rows did not take the decode expert route (no log line)\n", tail);
+    // The 20B model fits a card with every expert, so each layer's gate node takes the route once: the full micro-batch
+    // has no output rows and keeps none in the last layer.
+    const int n_layer  = llama_model_n_layer(llama_get_model(ctx));
+    if (route_lines != n_layer) {
+        std::printf("FAIL: a tail of %d rows took the decode expert route on %d of %d layers\n", tail, route_lines,
+                    n_layer);
         ++failures;
     }
     for (int i = 0; i < tail; ++i) {

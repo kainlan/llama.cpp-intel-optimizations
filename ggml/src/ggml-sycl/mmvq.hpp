@@ -262,7 +262,8 @@ bool mmvq_moe_batched_dispatch_down_from_cached_q8_mxfp4(ggml_backend_sycl_conte
                                                          int64_t                          ids_host_count   = 0,
                                                          const std::vector<sycl::event> * deps             = nullptr,
                                                          sycl::event *                    completion_event = nullptr,
-                                                         bool * completion_event_set                       = nullptr);
+                                                         bool * completion_event_set                       = nullptr,
+                                                         bool   rows_decode                                = false);
 
 struct mxfp4_moe_direct_final_metadata {
     const int32_t * expert_ids_device          = nullptr;

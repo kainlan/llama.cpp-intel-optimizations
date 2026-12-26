@@ -96659,10 +96659,10 @@ static bool ggml_sycl_moe_decode_pair_dispatch(ggml_backend_sycl_context &      
                     auto * w_extra = weight ? static_cast<ggml_tensor_extra_gpu *>(weight->extra) : nullptr;
                     return w_extra ? w_extra->weight().moe_expert_storage_generation : 0;
                 };
-                const int64_t gate_fail_key =
-                    (static_cast<int64_t>(blk_layer_id) << 8) | (static_cast<int64_t>(ctx.device) << 1) | 0;
-                const int64_t up_fail_key =
-                    (static_cast<int64_t>(blk_layer_id) << 8) | (static_cast<int64_t>(ctx.device) << 1) | 1;
+                const int64_t gate_fail_key = ggml_sycl::moe_ptr_table_fail_key(
+                    blk_layer_id, ctx.device, ggml_sycl::MOE_PTR_TABLE_GATE, rows_route);
+                const int64_t up_fail_key = ggml_sycl::moe_ptr_table_fail_key(blk_layer_id, ctx.device,
+                                                                              ggml_sycl::MOE_PTR_TABLE_UP, rows_route);
 
                 if (!gate_full_table) {
                     const uint64_t gate_generation = weight_storage_generation(pair.gate_weight);
@@ -96796,8 +96796,8 @@ static bool ggml_sycl_moe_decode_pair_dispatch(ggml_backend_sycl_context &      
                                             nullptr;
                 if (!down_full_table && down_layout_table_eligible && pair_layout_ok &&
                     decode_ptr_table_build_enabled) {
-                    const int64_t down_fail_key = (INT64_C(1) << 48) | (static_cast<int64_t>(blk_layer_id) << 8) |
-                                                  (static_cast<int64_t>(ctx.device) << 1);
+                    const int64_t down_fail_key = ggml_sycl::moe_ptr_table_fail_key(
+                        blk_layer_id, ctx.device, ggml_sycl::MOE_PTR_TABLE_DOWN, rows_route);
                     auto * down_w_extra =
                         pair.down_weight ? static_cast<ggml_tensor_extra_gpu *>(pair.down_weight->extra) : nullptr;
                     const uint64_t down_generation =
@@ -96883,9 +96883,12 @@ static bool ggml_sycl_moe_decode_pair_dispatch(ggml_backend_sycl_context &      
             ggml_tensor * gate_materialize_tmp = allow_gate_up_materialize ? pair.gate_dst : nullptr;
             ggml_tensor * up_materialize_tmp   = allow_gate_up_materialize ? pair.up_dst : nullptr;
 
+            // Not for a rows pass (llama.cpp-g7v8): it keeps the kernels of the one-row decode, and its (row, expert)
+            // batches reach the count the grouped kernel needs where one row's do not.
             const bool grouped_decode_candidate =
-                (moe_grouped_decode_candidate_env_enabled() || aggressive_partial_tg_xmx_route) && full_gpu_cover &&
-                ids_device != nullptr && ids_device_nb0 > 0 && ids_device_nb1 > 0 && pair.glu_dst->ne[2] <= 1;
+                !rows_route && (moe_grouped_decode_candidate_env_enabled() || aggressive_partial_tg_xmx_route) &&
+                full_gpu_cover && ids_device != nullptr && ids_device_nb0 > 0 && ids_device_nb1 > 0 &&
+                pair.glu_dst->ne[2] <= 1;
             auto xmx_tiled_grouped_pp_reason_fn = [&]() -> const char * {
                 if (pair_layout != GGML_LAYOUT_XMX_TILED) {
                     return "not-xmx-tiled";
@@ -97230,7 +97233,8 @@ static bool ggml_sycl_moe_decode_pair_dispatch(ggml_backend_sycl_context &      
                             static_cast<int>(gate_up_dispatch_entries), n_ids_pair, ids_device_nb0, ids_device_nb1,
                             down_layout, decode_q8_handles_ok ? &decode_glu_storage.handle : nullptr,
                             decode_q8_handles_ok ? &decode_down_storage.handle : nullptr, down_ids_host_for_cached_q8,
-                            down_ids_host_count_for_cached_q8, down_ptr_table_build_deps, &down_event, &down_event_set);
+                            down_ids_host_count_for_cached_q8, down_ptr_table_build_deps, &down_event, &down_event_set,
+                            rows_route);
                         {
                             const sycl::event table_done =
                                 down_event_set ? down_event : ctx.stream()->ext_oneapi_submit_barrier();

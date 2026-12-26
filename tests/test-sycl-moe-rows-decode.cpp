@@ -4,6 +4,7 @@
 #include "ggml-sycl/moe-rows-decode.hpp"
 
 #include <cstdio>
+#include <set>
 
 #define CHECK(cond, msg)                      \
     do {                                      \
@@ -155,6 +156,27 @@ static int test_artifact_shape_order() {
     return 0;
 }
 
+// The decode pair dispatch remembers a pointer-table build that failed. The builder converts fewer layouts for a pass of
+// several rows than for one, so what a rows pass remembers must not stop the one-row decode from building.
+static int test_table_fail_key() {
+    using ggml_sycl::moe_ptr_table_fail_key;
+    std::set<int64_t> keys;
+    for (const int layer : { 0, 1, 23, 127 }) {
+        for (int device = 0; device < 4; ++device) {
+            for (const auto role :
+                 { ggml_sycl::MOE_PTR_TABLE_GATE, ggml_sycl::MOE_PTR_TABLE_UP, ggml_sycl::MOE_PTR_TABLE_DOWN }) {
+                const int64_t one_row = moe_ptr_table_fail_key(layer, device, role, false);
+                const int64_t rows    = moe_ptr_table_fail_key(layer, device, role, true);
+                CHECK(rows != one_row, "a rows pass's failed build is not the one-row decode's");
+                keys.insert(one_row);
+                keys.insert(rows);
+            }
+        }
+    }
+    CHECK(keys.size() == 4 * 4 * 3 * 2, "every layer, device, role and row route has its own key");
+    return 0;
+}
+
 // A decode reuse buffer grows when a pass has more rows than any before it. The old buffer may still be read by queued
 // kernels, so it is released behind them.
 static int test_buffer_action() {
@@ -177,7 +199,7 @@ static int test_buffer_action() {
 int main() {
     if (test_env_parse() != 0 || test_admission_rows() != 0 || test_admission_conditions() != 0 ||
         test_model_kind() != 0 || test_phase_rows() != 0 || test_artifact_shape_order() != 0 ||
-        test_buffer_action() != 0) {
+        test_table_fail_key() != 0 || test_buffer_action() != 0) {
         return 1;
     }
     std::printf("PASS: moe rows decode policy\n");
