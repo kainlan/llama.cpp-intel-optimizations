@@ -377,6 +377,11 @@ struct server_slot {
     common_draft_tree spec_tree;
     bool spec_tree_reason_logged = false;
     bool backend_sampler = false;  // the target samples this slot inside its graph
+    // the backend chain that keeps only the candidates the request can draw from, so that no row of logits is read
+    // back, see common_sampler_get_card_candidates(). It stays set from one request to the next: a change makes the
+    // context reserve its graph again
+    llama_sampler_ptr card_chain;
+    int32_t           card_candidates = 0;  // what card_chain keeps, 0: there is none
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -567,8 +572,7 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
-        backend_sampler = false;
+        drop_backend_sampler();  // card_chain stays set for the next request
 
         // clear alora start
         alora_invocation_start = -1;
@@ -689,6 +693,30 @@ struct server_slot {
 
     bool can_speculate() const {
         return !!spec;
+    }
+
+    // the sampler of the last request: it goes with that request's common_sampler
+    void drop_backend_sampler() {
+        if (backend_sampler) {
+            llama_set_sampler(ctx_tgt, id, nullptr);
+            backend_sampler = false;
+        }
+    }
+
+    void set_card_candidates(int32_t candidates) {
+        if (candidates == card_candidates) {
+            return;
+        }
+
+        llama_sampler_ptr chain(common_sampler_init_card_chain(candidates));  // null for 0
+        if (!llama_set_sampler(ctx_tgt, id, chain.get())) {
+            // the context took no sampler for this slot: the whole row is read back
+            chain.reset();
+            candidates = 0;
+        }
+
+        card_chain      = std::move(chain);
+        card_candidates = candidates;
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
@@ -2435,6 +2463,12 @@ private:
         task.params.sampling.coupled = params_base.speculative.draft.coupled &&
             !(spec && !common_speculative_get_synth_probs(spec.get()).empty());
 
+        // a launch that failed leaves its sampler behind, and the common_sampler that owns it is replaced below
+        slot.drop_backend_sampler();
+
+        // for a request that reads the logits themselves, this stays 0
+        int32_t card_candidates = 0;
+
         // initialize samplers
         if (task.need_sampling()) {
             try {
@@ -2478,10 +2512,10 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
+                slot.set_card_candidates(0);  // the request's own sampler takes its place
                 slot.backend_sampler = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
-            } else {
-                slot.backend_sampler = false;
-                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+            } else if (task.type != SERVER_TASK_TYPE_TTS) {
+                card_candidates = common_sampler_get_card_candidates(slot.smpl.get());
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
@@ -2496,6 +2530,8 @@ private:
         } else {
             slot.smpl.reset();
         }
+
+        slot.set_card_candidates(card_candidates);
 
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;

@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from utils import *
 
@@ -283,3 +285,41 @@ def test_mtp_draft_matches_target():
     assert res.status_code == 200
     assert res.body["timings"]["draft_n"] > 0
     assert res.body["tokens"] == tokens_no_draft
+
+
+def test_a_greedy_request_leaves_the_next_one_the_whole_row():
+    # a greedy request has the target choose its tokens inside the graph. A request that reads the logits
+    # themselves, on the same slot, gets them again, and the greedy tokens are those of the full row
+    global server
+    server.n_slots = 1
+    server.start()
+
+    greedy = {
+        "prompt": "I believe the meaning of life is",
+        "temperature": 0.0,
+        "top_k": 1,
+        "n_predict": 16,
+        "return_tokens": True,
+        "cache_prompt": False,
+    }
+
+    def complete(**extra):
+        res = server.make_request("POST", "/completion", data={**greedy, **extra})
+        assert res.status_code == 200
+        return res.body
+
+    first = complete()
+    assert first["timings"]["draft_n"] > 0
+    tokens = first["tokens"]
+
+    probs = complete(n_probs=3)
+    assert probs["tokens"] == tokens
+    assert all(len(t["top_logprobs"]) == 3 for t in probs["completion_probabilities"])
+
+    assert complete()["tokens"] == tokens
+    assert complete(logit_bias=[[tokens[0], False]])["tokens"][0] != tokens[0]
+
+    assert complete()["tokens"] == tokens
+    assert re.fullmatch(r"[0-9]+", complete(grammar="root ::= [0-9]+")["content"])
+
+    assert complete()["tokens"] == tokens
