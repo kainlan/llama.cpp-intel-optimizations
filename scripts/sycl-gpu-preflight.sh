@@ -66,7 +66,11 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sycl-gpu-sysfs.sh"
 # anticipates: derive_card_for_selector does not care whether `refuse`
 # exits the whole process or only a subshell, as long as it does not
 # return normally back into it.
-sycl_preflight_b50_pci_address() {
+sycl_preflight_b50_pci_address() { sycl_preflight_card_pci_address 1; }
+
+# The same derivation for discrete card $1 (0 = B70, 1 = B50).
+sycl_preflight_card_pci_address() {
+    local index="$1"
     local root="${SYCL_PREFLIGHT_DRM_ROOT:-/sys/class/drm}"
     (
         # shellcheck disable=SC2034  # read by derive_card_for_selector (sourced above)
@@ -85,7 +89,7 @@ sycl_preflight_b50_pci_address() {
         # defensively because they are NOT run in a subshell of their own --
         # a stale value there could in principle survive past a future
         # refactor that adds a path returning without calling refuse().
-        derive_card_for_selector 1 >/dev/null 2>&1
+        derive_card_for_selector "$index" >/dev/null 2>&1
         printf '%s\n' "$DERIVED_PCI"
     )
 }
@@ -140,10 +144,16 @@ sycl_preflight_selector_may_use_b50() {
 # reading the whole boot's journal. Measured size is modest in practice
 # (~7.6 MB for a boot's kernel ring on this host) and this path already
 # avoids the SIGPIPE hazard the capture-first rewrite above exists to fix.
+#
+# $1 (optional) is the PCI address of a card the caller does not use. Its own
+# xe lines do not count. A line that names no card still counts for every card.
 sycl_preflight_journal_has_current_boot_gpu_faults() {
     command -v journalctl >/dev/null 2>&1 || return 1
     local jl_out n
     jl_out="$(journalctl -k -b --no-pager 2>/dev/null)" || return 1
+    if [[ -n "${1:-}" ]]; then
+        jl_out="$(grep -vF "kernel: xe $1: " <<<"$jl_out" || true)"
+    fi
     n="$(grep -ciE "$SYCL_PREFLIGHT_FAULT_RE" <<<"$jl_out" || true)"
     [ "${n:-0}" -gt 0 ]
 }
@@ -226,23 +236,34 @@ sycl_preflight_uninterruptible_gpu_work() {
         '
 }
 
+# True when every current-boot fault line is a reset of the B70 that tore down a
+# closed address space, and the B70 passed its qualification after the last one
+# (docs/backend/sycl-host-safety.md, "B70 recovery"). verify refuses a line of
+# any other card, so a pass also covers the pair of discrete cards.
+sycl_preflight_recovery_verified() {
+    case "$1" in
+        level_zero:0 | level_zero:0,1 | level_zero:1,0) ;;
+        *) return 1 ;;
+    esac
+    python3 -B "$(sycl_preflight_repo_root)/scripts/sycl-gpu-recover.py" verify
+}
+
 sycl_gpu_preflight_check() {
     local selector="${1:-${ONEAPI_DEVICE_SELECTOR:-level_zero:0}}"
 
-    # Explicit recovery requests must verify even if the advisory journal probe
-    # would fail open. A receipt never covers another selector or a new fault.
-    if [[ "${SYCL_PREFLIGHT_USE_RECOVERY:-0}" == 1 ]]; then
-        if [[ "$selector" != level_zero:0 || "${ONEAPI_DEVICE_SELECTOR:-}" != "$selector" ]] ||
-           ! python3 -B "$(sycl_preflight_repo_root)/scripts/sycl-gpu-recover.py" verify; then
-            echo "[sycl-preflight] no verified recovery for '$selector'" >&2
-            return 4
-        fi
-    elif ! sycl_preflight_selector_uses_level_zero "$selector"; then
-        return 0
-    elif sycl_preflight_journal_has_current_boot_gpu_faults; then
+    sycl_preflight_selector_uses_level_zero "$selector" || return 0
+
+    # A run on one discrete card is not refused for a fault of the other one.
+    local unused=""
+    case "$selector" in
+        level_zero:0) unused="$(sycl_preflight_card_pci_address 1)" || true ;;
+        level_zero:1) unused="$(sycl_preflight_card_pci_address 0)" || true ;;
+    esac
+    if sycl_preflight_journal_has_current_boot_gpu_faults "$unused" &&
+       ! sycl_preflight_recovery_verified "$selector"; then
         cat >&2 <<EOF
 [sycl-preflight] refusing Level Zero selector '$selector': current boot has xe/TTM reset, timeout, oops, or lockup evidence.
-[sycl-preflight] clean boot required unless B70 recovery is verified (scripts/sycl-gpu-recover.py status); sysfs or sycl-ls success is insufficient.
+[sycl-preflight] scripts/sycl-gpu-recover.py status says whether the B70 can be qualified without a reboot; sysfs or sycl-ls success is insufficient.
 EOF
         return 4
     fi
