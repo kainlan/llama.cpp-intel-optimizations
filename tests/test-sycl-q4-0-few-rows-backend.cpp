@@ -573,7 +573,8 @@ void run_case(ggml_backend_t      backend,
 // llama.cpp-ceoz: the Q4_K rows kernel under command-graph replay. Only a decode graph is recorded, one whose first
 // MUL_MAT has one row, so the graph holds a product of one row ahead of the product of `batch` rows. It is computed
 // four times on a backend of its own, with new activations each time: the second compute records it and the later ones
-// replay it. Each result of `batch` rows is held to the bits of one launch a row, computed on `backend`.
+// replay it. Each result of `batch` rows is held to the bits of one launch a row, computed on `backend`, and the product
+// of one row to row 0 of that. A case that replayed nothing fails.
 void run_replay_case(ggml_backend_t backend, const weight_case & w, const weight_data & data, int64_t batch) {
     const std::string label = std::string("replay ") + w.name + " k=" + std::to_string(w.ncols) +
                               " n=" + std::to_string(w.rows) + " rows=" + std::to_string(batch);
@@ -609,13 +610,21 @@ void run_replay_case(ggml_backend_t backend, const weight_case & w, const weight
     ggml_build_forward_expand(mixed_graph, out_one);
     ggml_build_forward_expand(mixed_graph, out);
 
+    // Asked before the computes: a recording that fails turns graphs off for the context.
+    if (!ggml_sycl::test_backend_supports_graphs(replay.get()) ||
+        ggml_sycl::test_backend_graphs_disabled(replay.get())) {
+        fail("graphs are off for this backend, so nothing can be replayed");
+        return;
+    }
     const uint64_t rows = static_cast<uint64_t>(batch);
     for (uint32_t pass = 0; pass < 4; ++pass) {
         const std::vector<float> act = make_activations(w.ncols, batch, 32 + pass);
         ggml_backend_tensor_set(input, act.data(), 0, act.size() * sizeof(float));
         ggml_backend_tensor_set(input_one, act.data(), 0, static_cast<size_t>(w.ncols) * sizeof(float));
         const computed single = compute_once(backend, rows_graph, out, true);
-        const computed got    = compute_once(replay.get(), mixed_graph, out, false);
+        std::vector<float> one(static_cast<size_t>(w.rows), std::numeric_limits<float>::quiet_NaN());
+        ggml_backend_tensor_set(out_one, one.data(), 0, one.size() * sizeof(float));
+        const computed got = compute_once(replay.get(), mixed_graph, out, false);
         if (!single.ok || !got.ok) {
             fail("graph compute failed (or stderr could not be captured)");
             return;
@@ -631,16 +640,20 @@ void run_replay_case(ggml_backend_t backend, const weight_case & w, const weight
             fail("compute " + std::to_string(pass) + " differs in bits from one launch for each row");
             return;
         }
+        ggml_backend_tensor_get(out_one, one.data(), 0, one.size() * sizeof(float));
+        if (std::memcmp(one.data(), single.out.data(), one.size() * sizeof(float)) != 0) {
+            fail("compute " + std::to_string(pass) + ": the product of one row differs in bits from row 0 of the rows");
+            return;
+        }
     }
-    const bool graphs =
-        ggml_sycl::test_backend_supports_graphs(replay.get()) && !ggml_sycl::test_backend_graphs_disabled(replay.get());
+    // A recording that fails leaves the computes to run directly, with the right bits: only the count tells.
     const uint64_t replays = ggml_sycl::test_backend_graph_replay_count(replay.get());
-    if (graphs && replays == 0) {
+    if (replays == 0) {
         fail("four computes of one graph replayed none");
         return;
     }
-    std::printf("OK   [%s] mmvq_aos same_bits replayed_computes=%llu%s\n", label.c_str(),
-                static_cast<unsigned long long>(replays), graphs ? "" : " (graphs off: replay not tested)");
+    std::printf("OK   [%s] mmvq_aos same_bits replayed_computes=%llu\n", label.c_str(),
+                static_cast<unsigned long long>(replays));
 }
 
 }  // namespace
