@@ -4705,8 +4705,9 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     endforeach()
 
     # llama.cpp-54rz: the Q4_K int4 few-row route (GGML_SYCL_Q4_K_INT4_ROWS=1) on one-scale weights the test makes: each
-    # row of a product of 2 to 63 rows in the bits it has in a two-row product, one activation scale per 256 columns, the
-    # refusals, a shared activation and replay. It loads no model. Battlemage G31 or G21 only (exit 77 elsewhere).
+    # row of a product of 2 to 63 rows in the bits it has in a two-row product, the two-row products and the outlier case
+    # in a host reference's bits, one activation scale per 256 columns, the refusals, a shared activation and replay. It
+    # loads no model. Battlemage G31 or G21 only (exit 77 elsewhere).
     add_executable(test-sycl-q4-k-int4-rows-backend test-sycl-q4-k-int4-rows-backend.cpp)
     target_link_libraries(test-sycl-q4-k-int4-rows-backend PRIVATE ggml-sycl-private-fixtures)
     target_include_directories(test-sycl-q4-k-int4-rows-backend PRIVATE
@@ -4714,7 +4715,8 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     target_compile_definitions(test-sycl-q4-k-int4-rows-backend PRIVATE
         GGML_SYCL_WARP_SIZE=32
         GGML_SYCL_PRIVATE_TESTING=1)
-    target_compile_options(test-sycl-q4-k-int4-rows-backend PRIVATE "-fsycl" "-Wno-narrowing")
+    # Its reference repeats the kernel's float order bit for bit, which icpx's default fast float model would not keep.
+    target_compile_options(test-sycl-q4-k-int4-rows-backend PRIVATE "-fsycl" "-Wno-narrowing" "-fp-model=precise")
     target_link_options(test-sycl-q4-k-int4-rows-backend PRIVATE "-fsycl")
     add_test(NAME test-sycl-q4-k-int4-rows-backend COMMAND $<TARGET_FILE:test-sycl-q4-k-int4-rows-backend>)
     set_tests_properties(test-sycl-q4-k-int4-rows-backend PROPERTIES

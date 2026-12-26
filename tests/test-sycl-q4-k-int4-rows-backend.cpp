@@ -6,8 +6,9 @@
 // and by M rows, for M from 2 to 63 (the row counts around the split table's steps for the large shapes). Row r of
 // every M-row product must have the bits that row r has in its two-row product. Selected outputs are compared with
 // ggml's dequantisation of the bytes times the activations rounded to int8 with one scale per 256 columns, as
-// upstream's quantize_row_q8_K_ref rounds them, which is what the route computes. An activation 100 times its
-// neighbours must not cost the other columns their steps, as one scale a row would. The route trace and the route's
+// upstream's quantize_row_q8_K_ref rounds them, which is what the route computes. In the two-row products and the
+// outlier case they must also have the bits of those terms summed in the kernel's float order. An activation 100 times
+// its neighbours must not cost the other columns their steps, as one scale a row would. The route trace and the route's
 // product counter must show that the int4 kernels ran. A product of one row, a weight with one unequal sub-scale, and a
 // weight written again in part must not take the route.
 //
@@ -27,6 +28,7 @@
 #include "ggml-quants.h"  // quantize_row_q8_K_ref, block_q4_K
 #include "ggml-sycl.h"
 #include "ggml-sycl/ggml-sycl-test.hpp"
+#include "ggml-sycl/q4-int4-plan.hpp"  // ggml_sycl_q4_int4_chunks, the float order of an output
 #include "ggml.h"
 #include "sycl-selector-fallback.hpp"
 #include "test-skip.h"
@@ -161,6 +163,73 @@ std::vector<double> reference(const weight_bytes &       w,
         }
     }
     return out;
+}
+
+// The same outputs in the bits the route has to produce: activations rounded by upstream (quantize_row_q8_K_ref, whose
+// d * qs is the route's scale * q, with both signs turned where d < 0), the weight as stored, w = s q - m per 256-block,
+// and an output summed in the order the kernel's thread program states: K in ggml_sycl_q4_int4_chunks(k) runs of blocks,
+// each from zero by F = fma(fma(dot, s, sum * -m), sx, F), the runs added in order. This file is built with
+// -fp-model=precise, so the compiler keeps that order.
+std::vector<float> reference_bits(const weight_bytes & w, int64_t step, const std::vector<float> & x, int64_t rows) {
+    const int64_t           kb     = w.k / QK;
+    const int64_t           refs   = (w.n + step - 1) / step;
+    const int64_t           chunks = ggml_sycl_q4_int4_chunks(static_cast<int>(w.k));
+    std::vector<block_q8_K> act(static_cast<size_t>(rows * kb));
+    for (int64_t r = 0; r < rows; ++r) {
+        quantize_row_q8_K_ref(x.data() + r * w.k, act.data() + r * kb, w.k);
+    }
+    std::vector<block_q4_K> row(static_cast<size_t>(kb));
+    std::vector<float>      out(static_cast<size_t>(rows * refs));
+    for (int64_t j = 0; j < refs; ++j) {
+        std::memcpy(row.data(), w.blocks.data() + static_cast<size_t>(j * step * kb) * sizeof(block_q4_K),
+                    row.size() * sizeof(block_q4_K));
+        for (int64_t r = 0; r < rows; ++r) {
+            float total = 0.0f;
+            for (int64_t c = 0; c < chunks; ++c) {
+                float sum_of_blocks = 0.0f;
+                for (int64_t ib = c * kb / chunks; ib < (c + 1) * kb / chunks; ++ib) {
+                    const block_q4_K & b    = row[static_cast<size_t>(ib)];
+                    const block_q8_K & a    = act[static_cast<size_t>(r * kb + ib)];
+                    const int          sign = a.d < 0.0f ? -1 : 1;
+                    int32_t            dot  = 0;
+                    int32_t            sum  = 0;
+                    for (int p = 0; p < 4; ++p) {
+                        for (int l = 0; l < 32; ++l) {
+                            const int q  = b.qs[32 * p + l];
+                            const int lo = sign * a.qs[64 * p + l];
+                            const int hi = sign * a.qs[64 * p + 32 + l];
+                            dot += lo * (q & 0xF) + hi * (q >> 4);
+                            sum += lo + hi;
+                        }
+                    }
+                    // One scale and one minimum for the block: those of its first sub-block.
+                    const float s  = ggml_fp16_to_fp32(b.d) * static_cast<float>(b.scales[0] & 63);
+                    const float mm = ggml_fp16_to_fp32(b.dmin) * static_cast<float>(b.scales[4] & 63);
+                    const float u  = std::fma(static_cast<float>(dot), s, static_cast<float>(sum) * -mm);
+                    sum_of_blocks  = std::fma(u, std::fabs(a.d), sum_of_blocks);
+                }
+                total = c == 0 ? sum_of_blocks : total + sum_of_blocks;
+            }
+            out[static_cast<size_t>(r * refs + j)] = total;
+        }
+    }
+    return out;
+}
+
+// How many of the reference's outputs `got` does not have the value of: equal bits, but for the sign of a zero.
+size_t differing_outputs(const std::vector<float> & got,
+                         int64_t                    n,
+                         const std::vector<float> & ref,
+                         int64_t                    step,
+                         int64_t                    rows) {
+    const int64_t refs      = (n + step - 1) / step;
+    size_t        differing = 0;
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t j = 0; j < refs; ++j) {
+            differing += !(got[static_cast<size_t>(r * n + j * step)] == ref[static_cast<size_t>(r * refs + j)]);
+        }
+    }
+    return differing;
 }
 
 // The largest over the rows of rms(got - ref) / rms(ref) at the reference's outputs; a row whose reference is zero
@@ -479,6 +548,12 @@ void run_rows_case(ggml_backend_t               backend,
         report(label, "the two-row products are " + std::to_string(error) + " (rms) off the reference");
         return;
     }
+    const size_t differing =
+        differing_outputs(pair_rows, n, reference_bits(bytes, ref_step, x, max_m), ref_step, max_m);
+    if (differing != 0) {
+        report(label, std::to_string(differing) + " outputs of the two-row products are not the reference's bits");
+        return;
+    }
     for (size_t i = 0; i < row_counts.size(); ++i) {
         const int64_t     m    = row_counts[i];
         const std::string name = "rows_out_" + std::to_string(m);
@@ -545,6 +620,11 @@ void run_outlier_case(ggml_backend_t backend) {
     const double              error   = worst_row_error(product, n, reference(bytes, 1, x, m, true), 1, m);
     if (!(error <= 1e-4)) {
         report(label, "the product is " + std::to_string(error) + " (rms) off the reference");
+        return;
+    }
+    const size_t differing = differing_outputs(product, n, reference_bits(bytes, 1, x, m), 1, m);
+    if (differing != 0) {
+        report(label, std::to_string(differing) + " outputs are not the reference's bits");
         return;
     }
     const std::vector<double> coarse = reference(bytes, 1, round_per_row(x, k, m), m, false);

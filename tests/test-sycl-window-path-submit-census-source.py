@@ -538,9 +538,8 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:pad.cpp:pad_f32_sycl": (1, shortcut("PAD")),
     "shortcut:q4-int4-rows.cpp:launch":
         (1, shortcut("the int4 few-row Q4_K product, timed by ggml_sycl_q4_int4_try from the returned event")),
-    "shortcut:q4-int4-rows.cpp:round_max": (1, shortcut("the int4 rounding's block maxima, not timed")),
-    "shortcut:q4-int4-rows.cpp:round_quantize":
-        (1, shortcut("the int4 rounding to int8, timed by ggml_sycl_q4_int4_try from the returned event")),
+    "shortcut:q4-int4-rows.cpp:round_rows":
+        (1, shortcut("the int4 rounding to int8 with its sums and scales, timed by ggml_sycl_q4_int4_try")),
     "shortcut:q4-int8-prompt.cpp:launch":
         (1, shortcut("the 8-bit joint gate and up with the SwiGLU, and the 8-bit down")),
     "shortcut:q4-int8-prompt.cpp:quantize": (1, shortcut("the activation rounding to int8")),
