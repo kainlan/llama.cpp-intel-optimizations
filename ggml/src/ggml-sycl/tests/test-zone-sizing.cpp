@@ -5689,50 +5689,61 @@ int main() {
     // The unified arm's ESIMD kernel walks all of K in one thread for each output tile, so a few rows cost as much as
     // many. From 2 rows up to the bound such a product runs on MMVQ_SOA. One row is the decode path's.
     {
-        using ggml_sycl::zone_q4_0_mmvq_rows_facts;
-        using ggml_sycl::zone_q4_0_mmvq_takes_rows;
+        using ggml_sycl::zone_mmvq_rows_facts;
+        using ggml_sycl::zone_mmvq_takes_rows;
         CHECK(ggml_sycl::k_zone_q4_0_mmvq_max_rows == 8, "the bound is MMVQ's batch limit");
 
-        zone_q4_0_mmvq_rows_facts op;
-        op.q4_0_weight   = true;
-        op.stored_soa    = true;
+        zone_mmvq_rows_facts op;
+        op.rows_type     = true;
+        op.rows_layout   = true;
         op.plain_2d      = true;
         op.whole_weight  = true;
         op.f32_operands  = true;
         op.dense_mul_mat = true;
+        op.max_rows      = ggml_sycl::k_zone_q4_0_mmvq_max_rows;
 
         op.rows = 1;
-        CHECK(!zone_q4_0_mmvq_takes_rows(op), "1 row: the decode path");
+        CHECK(!zone_mmvq_takes_rows(op), "1 row: the decode path");
         op.rows = 2;
-        CHECK(zone_q4_0_mmvq_takes_rows(op), "2 rows: MMVQ");
+        CHECK(zone_mmvq_takes_rows(op), "2 rows: MMVQ");
         op.rows = 8;
-        CHECK(zone_q4_0_mmvq_takes_rows(op), "8 rows: MMVQ");
+        CHECK(zone_mmvq_takes_rows(op), "8 rows: MMVQ");
         op.rows = 9;
-        CHECK(!zone_q4_0_mmvq_takes_rows(op), "9 rows: above the bound");
+        CHECK(!zone_mmvq_takes_rows(op), "9 rows: above the bound");
 
         // A measurement moves the bound.
         op.max_rows = 15;
         op.rows     = 15;
-        CHECK(zone_q4_0_mmvq_takes_rows(op), "15 rows under a bound of 15: MMVQ");
+        CHECK(zone_mmvq_takes_rows(op), "15 rows under a bound of 15: MMVQ");
         op.rows = 16;
-        CHECK(!zone_q4_0_mmvq_takes_rows(op), "16 rows under a bound of 15");
+        CHECK(!zone_mmvq_takes_rows(op), "16 rows under a bound of 15");
         op.max_rows = 0;
         op.rows     = 2;
-        CHECK(!zone_q4_0_mmvq_takes_rows(op), "a bound of 0 takes nothing");
+        CHECK(!zone_mmvq_takes_rows(op), "a bound of 0 takes nothing");
 
         op.max_rows        = 8;
         op.rows            = 4;
-        const auto refused = [&](bool zone_q4_0_mmvq_rows_facts::* fact) {
-            zone_q4_0_mmvq_rows_facts m = op;
+        const auto refused = [&](bool zone_mmvq_rows_facts::* fact) {
+            zone_mmvq_rows_facts m      = op;
             m.*fact                     = false;
-            return !zone_q4_0_mmvq_takes_rows(m);
+            return !zone_mmvq_takes_rows(m);
         };
-        CHECK(refused(&zone_q4_0_mmvq_rows_facts::q4_0_weight), "another weight type");
-        CHECK(refused(&zone_q4_0_mmvq_rows_facts::stored_soa), "a weight stored in another layout");
-        CHECK(refused(&zone_q4_0_mmvq_rows_facts::plain_2d), "a stack of matrices or of batches");
-        CHECK(refused(&zone_q4_0_mmvq_rows_facts::whole_weight), "a row-split or tensor-parallel weight");
-        CHECK(refused(&zone_q4_0_mmvq_rows_facts::f32_operands), "operands that are not F32");
-        CHECK(refused(&zone_q4_0_mmvq_rows_facts::dense_mul_mat), "a MoE op's expert rows");
+        CHECK(refused(&zone_mmvq_rows_facts::rows_type), "a weight type without a multi-row kernel");
+        CHECK(refused(&zone_mmvq_rows_facts::rows_layout), "a weight stored in another layout");
+        CHECK(refused(&zone_mmvq_rows_facts::plain_2d), "a stack of matrices or of batches");
+        CHECK(refused(&zone_mmvq_rows_facts::whole_weight), "a row-split or tensor-parallel weight");
+        CHECK(refused(&zone_mmvq_rows_facts::f32_operands), "operands that are not F32");
+        CHECK(refused(&zone_mmvq_rows_facts::dense_mul_mat), "a MoE op's expert rows");
+
+        // llama.cpp-ceoz: a Q4_K weight stored AOS takes up to 15 rows; from 16 the oneDNN PP arm has them.
+        CHECK(ggml_sycl::k_zone_q4_k_mmvq_max_rows == 15, "Q4_K: one short of the oneDNN prompt minimum");
+        op.max_rows = ggml_sycl::k_zone_q4_k_mmvq_max_rows;
+        for (const int64_t rows : { 2, 8, 9, 15 }) {
+            op.rows = rows;
+            CHECK(zone_mmvq_takes_rows(op), "Q4_K, 2 to 15 rows: MMVQ");
+        }
+        op.rows = 16;
+        CHECK(!zone_mmvq_takes_rows(op), "Q4_K, 16 rows: the oneDNN arm");
     }
 
     // ---- Case 54: which dense Q8_0 weights the oneDNN WoQ int8 arm serves (llama.cpp-ipk5) -------------------------

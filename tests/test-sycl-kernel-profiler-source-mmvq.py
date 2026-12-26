@@ -97,7 +97,7 @@ def test_mmvq_activation_quantize_uses_submit_wrapper_for_host_brackets() -> Non
     helper = slice_between(
         mmvq,
         "static sycl::event mmvq_profile_",
-        "static __dpct_inline__ float mmvq_fused_add_value",
+        "static const char * mmvq_layout_name",
     )
     assert "static sycl::event mmvq_profile_submit_quantize_activation_q8_soa" in helper
     assert "mxfp4.quantize.activation_q8_soa" in helper
@@ -328,7 +328,12 @@ def test_mmvq_q4_0_and_kquant_decode_arms_have_named_profile_labels() -> None:
 
 
 def test_mmvq_q4_k_aos_skips_label_construction_when_disabled() -> None:
-    body = slice_between(MMVQ.read_text(encoding="utf-8"), *ARM_BOUNDS["mulmat.mmvq.q4_k_aos"])
+    # The one-row launcher: the decode path. The several-rows launcher follows it in the arm.
+    body = slice_between(
+        MMVQ.read_text(encoding="utf-8"),
+        ARM_BOUNDS["mulmat.mmvq.q4_k_aos"][0],
+        "static void mul_mat_vec_q4_K_q8_1_rows_sycl",
+    )
     before, guard, after = body.partition("if (!ggml_sycl_kernel_profile_enabled())")
     assert guard and "return queue.submit(" in before
     disabled, end, enabled = after.partition("}")
@@ -359,9 +364,9 @@ def test_mmvq_decode_arms_use_shared_helper_with_bytes_set() -> None:
         "mulmat.mmvq.q6_k_soa":       ("block_q6_K", "QK_K"),
     }
     assert set(bytes_formula) == set(bodies)
-    # The Q4_0 SOA and coalesced arms have two launchers each under one label: one activation row, and several rows in
-    # one launch (llama.cpp-typc). Each launcher charges the weight's bytes once.
-    launchers = {"mulmat.mmvq.q4_0_soa": 2, "mulmat.mmvq.q4_0_coalesced": 2}
+    # The Q4_0 SOA, Q4_0 coalesced and Q4_K AOS arms have two launchers each under one label: one activation row, and
+    # several rows in one launch (llama.cpp-typc, llama.cpp-ceoz). Each launcher charges the weight's bytes once.
+    launchers = {"mulmat.mmvq.q4_0_soa": 2, "mulmat.mmvq.q4_0_coalesced": 2, "mulmat.mmvq.q4_k_aos": 2}
     for label, body in bodies.items():
         sites = launchers.get(label, 1)
         assert body.count(f'"{label}"') == sites, f"{label}: expected the profile label at {sites} launch site(s)"

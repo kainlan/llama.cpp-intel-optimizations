@@ -4478,8 +4478,8 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
         )
     endforeach()
 
-    # llama.cpp-612r: which kernel runs a few rows of a Q4_0 weight, by the layout the weight is stored in, with each
-    # result against ggml's own Q4_0 dequantisation. It loads no model. The backend reads
+    # llama.cpp-612r, llama.cpp-ceoz: which kernel runs a few rows of a Q4_0 or Q4_K weight, by the layout the weight is
+    # stored in, with each result against ggml's own dequantisation. It loads no model. The backend reads
     # GGML_SYCL_Q4_0_MMVQ_MAX_ROWS once per process, so the binary is registered once per bound.
     add_executable(test-sycl-q4-0-few-rows-backend test-sycl-q4-0-few-rows-backend.cpp)
     target_link_libraries(test-sycl-q4-0-few-rows-backend PRIVATE ggml-sycl-private-fixtures)
@@ -4497,9 +4497,29 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
             ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_Q4_0_MMVQ_MAX_ROWS=${rows};LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
             RUN_SERIAL TRUE
             SKIP_RETURN_CODE 77
-            TIMEOUT 300
+            TIMEOUT 900
         )
     endforeach()
+
+    # llama.cpp-ceoz: several activation rows over a Q4_K weight in one MMVQ launch give the bits of one launch a row.
+    # It builds the kernel bodies of ggml-sycl/mmvq-rows-kernels.hpp for itself and runs them on the SYCL CPU device: no
+    # model, no card, and no backend library, whose spir64 module of the MMVQ kernels does not compile for a CPU. The
+    # comparison on the cards is in test-sycl-q4-0-few-rows-backend.
+    add_executable(test-sycl-mmvq-q4-k-rows test-sycl-mmvq-q4-k-rows.cpp)
+    target_link_libraries(test-sycl-mmvq-q4-k-rows PRIVATE ggml ggml-base)
+    target_include_directories(test-sycl-mmvq-q4-k-rows PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_definitions(test-sycl-mmvq-q4-k-rows PRIVATE
+        GGML_SYCL_WARP_SIZE=32)
+    target_compile_options(test-sycl-mmvq-q4-k-rows PRIVATE "-fsycl" "-Wno-narrowing")
+    target_link_options(test-sycl-mmvq-q4-k-rows PRIVATE "-fsycl")
+    add_test(NAME test-sycl-mmvq-q4-k-rows COMMAND $<TARGET_FILE:test-sycl-mmvq-q4-k-rows>)
+    set_tests_properties(test-sycl-mmvq-q4-k-rows PROPERTIES
+        LABELS "sycl;mmvq;quant;hostonly"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 900
+    )
 
     # llama.cpp-wr5u: a Q4_0 weight whose f16 copy does not fit the planned oneDNN PP pair, run in chunks of output
     # rows through it, against ggml's own Q4_0 dequantisation. It loads no model; the planned halves are a test input.

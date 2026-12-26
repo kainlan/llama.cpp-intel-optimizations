@@ -606,25 +606,32 @@ bool zone_q8_0_woq_takes_rows(const zone_q8_0_woq_rows_facts & facts, arm_serves
            arm_serves();
 }
 
-// llama.cpp-612r: the most rows of a product that run on MMVQ_SOA when the Q4_0 weight is stored SOA. MMVQ takes up to
-// 8 rows in one launch, reading the weight once (llama.cpp-typc). The unified arm's ESIMD kernel walks all of K in one
-// thread for each output tile, and a call cost at least 5 ms at 2 to 4 rows (B70, a 30B drafter's weights).
+// llama.cpp-612r, llama.cpp-ceoz: the most rows of a product that run on MMVQ ahead of the other arms when the weight
+// is in the layout of its type's multi-row kernel: Q4_0 stored SOA, Q4_K stored AOS. The rows kernel takes up to 8 rows
+// in one launch, reading the weight once (llama.cpp-typc).
+//
+// Q4_0: the unified arm's ESIMD kernel walks all of K in one thread for each output tile, and a call cost at least 5 ms
+// at 2 to 4 rows (B70, a 30B drafter's weights).
 constexpr int64_t k_zone_q4_0_mmvq_max_rows = 8;
+// Q4_K: from 16 rows the oneDNN PP arm takes a product and unpacks the whole weight to f16 (its minimum batch,
+// GGML_SYCL_ONEDNN_PP_MIN_BATCH). 9 to 15 rows are two launches of the rows kernel; on the MMQ_AOS kernel they took
+// before, a pass of Glimmer's weights at 12 rows was 819 ms against 238 ms at 8 (B70, one launch a row).
+constexpr int64_t k_zone_q4_k_mmvq_max_rows = 15;
 
-// The facts of one product that decide whether it runs on MMVQ_SOA ahead of the unified arm.
-struct zone_q4_0_mmvq_rows_facts {
+// The facts of one product that decide whether it runs on MMVQ ahead of the other arms.
+struct zone_mmvq_rows_facts {
     int64_t rows          = 0;  // ne[1] of the activations
-    int64_t max_rows      = k_zone_q4_0_mmvq_max_rows;
-    bool    q4_0_weight   = false;
-    bool    stored_soa    = false;  // the layout the weight is in, or the one it will be stored in
+    int64_t max_rows      = 0;  // the bound of the weight's type
+    bool    rows_type     = false;  // Q4_0 or Q4_K, the types with a multi-row kernel
+    bool    rows_layout   = false;  // in, or to be stored in, the layout of that kernel: SOA for Q4_0, AOS for Q4_K
     bool    plain_2d      = false;  // one matrix and one batch of rows
     bool    whole_weight  = false;  // not in a row-split or tensor-parallel buffer
     bool    f32_operands  = false;  // activations and result
     bool    dense_mul_mat = false;  // a MUL_MAT of this weight: a MoE op's expert rows are not
 };
 
-inline bool zone_q4_0_mmvq_takes_rows(const zone_q4_0_mmvq_rows_facts & facts) {
-    return facts.rows > 1 && facts.rows <= facts.max_rows && facts.q4_0_weight && facts.stored_soa && facts.plain_2d &&
+inline bool zone_mmvq_takes_rows(const zone_mmvq_rows_facts & facts) {
+    return facts.rows > 1 && facts.rows <= facts.max_rows && facts.rows_type && facts.rows_layout && facts.plain_2d &&
            facts.whole_weight && facts.f32_operands && facts.dense_mul_mat;
 }
 
