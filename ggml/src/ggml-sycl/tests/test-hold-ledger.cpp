@@ -277,10 +277,32 @@ int main() {
         check(unified_cache_get_planned_scratch_hold_of_others(dev, a) == 5 * MiB &&
                   unified_cache_get_planned_scratch_hold_of_others(dev, b) == 7 * MiB + one,
               "each model's rung leaves the other's part where it is");
-        unified_cache_pause_planned_unopened_hold(dev, true);
-        check(unified_cache_note_runtime_request(dev, MiB, false) == 12 * MiB,
-              "a transaction places its pools past it");
-        unified_cache_pause_planned_unopened_hold(dev, false);
+        // A runtime-context transaction places its pools past what its own model has still to open, never past what
+        // another model has.
+        const auto pause = [&](lifecycle::SlotToken model, bool on) {
+            unified_cache_pause_planned_unopened_hold(dev, model, on);
+            return unified_cache_note_runtime_request(dev, MiB, false);
+        };
+        check(pause(a, true) == 12 * MiB, "a transaction places its pools past its own model's draft");
+        check(unified_cache_replan_planned_dense_scratch(dev, a, a_target, 512, nullptr) &&
+                  unified_cache_note_runtime_request(dev, MiB, false) == 12 * MiB,
+              "and the re-plan inside it does not hold the draft again");
+        check(pause(a, false) == 12 * MiB + one, "which is held again when it ends");
+        check(pause(b, true) == 12 * MiB + one, "the other model's transaction leaves the draft's whole set held");
+        check(unified_cache_replan_planned_dense_scratch(dev, b, b_target, 512, nullptr) &&
+                  unified_cache_note_runtime_request(dev, MiB, false) == 12 * MiB + one,
+              "through its own re-plan");
+        check(pause(a, true) == 12 * MiB, "with both open the draft is left out");
+        check(pause(b, false) == 12 * MiB, "until its own model's ends, not the other's");
+        check(pause(a, true) == 12 * MiB && pause(a, false) == 12 * MiB, "nor one of two of its own");
+        check(pause(a, false) == 12 * MiB + one, "the last one's end holds it again");
+        // Each model with a draft to open: a transaction leaves out one set and leaves the other.
+        load(b, glimmer, 2);
+        check(pause(a, true) == 12 * MiB + glimmer.dense, "one model's transaction, the other's set is held");
+        check(pause(a, false) == 12 * MiB + one + glimmer.dense, "both are held between transactions");
+        check(pause(b, true) == 12 * MiB + one, "and the other way round");
+        check(pause(b, false) == 12 * MiB + one + glimmer.dense, "both again");
+        load(b, glimmer, 1);
         check(unified_cache_replan_planned_dense_scratch(dev, a, a_draft, 512, nullptr), "the draft context opens");
         check(unified_cache_get_planned_unopened_held_bytes(dev) == 0, "and holds its own from then on");
 

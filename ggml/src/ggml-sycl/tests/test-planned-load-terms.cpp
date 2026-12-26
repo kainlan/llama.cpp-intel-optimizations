@@ -515,6 +515,31 @@ void test_a_device_names_its_owners_and_their_live_contexts() {
     check(t.drop(kB) && owners_on(0).size() == 1, "B unloads: device 0 names A alone");
 }
 
+void test_a_pause_is_its_owners_and_leaves_with_it() {
+    printf("a pause of the unopened contexts is counted per owner and device, and leaves with the owner\n");
+    planned_load_terms t;
+    check(!t.pause_unopened(0, kA, true) && !t.unopened_paused(0, kA), "an owner that holds nothing is not paused");
+    check(t.set(0, kA, planned_load_term::COMPUTE, kMiB) && t.set(1, kA, planned_load_term::COMPUTE, kMiB) &&
+              t.set(0, kB, planned_load_term::COMPUTE, kMiB),
+          "two owners");
+    check(t.pause_unopened(0, kA, true) && t.unopened_paused(0, kA), "paused");
+    check(!t.unopened_paused(0, kB) && !t.unopened_paused(1, kA), "no other owner, no other device");
+    check(t.set(0, kA, planned_load_term::COMPUTE, 2 * kMiB) && t.unopened_paused(0, kA), "a re-store keeps it");
+    check(t.pause_unopened(0, kA, true) && t.pause_unopened(0, kA, false) && t.unopened_paused(0, kA),
+          "one of two ends: still paused");
+    check(t.pause_unopened(0, kA, false) && !t.unopened_paused(0, kA), "the last ends");
+    check(!t.pause_unopened(0, kA, false) && !t.unopened_paused(0, kA), "an end with none open changes nothing");
+    check(t.pause_unopened(0, kA, true) && t.drop(kA) && !t.unopened_paused(0, kA), "the owner takes it along");
+    constexpr SlotToken next{ kA.slot, kA.generation + 1 };
+    check(t.set(0, next, planned_load_term::COMPUTE, kMiB) && !t.unopened_paused(0, next),
+          "the slot's next owner is not paused");
+    check(!t.pause_unopened(0, kA, false) && t.pause_unopened(0, next, true) && !t.pause_unopened(0, kA, false) &&
+              t.unopened_paused(0, next),
+          "and the late end of the old one's does not end its pause");
+    check(!t.pause_unopened(-1, next, true) && !t.pause_unopened(GGML_SYCL_MAX_DEVICES, next, true),
+          "out of range pauses none");
+}
+
 }  // namespace
 
 int main() {
@@ -542,6 +567,7 @@ int main() {
     test_context_entries_are_bounded_and_owned();
     test_the_term_count_is_the_enum_count();
     test_a_device_names_its_owners_and_their_live_contexts();
+    test_a_pause_is_its_owners_and_leaves_with_it();
 
     printf("%s (%d failures)\n", g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

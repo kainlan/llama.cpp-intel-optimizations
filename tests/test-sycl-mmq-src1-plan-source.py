@@ -1715,9 +1715,9 @@ if args.self_test:
           common, cache, zone)),
         ("guard built after the pools", "the guard is constructed before the transaction materializes its pools",
          (mutate_in_func(backend, r"static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction\(",
-                         "ggml_sycl_dense_scratch_txn_guard dense_guard(*ctx, !probe_mode);",
+                         "ggml_sycl_dense_scratch_txn_guard dense_guard(*ctx, current_token.owner, !probe_mode);",
                          "ggml_sycl_materialize_published_mmid_workspaces(); "
-                         "ggml_sycl_dense_scratch_txn_guard dense_guard(*ctx, !probe_mode);"),
+                         "ggml_sycl_dense_scratch_txn_guard dense_guard(*ctx, current_token.owner, !probe_mode);"),
           common, cache, zone)),
         ("guard keeps the hold", "the guard zeroes the hold for its owner",
          (mutate_after(backend, "struct ggml_sycl_dense_scratch_txn_guard",

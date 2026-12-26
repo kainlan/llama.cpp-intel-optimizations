@@ -35,7 +35,8 @@ The fix this gate pins: the inputs are terms in the owner table llama.cpp-ihk6 b
   D7. the load-time plan is keyed by the owner of the load effect the staging proc holds on this thread, passed
       down beside its transaction id, so the stores land under that held effect and no second lease is taken;
   D8. the runtime-context transaction re-plans the published model's own plan for its own context, logs the context's
-      published n_ubatch beside the model's and each half's, and its guard restores only the hold;
+      published n_ubatch beside the model's and each half's, and its guard restores only the hold; while the guard
+      lives, the contexts that model has still to open are not held, and every other model's are;
   D9. the decision is recorded in canonical contract 12.4 and in the cross-model state audit;
   D10. a model whose own figure was rejected has no dense scratch planned, so the runtime transaction refuses its
       context by name, with a WARN naming the owner and the half (INFO for a probe, which still refuses), before the
@@ -185,6 +186,16 @@ Q8_STORE_SIG = "static bool planned_mmq_src1_scratch_store_locked(int device_id,
 F16_STORE_SIG = "static bool planned_dequant_f16_scratch_store_locked(int device_id, lifecycle::SlotToken owner,"
 PUBLISH_SIG = "static void planned_load_terms_publish_locked()"
 DENSE_PUBLISH_SIG = "static void planned_dense_scratch_publish_locked(int device_id)"
+# The definition: the declaration ahead of it ends in ';'.
+UNOPENED_PUBLISH_SIG = "static void planned_unopened_scratch_publish_locked(int device_id) {"
+UNOPENED_PAUSE_SIG = ("void unified_cache_pause_planned_unopened_hold(int device_id, lifecycle::SlotToken model, "
+                      "bool pause) {")
+UNOPENED_PAUSE_BODY = ("{ std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex); if "
+                       "(g_planned_load_terms.owners.pause_unopened(device_id, model, pause)) { "
+                       "planned_unopened_scratch_publish_locked(device_id); } }")
+UNOPENED_HELD_SIG = "size_t unified_cache_get_planned_unopened_held_bytes(int device_id) {"
+UNOPENED_HELD_BODY = ("{ if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) { return 0; } return "
+                      "g_planned_unopened_scratch_bytes[device_id].load(std::memory_order_acquire); }")
 REPLAN_SIG = ("bool unified_cache_replan_planned_dense_scratch(int device_id, lifecycle::SlotToken owner, "
               "uint64_t context, uint32_t n_ubatch, uint32_t * owner_n_ubatch)")
 REPLAN_LOCKED_SIG = ("static bool planned_dense_scratch_replan_locked(int device_id, lifecycle::SlotToken owner, "
@@ -718,7 +729,7 @@ def claim_runtime_txn_replans_the_published_models_own_plan(sycl: str) -> bool:
     guard = body(t, GUARD_SIG)
     joined = re.sub(r'"\s*"', "", txn)
     return (bool(txn) and bool(guard)
-            and ordered(txn, "ggml_sycl_dense_scratch_txn_guard dense_guard(*ctx, !probe_mode);",
+            and ordered(txn, "ggml_sycl_dense_scratch_txn_guard dense_guard(*ctx, current_token.owner, !probe_mode);",
                         "const bool replanned = ggml_sycl::unified_cache_replan_planned_dense_scratch(ctx->device, "
                         "current_token.owner, ctx->planned_scratch_owner, next_kv_info.n_ubatch, &model_n_ubatch);")
             and ordered(joined, "if (replanned) { GGML_LOG_INFO(\"[SYCL-PLAN] dense scratch re-planned on device %d: "
@@ -734,6 +745,31 @@ def claim_runtime_txn_replans_the_published_models_own_plan(sycl: str) -> bool:
             and "unified_cache_replan_planned_dense_scratch(" not in guard
             and "n_ubatch" not in guard and "plan_owner" not in guard
             and t.count("unified_cache_replan_planned_dense_scratch(") == 1)
+
+
+def claim_a_transaction_pauses_its_own_models_unopened_contexts(sycl: str, cache: str) -> bool:
+    """While the guard lives, what the published plan's own model has still to open is left out of the hold, and no
+    other model's is (llama.cpp-8873): the guard hands its model over at both ends, on every exit that opened the
+    pause, and the one writer of the held figure leaves out the owners the table holds a pause for. The request path
+    reads that figure alone. The byte figures are test-hold-ledger.cpp's."""
+    t = norm(sycl)
+    c = norm(cache)
+    guard = body(t, GUARD_SIG)
+    pub = body(c, UNOPENED_PUBLISH_SIG)
+    return (bool(guard) and bool(pub)
+            and ordered(guard, "lifecycle::SlotToken published, bool publish)", "model(published), active(publish) {",
+                        "if (active) {", "unified_cache_pause_planned_unopened_hold(device, model, true);",
+                        "~ggml_sycl_dense_scratch_txn_guard() { if (active) { "
+                        "ggml_sycl::unified_cache_pause_planned_unopened_hold(device, model, false); }")
+            and t.count("unified_cache_pause_planned_unopened_hold(") == 2
+            and "dense_guard(*ctx, current_token.owner, !probe_mode);" in body(t, TXN_SIG)
+            and ordered(pub, "planned_unopened_scratch_locked(device_id, [&](lifecycle::SlotToken owner) { return "
+                             "g_planned_load_terms.owners.unopened_paused(device_id, owner); });",
+                        "g_planned_unopened_scratch_bytes[device_id].store(bytes, std::memory_order_release);")
+            and c.count("g_planned_unopened_scratch_bytes[device_id].store(") == 1
+            and "planned_unopened_scratch_publish_locked(device_id);" in body(c, PUBLISH_SIG)
+            and body(c, UNOPENED_PAUSE_SIG) == UNOPENED_PAUSE_BODY
+            and body(c, UNOPENED_HELD_SIG) == UNOPENED_HELD_BODY)
 
 
 # ---- D9: the decision is recorded -----------------------------------------------------------------------------------
@@ -1809,6 +1845,43 @@ def test_mutant_guard_re_planning_an_earlier_n_ubatch_fails():
               "(void) ggml_sycl::unified_cache_replan_planned_dense_scratch(device, ggml_sycl::lifecycle::SlotToken{}, "
               "owner, 512, nullptr); ggml_sycl::unified_cache_set_planned_scratch_hold(device, prev_part, owner);",
               within=GUARD_SIG))
+
+
+def test_a_transaction_pauses_its_own_models_unopened_contexts():
+    assert claim_a_transaction_pauses_its_own_models_unopened_contexts(SYCL, CACHE)
+
+
+def test_mutant_guard_pausing_no_model_fails():
+    assert not claim_a_transaction_pauses_its_own_models_unopened_contexts(
+        _once(SYCL, "model(published),", "model(),", within=GUARD_SIG), CACHE)
+
+
+def test_mutant_guard_that_never_ends_its_pause_fails():
+    assert not claim_a_transaction_pauses_its_own_models_unopened_contexts(
+        _once(SYCL, "ggml_sycl::unified_cache_pause_planned_unopened_hold(device, model, false);", "",
+              within=GUARD_SIG), CACHE)
+
+
+def test_mutant_guard_ending_its_pause_only_on_a_rollback_fails():
+    assert not claim_a_transaction_pauses_its_own_models_unopened_contexts(
+        _once(SYCL, "~ggml_sycl_dense_scratch_txn_guard() { if (active) {",
+              "~ggml_sycl_dense_scratch_txn_guard() { if (active && !committed) {", within=GUARD_SIG), CACHE)
+
+
+def test_mutant_a_pause_dropping_every_models_hold_fails():
+    assert not claim_a_transaction_pauses_its_own_models_unopened_contexts(
+        SYCL, _once(CACHE, "return g_planned_load_terms.owners.unopened_paused(device_id, owner);",
+                    "return true;", within=UNOPENED_PUBLISH_SIG))
+
+
+def test_mutant_a_publish_forgetting_the_unopened_contexts_fails():
+    assert not claim_a_transaction_pauses_its_own_models_unopened_contexts(
+        SYCL, _once(CACHE, "planned_unopened_scratch_publish_locked(device_id);", "", within=PUBLISH_SIG))
+
+
+def test_mutant_a_pause_that_republishes_nothing_fails():
+    assert not claim_a_transaction_pauses_its_own_models_unopened_contexts(
+        SYCL, _once(CACHE, "planned_unopened_scratch_publish_locked(device_id);", "", within=UNOPENED_PAUSE_SIG))
 
 
 def test_mutant_a_second_replan_site_fails():

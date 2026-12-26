@@ -132,6 +132,7 @@ struct planned_load_term_contribution {
     uint64_t                 generation                         = 0;
     size_t                   values[planned_load_term_count]    = {};
     planned_context_n_ubatch contexts[planned_context_capacity] = {};
+    uint32_t                 unopened_pauses                    = 0;  // pause_unopened
 };
 
 // What a store swept: per device, the generation of the older contribution it removed for the owner's slot (0: none).
@@ -329,6 +330,24 @@ class planned_load_terms {
 
     // Whether `owner` has a live context on `device`, whose graphs run under whatever the device's zones admit now.
     bool context_live(int device, lifecycle::SlotToken owner) const { return contexts_live(device, owner) != 0; }
+
+    // A runtime-context transaction of `owner` opens on `device` (`pause`) or ends: while one is open, the contexts the
+    // owner has still to open are not held against the transaction's own pools (unopened_paused). Another owner's stay
+    // held. Counted, so of two transactions that overlap the first to end does not end the other's. The count leaves
+    // with the contribution. False, changing nothing, when the owner holds none there, or on an end with none open.
+    bool pause_unopened(int device, lifecycle::SlotToken owner, bool pause) {
+        planned_load_term_contribution * c = owned(device, owner);
+        if (c == nullptr || (!pause && c->unopened_pauses == 0)) {
+            return false;
+        }
+        c->unopened_pauses = pause ? c->unopened_pauses + 1 : c->unopened_pauses - 1;
+        return true;
+    }
+
+    bool unopened_paused(int device, lifecycle::SlotToken owner) const {
+        const planned_load_term_contribution * c = owned(device, owner);
+        return c != nullptr && c->unopened_pauses != 0;
+    }
 
     // Call `f(owner)` for each owner holding a contribution on `device`, in slot order: the owners a device-wide
     // re-plan walks. Nothing for a device out of range.

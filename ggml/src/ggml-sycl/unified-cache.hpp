@@ -3533,10 +3533,11 @@ size_t   unified_cache_get_planned_nextn_dev_held_bytes(int device_id);
 void     unified_cache_note_planned_nextn_dev(int device_id, bool allocated);
 // The scratch the models live on the device plan for the contexts their loads counted and nobody has opened yet, an MTP
 // head's draft context among them. Held the same way: a context's own hold covers what it has not drawn itself, and
-// this covers the contexts that have no hold of their own yet, at each publish and release of a context. 0 while a
-// runtime-context transaction pauses it, as it drops its own context's hold, to place its pools in the zone.
+// this covers the contexts that have no hold of their own yet, at each publish and release of a context. While a
+// runtime-context transaction of `model` pauses it, to place its pools in the zone as it drops its own context's hold,
+// `model`'s share is left out and every other model's stays held. Each pause is ended by one call with `pause` false.
 size_t   unified_cache_get_planned_unopened_held_bytes(int device_id);
-void     unified_cache_pause_planned_unopened_hold(int device_id, bool pause);
+void     unified_cache_pause_planned_unopened_hold(int device_id, lifecycle::SlotToken model, bool pause);
 size_t   unified_cache_get_planned_compute_term_bytes(int device_id);
 // The micro-batch the planned compute term was measured at on the device, for the hold-spill fit to credit the term
 // at that rung and below (placement_plan_compute_room), and to bound the credit of a rung without a record of its own

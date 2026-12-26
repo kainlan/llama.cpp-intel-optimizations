@@ -21951,30 +21951,36 @@ static bool ggml_sycl_dense_scratch_context_refused(int                         
 // llama.cpp-kpjw: the runtime-context transaction re-plans the dense scratch at the runtime n_ubatch and drops the
 // hold while it materializes its own pools; this restores the hold on every exit that is not the success tail. A probe
 // changes nothing, so its guard is inert. The hold is the OWNER's: the guard zeroes it for this context and puts
-// back whatever (hold, owner) pair it found.
+// back whatever (hold, owner) pair it found. What `model`, the transaction's own, has still to open is left out of the
+// hold for as long as the guard lives, on every exit; another model's contexts, open or not, keep theirs.
 // llama.cpp-45qo: the guard restores only the hold. The model's re-plan records this context's n_ubatch as the value
 // it last published; a rollback leaves that value in place until the context's next publish replaces it or the
 // context is destroyed and its value is removed.
 struct ggml_sycl_dense_scratch_txn_guard {
-    int      device;
-    uint64_t owner;
-    bool     active;
-    bool     committed  = false;
-    size_t   prev_part  = 0;  // this context's own part of the hold
-    uint64_t prev_owner = 0;
+    int                             device;
+    uint64_t                        owner;
+    ggml_sycl::lifecycle::SlotToken model;
+    bool                            active;
+    bool                            committed  = false;
+    size_t                          prev_part  = 0;  // this context's own part of the hold
+    uint64_t                        prev_owner = 0;
 
-    ggml_sycl_dense_scratch_txn_guard(ggml_backend_sycl_context & ctx, bool publish) :
+    ggml_sycl_dense_scratch_txn_guard(ggml_backend_sycl_context &     ctx,
+                                      ggml_sycl::lifecycle::SlotToken published,
+                                      bool                            publish) :
         device(ctx.device),
         owner(ctx.planned_scratch_owner),
+        model(published),
         active(publish) {
         if (active) {
             prev_part = ggml_sycl::unified_cache_get_planned_scratch_hold_part(device, owner);
             ggml_sycl::unified_cache_get_planned_scratch_hold_state(device, nullptr, &prev_owner);
             // The transaction places the MoE MMID pools in this zone; they are not the compute buffers the hold
-            // exists to keep out, and the ring admission already counts the plan against the zone. What the model has
-            // still to open is held apart, and is no more for the pools to respect than this context's own part.
+            // exists to keep out, and the ring admission already counts the plan against the zone. What this model has
+            // still to open is held apart, and is no more for the pools to respect than this context's own part. What
+            // another model has still to open is: its next context has no other claim to that room.
             ggml_sycl::unified_cache_set_planned_scratch_hold(device, 0, owner);
-            ggml_sycl::unified_cache_pause_planned_unopened_hold(device, true);
+            ggml_sycl::unified_cache_pause_planned_unopened_hold(device, model, true);
         }
     }
 
@@ -21982,7 +21988,7 @@ struct ggml_sycl_dense_scratch_txn_guard {
 
     ~ggml_sycl_dense_scratch_txn_guard() {
         if (active) {
-            ggml_sycl::unified_cache_pause_planned_unopened_hold(device, false);
+            ggml_sycl::unified_cache_pause_planned_unopened_hold(device, model, false);
         }
         if (active && !committed) {
             ggml_sycl::unified_cache_set_planned_scratch_hold(device, prev_part, owner);
@@ -22881,7 +22887,7 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
         const auto scratch       = ggml_sycl::unified_cache_get_planned_scratch_totals(ctx->device);
         dense_at_txn_start_bytes = ggml_sycl::zone_saturating_add(scratch.mmq_src1, scratch.dequant_f16);
     }
-    ggml_sycl_dense_scratch_txn_guard dense_guard(*ctx, !probe_mode);
+    ggml_sycl_dense_scratch_txn_guard dense_guard(*ctx, current_token.owner, !probe_mode);
     if (!probe_mode && next_kv_info.n_ubatch != 0) {
         // The published plan's model re-plans its own inputs (llama.cpp-45qo) at the largest n_ubatch its live
         // contexts last published, this context's replacing its own earlier one; another model live on this device

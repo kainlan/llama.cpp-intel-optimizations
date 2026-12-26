@@ -1164,10 +1164,9 @@ static std::atomic<uint32_t> g_planned_dense_scratch_n_ubatch[GGML_SYCL_MAX_DEVI
 // The owners the figures above are merged from. With one, that owner's own plan is the device's, so a context's draw
 // reads the atomics and takes no lock (unified_cache_get_planned_context_dense_scratch).
 static std::atomic<uint32_t> g_planned_dense_scratch_owners[GGML_SYCL_MAX_DEVICES]{};
-// The scratch planned for contexts that models live on the device have still to open (planned_unopened_scratch_locked),
-// and how many runtime-context transactions ask for it not to be held (unified_cache_pause_planned_unopened_hold).
+// The scratch held for contexts that models live on the device have still to open, a model whose runtime-context
+// transaction is open left out (planned_unopened_scratch_publish_locked is its only writer).
 static std::atomic<size_t>   g_planned_unopened_scratch_bytes[GGML_SYCL_MAX_DEVICES]{};
-static std::atomic<uint32_t> g_planned_unopened_hold_pauses[GGML_SYCL_MAX_DEVICES]{};
 // llama.cpp-p6i0: the load's planned compute term (the scheduler's compute buffer, measured at the load's measure
 // shape and rounded to the RUNTIME TLSF's grain), folded into the same RUNTIME zone requirement.
 // llama.cpp-ihk6: this is the MERGE over the owners on the device (g_planned_load_terms below), published there; it is
@@ -3343,15 +3342,14 @@ static void planned_dense_scratch_publish_locked(int device_id) {
     g_planned_dense_scratch_invalid[device_id][1].store(!f16_valid, std::memory_order_release);
 }
 
-static size_t planned_unopened_scratch_locked(int device_id, const lifecycle::SlotToken * skipped = nullptr);
+static void planned_unopened_scratch_publish_locked(int device_id);
 
 // The merge over the owners on every device, published with release semantics for the readers. Every device, because
 // a store can sweep a stale contribution off devices other than the one it stores on, and a drop removes an owner from
 // every device. Called with g_planned_load_terms.mutex held.
 static void planned_load_terms_publish_locked() {
     for (int device_id = 0; device_id < GGML_SYCL_MAX_DEVICES; ++device_id) {
-        g_planned_unopened_scratch_bytes[device_id].store(planned_unopened_scratch_locked(device_id),
-                                                          std::memory_order_release);
+        planned_unopened_scratch_publish_locked(device_id);
         g_planned_compute_term_bytes[device_id].store(
             g_planned_load_terms.owners.merged(device_id, planned_load_term::COMPUTE), std::memory_order_release);
         g_planned_state_term_bytes[device_id].store(
@@ -3888,15 +3886,15 @@ static planned_scratch_models planned_scratch_models_locked(int                 
     return models;
 }
 
-// What the models live on `device_id`, all but `skipped`, plan for the contexts their loads counted beyond the ones
-// they have open: an MTP head's draft context, which is created after its target's compute buffer is placed. A model
-// with no context open adds nothing, as its load's zones are still being made. Called with g_planned_load_terms.mutex
-// held.
-static size_t planned_unopened_scratch_locked(int device_id, const lifecycle::SlotToken * skipped) {
+// What the models live on `device_id`, all but the ones `skipped(owner)` names, plan for the contexts their loads
+// counted beyond the ones they have open: an MTP head's draft context, which is created after its target's compute
+// buffer is placed. A model with no context open adds nothing, as its load's zones are still being made. Called with
+// g_planned_load_terms.mutex held.
+template <typename F> static size_t planned_unopened_scratch_locked(int device_id, F && skipped) {
     planned_scratch_models unopened;
     g_planned_load_terms.owners.for_each_owner(device_id, [&](lifecycle::SlotToken owner) {
         const uint32_t live = g_planned_load_terms.owners.contexts_live(device_id, owner);
-        if (live == 0 || planned_owner_is(owner, skipped)) {
+        if (live == 0 || skipped(owner)) {
             return;
         }
         zone_model_scratch model = planned_model_scratch_locked(device_id, owner);
@@ -3907,6 +3905,17 @@ static size_t planned_unopened_scratch_locked(int device_id, const lifecycle::Sl
     });
     const zone_scratch_totals total = zone_model_scratch_totals(unopened.model, unopened.count);
     return zone_saturating_add(total.dense, zone_saturating_add(total.host_scatter, total.qwen4_gdn));
+}
+
+// The unopened scratch a request on `device_id` has to leave free. A request does not say which model it is for, so a
+// model with a transaction open is left out here, for every request, and the other models' stay in. Part of every
+// publish, because a transaction re-plans its model while its pause is open. Called with g_planned_load_terms.mutex
+// held.
+static void planned_unopened_scratch_publish_locked(int device_id) {
+    const size_t bytes = planned_unopened_scratch_locked(device_id, [&](lifecycle::SlotToken owner) {
+        return g_planned_load_terms.owners.unopened_paused(device_id, owner);
+    });
+    g_planned_unopened_scratch_bytes[device_id].store(bytes, std::memory_order_release);
 }
 
 // unified_cache_get_planned_scratch_totals with g_planned_load_terms.mutex held.
@@ -4398,21 +4407,16 @@ size_t unified_cache_get_planned_nextn_dev_held_bytes(int device_id) {
 }
 
 size_t unified_cache_get_planned_unopened_held_bytes(int device_id) {
-    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES ||
-        g_planned_unopened_hold_pauses[device_id].load(std::memory_order_acquire) != 0) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
         return 0;
     }
     return g_planned_unopened_scratch_bytes[device_id].load(std::memory_order_acquire);
 }
 
-void unified_cache_pause_planned_unopened_hold(int device_id, bool pause) {
-    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
-        return;
-    }
-    if (pause) {
-        g_planned_unopened_hold_pauses[device_id].fetch_add(1, std::memory_order_acq_rel);
-    } else {
-        g_planned_unopened_hold_pauses[device_id].fetch_sub(1, std::memory_order_acq_rel);
+void unified_cache_pause_planned_unopened_hold(int device_id, lifecycle::SlotToken model, bool pause) {
+    std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
+    if (g_planned_load_terms.owners.pause_unopened(device_id, model, pause)) {
+        planned_unopened_scratch_publish_locked(device_id);
     }
 }
 
@@ -4427,7 +4431,8 @@ size_t unified_cache_get_planned_scratch_hold_of_others(int device_id, lifecycle
         parts = state.parts;
     }
     std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
-    size_t                      total = planned_unopened_scratch_locked(device_id, &model);
+    size_t                      total = planned_unopened_scratch_locked(
+        device_id, [&](lifecycle::SlotToken owner) { return planned_owner_is(owner, &model); });
     for (const auto & part : parts) {
         lifecycle::SlotToken holder{};
         if (g_planned_load_terms.owners.context_owner(device_id, part.first, &holder) &&

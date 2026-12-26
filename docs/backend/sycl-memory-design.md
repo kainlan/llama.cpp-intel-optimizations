@@ -3650,7 +3650,9 @@ model with one context (llama.cpp-5ozz). An MTP head in the target's own file is
   fits uses the same two figures.
 - *The hold* is the sum of what each open context has not drawn, and of the plans of the contexts a load counted and
   nobody has opened yet (`unified_cache_get_planned_unopened_held_bytes`). A model with no context open adds nothing
-  to the second part: its load's zones are still being made.
+  to the second part: its load's zones are still being made. While a runtime-context transaction places its pools, its
+  own context's part and what its own model has still to open are not held
+  (`unified_cache_pause_planned_unopened_hold`). Every other model's stay held, the unopened contexts included.
 - *What is drawn* is counted against the context's own model only (`ggml_sycl_scratch_drawn_by_others`). A context of
   another model with larger buffers is no share of this one's.
 
