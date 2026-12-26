@@ -437,6 +437,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # A tree of candidate tokens decoded in one pass, against ordinary chains, on a tiny CPU model (d9ds).
     # `model` as above; "--device NAME" runs the same checks on a GPU, by hand.
     llama_build_and_test(test-llama-tree.cpp LABEL model)
+
+    # A rejected draft leaves no trace in the decode room (1yvn), on a tiny CPU model. `model` as above; with "-m MODEL"
+    # the same arms run on a card, by hand.
+    llama_build_and_test(test-kv-room-check-arms.cpp LABEL model)
 endif()
 
 llama_build(test-llama-archs.cpp)
