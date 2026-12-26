@@ -4,6 +4,8 @@
 
 #include "common.h"
 
+#include <array>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -123,6 +125,34 @@ void common_sampling_add_preserved_tokens(common_params_sampling & sampling, con
 
 // add grammar triggers, a trigger word that is a single token becomes a token trigger and must be a preserved token
 void common_sampling_add_grammar_triggers(common_params_sampling & sampling, const llama_vocab * vocab, std::vector<common_grammar_trigger> triggers);
+
+//
+// coupled draft sampling (--spec-draft-sampling coupled, llama.cpp-kyiu)
+//
+// The token at an output position is argmax over the final candidates of log p + g, the Gumbel-max rule: it has the
+// distribution p. g depends on the request's seed, the position and the token only, so a drafter that knows the seed
+// and the position adds the same g to its own scores, and the target's pick never depends on the draft.
+
+// Philox4x32-10, a counter-based generator (Salmon, Moraes, Dror and Shaw, "Parallel random numbers: as easy as
+// 1, 2, 3", SC 2011, the Random123 library). It passes TestU01's BigCrush.
+std::array<uint32_t, 4> common_philox4x32(std::array<uint32_t, 4> ctr, std::array<uint32_t, 2> key);
+
+// a standard Gumbel draw, -log(-log(u)), from 52 of the random bits; u is in (0, 1), so it is always finite
+double common_gumbel_from_bits(uint64_t bits);
+
+// the noise of a token at an output position. attempt separates the draws of one position (a grammar resample)
+double common_sampler_gumbel(uint32_t seed, int32_t pos, llama_token token, uint32_t attempt);
+
+// set cur_p->selected to the argmax of logit + noise, a draw from softmax(logit) over the candidates
+void common_sampler_gumbel_max(llama_token_data_array * cur_p, uint32_t seed, int32_t pos, uint32_t attempt);
+
+// true if the sampler draws by Gumbel-max: params.coupled, a temperature above 0 and no other sampler that selects
+// the token itself (mirostat, adaptive-p)
+bool common_sampler_is_coupled(const common_sampler * gsmpl);
+
+// the index of the next output token: the generated tokens accepted since the reset
+int32_t common_sampler_get_pos(const common_sampler * gsmpl);
+void    common_sampler_set_pos(common_sampler * gsmpl, int32_t pos);
 
 llama_sampler * llama_sampler_init_llg(const llama_vocab * vocab,
                 const char * grammar_kind, const char * grammar_data);
