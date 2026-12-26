@@ -482,10 +482,24 @@ Where the time goes: a check batch of two tokens costs 3.8 plain tokens, and eac
 mostly the step from one token to two. Read in the code, not profiled: the hybrid decode route takes exactly one token
 (`moe-decode-hostpath.hpp`), and recorded segments are kept for decode steps only. So a check batch runs on the prompt path.
 
-That describes the measured build. Since 2026-12-25 llama marks a check batch (`src/llama-check-batch.h`): its graph is
-classified as decode and both decode routes accept its 2 to 4 tokens. The speed of that has not been measured.
+That describes the build measured there. Since 2026-12-25 llama marks a check batch (`src/llama-check-batch.h`): its graph is
+classified as decode, both decode routes accept its 2 to 4 tokens, and its recorded segments are replayed. The draft graph
+also drops the rows without an output before its FFN, so the catch-up on a checked batch reads no experts.
+
+Measured again at `fae10baf3e` (B70, full context, code prompt, 256 tokens, KV room on for plain decode; order plain, 1, 2, 3,
+3, 2, 1, plain; one load an arm, no build running). Both passes are given:
+
+| draft length | tokens a round | check batch, ms | drafting, ms | plain token, ms | speedup |
+|---|---|---|---|---|---|
+| 1 | 1.97 | 45.7 / 46.3 | 4.1 / 4.1 | 22.8 / 22.8 | 0.90x / 0.89x |
+| 2 | 2.91 | 57.0 / 57.8 | 7.5 / 7.6 | 22.8 / 22.8 | 1.03x / 1.01x |
+| 3 | 3.65 | 66.0 / 65.9 | 10.9 / 11.0 | 22.8 / 22.8 | 1.08x / 1.08x |
+
+The best length is 3, just under the plan's 1.1x. A check batch still runs its attention on the CPU from the KV in host memory;
+only one-token steps use the KV room. Not measured: other prompts, and a long context, where that attention costs more.
 
 Memory of the draft context at the default context: 934 MiB of compute buffer on the card, and 2,560 MiB of KV in host memory
 (2,048 for K and V, 512 for the indexer). The head itself loads with the model, once.
 
-Raw logs, not in git: `.codescout/measurements/q4i-1cvc-cpu` and `.codescout/measurements/q4i-1cvc-b70-kpool-9fa93ad48f` in the main checkout.
+Raw logs, not in git: `.codescout/measurements/q4i-1cvc-cpu`, `.codescout/measurements/q4i-1cvc-b70-kpool-9fa93ad48f` and
+`.codescout/measurements/q4i-1yvn-a-arms5-fae10baf3e` in the main checkout.
