@@ -81,6 +81,40 @@ static_assert(std::is_same<decltype(ggml_tensor_extra_gpu::alloc_generation), ui
 static_assert(std::is_same<decltype(ggml_tensor_extra_gpu::debug_is_kv_view_extra), bool>::value,
               "debug_is_kv_view_extra (L2b) must stay a bool on the core struct");
 
+// llama.cpp-lre8: a compute buffer hands the extra of an old tensor to a new one through reset_extra_gpu(), which
+// destroys it and constructs it afresh, so every member starts clean. What a destructor cannot do is undo an entry
+// elsewhere. A structured binding names each member exactly once, so adding or removing one fails to compile here:
+// decide what the reset must do for it, then update this list.
+[[maybe_unused]] static void census_extra_members(ggml_tensor_extra_gpu & e) {
+    [[maybe_unused]] auto & [refcount,                // asserted 1 (the caller's reference), then 1 again
+                             cache_uuid,              // default: 0
+                             model_id,                // default: 0, so provenance publishes the new tensor's row
+                             data_device,             // default; the new tensor's path sets it
+                             data_handle,             // destroyed: ends the old arena lease
+                             data_device_size,        // default: 0
+                             alloc_generation,        // default; init_tensor stamps it
+                             runtime_minted,          // default: false
+                             debug_is_kv_view_extra,  // asserted false (never set on a compute extra)
+                             resolved_ptr,            // default: the old pointer cache is gone
+                             resolved_gen,            // default: 0
+                             optimized_feature,       // unregistered from the reorder registry, then default
+                             layout,                  // default; a compute extra owns no layout memory
+                             layout_dirty,            // default
+                             own_data_layout,         // default
+                             tp_type,                 // default
+                             tp_type_cached,          // default
+                             tp_sharded,              // default
+                             tp_usm_host,             // default
+                             tp_original_ne,          // default
+                             tp_local_ne,             // default
+                             tp_offset_ne,            // default
+                             tp_rank,                 // default
+                             tp_world_size,           // default
+                             moe_expert_id,           // default
+                             weight_ext               // asserted null (a weight's extra is never recycled)
+    ] = e;
+}
+
 int main() {
     printf("[test-sycl-extra-gpu-size] sizeof(ggml_tensor_extra_gpu) = %zu bytes (budget %d, RED baseline 277712)\n",
            sizeof(ggml_tensor_extra_gpu), GGML_TENSOR_EXTRA_GPU_ACTIVATION_BUDGET_BYTES);

@@ -14,8 +14,12 @@
 // reset parks those extras here instead of releasing them, and init_tensor adopts a parked extra for a tensor whose key
 // matches the one the extra was made for. The key is everything that names "the same tensor of the same graph": name,
 // op, type, flags, shape, strides, the byte offset of its data in this buffer and, for a view, its offset into the
-// source. An adopted extra is then what graph reuse would have kept for that tensor; a tensor with no match gets a
-// fresh extra as before, and an extra nobody adopts by the next reset is released there.
+// source. An adopted extra is then what graph reuse would have kept for that tensor.
+//
+// A decode step whose row count changed can match nothing (shapes and offsets move), so a tensor with no match takes
+// any parked extra, and the backend resets it to the state of a fresh one before use (llama.cpp-lre8): same
+// allocation, no old tensor's state. It may take an extra that a later tensor would have adopted; that tensor then
+// takes another the same way, or a new one if none is left. What no tensor takes by the next reset is released there.
 //
 // Ownership does not move: a parked extra keeps the one reference tensor_extras held, so the buffer still owns it, its
 // storage handle still leases the same range, and the buffer's destructor releases what is still parked. The pool holds
@@ -156,6 +160,18 @@ template <typename Extra> class ggml_sycl_compute_extra_pool {
             }
         }
         return nullptr;
+    }
+
+    // Hand back any parked extra, whatever its key, or nullptr. The caller owns its reference and must reset the
+    // extra before use. Its stale key stays noted until the caller notes the new one.
+    Extra * take_any() {
+        if (parked_.empty()) {
+            return nullptr;
+        }
+        auto    it    = parked_.begin();
+        Extra * extra = it->second;
+        parked_.erase(it);
+        return extra;
     }
 
     // Remove every parked extra and pass each to `release`, which owns it from then on.
