@@ -24,6 +24,7 @@
 // Add the arm and this case together if a Q2_0 embedding ever appears.
 inline bool ggml_sycl_get_rows_type_supported(ggml_type type) {
     switch (type) {
+        case GGML_TYPE_I32:  // token ids: rows are copied unchanged, the result is I32
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_F32:

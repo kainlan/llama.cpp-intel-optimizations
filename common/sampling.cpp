@@ -691,6 +691,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->rng        = src->rng;
     dst->coupled    = src->coupled;
     dst->pos        = src->pos;
+    dst->logit_bias = src->logit_bias;
     dst->t_total_us = src->t_total_us;
 }
 

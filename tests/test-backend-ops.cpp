@@ -13395,6 +13395,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // a backend sampler maps the candidate indices it picked to token ids: one column, a row per token of the
+    // vocabulary, one pick for greedy and k picks in no order for top-k
+    for (int r : { 1, 40 }) {
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_I32, 1, 131072, r, 1, 1, false));
+    }
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 256, 8, 2, 1, 1, false, true, 3));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_BF16, 256, 8, 2, 1, 1, false, true, 3));
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, 256, 8, 2, 1, 1, false, true, 3));

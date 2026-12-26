@@ -10,7 +10,9 @@
 
 #include "../src/llama-arch.h"
 #include "../src/llama-kv-cache-iswa.h"
+#include "common.h"
 #include "llama-cpp.h"
+#include "sampling.h"
 #include "test-tiny-model.h"
 
 #include <algorithm>
@@ -1231,6 +1233,125 @@ static void test_sampled_tree(llama_model * model, bool fa, int32_t k) {
     llama_sampler_free(smpl);
 }
 
+// seq 0 has a chain that takes the highest logit, seq 1 has no sampler: its rows are read back whole, and the count
+// that goes with a row says so
+static void test_plain_beside_sampled(llama_model * model, bool fa) {
+    llama_sampler_ptr smpl(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(smpl.get(), llama_sampler_init_greedy());
+
+    llama_sampler_seq_config config = { 0, smpl.get() };
+
+    llama_context_params cp  = context_params(fa, 2, true);
+    cp.samplers              = &config;
+    cp.n_samplers            = 1;
+    cp.n_outputs_max_per_seq = N_UBATCH;
+
+    llama_context_ptr ctx = make_context(model, cp);
+    llama_context_ptr ref = make_context(model, fa);
+
+    std::mt19937 rng(12);
+
+    std::vector<llama_token> s1;
+
+    // seq 1 in a batch of its own, then behind an entry of seq 0
+    for (const bool beside : { false, true }) {
+        const std::vector<llama_token> next = random_tokens(rng, 6);
+
+        std::vector<entry> entries;
+        if (beside) {
+            entries = chain_entries(0, random_tokens(rng, 1), 0);
+        }
+        const size_t off = entries.size();
+        for (const auto & e : chain_entries(1, next, s1.size())) {
+            entries.push_back(e);
+        }
+        s1.insert(s1.end(), next.begin(), next.end());
+
+        const int32_t rc = decode(ctx.get(), entries);
+        CHECK(rc == 0, "a plain sequence beside a sampled one: decode failed, rc = %d", rc);
+        if (rc != 0) {
+            return;
+        }
+
+        llama_memory_clear(llama_get_memory(ref.get()), true);
+        const logits_t want = decode_chain(ref.get(), 0, s1, 0, next.size());
+
+        for (size_t i = 0; i < next.size() && i < want.size(); ++i) {
+            const int32_t  idx  = off + i;
+            const float *  data = llama_get_logits_ith(ctx.get(), idx);
+            const uint32_t n    = llama_get_sampled_logits_count_ith(ctx.get(), idx);
+
+            CHECK(data != nullptr && n == N_VOCAB, "beside=%d row %zu: logits %s, count %u", beside, i,
+                  data ? "there" : "missing", n);
+            if (data != nullptr) {
+                check_logits(std::vector<float>(data, data + N_VOCAB), want[i], "plain beside sampled", idx);
+            }
+        }
+    }
+
+    // a ubatch of the sampled sequence alone reads back the token and no row
+    CHECK(decode(ctx.get(), chain_entries(0, random_tokens(rng, 1), 1)) == 0, "sampled sequence: decode failed");
+    CHECK(llama_get_logits_ith(ctx.get(), 0) == nullptr && llama_get_sampled_logits_count_ith(ctx.get(), 0) == 0,
+          "a row that only the sampler read has logits or a count");
+    CHECK(llama_get_sampled_token_ith(ctx.get(), 0) >= 0, "no token of the sampled sequence");
+
+    // common_sampler_sample() takes that token without a row of logits
+    common_params_sampling params;
+    params.temp = 0.0f;
+    common_sampler_ptr host(common_sampler_init(model, params));
+    CHECK(common_sampler_sample(host.get(), ctx.get(), 0) == llama_get_sampled_token_ith(ctx.get(), 0),
+          "common_sampler_sample() did not take the sampled token");
+}
+
+// llama.h: a backend sampler chooses for at most 32 rows of its sequence in a ubatch
+static void test_rows_beyond_chains(llama_model * model, bool fa) {
+    const size_t n_chosen = 32;
+    const size_t n_rows   = 36;
+
+    llama_sampler_ptr smpl(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(smpl.get(), llama_sampler_init_greedy());
+
+    llama_sampler_seq_config config = { 0, smpl.get() };
+
+    llama_context_params cp  = context_params(fa);
+    cp.n_ubatch              = N_BATCH;
+    cp.samplers              = &config;
+    cp.n_samplers            = 1;
+    cp.n_outputs_max_per_seq = 40;
+
+    llama_context_ptr ctx = make_context(model, cp);
+    llama_context_ptr ref = make_context(model, fa);
+
+    std::mt19937 rng(13);
+
+    const std::vector<llama_token> tokens = random_tokens(rng, n_rows);
+
+    const int32_t rc = decode(ctx.get(), chain_entries(0, tokens, 0));
+    CHECK(rc == 0, "rows beyond the chains: decode failed, rc = %d", rc);
+    if (rc != 0) {
+        return;
+    }
+
+    const logits_t want = decode_chain(ref.get(), 0, tokens, 0, n_rows);
+
+    for (size_t i = 0; i < n_rows && i < want.size(); ++i) {
+        const llama_token got = llama_get_sampled_token_ith(ctx.get(), i);
+
+        if (i < n_chosen) {
+            CHECK(got >= 0 && want[i][got] >= *std::max_element(want[i].begin(), want[i].end()) - tolerance,
+                  "row %zu: token %d is not the highest of its row", i, got);
+            continue;
+        }
+
+        const float * data = llama_get_logits_ith(ctx.get(), i);
+        CHECK(got == LLAMA_TOKEN_NULL && data != nullptr, "row %zu: token %d, logits %s", i, got,
+              data ? "there" : "missing");
+        if (data != nullptr) {
+            check_logits(std::vector<float>(data, data + N_VOCAB), want[i], "row beyond the chains", i);
+        }
+    }
+}
+
 static void test_refusals(llama_model * model) {
     llama_context_ptr ctx = make_context(model, false, 3, true);
     llama_memory_t mem = llama_get_memory(ctx.get());
@@ -1513,6 +1634,8 @@ int main(int argc, char ** argv) {
         run("greedy_tree",   [](llama_model * m, bool fa) { test_sampled_tree(m, fa, 1); });
         run("top_k_tree",    [](llama_model * m, bool fa) { test_sampled_tree(m, fa, 4); });
         run("top_k_all",     [](llama_model * m, bool fa) { test_sampled_tree(m, fa, N_VOCAB + 1); });
+        run("plain_beside", test_plain_beside_sampled);
+        run("beyond_chains", test_rows_beyond_chains);
         run("rollback", test_rollback);
         run("rollback_room", test_rollback_room);
         run("rollback_streams", test_rollback_streams);

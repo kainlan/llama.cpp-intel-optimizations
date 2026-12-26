@@ -2369,8 +2369,8 @@ llama_context::llama_context(
         // 461 MB buffer, flash attention out of resources at the first graph and a hang). Refuse the context here,
         // by name, with the -ub that fits, instead.
         //
-        // The gap, not covered here: a lazy re-reserve LATER (sched_need_reserve set by an adapter change, a toggled
-        // embeddings or causal mode) makes new compute buffers this check never sees. The hold-induced spill of
+        // The gap, not covered here: a lazy re-reserve LATER (sched_need_reserve set by an adapter change, a changed
+        // backend sampler, a toggled embeddings or causal mode) makes new compute buffers this check never sees. The hold-induced spill of
         // those is checked by nobody until the next context-init; tracked separately, not handled here.
         //
         // Skipped when the trial just passed the same check for this very sched (sycl_hold_spill_validated_ub): the
@@ -5923,7 +5923,11 @@ size_t llama_context::get_sampled_logits_count(int32_t idx) {
         if ((size_t) row >= sampling.logits_count.size()) {
             return 0;
         }
-        return sampling.logits_count[row];
+        if (sampling.logits_count[row] > 0) {
+            return sampling.logits_count[row];
+        }
+        // no backend sampler wrote this row: it has the whole vocabulary, if it was read back
+        return sampling.logits_unread[row] ? 0 : model.vocab.n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid backend sampled logits count id %d, reason: %s\n", __func__, idx, err.what());
         return 0;
@@ -6891,9 +6895,16 @@ static void copy_tensor_async_rows(
 }
 
 static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    std::map<llama_seq_id, uint32_t> n_rows;
+
     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
         if (!ubatch.output[i]) {
             continue;
+        }
+
+        // a row beyond the chains of its sequence has no choice of a backend sampler
+        if (samplers.count(ubatch.seq_id[i][0]) > 0 && ++n_rows[ubatch.seq_id[i][0]] > LLAMA_SAMPLING_CHAINS_MAX) {
+            return true;
         }
 
         // Check if the output token has at least one sequence without a backend sampler.
@@ -7867,9 +7878,10 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
-    // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
+    // the chains of every sampler, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
-        res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+        res +=
+            llama_sampler_backend_n_nodes(sampler) * std::min(cparams.n_outputs_max_per_seq, LLAMA_SAMPLING_CHAINS_MAX);
     }
 
     if (cparams.training) {

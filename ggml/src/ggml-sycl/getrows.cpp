@@ -2297,14 +2297,15 @@ static void get_rows_sycl(ggml_backend_sycl_context & ctx,
     GGML_UNUSED(ctx);
 }
 
-template <typename src0_t>
+// src0_t rows widened or copied into dst_t: float for the float sources, int32_t for I32 (token ids).
+template <typename src0_t, typename dst_t>
 static void get_rows_sycl_float(ggml_backend_sycl_context & ctx,
                                 const ggml_tensor *         src0,
                                 const ggml_tensor *         src1,
                                 ggml_tensor *               dst,
                                 const src0_t *              src0_dd,
                                 const int32_t *             src1_dd,
-                                float *                     dst_dd,
+                                dst_t *                     dst_dd,
                                 queue_ptr                   stream) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -2375,6 +2376,10 @@ static void ggml_sycl_get_rows_dispatch_slice(ggml_backend_sycl_context & ctx,
             break;
         case GGML_TYPE_F32:
             get_rows_sycl_float(ctx, src0, src1, dst, (const float *) src0_dd, src1_dd, dst_dd, stream);
+            break;
+        case GGML_TYPE_I32:
+            get_rows_sycl_float(ctx, src0, src1, dst, (const int32_t *) src0_dd, src1_dd,
+                                reinterpret_cast<int32_t *>(dst_dd), stream);
             break;
         case GGML_TYPE_Q4_0:
             {
@@ -2624,7 +2629,8 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tens
                               dst && dst->src[1] && dst->src[1]->name ? dst->src[1]->name : "?", ctx.device);
 
     GGML_ASSERT(dst->src[1]->type == GGML_TYPE_I32);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    // ggml_get_rows gives an I32 result for an I32 table and an F32 result for every other one
+    GGML_ASSERT(dst->type == (dst->src[0]->type == GGML_TYPE_I32 ? GGML_TYPE_I32 : GGML_TYPE_F32));
 
     GGML_ASSERT(dst->src[0]->nb[0] == ggml_type_size(dst->src[0]->type));
     GGML_ASSERT(dst->src[1]->nb[0] == ggml_type_size(dst->src[1]->type));
@@ -3247,6 +3253,10 @@ void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tens
         case GGML_TYPE_F32:
             get_rows_sycl_float(ctx, dst->src[0], dst->src[1], dst, (const float *) src0_d, src1_i32, dst_d,
                                 ctx.stream());
+            break;
+        case GGML_TYPE_I32:
+            get_rows_sycl_float(ctx, dst->src[0], dst->src[1], dst, (const int32_t *) src0_d, src1_i32,
+                                reinterpret_cast<int32_t *>(dst_d), ctx.stream());
             break;
         case GGML_TYPE_Q4_0:
             {
