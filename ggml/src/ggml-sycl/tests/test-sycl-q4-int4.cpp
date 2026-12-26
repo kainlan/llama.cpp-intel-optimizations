@@ -552,6 +552,21 @@ static std::vector<float> make_activations(int rows, int k, uint32_t seed) {
     return x;
 }
 
+// part_begin makes no divide: it is p * blocks / parts for every part count of the kernel, up to the bound it states.
+static void check_part_begin() {
+    size_t bad = 0, values = 0;
+    for (int parts = 1; parts <= ggml_sycl_q4_int4_chunks_max; ++parts) {
+        for (int blocks = 1; blocks < 98304 / ggml_sycl_q4_int4_chunks_max; ++blocks) {
+            for (int p = 0; p <= parts; ++p) {
+                bad += ggml_sycl_q4_int4::part_begin(p, parts, blocks) != (int) ((int64_t) p * blocks / parts);
+                ++values;
+            }
+        }
+    }
+    CHECK(bad == 0, "part_begin: %zu of %zu boundaries differ from p * blocks / parts", bad, values);
+    std::printf("part_begin vs p * blocks / parts: %zu boundaries\n", values);
+}
+
 static void check_tile_program() {
     struct shape {
         int k, n;
@@ -611,6 +626,7 @@ int main() {
     check_rounding();
     check_split();
     check_scratch_layout();
+    check_part_begin();
     check_tile_program();
     std::printf("%s: %d failures\n", failures ? "FAILED" : "PASS", failures);
     return failures ? 1 : 0;

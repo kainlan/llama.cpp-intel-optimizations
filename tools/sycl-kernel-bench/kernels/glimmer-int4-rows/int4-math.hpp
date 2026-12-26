@@ -59,7 +59,7 @@ INT4_INLINE float row_scale(float amax) {
 
 // Block range of part p of `parts` over `blocks` 256-blocks.
 INT4_INLINE int part_begin(int p, int parts, int blocks) {
-    return (int) (((int64_t) p * blocks) / parts);
+    return (int) (((uint32_t) p * (uint32_t) blocks) / (uint32_t) parts);  // 32 bits: it runs in every thread
 }
 
 // Groups of 8 rows: the rows of one dpas.

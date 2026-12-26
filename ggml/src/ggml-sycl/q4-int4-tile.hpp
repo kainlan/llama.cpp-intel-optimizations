@@ -25,9 +25,16 @@ namespace ggml_sycl_q4_int4 {
 constexpr int QK       = ggml_sycl_q4_int4_qk;
 constexpr int BLOCK_DW = (int) (ggml_sycl_q4_int4_block_bytes / 4);  // 4 of header (d|dmin, 12 scale bytes) first
 
-// Block range of part p of `parts` over `blocks` items: blocks of K to chunks, and chunks to parts.
+// Where part p of `parts` starts in `blocks` items (p * blocks / parts): blocks of K over chunks, and chunks over
+// parts. Both counts are 1 to 4 (ggml_sycl_q4_int4_chunks_max) and no divide is made, because every thread runs this a
+// few times: for Xe2 the ESIMD compiler makes a call of a divide, also of one by the constant 3, and waits for every
+// outstanding load before the call; a 64-bit divide is a loop of 64 steps. The third is a multiply and a shift, exact
+// for p * blocks below 98304.
+static_assert(ggml_sycl_q4_int4_chunks_max == 4, "part_begin divides by 1 to 4");
+
 GGML_SYCL_Q4_INT4_INLINE int part_begin(int p, int parts, int blocks) {
-    return (int) (((int64_t) p * blocks) / parts);
+    const uint32_t x = (uint32_t) p * (uint32_t) blocks;
+    return (int) (parts == 4 ? x >> 2 : parts == 3 ? (x * 43691u) >> 17 : parts == 2 ? x >> 1 : x);
 }
 
 // The activation tiles a thread holds at once. With all of them loaded ahead the launches fit 256 registers up to 6

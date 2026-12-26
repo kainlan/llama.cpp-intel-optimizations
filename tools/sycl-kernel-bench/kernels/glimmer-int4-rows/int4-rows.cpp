@@ -8,13 +8,16 @@
 // --split: parts of K, one thread each, per 16 outputs (1..16; 0 picks). --prefetch D: blocks fetched ahead into L2.
 // On a device without ESIMD (opencl:cpu) only the activation rounding runs and is compared.
 //
-//   int4-rows --walk <GiB> [--shape KxN]... [--reps 7] [--split 0] [--prefetch d]
+//   int4-rows --walk <GiB> [--shape KxN]... [--reps 7] [--split 0] [--prefetch d] [--sweep] [--joint]
 //
 // Walk mode: the memory rate of the product when no cache holds the weight. Per shape and at 8 and 16 rows, one launch
-// over each of many copies of one weight at different addresses, at least <GiB> of them, against as many launches over
-// the first copy. It times this probe's kernel (split and prefetch from the backend's table unless given) and, when
-// the build has libggml-sycl-prompt, the backend's own kernels.
+// over each of many copies of one weight at different addresses, at least <GiB> of them. At one split and prefetch (the
+// backend's table unless given) it times up to three kernels: `lib`, libggml-sycl-prompt's own, when the build has it;
+// `new`, the backend's thread program (q4-int4-tile.hpp) compiled from this tree; `probe`, this probe's program.
+// --sweep: `new` and `probe` over split and prefetch. --joint: the products of one activation as one launch against
+// one launch each, with the backend's thread program, outputs compared bit for bit.
 #include "ggml-sycl/q4-int4-plan.hpp"
+#include "ggml-sycl/q4-int4-tile.hpp"
 #include "int4-ref.hpp"
 #include "int4-tile.hpp"
 
@@ -157,6 +160,15 @@ struct esimd_ops {
         f += esimd::slm_block_load<float, 128>((p * G + g) * 512);
     }
 
+    // The names the backend's program (q4-int4-tile.hpp) uses for the same operations, and its reload of a chunk.
+    ESIMD_INLINE void fetch_ahead(int ib, int limit) const { prefetch(ib, limit); }
+
+    ESIMD_INLINE void get(F & f, int chunk, int g, int G) const {
+        f = esimd::slm_block_load<float, 128>((chunk * G + g) * 512);
+    }
+
+    ESIMD_INLINE void add_chunk(F & f, int chunk, int g, int G) const { add_part(f, chunk, g, G); }
+
     ESIMD_INLINE void store(const F & f, int g) const {
         esimd::simd<float, 8> r = esimd::block_load<float, 8>(sa + 8 * g);
         const F               v = f * F(r.template replicate_vs_w_hs<8, 1, 16, 0>(0));
@@ -211,6 +223,56 @@ sycl::event launch(sycl::queue & q, const esimd_ops & o, int parts) {
         default:
             return launch_g<8>(q, o, parts);
     }
+}
+
+// The backend's thread program over this probe's operations. It sums by chunk, so no bit depends on the split.
+template <int G> struct chunk_gemm {
+    esimd_ops ops;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<ggml_sycl_q4_int4_chunks_max * G * 512>();
+        esimd_ops o = ops;
+        o.col       = 16 * (int) it.get_group(0);
+        ggml_sycl_q4_int4::tile_run<G, ggml_sycl_q4_int4::double_buffered(G)>(o, (int) it.get_local_id(0),
+                                                                              (int) it.get_local_range(0));
+    }
+
+    auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+// The products of one activation in one launch: the tiles of member 0, then of member 1, and so on. A tile is computed
+// as in chunk_gemm.
+constexpr int JOINT_MAX = 4;
+
+template <int G> struct joint_gemm {
+    esimd_ops ops;  // the activations; a member gives the weight, the output and N
+    const U * w[JOINT_MAX];
+    float *   out[JOINT_MAX];
+    int       n[JOINT_MAX];
+    int       first[JOINT_MAX + 1];  // the first tile of each member, then the number of tiles
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        esimd::slm_init<ggml_sycl_q4_int4_chunks_max * G * 512>();
+        const int tile = (int) it.get_group(0);
+        int       j    = 0;
+        while (tile >= first[j + 1]) {
+            ++j;
+        }
+        esimd_ops o = ops;
+        o.w         = w[j];
+        o.out       = out[j];
+        o.N         = n[j];
+        o.col       = 16 * (tile - first[j]);
+        ggml_sycl_q4_int4::tile_run<G, ggml_sycl_q4_int4::double_buffered(G)>(o, (int) it.get_local_id(0),
+                                                                              (int) it.get_local_range(0));
+    }
+
+    auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+sycl::event launch_chunk(sycl::queue & q, const esimd_ops & o, int parts) {
+    const sycl::nd_range<1> range(size_t(o.N / 16) * parts, parts);
+    return o.M <= 8 ? q.parallel_for(range, chunk_gemm<1>{ o }) : q.parallel_for(range, chunk_gemm<2>{ o });
 }
 
 // The activation rounding: the largest magnitude of every 256-block, then per block the row scale, the int8 values and
@@ -320,13 +382,22 @@ struct options {
     std::vector<int>   rows = { 2, 4, 8, 12, 16, 24 };
     std::vector<shape> shapes;
     int                reps = 7, split = 0, ahead = -1, check = 4096;  // check: outputs compared, 0 all, -1 none
-    double             walk = 0;                                       // GiB of weight copies a shape; 0: no walk
+    double             walk  = 0;                                      // GiB of weight copies a shape; 0: no walk
+    bool               sweep = false, joint = false;                   // walk mode only
 };
 
 bool parse(int argc, char ** argv, options & o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         const char *      v = i + 1 < argc ? argv[i + 1] : nullptr;
+        if (a == "--sweep") {
+            o.sweep = true;
+            continue;
+        }
+        if (a == "--joint") {
+            o.joint = true;
+            continue;
+        }
         if (!v) {
             return false;
         }
@@ -397,14 +468,18 @@ struct device_buffers {
     }
 };
 
-// Weight GB/s over kernel time: the median of `reps` passes, after one that warms up, of `launches` products in a row.
-// product(i) submits the i-th.
-template <class F> double pass_rate(F && product, size_t launches, size_t wbytes, int reps) {
-    std::vector<double>      t;
+struct pass_time {
+    double kernel = 0, span = 0;  // microseconds
+};
+
+// The median over `reps` passes, after one that warms up, of the kernel time and of the span (first start to last end)
+// of `launches` launches in a row. submit(i) makes the i-th.
+template <class F> pass_time time_pass(F && submit, size_t launches, int reps) {
+    std::vector<double>      kernel, span;
     std::vector<sycl::event> e(launches);
     for (int rep = -1; rep < reps; ++rep) {
         for (size_t i = 0; i < launches; ++i) {
-            e[i] = product(i);
+            e[i] = submit(i);
         }
         e.back().wait_and_throw();  // the queue is in order
         if (rep >= 0) {
@@ -412,116 +487,239 @@ template <class F> double pass_rate(F && product, size_t launches, size_t wbytes
             for (const sycl::event & done : e) {
                 total += ms(done, done);
             }
-            t.push_back(total);
+            kernel.push_back(total * 1e3);
+            span.push_back(ms(e.front(), e.back()) * 1e3);
         }
     }
-    return (double) launches * (double) wbytes * 1e-6 / median(t);
+    return { median(kernel), median(span) };
 }
 
-// "same W walk W" of one kernel. product(w) submits the product of the weight at w into `out`; the outputs are NaN
-// before the walk, and one that is still NaN after it was not written.
+// Copies of one [N][K] weight at different device addresses, at least `want` bytes of them.
+struct weight_copies {
+    size_t    bytes, count;
+    uint8_t * data;
+
+    weight_copies(sycl::queue & q, device_buffers & b, int K, int N, size_t want, uint32_t seed) :
+        bytes((size_t) N * (K / int4::QK) * sizeof(block_q4_K)),
+        count(std::max<size_t>(2, (want + bytes - 1) / bytes)),
+        data(b.get<uint8_t>(count * bytes)) {
+        const std::vector<block_q4_K> w = int4::make_weights(K, N, seed);
+        for (size_t c = 0; c < count; ++c) {
+            q.memcpy(data + c * bytes, w.data(), bytes);
+        }
+        q.wait();
+    }
+
+    const U * copy(size_t c) const { return reinterpret_cast<const U *>(data + c * bytes); }
+};
+
+// One activation of M rows, rounded on the device in this probe's buffers.
+struct rounded_activation {
+    float *  x;
+    int8_t * q8;
+    float *  sa;
+    float *  sum;
+
+    rounded_activation(sycl::queue & q, device_buffers & b, int K, int M) {
+        const int                MR = 8 * int4::row_groups(M), KB = K / int4::QK;
+        const std::vector<float> host = int4::make_activations(M, K, 77u + (uint32_t) M);
+        x                             = b.get<float>(host.size());
+        float * bmax                  = b.get<float>((size_t) M * KB);
+        q8                            = b.get<int8_t>(host.size());
+        sa                            = b.get<float>(MR);
+        sum                           = b.get<float>((size_t) KB * MR);
+        q.memcpy(x, host.data(), host.size() * sizeof(float));
+        q.memset(sa, 0, MR * sizeof(float));
+        q.memset(sum, 0, (size_t) KB * MR * sizeof(float));
+        round_max(q, x, bmax, M, K);
+        round_quantize(q, x, bmax, q8, sa, sum, M, K).wait_and_throw();
+    }
+
+    esimd_ops ops(const U * w, float * out, int K, int N, int M, int ahead) const {
+        return { w, reinterpret_cast<const U *>(q8), sum, sa, out, K, N, M, 8 * int4::row_groups(M), 0, ahead };
+    }
+};
+
+// GB/s of weight bytes over kernel time of one kernel that walks the copies. A kernel that leaves an output unwritten
+// counts in `failed`.
 template <class F>
-std::string walk_pair(sycl::queue &   q,
-                      F &&            product,
-                      const uint8_t * weights,
-                      size_t          copies,
-                      size_t          wbytes,
-                      float *         out,
-                      size_t          n_out,
-                      int             reps,
-                      int &           failed) {
-    const double same = pass_rate([&](size_t) { return product(weights); }, copies, wbytes, reps);
+double
+walk_rate(sycl::queue & q, F && product, const weight_copies & w, float * out, size_t n_out, int reps, int & failed) {
     q.fill(reinterpret_cast<U *>(out), U(0x7fc00000), n_out).wait();
-    const double       walk = pass_rate([&](size_t i) { return product(weights + i * wbytes); }, copies, wbytes, reps);
+    const pass_time    t = time_pass([&](size_t i) { return product(w.copy(i)); }, w.count, reps);
     std::vector<float> got(n_out);
     q.memcpy(got.data(), out, n_out * sizeof(float)).wait();
-    size_t unwritten = 0;
-    for (const float v : got) {
-        unwritten += !std::isfinite(v);
+    failed += std::any_of(got.begin(), got.end(), [](float v) { return !std::isfinite(v); });
+    return (double) w.count * (double) w.bytes * 1e-3 / t.kernel;
+}
+
+// `new` or `probe` over split and prefetch: "split: prefetch=GB/s ...".
+template <class F>
+void sweep(sycl::queue &         q,
+           const char *          name,
+           F &&                  product,
+           int                   parts_max,
+           const weight_copies & w,
+           float *               out,
+           size_t                n_out,
+           int &                 failed) {
+    std::printf("    sweep %-5s", name);
+    for (int parts = 1; parts <= parts_max; parts *= 2) {
+        std::printf(" | split %2d:", parts);
+        for (const int ahead : { 0, 1, 2, 4, 8 }) {
+            const auto at = [&](const U * copy) {
+                return product(copy, parts, ahead);
+            };
+            std::printf(" %d=%.0f", ahead, walk_rate(q, at, w, out, n_out, 3, failed));
+        }
     }
-    failed += unwritten != 0;
-    char text[96];
-    std::snprintf(text, sizeof(text), "same %5.0f walk %5.0f%s", same, walk,
-                  unwritten ? " FAIL: outputs not written" : "");
-    return text;
+    std::printf("\n");
+    std::fflush(stdout);
+}
+
+struct group {
+    const char *     name;
+    int              K;
+    std::vector<int> n;
+};
+
+// The products of one activation of the model: q, k, v and the attention gate; the FFN gate and up.
+const group GROUPS[] = {
+    { "attention", 6656, { 4096, 256, 256, 4096 } },
+    { "gate+up",   6656, { 19968, 19968 }         },
+};
+
+// One launch a product against one launch a group, each instance of the group on its own copies of the weights.
+template <int G>
+void joint_case(sycl::queue & q, const options & o, const group & g, int M, size_t want, int & failed) {
+    device_buffers     b{ q, {} };
+    rounded_activation a(q, b, g.K, M);
+    const int          members = (int) g.n.size();
+    size_t             all     = 0;
+    for (const int n : g.n) {
+        all += (size_t) n * (g.K / int4::QK) * sizeof(block_q4_K);
+    }
+    std::vector<weight_copies> w;
+    std::vector<float *>       alone, joined;
+    size_t                     instances = std::max<size_t>(2, (want + all - 1) / all);
+    for (int j = 0; j < members; ++j) {
+        w.emplace_back(q, b, g.K, g.n[j], instances * g.n[j] * (g.K / int4::QK) * sizeof(block_q4_K), 100u + j);
+        alone.push_back(b.get<float>((size_t) M * g.n[j]));
+        joined.push_back(b.get<float>((size_t) M * g.n[j]));
+        q.fill(reinterpret_cast<U *>(alone[j]), U(0x7fc00000), (size_t) M * g.n[j]);
+        q.fill(reinterpret_cast<U *>(joined[j]), U(0x7fc00000), (size_t) M * g.n[j]);
+    }
+    q.wait();
+    // The split and prefetch of the group: those of its largest member.
+    const int                     largest  = (int) (std::max_element(g.n.begin(), g.n.end()) - g.n.begin());
+    const ggml_sycl_q4_int4_split pick     = ggml_sycl_q4_int4_pick_split(g.K, g.n[largest], M);
+    const auto                    separate = [&](size_t i) {
+        const size_t                  at = i / members;
+        const int                     j  = (int) (i % members);
+        const ggml_sycl_q4_int4_split s  = ggml_sycl_q4_int4_pick_split(g.K, g.n[j], M);
+        return launch_chunk(q, a.ops(w[j].copy(at), alone[j], g.K, g.n[j], M, s.prefetch), s.parts);
+    };
+    const auto together = [&](size_t at) {
+        joint_gemm<G> k{};
+        k.ops      = a.ops(nullptr, nullptr, g.K, 0, M, pick.prefetch);
+        k.first[0] = 0;
+        for (int j = 0; j < JOINT_MAX; ++j) {
+            if (j < members) {
+                k.w[j]   = w[j].copy(at);
+                k.out[j] = joined[j];
+                k.n[j]   = g.n[j];
+            }
+            k.first[j + 1] = k.first[j] + (j < members ? g.n[j] / 16 : 0);
+        }
+        return q.parallel_for(sycl::nd_range<1>(size_t(k.first[members]) * pick.parts, pick.parts), k);
+    };
+    const pass_time one   = time_pass(separate, instances * members, o.reps);
+    const pass_time joint = time_pass(together, instances, o.reps);
+    bool            equal = true;
+    for (int j = 0; j < members; ++j) {
+        std::vector<float> x((size_t) M * g.n[j]), y(x.size());
+        q.memcpy(x.data(), alone[j], x.size() * sizeof(float));
+        q.memcpy(y.data(), joined[j], y.size() * sizeof(float));
+        q.wait();
+        equal = equal && !std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) &&
+                std::all_of(x.begin(), x.end(), [](float v) { return std::isfinite(v); });
+    }
+    failed += !equal;
+    const double n = (double) instances;
+    std::printf(
+        "group %-9s rows %2d | %2zu groups of %5.1f MB | a launch each: %6.1f us kernel, %6.1f us span | one "
+        "launch (split %d prefetch %d): %6.1f us kernel, %6.1f us span | 52 layers: %+.1f ms span | bits %s\n",
+        g.name, M, instances, (double) all * 1e-6, one.kernel / n, one.span / n, pick.parts, pick.prefetch,
+        joint.kernel / n, joint.span / n, 52.0 * (joint.span - one.span) / n * 1e-3, equal ? "equal" : "DIFFER");
+    std::fflush(stdout);
 }
 
 int walk(sycl::queue & q, const options & o, bool gpu) {
     const size_t want   = (size_t) (o.walk * (double) (1u << 30));
     int          failed = 0;
     std::printf(
-        "walk: at least %.2f GiB of copies a shape; GB/s of weight bytes per second of kernel time, median of "
-        "%d passes; same = the first copy at every launch\n",
+        "walk: at least %.2f GiB of copies a shape; GB/s of weight bytes per second of kernel time and us a launch, "
+        "median of %d passes (the sweep: 3)\n",
         o.walk, o.reps);
     for (const shape & s : o.shapes) {
-        const int      KB     = s.K / int4::QK;
-        const size_t   wbytes = (size_t) s.N * KB * sizeof(block_q4_K);
-        const size_t   copies = std::max<size_t>(2, (want + wbytes - 1) / wbytes);
-        device_buffers weights{ q, {} };
-        uint8_t *      dw = weights.get<uint8_t>(copies * wbytes);
-        {
-            const std::vector<block_q4_K> w = int4::make_weights(s.K, s.N, 1234);
-            for (size_t c = 0; c < copies; ++c) {
-                q.memcpy(dw + c * wbytes, w.data(), wbytes);
-            }
-            q.wait();
-        }
+        const int           KB = s.K / int4::QK;
+        device_buffers      weights{ q, {} };
+        const weight_copies w(q, weights, s.K, s.N, want, 1234);
         for (const int M : { 8, 16 }) {
-            const int                MR = 8 * int4::row_groups(M);
-            const std::vector<float> x  = int4::make_activations(M, s.K, 77u + (uint32_t) M);
-            device_buffers           b{ q, {} };
-            float *                  dx   = b.get<float>(x.size());
-            float *                  dmax = b.get<float>((size_t) M * KB);
-            int8_t *                 dq   = b.get<int8_t>(x.size());
-            float *                  dsa  = b.get<float>(MR);
-            float *                  dsum = b.get<float>((size_t) KB * MR);
-            q.memcpy(dx, x.data(), x.size() * sizeof(float));
-            q.memset(dsa, 0, MR * sizeof(float));
-            q.memset(dsum, 0, (size_t) KB * MR * sizeof(float));
-            round_max(q, dx, dmax, M, s.K);
-            round_quantize(q, dx, dmax, dq, dsa, dsum, M, s.K).wait_and_throw();
-            char head[96];
-            std::snprintf(head, sizeof(head), "K %5d N %6d rows %2d | %4zu copies of %5.1f MB", s.K, s.N, M, copies,
-                          (double) wbytes * 1e-6);
+            device_buffers     b{ q, {} };
+            rounded_activation a(q, b, s.K, M);
+            char               head[96];
+            std::snprintf(head, sizeof(head), "K %5d N %6d rows %2d | %4zu copies of %5.1f MB", s.K, s.N, M, w.count,
+                          (double) w.bytes * 1e-6);
             if (!gpu) {
                 std::printf("%s | products skipped\n", head);
                 continue;
             }
-            const size_t                  n_out = (size_t) M * s.N;
-            float *                       dout  = b.get<float>(n_out);
-            const ggml_sycl_q4_int4_split pick  = ggml_sycl_q4_int4_pick_split(s.K, s.N, M);
-            const int                     parts = o.split ? std::min(o.split, KB) : pick.parts;
-            const int                     ahead = o.ahead >= 0 ? o.ahead : pick.prefetch;
-            const auto                    probe = [&](const uint8_t * w) {
-                const esimd_ops ops{ reinterpret_cast<const U *>(w),
-                                     reinterpret_cast<const U *>(dq),
-                                     dsum,
-                                     dsa,
-                                     dout,
-                                     s.K,
-                                     s.N,
-                                     M,
-                                     MR,
-                                     0,
-                                     ahead };
-                return launch(q, ops, parts);
+            const size_t                  n_out   = (size_t) M * s.N;
+            float *                       dout    = b.get<float>(n_out);
+            const ggml_sycl_q4_int4_split pick    = ggml_sycl_q4_int4_pick_split(s.K, s.N, M);
+            const int                     parts   = o.split ? std::min(o.split, KB) : pick.parts;
+            const int                     ahead   = o.ahead >= 0 ? o.ahead : pick.prefetch;
+            // The backend's program has at most as many parts as chunks.
+            const int                     chunks  = ggml_sycl_q4_int4_chunks(s.K);
+            const auto                    in_tree = [&](const U * copy, int p, int d) {
+                return launch_chunk(q, a.ops(copy, dout, s.K, s.N, M, d), p);
             };
-            std::string line = walk_pair(q, probe, dw, copies, wbytes, dout, n_out, o.reps, failed);
-            std::printf("%s | probe split %2d prefetch %d: %s", head, parts, ahead, line.c_str());
+            const auto probe = [&](const U * copy, int p, int d) {
+                return launch(q, a.ops(copy, dout, s.K, s.N, M, d), p);
+            };
+            const auto report = [&](const char * name, double rate) {
+                std::printf(" | %s %4.0f GB/s %6.1f us", name, rate, (double) w.bytes * 1e-3 / rate);
+            };
+            std::printf("%s | split %d prefetch %d", head, parts, ahead);
 #ifdef PROBE_BACKEND_KERNELS
             uint8_t * scratch = b.get<uint8_t>(ggml_sycl_q4_int4_scratch_layout(s.K, M).bytes);
-            ggml_sycl_q4_int4_round(q, dx, s.K, M, scratch).wait_and_throw();
-            const auto backend = [&](const uint8_t * w) {
-                return ggml_sycl_q4_int4_product(q, w, scratch, dout, s.K, s.N, M);
+            ggml_sycl_q4_int4_round(q, a.x, s.K, M, scratch).wait_and_throw();
+            const auto lib = [&](const U * copy) {
+                return ggml_sycl_q4_int4_product(q, copy, scratch, dout, s.K, s.N, M);
             };
-            line = walk_pair(q, backend, dw, copies, wbytes, dout, n_out, o.reps, failed);
-            std::printf(" | backend: %s", line.c_str());
+            report("lib", walk_rate(q, lib, w, dout, n_out, o.reps, failed));
 #endif
+            report("new", walk_rate(
+                              q, [&](const U * c) { return in_tree(c, std::min(parts, chunks), ahead); }, w, dout,
+                              n_out, o.reps, failed));
+            report("probe",
+                   walk_rate(q, [&](const U * c) { return probe(c, parts, ahead); }, w, dout, n_out, o.reps, failed));
             std::printf("\n");
             std::fflush(stdout);
+            if (o.sweep) {
+                sweep(q, "new", in_tree, chunks, w, dout, n_out, failed);
+                sweep(q, "probe", probe, std::min(16, KB), w, dout, n_out, failed);
+            }
         }
     }
-    std::printf("%s\n", failed ? "FAIL: a kernel left outputs unwritten" : "walk done");
+    if (o.joint && gpu) {
+        for (const group & g : GROUPS) {
+            joint_case<1>(q, o, g, 8, want, failed);
+            joint_case<2>(q, o, g, 16, want, failed);
+        }
+    }
+    std::printf("%s\n", failed ? "FAIL: a kernel left outputs unwritten, or the joint launch differs" : "walk done");
     return failed ? 1 : 0;
 }
 
@@ -532,7 +730,7 @@ int main(int argc, char ** argv) {
     if (!parse(argc, argv, o)) {
         std::fprintf(stderr,
                      "usage: %s [--rows 2,4,..] [--shape KxN]... [--reps n] [--split 0..16] [--prefetch d] "
-                     "[--check sample|all|none] [--walk GiB]\n",
+                     "[--check sample|all|none] [--walk GiB [--sweep] [--joint]]\n",
                      argv[0]);
         return 2;
     }
