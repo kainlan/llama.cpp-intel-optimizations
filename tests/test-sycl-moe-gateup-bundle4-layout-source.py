@@ -256,6 +256,7 @@ def test_runtime_bundle4_pp_safe_tg_only_routing() -> None:
         r"const bool\s+ok_glu\s*=\s*mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa\(", sycl[bridge_from.end():])
     assert bridge_to is not None, "decode pair GLU submission not found after the ids bridge"
     pair_ids_bridge = sycl[bridge_from.start():bridge_from.end() + bridge_to.start()]
+    pair_ids_bridge = re.sub(r"\s+", " ", pair_ids_bridge)  # clang-format aligns the declarations' columns
     assert "pair_layout == GGML_LAYOUT_XMX_TILED_BUNDLE4" in pair_ids_bridge
     assert "const int32_t * pair_ids_host_arg = use_device_ids_for_pair_glu ? nullptr : ids_data" in pair_ids_bridge
     assert "use_device_ids_for_pair_glu ? 0 : static_cast<int64_t>(ids_n_elem)" in pair_ids_bridge

@@ -1434,13 +1434,14 @@ def check_retention_guards(src):
 # takes the table's cached bundle, whose hold_until publishes a copy (so a throw leaves the bundle whole) and only then
 # marks it held, and whose destructor holds to a barrier on any exit that has not held, keeping the bundle when that
 # throws. Nothing in it waits. Its code sites outside its definition, per file and enclosing column-0 definition, in
-# every production source and header under ggml/src/ggml-sycl/ (its tests/ excluded), are R5a's one hold, the five in
-# ggml_sycl_mul_mat_id (R8's, R9's two, R10's and R2's) and R1's in the MMVQ entry. Outside ggml-sycl.cpp, which
+# every production source and header under ggml/src/ggml-sycl/ (its tests/ excluded), are R5a's one hold, the two in
+# ggml_sycl_mul_mat_id (R8's and R2's), the three in ggml_sycl_moe_decode_pair_dispatch (R9's two and R10's) and R1's
+# in the MMVQ entry. Outside ggml-sycl.cpp, which
 # snapshot-count reads, the getter's sites are common.hpp's two, its declaration and the hold's constructor's call, and
 # none in any other source or header there.
 HOLD_DEF = flex("struct moe_ptr_table_bundle_hold {")
-HOLD_SITES = {("gs", "ggml_sycl_mul_mat_id_bf16_direct"): 1, ("gs", "ggml_sycl_mul_mat_id"): 5,
-              ("mmvq", "ggml_sycl_mul_mat_id_vec_q"): 1}
+HOLD_SITES = {("gs", "ggml_sycl_mul_mat_id_bf16_direct"): 1, ("gs", "ggml_sycl_mul_mat_id"): 2,
+              ("gs", "ggml_sycl_moe_decode_pair_dispatch"): 3, ("mmvq", "ggml_sycl_mul_mat_id_vec_q"): 1}
 CACHED_SNAP_DECL = flex("std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> "
                         "ggml_sycl_get_cached_moe_ptr_table_dispatch_bundle(const ggml_tensor_extra_gpu * extra, "
                         "int device);")
@@ -1769,11 +1770,12 @@ R5A_HOLD = "    moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stre
 R5A_HOLD_UNTIL = "    table_hold.hold_until(kernel_event);\n"
 R8_HOLD = "                moe_ptr_table_bundle_hold table_hold(src0, ctx.device, *ctx.stream());\n"
 R8_HOLD_UNTIL = "                    table_hold.hold_until(table_done);\n"
-R9_HOLDS = ("                    moe_ptr_table_bundle_hold gate_hold(pair.gate_weight, ctx.device, *ctx.stream());\n"
-            "                    moe_ptr_table_bundle_hold up_hold(pair.up_weight, ctx.device, *ctx.stream());\n")
-R9_UP_HOLD_UNTIL = "                        up_hold.hold_until(table_done);\n"
-# R9's hold block opener: R8's is at 16 spaces and R10's at 28, so this text occurs once.
-R9_BLOCK_OPEN = "                    {\n                        const sycl::event table_done =\n"
+R9_HOLDS = ("                moe_ptr_table_bundle_hold gate_hold(pair.gate_weight, ctx.device, *ctx.stream());\n"
+            "                moe_ptr_table_bundle_hold up_hold(pair.up_weight, ctx.device, *ctx.stream());\n")
+R9_UP_HOLD_UNTIL = "                    up_hold.hold_until(table_done);\n"
+# R9's hold block opener, down to the event it names: R8's block opens at the same depth.
+R9_BLOCK_OPEN = ("                {\n                    const sycl::event table_done =\n"
+                 "                        glu_event_set ? ")
 # The hold type's texts, as clang-format writes them.
 HOLD_CTOR_END = ("            static_cast<const ggml_tensor_extra_gpu *>(weight->extra),\n"
                  "            device)) {}\n")
@@ -2054,8 +2056,8 @@ MUTANTS = [
     # An early return between R9's dispatch and its hold statement: a refused dispatch leaves its holds to the
     # destructors' barrier.
     ("r9-returns-before-its-hold",
-     [("gs", R9_BLOCK_OPEN, "                    if (!ok_glu) {\n                        return;\n"
-       "                    }\n" + R9_BLOCK_OPEN)], "decode-readers"),
+     [("gs", R9_BLOCK_OPEN, "                if (!ok_glu) {\n                    return false;\n"
+       "                }\n" + R9_BLOCK_OPEN)], "decode-readers"),
     # The builder back to the bag and the table's handle alone.
     ("builder-drops-the-slots",
      [("gs", "    for (const ggml_sycl::mem_handle & slot_handle : slot_handles) {\n"
@@ -2096,8 +2098,8 @@ MUTANTS = [
     # work, and it leaves its hold to the destructor's barrier. The block's own opener becomes `if (ok_down) {`, the
     # `if` R10's window ends at, so the window holds no hold statement.
     ("r10-retains-only-on-success",
-     [("gs", "                            {\n                                const sycl::event table_done =\n",
-       "                            if (ok_down) {\n                                const sycl::event table_done =\n")],
+     [("gs", "                        {\n                            const sycl::event table_done =\n",
+       "                        if (ok_down) {\n                            const sycl::event table_done =\n")],
      "decode-readers"),
     # R5a's hold_until deleted: the hold then holds to a barrier from its destructor, after the refusal and the
     # snapshot's retain.
@@ -2444,30 +2446,30 @@ BENIGN = [
      [("gs", "                    expert_ptrs_dev    = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(",
        "                    expert_ptrs_dev = static_cast<const void * const *>(src0_extra->moe_ptrs_ptr(")]),
     ("rewrap-r9-dispatch",
-     [("gs", "                    const bool                ok_glu = mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(\n",
-       "                    const bool ok_glu =\n"
-       "                        mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(\n")]),
+     [("gs", "                const bool                ok_glu = mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(\n",
+       "                const bool ok_glu =\n"
+       "                    mmvq_moe_batched_dispatch_pair_glu_mxfp4_soa(\n")]),
     ("rewrap-r8-call",
      [("gs", "                    nullptr, 0, &direct_event, &direct_event_set, nullptr);\n",
        "                    nullptr, 0,\n                    &direct_event, &direct_event_set,\n"
        "                    nullptr);\n")]),
     # A comment between R9's two hold_until calls: the hold statement still reads whole.
     ("comment-between-r9-holds",
-     [("gs", "                        gate_hold.hold_until(table_done);\n",
-       "                        gate_hold.hold_until(table_done);\n"
-       "                        // Both tables, the same event.\n")]),
+     [("gs", "                    gate_hold.hold_until(table_done);\n",
+       "                    gate_hold.hold_until(table_done);\n"
+       "                    // Both tables, the same event.\n")]),
     # R9's hold declarations re-wrapped after their opening parenthesis.
     ("rewrap-r9-hold-declarations",
-     [("gs", R9_HOLDS, "                    moe_ptr_table_bundle_hold gate_hold(\n"
-       "                        pair.gate_weight, ctx.device, *ctx.stream());\n"
-       "                    moe_ptr_table_bundle_hold up_hold(\n"
-       "                        pair.up_weight, ctx.device, *ctx.stream());\n")]),
+     [("gs", R9_HOLDS, "                moe_ptr_table_bundle_hold gate_hold(\n"
+       "                    pair.gate_weight, ctx.device, *ctx.stream());\n"
+       "                moe_ptr_table_bundle_hold up_hold(\n"
+       "                    pair.up_weight, ctx.device, *ctx.stream());\n")]),
     # A log line in R9's timing block, between its dispatch and its hold statement, whose string says `return`: string
     # insides are blanked, so it is not an exit.
     ("log-string-before-r9-retain-says-return",
-     [("gs", "                        t_s3_end_for_s4 = t_s3_end;\n",
-       "                        t_s3_end_for_s4 = t_s3_end;\n"
-       "                        GGML_SYCL_DEBUG(\"[MOE] S3 done, return to S4\\n\");\n")]),
+     [("gs", "                    t_s3_end_for_s4 = t_s3_end;\n",
+       "                    t_s3_end_for_s4 = t_s3_end;\n"
+       "                    GGML_SYCL_DEBUG(\"[MOE] S3 done, return to S4\\n\");\n")]),
     ("comment-in-setter",
      [("gs", "    ggml_sycl_append_moe_dispatch_handle(leases, extra->weight().moe_expert_ptrs_handle[device]);\n"
        "    if (g_ggml_sycl_graph_recording) {\n",

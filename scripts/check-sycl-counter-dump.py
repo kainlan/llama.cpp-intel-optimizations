@@ -153,9 +153,11 @@ REACH_SITES = [
     ("ggml_sycl_mul_mat_id", "upload:ggml_sycl_mul_mat_id/retained"),
     ("ggml_sycl_mul_mat_id", "upload:ggml_sycl_mul_mat_id/retained_local"),
     ("ggml_sycl_mul_mat_id", "upload:ggml_sycl_mul_mat_id/retained_tail"),
-    ("ggml_sycl_mul_mat_id", "update:ggml_sycl_mul_mat_id/pair_gate"),
-    ("ggml_sycl_mul_mat_id", "update:ggml_sycl_mul_mat_id/pair_up"),
-    ("ggml_sycl_mul_mat_id", "update:ggml_sycl_mul_mat_id/pair_down"),
+    # g7v8 moved the decode pair's body into ggml_sycl_moe_decode_pair_dispatch (the one-row decode and the rows route
+    # both call it); its notes moved with it and keep their labels.
+    ("ggml_sycl_moe_decode_pair_dispatch", "update:ggml_sycl_mul_mat_id/pair_gate"),
+    ("ggml_sycl_moe_decode_pair_dispatch", "update:ggml_sycl_mul_mat_id/pair_up"),
+    ("ggml_sycl_moe_decode_pair_dispatch", "update:ggml_sycl_mul_mat_id/pair_down"),
 ]
 
 # The functions that emit a G0 report or the dump: each writes with std::fprintf(stderr, ...) and calls no
@@ -1322,7 +1324,8 @@ def mutation_matrix(files, cmake):
     f["ggml-sycl.cpp"] = re.sub(r'ggml_sycl_note_moe_table_reach\("update:ggml_sycl_mul_mat_id/pair_up",[^;]*;', "",
                                 files["ggml-sycl.cpp"], count=1)
     muts.append(("a row-134 reach note dropped",
-                 "H13 G0: ggml_sycl_mul_mat_id (ggml-sycl.cpp) lost its row-134 reach note `update:ggml_sycl_mul_mat_id/pair_up`",
+                 "H13 G0: ggml_sycl_moe_decode_pair_dispatch (ggml-sycl.cpp) lost its row-134 reach note "
+                 "`update:ggml_sycl_mul_mat_id/pair_up`",
                  f, cmake))
     f = clone()
     f["ggml-sycl.cpp"] = re.sub(r'ggml_sycl_note_moe_table_reach\("ensure:graph_preload_moe_experts",[^;]*;', "",

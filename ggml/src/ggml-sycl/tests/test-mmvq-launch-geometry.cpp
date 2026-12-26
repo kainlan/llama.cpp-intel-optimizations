@@ -25,8 +25,8 @@
 using ggml_sycl::mmvq_launch_covers_rows;
 using ggml_sycl::mmvq_launch_is_uniform;
 using ggml_sycl::mmvq_pad_rows_to_workgroups;
-using ggml_sycl::mmvq_q4_0_rows_next_launch;
-using ggml_sycl::MMVQ_Q4_0_ROWS_PER_LAUNCH_MAX;
+using ggml_sycl::mmvq_rows_next_launch;
+using ggml_sycl::MMVQ_ROWS_PER_LAUNCH_MAX;
 
 // The value every row-form launch site in mmvq.cpp uses.
 static constexpr int SUBGROUPS = 16;
@@ -108,10 +108,10 @@ static void test_the_uniformity_predicate_can_fail() {
 
 // The launches a product of `rows` activation rows makes, in order: the rows each takes. Stops on a group that takes
 // none or more than are left, so a broken grouping fails a check instead of looping.
-static std::vector<int> q4_0_launches(const int rows) {
+static std::vector<int> rows_launches(const int rows) {
     std::vector<int> groups;
     for (int done = 0; done < rows;) {
-        const int group = mmvq_q4_0_rows_next_launch(rows - done);
+        const int group = mmvq_rows_next_launch(rows - done);
         check(group > 0 && group <= rows - done, std::to_string(rows) + " rows: a launch of " + std::to_string(group) +
                                                      " rows after " + std::to_string(done));
         groups.push_back(group);
@@ -120,25 +120,26 @@ static std::vector<int> q4_0_launches(const int rows) {
     return groups;
 }
 
-// llama.cpp-typc: every launch reads the whole weight once, so the launches of one product are its weight reads.
-static void test_q4_0_rows_up_to_the_bound_are_one_launch() {
-    for (int rows = 1; rows <= MMVQ_Q4_0_ROWS_PER_LAUNCH_MAX; ++rows) {
-        const std::vector<int> groups = q4_0_launches(rows);
+// llama.cpp-typc, llama.cpp-ceoz: every launch of the Q4_0 and Q4_K rows kernels reads the whole weight once, so the
+// launches of one product are its weight reads.
+static void test_rows_up_to_the_bound_are_one_launch() {
+    for (int rows = 1; rows <= MMVQ_ROWS_PER_LAUNCH_MAX; ++rows) {
+        const std::vector<int> groups = rows_launches(rows);
         check(groups.size() == 1,
               std::to_string(rows) + " rows take " + std::to_string(groups.size()) + " launches, not one");
     }
 }
 
-static void test_q4_0_rows_beyond_the_bound_take_as_few_launches_as_fit() {
-    check(mmvq_q4_0_rows_next_launch(0) == 0, "no rows, no launch");
+static void test_rows_beyond_the_bound_take_as_few_launches_as_fit() {
+    check(mmvq_rows_next_launch(0) == 0, "no rows, no launch");
     for (int rows = 1; rows <= 100; ++rows) {
-        const std::vector<int> groups = q4_0_launches(rows);
-        const int              fewest = (rows + MMVQ_Q4_0_ROWS_PER_LAUNCH_MAX - 1) / MMVQ_Q4_0_ROWS_PER_LAUNCH_MAX;
+        const std::vector<int> groups = rows_launches(rows);
+        const int              fewest = (rows + MMVQ_ROWS_PER_LAUNCH_MAX - 1) / MMVQ_ROWS_PER_LAUNCH_MAX;
         check(static_cast<int>(groups.size()) == fewest, std::to_string(rows) + " rows take " +
                                                              std::to_string(groups.size()) + " launches, not " +
                                                              std::to_string(fewest));
         for (const int group : groups) {
-            check(group <= MMVQ_Q4_0_ROWS_PER_LAUNCH_MAX,
+            check(group <= MMVQ_ROWS_PER_LAUNCH_MAX,
                   std::to_string(rows) + " rows: a launch of " + std::to_string(group) + " rows");
         }
     }
@@ -149,14 +150,14 @@ int main() {
         const char * name;
         void (*fn)();
     } cases[] = {
-        { "slice-of-one-pads-to-one-workgroup",         test_slice_of_one_pads_to_one_workgroup                     },
-        { "already-aligned-shapes-are-unchanged",       test_already_aligned_shapes_are_unchanged                   },
-        { "unaligned-shapes-round-up",                  test_unaligned_shapes_round_up_to_the_next_workgroup        },
-        { "every-slice-up-to-a-thousand-is-launchable", test_every_slice_up_to_a_thousand_is_launchable             },
-        { "degenerate-inputs-launch-nothing-extra",     test_degenerate_inputs_launch_nothing_extra                 },
-        { "the-uniformity-predicate-can-fail",          test_the_uniformity_predicate_can_fail                      },
-        { "q4-0-rows-up-to-the-bound-are-one-launch",   test_q4_0_rows_up_to_the_bound_are_one_launch               },
-        { "q4-0-rows-beyond-the-bound-fewest-launches", test_q4_0_rows_beyond_the_bound_take_as_few_launches_as_fit },
+        { "slice-of-one-pads-to-one-workgroup",         test_slice_of_one_pads_to_one_workgroup                },
+        { "already-aligned-shapes-are-unchanged",       test_already_aligned_shapes_are_unchanged              },
+        { "unaligned-shapes-round-up",                  test_unaligned_shapes_round_up_to_the_next_workgroup   },
+        { "every-slice-up-to-a-thousand-is-launchable", test_every_slice_up_to_a_thousand_is_launchable        },
+        { "degenerate-inputs-launch-nothing-extra",     test_degenerate_inputs_launch_nothing_extra            },
+        { "the-uniformity-predicate-can-fail",          test_the_uniformity_predicate_can_fail                 },
+        { "rows-up-to-the-bound-are-one-launch",        test_rows_up_to_the_bound_are_one_launch               },
+        { "rows-beyond-the-bound-fewest-launches",      test_rows_beyond_the_bound_take_as_few_launches_as_fit },
     };
 
     for (const auto & test_case : cases) {

@@ -15,8 +15,9 @@ it lands on. The fix is a route predicate
 (ggml_sycl_can_fuse_rmsnorm_mulmat calls the same
 ggml_sycl_onednn_pp_candidate the unfused dispatcher itself uses, on
 mulmat->src[1] -- the exact tensor the unfused MUL_MAT would consume),
-not a blanket mask or an M-threshold, so that fusion is preserved for
-M in [8,16) and for weight types oneDNN PP skips.
+not a blanket mask or an M-threshold, so that this check preserves
+fusion for M in [8,16) and for weight types oneDNN PP skips. (The few
+rows that run on MMVQ are declined by a check of their own.)
 """
 from pathlib import Path
 import re

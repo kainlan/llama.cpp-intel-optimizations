@@ -604,6 +604,22 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     set_tests_properties(test-sycl-moe-hybrid-record PROPERTIES LABELS "sycl;moe;hostonly" TIMEOUT 30)
 endif()
 
+# Which MXFP4 MoE passes of a few rows take the decode expert route (llama.cpp-g7v8), and the decode state the row
+# count keys. ggml-sycl/moe-rows-decode.hpp takes only enum values from ggml.h, so the test links nothing.
+if (GGML_SYCL AND NOT GGML_BACKEND_DL)
+    add_executable(test-sycl-moe-rows-decode test-sycl-moe-rows-decode.cpp)
+    target_include_directories(test-sycl-moe-rows-decode PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src
+                                                                 ${CMAKE_SOURCE_DIR}/ggml/include)
+    add_test(NAME test-sycl-moe-rows-decode COMMAND test-sycl-moe-rows-decode)
+    set_tests_properties(test-sycl-moe-rows-decode PROPERTIES LABELS "sycl;moe;hostonly" TIMEOUT 30)
+endif()
+
+# The same route from a prompt: a last micro-batch of a few rows after full ones. It loads a GPT-OSS model onto the GPU
+# (argument or LLAMACPP_TEST_MODELFILE; skips without one), so it carries the model label and no sweep runs it.
+if (GGML_SYCL AND NOT GGML_BACKEND_DL)
+    llama_build_and_test(test-sycl-moe-rows-prompt-tail.cpp LABEL "model sycl moe g7v8")
+endif()
+
 # The copy-on-write chunked vector the placement plan's entries live in: a copy shares its chunks, a write clones only
 # the chunk it lands in, and a const read clones nothing. ggml-sycl/cow-chunked-vector.hpp includes only the standard
 # library, so the test links nothing: no SYCL runtime is loaded and no device is opened.
@@ -4479,9 +4495,11 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
         )
     endforeach()
 
-    # llama.cpp-612r: which kernel runs a few rows of a Q4_0 weight, by the layout the weight is stored in, with each
-    # result against ggml's own Q4_0 dequantisation. It loads no model. The backend reads
-    # GGML_SYCL_Q4_0_MMVQ_MAX_ROWS once per process, so the binary is registered once per bound.
+    # llama.cpp-612r, llama.cpp-ceoz: which kernel runs a few rows of a Q4_0 or Q4_K weight, by the layout the weight is
+    # stored in, with each result against ggml's own dequantisation. It loads no model. The backend reads each row bound
+    # (GGML_SYCL_Q4_0_MMVQ_MAX_ROWS, GGML_SYCL_Q4_K_MMVQ_MAX_ROWS) once per process, so the binary is registered once
+    # with both at their default, which is 15 (the empty value; it also hides what the caller's shell exports), and once
+    # with both at 8.
     add_executable(test-sycl-q4-0-few-rows-backend test-sycl-q4-0-few-rows-backend.cpp)
     target_link_libraries(test-sycl-q4-0-few-rows-backend PRIVATE ggml-sycl-private-fixtures)
     target_include_directories(test-sycl-q4-0-few-rows-backend PRIVATE
@@ -4491,16 +4509,41 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
         GGML_SYCL_PRIVATE_TESTING=1)
     target_compile_options(test-sycl-q4-0-few-rows-backend PRIVATE "-fsycl" "-Wno-narrowing")
     target_link_options(test-sycl-q4-0-few-rows-backend PRIVATE "-fsycl")
-    foreach(rows 8 15)
-        add_test(NAME test-sycl-q4-0-few-rows-backend-max${rows} COMMAND $<TARGET_FILE:test-sycl-q4-0-few-rows-backend>)
-        set_tests_properties(test-sycl-q4-0-few-rows-backend-max${rows} PROPERTIES
+    foreach(arm default max8)
+        if (arm STREQUAL "default")
+            set(rows "")
+        else()
+            set(rows 8)
+        endif()
+        add_test(NAME test-sycl-q4-0-few-rows-backend-${arm} COMMAND $<TARGET_FILE:test-sycl-q4-0-few-rows-backend>)
+        set_tests_properties(test-sycl-q4-0-few-rows-backend-${arm} PROPERTIES
             LABELS "sycl;mmvq;quant;soa;device;gpu-serial"
-            ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_Q4_0_MMVQ_MAX_ROWS=${rows};LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+            ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;GGML_SYCL_Q4_0_MMVQ_MAX_ROWS=${rows};GGML_SYCL_Q4_K_MMVQ_MAX_ROWS=${rows};LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
             RUN_SERIAL TRUE
             SKIP_RETURN_CODE 77
-            TIMEOUT 300
+            TIMEOUT 900
         )
     endforeach()
+
+    # llama.cpp-ceoz: several activation rows over a Q4_K weight in one MMVQ launch give the bits of one launch a row.
+    # It builds the kernel bodies of ggml-sycl/mmvq-rows-kernels.hpp for itself and runs them on the SYCL CPU device: no
+    # model, no card, and no backend library, whose spir64 module of the MMVQ kernels does not compile for a CPU. The
+    # comparison on the cards is in test-sycl-q4-0-few-rows-backend.
+    add_executable(test-sycl-mmvq-q4-k-rows test-sycl-mmvq-q4-k-rows.cpp)
+    target_link_libraries(test-sycl-mmvq-q4-k-rows PRIVATE ggml ggml-base)
+    target_include_directories(test-sycl-mmvq-q4-k-rows PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_definitions(test-sycl-mmvq-q4-k-rows PRIVATE
+        GGML_SYCL_WARP_SIZE=32)
+    target_compile_options(test-sycl-mmvq-q4-k-rows PRIVATE "-fsycl" "-Wno-narrowing")
+    target_link_options(test-sycl-mmvq-q4-k-rows PRIVATE "-fsycl")
+    add_test(NAME test-sycl-mmvq-q4-k-rows COMMAND $<TARGET_FILE:test-sycl-mmvq-q4-k-rows>)
+    set_tests_properties(test-sycl-mmvq-q4-k-rows PROPERTIES
+        LABELS "sycl;mmvq;quant;hostonly"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 900
+    )
 
     # llama.cpp-wr5u: a Q4_0 weight whose f16 copy does not fit the planned oneDNN PP pair, run in chunks of output
     # rows through it, against ggml's own Q4_0 dequantisation. It loads no model; the planned halves are a test input.
