@@ -506,13 +506,3 @@ Memory of the draft context at the default context: 934 MiB of compute buffer on
 
 Raw logs, not in git: `.codescout/measurements/q4i-1cvc-cpu`, `.codescout/measurements/q4i-1cvc-b70-kpool-9fa93ad48f` and
 `.codescout/measurements/q4i-1yvn-a-arms5-fae10baf3e` in the main checkout.
-
-### The default (llama.cpp-17ri)
-
-`llama-server` and `llama-cli` draft with `draft-mtp` without being asked when all of these hold: the model is `qwen4exp`,
-its file carries the MTP head, a SYCL device is in use, and the run serves completions, not embeddings. Any `--spec-type`
-(the environment variable and `--spec-default` included) or a draft model file wins, and `none` gives plain decoding. The
-rule and its draft length are `common_spec_default_mtp()` and `COMMON_SPEC_DEFAULT_MTP_N_MAX` in `common/speculative.*`;
-`--spec-draft-n-max` and `--spec-draft-p-min` still apply. `llama-bench`, `llama-completion` and the other programs stay
-plain. If the draft context cannot be created, the server logs one warning and decodes without drafts, where an explicit
-`--spec-type draft-mtp` fails the load. `llama-cli` hides warnings at its default verbosity, so pass `-v` to see it.

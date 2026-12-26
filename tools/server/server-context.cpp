@@ -1429,10 +1429,6 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
-        // before the output limits, the fit and the target load: all three depend on the type
-        if (common_spec_default_mtp_resolve(params_base, LLAMA_EXAMPLE_SERVER)) {
-            SRV_INF("%s", "the model has an MTP head: drafting with draft-mtp, --spec-type none turns it off\n");
-        }
         server_fit_ngram_copy(params_base);
         const auto output_limits = server_output_limits(params_base);
         params_base.n_outputs_max = output_limits.total;
@@ -1587,19 +1583,13 @@ private:
                     return false;
                 }
 
-                if (ctx_dft == nullptr && params_base.speculative.types_defaulted) {
-                    // nobody asked for the drafts, so their absence is not a failed load
-                    SRV_WRN("%s", "no room for the MTP draft context: decoding without drafts\n");
-                    spec_init.reset();
-                    params_base.speculative.types           = { COMMON_SPECULATIVE_TYPE_NONE };
-                    params_base.speculative.types_defaulted = false;
-                } else if (ctx_dft == nullptr) {
+                if (ctx_dft == nullptr) {
                     SRV_ERR("%s", "failed to create MTP context\n");
                     return false;
-                } else {
-                    params_base.speculative.draft.ctx_tgt = ctx_tgt;
-                    params_base.speculative.draft.ctx_dft = ctx_dft;
                 }
+
+                params_base.speculative.draft.ctx_tgt = ctx_tgt;
+                params_base.speculative.draft.ctx_dft = ctx_dft;
             }
 
             load_progress_callback(1.0f, &load_progress_spec);

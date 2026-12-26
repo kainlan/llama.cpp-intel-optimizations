@@ -146,34 +146,6 @@ struct common_speculative_deleter {
 
 typedef std::unique_ptr<common_speculative, common_speculative_deleter> common_speculative_ptr;
 
-// What a program that loads a model gets when no --spec-type is given: a Qwen4 file with an embedded MTP head that
-// runs on a SYCL device drafts with draft-mtp, in llama-server and llama-cli only. The length and p-min of that default
-// are here and nowhere else.
-constexpr int32_t COMMON_SPEC_DEFAULT_MTP_N_MAX = 3;
-constexpr float   COMMON_SPEC_DEFAULT_MTP_P_MIN = 0.0f;
-
-struct common_spec_default_mtp_facts {
-    llama_example program         = LLAMA_EXAMPLE_COMMON;
-    bool          explicit_type   = false;  // the user chose a type
-    bool          has_draft_model = false;  // the user named a draft model file
-    bool          embedding       = false;  // the context serves embeddings or ranking
-    std::string   arch;                     // general.architecture of the model file
-    bool          has_mtp_head = false;     // the model file carries an MTP head
-    bool          on_sycl      = false;     // the model has a SYCL device to run on
-};
-
-// the rule itself
-bool common_spec_default_mtp(const common_spec_default_mtp_facts & facts);
-
-// the facts of params, the model file read from its header alone
-common_spec_default_mtp_facts common_spec_default_mtp_read(const common_params & params, llama_example program);
-
-// make draft-mtp the type of spec, keeping a length and a p-min the user gave
-void common_spec_default_mtp_apply(common_params_speculative & spec);
-
-// read, decide and apply; true if draft-mtp is on by default. Call it before the target model is loaded
-bool common_spec_default_mtp_resolve(common_params & params, llama_example program);
-
 struct common_speculative_init_result {
     common_speculative_init_result(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
     ~common_speculative_init_result();

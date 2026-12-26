@@ -13,7 +13,6 @@
 #include "fit.h"
 #include "llama.h"
 #include "log.h"
-#include "speculative.h"
 
 #include <algorithm>
 #include <atomic>
@@ -555,9 +554,6 @@ static int server_run_measure(common_params & params, server_role & role, common
         SRV_ERR("failed to resolve model: %s\n", e.what());
         return 1;
     }
-
-    // the model is measured as server_context would load it
-    common_spec_default_mtp_resolve(params, LLAMA_EXAMPLE_SERVER);
 
     const std::string model_name = params.model.get_name();
 

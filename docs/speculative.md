@@ -79,10 +79,6 @@ DFlash2, DSpark and LiliCorr drafts are DFlash backbones with a head on the bloc
 The other spec types must match the head of the draft model: `draft-dspark` needs the Markov head, `draft-dflash2` the candidate selector and `draft-lilicorr` the candidate scorer. On a mismatch, speculative decoding is not initialized.
 Without `--spec-type`, the type is detected from the draft model.
 
-In this fork, a Qwen4 (`qwen4exp`) file with an MTP head inside it, run on a SYCL device by `llama-server` or `llama-cli`,
-drafts with `draft-mtp` when no `--spec-type` and no draft model is given. `--spec-type none` turns it off. See
-`docs/backend/qwen4exp-mtp-findings.md`, "The default".
-
 See:
 
 - #22105
