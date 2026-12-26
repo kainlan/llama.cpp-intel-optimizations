@@ -5585,6 +5585,9 @@ float * llama_context::get_logits_ith(int32_t i) {
         }
 
         const int64_t j = output_resolve_row(i);
+        if ((size_t) j < sampling.logits_unread.size() && sampling.logits_unread[j]) {
+            return nullptr;
+        }
         return logits.data + j*model.vocab.n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
@@ -6732,7 +6735,10 @@ bool llama_context::check_token_trees(const llama_batch_allocr & balloc) const {
             return false;
         }
 
-        if (sampling.samplers.count(seq_id) > 0) {
+        // a backend sampler may keep a history of the sequence, which the branches of a tree do not share. A greedy
+        // one takes the highest logit of each row and keeps nothing
+        const auto sampler = sampling.samplers.find(seq_id);
+        if (sampler != sampling.samplers.end() && !llama_sampler_chain_is_greedy(sampler->second)) {
             LLAMA_LOG_ERROR("%s: a token tree is refused: sequence %d has a backend sampler\n", __func__, seq_id);
             return false;
         }
@@ -7088,6 +7094,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
             }
+        } else if (logits.data && t_logits && !sampling.logits_unread.empty()) {
+            std::fill_n(sampling.logits_unread.begin() + n_outputs_prev, n_outputs, 1);
         }
 
         // extract embeddings
@@ -7434,6 +7442,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         std::fill(sampling.probs_count.begin(),      sampling.probs_count.end(),      0);
         std::fill(sampling.candidates_count.begin(), sampling.candidates_count.end(), 0);
 
+        sampling.logits_unread.assign(n_outputs_max, 0);
+
         std::fill_n(sampling.sampled.data, sampling.sampled.size, LLAMA_TOKEN_NULL);
     } else {
         sampling.logits     = {nullptr, 0};
@@ -7444,6 +7454,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         sampling.logits_count.clear();
         sampling.probs_count.clear();
         sampling.candidates_count.clear();
+        sampling.logits_unread.clear();
     }
 
     // set all ids as invalid (negative)
@@ -7546,6 +7557,7 @@ void llama_context::output_reorder() {
             std::swap(sampling.logits_count[i0],     sampling.logits_count[i1]);
             std::swap(sampling.probs_count[i0],      sampling.probs_count[i1]);
             std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
+            std::swap(sampling.logits_unread[i0],    sampling.logits_unread[i1]);
         }
     }
 

@@ -1242,7 +1242,7 @@ extern "C" {
     // Logits for the ith token. For positive indices, Equivalent to:
     // llama_get_logits(ctx) + ctx->output_ids[i]*n_vocab
     // Negative indices can be used to access logits in reverse order, -1 is the last logit.
-    // returns NULL for invalid ids.
+    // returns NULL for invalid ids, and for a token chosen by a backend sampler whose logits were not read back.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
     // Get all output token embeddings.

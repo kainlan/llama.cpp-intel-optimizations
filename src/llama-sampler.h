@@ -38,6 +38,10 @@ struct llama_sampler_chain {
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
 
+// a chain of greedy stages only: in the graph it takes the highest logit of each output row, so what it takes does
+// not depend on the order of the rows or on any token before them
+bool llama_sampler_chain_is_greedy(const llama_sampler * smpl);
+
 struct llama_sampler * llama_sampler_init_dry_testing(
         float   dry_multiplier,
         float   dry_base,

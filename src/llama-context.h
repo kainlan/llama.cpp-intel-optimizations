@@ -778,6 +778,9 @@ private:
         std::vector<uint32_t> probs_count;
         std::vector<uint32_t> candidates_count;
 
+        // 1 for an output row whose logits were never copied to the host
+        std::vector<uint8_t> logits_unread;
+
         // optimization
         std::vector<llama_token> token_ids_full_vocab;
     };

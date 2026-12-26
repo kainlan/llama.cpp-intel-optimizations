@@ -5032,6 +5032,12 @@ void llm_graph_context::build_sampling() const {
             assert(sampler->iface->backend_apply);
             sampler->iface->backend_apply(sampler, ctx0, gf, &data);
 
+            // a chain that only chooses leaves the row of logits as it was: the token is all that is read back
+            if (data.sampled != nullptr && data.logits == logits_seq && data.probs == nullptr &&
+                data.candidates == nullptr) {
+                data.logits = nullptr;
+            }
+
             if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
             if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }
             if (data.logits      != nullptr) { res->t_sampling_all.push_back(data.logits);      }

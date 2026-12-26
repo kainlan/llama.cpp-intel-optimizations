@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "llama.h"
+#include "sampling.h"
 #include "speculative.h"
 
 #ifdef NDEBUG
@@ -335,6 +336,66 @@ static void test_speculative_rank_candidate() {
     GGML_ASSERT(none.rank == 0 && none.first == 3.0f && none.p == 0.0f);
 }
 
+static void test_card_choice() {
+    struct test_case {
+        const char * name;
+        void (*set)(common_params_sampling & params);
+        common_sampler_card_choice expected;
+    };
+
+    const auto none   = COMMON_SAMPLER_CARD_CHOICE_NONE;
+    const auto greedy = COMMON_SAMPLER_CARD_CHOICE_GREEDY;
+
+    // every case starts from temp 0, which alone is greedy, and changes one thing
+    const test_case cases[] = {
+        { "temp 0",            [](common_params_sampling &)     {},                                       greedy },
+        { "drawn",             [](common_params_sampling & p)   { p.temp = 0.8f; },                       none   },
+        { "drawn, top_k 1",    [](common_params_sampling & p)   { p.temp = 0.8f; p.top_k = 1; },          greedy },
+        { "cut tails",         [](common_params_sampling & p)   { p.top_p = 0.5f; p.min_p = 0.5f;
+                                                                  p.top_n_sigma = 1.0f; },                greedy },
+        { "no temp stage",     [](common_params_sampling & p)   { p.samplers = { COMMON_SAMPLER_TYPE_TOP_P }; },
+                                                                                                          none   },
+        { "n_probs",           [](common_params_sampling & p)   { p.n_probs = 1; },                       none   },
+        { "mirostat",          [](common_params_sampling & p)   { p.mirostat = 2; },                      none   },
+        { "dynatemp",          [](common_params_sampling & p)   { p.dynatemp_range = 0.5f; },             none   },
+        { "repeat penalty",    [](common_params_sampling & p)   { p.penalty_repeat = 1.1f; },             none   },
+        { "frequency penalty", [](common_params_sampling & p)   { p.penalty_freq = 0.1f; },               none   },
+        { "presence penalty",  [](common_params_sampling & p)   { p.penalty_present = 0.1f; },            none   },
+        { "penalty over none", [](common_params_sampling & p)   { p.penalty_repeat = 1.1f;
+                                                                  p.penalty_last_n = 0; },                greedy },
+        { "dry",               [](common_params_sampling & p)   { p.dry_multiplier = 1.0f; },             none   },
+        { "typical",           [](common_params_sampling & p)   { p.typ_p = 0.9f; },                      none   },
+        { "xtc",               [](common_params_sampling & p)   { p.xtc_probability = 0.5f; },            none   },
+        { "adaptive_p",        [](common_params_sampling & p)   {
+                                   p.samplers.push_back(COMMON_SAMPLER_TYPE_ADAPTIVE_P); },               none   },
+        { "infill",            [](common_params_sampling & p)   {
+                                   p.samplers.push_back(COMMON_SAMPLER_TYPE_INFILL); },                   none   },
+        { "unnamed stage",     [](common_params_sampling & p)   {
+                                   p.samplers.push_back(COMMON_SAMPLER_TYPE_NONE); },                     none   },
+    };
+
+    bool ok = true;
+
+    for (const auto & c : cases) {
+        common_params_sampling params;
+        params.temp = 0.0f;
+        c.set(params);
+        if (common_sampler_get_card_choice(params, false, false, false) != c.expected) {
+            printf("%s: wrong choice for '%s'\n", __func__, c.name);
+            ok = false;
+        }
+    }
+
+    // what the parameters alone do not say
+    common_params_sampling params;
+    params.temp = 0.0f;
+    ok = ok && common_sampler_get_card_choice(params, true,  false, false) == none;
+    ok = ok && common_sampler_get_card_choice(params, false, true,  false) == none;
+    ok = ok && common_sampler_get_card_choice(params, false, false, true)  == none;
+
+    GGML_ASSERT(ok);
+}
+
 static void test_perf() {
     const int n_vocab = 1 << 17;
 
@@ -358,6 +419,7 @@ int main(void) {
 
     test_dist_singleton_rng();
     test_speculative_rank_candidate();
+    test_card_choice();
 
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.1f, 0.2f, 0.3f, 0.4f}, 1.0f);
     test_temp({0.1f, 0.2f, 0.3f, 0.4f}, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);

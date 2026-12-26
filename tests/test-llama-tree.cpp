@@ -1148,6 +1148,64 @@ static void test_rollback_sizes() {
     check(1000, 1, true, 1, 1280);     // 1000 + 64 for a draft decoded one row per micro-batch
 }
 
+// a greedy backend chain keeps nothing of the sequence, so it picks a token for every entry of a tree: the highest
+// logit of the entry's own row. The row itself is not copied
+static void test_greedy_tree(llama_model * model, bool fa) {
+    llama_sampler * smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+
+    llama_sampler_seq_config config = { 0, smpl };
+
+    llama_context_params cp  = context_params(fa);
+    cp.samplers              = &config;
+    cp.n_samplers            = 1;
+    cp.n_outputs_max_per_seq = N_UBATCH;
+
+    {
+        llama_context_ptr ctx = make_context(model, cp);
+        llama_context_ptr ref = make_context(model, fa);
+
+        std::mt19937 rng(11);
+
+        for (int round = 0; round < 8; ++round) {
+            const std::vector<llama_token> prefix = random_tokens(rng, 3 + round*4);
+
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            CHECK(decode(ctx.get(), chain_entries(0, prefix, 0)) == 0, "round %d: prefix decode failed", round);
+
+            const tree t = random_tree(rng, 2 + rng() % 15, 1 + rng() % 6);
+            const int32_t rc = decode(ctx.get(), tree_entries(t, 0, prefix.size()));
+            CHECK(rc == 0, "round %d: tree decode failed, rc = %d", round, rc);
+            if (rc != 0) {
+                continue;
+            }
+
+            for (int32_t i = 0; i < t.n(); ++i) {
+                CHECK(llama_get_logits_ith(ctx.get(), i) == nullptr, "round %d: entry %d copied its logits", round, i);
+
+                std::vector<llama_token> tokens = prefix;
+                for (int32_t j : t.path(i)) {
+                    tokens.push_back(t.token[j]);
+                }
+
+                llama_memory_clear(llama_get_memory(ref.get()), true);
+                const logits_t want = decode_chain(ref.get(), 0, tokens, 0, 1);
+                if (want.empty()) {
+                    continue;
+                }
+
+                const llama_token got  = llama_get_sampled_token_ith(ctx.get(), i);
+                const float       best = *std::max_element(want[0].begin(), want[0].end());
+
+                CHECK(got >= 0 && got < (llama_token) N_VOCAB && want[0][got] >= best - tolerance,
+                        "round %d: entry %d picked token %d, which is not the highest of its row", round, i, got);
+            }
+        }
+    }
+
+    llama_sampler_free(smpl);
+}
+
 static void test_refusals(llama_model * model) {
     llama_context_ptr ctx = make_context(model, false, 3, true);
     llama_memory_t mem = llama_get_memory(ctx.get());
@@ -1427,6 +1485,7 @@ int main(int argc, char ** argv) {
         run("copy_old_tree", test_copy_old_tree);
         run("copy_pending",  test_copy_pending);
         run("shifted_tree",  test_shifted_tree);
+        run("greedy_tree",   test_greedy_tree);
         run("rollback", test_rollback);
         run("rollback_room", test_rollback_room);
         run("rollback_streams", test_rollback_streams);

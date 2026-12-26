@@ -1237,6 +1237,22 @@ struct llama_sampler * llama_sampler_init_greedy() {
     );
 }
 
+bool llama_sampler_chain_is_greedy(const llama_sampler * smpl) {
+    if (smpl == nullptr || smpl->iface != &llama_sampler_chain_i) {
+        return false;
+    }
+
+    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
+
+    for (const auto & entry : chain->samplers) {
+        if (entry.ptr->iface != &llama_sampler_greedy_i) {
+            return false;
+        }
+    }
+
+    return !chain->samplers.empty();
+}
+
 // dist
 
 struct llama_sampler_dist : public llama_sampler_backend {
