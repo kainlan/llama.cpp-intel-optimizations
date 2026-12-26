@@ -12,7 +12,8 @@
 //   (7) the unwind guard: silent on a normal return, reports once while an exception leaves its
 //       scope, and a report that throws is handed to the lost callback without a terminate;
 //   (8) llama.cpp-gvfm: the K/V rows entry from its two probed shapes (on only if the device takes
-//       both, both facts kept) and the lines of a switch-off for a capability gap.
+//       both, both facts kept), the lines of a switch-off for a capability gap, and the entry and
+//       lines of lists kept because the plain form has no kernel either.
 
 #include "../src/llama-fused-resolution.h"
 
@@ -366,6 +367,22 @@ static void case_8_kv_rows_shapes() {
     const auto both = fused_resolution_combine_shapes(probed(3, 2), 4, probed(3, 2), 512);
     check_facts("gap and placement", both, false, false, false);
     check_lines("gap and placement", both, { off });
+
+    // no kernel for the plain form either: the lists stay, the layers run on the CPU and the line says why
+    const sunk_line cpu_line  = kv_rows_line(warn,
+                                             "executes on CPU for 3 layer(s) (e.g. layer 5) because SYCL0 does not "
+                                              "support it");
+    const sunk_line kept_line = kv_rows_line(warn, "kept: SYCL0 does not support plain flash attention either");
+
+    auto kept = none;
+    fused_resolution_keep_rows(kept);
+    check_facts("kept", kept, true, false, false);
+    check_lines("kept", kept, { cpu_line, kept_line, enabled_line });
+
+    auto kept_decode_only = decode_only;
+    fused_resolution_keep_rows(kept_decode_only);
+    check_facts("kept, decode only", kept_decode_only, true, true, false);
+    check_lines("kept, decode only", kept_decode_only, { cpu_line, no_prompt, kept_line, enabled_line });
 }
 
 int main() {

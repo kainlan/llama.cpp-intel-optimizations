@@ -11,11 +11,15 @@
 //     probes leave nothing behind), and logits equal to a CPU-only context;
 //   - a device with it: on;
 //   - a device that takes it for decode only: off, with both facts recorded and printed;
+//   - a device without plain flash attention either, at one shape or both: on, the lists stay, and the log says why;
+//   - two slots may share KV cells with the op off too, and their logits are then those of slots with their own
+//     copies; flash attention off and a graph with plain attention layers (DeepSeek V4) keep them apart;
 //   - a placement landing (the KV in host memory): on, as before. The fake device has no capability query (llama_context
 //     takes one only from the SYCL registry), so here the classifier's fallback calls a host K placement by itself; the
 //     rule a backend with a query needs is checked by test-llama-fused-landing and its wiring by
 //     test-llama-context-fused-landing-source.py;
-//   - some layers on the CPU and some on the device: off, and the same logits;
+//   - some layers on the CPU and some on the device: off without the kernel, and the same logits; on with it, although
+//     op offload moves the CPU layer's attention to the device at a prompt's size;
 //   - a k-pool model (Qwen4): unchanged, its row lists stay;
 //   - LLAMA_KV_ROWS_DISABLE: nothing probed.
 
@@ -54,6 +58,8 @@ static int n_failed = 0;
 
 // the most query rows (over all streams) the fake device takes the row-list op with; -1: any number
 static int64_t g_rows_max   = -1;
+// the same for the plain op, over the whole cache
+static int64_t g_plain_max  = -1;
 // bytes of the live buffers of the fake buffer type
 static size_t  g_live_bytes = 0;
 
@@ -149,14 +155,17 @@ static ggml_backend_buffer_type_t fake_dev_buft(ggml_backend_dev_t) {
     return &g_buft;
 }
 
-// the CPU's kernels, minus what SYCL lacks too: the k-pool's internal ops, and the row-list op past g_rows_max rows
+// the CPU's kernels, minus what SYCL lacks too: the k-pool's internal ops, and either form of flash attention past its
+// limit of query rows
 static bool fake_dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
     if (op->op == GGML_OP_CUSTOM) {
         return false;
     }
-    if (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[5] != nullptr && g_rows_max >= 0 &&
-        op->src[0]->ne[1] * op->src[0]->ne[3] > g_rows_max) {
-        return false;
+    if (op->op == GGML_OP_FLASH_ATTN_EXT) {
+        const int64_t rows_max = op->src[5] != nullptr ? g_rows_max : g_plain_max;
+        if (rows_max >= 0 && op->src[0]->ne[1] * op->src[0]->ne[3] > rows_max) {
+            return false;
+        }
     }
     return ggml_backend_dev_supports_op(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), op);
 }
@@ -165,8 +174,10 @@ static bool fake_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_
     return buft == &g_buft;
 }
 
-static bool fake_dev_offload_op(ggml_backend_dev_t, const ggml_tensor *) {
-    return false;
+// op offload as CUDA does it: a MUL_MAT of a batch with its weights in host memory goes to the device, and the nodes
+// around it can follow
+static bool fake_dev_offload_op(ggml_backend_dev_t, const ggml_tensor * op) {
+    return op->op == GGML_OP_MUL_MAT && op->ne[1] >= 32;
 }
 
 static const char * fake_reg_name(ggml_backend_reg_t) {
@@ -266,6 +277,7 @@ struct context_case {
     uint32_t n_seq_max  = k_n_seqs;
     bool     offload_kv = true;
     bool     kv_unified = true;
+    bool     flash_attn = true;
 };
 
 static llama_context_ptr build_context(llama_model * model, const context_case & cc) {
@@ -276,7 +288,7 @@ static llama_context_ptr build_context(llama_model * model, const context_case &
     cp.n_seq_max            = cc.n_seq_max;
     cp.kv_unified           = cc.kv_unified;
     cp.offload_kqv          = cc.offload_kv;
-    cp.flash_attn_type      = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.flash_attn_type      = cc.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cp.n_threads            = 2;
     cp.n_threads_batch      = 2;
 
@@ -291,42 +303,53 @@ static llama_context_ptr build_context(llama_model * model, const context_case &
     return ctx;
 }
 
-// a prompt for every sequence, one sequence's cells shared with another, then a few decode steps; the logits of
-// every output, in order
-static std::vector<float> run(llama_context * ctx, uint32_t n_seqs, bool share) {
-    std::vector<float> out;
-    const int32_t      n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
-
-    llama_batch_ext_ptr  batch(llama_batch_ext_init(ctx));
+// a batch that keeps the logits it asked for, in order
+struct session {
+    llama_context *      ctx;
+    int32_t              n_vocab;
+    llama_batch_ext_ptr  batch;
     std::vector<int32_t> outputs;  // the entries of the batch that ask for logits
+    std::vector<float>   logits;
 
-    auto add = [&](llama_token token, llama_pos pos, llama_seq_id seq_id, bool logits) {
-        const int32_t idx = llama_batch_ext_add_token(batch.get(), seq_id, token);
+    explicit session(llama_context * ctx) :
+        ctx(ctx),
+        n_vocab(llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)))),
+        batch(llama_batch_ext_init(ctx)) {}
+
+    void add(int token, llama_pos pos, llama_seq_id seq_id, bool output) {
+        const int32_t idx = llama_batch_ext_add_token(batch.get(), seq_id, (llama_token) (token % n_vocab));
         CHECK(idx >= 0, "the batch took no entry: %d", idx);
         llama_batch_ext_set_pos(batch.get(), idx, &pos);
-        llama_batch_ext_set_output_logits(batch.get(), idx, logits);
-        if (logits) {
+        llama_batch_ext_set_output_logits(batch.get(), idx, output);
+        if (output) {
             outputs.push_back(idx);
         }
-    };
-    auto decode = [&]() {
+    }
+
+    void decode() {
         const int rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         CHECK(rc == 0, "llama_process returned %d", rc);
         for (size_t i = 0; rc == 0 && i < outputs.size(); ++i) {
-            const float * logits = llama_get_logits_ith(ctx, outputs[i]);
-            out.insert(out.end(), logits, logits + n_vocab);
+            const float * row = llama_get_logits_ith(ctx, outputs[i]);
+            logits.insert(logits.end(), row, row + n_vocab);
         }
         outputs.clear();
         llama_batch_ext_clear(batch.get());
-    };
+    }
+};
+
+// a prompt for every sequence, one sequence's cells shared with another, then a few decode steps; the logits of
+// every output, in order
+static std::vector<float> run(llama_context * ctx, uint32_t n_seqs, bool share) {
+    session ses(ctx);
 
     const int n_prompt = 6;
     for (uint32_t s = 0; s < (share ? 1 : n_seqs); ++s) {
         for (int p = 0; p < n_prompt; ++p) {
-            add((llama_token) ((7 * s + 3 * p + 1) % n_vocab), p, s, p == n_prompt - 1);
+            ses.add(7 * s + 3 * p + 1, p, s, p == n_prompt - 1);
         }
     }
-    decode();
+    ses.decode();
     if (share) {
         for (uint32_t s = 1; s < n_seqs; ++s) {
             llama_memory_seq_cp(llama_get_memory(ctx), 0, s, -1, -1);
@@ -334,43 +357,87 @@ static std::vector<float> run(llama_context * ctx, uint32_t n_seqs, bool share) 
     }
     for (int step = 0; step < 3; ++step) {
         for (uint32_t s = 0; s < n_seqs; ++s) {
-            add((llama_token) ((11 * s + 5 * step + 2) % n_vocab), n_prompt + step, s, true);
+            ses.add(11 * s + 5 * step + 2, n_prompt + step, s, true);
         }
-        decode();
+        ses.decode();
     }
-    return out;
+    return ses.logits;
 }
 
-static void check_same_logits(const char * what, const std::vector<float> & got, const std::vector<float> & want) {
-    CHECK(got.size() == want.size() && !want.empty(), "%s: %zu logits, the reference has %zu", what, got.size(),
-          want.size());
+// Two slots with a common start, as llama-server runs them: one set of cells for it (share) or a copy each. Each goes
+// its own way, then slot `gone` drops its cells and takes new ones while the other goes on. `drop_start` takes the
+// common start from the other slot too.
+static std::vector<float> run_two_slots(llama_context * ctx, bool share, llama_seq_id gone, bool drop_start) {
+    session            ses(ctx);
+    llama_memory_t     mem  = llama_get_memory(ctx);
+    const llama_seq_id left = 1 - gone;
+
+    const int n_prompt = 6;
+    for (llama_seq_id s = 0; s < (share ? 1 : 2); ++s) {
+        for (int p = 0; p < n_prompt; ++p) {
+            ses.add(3 * p + 1, p, s, s == 0 && p == n_prompt - 1);
+        }
+    }
+    ses.decode();
+    if (share) {
+        llama_memory_seq_cp(mem, 0, 1, -1, -1);
+    }
+    for (int step = 0; step < 2; ++step) {
+        for (llama_seq_id s = 0; s < 2; ++s) {
+            ses.add(11 * s + 5 * step + 2, n_prompt + step, s, true);
+        }
+        ses.decode();
+    }
+    llama_memory_seq_rm(mem, gone, -1, -1);
+    if (drop_start) {
+        llama_memory_seq_rm(mem, left, 0, n_prompt);
+    }
+    for (int step = 0; step < 3; ++step) {
+        ses.add(13 * step + 4, step, gone, true);
+        ses.add(5 * step + 9, n_prompt + 2 + step, left, true);
+        ses.decode();
+    }
+    return ses.logits;
+}
+
+// the largest difference of the two, relative to the largest logit of `want`; a length mismatch is a large one
+static float logits_diff(const std::vector<float> & got, const std::vector<float> & want) {
+    if (got.size() != want.size() || want.empty()) {
+        return 1e30f;
+    }
     float scale = 0.0f;
     float diff  = 0.0f;
-    for (size_t i = 0; i < got.size() && i < want.size(); ++i) {
+    for (size_t i = 0; i < want.size(); ++i) {
         scale = std::max(scale, std::fabs(want[i]));
         diff  = std::max(diff, std::fabs(got[i] - want[i]));
     }
-    CHECK(scale > 0.0f && diff <= 1e-3f * scale, "%s: logits differ by %g (the largest is %g)", what, diff, scale);
+    return scale > 0.0f ? diff / scale : 1e30f;
+}
+
+static void check_same_logits(const char * what, const std::vector<float> & got, const std::vector<float> & want) {
+    const float diff = logits_diff(got, want);
+    CHECK(diff <= 1e-3f, "%s: %zu logits, the reference has %zu, relative difference %g", what, got.size(), want.size(),
+          diff);
 }
 
 struct flags {
     bool on;
     bool decode;
     bool prompt;
-    bool used;  // llama_uses_kv_rows, the server's gate for prompt sharing
+    bool share;  // llama_can_share_kv_cells, the server's gate for prompt sharing
 };
 
 static flags flags_of(const llama_context * ctx) {
     const llama_cparams & cparams = ctx->get_cparams();
     return { cparams.fused_kv_rows, cparams.fused_kv_rows_decode, cparams.fused_kv_rows_prompt,
-             llama_uses_kv_rows(ctx) };
+             llama_can_share_kv_cells(ctx) };
 }
 
 static void check_flags(const char * what, const llama_context * ctx, flags want) {
     const flags got = flags_of(ctx);
-    CHECK(got.on == want.on && got.decode == want.decode && got.prompt == want.prompt && got.used == want.used,
-          "%s: on/decode/prompt/used = %d/%d/%d/%d, want %d/%d/%d/%d", what, got.on, got.decode, got.prompt, got.used,
-          want.on, want.decode, want.prompt, want.used);
+    CHECK(got.on == want.on && got.decode == want.decode && got.prompt == want.prompt && got.share == want.share,
+          "%s: on/decode/prompt/share = %d/%d/%d/%d, want %d/%d/%d/%d", what, got.on, got.decode, got.prompt, got.share,
+          want.on, want.decode, want.prompt, want.share);
 }
 
 static const char * const k_line_off = "set to disabled: attention runs over the whole unified KV cache with its mask";
@@ -439,7 +506,7 @@ static void check_off(const char *         what,
     if (!ctx) {
         return;
     }
-    check_flags(what, ctx.get(), { false, decode, prompt, false });
+    check_flags(what, ctx.get(), { false, decode, prompt, true });
     CHECK(log_has(k_line_off), "%s: the switch-off is not printed:\n%s", what, g_log.c_str());
     CHECK(!log_has(k_line_on_cpu), "%s: printed as running on the CPU:\n%s", what, g_log.c_str());
     CHECK(log_splits() == plain.splits, "%s: splits = %s, without row lists %s", what, log_splits().c_str(),
@@ -494,7 +561,8 @@ static void case_landing_only(const reference & ref) {
     if (!model) {
         return;
     }
-    // the KV in host memory: attention runs there with or without row lists, so the lists stay
+    // the KV in host memory: attention over the lists runs there, so they stay (the plain op could go to the device,
+    // with K/V copied there for every pass)
     g_rows_max                  = 0;
     const context_case      cc  = { k_n_seqs, false, true };
     const llama_context_ptr ctx = build_context(model.get(), cc);
@@ -515,6 +583,89 @@ static void case_mixed(const reference & ref) {
     }
     check_off("mixed layers", model.get(), 0, {}, false, false);
     check_results("mixed layers", model.get(), {}, ref);
+
+    // the kernel exists: op offload moving the CPU layer's attention to the device at a prompt's size is no refusal
+    g_rows_max            = -1;
+    llama_context_ptr ctx = build_context(model.get(), {});
+    if (ctx) {
+        check_flags("mixed layers, kernel", ctx.get(), { true, true, true, true });
+        CHECK(!log_has(k_line_off), "mixed layers, kernel: switched off:\n%s", g_log.c_str());
+    }
+    check_results("mixed layers, kernel", model.get(), {}, ref);
+}
+
+// The device has no kernel for plain flash attention either: switching the op off would move nothing to it, so the
+// lists stay. First no kernel for it at all, then one for the decode shape only.
+static void case_no_plain_form(const reference & ref) {
+    llama_model_ptr model = build_model(LLM_ARCH_LLAMA, 99);
+    if (!model) {
+        return;
+    }
+    g_rows_max = 0;
+    for (const int64_t plain_max : { int64_t(0), int64_t(k_n_seqs) }) {
+        g_plain_max           = plain_max;
+        llama_context_ptr ctx = build_context(model.get(), {});
+        if (ctx) {
+            check_flags("no plain form", ctx.get(), { true, false, false, true });
+            CHECK(log_has("Flash Attention over K/V rows executes on CPU for 2 layer(s)") &&
+                      log_has("does not support plain flash attention either") && !log_has(k_line_off),
+                  "no plain form (%lld rows): wrong lines:\n%s", (long long) plain_max, g_log.c_str());
+        }
+        check_results("no plain form", model.get(), {}, ref);
+    }
+    g_plain_max = -1;
+}
+
+// Over the whole cache with its mask, a slot that shares the cells of a common start reads what a slot with its own copy
+// reads, also after the other slot has dropped its cells. The plain form on the CPU (the lists switched off by hand) and
+// on a device without the row-list kernel.
+static void case_shared_cells() {
+    for (const bool on_device : { false, true }) {
+        llama_model_ptr model = build_model(LLM_ARCH_LLAMA, on_device ? 99 : 0);
+        if (!model) {
+            continue;
+        }
+        g_rows_max = 0;
+        if (!on_device) {
+            setenv("LLAMA_KV_ROWS_DISABLE", "1", 1);
+        }
+        for (const llama_seq_id gone : { 0, 1 }) {
+            auto slots = [&](bool share, bool drop_start) {
+                llama_context_ptr ctx = build_context(model.get(), {});
+                if (!ctx) {
+                    return std::vector<float>();
+                }
+                CHECK(!ctx->get_cparams().fused_kv_rows, "shared cells: the row lists are on");
+                return run_two_slots(ctx.get(), share, gone, drop_start);
+            };
+            const std::vector<float> own = slots(false, false);
+            check_same_logits("shared cells", slots(true, false), own);
+            // the control: without the common start the slot that goes on must read differently
+            const float lost = logits_diff(slots(true, true), own);
+            CHECK(lost > 1e-2f && lost < 1e30f, "shared cells: dropping the common start changes nothing (%g)", lost);
+        }
+        unsetenv("LLAMA_KV_ROWS_DISABLE");
+    }
+}
+
+// What still keeps two slots from sharing cells: flash attention switched off, and a graph whose attention layers read
+// the K/V without row lists (DeepSeek V4 builds none), whatever the device runs.
+static void case_no_sharing() {
+    g_rows_max            = -1;
+    llama_model_ptr model = build_model(LLM_ARCH_LLAMA, 99);
+    if (model) {
+        llama_context_ptr ctx = build_context(model.get(), { k_n_seqs, true, true, false });
+        if (ctx) {
+            check_flags("flash attention off", ctx.get(), { false, false, false, false });
+        }
+    }
+    llama_model_ptr v4 = build_model(LLM_ARCH_DEEPSEEK4, 99);
+    if (v4) {
+        llama_context_ptr ctx = build_context(v4.get(), {});
+        if (ctx) {
+            check_flags("plain layers", ctx.get(), { true, true, true, false });
+        }
+    }
 }
 
 static void case_kpool() {
@@ -552,6 +703,9 @@ int main() {
     case_decode_only(ref);
     case_landing_only(ref);
     case_mixed(ref);
+    case_no_plain_form(ref);
+    case_shared_cells();
+    case_no_sharing();
     case_kpool();
 
     if (n_failed != 0) {

@@ -32,9 +32,10 @@ Pinned here:
     renderer builds them (the English is not pinned, the WARN level, the counter and the arguments are);
   * one probe's enable/disable decision: a CPU landing does not disable the op, a landing on a non-CPU device does.
     The one exception is flash attention over K/V row lists outside k-pool models (llama.cpp-gvfm): its entry is
-    combined from a decode-shape and a prompt-size probe, a capability gap at either switches it off (plain flash
-    attention then runs on the device), and a host K is placement there. The combination's behaviour is
-    test-fused-resolution-report and test-llama-fused-kv-rows; this gate pins which entry gets it.
+    combined from a decode-shape and a prompt-size probe, a capability gap at either switches it off where the
+    device takes plain flash attention at both (which then runs on the device), and a host K is placement there. The
+    combination's behaviour is test-fused-resolution-report and test-llama-fused-kv-rows; this gate pins which entry
+    gets it.
 
 Run with --self-test to prove every check fires against a mutant of the thing it forbids.
 """
@@ -306,7 +307,9 @@ def evaluate(ctx, hdr, be, sh, res, hzp):
         flat_classifier))
     checks["classifier fallback treats a host operand as placement"] = asks_operand and bool(
         re.search(r"ggml_backend_buffer_is_host\s*\(\s*data->buffer\s*\)", operand))
-    checks["classifier looks through views"] = asks_operand and "src->view_src" in operand
+    checks["classifier looks through views"] = asks_operand and "data = src->view_src ? src->view_src : src" in flat_operand
+    checks["classifier looks through a cast"] = asks_operand and bool(re.search(
+        r"if \(src->op == GGML_OP_CPY && !src->view_src && src->src\[0\]\) \{ src = src->src\[0\]; \}", flat_operand))
     checks["classifier ignores compute scratch buffers"] = asks_operand and bool(
         re.search(r"ggml_backend_buffer_get_usage\s*\(\s*data->buffer\s*\)\s*!=\s*GGML_BACKEND_BUFFER_USAGE_COMPUTE",
                   flat_operand))
@@ -326,8 +329,8 @@ def evaluate(ctx, hdr, be, sh, res, hzp):
                   r"\s*host_kv_is_placement\s*\)", flat_resolve))
     checks["only the K/V rows entry outside k-pool models is switched off for a capability gap"] = bool(
         re.search(r"const bool by_shape = kv_rows && model\.hparams\.indexer_kpool == 0 ?;", flat_resolve) and
-        re.search(r"probe_at\s*\(\s*probe\s*,\s*n_tokens_probe\s*,\s*n_tokens_probe\s*,\s*by_shape\s*\)", flat_resolve) and
-        re.search(r"probe_at\s*\(\s*probe\s*,\s*n_tokens_prompt\s*,\s*n_outputs_prompt\s*,\s*by_shape\s*\)", flat_resolve) and
+        re.search(r"probe_at\s*\(\s*probe\s*,\s*n_tokens_probe\s*,\s*n_tokens_probe\s*,\s*by_shape\s*,\s*false\s*\)", flat_resolve) and
+        re.search(r"probe_at\s*\(\s*probe\s*,\s*n_tokens_prompt\s*,\s*n_outputs_prompt\s*,\s*by_shape\s*,\s*true\s*\)", flat_resolve) and
         re.search(r"if \(by_shape\) \{[^{}]*fused_resolution_combine_shapes\s*\(", flat_resolve) and
         len(re.findall(r"fused_resolution_combine_shapes\s*\(", flat_resolve)) == 1)
     # The English is not pinned, the shape is: resolve_fused_ops counts each kind of landing into its own entry field,
@@ -457,6 +460,8 @@ if args.self_test:
          with_(hdr=mutate(sources["hdr"], "ggml_backend_buffer_is_host(data->buffer)", "false"))),
         ("views not followed", "classifier looks through views",
          with_(hdr=mutate(sources["hdr"], "src->view_src ? src->view_src : src", "src"))),
+        ("a cast not followed", "classifier looks through a cast",
+         with_(hdr=mutate(sources["hdr"], "src = src->src[0];", ";"))),
         ("compute scratch counted as placement", "classifier ignores compute scratch buffers",
          with_(hdr=mutate(sources["hdr"], "ggml_backend_buffer_get_usage(data->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE", "true"))),
         ("classifier never says gap", "classifier answers capability gap with false",
@@ -472,7 +477,9 @@ if args.self_test:
         ("k-pool models switched off too", "only the K/V rows entry outside k-pool models is switched off for a capability gap",
          with_(ctx=mutate(sources["ctx"], "kv_rows && model.hparams.indexer_kpool == 0", "kv_rows"))),
         ("host K not placement at the prompt shape", "only the K/V rows entry outside k-pool models is switched off for a capability gap",
-         with_(ctx=mutate(sources["ctx"], "probe_at(probe, n_tokens_prompt, n_outputs_prompt, by_shape)", "probe_at(probe, n_tokens_prompt, n_outputs_prompt, false)"))),
+         with_(ctx=mutate(sources["ctx"], "probe_at(probe, n_tokens_prompt, n_outputs_prompt, by_shape, true)", "probe_at(probe, n_tokens_prompt, n_outputs_prompt, false, true)"))),
+        ("offload tolerated at the decode shape too", "only the K/V rows entry outside k-pool models is switched off for a capability gap",
+         with_(ctx=mutate(sources["ctx"], "probe_at(probe, n_tokens_probe, n_tokens_probe, by_shape, false)", "probe_at(probe, n_tokens_probe, n_tokens_probe, by_shape, true)"))),
         ("capability warning loses the device", "capability warning counts the gaps, names the layer and the device",
          with_(res=mutate(sources["res"], "e.cpu_gap_dev + \" does not support it\"", "\" does not support it\""))),
         ("capability warning counts placement landings", "capability warning counts the gaps, names the layer and the device",
