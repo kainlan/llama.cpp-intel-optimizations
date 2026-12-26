@@ -84,8 +84,9 @@ inline bool mmvq_launch_covers_rows(const int padded_rows, const int rows) {
 // Why at most 8 rows in one launch: the accumulators are live for the whole walk, and at sub-group size 32 each is
 // 2 of the 128 registers that a Battlemage thread has (B50 and B70 alike; the Q4_0 kernels do not ask for the
 // 256-register mode). Built for bmg-g31, the SOA kernel of 8 rows does not spill; the coalesced one spills 320 bytes
-// and reads 128 of them back once for each block (2026-12-25). 8 is also the routing's default bound
-// (k_zone_q4_0_mmvq_max_rows) and MMVQ_MAX_BATCH_SIZE, so no route needs more unless the bound is raised.
+// and reads 128 of them back once for each block (2026-12-25). 8 is also MMVQ_MAX_BATCH_SIZE, the most rows the
+// priority walk gives these kernels. The rows rule (zone_mmvq_takes_rows) gives the SOA and AOS ones up to 15
+// (k_zone_q4_0_mmvq_max_rows, k_zone_q4_k_mmvq_max_rows), so 9 to 15 rows are two launches.
 //
 // Q4_K (AOS layout, llama.cpp-ceoz) takes the same limit and geometry. Its walk keeps four sums per activation row, so
 // its kernels of 6 rows or more ask for the 256-register file (mmvq_q4_k_aos_rows_kernel, mmvq-rows-kernels.hpp).

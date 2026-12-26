@@ -606,16 +606,19 @@ bool zone_q8_0_woq_takes_rows(const zone_q8_0_woq_rows_facts & facts, arm_serves
            arm_serves();
 }
 
-// llama.cpp-612r, llama.cpp-ceoz: the most rows of a product that run on MMVQ ahead of the other arms when the weight
-// is in the layout of its type's multi-row kernel: Q4_0 stored SOA, Q4_K stored AOS. The rows kernel takes up to 8 rows
-// in one launch, reading the weight once (llama.cpp-typc).
+// llama.cpp-612r, llama.cpp-ceoz, llama.cpp-yajb: the most rows of a product that run on MMVQ ahead of the other arms
+// when the weight is in the layout of its type's multi-row kernel: Q4_0 stored SOA, Q4_K stored AOS. From 16 rows the
+// oneDNN PP arm takes a product and unpacks the whole weight to f16 (its minimum batch,
+// GGML_SYCL_ONEDNN_PP_MIN_BATCH), so both bounds are one short of that. The rows kernel takes up to 8 rows in one
+// launch, reading the weight once (llama.cpp-typc), so 9 to 15 rows are two launches.
 //
-// Q4_0: the unified arm's ESIMD kernel walks all of K in one thread for each output tile, and a call cost at least 5 ms
-// at 2 to 4 rows (B70, a 30B drafter's weights).
-constexpr int64_t k_zone_q4_0_mmvq_max_rows = 8;
-// Q4_K: from 16 rows the oneDNN PP arm takes a product and unpacks the whole weight to f16 (its minimum batch,
-// GGML_SYCL_ONEDNN_PP_MIN_BATCH). 9 to 15 rows are two launches of the rows kernel; on the MMQ_AOS kernel they took
-// before, a pass of Glimmer's weights at 12 rows was 819 ms against 238 ms at 8 (B70, one launch a row).
+// Q4_0: the unified arm's ESIMD kernel walks all of K in one thread for each output tile. A call cost at least 5 ms at
+// 2 to 4 rows (B70, a 30B drafter's weights), and a drafter call of 12 rows took 289 ms with a bound of 8 against 20
+// to 24 ms with 15 (B70, Glimmer's drafter). That kernel reads the activations in f16, where the MMVQ kernels round
+// them to 8 bits as the CPU backend does, so 9 to 15 rows changed their bits with this bound.
+constexpr int64_t k_zone_q4_0_mmvq_max_rows = 15;
+// Q4_K: on the MMQ_AOS kernel 9 to 15 rows took before, a pass of Glimmer's weights at 12 rows was 819 ms against
+// 238 ms at 8 (B70, one launch a row).
 // MMQ_AOS also gives other bits than the one-row kernel: it multiplies each sub-block's minimum by the sum the Q8_1
 // block stores, the sum of the activations before they were rounded to 8 bits (in fp16), where the MMVQ kernels add up
 // the 8-bit values. So 9 to 15 rows changed their bits with this bound, and so did 8 rows where the RMSNorm fusion had

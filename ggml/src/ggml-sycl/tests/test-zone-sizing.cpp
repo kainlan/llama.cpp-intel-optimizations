@@ -5691,7 +5691,8 @@ int main() {
     {
         using ggml_sycl::zone_mmvq_rows_facts;
         using ggml_sycl::zone_mmvq_takes_rows;
-        CHECK(ggml_sycl::k_zone_q4_0_mmvq_max_rows == 8, "the bound is MMVQ's batch limit");
+        // llama.cpp-yajb: up to 15 rows, one short of the oneDNN prompt minimum. A drafter's pass has n-max + 1 rows.
+        CHECK(ggml_sycl::k_zone_q4_0_mmvq_max_rows == 15, "Q4_0: one short of the oneDNN prompt minimum");
 
         zone_mmvq_rows_facts op;
         op.rows_type     = true;
@@ -5706,17 +5707,19 @@ int main() {
         CHECK(!zone_mmvq_takes_rows(op), "1 row: the decode path");
         op.rows = 2;
         CHECK(zone_mmvq_takes_rows(op), "2 rows: MMVQ");
-        op.rows = 8;
-        CHECK(zone_mmvq_takes_rows(op), "8 rows: MMVQ");
-        op.rows = 9;
-        CHECK(!zone_mmvq_takes_rows(op), "9 rows: above the bound");
-
-        // A measurement moves the bound.
-        op.max_rows = 15;
-        op.rows     = 15;
-        CHECK(zone_mmvq_takes_rows(op), "15 rows under a bound of 15: MMVQ");
+        for (const int64_t rows : { 8, 9, 15 }) {
+            op.rows = rows;
+            CHECK(zone_mmvq_takes_rows(op), "8, 9 and 15 rows: MMVQ");
+        }
         op.rows = 16;
-        CHECK(!zone_mmvq_takes_rows(op), "16 rows under a bound of 15");
+        CHECK(!zone_mmvq_takes_rows(op), "16 rows: above the bound");
+
+        // The environment variable moves the bound.
+        op.max_rows = 8;
+        op.rows     = 8;
+        CHECK(zone_mmvq_takes_rows(op), "8 rows under a bound of 8: MMVQ");
+        op.rows = 9;
+        CHECK(!zone_mmvq_takes_rows(op), "9 rows under a bound of 8");
         op.max_rows = 0;
         op.rows     = 2;
         CHECK(!zone_mmvq_takes_rows(op), "a bound of 0 takes nothing");

@@ -1,12 +1,13 @@
 // Backend test of which kernel runs a MUL_MAT of a few rows over a Q4_0 weight (llama.cpp-612r, llama.cpp-typc). A
-// weight stored SOA runs 2 rows up to the bound on MMVQ_SOA, ahead of the unified arm. The bound is 8, or
-// GGML_SYCL_Q4_0_MMVQ_MAX_ROWS. A weight stored COALESCED does not take that route. Both MMVQ layouts take up to 8
-// activation rows in one launch of a multi-row kernel, and each product is computed a second time with one launch for
-// each row (test_set_mmvq_per_row): the two results must be the same bits.
+// weight stored SOA runs 2 rows up to the bound on MMVQ_SOA, ahead of the unified arm. The bound is 15
+// (k_zone_q4_0_mmvq_max_rows), or GGML_SYCL_Q4_0_MMVQ_MAX_ROWS. A weight stored COALESCED does not take that route.
+// Both MMVQ layouts take up to 8 activation rows in one launch of a multi-row kernel, 9 to 15 rows going out as two
+// launches, and each product is computed a second time with one launch for each row (test_set_mmvq_per_row): the two
+// results must be the same bits.
 //
 // llama.cpp-ceoz: a Q4_K weight, stored AOS, does the same on MMVQ_AOS, up to 15 rows
-// (GGML_SYCL_Q4_K_MMVQ_MAX_ROWS), 9 to 15 in two launches. Its weights take 1, 7, 26 and 78 blocks a row, and among
-// them are the large matrices of a 30B model (K 6656 and 19968; 256, 6656 and 19968 rows).
+// (GGML_SYCL_Q4_K_MMVQ_MAX_ROWS). Its weights take 1, 7, 26 and 78 blocks a row, and among them are the large matrices
+// of a 30B model (K 6656 and 19968; 256, 6656 and 19968 rows).
 //
 // The layout decides, not the row width, so five Q4_0 weights are multiplied:
 //   K=6656  attn_q.weight   not a multiple of 1024, so it cannot be coalesced and is stored SOA
@@ -31,9 +32,9 @@
 // GPU work runs only from the lead session, one binary at a time:
 //
 //   source /opt/intel/oneapi/setvars.sh --force
-//   ONEAPI_DEVICE_SELECTOR=level_zero:1 ./build/bin/test-sycl-q4-0-few-rows-backend
-//   ONEAPI_DEVICE_SELECTOR=level_zero:1 GGML_SYCL_Q4_0_MMVQ_MAX_ROWS=15 ./build/bin/test-sycl-q4-0-few-rows-backend
-//   ONEAPI_DEVICE_SELECTOR=level_zero:1 GGML_SYCL_Q4_K_MMVQ_MAX_ROWS=8 ./build/bin/test-sycl-q4-0-few-rows-backend
+//   export ONEAPI_DEVICE_SELECTOR=level_zero:1
+//   ./build/bin/test-sycl-q4-0-few-rows-backend
+//   GGML_SYCL_Q4_0_MMVQ_MAX_ROWS=8 GGML_SYCL_Q4_K_MMVQ_MAX_ROWS=8 ./build/bin/test-sycl-q4-0-few-rows-backend
 //
 // Exit 0: every case passed. Exit 1: a case failed. Exit 77: no usable SYCL GPU.
 
@@ -41,6 +42,7 @@
 #include "ggml-backend.h"
 #include "ggml-sycl.h"
 #include "ggml-sycl/ggml-sycl-test.hpp"
+#include "ggml-sycl/zone-sizing.hpp"
 #include "ggml.h"
 #include "sycl-selector-fallback.hpp"
 #include "test-skip.h"
@@ -654,12 +656,15 @@ int main(int, char ** argv) {
     setenv("GGML_SYCL_DISABLE_GRAPH", "0", 1);
     setenv("GGML_SYCL_GRAPH_MIN_NODES", "1", 1);
 
+    // Read as the backend reads them: unset, empty or not a non-negative integer, it is the default.
     const auto env_bound = [](const char * name, int64_t bound) {
-        const char * env = std::getenv(name);
-        return env ? static_cast<int64_t>(std::atoll(env)) : bound;
+        const char *    env    = std::getenv(name);
+        char *          end    = nullptr;
+        const long long parsed = env ? std::strtoll(env, &end, 10) : 0;
+        return env && end != env && *end == '\0' && parsed >= 0 ? static_cast<int64_t>(parsed) : bound;
     };
-    const int64_t q4_0_bound = env_bound("GGML_SYCL_Q4_0_MMVQ_MAX_ROWS", 8);
-    const int64_t q4_k_bound = env_bound("GGML_SYCL_Q4_K_MMVQ_MAX_ROWS", 15);
+    const int64_t q4_0_bound = env_bound("GGML_SYCL_Q4_0_MMVQ_MAX_ROWS", ggml_sycl::k_zone_q4_0_mmvq_max_rows);
+    const int64_t q4_k_bound = env_bound("GGML_SYCL_Q4_K_MMVQ_MAX_ROWS", ggml_sycl::k_zone_q4_k_mmvq_max_rows);
 
     ggml_backend_t backend = ggml_backend_sycl_init(0);
     if (!backend) {
