@@ -5,14 +5,16 @@
 // tests/test-sycl-q4-int4.cpp exercises every one of them.
 //
 // The route takes a dense MUL_MAT of a Q4_K weight with 2 to 63 rows of F32 activations (the kernels take 1 row as
-// well). The activations are rounded
-// to int8 with one fp16 scale per row, and the weight is used as it is stored: with all 8 sub-scales and sub-mins of a
-// block equal, w = s q - m (q in 0..15) for the whole block, so an output is
+// well). The activations are rounded to int8 with one scale per 256 columns, the rule of the CPU backend for Q4_K
+// (quantize_row_q8_K), and the weight is used as it is stored: with all 8 sub-scales and sub-mins of a block equal,
+// w = s q - m (q in 0..15) for the whole block, so an output is
 //
-//     y = sa * sum over 256-blocks of ( s * dot(qa, q) - m * sum(qa) )
+//     y = sum over 256-blocks of sa * ( s * dot(qa, q) - m * sum(qa) )
 //
 // with dot exact in int32. That needs one scale and one minimum per 256 columns of the whole weight, which is decided
-// once, from the host bytes, while they are uploaded (ggml_sycl_q4_int4_scan).
+// once, from the host bytes, while they are uploaded (ggml_sycl_q4_int4_scan). One scale per row of activations is too
+// coarse: on Glimmer 30B it gave a KL divergence of 0.0245 from exact f16 and 1.2 % more perplexity, one per 256
+// columns 0.0024 and no more perplexity (llama.cpp-mshx, llama.cpp-tic4).
 
 #include <cstddef>
 #include <cstdint>
@@ -29,38 +31,15 @@ constexpr size_t ggml_sycl_q4_int4_block_bytes = 144;  // block_q4_K: d, dmin, 1
 // order, so the float order of an output depends on K alone: not on the rows of the pass and not on the split.
 constexpr int    ggml_sycl_q4_int4_chunks_max  = 4;
 
-// The nearest fp16 value (ties to even) of a finite x >= 0, as float. Kernel and host use this one text.
-inline __attribute__((always_inline)) float ggml_sycl_q4_int4_fp16_round(float x) {
-    if (x > 65504.f) {
-        x = 65504.f;
-    }
-    const uint32_t u = __builtin_bit_cast(uint32_t, x);
-    const int      e = (int) (u >> 23) - 127;
-    if (e < -25) {
-        return 0.f;  // below half of the smallest fp16 subnormal
-    }
-    // Bits of the 24-bit significand that fp16 drops: 13 for a normal fp16, more for a subnormal one.
-    const int      shift = e < -14 ? -1 - e : 13;
-    const uint32_t sig   = (u & 0x7fffffu) | 0x800000u;
-    const uint32_t half  = 1u << (shift - 1);
-    const uint32_t rem   = sig & ((1u << shift) - 1u);
-    uint32_t       m     = sig >> shift;
-    if (rem > half || (rem == half && (m & 1u))) {
-        ++m;
-    }
-    const int      k = e - 23 + shift;  // >= -24
-    const uint32_t p = (uint32_t) (k + 127) << 23;
-    return (float) m * __builtin_bit_cast(float, p);
+// The scales of one block of 256 activations whose largest magnitude is amax: q = rint(x * iscale) and x is about
+// scale * q. scale * q is, bit for bit, d * qs of quantize_row_q8_K, which scales by the signed extreme to -127: that
+// only flips the sign of both. A zero block has iscale and scale 0. Kernel and host use this one text.
+inline __attribute__((always_inline)) float ggml_sycl_q4_int4_iscale(float amax) {
+    return amax > 0.f ? 127.f / amax : 0.f;
 }
 
-// The scale of one activation row whose largest magnitude is amax: fp16(max(amax / 127, 2^-24)), as
-// qat_quantization_spec.json stores it.
-inline __attribute__((always_inline)) float ggml_sycl_q4_int4_row_scale(float amax) {
-    float s = amax / 127.f;
-    if (s < 0x1p-24f) {
-        s = 0x1p-24f;
-    }
-    return ggml_sycl_q4_int4_fp16_round(s);
+inline __attribute__((always_inline)) float ggml_sycl_q4_int4_scale(float iscale) {
+    return iscale > 0.f ? 1.f / iscale : 0.f;
 }
 
 // Whether the route runs when GGML_SYCL_Q4_K_INT4_ROWS is not set. It stays off until the quality of int8 activations
@@ -179,44 +158,44 @@ constexpr int ggml_sycl_q4_int4_chunks(int k) {
                                                                      ggml_sycl_q4_int4_chunks_max;
 }
 
-// From the card sweep of 2026-12-26 on the Arc Pro B70 (split 1, 2, 4, 8, 16 and prefetch 0, 1, 2, 4 at 8 and 16
-// rows), by shape and row count; other shapes take as many parts as fill about 2048 threads. A thread of a part holds
-// chunks * groups * 512 B of the work-group's shared local memory, so more rows need more parts to keep that at or
-// below 4 KiB a thread. The split changes speed only, never a bit of the result.
-inline ggml_sycl_q4_int4_split ggml_sycl_q4_int4_pick_split(int k, int n, int rows) {
-    const int               groups = ggml_sycl_q4_int4_groups(rows);
-    const bool              few    = rows <= 11;
-    ggml_sycl_q4_int4_split split  = { 1, 0 };
-    if (k == 6656 && n == 19968) {
-        split = few ? ggml_sycl_q4_int4_split{ 1, 2 } : ggml_sycl_q4_int4_split{ 4, 2 };
-    } else if (k == 19968 && n == 6656) {
-        split = few ? ggml_sycl_q4_int4_split{ 1, 2 } : ggml_sycl_q4_int4_split{ 2, 2 };
-    } else if (k == 6656 && n == 4096) {
-        split = { 4, 0 };
-    } else if (k == 4096 && n == 6656) {
-        split = few ? ggml_sycl_q4_int4_split{ 4, 0 } : ggml_sycl_q4_int4_split{ 2, 0 };
-    } else {
-        while (split.parts * 2 <= ggml_sycl_q4_int4_chunks(k) && (int64_t) (n / 16) * split.parts < 2048) {
-            split.parts *= 2;
+// The fewest 256-blocks a thread should run over, when there are threads enough without more parts.
+constexpr int ggml_sycl_q4_int4_run_min = 12;
+
+// The split of a product on a device of `units` execution units. The kernels use the large register file, so a unit
+// runs 4 of their threads; a product of one part has a thread per 16 outputs.
+//  - As many 16-output tiles as threads or more: as many parts as K allows, so the threads that finish last are short.
+//  - Fewer: parts only while each keeps a run of ggml_sycl_q4_int4_run_min blocks (a short run spends its time starting
+//    and in the reduction), and then as many as it takes to give a quarter of the threads work.
+// The constants are from the sweep on the Arc Pro B70 (256 units, 2026-12-26, llama.cpp-54rz; prefetch 2 was best or
+// equal at every shape), whose best part count this gives for the six product shapes of Glimmer 30B. Other devices
+// follow the rule; they were not swept. The split changes speed only, never a bit of the result.
+// A thread of a part also holds chunks * groups * 512 B of the work-group's shared local memory, so more rows need more
+// parts to keep that at or below 4 KiB a thread.
+inline ggml_sycl_q4_int4_split ggml_sycl_q4_int4_pick_split(int k, int n, int rows, int units) {
+    const int chunks = ggml_sycl_q4_int4_chunks(k), blocks = k / ggml_sycl_q4_int4_qk, tiles = n / 16;
+    const int threads = 4 * units, groups = ggml_sycl_q4_int4_groups(rows);
+    int       parts = chunks;
+    if (tiles < threads) {
+        parts = 1;
+        while (parts * 2 <= chunks && blocks / (parts * 2) >= ggml_sycl_q4_int4_run_min) {
+            parts *= 2;
+        }
+        while (parts * 2 <= chunks && tiles * parts < threads / 4) {
+            parts *= 2;
         }
     }
     const int least = groups <= 2 ? 1 : groups <= 4 ? 2 : 4;
-    if (split.parts < least) {
-        split.parts = least;
+    if (parts < least) {
+        parts = least;
     }
-    if (split.parts > ggml_sycl_q4_int4_chunks(k)) {
-        split.parts = ggml_sycl_q4_int4_chunks(k);
-    }
-    return split;
+    return { parts < chunks ? parts : chunks, 2 };
 }
 
 // The scratch of one rounded activation input of `rows` rows and k columns, byte offsets from a 64-byte aligned base:
-// q int8 [rows][k], sa float [mr] (the row scales), sum float [k / 256][mr] (the sum of each row's q per block) and
-// block_max float [rows][k / 256] (work space of the rounding). mr is rows rounded up to 8.
+// q int8 [rows][k], then the side data float [k / 256][groups][16], for every block and group of 8 rows the 8 sums of q
+// and the 8 scales.
 struct ggml_sycl_q4_int4_scratch {
-    size_t sa;
-    size_t sum;
-    size_t block_max;
+    size_t side;
     size_t bytes;
 };
 
@@ -225,12 +204,9 @@ constexpr size_t ggml_sycl_q4_int4_align(size_t n) {
 }
 
 inline ggml_sycl_q4_int4_scratch ggml_sycl_q4_int4_scratch_layout(int k, int rows) {
-    const size_t              mr = (size_t) 8 * ggml_sycl_q4_int4_groups(rows);
-    const size_t              kb = (size_t) (k / ggml_sycl_q4_int4_qk);
+    const size_t              blocks = (size_t) (k / ggml_sycl_q4_int4_qk);
     ggml_sycl_q4_int4_scratch s{};
-    s.sa        = ggml_sycl_q4_int4_align((size_t) rows * k);
-    s.sum       = s.sa + ggml_sycl_q4_int4_align(mr * sizeof(float));
-    s.block_max = s.sum + ggml_sycl_q4_int4_align(kb * mr * sizeof(float));
-    s.bytes     = s.block_max + ggml_sycl_q4_int4_align((size_t) rows * kb * sizeof(float));
+    s.side  = ggml_sycl_q4_int4_align((size_t) rows * k);
+    s.bytes = s.side + ggml_sycl_q4_int4_align(blocks * ggml_sycl_q4_int4_groups(rows) * 16 * sizeof(float));
     return s;
 }

@@ -6,8 +6,9 @@
 // Ops, so the offsets, the block and row bookkeeping and the order of the float sum are checked on the host.
 //
 // The float order of an output: K is cut into `chunks` ranges of blocks; a chunk is summed from zero in block order
-// (per block F = fma(dot, s, F), F = fma(sum, -m, F)); the chunk sums are added in chunk order; the row scale is
-// applied once. `parts` threads take the chunks in runs, so no bit depends on the split or on the rows of the pass.
+// (per block u = fma(dot, s, sum * -m), F = fma(u, sa, F), with sa the scale of the row's 256 activations of the block);
+// the chunk sums are added in chunk order. `parts` threads take the chunks in runs, so no bit depends on the split or on
+// the rows of the pass.
 
 #include "q4-int4-plan.hpp"
 
@@ -44,8 +45,8 @@ constexpr int tiles_held(int groups) {
 }
 
 // Ops supplies: Block (header and the eight 4-dword payload columns of 16 weight blocks), Nib (a dpas B operand),
-// ATile (the two dpas A operands of 8 rows and 64 columns), Acc (int32 [8 rows][16 outputs]), Sum (8 row sums),
-// Scale (s and m of the 16 outputs) and F (float [8][16]).
+// ATile (the two dpas A operands of 8 rows and 64 columns), Acc (int32 [8 rows][16 outputs]), Side (the sums of q and
+// the scales of 8 rows in one block), Scale (s and m of the 16 outputs) and F (float [8][16]).
 template <int G, bool Double, class Ops> struct tile_program {
     const Ops &         o;
     typename Ops::F     f[G];
@@ -80,9 +81,9 @@ template <int G, bool Double, class Ops> struct tile_program {
         o.scales(b, s);
         GGML_SYCL_Q4_INT4_UNROLL
         for (int g = 0; g < G; ++g) {
-            typename Ops::Sum sum;
-            o.load_sum(sum, ib, g);
-            o.add(f[g], acc[g], s, sum);
+            typename Ops::Side side;
+            o.load_side(side, ib, g);
+            o.add(f[g], acc[g], s, side);
         }
     }
 

@@ -1,10 +1,10 @@
 // Q4_K int4 few-row product. See q4-int4-rows.hpp for the contract.
 //
-// The rounding is two plain SYCL kernels: the largest magnitude of every 256-block, then per block the row scale
-// (amax / 127 as fp16, at least 2^-24, as qat_quantization_spec.json stores it), the int8 values and their sum. The
-// product is one ESIMD kernel: a thread owns 16 outputs and a run of chunks of K, reads the weight's blocks with 2D
-// loads and the int8 activations of up to 64 rows, multiplies with dpas.8x8 into int32 (exact per block), scales per
-// block in fp32 and leaves each chunk's sum in shared local memory, where part 0 adds them in order.
+// The rounding is one plain SYCL kernel, a work-group per row and 256 columns: the largest magnitude, the int8 values,
+// their sum and the scale (ggml_sycl_q4_int4_iscale). The product is one ESIMD kernel: a thread owns 16 outputs and a
+// run of chunks of K, reads the weight's blocks with 2D loads and the int8 activations of up to 64 rows, multiplies
+// with dpas.8x8 into int32 (exact per block), scales per block in fp32 and leaves each chunk's sum in shared local
+// memory, where part 0 adds them in order.
 // This TU is compiled with -fp-model=precise (CMakeLists.txt), like the other prompt kernels.
 #include "q4-int4-rows.hpp"
 
@@ -24,71 +24,45 @@ namespace xmx   = sycl::ext::intel::esimd::xmx;
 namespace ex    = sycl::ext::oneapi::experimental;
 using U         = uint32_t;
 
-static sycl::event round_max(sycl::queue & q, const float * x, float * bmax, int rows, int k) {
-    const int kb = k / QK;
+// Rounds x [rows][k] into aq and writes side [k / 256][groups][16] (ggml_sycl_q4_int4_scratch_layout). The side data
+// of rows that pad a group of 8 is left unwritten: no stored output reads it.
+static sycl::event round_rows(sycl::queue & q, const float * x, int8_t * aq, float * side, int rows, int k) {
+    const int kb = k / QK, groups = ggml_sycl_q4_int4_groups(rows);
     return q.parallel_for(sycl::nd_range<1>(size_t(rows) * kb * 16, 16),
                           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                              const auto    sg   = it.get_sub_group();
-                              const int     unit = (int) it.get_group(0);
-                              const int     lane = (int) sg.get_local_linear_id();
-                              const float * p    = x + size_t(unit / kb) * k + size_t(unit % kb) * QK;
-                              float         m    = 0.f;
+                              const auto   sg   = it.get_sub_group();
+                              const int    unit = (int) it.get_group(0);
+                              const int    lane = (int) sg.get_local_linear_id();
+                              const int    row = unit / kb, ib = unit % kb;
+                              const size_t at   = size_t(row) * k + size_t(ib) * QK;
+                              float        amax = 0.f;
                               for (int j = 0; j < QK / 16; ++j) {
-                                  m = sycl::fmax(m, sycl::fabs(p[j * 16 + lane]));
+                                  amax = sycl::fmax(amax, sycl::fabs(x[at + j * 16 + lane]));
                               }
-                              m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
-                              if (lane == 0) {
-                                  bmax[unit] = m;
-                              }
-                          });
-}
-
-static sycl::event round_quantize(sycl::queue & q,
-                                  const float * x,
-                                  const float * bmax,
-                                  int8_t *      aq,
-                                  float *       sa,
-                                  float *       sum,
-                                  int           rows,
-                                  int           k) {
-    const int kb = k / QK, mr = 8 * ggml_sycl_q4_int4_groups(rows);
-    return q.parallel_for(sycl::nd_range<1>(size_t(rows) * kb * 16, 16),
-                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                              const auto sg   = it.get_sub_group();
-                              const int  unit = (int) it.get_group(0);
-                              const int  lane = (int) sg.get_local_linear_id();
-                              const int  row = unit / kb, ib = unit % kb;
-                              float      amax = 0.f;
-                              for (int i = lane; i < kb; i += 16) {
-                                  amax = sycl::fmax(amax, bmax[row * kb + i]);
-                              }
-                              amax             = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
-                              const float  s   = ggml_sycl_q4_int4_row_scale(amax);
-                              const size_t at  = size_t(row) * k + size_t(ib) * QK;
-                              int          acc = 0;
+                              amax               = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                              const float iscale = ggml_sycl_q4_int4_iscale(amax);
+                              int         acc    = 0;
                               for (int j = 0; j < QK / 16; ++j) {
-                                  const float v = sycl::clamp(sycl::rint(x[at + j * 16 + lane] / s), -127.f, 127.f);
+                                  const float v          = sycl::rint(x[at + j * 16 + lane] * iscale);
                                   aq[at + j * 16 + lane] = (int8_t) v;
                                   acc += (int) v;
                               }
                               acc = sycl::reduce_over_group(sg, acc, sycl::plus<int>());
                               if (lane == 0) {
-                                  sum[ib * mr + row] = (float) acc;
-                                  if (ib == 0) {
-                                      sa[row] = s;
-                                  }
+                                  float * out      = side + (size_t(ib) * groups + row / 8) * 16;
+                                  out[row % 8]     = (float) acc;
+                                  out[8 + row % 8] = ggml_sycl_q4_int4_scale(iscale);
                               }
                           });
 }
 
 // The device Ops of tile_program (tests/test-sycl-q4-int4.cpp has the host form of the same operations).
 struct esimd_ops {
-    const U *     w;    // weight blocks [n][k / 256]
-    const U *     aq;   // int8 activations [m][k]
-    const float * sum;  // [k / 256][mr]
-    const float * sa;   // [mr]
-    float *       out;  // [m][n]
-    int           k, n, m, mr, col, ahead;
+    const U *     w;     // weight blocks [n][k / 256]
+    const U *     aq;    // int8 activations [m][k]
+    const float * side;  // [k / 256][groups][16]
+    float *       out;   // [m][n]
+    int           k, n, m, groups, col, ahead;
 
     struct Block {
         esimd::simd<U, 64> hdr;
@@ -102,7 +76,7 @@ struct esimd_ops {
     using Nib   = esimd::simd<U, 128>;
     using ATile = esimd::simd<U, 128>;
     using Acc   = esimd::simd<int, 128>;
-    using Sum   = esimd::simd<float, 8>;
+    using Side  = esimd::simd<float, 16>;  // the sums of q of 8 rows in a block, then their scales
     using F     = esimd::simd<float, 128>;
 
     static constexpr auto L1 = xe::cache_hint::uncached;
@@ -172,19 +146,21 @@ struct esimd_ops {
         s.mm                        = dmin * esimd::simd<float, 16>(mn & U(63));
     }
 
-    ESIMD_INLINE void load_sum(Sum & s, int ib, int g) const {
-        s = esimd::block_load<float, 8>(sum + size_t(ib) * mr + 8 * g);
+    ESIMD_INLINE void load_side(Side & s, int ib, int g) const {
+        s = esimd::block_load<float, 16>(side + (size_t(ib) * groups + g) * 16);
     }
 
     ESIMD_INLINE void zero(F & f) const { f = 0.f; }
 
-    ESIMD_INLINE void add(F & f, const Acc & acc, const Scale & s, const Sum & sm) const {
-        const F fa    = F(acc);
-        const F s8    = s.s.template replicate<8>();
-        const F m8    = esimd::simd<float, 16>(-s.mm).template replicate<8>();
-        const F sum16 = sm.template replicate_vs_w_hs<8, 1, 16, 0>(0);
-        f             = xe::fma(fa, s8, f);
-        f             = xe::fma(sum16, m8, f);
+    ESIMD_INLINE void add(F & f, const Acc & acc, const Scale & s, const Side & sd) const {
+        const F fa  = F(acc);
+        const F s8  = s.s.template replicate<8>();
+        const F m8  = esimd::simd<float, 16>(-s.mm).template replicate<8>();
+        const F sum = sd.template replicate_vs_w_hs<8, 1, 16, 0>(0);  // each row's, over its 16 outputs
+        const F sa  = sd.template replicate_vs_w_hs<8, 1, 16, 0>(8);
+        F       u   = sum * m8;
+        u           = xe::fma(fa, s8, u);
+        f           = xe::fma(u, sa, f);
     }
 
     ESIMD_INLINE unsigned slm_at(int chunk, int g, int G) const { return (unsigned) (chunk * G + g) * 512u; }
@@ -207,9 +183,8 @@ struct esimd_ops {
     }
 
     ESIMD_INLINE void store(const F & f, int g) const {
-        esimd::simd<float, 8> r = esimd::block_load<float, 8>(sa + 8 * g);
-        const F               v = f * F(r.template replicate_vs_w_hs<8, 1, 16, 0>(0));
-        const unsigned        p = 4u * (unsigned) n;
+        F              v = f;  // the store takes a vector that is not const
+        const unsigned p = 4u * (unsigned) n;
         xe::lsc_store_2d<float, 16, 8>(out, p - 1, m - 1, p - 1, col, 8 * g, v);
     }
 };
@@ -238,29 +213,24 @@ sycl::event ggml_sycl_q4_int4_round(sycl::queue & q, const float * x, int k, int
     using namespace ggml_sycl_q4_int4;
     const ggml_sycl_q4_int4_scratch at   = ggml_sycl_q4_int4_scratch_layout(k, rows);
     auto *                          base = static_cast<uint8_t *>(scratch);
-    auto *                          aq   = reinterpret_cast<int8_t *>(base);
-    auto *                          sa   = reinterpret_cast<float *>(base + at.sa);
-    auto *                          sum  = reinterpret_cast<float *>(base + at.sum);
-    auto *                          bmax = reinterpret_cast<float *>(base + at.block_max);
-    round_max(q, x, bmax, rows, k);
-    return round_quantize(q, x, bmax, aq, sa, sum, rows, k);
+    return round_rows(q, x, reinterpret_cast<int8_t *>(base), reinterpret_cast<float *>(base + at.side), rows, k);
 }
 
 sycl::event
 ggml_sycl_q4_int4_product(sycl::queue & q, const void * w, const void * scratch, float * out, int k, int n, int rows) {
     using namespace ggml_sycl_q4_int4;
     const ggml_sycl_q4_int4_scratch at    = ggml_sycl_q4_int4_scratch_layout(k, rows);
-    const ggml_sycl_q4_int4_split   split = ggml_sycl_q4_int4_pick_split(k, n, rows);
+    const int                       units = (int) q.get_device().get_info<sycl::info::device::max_compute_units>();
+    const ggml_sycl_q4_int4_split   split = ggml_sycl_q4_int4_pick_split(k, n, rows, units);
     const auto *                    base  = static_cast<const uint8_t *>(scratch);
     const esimd_ops                 o{ static_cast<const U *>(w),
                        reinterpret_cast<const U *>(base),
-                       reinterpret_cast<const float *>(base + at.sum),
-                       reinterpret_cast<const float *>(base + at.sa),
+                       reinterpret_cast<const float *>(base + at.side),
                        out,
                        k,
                        n,
                        rows,
-                       8 * ggml_sycl_q4_int4_groups(rows),
+                       ggml_sycl_q4_int4_groups(rows),
                        0,
                        split.prefetch };
     switch (ggml_sycl_q4_int4_groups(rows)) {

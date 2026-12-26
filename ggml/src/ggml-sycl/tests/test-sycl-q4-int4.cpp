@@ -1,5 +1,5 @@
 // Host-only checks of the Q4_K int4 few-row route (llama.cpp-54rz): the switch, the one-scale record made from the
-// pieces of an upload, the split table, the scratch layout, the activation scale, and the kernel's thread program over
+// pieces of an upload, the split rule, the scratch layout, the activation scales, and the kernel's thread program over
 // host operations. The program is compared bit for bit with a reference that sums in the order the program states, and
 // row r of an M-row product with the one-row product of that row, for every M and every split. No device.
 #include "q4-int4-plan.hpp"
@@ -7,6 +7,7 @@
 
 #define GGML_COMMON_DECL_C  // block.d and block.dmin, as ggml-quants.c reads them
 #include "ggml-common.h"
+#include "ggml-quants.h"    // quantize_row_q8_K_ref, the rule of the CPU backend
 #include "ggml.h"
 
 #include <algorithm>
@@ -188,58 +189,100 @@ static void check_scan() {
     }
 }
 
+// The activation scales are one per 256 columns, and their values are those of the CPU backend: scale * q is d * qs of
+// quantize_row_q8_K, which scales by the signed extreme to -127 and so flips the sign of both.
 static void check_rounding() {
-    size_t tested = 0, bad = 0;
-    auto   one = [&](float x) {
-        const float want = ggml_fp16_to_fp32(ggml_fp32_to_fp16(x));
-        bad += ggml_sycl_q4_int4_fp16_round(x) != want;
-        ++tested;
-    };
-    // Every positive finite fp16 value, the midpoint to the next one and the floats on either side of it.
-    for (uint32_t h = 0; h < 0x7bff; ++h) {
-        const float lo = ggml_fp16_to_fp32((ggml_fp16_t) h), hi = ggml_fp16_to_fp32((ggml_fp16_t) (h + 1));
-        const float mid = lo + (hi - lo) / 2;
-        one(lo);
-        one(mid);
-        one(std::nextafter(mid, 0.f));
-        one(std::nextafter(mid, 1e9f));
+    std::mt19937                          rng(7);
+    std::normal_distribution<float>       norm(0.f, 1.f);
+    std::uniform_real_distribution<float> mag(-20.f, 20.f);
+    size_t                                values = 0, bad = 0;
+    for (int trial = 0; trial < 4000; ++trial) {
+        float       x[QK];
+        const float m = std::pow(2.f, mag(rng));
+        for (float & v : x) {
+            v = m * norm(rng);
+        }
+        if (trial % 7 == 0) {  // ties: values on half steps of the scale
+            for (int i = 0; i < QK; ++i) {
+                x[i] = (float) ((i % 255) - 127) * 0.5f * m;
+            }
+        } else if (trial % 11 == 0) {
+            std::memset(x, 0, sizeof(x));
+        } else if (trial % 5 == 0) {
+            x[trial % QK] = -100.f * m;  // the extreme is negative
+        }
+        float amax = 0.f;
+        for (const float v : x) {
+            amax = std::fmax(amax, std::fabs(v));
+        }
+        const float iscale = ggml_sycl_q4_int4_iscale(amax);
+        const float scale  = ggml_sycl_q4_int4_scale(iscale);
+        block_q8_K  want;
+        quantize_row_q8_K_ref(x, &want, QK);
+        for (int i = 0; i < QK; ++i) {
+            const float q = std::nearbyint(x[i] * iscale);
+            bad += scale * q != want.d * (float) want.qs[i] || std::fabs(q) > 127.f;
+            ++values;
+        }
     }
-    CHECK(bad == 0, "fp16 rounding differs from ggml for %zu of %zu values", bad, tested);
-    CHECK(ggml_sycl_q4_int4_row_scale(0.f) == 0x1p-24f, "scale of a zero row %a", ggml_sycl_q4_int4_row_scale(0.f));
-    CHECK(ggml_sycl_q4_int4_row_scale(127.f) == 1.f, "scale of amax 127 %a", ggml_sycl_q4_int4_row_scale(127.f));
+    CHECK(bad == 0, "%zu of %zu values differ from quantize_row_q8_K", bad, values);
+    std::printf("activation scales vs quantize_row_q8_K: %zu values\n", values);
 }
 
 static void check_split() {
+    // The shapes of the sweep on the B70 (256 execution units, 2026-12-26) at 8 and 16 rows, with the part count that
+    // was fastest or within noise there.
+    const struct {
+        int k, n, parts;
+    } swept[] = {
+        { 6656,  19968,  4 },
+        { 19968, 6656,   4 },
+        { 6656,  256,    4 },
+        { 6656,  202048, 4 },
+        { 6656,  4096,   2 },
+        { 4096,  6656,   1 },
+    };
+
+    for (const auto & w : swept) {
+        for (const int rows : { 8, 16 }) {
+            const ggml_sycl_q4_int4_split s = ggml_sycl_q4_int4_pick_split(w.k, w.n, rows, 256);
+            CHECK(s.parts == w.parts && s.prefetch == 2, "k=%d n=%d rows=%d: parts %d prefetch %d, swept %d and 2", w.k,
+                  w.n, rows, s.parts, s.prefetch, w.parts);
+        }
+    }
     size_t cases = 0;
-    for (int k = QK; k <= 19968; k += QK) {
-        for (int n : { 16, 32, 4096, 6656, 19968, 32768 }) {
-            for (int rows = 1; rows <= ROWS_MAX; ++rows) {
-                const ggml_sycl_q4_int4_split s      = ggml_sycl_q4_int4_pick_split(k, n, rows);
-                const int                     chunks = ggml_sycl_q4_int4_chunks(k);
-                const int                     bytes  = chunks * ggml_sycl_q4_int4_groups(rows) * 512;
-                CHECK(s.parts >= 1 && s.parts <= chunks && s.prefetch >= 0, "k=%d n=%d rows=%d: parts %d of %d", k, n,
-                      rows, s.parts, chunks);
-                CHECK(bytes <= s.parts * 4096, "k=%d n=%d rows=%d: %d B of SLM for %d threads", k, n, rows, bytes,
-                      s.parts);
-                ++cases;
+    for (const int units : { 0, 1, 96, 128, 256, 512 }) {
+        for (int k = QK; k <= 19968; k += QK) {
+            for (int n : { 16, 32, 4096, 6656, 19968, 32768 }) {
+                for (int rows = 1; rows <= ROWS_MAX; ++rows) {
+                    const ggml_sycl_q4_int4_split s      = ggml_sycl_q4_int4_pick_split(k, n, rows, units);
+                    const int                     chunks = ggml_sycl_q4_int4_chunks(k);
+                    const int                     bytes  = chunks * ggml_sycl_q4_int4_groups(rows) * 512;
+                    CHECK(s.parts >= 1 && s.parts <= chunks && s.prefetch >= 0,
+                          "k=%d n=%d rows=%d units=%d: parts %d of %d", k, n, rows, units, s.parts, chunks);
+                    CHECK(bytes <= s.parts * 4096, "k=%d n=%d rows=%d: %d B of SLM for %d threads", k, n, rows, bytes,
+                          s.parts);
+                    ++cases;
+                }
             }
         }
     }
-    std::printf("split table: %zu shape and row cases\n", cases);
+    std::printf("split rule: %zu device, shape and row cases\n", cases);
 }
 
 static void check_scratch_layout() {
     for (int k : { 256, 512, 4096, 6656, 19968 }) {
         for (int rows = 1; rows <= ROWS_MAX; ++rows) {
-            const ggml_sycl_q4_int4_scratch s  = ggml_sycl_q4_int4_scratch_layout(k, rows);
-            const size_t                    mr = 8 * (size_t) ggml_sycl_q4_int4_groups(rows);
-            const size_t                    kb = (size_t) k / QK;
-            CHECK(s.sa >= (size_t) rows * k && s.sum >= s.sa + mr * 4 && s.block_max >= s.sum + kb * mr * 4 &&
-                      s.bytes >= s.block_max + rows * kb * 4,
+            const ggml_sycl_q4_int4_scratch s      = ggml_sycl_q4_int4_scratch_layout(k, rows);
+            const size_t                    groups = (size_t) ggml_sycl_q4_int4_groups(rows);
+            const size_t                    kb     = (size_t) k / QK;
+            CHECK(s.side >= (size_t) rows * k && s.bytes >= s.side + kb * groups * 16 * sizeof(float),
                   "k=%d rows=%d: regions overlap", k, rows);
-            CHECK(((s.sa | s.sum | s.block_max | s.bytes) & 63) == 0, "k=%d rows=%d: not 64-byte aligned", k, rows);
-            // The Q8_1 buffer holds 9/8 bytes a column a row; a pass fits what 8 rows of the same width take there.
-            CHECK(s.bytes <= (size_t) (rows < 8 ? 8 : rows) * k * 9 / 8, "k=%d rows=%d: %zu bytes", k, rows, s.bytes);
+            CHECK(((s.side | s.bytes) & 63) == 0, "k=%d rows=%d: not 64-byte aligned", k, rows);
+            // The Q8_1 buffer holds 9/8 bytes a column a row. A routed pass (2 rows and up) fits what its own rows take
+            // there; a smaller one fits what 8 rows do.
+            const size_t q8_1 = (size_t) (rows < ggml_sycl_q4_int4_rows_min ? 8 : rows) * k * 9 / 8;
+            CHECK(s.bytes <= q8_1, "k=%d rows=%d: %zu bytes of %zu", k, rows, s.bytes, q8_1);
         }
     }
 }
@@ -247,37 +290,36 @@ static void check_scratch_layout() {
 // ---- the thread program over host operations -----------------------------------------------------------------
 
 struct host_activations {
-    int                 rows, k, mr;
-    std::vector<int8_t> q;    // [rows][k]
-    std::vector<float>  sa;   // [mr]
-    std::vector<float>  sum;  // [k / 256][mr]
+    int                 rows, k, groups;
+    std::vector<int8_t> q;     // [rows][k]
+    std::vector<float>  side;  // [k / 256][groups][16]: the sums of q of a group's 8 rows, then their scales
 };
 
-// The arithmetic of the two rounding kernels. Padding rows of sa and sum are NaN: the device leaves them unwritten.
+// The arithmetic of the rounding kernel. Padding rows of the side data are NaN: the device leaves them unwritten.
 static host_activations round_rows(const float * x, int rows, int k) {
     host_activations a;
-    a.rows = rows;
-    a.k    = k;
-    a.mr   = 8 * ggml_sycl_q4_int4_groups(rows);
+    a.rows   = rows;
+    a.k      = k;
+    a.groups = ggml_sycl_q4_int4_groups(rows);
     a.q.assign((size_t) rows * k, 0);
-    a.sa.assign(a.mr, std::numeric_limits<float>::quiet_NaN());
-    a.sum.assign((size_t) (k / QK) * a.mr, std::numeric_limits<float>::quiet_NaN());
+    a.side.assign((size_t) (k / QK) * a.groups * 16, std::numeric_limits<float>::quiet_NaN());
     for (int r = 0; r < rows; ++r) {
-        const float * row  = x + (size_t) r * k;
-        float         amax = 0.f;
-        for (int i = 0; i < k; ++i) {
-            amax = std::fmax(amax, std::fabs(row[i]));
-        }
-        const float s = ggml_sycl_q4_int4_row_scale(amax);
-        a.sa[r]       = s;
         for (int ib = 0; ib < k / QK; ++ib) {
-            int acc = 0;
-            for (int i = ib * QK; i < (ib + 1) * QK; ++i) {
-                const float v           = std::min(127.f, std::max(-127.f, std::nearbyint(row[i] / s)));
-                a.q[(size_t) r * k + i] = (int8_t) v;
-                acc += (int) v;
+            const float * v    = x + (size_t) r * k + (size_t) ib * QK;
+            float         amax = 0.f;
+            for (int i = 0; i < QK; ++i) {
+                amax = std::fmax(amax, std::fabs(v[i]));
             }
-            a.sum[(size_t) ib * a.mr + r] = (float) acc;
+            const float iscale = ggml_sycl_q4_int4_iscale(amax);
+            int         acc    = 0;
+            for (int i = 0; i < QK; ++i) {
+                const float q                              = std::nearbyint(v[i] * iscale);
+                a.q[(size_t) r * k + (size_t) ib * QK + i] = (int8_t) q;
+                acc += (int) q;
+            }
+            float * side    = a.side.data() + ((size_t) ib * a.groups + r / 8) * 16;
+            side[r % 8]     = (float) acc;
+            side[8 + r % 8] = ggml_sycl_q4_int4_scale(iscale);
         }
     }
     return a;
@@ -288,11 +330,10 @@ static host_activations round_rows(const float * x, int rows, int k) {
 struct host_ops {
     const block_q4_K * w;
     const int8_t *     aq;
-    const float *      sum;
-    const float *      sa;
-    float *            out;  // [rows][n]
-    float *            slm;  // [chunks][G][128]
-    int                k, n, rows, mr, col;
+    const float *      side;  // [k / 256][groups][16]
+    float *            out;   // [rows][n]
+    float *            slm;   // [chunks][G][128]
+    int                k, n, rows, col;
 
     struct Block {
         uint32_t hdr[64];
@@ -311,8 +352,8 @@ struct host_ops {
         int32_t v[128] = {};  // [8 rows][16 outputs]
     };
 
-    struct Sum {
-        float v[8];
+    struct Side {
+        float sum[8], scale[8];
     };
 
     struct Scale {
@@ -395,7 +436,10 @@ struct host_ops {
         }
     }
 
-    void load_sum(Sum & s, int ib, int g) const { std::memcpy(s.v, sum + (size_t) ib * mr + 8 * g, sizeof(s.v)); }
+    void load_side(Side & s, int ib, int g) const {
+        static_assert(sizeof(Side) == 16 * sizeof(float), "8 sums, then 8 scales");
+        std::memcpy(&s, side + ((size_t) ib * ggml_sycl_q4_int4_groups(rows) + g) * 16, sizeof(s));
+    }
 
     void zero(F & f) const {
         for (float & v : f.v) {
@@ -403,12 +447,12 @@ struct host_ops {
         }
     }
 
-    void add(F & f, const Acc & acc, const Scale & s, const Sum & sm) const {
+    void add(F & f, const Acc & acc, const Scale & s, const Side & sd) const {
         for (int r = 0; r < 8; ++r) {
             for (int o = 0; o < 16; ++o) {
-                float & v = f.v[r * 16 + o];
-                v         = std::fma((float) acc.v[r * 16 + o], s.s[o], v);
-                v         = std::fma(sm.v[r], -s.mm[o], v);
+                float &     v = f.v[r * 16 + o];
+                const float u = std::fma((float) acc.v[r * 16 + o], s.s[o], sd.sum[r] * -s.mm[o]);
+                v             = std::fma(u, sd.scale[r], v);
             }
         }
     }
@@ -432,7 +476,7 @@ struct host_ops {
     void store(const F & f, int g) const {
         for (int r = 0; r < 8 && 8 * g + r < rows; ++r) {
             for (int o = 0; o < 16 && col + o < n; ++o) {
-                out[(size_t) (8 * g + r) * n + col + o] = f.v[r * 16 + o] * sa[8 * g + r];
+                out[(size_t) (8 * g + r) * n + col + o] = f.v[r * 16 + o];
             }
         }
     }
@@ -459,7 +503,7 @@ static std::vector<float> host_product(const std::vector<block_q4_K> & w,
                                        int                             parts) {
     const host_activations a = round_rows(x, rows, k);
     std::vector<float>     out((size_t) rows * n, std::numeric_limits<float>::quiet_NaN());
-    host_ops o{ w.data(), a.q.data(), a.sum.data(), a.sa.data(), out.data(), nullptr, k, n, rows, a.mr, 0 };
+    host_ops               o{ w.data(), a.q.data(), a.side.data(), out.data(), nullptr, k, n, rows, 0 };
     switch (ggml_sycl_q4_int4_groups(rows)) {
         case 1:
             host_tiles<1>(o, parts);
@@ -511,12 +555,12 @@ static std::vector<float> reference_row(const std::vector<block_q4_K> & w, const
                 }
                 const float s  = ggml_fp16_to_fp32(b.d) * (float) (b.scales[0] & 63);
                 const float mm = ggml_fp16_to_fp32(b.dmin) * (float) (b.scales[4] & 63);
-                f              = std::fma((float) dot, s, f);
-                f              = std::fma(a.sum[(size_t) ib * a.mr], -mm, f);
+                const float u  = std::fma((float) dot, s, a.side[(size_t) ib * 16] * -mm);
+                f              = std::fma(u, a.side[(size_t) ib * 16 + 8], f);
             }
             total = c == 0 ? f : total + f;
         }
-        out[o] = total * a.sa[0];
+        out[o] = total;
     }
     return out;
 }
@@ -619,6 +663,59 @@ static void check_tile_program() {
     CHECK(diff > 0 && elsewhere == 0, "control: %zu values differ, %zu outside output 21", diff, elsewhere);
 }
 
+// rms(got - want) / rms(want)
+static double rms_error(const std::vector<float> & got, const std::vector<double> & want) {
+    double e = 0.0, r = 0.0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        const double d = (double) got[i] - want[i];
+        e += d * d;
+        r += want[i] * want[i];
+    }
+    return std::sqrt(e / r);
+}
+
+// One value of a block 100 times larger than the rest, under a weight that is zero in that block. A scale per 256
+// columns keeps the other blocks' values; one scale per row rounds them to a few steps, which this check must see.
+static void check_outlier() {
+    const int               k = 1280, n = 64, rows = 8, big = 2;
+    std::vector<block_q4_K> w = make_weight(k, n, 11);
+    for (int o = 0; o < n; ++o) {
+        block_q4_K & b = w[(size_t) o * (k / QK) + big];
+        std::memset(&b, 0, sizeof(b));
+    }
+    std::mt19937                    rng(12);
+    std::normal_distribution<float> norm(0.f, 1.f);
+    std::vector<float>              x((size_t) rows * k), per_row(x.size());
+    for (float & v : x) {
+        v = norm(rng);
+    }
+    for (int r = 0; r < rows; ++r) {
+        x[(size_t) r * k + big * QK + 7] = 300.f;
+        for (int i = 0; i < k; ++i) {  // one scale for the whole row
+            per_row[(size_t) r * k + i] = std::nearbyint(x[(size_t) r * k + i] * (127.f / 300.f)) * (300.f / 127.f);
+        }
+    }
+    std::vector<double> want((size_t) rows * n);
+    std::vector<float>  row_scaled(want.size()), dense(k);
+    for (int o = 0; o < n; ++o) {
+        dequantize_row_q4_K(&w[(size_t) o * (k / QK)], dense.data(), k);
+        for (int r = 0; r < rows; ++r) {
+            double exact = 0.0, coarse = 0.0;
+            for (int i = 0; i < k; ++i) {
+                exact += (double) dense[i] * x[(size_t) r * k + i];
+                coarse += (double) dense[i] * per_row[(size_t) r * k + i];
+            }
+            want[(size_t) r * n + o]       = exact;
+            row_scaled[(size_t) r * n + o] = (float) coarse;
+        }
+    }
+    const double error = rms_error(host_product(w, x.data(), rows, k, n, 2), want);
+    const double row   = rms_error(row_scaled, want);
+    CHECK(error < 0.02, "a value 100 times its block: the product is %.3f (rms) off the exact one", error);
+    CHECK(row > 0.1, "control: one scale per row is only %.3f (rms) off, so the check above could not see it", row);
+    std::printf("outlier: per 256 columns %.4f, one scale per row %.4f (rms error)\n", error, row);
+}
+
 int main() {
     check_switch();
     check_block_uniform();
@@ -628,6 +725,7 @@ int main() {
     check_scratch_layout();
     check_part_begin();
     check_tile_program();
+    check_outlier();
     std::printf("%s: %d failures\n", failures ? "FAILED" : "PASS", failures);
     return failures ? 1 : 0;
 }

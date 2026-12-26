@@ -12,11 +12,11 @@
 //
 // Walk mode: the memory rate of the product when no cache holds the weight. Per shape and at 8 and 16 rows, one launch
 // over each of many copies of one weight at different addresses, at least <GiB> of them. At one split and prefetch (the
-// backend's table unless given) it times up to four kernels: `lib`, libggml-sycl-prompt's own, when the build has it;
-// `new`, the backend's thread program (q4-int4-tile.hpp) compiled from this tree; `k256`, the same program with one
-// activation scale per 256 columns instead of one per row, its first outputs compared with a CPU reference bit for
-// bit; `probe`, this probe's program. --sweep: `k256` and `probe` over split and prefetch. --joint: the products of
-// one activation as one launch against one launch each (`k256`), outputs compared bit for bit.
+// backend's rule unless given) it times up to three kernels: `lib`, libggml-sycl-prompt's own, when the build has it;
+// `tree`, the backend's thread program (q4-int4-tile.hpp) compiled from this tree; `probe`, this probe's program, which
+// keeps one activation scale per row. The first outputs of `lib` and `tree`, which have one scale per 256 columns, are
+// compared with a CPU reference bit for bit. --sweep: `tree` and `probe` over split and prefetch. --joint: the products
+// of one activation as one launch against one launch each (`tree`), outputs compared bit for bit.
 #include "ggml-sycl/q4-int4-plan.hpp"
 #include "ggml-sycl/q4-int4-tile.hpp"
 #include "int4-ref.hpp"
@@ -226,18 +226,19 @@ sycl::event launch(sycl::queue & q, const esimd_ops & o, int parts) {
     }
 }
 
-// esimd_ops with one activation scale per 256 columns (block_activations, int4-ref.hpp): a block's side data is the
-// sums and then the scales of its 8 rows, the scale is taken into the accumulate step and the store has none.
-struct esimd_ops_k256 : esimd_ops {
+// The operations of the backend's program over esimd_ops: one activation scale per 256 columns (block_activations,
+// int4-ref.hpp), so a block's side data is the sums and then the scales of its 8 rows, the scale is taken into the
+// accumulate step and the store has none.
+struct esimd_tree_ops : esimd_ops {
     const float * side;  // [K / 256][G][16]
 
-    using Sum = esimd::simd<float, 16>;
+    using Side = esimd::simd<float, 16>;
 
-    ESIMD_INLINE void load_sum(Sum & s, int ib, int g) const {
+    ESIMD_INLINE void load_side(Side & s, int ib, int g) const {
         s = esimd::block_load<float, 16>(side + (size_t(ib) * (MR / 8) + g) * 16);
     }
 
-    ESIMD_INLINE void add(F & f, const Acc & acc, const Scale & s, const Sum & sm) const {
+    ESIMD_INLINE void add(F & f, const Acc & acc, const Scale & s, const Side & sm) const {
         const F fa   = F(acc);
         const F s8   = s.s.template replicate<8>();
         const F m8   = esimd::simd<float, 16>(-s.mm).template replicate<8>();
@@ -255,15 +256,14 @@ struct esimd_ops_k256 : esimd_ops {
     }
 };
 
-// The backend's thread program over this probe's operations (esimd_ops: one scale per row; esimd_ops_k256). It sums by
-// chunk, so no bit depends on the split.
-template <int G, class Ops> struct chunk_gemm {
-    Ops ops;
+// The backend's thread program over this probe's operations. It sums by chunk, so no bit depends on the split.
+template <int G> struct chunk_gemm {
+    esimd_tree_ops ops;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         esimd::slm_init<ggml_sycl_q4_int4_chunks_max * G * 512>();
-        Ops o = ops;
-        o.col = 16 * (int) it.get_group(0);
+        esimd_tree_ops o = ops;
+        o.col            = 16 * (int) it.get_group(0);
         ggml_sycl_q4_int4::tile_run<G, ggml_sycl_q4_int4::double_buffered(G)>(o, (int) it.get_local_id(0),
                                                                               (int) it.get_local_range(0));
     }
@@ -275,17 +275,17 @@ template <int G, class Ops> struct chunk_gemm {
 // as in chunk_gemm.
 constexpr int JOINT_MAX = 4;
 
-template <int G, class Ops> struct joint_gemm {
-    Ops       ops;  // the activations; a member gives the weight, the output and N
-    const U * w[JOINT_MAX];
-    float *   out[JOINT_MAX];
-    int       n[JOINT_MAX];
-    int       first[JOINT_MAX + 1];  // the first tile of each member, then the number of tiles
+template <int G> struct joint_gemm {
+    esimd_tree_ops ops;  // the activations; a member gives the weight, the output and N
+    const U *      w[JOINT_MAX];
+    float *        out[JOINT_MAX];
+    int            n[JOINT_MAX];
+    int            first[JOINT_MAX + 1];  // the first tile of each member, then the number of tiles
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         esimd::slm_init<ggml_sycl_q4_int4_chunks_max * G * 512>();
-        const int tile = (int) it.get_group(0);
-        Ops       o    = ops;
+        const int      tile = (int) it.get_group(0);
+        esimd_tree_ops o    = ops;
         // Constant indices only: a member picked by a variable index puts the arrays into scratch.
 #pragma unroll
         for (int j = 0; j < JOINT_MAX; ++j) {
@@ -303,9 +303,9 @@ template <int G, class Ops> struct joint_gemm {
     auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
 
-template <class Ops> sycl::event launch_chunk(sycl::queue & q, const Ops & o, int parts) {
+sycl::event launch_chunk(sycl::queue & q, const esimd_tree_ops & o, int parts) {
     const sycl::nd_range<1> range(size_t(o.N / 16) * parts, parts);
-    return o.M <= 8 ? q.parallel_for(range, chunk_gemm<1, Ops>{ o }) : q.parallel_for(range, chunk_gemm<2, Ops>{ o });
+    return o.M <= 8 ? q.parallel_for(range, chunk_gemm<1>{ o }) : q.parallel_for(range, chunk_gemm<2>{ o });
 }
 
 // The activation rounding: the largest magnitude of every 256-block, then per block the row scale, the int8 values and
@@ -611,8 +611,8 @@ struct rounded_activation {
         return { w, reinterpret_cast<const U *>(q8), sum, sa, out, K, N, M, 8 * int4::row_groups(M), 0, ahead };
     }
 
-    esimd_ops_k256 ops_blocks(const U * w, float * out, int K, int N, int M, int ahead) const {
-        esimd_ops_k256 o{ ops(w, out, K, N, M, ahead), side };
+    esimd_tree_ops ops_blocks(const U * w, float * out, int K, int N, int M, int ahead) const {
+        esimd_tree_ops o{ ops(w, out, K, N, M, ahead), side };
         o.aq = reinterpret_cast<const U *>(q8_blocks);
         return o;
     }
@@ -655,7 +655,7 @@ void sweep(sycl::queue &         q,
     std::fflush(stdout);
 }
 
-// Values of the first 64 outputs of a `k256` product that differ from the CPU reference.
+// Values of the first 64 outputs of a product with one scale per 256 columns that differ from the CPU reference.
 size_t differing_from_reference(sycl::queue &              q,
                                 const weight_copies &      w,
                                 const rounded_activation & a,
@@ -678,6 +678,11 @@ size_t differing_from_reference(sycl::queue &              q,
         }
     }
     return differing;
+}
+
+// The execution units the split rule asks about.
+int units_of(const sycl::queue & q) {
+    return (int) q.get_device().get_info<sycl::info::device::max_compute_units>();
 }
 
 struct group {
@@ -715,15 +720,15 @@ void joint_case(sycl::queue & q, const options & o, const group & g, int M, size
     q.wait();
     // The split and prefetch of the group: those of its largest member.
     const int                     largest  = (int) (std::max_element(g.n.begin(), g.n.end()) - g.n.begin());
-    const ggml_sycl_q4_int4_split pick     = ggml_sycl_q4_int4_pick_split(g.K, g.n[largest], M);
+    const ggml_sycl_q4_int4_split pick     = ggml_sycl_q4_int4_pick_split(g.K, g.n[largest], M, units_of(q));
     const auto                    separate = [&](size_t i) {
         const size_t                  at = i / members;
         const int                     j  = (int) (i % members);
-        const ggml_sycl_q4_int4_split s  = ggml_sycl_q4_int4_pick_split(g.K, g.n[j], M);
+        const ggml_sycl_q4_int4_split s  = ggml_sycl_q4_int4_pick_split(g.K, g.n[j], M, units_of(q));
         return launch_chunk(q, a.ops_blocks(w[j].copy(at), alone[j], g.K, g.n[j], M, s.prefetch), s.parts);
     };
     const auto together = [&](size_t at) {
-        joint_gemm<G, esimd_ops_k256> k{};
+        joint_gemm<G> k{};
         k.ops      = a.ops_blocks(nullptr, nullptr, g.K, 0, M, pick.prefetch);
         k.first[0] = 0;
         for (int j = 0; j < JOINT_MAX; ++j) {
@@ -774,7 +779,7 @@ int walk(sycl::queue & q, const options & o, bool gpu) {
             char               head[96];
             std::snprintf(head, sizeof(head), "K %5d N %6d rows %2d | %4zu copies of %5.1f MB", s.K, s.N, M, w.count,
                           (double) w.bytes * 1e-6);
-            if (!gpu) {  // the k256 rounding is plain SYCL, so it is checked here
+            if (!gpu) {  // the 256-column rounding is plain SYCL, so it is checked here
                 const int4::block_activations want = int4::quantize_blocks(a.host.data(), M, s.K);
                 std::vector<int8_t>           got_q(want.q.size());
                 std::vector<float>            got_side(want.side.size());
@@ -784,20 +789,17 @@ int walk(sycl::queue & q, const options & o, bool gpu) {
                 const bool equal =
                     got_q == want.q && !std::memcmp(got_side.data(), want.side.data(), got_side.size() * sizeof(float));
                 failed += !equal;
-                std::printf("%s | k256 rounding %s | products skipped\n", head, equal ? "bit-exact" : "DIFFERS");
+                std::printf("%s | 256-column rounding %s | products skipped\n", head, equal ? "bit-exact" : "DIFFERS");
                 continue;
             }
-            const size_t                  n_out   = (size_t) M * s.N;
-            float *                       dout    = b.get<float>(n_out);
-            const ggml_sycl_q4_int4_split pick    = ggml_sycl_q4_int4_pick_split(s.K, s.N, M);
-            const int                     parts   = o.split ? std::min(o.split, KB) : pick.parts;
-            const int                     ahead   = o.ahead >= 0 ? o.ahead : pick.prefetch;
+            const size_t                  n_out  = (size_t) M * s.N;
+            float *                       dout   = b.get<float>(n_out);
+            const ggml_sycl_q4_int4_split pick   = ggml_sycl_q4_int4_pick_split(s.K, s.N, M, units_of(q));
+            const int                     parts  = o.split ? std::min(o.split, KB) : pick.parts;
+            const int                     ahead  = o.ahead >= 0 ? o.ahead : pick.prefetch;
             // The backend's program has at most as many parts as chunks.
-            const int                     chunks  = ggml_sycl_q4_int4_chunks(s.K);
-            const auto                    in_tree = [&](const U * copy, int p, int d) {
-                return launch_chunk(q, a.ops(copy, dout, s.K, s.N, M, d), p);
-            };
-            const auto blocks = [&](const U * copy, int p, int d) {
+            const int                     chunks = ggml_sycl_q4_int4_chunks(s.K);
+            const auto                    tree   = [&](const U * copy, int p, int d) {
                 return launch_chunk(q, a.ops_blocks(copy, dout, s.K, s.N, M, d), p);
             };
             const auto probe = [&](const U * copy, int p, int d) {
@@ -807,6 +809,12 @@ int walk(sycl::queue & q, const options & o, bool gpu) {
                 std::printf(" | %s %4.0f GB/s %6.1f us", name, rate, (double) w.bytes * 1e-3 / rate);
             };
             std::printf("%s | split %d prefetch %d", head, parts, ahead);
+            // The first outputs of a kernel with one scale per 256 columns against the CPU reference.
+            const auto check = [&] {
+                const size_t differing = differing_from_reference(q, w, a, dout, s.K, s.N, M);
+                failed += differing != 0;
+                std::printf(" (%s)", differing ? "bits DIFFER" : "bits = reference");
+            };
 #ifdef PROBE_BACKEND_KERNELS
             uint8_t * scratch = b.get<uint8_t>(ggml_sycl_q4_int4_scratch_layout(s.K, M).bytes);
             ggml_sycl_q4_int4_round(q, a.x, s.K, M, scratch).wait_and_throw();
@@ -814,22 +822,18 @@ int walk(sycl::queue & q, const options & o, bool gpu) {
                 return ggml_sycl_q4_int4_product(q, copy, scratch, dout, s.K, s.N, M);
             };
             report("lib", walk_rate(q, lib, w, dout, n_out, o.reps, failed));
+            check();
 #endif
-            report("new", walk_rate(
-                              q, [&](const U * c) { return in_tree(c, std::min(parts, chunks), ahead); }, w, dout,
-                              n_out, o.reps, failed));
-            report("k256", walk_rate(
-                               q, [&](const U * c) { return blocks(c, std::min(parts, chunks), ahead); }, w, dout,
-                               n_out, o.reps, failed));
-            const size_t differing = differing_from_reference(q, w, a, dout, s.K, s.N, M);
-            failed += differing != 0;
-            std::printf(" (%s)", differing ? "bits DIFFER" : "bits = reference");
+            report("tree", walk_rate(
+                               q, [&](const U * c) { return tree(c, std::min(parts, chunks), ahead); }, w, dout, n_out,
+                               o.reps, failed));
+            check();
             report("probe",
                    walk_rate(q, [&](const U * c) { return probe(c, parts, ahead); }, w, dout, n_out, o.reps, failed));
             std::printf("\n");
             std::fflush(stdout);
             if (o.sweep) {
-                sweep(q, "k256", blocks, chunks, w, dout, n_out, failed);
+                sweep(q, "tree", tree, chunks, w, dout, n_out, failed);
                 sweep(q, "probe", probe, std::min(16, KB), w, dout, n_out, failed);
             }
         }
@@ -840,9 +844,9 @@ int walk(sycl::queue & q, const options & o, bool gpu) {
             joint_case<2>(q, o, g, 16, want, failed);
         }
     }
-    std::printf("%s\n", failed ?
-                            "FAIL: outputs unwritten, k256 differs from its reference, or the joint launch differs" :
-                            "walk done");
+    std::printf("%s\n",
+                failed ? "FAIL: outputs unwritten, a product differs from its reference, or the joint launch differs" :
+                         "walk done");
     return failed ? 1 : 0;
 }
 
