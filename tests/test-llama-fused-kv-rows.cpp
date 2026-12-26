@@ -11,7 +11,8 @@
 //     probes leave nothing behind), and logits equal to a CPU-only context;
 //   - a device with it: on;
 //   - a device that takes it for decode only: off, with both facts recorded and printed;
-//   - a device without plain flash attention either, at one shape or both: on, the lists stay, and the log says why;
+//   - a device without plain flash attention either: on, the lists stay, and the log says why; with the plain kernel
+//     for one shape or for one layer of two: off, and the log says what stays on the CPU;
 //   - two slots may share KV cells with the op off too, and their logits are then those of slots with their own
 //     copies; flash attention off and a graph with plain attention layers (DeepSeek V4) keep them apart;
 //   - a placement landing (the KV in host memory): on, as before. The fake device has no capability query (llama_context
@@ -60,6 +61,8 @@ static int n_failed = 0;
 static int64_t g_rows_max   = -1;
 // the same for the plain op, over the whole cache
 static int64_t g_plain_max  = -1;
+// the K tensor of a layer the fake device has no plain kernel for, by its name; nullptr: none
+static const char * g_plain_refused_layer = nullptr;
 // bytes of the live buffers of the fake buffer type
 static size_t  g_live_bytes = 0;
 
@@ -166,6 +169,12 @@ static bool fake_dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
         if (rows_max >= 0 && op->src[0]->ne[1] * op->src[0]->ne[3] > rows_max) {
             return false;
         }
+    }
+    // Matched on the name: after the split a copy stands in for the view of the KV tensor, and the landing is classified
+    // on that node. Its name still holds the source's.
+    if (op->op == GGML_OP_FLASH_ATTN_EXT && op->src[5] == nullptr && g_plain_refused_layer != nullptr &&
+        strstr(op->src[1]->name, g_plain_refused_layer) != nullptr) {
+        return false;
     }
     return ggml_backend_dev_supports_op(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), op);
 }
@@ -521,6 +530,8 @@ static void case_gap(const reference & ref) {
         return;
     }
     check_off("no kernel", model.get(), 0, {}, false, false);
+    CHECK(!log_has("still leaves layers on the CPU"), "no kernel: the plain form is all on the device:\n%s",
+          g_log.c_str());
     check_results("no kernel", model.get(), {}, ref);
     // a later context of the same model, a draft context for one, resolves for itself
     check_off("no kernel, one slot", model.get(), 0, { 1, true, true }, false, false);
@@ -592,28 +603,50 @@ static void case_mixed(const reference & ref) {
         CHECK(!log_has(k_line_off), "mixed layers, kernel: switched off:\n%s", g_log.c_str());
     }
     check_results("mixed layers, kernel", model.get(), {}, ref);
+
+    // 32 slots: the decode shape is at the offload limit too, so the CPU layer's plain attention moves to the device
+    // there, which is no refusal of the plain form
+    const context_case many = { 32, true, true };
+    check_off("mixed layers, 32 slots", model.get(), 0, many, false, false);
+    check_results("mixed layers, 32 slots", model.get(), many, ref);
 }
 
 // The device has no kernel for plain flash attention either: switching the op off would move nothing to it, so the
-// lists stay. First no kernel for it at all, then one for the decode shape only.
+// lists stay. Where it has the plain kernel for one shape, or for one layer of two, off moves those to the device.
 static void case_no_plain_form(const reference & ref) {
     llama_model_ptr model = build_model(LLM_ARCH_LLAMA, 99);
     if (!model) {
         return;
     }
-    g_rows_max = 0;
-    for (const int64_t plain_max : { int64_t(0), int64_t(k_n_seqs) }) {
-        g_plain_max           = plain_max;
+    g_rows_max  = 0;
+    g_plain_max = 0;
+    {
         llama_context_ptr ctx = build_context(model.get(), {});
         if (ctx) {
             check_flags("no plain form", ctx.get(), { true, false, false, true });
             CHECK(log_has("Flash Attention over K/V rows executes on CPU for 2 layer(s)") &&
-                      log_has("does not support plain flash attention either") && !log_has(k_line_off),
-                  "no plain form (%lld rows): wrong lines:\n%s", (long long) plain_max, g_log.c_str());
+                      log_has("plain flash attention leaves no fewer layers on the CPU (2 at decode, 2 at prompt)") &&
+                      !log_has(k_line_off),
+                  "no plain form: wrong lines:\n%s", g_log.c_str());
         }
         check_results("no plain form", model.get(), {}, ref);
     }
+
+    // a plain kernel for the decode shape only: off leaves the prompt on the CPU and moves decode to the device
+    g_plain_max = k_n_seqs;
+    check_off("plain for decode only", model.get(), 0, {}, false, false);
+    CHECK(log_has("plain flash attention still leaves layers on the CPU (0 at decode, 2 at prompt)"),
+          "plain for decode only: what stays on the CPU is not printed:\n%s", g_log.c_str());
+    check_results("plain for decode only", model.get(), {}, ref);
     g_plain_max = -1;
+
+    // a plain kernel for one layer of two
+    g_plain_refused_layer = "cache_k_l1";
+    check_off("plain for one layer", model.get(), 0, {}, false, false);
+    CHECK(log_has("plain flash attention still leaves layers on the CPU (1 at decode, 1 at prompt)"),
+          "plain for one layer: what stays on the CPU is not printed:\n%s", g_log.c_str());
+    check_results("plain for one layer", model.get(), {}, ref);
+    g_plain_refused_layer = nullptr;
 }
 
 // Over the whole cache with its mask, a slot that shares the cells of a common start reads what a slot with its own copy
