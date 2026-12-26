@@ -1459,7 +1459,8 @@ static void test_failed_reserve(llama_model * model, bool fa) {
         /* .free              = */ nullptr,
         /* .backend_init      = */ [](llama_sampler *, ggml_backend_buffer_type_t, uint32_t) { return true; },
         /* .backend_accept    = */ nullptr,
-        /* .backend_apply     = */ [](llama_sampler *, ggml_context *, ggml_cgraph *, llama_sampler_data *) {
+        /* .backend_apply     = */
+        [](llama_sampler *, ggml_context *, ggml_cgraph *, llama_sampler_data *) {
             if (reserve_fails) {
                 throw std::runtime_error("no room for the sampler");
             }
@@ -1479,7 +1480,7 @@ static void test_failed_reserve(llama_model * model, bool fa) {
     llama_context_ptr ctx = make_context(model, cp);
     llama_context_ptr ref = make_context(model, fa);
 
-    std::mt19937 rng(14);
+    std::mt19937                   rng(14);
     const std::vector<llama_token> prefix = random_tokens(rng, 5);
     const std::vector<llama_token> next   = random_tokens(rng, 4);
 
@@ -1487,9 +1488,9 @@ static void test_failed_reserve(llama_model * model, bool fa) {
     // the chain builds a probe graph here, so the flag is still off
     CHECK(llama_set_sampler(ctx.get(), 0, smpl.get()), "the sampler was refused");
 
-    reserve_fails = true;
+    reserve_fails    = true;
     const int32_t rc = decode(ctx.get(), chain_entries(0, next, prefix.size()));
-    reserve_fails = false;
+    reserve_fails    = false;
     CHECK(rc == -2, "a failed reserve gave rc = %d", rc);
 
     llama_set_sampler(ctx.get(), 0, nullptr);
