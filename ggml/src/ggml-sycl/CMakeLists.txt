@@ -5203,10 +5203,22 @@ set_tests_properties(test-sycl-two-model-placement PROPERTIES
 # OpenCL CPU device.
 # And its --zones-* cases: the zones a target builds for the draft model loaded after it (llama.cpp-5ozz), each on its
 # own arena on the OpenCL CPU device.
-foreach(two_model_case arena zones-q4 zones-row)
+foreach(two_model_case arena zones-q4 zones-row zones-cap)
     add_test(NAME test-sycl-two-model-placement-${two_model_case}
         COMMAND test-sycl-two-model-placement --${two_model_case})
     set_tests_properties(test-sycl-two-model-placement-${two_model_case} PROPERTIES
+        LABELS "sycl;tensor-placement;cross-model;hostonly;tdd"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        TIMEOUT 120
+        SKIP_RETURN_CODE 77
+    )
+endforeach()
+# And --zones-cap-named <MB>: the smaller-attention-scratch step under a cap GGML_SYCL_ONEDNN_GRAPH_DIRECT_CAP_MB names
+# (llama.cpp-ufix), which is read once a process: a cap, and 0, no cap.
+foreach(two_model_cap 512 0)
+    add_test(NAME test-sycl-two-model-placement-zones-cap-named-${two_model_cap}
+        COMMAND test-sycl-two-model-placement --zones-cap-named ${two_model_cap})
+    set_tests_properties(test-sycl-two-model-placement-zones-cap-named-${two_model_cap} PROPERTIES
         LABELS "sycl;tensor-placement;cross-model;hostonly;tdd"
         ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
         TIMEOUT 120

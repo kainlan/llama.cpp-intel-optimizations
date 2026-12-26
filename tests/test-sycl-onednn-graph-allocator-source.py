@@ -2570,7 +2570,7 @@ ENSURE_ZONES_SIG = ("bool unified_cache::ensure_planned_arena_zones(zone_arena_r
 WITH_FLOOR_GETTER_SIG = "size_t unified_cache_get_planned_onednn_scratchpad_bytes(int device_id) {"
 PURE_FLOOR_ARGS = ["n_head_ctx_max", "n_head_swa_max", "n_swa", "n_ubatch", "n_ctx", "direct_cap"]
 DEVICE_DIRECT_CAP = "unified_cache_onednn_graph_scratch_direct_cap_bytes(device_id)"
-ENSURE_CAP_STMT = "const size_t graph_direct_cap = onednn_graph_scratch_direct_cap();"
+ENSURE_CAP_STMT = "const size_t graph_direct_cap = onednn_graph_scratch_direct_cap_under(graph_cap_ceiling);"
 GETTER_CAP_STMT = f"const size_t direct_cap = {DEVICE_DIRECT_CAP};"
 # Every way to reach a cache by device id; each takes the registry lock.
 CACHE_LOOKUPS = (

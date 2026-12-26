@@ -9,7 +9,8 @@
 //   2. a park is refused for an extra with no noted key, and adopt hands out each parked extra once;
 //   3. alternating two graph shapes, the steady state creates no extra and releases none, every extra is released
 //      exactly once by the end, and the buffer holds at most three graphs' worth;
-//   4. a graph that changes every time adopts nothing and holds at most three graphs' worth too;
+//   4. a graph that changes every time adopts nothing, but init_tensor takes a parked extra and resets it
+//      (llama.cpp-lre8), so it creates two graphs' worth in all and holds at most three;
 //   5. an extra that names storage outside its own buffer, on this or another device, does not qualify for parking.
 // No device, no SYCL runtime, no model: safe at any parallelism.
 
@@ -188,6 +189,8 @@ struct fake_buffer {
     uint64_t                                 gen     = 0;
     int                                      created = 0;
     int                                      adopted = 0;
+    int                                      reused  = 0;  // parked extras of another tensor, reset and handed on
+    int                                      freed   = 0;
     int                                      next_id = 0;
     std::vector<fake_extra *>                all;
     char                                     base[1 << 16];
@@ -195,6 +198,7 @@ struct fake_buffer {
     void release(fake_extra * e) {
         CHECK(!e->released);  // released exactly once
         e->released = true;
+        ++freed;
     }
 
     void reset() {
@@ -221,6 +225,8 @@ struct fake_buffer {
         fake_extra * e = pool.parked() > 0 ? pool.adopt(key) : nullptr;
         if (e != nullptr) {
             ++adopted;
+        } else if ((e = pool.take_any()) != nullptr) {
+            ++reused;  // the backend resets it here
         } else {
             e = new fake_extra{ next_id++ };
             all.push_back(e);
@@ -291,9 +297,54 @@ void test_changing_shapes() {
         max_held = std::max(max_held, b.held());
     }
     CHECK(b.adopted == 0);
-    CHECK(b.created == 12 * n);
+    CHECK(b.created == 2 * n);  // the two graphs that are live; every later build reuses the one before them
+    CHECK(b.reused == 10 * n);
     CHECK(max_held <= 3 * (size_t) n);
     b.destroy();
+}
+
+// Decode steps whose row count and tensor count vary for a long time: the live extras and the noted keys stay bounded,
+// and every extra is released once.
+void test_varying_shapes_do_not_grow() {
+    const int   rows[]   = { 1, 4, 2, 4, 3, 1, 1, 8 };
+    const int   counts[] = { 24, 30, 24, 18, 30 };
+    fake_buffer b;
+    size_t      max_held = 0;
+    for (int round = 0; round < 500; ++round) {
+        b.build(counts[round % 5], rows[round % 8]);
+        max_held = std::max(max_held, b.held());
+        CHECK(b.created - b.freed == (int) b.held());  // nothing is live outside the buffer
+        CHECK(b.pool.noted() <= b.held());
+    }
+    CHECK(max_held <= 3 * 30);
+    b.destroy();
+}
+
+// take_any() hands out each parked extra once, whatever its key, and adopt() never returns one it handed out.
+void test_take_any() {
+    char                        base[256];
+    ggml_tensor                 t1 = make_tensor("a", base, 4, 1);
+    ggml_tensor                 t2 = make_tensor("b", base + 32, 4, 1);
+    ggml_sycl_compute_extra_key k1{};
+    ggml_sycl_compute_extra_key k2{};
+    CHECK(ggml_sycl_compute_extra_key_make(&t1, t1.data, base, sizeof(base), &k1));
+    CHECK(ggml_sycl_compute_extra_key_make(&t2, t2.data, base, sizeof(base), &k2));
+
+    fake_extra                               e1{ 1 };
+    fake_extra                               e2{ 2 };
+    ggml_sycl_compute_extra_pool<fake_extra> pool;
+    CHECK(pool.take_any() == nullptr);
+    pool.note(&e1, k1);
+    pool.note(&e2, k2);
+    CHECK(pool.park(&e1));
+    CHECK(pool.park(&e2));
+    fake_extra * first  = pool.take_any();
+    fake_extra * second = pool.take_any();
+    CHECK(first != nullptr && second != nullptr && first != second);
+    CHECK(pool.parked() == 0);
+    CHECK(pool.take_any() == nullptr);
+    CHECK(pool.adopt(k1) == nullptr);
+    CHECK(pool.adopt(k2) == nullptr);
 }
 
 }  // namespace
@@ -342,6 +393,8 @@ int main() {
     test_pool_basics();
     test_alternating_shapes();
     test_changing_shapes();
+    test_varying_shapes_do_not_grow();
+    test_take_any();
     if (g_failures != 0) {
         std::fprintf(stderr, "test-sycl-compute-extra-recycle: %d failure(s)\n", g_failures);
         return 1;

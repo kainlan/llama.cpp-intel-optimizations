@@ -23,6 +23,7 @@
 //
 // Needs a SYCL device and no model. Exits 77 without a device.
 
+#include "../../../../tests/test-skip.h"  // LLAMA_TEST_EXIT_SKIP
 #include "fattn-qsa-rows-kernel.hpp"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -652,7 +653,7 @@ int main(int argc, char ** argv) {
     }
     if (ggml_backend_sycl_get_device_count() == 0) {
         printf("SKIP: no SYCL device\n");
-        return 77;
+        return LLAMA_TEST_EXIT_SKIP;
     }
     ggml_backend_t sycl    = ggml_backend_sycl_init(0);
     ggml_backend_t cpu     = ggml_backend_cpu_init();

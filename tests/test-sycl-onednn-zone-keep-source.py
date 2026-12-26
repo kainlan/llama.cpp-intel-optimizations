@@ -179,7 +179,7 @@ KEEP_ARENA = "keep_arena_as_built();"
 KEEP_ARENA_DEF = "const auto keep_arena_as_built = [&]() {"
 KEEP_ARENA_BIND = "if (!compute_arena_ptr_ || !vram_owns(compute_arena_ptr_)) { compute_arena_bind(); }"
 # A give-back with no surplus to take keeps the arena as built too, where another zone would grow.
-SUFFICIENT = "if (!surplus_asked && (zones_sufficient || options.give_back != nullptr)) {"
+SUFFICIENT = "if (!surplus_asked && !graph_cap_moves && (zones_sufficient || options.give_back != nullptr)) {"
 # The two ends of a RUNTIME give-back: an arena something holds is kept as built, and a rebuilt one keeps its SCRATCH
 # and ONEDNN zones as they were, so both keep the snapshot as a kept arena does.
 GIVE_BACK_HELD = "if (surplus_asked && !zone_arena_rebuild_allowed(holders)) {"
@@ -695,7 +695,7 @@ def test_witnesses():
     # A give-back rebuild storing the current budget: its ONEDNN zone is the one it had, so the snapshot must not rise.
     only_fails(in_ensure_block(GIVE_BACK_TAIL, KEEP_ARENA, REBUILD_STORE), GS, "cap")
     # The lambda every keep calls leaving the snapshot as it was: no kept arena is bounded.
-    only_fails(mutate_in(UC, ENSURE_SIG, CAP_KEEP + " #endif };", "#endif };"), GS, "cap")
+    only_fails(mutate_in(UC, ENSURE_SIG, CAP_KEEP + " if (!graph_cap_moves)", "if (!graph_cap_moves)"), GS, "cap")
     # The lambda leaving an unbound compute arena unbound: a kept arena would serve no compute scratch.
     only_fails(mutate_in(UC, ENSURE_SIG, KEEP_ARENA_BIND, ""), GS, "cap")
     # The rebuild keeping the lower snapshot: a rebuilt arena's cap would stay at a budget it was not sized against.

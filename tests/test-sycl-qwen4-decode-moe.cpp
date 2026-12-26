@@ -10,6 +10,7 @@
 #include "ggml.h"
 #include "q8-scale-plane.hpp"
 #include "qwen4-decode-moe.hpp"
+#include "test-skip.h"
 
 #include <algorithm>
 #include <chrono>
@@ -596,11 +597,11 @@ int main() {
         backend.reset(ggml_backend_sycl_init(0));
     } catch (const std::exception & e) {
         fprintf(stderr, "SKIP: no GPU (%s)\n", e.what());
-        return 77;
+        return LLAMA_TEST_EXIT_SKIP;
     }
     if (!backend) {
         fprintf(stderr, "SKIP: no SYCL backend device\n");
-        return 77;
+        return LLAMA_TEST_EXIT_SKIP;
     }
 
     const router_weights router;

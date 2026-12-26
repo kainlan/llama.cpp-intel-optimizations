@@ -85,11 +85,22 @@ GGML_BACKEND_API void ggml_backend_sycl_shutdown(void);
 // inventory with ggml_backend_sycl_record_draft_measure, which records it only while one is open), and announces. The
 // announcement applies what was recorded to each device it gives bytes and forgets it, as a new open does. A measure
 // that records nothing leaves the zones sized for the target alone.
-GGML_BACKEND_API void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t * devs,
-                                                             const size_t *             bytes,
-                                                             size_t                     n_devs,
-                                                             size_t                     n_kv_layers,
-                                                             size_t                     n_weights);
+//
+// llama.cpp-ufix: `target` is the part of the target context's shape that its load is not told, or NULL. While the
+// draft is announced the target's plan charges its KV at it; planned at one sequence, the window KV of a context with
+// more came out of the room kept for the draft.
+struct ggml_sycl_target_kv_shape {
+    uint32_t n_seq_max;
+    bool     kv_unified;
+    bool     swa_full;
+};
+
+GGML_BACKEND_API void ggml_backend_sycl_announce_draft_model(const ggml_backend_dev_t *               devs,
+                                                             const size_t *                           bytes,
+                                                             size_t                                   n_devs,
+                                                             size_t                                   n_kv_layers,
+                                                             size_t                                   n_weights,
+                                                             const struct ggml_sycl_target_kv_shape * target);
 GGML_BACKEND_API void ggml_backend_sycl_open_draft_measure(void);
 GGML_BACKEND_API void ggml_backend_sycl_record_draft_measure(const struct ggml_sycl_tensor_inventory *   inventory,
                                                              const struct ggml_sycl_placement_envelope * envelope);
