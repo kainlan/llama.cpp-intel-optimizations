@@ -358,11 +358,12 @@ the sampler chain, so the output distribution is what it is without the flag, al
 text. A request without a seed draws its own.
 
 The drafter adds the same noise to its own scores and so agrees with the target more often. The rule that picks for
-the target does not read the draft: there is no rejection step, chains and trees are verified as for greedy sampling,
-and every token has the distribution of the sampler chain in any case. With the flag set, a seed gives the same text
-with and without a draft model only where the backend gives the same logits for a position whatever the batch size. A
-pass over several positions can round differently from a pass over one, which can turn a near tie, and from that token
-on the two texts differ.
+the target does not read the draft: there is no rejection step, and chains and trees are verified as for greedy
+sampling. With the flag set, a seed gives the same text with and without a draft model only where the backend gives the
+same logits for a position whatever the batch size. A GPU often does not: a pass over several positions can run other
+kernels than a pass over one. That turns a near tie sooner or later, and from that token on the two texts differ. On an
+Arc Pro B70 with a Q8_0 model most sampled answers parted within 80 tokens. The distribution of a token changes only by
+that difference in the logits.
 
 With `T` the temperature of the request:
 
