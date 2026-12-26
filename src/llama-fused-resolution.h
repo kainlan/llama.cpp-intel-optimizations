@@ -106,7 +106,8 @@ inline void fused_resolution_keep_rows(fused_resolution_entry_data & e) {
 
 struct fused_resolution {
     std::array<fused_resolution_entry_data, FUSED_RESOLUTION_N_ENTRIES> entry;
-    bool kv_rows_active = false;
+
+    bool kv_cells_shareable = false;
 
     bool empty() const {
         for (const auto & e : entry) {

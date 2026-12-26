@@ -2720,8 +2720,11 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
             resolve(llm_fused_op_flash_attn_kv_rows_probe, state.cparams.fused_kv_rows, FUSED_RESOLUTION_ENTRY_KV_ROWS);
         state.cparams.fused_kv_rows_decode = rows.takes_decode;
         state.cparams.fused_kv_rows_prompt = rows.takes_prompt;
-        if (state.cparams.fused_kv_rows && state.cparams.kv_unified) {
-            resolution.kv_rows_active = rows_graph_only_row_lists;
+        // Whether two slots may share the cells of a unified cache: every attention layer of the graph has the row-list
+        // form. That holds for the plain form too, which stands in where the device has no row-list kernel, so it is
+        // asked of the row lists' probe graph and not of the device.
+        if (rows.present && state.cparams.kv_unified) {
+            resolution.kv_cells_shareable = rows_graph_only_row_lists;
         }
         state.cparams.auto_fkvr = false;
     }
@@ -4147,7 +4150,7 @@ sched_reserve_result llama_context::sched_reserve_transaction() {
         }
 
         if (cparams.auto_fkvr) {
-            kv_rows_active = storage.resolution.kv_rows_active;
+            kv_cells_shareable = storage.resolution.kv_cells_shareable;
         }
         cparams.flash_attn         = storage.cparams.flash_attn;
         cparams.auto_fa            = storage.cparams.auto_fa;
@@ -4456,7 +4459,7 @@ sched_reserve_result llama_context::sched_reserve_impl(sched_reserve_mode mode, 
     resolve_fused_ops(state, mctx.get(), n_seqs);
     fused_resolution_report(*state.resolution);
     if (resolving_rows) {
-        kv_rows_active = state.resolution->kv_rows_active;
+        kv_cells_shareable = state.resolution->kv_cells_shareable;
     }
 
     // A planned reserve can already have resolved AUTO in its successful MEASURE.
@@ -9474,8 +9477,8 @@ uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
 }
 
-bool llama_uses_kv_rows(const llama_context * ctx) {
-    return ctx->uses_kv_rows();
+bool llama_can_share_kv_cells(const llama_context * ctx) {
+    return ctx->can_share_kv_cells();
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {

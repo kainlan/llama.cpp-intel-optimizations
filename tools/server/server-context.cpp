@@ -1781,9 +1781,9 @@ private:
                 reason = "not supported by the memory of this model";
             } else if (ctx_dft && !is_supported(ctx_dft_seq_rm_type)) {
                 reason = "not supported by the memory of the draft model";
-            } else if (!llama_uses_kv_rows(ctx_tgt)) {
+            } else if (!llama_can_share_kv_cells(ctx_tgt)) {
                 reason = "the model does not use KV rows";
-            } else if (ctx_dft && !llama_uses_kv_rows(ctx_dft)) {
+            } else if (ctx_dft && !llama_can_share_kv_cells(ctx_dft)) {
                 reason = "the draft model does not use KV rows";
             }
 
