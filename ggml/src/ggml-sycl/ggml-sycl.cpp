@@ -122315,7 +122315,7 @@ static int ggml_sycl_norm_prompt_try(ggml_backend_sycl_context &                
     return chain + g.count;
 }
 
-// Bit 11: the DFlash-2 drafter's grouped convolution in one launch (dflash-conv.hpp), in an eager or a recorded walk.
+// Bit 11: the DFlash-2 drafter's grouped convolution in one launch (dflash-conv.hpp), in an eager walk.
 // Returns ggml_sycl_dflash_conv_dispatch()'s answer: the nodes consumed, 0 for no chain, -1 for a declined one.
 static int ggml_sycl_dflash_conv_try(ggml_backend_sycl_context &                     ctx,
                                      ggml_cgraph *                                   graph,
@@ -122340,7 +122340,6 @@ static int ggml_sycl_dflash_conv_try(ggml_backend_sycl_context &                
     const int   consumed =
         ggml_sycl_dflash_conv_dispatch(*ctx.stream(), graph, index, fused, hooks, ggml_sycl_graph_diag_enabled(), done);
     if (consumed > 0) {
-        // while a graph records, this puts the leases into the graph, which holds them for its replays
         ggml_sycl::retain_handles_until_event(std::move(nb.owners), done);
     }
     return consumed;
@@ -123614,11 +123613,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
             // GGML_SYCL_FUSION_SKIP_MUL names a chain that stays unfused, and this site stands for MULs. A result that
             // is still pending is published by the node that consumes it, and only the chain's first node was asked.
-            if (node->op == GGML_OP_CONT && fusion_site_on(11) && !cpu_offload_active && !host_compute_enabled &&
-                !dense_run.ranges_active() && !do_nan_check && !timeline_spans_enabled && !g_sycl_tp_config.enabled &&
-                !g_sycl_tp_config.is_multiprocess && !ggml_sycl_tensor_trace_pattern() &&
-                !(fusion_skip_mul_prefix && *fusion_skip_mul_prefix) && !g_pending_scatter.active &&
-                !g_pending_scatter_sibling.active && !g_pending_secondary_scatter.active &&
+            // Eager walks only: a drafting block is a prompt graph, which is never recorded, and a one-row block is
+            // declined. No graph of the drafter reaches a recording walk with this chain.
+            if (node->op == GGML_OP_CONT && fusion_site_on(11) && !ggml_sycl_graph_recording_this_thread() &&
+                !cpu_offload_active && !host_compute_enabled && !dense_run.ranges_active() && !do_nan_check &&
+                !timeline_spans_enabled && !g_sycl_tp_config.enabled && !g_sycl_tp_config.is_multiprocess &&
+                !ggml_sycl_tensor_trace_pattern() && !(fusion_skip_mul_prefix && *fusion_skip_mul_prefix) &&
+                !g_pending_scatter.active && !g_pending_scatter_sibling.active && !g_pending_secondary_scatter.active &&
                 !g_pending_attn_dispatch[sycl_ctx->device].active) {
                 const int consumed = ggml_sycl_dflash_conv_try(*sycl_ctx, cgraph, i, fused_nodes);
                 if (consumed > 0) {
