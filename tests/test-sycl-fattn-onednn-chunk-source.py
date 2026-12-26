@@ -15,8 +15,9 @@ The fix this gate pins:
   With half the cap a full chunk's buffer and the shorter last chunk's buffer fit under the cap together, so no
   chunk takes the oversized early-out and every chunk goes through the outstanding-bytes wait.
 - The cap it reads is the allocator's: the accessor makes the same cache lookup as the allocator callback, and the
-  cache computes the cap in one place, unified_cache::onednn_graph_scratch_direct_cap(), which the allocator's
-  headroom wait calls too.
+  cache computes the cap in one place, unified_cache::onednn_graph_scratch_direct_cap_under(), which
+  onednn_graph_scratch_direct_cap() calls with the held ceiling (llama.cpp-ufix) and the allocator's headroom wait
+  calls through it.
 - Every execute runs inside the chunk loop, each chunk offsets Q, the mask and dst by its first row, the last chunk
   runs the tail partition, both partitions are acquired before the loop, and the terminal event is the last chunk's.
 - llama.cpp-kx2a: before any partition is compiled or executed, the dispatcher declines ("no_unified_cache") when the
@@ -56,8 +57,9 @@ EXECUTE_CALL = "dnnl::graph::sycl_interop::execute("
 # The one place the cache turns its plan snapshot into the DIRECT cap, and the call every other site makes.
 CAP_FROM_SNAPSHOT = (
     "onednn_graph_scratch_direct_cap_bytes( "
-    "onednn_graph_scratch_direct_cap_plan_snapshot_bytes_.load(std::memory_order_acquire))"
+    "onednn_graph_scratch_direct_cap_plan_snapshot_bytes_.load(std::memory_order_acquire), ceiling)"
 )
+CAP_HELD_CEILING = "return onednn_graph_scratch_direct_cap_under(onednn_graph_direct_cap_ceiling());"
 CAP_MEMBER_CALL = "const size_t cap = onednn_graph_scratch_direct_cap();"
 # llama.cpp-kx2a: without a unified cache the Graph allocator returns nullptr and oneDNN launches with that null
 # scratch, so the dispatcher must decline first. The guard's parts, as squash() spells them.
@@ -137,6 +139,8 @@ def check(srcs):
     cache_code = strip_comments(srcs["cache"])
     accessor = squash(function_body(cache_code, "size_t unified_cache_onednn_graph_scratch_direct_cap_bytes(int device_id)"))
     member = squash(function_body(cache_code, "size_t unified_cache::onednn_graph_scratch_direct_cap() const"))
+    under = squash(function_body(
+        cache_code, "size_t unified_cache::onednn_graph_scratch_direct_cap_under(size_t ceiling) const"))
     malloc_cb = squash(function_body(
         cache_code, "void * onednn_graph_sycl_malloc(size_t size, size_t alignment, const void * dev, const void * ctx)"))
     headroom = squash(function_body(cache_code, "bool unified_cache::onednn_graph_scratch_wait_for_direct_headroom_locked("))
@@ -191,7 +195,8 @@ def check(srcs):
         and "->onednn_graph_scratch_direct_cap()" in accessor
         and "get_existing_unified_cache_for_device(device_id)" in malloc_cb)
     results["the cache computes the cap in one member, and the allocator's headroom wait calls it"] = (
-        despace(CAP_FROM_SNAPSHOT) in despace(member)
+        despace(CAP_FROM_SNAPSHOT) in despace(under)
+        and CAP_HELD_CEILING in member
         and despace(cache_code).count(CAP_SNAPSHOT_READ) == 1
         and CAP_MEMBER_CALL in headroom)
     return results
@@ -256,9 +261,13 @@ if args.self_test:
          "const unified_cache * cache = get_existing_unified_cache_for_device(device_id);",
          "const unified_cache * cache = get_unified_cache_for_device(device_id);"),
         ("the cache computes the cap in one member, and the allocator's headroom wait calls it", "cache",
-         "size_t unified_cache::onednn_graph_scratch_direct_cap() const { return onednn_graph_scratch_direct_cap_bytes("
-         " onednn_graph_scratch_direct_cap_plan_snapshot_bytes_.load(std::memory_order_acquire));",
+         "size_t unified_cache::onednn_graph_scratch_direct_cap() const {"
+         " return onednn_graph_scratch_direct_cap_under(onednn_graph_direct_cap_ceiling());",
          "size_t unified_cache::onednn_graph_scratch_direct_cap() const { return size_t(1) << 30;"),
+        # llama.cpp-ufix: the held ceiling left out, so a smaller cap the zones were sized under is not the chunking's.
+        ("the cache computes the cap in one member, and the allocator's headroom wait calls it", "cache",
+         "return onednn_graph_scratch_direct_cap_under(onednn_graph_direct_cap_ceiling());",
+         "return onednn_graph_scratch_direct_cap_under(0);"),
         # The headroom wait computing its own cap again (the second spelling this check replaced).
         ("the cache computes the cap in one member, and the allocator's headroom wait calls it", "cache",
          "const size_t cap = onednn_graph_scratch_direct_cap();",

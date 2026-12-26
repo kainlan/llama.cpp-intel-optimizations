@@ -525,7 +525,9 @@ static void llama_model_sycl_populate_inventory(ggml_sycl_tensor_inventory &    
     // llama.cpp-ak0p: that context is the one the caller is about to create (llama_model_params::n_ctx_hint), padded
     // as llama_context pads n_ctx for a single sequence (src/llama-context.cpp: cparams.n_ctx = GGML_PAD(cparams.n_ctx,
     // 256)). A non-unified multi-slot context can exceed it: llama_context pads each sequence's share, and SWA cells
-    // grow with the streams, while the load plans for one sequence. The runtime transaction re-places that overflow.
+    // grow with the streams, while the load plans for one sequence, except beside an announced draft model, whose
+    // announcement carries the sequences (placement_open_target_context). The runtime transaction re-places that
+    // overflow.
     // llama.cpp-7fmt: a caller that names no n_ctx (common without -c) asks for the model's default context, which
     // llama_context creates as n_ctx_train, so the room is held for that context; the inventory says it was the
     // default, so the room's line can explain a room the size of the training context. llama_n_ctx_hint_resolve() is

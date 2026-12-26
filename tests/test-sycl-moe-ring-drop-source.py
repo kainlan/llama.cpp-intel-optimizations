@@ -257,8 +257,14 @@ GROW = "if (plan_candidate.explicit_ubatch.action == ggml_sycl::pp_moe_onednn_ex
 SINGLE_SITE = ("switch (ggml_sycl_stage_drop_displacing_ring(ctx->device, plan_candidate, published_before)) { case "
                "ggml_sycl_stage_ring_drop::KEPT: break; case ggml_sycl_stage_ring_drop::KEPT_PLAN_AGAIN: "
                "plan_candidate = plan_single_device(candidate_with_room); break; case "
-               "ggml_sycl_stage_ring_drop::DROPPED: plan_candidate = plan_single_device(false); break; case "
-               "ggml_sycl_stage_ring_drop::REFUSED: return false; } have_plan = true;")
+               "ggml_sycl_stage_ring_drop::DROPPED: candidate_with_room = false; "
+               "plan_candidate = plan_single_device(candidate_with_room); break; case "
+               "ggml_sycl_stage_ring_drop::REFUSED: return false; } "
+               # llama.cpp-ufix: an announced draft's smaller attention scratch, with the room the candidate was made with
+               "if (!ggml_sycl::unified_cache_plan_draft_scratch_cap( ctx->device, plan_candidate, published_before, "
+               "ggml_sycl_load_arena_options(), [&] { return plan_single_device(candidate_with_room); }, &refusal)) { "
+               'GGML_LOG_ERROR("%s\\n", ggml_sycl::zone_arena_refusal_text(refusal).c_str()); return false; } '
+               "have_plan = true;")
 WITH_ROOM_FIRST = "plan_candidate = plan_single_device(true); bool candidate_with_room = true;"
 WITH_ROOM_FALLBACK = "candidate_with_room = false; plan_candidate = plan_single_device(false); GGML_LOG_WARN("
 EARLY_SIG = "static int ggml_sycl_compute_placement_plan_early_impl("
@@ -323,7 +329,7 @@ DRY_SITES = (
 DRY_CALL = "ggml_sycl_plan_dry_run_drop_displacing_ring("
 ENSURE_FN = ("bool unified_cache::ensure_planned_arena_zones(zone_arena_refusal * refusal, "
              "const zone_arena_ensure_options & options) {")
-GIVE_BACK_KEEP = "if (!surplus_asked && (zones_sufficient || options.give_back != nullptr)) {"
+GIVE_BACK_KEEP = "if (!surplus_asked && !graph_cap_moves && (zones_sufficient || options.give_back != nullptr)) {"
 ENSURE_ORDER = (
     "bool giving_back = false; if (options.give_back != nullptr) { *options.give_back = {}; "
     "options.give_back->need_runtime = runtime_zone; options.give_back->have_runtime = arena_active() ? "
@@ -984,15 +990,19 @@ def self_test(raws: dict[str, str]) -> int:
                 [("    options.load_txn = g_sycl_plan_load_effect_txn;\n",
                   "    options.load_txn = g_sycl_plan_load_effect_txn;\n    options.give_back = nullptr;\n")])
     expect_fail("single-replans-with-room", "S3", B,
-                [("            case ggml_sycl_stage_ring_drop::DROPPED:\n"
-                  "                plan_candidate = plan_single_device(/*with_room=*/false);",
-                  "            case ggml_sycl_stage_ring_drop::DROPPED:\n"
-                  "                plan_candidate = plan_single_device(/*with_room=*/true);")])
+                [("                candidate_with_room = false;\n"
+                  "                plan_candidate      = plan_single_device(candidate_with_room);\n",
+                  "                candidate_with_room = false;\n"
+                  "                plan_candidate      = plan_single_device(/*with_room=*/true);\n")])
     expect_fail("single-plans-again-without-room", "S3", B,
-                [("                plan_candidate = plan_single_device(candidate_with_room);\n",
+                [("            case ggml_sycl_stage_ring_drop::KEPT_PLAN_AGAIN:\n"
+                  "                plan_candidate = plan_single_device(candidate_with_room);\n",
+                  "            case ggml_sycl_stage_ring_drop::KEPT_PLAN_AGAIN:\n"
                   "                plan_candidate = plan_single_device(/*with_room=*/false);\n")])
     expect_fail("single-plans-again-with-room-after-the-fallback", "S3", B,
-                [("                candidate_with_room = false;\n", "")])
+                [("                candidate_with_room = false;\n"
+                  "                plan_candidate      = plan_single_device(/*with_room=*/false);\n",
+                  "                plan_candidate      = plan_single_device(/*with_room=*/false);\n")])
     expect_fail("multi-plan-again-stands", "S3", B,
                 [("            case ggml_sycl_stage_ring_drop::KEPT:\n                break;\n"
                   "            case ggml_sycl_stage_ring_drop::KEPT_PLAN_AGAIN:\n"
@@ -1103,7 +1113,7 @@ def self_test(raws: dict[str, str]) -> int:
                   "        if (false) {\n")])
     expect_fail("rebuilt-unmarked", "Z1", U, [("        options.give_back->rebuilt = true;\n", "")])
     expect_fail("give-back-takes-the-ordinary-rebuild", "Z1", U,
-                [("if (!surplus_asked && (zones_sufficient || options.give_back != nullptr)) {",
+                [("if (!surplus_asked && !graph_cap_moves && (zones_sufficient || options.give_back != nullptr)) {",
                   "if (zones_sufficient && !surplus_asked) {")])
     # The NOT APPLIED report must fire on an anchor the sources do not hold, or a stale mutant would pass unseen.
 

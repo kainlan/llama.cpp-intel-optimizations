@@ -362,7 +362,9 @@ GROW_FALLBACK = ("if (!placed) { "
 FALLBACK_PLAN = "plan_candidate = plan_single_device(false);"
 # The one other plan without the room: a dropped PP MoE ring has no micro-batch room to hold (the ring-drop contract,
 # test-sycl-moe-ring-drop-source, pins where it runs).
-RING_DROP_PLAN = "case ggml_sycl_stage_ring_drop::DROPPED: plan_candidate = plan_single_device(false);"
+# llama.cpp-ufix: with the variable the later plans read, set here, not the literal
+RING_DROP_PLAN = ("case ggml_sycl_stage_ring_drop::DROPPED: candidate_with_room = false; "
+                  "plan_candidate = plan_single_device(candidate_with_room);")
 # The fallback says so at every verbosity: the user named a micro-batch and the load did not place it.
 REVERT_WARN = ('GGML_LOG_WARN("[SYCL-PLAN] PP MoE oneDNN scratch ring for n_ubatch=%u needs %.1f MB more RUNTIME zone, '
                'which the arena could not reserve on device %d; the ring is re-planned when the context opens\\n", '
@@ -632,7 +634,7 @@ def claim_load_grows_the_zone_before_the_plan(sycl_cpp: str) -> bool:
     return (bool(store)
             and ordered(store, LAMBDA_ROOM, FIRST_PLAN, GROW_BRANCH, GROW_PUBLISH, GROW_REPLAN, GROW_FALLBACK,
                         FALLBACK_PLAN)
-            and store.count("plan_single_device(false)") == 2 and store.count(RING_DROP_PLAN) == 1)
+            and store.count("plan_single_device(false)") == 1 and store.count(RING_DROP_PLAN) == 1)
 
 
 def claim_held_room_is_republished_before_the_plan(sycl_cpp: str) -> bool:

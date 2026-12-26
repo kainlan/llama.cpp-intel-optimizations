@@ -193,7 +193,7 @@ UNOPENED_PAUSE_SIG = ("void unified_cache_pause_planned_unopened_hold(int device
 UNOPENED_PAUSE_BODY = ("{ std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex); if "
                        "(g_planned_load_terms.owners.pause_unopened(device_id, model, pause)) { "
                        "planned_unopened_scratch_publish_locked(device_id); } }")
-ANNOUNCED_HOLD_SIG = "void unified_cache_hold_announced_draft_scratch(int device_id) {"
+ANNOUNCED_HOLD_SIG = "void unified_cache_hold_announced_draft_scratch("
 HOLD_OF_OTHERS_SIG = ("size_t unified_cache_get_planned_scratch_hold_of_others(int device_id, "
                       "lifecycle::SlotToken model) {")
 UNOPENED_HELD_SIG = "size_t unified_cache_get_planned_unopened_held_bytes(int device_id) {"
@@ -730,12 +730,12 @@ def claim_a_context_draw_reads_the_owner_count_last(cache: str) -> bool:
     """llama.cpp-5ozz: the publish stores the owner count before every figure and a context's draw loads it after them,
     so figures merged from two models are never taken for one model's own."""
     t = norm(cache)
-    return (ordered(body(t, DENSE_PUBLISH_SIG), "g_planned_dense_scratch_owners[device_id].store(n_owners,",
-                    "g_planned_dense_scratch_n_ubatch[device_id][0].store(",
-                    "g_planned_mmq_src1_scratch_bytes[device_id].store(")
-            and ordered(body(t, CONTEXT_PLAN_SIG),
-                        "plan.f16_n_ubatch = unified_cache_get_planned_dense_scratch_n_ubatch(device_id, true);",
-                        "g_planned_dense_scratch_owners[device_id].load(std::memory_order_acquire) > 1"))
+    publish, draw = body(t, DENSE_PUBLISH_SIG), body(t, CONTEXT_PLAN_SIG)
+    count = publish.find("g_planned_dense_scratch_owners[device_id].store(n_owners,")
+    reread = draw.find("g_planned_dense_scratch_owners[device_id].load(std::memory_order_acquire) > 1")
+    stores = [m.start() for m in re.finditer(r"g_planned_(?!dense_scratch_owners)\w+(?:\[\w+\])+\.store\(", publish)]
+    loads = [m.start() for m in re.finditer(r"plan\.\w+ = unified_cache_get_planned_", draw)]
+    return 0 <= count < min(stores, default=-1) and len(stores) >= 7 and len(loads) >= 5 and max(loads) < reread
 
 
 def claim_the_publish_holds_an_announced_drafts_set(sycl: str) -> bool:
@@ -748,13 +748,27 @@ def claim_the_publish_holds_an_announced_drafts_set(sycl: str) -> bool:
 def claim_the_announced_set_is_one_figure(cache: str) -> bool:
     """llama.cpp-8873: the hold's announced part and the figure a rung is told of the other models read the one figure
     from the announcement's terms, so a rung asked for before the first publish is told of it too. Each reads it before
-    it takes the lock the figure is under. The byte figures are test-hold-ledger.cpp's."""
+    it takes the lock the figure is under; the hold reads it twice, see the next claim. The byte figures are test-hold-ledger.cpp's."""
     t = norm(cache)
     read = "= planned_announced_draft_scratch(device_id);"
-    return (ordered(body(t, ANNOUNCED_HOLD_SIG), "const size_t bytes " + read, "lock(state.mutex);")
+    return (ordered(body(t, ANNOUNCED_HOLD_SIG), "size_t bytes " + read, "lock(state.mutex);")
             and ordered(body(t, HOLD_OF_OTHERS_SIG), "const size_t announced " + read,
                         "lock(g_planned_load_terms.mutex);", "zone_saturating_add(announced,")
-            and t.count(read) == 2)
+            and t.count(read) == 3)
+
+
+RETRACT_SIG = "void unified_cache_clear_draft_announcement()"
+REREAD = "const size_t now = planned_announced_draft_scratch(device_id);"
+
+
+def claim_the_withdrawal_retires_the_owner_before_it_drops_the_part(cache: str) -> bool:
+    """llama.cpp-5ozz: a publish of the announced part reads the figure again after its store, and the withdrawal
+    retires the owner before it drops the parts. With either order turned round, a publish beside a withdrawal would
+    keep a part that nothing drops."""
+    t = norm(cache)
+    return (ordered(body(t, RETRACT_SIG), "++announcement.terms_generation;", "state.parts.erase(k_announced_hold_id);")
+            and ordered(body(t, ANNOUNCED_HOLD_SIG), "planned_scratch_hold_sum_locked(state);",
+                        REREAD + " if (now == bytes) { return; }"))
 
 
 def claim_runtime_txn_replans_the_published_models_own_plan(sycl: str) -> bool:
@@ -934,7 +948,7 @@ MOVE_INPUT_CAPACITY = "next_inputs.capacity_bytes = zone_capacity(vram_zone_id::
 MOVE_INPUT_ZONE = "next_inputs.planned_zone_bytes = onednn_zone;"
 MOVE_INPUT_GIVE_BACK = "next_inputs.give_back = options.give_back != nullptr;"
 MOVE_IN_ENSURE = ("zone_onednn_pp_admission_next_inputs next_inputs; "
-                  "next_inputs.arena_active = arena_active(); " + MOVE_INPUT_GIVE_BACK + " "
+                  "next_inputs.arena_active = arena_active() && !graph_cap_moves; " + MOVE_INPUT_GIVE_BACK + " "
                   "next_inputs.stored = onednn_zone_plan_load(); next_inputs.live = live_plan; "
                   + MOVE_INPUT_CAPACITY + " " + MOVE_INPUT_ZONE + " "
                   "const size_t admission_move = planned_dense_scratch_admission_move(dev_id, "
@@ -1199,6 +1213,10 @@ def test_a_context_draw_reads_the_owner_count_last():
 
 def test_the_publish_holds_an_announced_drafts_set():
     assert claim_the_publish_holds_an_announced_drafts_set(SYCL)
+
+
+def test_the_withdrawal_retires_the_owner_before_it_drops_the_part():
+    assert claim_the_withdrawal_retires_the_owner_before_it_drops_the_part(CACHE)
 
 
 def test_decision_is_recorded():
@@ -1933,9 +1951,39 @@ def test_mutant_reading_the_announced_set_under_its_lock_fails():
         _once(_once(CACHE, read, "", within=HOLD_OF_OTHERS_SIG), lock, lock + " " + read, within=HOLD_OF_OTHERS_SIG))
 
 
+def test_mutant_publish_storing_one_byte_figure_before_the_owner_count_fails():
+    src0 = "g_planned_dequant_f16_src0_bytes[device_id].store(f16_valid ? src0_bytes : 0, std::memory_order_release);"
+    first = "g_planned_dense_scratch_owners[device_id].store(n_owners, std::memory_order_release);"
+    moved = _once(_once(CACHE, src0, "", within=DENSE_PUBLISH_SIG), first, src0 + " " + first, within=DENSE_PUBLISH_SIG)
+    assert not claim_a_context_draw_reads_the_owner_count_last(moved)
+
+
+def test_mutant_draw_loading_the_byte_figures_after_the_owner_count_fails():
+    figures = ("plan.q8_bytes = unified_cache_get_planned_mmq_src1_scratch_bytes(device_id); "
+               "plan.f16_src0_bytes = unified_cache_get_planned_dequant_f16_buffer_bytes(device_id, false); "
+               "plan.f16_src1_bytes = unified_cache_get_planned_dequant_f16_buffer_bytes(device_id, true);")
+    end = "planned_dense_scratch_owner_plan_locked(device_id, owner); } } "
+    moved = _once(_once(CACHE, figures, "", within=CONTEXT_PLAN_SIG), end, end + figures + " ",
+                  within=CONTEXT_PLAN_SIG)
+    assert not claim_a_context_draw_reads_the_owner_count_last(moved)
+
+
 def test_mutant_publish_without_the_announced_hold_fails():
     assert not claim_the_publish_holds_an_announced_drafts_set(
         _once(SYCL, "ggml_sycl::unified_cache_hold_announced_draft_scratch(ctx->device);", "", within=TXN_SIG))
+
+
+def test_mutant_the_publish_reading_the_figure_again_before_its_store_fails():
+    store = "{ std::lock_guard<std::mutex> lock(state.mutex);"
+    moved = _once(_once(CACHE, REREAD, "", within=ANNOUNCED_HOLD_SIG), store, REREAD + " " + store,
+                  within=ANNOUNCED_HOLD_SIG)
+    assert not claim_the_withdrawal_retires_the_owner_before_it_drops_the_part(moved)
+
+
+def test_mutant_the_withdrawal_retiring_the_owner_after_it_drops_the_part_fails():
+    retire, drop = "++announcement.terms_generation;", "state.parts.erase(k_announced_hold_id);"
+    moved = _once(_once(CACHE, retire, "", within=RETRACT_SIG), drop, drop + " " + retire, within=RETRACT_SIG)
+    assert not claim_the_withdrawal_retires_the_owner_before_it_drops_the_part(moved)
 
 
 def test_mutant_guard_re_planning_an_earlier_n_ubatch_fails():

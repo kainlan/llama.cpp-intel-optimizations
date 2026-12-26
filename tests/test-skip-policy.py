@@ -114,6 +114,7 @@ ALLOWED_NON_EXIT_77 = (
     # exit codes.
     ("tests/test-backend-ops.cpp", re.compile(r"test_mul_mat\(.*\b64,\s*77,")),
     ("tests/test-backend-ops.cpp", re.compile(r"test_soft_max\(GGML_TYPE_F32,\s*\{77,")),
+    ("ggml/src/ggml-sycl/tests/test-sycl-top-k-rows.cpp", re.compile(r"test_shape\(.*\{ type, 77, 90,")),
     # A per-element marker value added to a cross-device buffer, checked back
     # out on the other device -- arithmetic data, not a return code.
     ("tests/test-crossdev-sync.cpp", re.compile(r"static_cast<int>\(i\[0\]\)\s*\+\s*77")),
