@@ -436,7 +436,9 @@ The rule is `placement_plan_keep_draft_room()`, in one place for the single- and
   the announced bytes, the load rebuilds the arena for a cap of 512 MiB, then 256 MiB, plans again, and takes, of the
   three caps, the one that leaves the fewest of the target's bytes on the host: the weights a token computes with there,
   and the KV of the context it opens with (`placement_plan::target_host_read_bytes`; a gather-only table is not
-  counted). The target comes first because a part of it on the CPU costs every token, drafted or not. Routed experts are
+  counted). The count is of bytes, not of time: a cap that brings a whole layer to the card and leaves the KV of many
+  layers on the host is taken, and long prompts can then be slower than at a larger cap. The target comes first
+  because a part of it on the CPU costs every token, drafted or not. Routed experts are
   not counted: an expert on the host is a planned placement that the host executes, and a few more experts on the card do
   not pay for what smaller scratch costs where the draft gains nothing. Among equals it takes the cap that keeps the whole
   draft, else the most whole draft layers on the card, a tie going to the larger cap (`zone_draft_scratch_cap`). A draft
@@ -468,7 +470,8 @@ The rule is `placement_plan_keep_draft_room()`, in one place for the single- and
 - The kept room is recorded on the plan (`placement_plan::draft_kept_for`). While the draft is announced, the pipeline
   ring decision, the dense second-copy headroom, a probe's KV fit and the prompt ring's admission leave it out. The
   plan's forecast of the context's host-tier KV (`kv_context_host_bytes`) counts the room as free, because the context's
-  KV may take it.
+  KV may take it. For a MoE target whose KV room was refused by cost, the smaller-scratch step therefore counts
+  those bytes both for the target's KV and for the draft.
 - Only the single-card planner holds a context room (`hold_kv_context_room`), so on two cards the context's KV can take
   the kept room.
 - The draft's room may cost the target speed, never a context. So KV that grows at the context past what the load planned

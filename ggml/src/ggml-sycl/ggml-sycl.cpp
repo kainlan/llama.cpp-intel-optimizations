@@ -18086,8 +18086,8 @@ static bool compute_and_store_plan_for_inventory(ggml_backend_sycl_context * ctx
             case ggml_sycl_stage_ring_drop::REFUSED:
                 return false;
         }
-        // llama.cpp-ufix: an announced draft that does not fit gets smaller attention scratch where that keeps more of
-        // it on the card, and the load is planned again for it.
+        // llama.cpp-ufix: beside an announced draft that does not fit, the load takes smaller attention scratch where that
+        // keeps more on the card, the target first, and is planned again for it.
         if (!ggml_sycl::unified_cache_plan_draft_scratch_cap(
                 ctx->device, plan_candidate, published_before, ggml_sycl_load_arena_options(),
                 [&] { return plan_single_device(candidate_with_room); }, &refusal)) {
