@@ -131,7 +131,7 @@ inline bool ready_queue_identity(const sycl::queue & q, size_t * out) {
 // metadata needed by the caller.
 
 // The event a resolved_ptr starts with: one default (complete) event that all of them copy, so that constructing a
-// resolved_ptr, and with it every mem_handle, allocates nothing (llama.cpp-lre8).
+// resolved_ptr, such as the one each mem_handle holds, creates no SYCL event of its own (llama.cpp-lre8).
 inline const sycl::event & no_ready_event() {
     static const sycl::event * event = new sycl::event();  // never destroyed: a handle may outlive static teardown
     return *event;
