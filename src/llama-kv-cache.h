@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-batch.h"
+#include "llama-check-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
@@ -122,7 +123,7 @@ enum llama_kv_intent {
 
 // What the decode steps of one form did: one-token steps and check batches (llama-check-batch.h).
 struct llama_kv_room_steps {
-    static constexpr uint32_t MAX_ROWS = 4;  // of a check batch
+    static constexpr uint32_t MAX_ROWS = LLAMA_CHECK_BATCH_MAX_ROWS;
 
     uint32_t n_steps     = 0;
     uint32_t n_by_rows[MAX_ROWS] = {};  // n_steps by the rows of the step, from one row up
