@@ -427,6 +427,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # log lines, the real context's compute peak. CPU only, tiny synthetic models. `model` as above.
     llama_build_and_test(test-measure-context.cpp LABEL model)
 
+    # llama.cpp-gvfm: a device without the K/V row-list op switches it off and attention stays on the device. Tiny
+    # synthetic models on a fake device backed by the CPU. `model` as above.
+    llama_build_and_test(test-llama-fused-kv-rows.cpp LABEL model)
+
     # A tree of candidate tokens decoded in one pass, against ordinary chains, on a tiny CPU model (d9ds).
     # `model` as above; "--device NAME" runs the same checks on a GPU, by hand.
     llama_build_and_test(test-llama-tree.cpp LABEL model)

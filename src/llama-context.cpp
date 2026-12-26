@@ -1629,7 +1629,9 @@ llama_context::llama_context(
 
     // resolved after flash attention, see resolve_fused_ops()
     {
-        cparams.fused_kv_rows = false;
+        cparams.fused_kv_rows        = false;
+        cparams.fused_kv_rows_decode = false;
+        cparams.fused_kv_rows_prompt = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
@@ -2533,14 +2535,10 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
     GGML_ASSERT(state.resolution != nullptr);
     fused_resolution & resolution = *state.resolution;
 
-    auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled, fused_resolution_entry id) {
-        if (!enabled) {
-            return;
-        }
-
-        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
-
-        auto * gf = graph_reserve(state, n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
+    // one probe graph, split and not allocated: the fused nodes of `probe.op` it holds and where each of them landed
+    auto probe_at = [&](const llm_fused_op_probe & probe, uint32_t n_tokens_probe, uint32_t n_outputs_probe,
+                        bool host_kv_is_placement) {
+        auto * gf = graph_reserve(state, n_tokens_probe, n_seqs, n_outputs_probe, mctx, true);
         if (!gf) {
             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
         }
@@ -2596,7 +2594,8 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
                         capability_procs.emplace(device_layer, llama_context_sycl_capability_proc(device_layer)).first;
                 }
 
-                if (llama_fused_cpu_landing_is_placement(device_layer, node.tensor, capability->second)) {
+                if (llama_fused_cpu_landing_is_placement(device_layer, node.tensor, capability->second,
+                                                         host_kv_is_placement)) {
                     entry.n_cpu_landings++;
                     entry.cpu_landing_layer = node.il;
                     cpu_landing_dev         = device_fused;
@@ -2611,8 +2610,38 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
         entry.enabled         = !entry.mismatch;
         entry.cpu_landing_dev = cpu_landing_dev ? ggml_backend_dev_name(cpu_landing_dev) : "CPU";
         entry.cpu_gap_dev     = cpu_gap_dev ? ggml_backend_dev_name(cpu_gap_dev) : "none";
-        enabled               = entry.enabled;
-        resolution.entry[id]  = entry;
+        return entry;
+    };
+
+    auto resolve = [&](const llm_fused_op_probe & probe, bool & enabled, fused_resolution_entry id) {
+        if (!enabled) {
+            return fused_resolution_entry_data();
+        }
+
+        // Flash attention over K/V row lists has a plain form to fall back on, the whole unified cache with its mask,
+        // so a device without the kernel switches it off (llama.cpp-gvfm). The k-pool models keep their lists,
+        // whatever lands on the CPU: see llm_graph_input_kpool::sel_group in models/qwen4exp.cpp.
+        const bool kv_rows  = probe.op == LLM_FUSED_OP_FLASH_ATTN_KV_ROWS;
+        const bool by_shape = kv_rows && model.hparams.indexer_kpool == 0;
+
+        const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
+
+        fused_resolution_entry_data entry = probe_at(probe, n_tokens_probe, n_tokens_probe, by_shape);
+        if (by_shape) {
+            // a backend can have the op for a few query rows only, so ask for a prompt-size batch too
+            const uint32_t n_tokens_prompt  = std::min(state.cparams.n_ctx, state.cparams.n_ubatch);
+            const uint32_t n_outputs_prompt = std::min(n_tokens_prompt, state.cparams.n_outputs_max);
+
+            const fused_resolution_entry_data prompt = probe_at(probe, n_tokens_prompt, n_outputs_prompt, by_shape);
+            entry = fused_resolution_combine_shapes(entry, n_tokens_probe, prompt, n_tokens_prompt);
+        } else if (kv_rows) {
+            entry.takes_decode = entry.enabled;
+            entry.takes_prompt = entry.enabled;
+        }
+
+        enabled              = entry.enabled;
+        resolution.entry[id] = entry;
+        return entry;
     };
 
     // A group's header is recorded when its group starts, so a throw in the group's first probe
@@ -2643,10 +2672,13 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
         }
     }
 
-    // the fallback attends to the whole unified cache with a dense mask
+    // switched off, attention goes over the whole unified cache with a dense mask
     if (state.cparams.auto_fkvr) {
         state.cparams.fused_kv_rows = state.cparams.flash_attn;
-        resolve(llm_fused_op_flash_attn_kv_rows_probe, state.cparams.fused_kv_rows, FUSED_RESOLUTION_ENTRY_KV_ROWS);
+        const fused_resolution_entry_data rows =
+            resolve(llm_fused_op_flash_attn_kv_rows_probe, state.cparams.fused_kv_rows, FUSED_RESOLUTION_ENTRY_KV_ROWS);
+        state.cparams.fused_kv_rows_decode = rows.takes_decode;
+        state.cparams.fused_kv_rows_prompt = rows.takes_prompt;
         if (state.cparams.fused_kv_rows && state.cparams.kv_unified) {
             for (const auto & node : state.gf_res_reserve->get_fused_nodes()) {
                 if (node.op == LLM_FUSED_OP_FLASH_ATTN) {
@@ -4088,6 +4120,9 @@ sched_reserve_result llama_context::sched_reserve_transaction() {
         cparams.auto_fa            = storage.cparams.auto_fa;
         cparams.fused_kv_rows      = storage.cparams.fused_kv_rows;
         cparams.auto_fkvr          = storage.cparams.auto_fkvr;
+
+        cparams.fused_kv_rows_decode = storage.cparams.fused_kv_rows_decode;
+        cparams.fused_kv_rows_prompt = storage.cparams.fused_kv_rows_prompt;
         cparams.fused_dsv4_hc_pre  = storage.cparams.fused_dsv4_hc_pre;
         cparams.fused_dsv4_hc_comb = storage.cparams.fused_dsv4_hc_comb;
         cparams.fused_dsv4_hc_post = storage.cparams.fused_dsv4_hc_post;
