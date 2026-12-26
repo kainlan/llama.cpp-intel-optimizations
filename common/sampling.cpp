@@ -127,8 +127,13 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    // the chain's draw is replaced by common_sampler_gumbel_max(), with the noise of the output position pos
+    bool    coupled = false;
+    int32_t pos     = 0;  // generated tokens accepted since the reset
+
     void reset() {
         prev.clear();
+        pos = 0;
 
         llama_sampler_reset(chain);
     }
@@ -332,6 +337,8 @@ struct common_sampler * common_sampler_init(
 
     std::vector<llama_sampler *> samplers;
 
+    bool coupled = false;  // see common_sampler_gumbel_max()
+
     const std::string & grammar_str = common_grammar_value(params.grammar);
     if (grammar_str.compare(0, 11, "%llguidance") == 0) {
 #ifdef LLAMA_USE_LLGUIDANCE
@@ -524,6 +531,8 @@ struct common_sampler * common_sampler_init(
                 ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
                  (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
             samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
+            // the noise replaces the draw of dist, whose seed it takes
+            coupled = params.coupled && !greedy && params.temp > 0.0f;
         }
     } else if (params.mirostat == 1) {
         samplers.push_back(llama_sampler_init_temp(params.temp));
@@ -561,6 +570,7 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .coupled = */ coupled,
     };
 
     return result;
@@ -625,6 +635,7 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     llama_sampler_accept(gsmpl->chain, token);
 
     gsmpl->prev.push_back(token);
+    gsmpl->pos += is_generated;
 }
 
 void common_sampler_reset(struct common_sampler * gsmpl) {
@@ -645,6 +656,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .coupled = */ gsmpl->coupled,
+        /* .pos     = */ gsmpl->pos,
     };
 }
 
@@ -666,6 +679,8 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
+    dst->coupled    = src->coupled;
+    dst->pos        = src->pos;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -774,6 +789,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     }
 
     llama_sampler_apply(chain, &cur_p);
+    if (gsmpl->coupled) {
+        common_sampler_gumbel_max(&cur_p, llama_sampler_get_seed(chain), gsmpl->pos, 0);
+    }
     common_sampler_logits_trace_dump("post", logits_trace_sample, idx, vocab, cur_p);
 
     id = cur_p.data[cur_p.selected].id;
@@ -806,6 +824,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     }
 
     llama_sampler_apply(chain, &cur_p);
+    if (gsmpl->coupled) {
+        // its own noise: the first draw of this position already saw the rejected token win
+        common_sampler_gumbel_max(&cur_p, llama_sampler_get_seed(chain), gsmpl->pos, 1);
+    }
 
     GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
 
@@ -1215,4 +1237,58 @@ void common_sampling_add_grammar_triggers(common_params_sampling & sampling, con
     if (sampling.grammar_lazy && sampling.grammar_triggers.empty()) {
         throw std::runtime_error("Error: no triggers set for lazy grammar!");
     }
+}
+
+std::array<uint32_t, 4> common_philox4x32(std::array<uint32_t, 4> ctr, std::array<uint32_t, 2> key) {
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = (uint64_t) 0xD2511F53u * ctr[0];
+        const uint64_t p1 = (uint64_t) 0xCD9E8D57u * ctr[2];
+        ctr = {
+            (uint32_t) (p1 >> 32) ^ ctr[1] ^ key[0],
+            (uint32_t) p1,
+            (uint32_t) (p0 >> 32) ^ ctr[3] ^ key[1],
+            (uint32_t) p0,
+        };
+        key[0] += 0x9E3779B9u;
+        key[1] += 0xBB67AE85u;
+    }
+    return ctr;
+}
+
+double common_gumbel_from_bits(uint64_t bits) {
+    // the middle of one of 2^52 intervals of (0, 1): from 2^-53 to 1 - 2^-53
+    const double u = ((double) (bits >> 12) + 0.5) * 0x1p-52;
+    return -std::log(-std::log(u));
+}
+
+double common_sampler_gumbel(uint32_t seed, int32_t pos, llama_token token, uint32_t attempt) {
+    const auto x = common_philox4x32({ (uint32_t) token, (uint32_t) pos, attempt, 0 }, { seed, 0 });
+    return common_gumbel_from_bits(((uint64_t) x[1] << 32) | x[0]);
+}
+
+void common_sampler_gumbel_max(llama_token_data_array * cur_p, uint32_t seed, int32_t pos, uint32_t attempt) {
+    double best = -INFINITY;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        const float logit = cur_p->data[i].logit;
+        if (logit == -INFINITY) {
+            continue;
+        }
+        const double value = logit + common_sampler_gumbel(seed, pos, cur_p->data[i].id, attempt);
+        if (value > best) {
+            best = value;
+            cur_p->selected = (int64_t) i;
+        }
+    }
+}
+
+bool common_sampler_is_coupled(const common_sampler * gsmpl) {
+    return gsmpl && gsmpl->coupled;
+}
+
+int32_t common_sampler_get_pos(const common_sampler * gsmpl) {
+    return gsmpl->pos;
+}
+
+void common_sampler_set_pos(common_sampler * gsmpl, int32_t pos) {
+    gsmpl->pos = pos;
 }

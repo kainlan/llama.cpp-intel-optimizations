@@ -100,7 +100,9 @@ llama-server -m target.gguf -md DFlash2.gguf \
 `--spec-draft-p-min P` truncates the draft at the first step whose selector probability falls below `P`.
 
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
-and the target verifies it by rejection sampling.
+and the target verifies it by rejection sampling. With `--spec-draft-sampling coupled`, the target and the drafter
+share the noise of the draw, for chains and trees: see
+[Coupled Sampling](#coupled-sampling---spec-draft-sampling-coupled).
 
 #### Candidate tree (`--spec-draft-tree`)
 
@@ -344,6 +346,45 @@ If a draft model is combined with a draftless decoding the draftless decoding ha
 Use `--backend-sampling` to run supported target-model samplers on the model backend. Draft-model sampling uses the backend by default and can be controlled with `--spec-draft-backend-sampling` and `--no-spec-draft-backend-sampling`.
 
 Unsupported samplers and device layouts fall back to CPU sampling. Tensor split mode does not support backend sampling. A fixed seed produces repeatable random draws, but stochastic CPU and backend sampling can still select different tokens because floating-point operations can differ between implementations and devices. Use greedy sampling when exact output matching is required.
+
+### Coupled Sampling (`--spec-draft-sampling coupled`)
+
+A greedy draft agrees less often with a target that samples. With `--spec-draft-sampling coupled`, `llama-server` and
+`llama-cli` draw each output token of a request with a temperature above 0 by the Gumbel-max rule: of the candidates
+that the sampler chain of the request leaves, the token with the largest `logit + g`, the logits as the chain leaves
+them (divided by the temperature). `g` is a Gumbel draw that depends only on the seed of the request, the position of
+the token in the output and the token id (a counter-based generator, Philox4x32-10). The token has the distribution of
+the sampler chain, so the output distribution is what it is without the flag, although a given seed gives another
+text. A request without a seed draws its own.
+
+The drafter adds the same noise to its own scores and so agrees with the target more often. The rule that picks for
+the target does not read the draft: there is no rejection step, and chains and trees are verified as for greedy
+sampling. With the flag set, a seed gives the same text with and without a draft model only where the backend gives the
+same logits for a position whatever the batch size. A GPU often does not: a pass over several positions can run other
+kernels than a pass over one. That turns a near tie sooner or later, and from that token on the two texts differ. On an
+Arc Pro B70 with a Q8_0 model most sampled answers parted within 80 tokens. The distribution of a token changes only by
+that difference in the logits.
+
+With `T` the temperature of the request:
+
+- `draft-dflash2`: a chain takes, at each step, the candidate with the largest `selector score + T * g`. A tree
+  computes the probability of a node from the same sums, the softmax of `(selector score + T * g) /`
+  `--spec-draft-tree-temp`. `--spec-draft-p-min` on a chain applies to the scores with the noise.
+- `draft-simple` and `draft-mtp`: a draft token is the one with the largest `draft logit / T + g` of the drafter's
+  10 most probable. `--spec-draft-p-min` applies to the scores with the noise, as on a dflash2 chain: it reads the
+  probability of the draft token among the 10 by the softmax of `draft logit + T * g`.
+- the other types of `--spec-type` draft as they do without the flag, and the server logs that once. The target still
+  draws by the rule.
+
+The drafter does not see the other sampling settings of the request, such as the logit bias, penalties, `top-p` or a
+grammar. They lower how often it agrees, not what the target returns.
+
+The rule costs one draw of noise for each candidate that the chain leaves: about a microsecond for 40 candidates,
+milliseconds when the chain keeps a whole large vocabulary (`--top-k 0` with `--top-p 1 --min-p 0`).
+
+A request samples as it does without the flag at temperature 0 (or `top-k` 1), and with synthetic acceptance. With
+mirostat or adaptive-p, which select the token themselves, the draw is unchanged and drafts stay greedy. Backend
+sampling (`--backend-sampling`) is off for a request that draws by the rule. The server logs the last two once.
 
 ### Synthetic Acceptance
 

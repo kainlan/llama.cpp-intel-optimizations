@@ -928,6 +928,12 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         throw std::invalid_argument("error: --ignore-eos is not supported with --grammar or --json-schema\n");
     }
 
+    // llama-speculative and llama-speculative-simple have their own sampling loops, which would ignore it
+    if (params.speculative.draft.coupled && ctx_arg.ex == LLAMA_EXAMPLE_SPECULATIVE) {
+        throw std::invalid_argument(
+            "error: --spec-draft-sampling coupled is only supported by llama-server and llama-cli\n");
+    }
+
     const bool skip_model_download =
         // server will call common_params_handle_models() later, so we skip it here
         ctx_arg.ex == LLAMA_EXAMPLE_SERVER ||
@@ -4453,18 +4459,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_BACKEND_SAMPLING"));
     add_opt(common_arg(
-        {"--spec-draft-sampling"}, "{greedy,probabilistic}",
-        string_format("how the draft is sampled: greedy takes its argmax, probabilistic samples it and has "
-                      "the target verify by rejection sampling (default: %s)",
-                      params.speculative.draft.probabilistic ? "probabilistic" : "greedy"),
+        {"--spec-draft-sampling"}, "{greedy,probabilistic,coupled}",
+        string_format("how the draft is sampled: greedy takes its argmax; probabilistic samples it and has "
+                      "the target verify by rejection sampling; coupled (llama-server and llama-cli) makes the "
+                      "target draw by the Gumbel-max rule with noise that the drafter adds to its scores, so that a "
+                      "seed gives the same text with and without a draft where the logits do not depend on the batch "
+                      "size (default: %s)",
+                      params.speculative.draft.probabilistic ? "probabilistic" :
+                      params.speculative.draft.coupled       ? "coupled"       : "greedy"),
         [](common_params & params, const std::string & value) {
-            if (value == "greedy") {
-                params.speculative.draft.probabilistic = false;
-            } else if (value == "probabilistic") {
-                params.speculative.draft.probabilistic = true;
-            } else {
-                throw std::invalid_argument("invalid value, must be one of: greedy, probabilistic");
+            if (value != "greedy" && value != "probabilistic" && value != "coupled") {
+                throw std::invalid_argument("invalid value, must be one of: greedy, probabilistic, coupled");
             }
+            params.speculative.draft.probabilistic = value == "probabilistic";
+            params.speculative.draft.coupled       = value == "coupled";
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
     add_opt(common_arg(
