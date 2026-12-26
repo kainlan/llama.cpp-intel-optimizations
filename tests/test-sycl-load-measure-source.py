@@ -1248,6 +1248,8 @@ def test_the_inventory_carries_the_measured_micro_batch():
     helper = function_body(code, _MODEL_SHAPE)
     assert not inventory_shape_ok(code.replace(helper, mutate(helper, "model.get_n_ubatch_hint()", "0"), 1))
     assert not inventory_shape_ok(code.replace(helper, mutate(helper, "model.get_n_rs_seq_hint()", "0"), 1))
+    assert not inventory_shape_ok(
+        code.replace(helper, mutate(helper, "model.get_ctx_type_hint()", "LLAMA_CONTEXT_TYPE_DEFAULT"), 1))
 
 
 def test_mutant_measure_rides_the_envelope_again_fails():
@@ -1268,6 +1270,29 @@ def test_mutant_measure_rides_the_envelope_again_fails():
     assert not stage_order_ok(
         code.replace(z(request), z(envelope_shape), 1)
     ), "the requested shape read from the envelope slipped through"
+
+
+# A draft model in a file of its own is loaded in two places, the fit's params and the speculative init, and both say
+# that the MTP context is the one the load's caller creates (llama_model_params::ctx_type_hint).
+_FIT_DRAFT_HINT = (
+    "if (spec_mtp) { cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP; mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP; }"
+)
+_INIT_DRAFT_HINT = "if (spec_mtp) { mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP; }"
+_INIT_DRAFT_LOAD = "llama_model * model_dft = common_model_load("
+
+
+def draft_hint_ok(common_code: str, speculative_code: str) -> bool:
+    return (z(_FIT_DRAFT_HINT) in common_code
+            and z(_INIT_DRAFT_HINT + " " + _INIT_DRAFT_LOAD) in speculative_code)
+
+
+def test_both_draft_loads_hint_the_mtp_context():
+    common = code_of((ROOT / "common/common.cpp").read_text())
+    speculative = code_of((ROOT / "common/speculative.cpp").read_text())
+    assert draft_hint_ok(common, speculative)
+    hint = "mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP;"
+    assert not draft_hint_ok(mutate(common, hint, ""), speculative), "the fit's draft params lost the hint"
+    assert not draft_hint_ok(common, mutate(speculative, hint, "")), "the draft's load lost the hint"
 
 
 if __name__ == "__main__":
