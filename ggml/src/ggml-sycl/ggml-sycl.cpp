@@ -43514,6 +43514,17 @@ static void ggml_sycl_compute_extra_adopt(ggml_backend_sycl_buffer_context *  ct
     ctx->tensor_extras.push_back({ tensor, recycled });
 }
 
+// The extra for a plain activation tensor that adopted none: another tensor's parked one, reset, else a new one
+// (llama.cpp-lre8).
+static ggml_tensor_extra_gpu * ggml_sycl_compute_extra_take(ggml_backend_sycl_buffer_context * ctx, bool recyclable) {
+    ggml_tensor_extra_gpu * extra = recyclable ? ctx->recycle_pool.take_any() : nullptr;
+    if (extra != nullptr) {
+        reset_extra_gpu(extra);
+        return extra;
+    }
+    return new ggml_tensor_extra_gpu{};
+}
+
 static enum ggml_status ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) try {
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor, "\n").c_str());
@@ -43597,7 +43608,7 @@ static enum ggml_status ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer
             if (tensor->extra != nullptr) {
                 extra = static_cast<ggml_tensor_extra_gpu *>(tensor->extra);
             } else {
-                extra         = new ggml_tensor_extra_gpu{};
+                extra         = ggml_sycl_compute_extra_take(ctx, recyclable);
                 tensor->extra = extra;
                 ctx->tensor_extras.push_back({ tensor, extra });
             }
@@ -43789,7 +43800,7 @@ static enum ggml_status ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer
         if (tensor->extra != nullptr) {
             extra = static_cast<ggml_tensor_extra_gpu *>(tensor->extra);
         } else {
-            extra         = new ggml_tensor_extra_gpu{};
+            extra         = ggml_sycl_compute_extra_take(ctx, recyclable);
             tensor->extra = extra;
             ctx->tensor_extras.push_back({ tensor, extra });
         }

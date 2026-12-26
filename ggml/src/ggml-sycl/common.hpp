@@ -5158,6 +5158,7 @@ struct ggml_tensor_extra_gpu {
 
 void retain_extra_gpu(ggml_tensor_extra_gpu * extra);
 void release_extra_gpu(ggml_tensor_extra_gpu * extra, std::vector<queue_ptr> streams = {});
+void reset_extra_gpu(ggml_tensor_extra_gpu * extra);  // to the state of a new one; the caller holds the only reference
 
 #if defined(GGML_SYCL_PRIVATE_TESTING)
 // llama.cpp-asdt (plan task L2b, jemalloc-profile bug fix): counts extras

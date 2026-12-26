@@ -1592,6 +1592,17 @@ void release_extra_gpu(ggml_tensor_extra_gpu * extra, std::vector<queue_ptr> str
     delete extra;
 }
 
+// A compute buffer hands the extra of an old tensor to a new one (llama.cpp-lre8). Destroying and constructing it in
+// place leaves no member of the old tensor's, and reuses its storage. Anything release_extra_gpu() does for a compute
+// extra beyond the destructor belongs here too.
+void reset_extra_gpu(ggml_tensor_extra_gpu * extra) {
+    GGML_ASSERT(extra->refcount.load(std::memory_order_acquire) == 1 && extra->weight_ext == nullptr &&
+                !extra->debug_is_kv_view_extra);
+    ggml_sycl_unregister_optimize_feature(&extra->optimized_feature);
+    extra->~ggml_tensor_extra_gpu();
+    ::new (extra) ggml_tensor_extra_gpu{};
+}
+
 // ============================================================================
 // FFN Norm Cache for Tensor Parallelism
 // ============================================================================

@@ -10,6 +10,8 @@ back: 1496 creations and 1913 releases, about 11 of the 18 ms ggml_backend_sched
 tests/test-sycl-compute-extra-recycle.cpp checks the pool itself on the host. This gate checks the wiring in
 ggml-sycl.cpp, which no host test can reach:
   * init_tensor adopts before any path creates an extra, and notes the key on both plain activation paths;
+  * a tensor that adopts nothing takes another tensor's parked extra, reset, on both of those paths (llama.cpp-lre8);
+    the reset destroys the old extra and constructs a new one in its storage, so no member carries over;
   * the adoption clears model_id and cache_uuid, so the provenance registration publishes the tensor's identity row as
     it does for a fresh extra, and refuses an extra whose storage pointer is not the tensor's address;
   * the COMPUTE reset releases the previous leftovers before it parks, parks only an extra that nobody else references
@@ -26,11 +28,14 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = ROOT / "ggml" / "src" / "ggml-sycl" / "ggml-sycl.cpp"
+COMMON = ROOT / "ggml" / "src" / "ggml-sycl" / "common.cpp"
 
 INIT_SIG = "static enum ggml_status ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) try {"
 ADOPT_SIG = "static void ggml_sycl_compute_extra_adopt("
+TAKE_SIG = "static ggml_tensor_extra_gpu * ggml_sycl_compute_extra_take("
 RESET_SIG = "static void ggml_backend_sycl_buffer_reset(ggml_backend_buffer_t buffer) {"
 DTOR_SIG = "~ggml_backend_sycl_buffer_context() {"
+EXTRA_RESET_SIG = "void reset_extra_gpu(ggml_tensor_extra_gpu * extra) {"
 
 
 def strip_comments(text: str) -> str:
@@ -54,7 +59,7 @@ def body(text: str, signature: str) -> str | None:
     return None
 
 
-def violations(source: str) -> list[str]:
+def violations(source: str, common: str) -> list[str]:
     found: list[str] = []
     code = strip_comments(source)
 
@@ -69,6 +74,31 @@ def violations(source: str) -> list[str]:
         found.append("init_tensor adopts only after a path has already created an extra")
     if init.count("recycle_pool.note(extra, recycle_key)") < 2:
         found.append("init_tensor does not note the key on both plain activation paths (view and owned)")
+
+    if init.count("ggml_sycl_compute_extra_take(ctx, recyclable)") < 2:
+        found.append("init_tensor creates an extra on a plain activation path while one is parked")
+
+    take = body(code, TAKE_SIG)
+    if take is None:
+        found.append("ggml_sycl_compute_extra_take is missing")
+    else:
+        if "recyclable ? ctx->recycle_pool.take_any() : nullptr" not in take:
+            found.append("the take does not hand out a parked extra to a recyclable tensor only")
+        if "reset_extra_gpu(extra);" not in take:
+            found.append("another tensor's extra is handed on without a reset")
+
+    extra_reset = body(strip_comments(common), EXTRA_RESET_SIG)
+    if extra_reset is None:
+        found.append("reset_extra_gpu is missing")
+    else:
+        if "refcount.load(std::memory_order_acquire) == 1" not in extra_reset:
+            found.append("the reset rewrites an extra that something else still references")
+        destroy = extra_reset.find("extra->~ggml_tensor_extra_gpu();")
+        construct = extra_reset.find("::new (extra) ggml_tensor_extra_gpu")
+        if destroy < 0 or construct < 0 or destroy > construct:
+            found.append("the reset does not destroy and construct the extra, so members carry over")
+        if "ggml_sycl_unregister_optimize_feature(&extra->optimized_feature);" not in extra_reset:
+            found.append("the reset leaves the old tensor's optimize_feature registered")
 
     adopt = body(code, ADOPT_SIG)
     if adopt is None:
@@ -135,23 +165,38 @@ MUTATIONS = [
     (ADOPT_SIG, "", "extra_adopt is missing"),
     (RESET_SIG, "", "buffer_reset is missing"),
     (DTOR_SIG, "", "buffer_context is missing"),
+    ("ggml_sycl_compute_extra_take(ctx, recyclable);", "new ggml_tensor_extra_gpu{};", "while one is parked"),
+    ("recyclable ? ctx->recycle_pool.take_any() : nullptr", "ctx->recycle_pool.take_any()", "recyclable tensor only"),
+    ("        reset_extra_gpu(extra);\n", "", "without a reset"),
+    (TAKE_SIG, "", "extra_take is missing"),
     ("        recycle_pool.drain([](ggml_tensor_extra_gpu * extra) { release_extra_gpu(extra); });\n", "", "destructor"),
 ]
 
 
+COMMON_MUTATIONS = [
+    ("    GGML_ASSERT(extra->refcount.load(std::memory_order_acquire) == 1", "    GGML_ASSERT(true", "still references"),
+    ("    extra->~ggml_tensor_extra_gpu();\n", "", "members carry over"),
+    ("    ggml_sycl_unregister_optimize_feature(&extra->optimized_feature);\n    extra->~", "    extra->~",
+     "optimize_feature registered"),
+    (EXTRA_RESET_SIG, "", "reset_extra_gpu is missing"),
+]
+
+
 def test_current_source_is_clean() -> None:
-    source = SRC.read_text()
-    found = violations(source)
+    found = violations(SRC.read_text(), COMMON.read_text())
     assert not found, "\n".join(found)
 
 
 def test_mutations_are_witnessed() -> None:
     source = SRC.read_text()
-    for old, new, expect in MUTATIONS:
-        assert source.count(old) >= 1, f"mutation target missing, do not trust the gate: {old!r}"
-        mutated = source.replace(old, new, 1)
-        found = violations(mutated)
-        assert any(expect in f for f in found), f"mutation {old!r} -> {new!r} not caught (found: {found})"
+    common = COMMON.read_text()
+    for in_common, mutations in ((False, MUTATIONS), (True, COMMON_MUTATIONS)):
+        target = common if in_common else source
+        for old, new, expect in mutations:
+            assert target.count(old) >= 1, f"mutation target missing, do not trust the gate: {old!r}"
+            mutated = target.replace(old, new, 1)
+            found = violations(source, mutated) if in_common else violations(mutated, common)
+            assert any(expect in f for f in found), f"mutation {old!r} -> {new!r} not caught (found: {found})"
 
 
 if __name__ == "__main__":
