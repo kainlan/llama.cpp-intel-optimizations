@@ -10,7 +10,7 @@
 // activation is quantized block by block within its own row, and the gate-up and down kernels reduce one (row, expert)
 // batch at a time. Opt-in kernels that exist for one row only can differ (docs/backend/sycl-env-vars.md,
 // GGML_SYCL_MOE_DECODE_ROWS). The packed activation is device scratch that grows with the rows, about 0.2 MiB a row on
-// GPT-OSS 20B, and the load plan does not count it.
+// GPT-OSS 20B (3.2 MiB at the default bound of 16 rows), and the load plan does not count it.
 //
 // SYCL-free on purpose, so tests/test-sycl-moe-rows-decode.cpp runs it without a device.
 
@@ -25,7 +25,15 @@ namespace ggml_sycl {
 
 // The most rows a pass may have and still take the decode route. GGML_SYCL_MOE_DECODE_ROWS overrides it (0 or 1 turns
 // the route off); it is read once.
-constexpr int MOE_DECODE_ROWS_MAX_DEFAULT = 8;
+//
+// The default is measured: GPT-OSS 20B on the B70, total generation t/s of that many busy slots, with the bound at 32
+// against the route off (two runs each, equal within 0.5 %):
+//   slots     8    12    16    20    24    32
+//   route   154   157   166   163   168   168
+//   off      95   120   144   166   190   229
+// The route pays through 16 rows and is about even at 20: its time grows with the rows, while the prompt route's cost
+// is mostly fixed. The B50's speed on this route is not measured.
+constexpr int MOE_DECODE_ROWS_MAX_DEFAULT = 16;
 
 // The largest override accepted: a prompt micro-batch.
 constexpr int MOE_DECODE_ROWS_MAX_LIMIT = 512;

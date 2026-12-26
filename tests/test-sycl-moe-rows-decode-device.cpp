@@ -2,11 +2,12 @@
 // ggml-sycl/moe-rows-decode.hpp).
 //
 // It drives the two dispatchers the route calls, the fused gate+up+GLU one and the cached-Q8 down one, on random
-// MXFP4 experts of the GPT-OSS shape, with 1, 2, 3, 4 and 8 rows a pass, and requires every row of a pass to have
-// the SAME BITS as that row run alone through the one-row decode. Rows share experts, and one expert is picked by
-// every row. The passes run in an order that grows and shrinks the row count (1, 2, 1, 8, 2, 4, 3, 1), with and
-// without the per-graph reset of the decode's reuse store between them, so a pass that read another pass's quantized
-// activation or packed scratch would differ.
+// MXFP4 experts of the GPT-OSS shape, with 1, 2, 3, 4, 8, 9, 12 and 16 rows a pass, and requires every row of a pass
+// to have the SAME BITS as that row run alone through the one-row decode. Rows share experts, and one expert is
+// picked by every row. The passes run in an order that grows and shrinks the row count (1, 2, 1, 8, 2, 4, 3, 1, 9, 2,
+// 16, 12, 1), with and without the per-graph reset of the decode's reuse store between them, so a pass that read
+// another pass's quantized activation or packed scratch would differ. From 9 rows on a pass has more (row, expert)
+// batches than the model has experts.
 //
 // It loads no model and allocates a few hundred MB. It runs GPU kernels, so it is for the lead session, one at a
 // time, on each discrete card:
@@ -46,7 +47,7 @@ constexpr int64_t HIDDEN    = 2880;
 constexpr int64_t INNER     = 2880;
 constexpr int     N_EXPERTS = 8;
 constexpr int     N_IDS     = 4;
-constexpr int     MAX_ROWS  = 8;
+constexpr int     MAX_ROWS  = 16;  // the default bound of the route
 
 constexpr float SWIGLU_ALPHA = 1.702f;
 constexpr float SWIGLU_LIMIT = 7.0f;
@@ -64,6 +65,14 @@ const int32_t IDS[MAX_ROWS][N_IDS] = {
     { 4, 3, 2, 5 },
     { 7, 2, 1, 0 },
     { 3, 6, 4, 2 },
+    { 2, 6, 5, 3 },
+    { 0, 2, 4, 1 },
+    { 7, 5, 2, 6 },
+    { 2, 1, 4, 0 },
+    { 5, 7, 3, 2 },
+    { 6, 0, 2, 5 },
+    { 3, 2, 1, 7 },
+    { 4, 6, 0, 2 },
 };
 
 struct device_buffer {
@@ -367,7 +376,7 @@ bool run_layout(ggml_backend_t              backend,
     // One set of tensors per width, held for the whole run, so a later pass of the same width lands at the same
     // addresses, as a graph's tensors do from token to token.
     pass_tensors held[MAX_ROWS + 1];
-    for (const int rows : { 1, 2, 3, 4, MAX_ROWS }) {
+    for (const int rows : { 1, 2, 3, 4, 8, 9, 12, MAX_ROWS }) {
         if (!held[rows].init(backend, rows)) {
             std::printf("FAIL: allocation of the %d-row tensors\n", rows);
             ++g_failures;
@@ -418,11 +427,11 @@ bool run_layout(ggml_backend_t              backend,
     // second leaves it holding the artifact of the pass before, which had another row count.
     for (const bool reset_between : { true, false }) {
         ggml_sycl_mxfp4_moe_tg_reuse_new_graph();
-        for (const int rows : { 1, 2, 1, 8, 2, 4, 3, 1 }) {
+        for (const int rows : { 1, 2, 1, 8, 2, 4, 3, 1, 9, 2, MAX_ROWS, 12, 1 }) {
             if (reset_between) {
                 ggml_sycl_mxfp4_moe_tg_reuse_new_graph();
             }
-            // a pass of 2 to 8 rows starting at row 0; the one-row pass repeats row 3
+            // a pass of 2 or more rows starting at row 0; the one-row pass repeats row 3
             const int   first = rows == 1 ? 3 : 0;
             pass_output out;
             if (run_pass(ctx, w, held[rows], gate_up_layout, activation, first, out) != pass_status::OK) {

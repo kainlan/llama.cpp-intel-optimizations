@@ -1,12 +1,12 @@
 // A prompt whose last micro-batch has a few rows gives the right result (llama.cpp-g7v8). On GPT-OSS with MXFP4
-// experts the full micro-batches of a prompt take the prompt route and a last micro-batch of 2 to 8 rows takes the
+// experts the full micro-batches of a prompt take the prompt route and a last micro-batch of 2 to 16 rows takes the
 // decode expert route (ggml-sycl/moe-rows-decode.hpp), so one llama_decode goes from the one to the other.
 //
-// For tails of 2, 3, 4 and 8 rows the same tokens are decoded twice from an empty memory: as one batch, and as the full
-// micro-batch followed by the tail one token at a time. Every tail row's logits must agree. The two differ in attention
-// too (several rows against one), so agreement is judged against how much two neighbouring positions differ: the error
-// has to be under 1 % of that. The log has to show the tail on the route in every layer, down included, in the first
-// arm.
+// For tails of 2, 3, 4, 8, 12 and 16 rows the same tokens are decoded twice from an empty memory: as one batch, and as
+// the full micro-batch followed by the tail one token at a time. Every tail row's logits must agree. The two differ in
+// attention too (several rows against one), so agreement is judged against how much two neighbouring positions differ:
+// the error has to be under 1 % of that. The log has to show the tail on the route in every layer, down included, in
+// the first arm.
 //
 // It loads a model onto the GPU, so it is for the lead session, one run at a time, on a GPT-OSS MXFP4 GGUF:
 //
@@ -32,8 +32,8 @@
 
 namespace {
 
-constexpr int N_UBATCH = 32;  // the full micro-batch: far above the route's row limit, so it takes the prompt route
-constexpr int MAX_TAIL = 8;
+constexpr int N_UBATCH = 32;  // the full micro-batch: above the route's row limit, so it takes the prompt route
+constexpr int MAX_TAIL = 16;  // the default bound of the route
 
 // Gate nodes the decode route took with their down projection, by row count.
 int g_route_rows[MAX_TAIL + 1];
@@ -138,7 +138,7 @@ int run_tail(llama_context * ctx, const std::vector<llama_token> & tokens, int t
         }
     }
 
-    int failures = 0;
+    int       failures = 0;
     // The 20B model fits a card with every expert, so each layer's gate node takes the route once: the full micro-batch
     // has no output rows and keeps none in the last layer.
     const int n_layer  = llama_model_n_layer(llama_get_model(ctx));
@@ -172,7 +172,7 @@ int main(int argc, char ** argv) {
     }
     // Both are read once, at first use.
     setenv("GGML_SYCL_MOE_ROUTE_LOG", "1", 1);
-    setenv("GGML_SYCL_MOE_DECODE_ROWS", "8", 1);
+    setenv("GGML_SYCL_MOE_DECODE_ROWS", "16", 1);
 
     const char * model_path = common_get_model_or_exit(argc, argv);
 
@@ -227,7 +227,7 @@ int main(int argc, char ** argv) {
         std::printf("FAIL: the text gives %d tokens, %d are needed\n", n_tokens, N_UBATCH + MAX_TAIL);
         ++failures;
     } else {
-        for (const int tail : { 2, 3, 4, MAX_TAIL }) {
+        for (const int tail : { 2, 3, 4, 8, 12, MAX_TAIL }) {
             failures += run_tail(ctx, tokens, tail);
         }
     }

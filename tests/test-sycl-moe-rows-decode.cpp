@@ -26,24 +26,25 @@ using ggml_sycl::moe_rows_model_kind_of;
 using ggml_sycl::MOE_ROWS_MODEL_OTHER;
 
 static int test_env_parse() {
-    CHECK(ggml_sycl::MOE_DECODE_ROWS_MAX_DEFAULT == 8, "the route ends at 8 rows until the cards say otherwise");
-    CHECK(moe_decode_rows_parse(nullptr).rows_max == 8 && !moe_decode_rows_parse(nullptr).invalid,
+    CHECK(ggml_sycl::MOE_DECODE_ROWS_MAX_DEFAULT == 16,
+          "B70, GPT-OSS 20B: the route beats the prompt route through 16 rows and is about even with it at 20");
+    CHECK(moe_decode_rows_parse(nullptr).rows_max == 16 && !moe_decode_rows_parse(nullptr).invalid,
           "unset: the default");
-    CHECK(moe_decode_rows_parse("").rows_max == 8 && !moe_decode_rows_parse("").invalid, "empty: the default");
+    CHECK(moe_decode_rows_parse("").rows_max == 16 && !moe_decode_rows_parse("").invalid, "empty: the default");
     CHECK(moe_decode_rows_parse("2").rows_max == 2, "2");
-    CHECK(moe_decode_rows_parse("16").rows_max == 16, "16");
+    CHECK(moe_decode_rows_parse("24").rows_max == 24, "24");
     CHECK(moe_decode_rows_parse("0").rows_max == 0 && !moe_decode_rows_parse("0").invalid, "0 turns the route off");
     CHECK(moe_decode_rows_parse("1").rows_max == 1 && !moe_decode_rows_parse("1").invalid, "1 turns the route off");
     const char * bad[] = { "-1", "8x", "x", " 4", "+4", "4 ", "513", "99999999999999999999" };
     for (const char * s : bad) {
         const auto parsed = moe_decode_rows_parse(s);
-        CHECK(parsed.invalid && parsed.rows_max == 8, "a value that is not a row count: the default, marked invalid");
+        CHECK(parsed.invalid && parsed.rows_max == 16, "a value that is not a row count: the default, marked invalid");
     }
     return 0;
 }
 
 // A request the route takes: a GPT-OSS gate node, `rows` rows, nothing that keeps it off.
-static moe_rows_decode_request request(int64_t rows, int rows_max = 8) {
+static moe_rows_decode_request request(int64_t rows, int rows_max = 16) {
     moe_rows_decode_request r;
     r.rows              = rows;
     r.rows_max          = rows_max;
@@ -56,12 +57,13 @@ static moe_rows_decode_request request(int64_t rows, int rows_max = 8) {
 static int test_admission_rows() {
     CHECK(!moe_rows_decode_admissible(request(0)), "no rows");
     CHECK(!moe_rows_decode_admissible(request(1)), "one row keeps the one-row route, which is already a decode route");
-    for (int rows = 2; rows <= 8; ++rows) {
+    for (int rows = 2; rows <= 16; ++rows) {
         CHECK(moe_rows_decode_admissible(request(rows)), "2 to R rows take the decode route");
     }
-    CHECK(!moe_rows_decode_admissible(request(9)), "above R nothing changes");
+    CHECK(!moe_rows_decode_admissible(request(17)), "above R nothing changes");
     CHECK(!moe_rows_decode_admissible(request(512)), "a full prompt micro-batch keeps the prompt route");
-    CHECK(moe_rows_decode_admissible(request(12, 12)), "R is the override's value");
+    CHECK(moe_rows_decode_admissible(request(24, 24)), "R is the override's value");
+    CHECK(!moe_rows_decode_admissible(request(9, 8)), "a smaller override ends the route earlier");
     CHECK(!moe_rows_decode_admissible(request(2, 0)), "R = 0: off");
     CHECK(!moe_rows_decode_admissible(request(2, 1)), "R = 1: off");
     return 0;
@@ -73,7 +75,7 @@ static int test_admission_conditions() {
     CHECK(!moe_rows_decode_admissible(r), "a model kind with no rule keeps its route");
     moe_rows_decode_request unnamed;
     unnamed.rows              = 4;
-    unnamed.rows_max          = 8;
+    unnamed.rows_max          = 16;
     unnamed.gate_node         = true;
     unnamed.activation_packed = true;
     CHECK(!moe_rows_decode_admissible(unnamed), "a request that names no model kind is not admitted");
