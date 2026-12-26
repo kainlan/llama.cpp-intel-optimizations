@@ -12,10 +12,11 @@
 //
 // Walk mode: the memory rate of the product when no cache holds the weight. Per shape and at 8 and 16 rows, one launch
 // over each of many copies of one weight at different addresses, at least <GiB> of them. At one split and prefetch (the
-// backend's table unless given) it times up to three kernels: `lib`, libggml-sycl-prompt's own, when the build has it;
-// `new`, the backend's thread program (q4-int4-tile.hpp) compiled from this tree; `probe`, this probe's program.
-// --sweep: `new` and `probe` over split and prefetch. --joint: the products of one activation as one launch against
-// one launch each, with the backend's thread program, outputs compared bit for bit.
+// backend's table unless given) it times up to four kernels: `lib`, libggml-sycl-prompt's own, when the build has it;
+// `new`, the backend's thread program (q4-int4-tile.hpp) compiled from this tree; `k256`, the same program with one
+// activation scale per 256 columns instead of one per row, its first outputs compared with a CPU reference bit for
+// bit; `probe`, this probe's program. --sweep: `k256` and `probe` over split and prefetch. --joint: the products of
+// one activation as one launch against one launch each (`k256`), outputs compared bit for bit.
 #include "ggml-sycl/q4-int4-plan.hpp"
 #include "ggml-sycl/q4-int4-tile.hpp"
 #include "int4-ref.hpp"
@@ -225,14 +226,44 @@ sycl::event launch(sycl::queue & q, const esimd_ops & o, int parts) {
     }
 }
 
-// The backend's thread program over this probe's operations. It sums by chunk, so no bit depends on the split.
-template <int G> struct chunk_gemm {
-    esimd_ops ops;
+// esimd_ops with one activation scale per 256 columns (block_activations, int4-ref.hpp): a block's side data is the
+// sums and then the scales of its 8 rows, the scale is taken into the accumulate step and the store has none.
+struct esimd_ops_k256 : esimd_ops {
+    const float * side;  // [K / 256][G][16]
+
+    using Sum = esimd::simd<float, 16>;
+
+    ESIMD_INLINE void load_sum(Sum & s, int ib, int g) const {
+        s = esimd::block_load<float, 16>(side + (size_t(ib) * (MR / 8) + g) * 16);
+    }
+
+    ESIMD_INLINE void add(F & f, const Acc & acc, const Scale & s, const Sum & sm) const {
+        const F fa   = F(acc);
+        const F s8   = s.s.template replicate<8>();
+        const F m8   = esimd::simd<float, 16>(-s.mm).template replicate<8>();
+        const F sum8 = sm.template replicate_vs_w_hs<8, 1, 16, 0>(0);  // the sum of each row, over its 16 outputs
+        const F sx8  = sm.template replicate_vs_w_hs<8, 1, 16, 0>(8);  // and its scale
+        F       u    = sum8 * m8;
+        u            = xe::fma(fa, s8, u);
+        f            = xe::fma(u, sx8, f);
+    }
+
+    ESIMD_INLINE void store(const F & f, int g) const {
+        const unsigned p = 4u * (unsigned) N;
+        F              v = f;
+        xe::lsc_store_2d<float, 16, 8>(out, p - 1, M - 1, p - 1, col, 8 * g, v);
+    }
+};
+
+// The backend's thread program over this probe's operations (esimd_ops: one scale per row; esimd_ops_k256). It sums by
+// chunk, so no bit depends on the split.
+template <int G, class Ops> struct chunk_gemm {
+    Ops ops;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         esimd::slm_init<ggml_sycl_q4_int4_chunks_max * G * 512>();
-        esimd_ops o = ops;
-        o.col       = 16 * (int) it.get_group(0);
+        Ops o = ops;
+        o.col = 16 * (int) it.get_group(0);
         ggml_sycl_q4_int4::tile_run<G, ggml_sycl_q4_int4::double_buffered(G)>(o, (int) it.get_local_id(0),
                                                                               (int) it.get_local_range(0));
     }
@@ -244,8 +275,8 @@ template <int G> struct chunk_gemm {
 // as in chunk_gemm.
 constexpr int JOINT_MAX = 4;
 
-template <int G> struct joint_gemm {
-    esimd_ops ops;  // the activations; a member gives the weight, the output and N
+template <int G, class Ops> struct joint_gemm {
+    Ops       ops;  // the activations; a member gives the weight, the output and N
     const U * w[JOINT_MAX];
     float *   out[JOINT_MAX];
     int       n[JOINT_MAX];
@@ -254,15 +285,17 @@ template <int G> struct joint_gemm {
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         esimd::slm_init<ggml_sycl_q4_int4_chunks_max * G * 512>();
         const int tile = (int) it.get_group(0);
-        int       j    = 0;
-        while (tile >= first[j + 1]) {
-            ++j;
+        Ops       o    = ops;
+        // Constant indices only: a member picked by a variable index puts the arrays into scratch.
+#pragma unroll
+        for (int j = 0; j < JOINT_MAX; ++j) {
+            if (tile >= first[j] && tile < first[j + 1]) {
+                o.w   = w[j];
+                o.out = out[j];
+                o.N   = n[j];
+                o.col = 16 * (tile - first[j]);
+            }
         }
-        esimd_ops o = ops;
-        o.w         = w[j];
-        o.out       = out[j];
-        o.N         = n[j];
-        o.col       = 16 * (tile - first[j]);
         ggml_sycl_q4_int4::tile_run<G, ggml_sycl_q4_int4::double_buffered(G)>(o, (int) it.get_local_id(0),
                                                                               (int) it.get_local_range(0));
     }
@@ -270,9 +303,9 @@ template <int G> struct joint_gemm {
     auto get(ex::properties_tag) const { return ex::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
 
-sycl::event launch_chunk(sycl::queue & q, const esimd_ops & o, int parts) {
+template <class Ops> sycl::event launch_chunk(sycl::queue & q, const Ops & o, int parts) {
     const sycl::nd_range<1> range(size_t(o.N / 16) * parts, parts);
-    return o.M <= 8 ? q.parallel_for(range, chunk_gemm<1>{ o }) : q.parallel_for(range, chunk_gemm<2>{ o });
+    return o.M <= 8 ? q.parallel_for(range, chunk_gemm<1, Ops>{ o }) : q.parallel_for(range, chunk_gemm<2, Ops>{ o });
 }
 
 // The activation rounding: the largest magnitude of every 256-block, then per block the row scale, the int8 values and
@@ -330,6 +363,37 @@ sycl::event round_quantize(sycl::queue & q,
                                   if (ib == 0) {
                                       sa[row] = s;
                                   }
+                              }
+                          });
+}
+
+// One pass for the rule of one scale per 256 columns: quantize_blocks (int4-ref.hpp), a work-group per (row, block).
+sycl::event round_blocks(sycl::queue & q, const float * x, int8_t * aq, float * side, int M, int K) {
+    const int KB = K / int4::QK, G = int4::row_groups(M);
+    return q.parallel_for(sycl::nd_range<1>(size_t(M) * KB * 16, 16),
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                              const auto   sg   = it.get_sub_group();
+                              const int    unit = (int) it.get_group(0);
+                              const int    lane = (int) sg.get_local_linear_id();
+                              const int    row = unit / KB, ib = unit % KB;
+                              const size_t at   = size_t(row) * K + size_t(ib) * int4::QK;
+                              float        amax = 0.f;
+                              for (int j = 0; j < int4::QK / 16; ++j) {
+                                  amax = sycl::fmax(amax, sycl::fabs(x[at + j * 16 + lane]));
+                              }
+                              amax               = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                              const float iscale = amax > 0.f ? 127.f / amax : 0.f;
+                              int         acc    = 0;
+                              for (int j = 0; j < int4::QK / 16; ++j) {
+                                  const float v          = sycl::rint(x[at + j * 16 + lane] * iscale);
+                                  aq[at + j * 16 + lane] = (int8_t) v;
+                                  acc += (int) v;
+                              }
+                              acc = sycl::reduce_over_group(sg, acc, sycl::plus<int>());
+                              if (lane == 0) {
+                                  float * out      = side + (size_t(ib) * G + row / 8) * 16;
+                                  out[row % 8]     = (float) acc;
+                                  out[8 + row % 8] = amax > 0.f ? 1.f / iscale : 0.f;
                               }
                           });
 }
@@ -496,16 +560,17 @@ template <class F> pass_time time_pass(F && submit, size_t launches, int reps) {
 
 // Copies of one [N][K] weight at different device addresses, at least `want` bytes of them.
 struct weight_copies {
-    size_t    bytes, count;
-    uint8_t * data;
+    size_t                  bytes, count;
+    uint8_t *               data;
+    std::vector<block_q4_K> host;  // one copy
 
     weight_copies(sycl::queue & q, device_buffers & b, int K, int N, size_t want, uint32_t seed) :
         bytes((size_t) N * (K / int4::QK) * sizeof(block_q4_K)),
         count(std::max<size_t>(2, (want + bytes - 1) / bytes)),
-        data(b.get<uint8_t>(count * bytes)) {
-        const std::vector<block_q4_K> w = int4::make_weights(K, N, seed);
+        data(b.get<uint8_t>(count * bytes)),
+        host(int4::make_weights(K, N, seed)) {
         for (size_t c = 0; c < count; ++c) {
-            q.memcpy(data + c * bytes, w.data(), bytes);
+            q.memcpy(data + c * bytes, host.data(), bytes);
         }
         q.wait();
     }
@@ -515,28 +580,41 @@ struct weight_copies {
 
 // One activation of M rows, rounded on the device in this probe's buffers.
 struct rounded_activation {
-    float *  x;
-    int8_t * q8;
-    float *  sa;
-    float *  sum;
+    float *            x;
+    int8_t *           q8;
+    float *            sa;
+    float *            sum;
+    int8_t *           q8_blocks;  // one scale per 256 columns
+    float *            side;
+    std::vector<float> host;       // x
 
     rounded_activation(sycl::queue & q, device_buffers & b, int K, int M) {
-        const int                MR = 8 * int4::row_groups(M), KB = K / int4::QK;
-        const std::vector<float> host = int4::make_activations(M, K, 77u + (uint32_t) M);
-        x                             = b.get<float>(host.size());
-        float * bmax                  = b.get<float>((size_t) M * KB);
-        q8                            = b.get<int8_t>(host.size());
-        sa                            = b.get<float>(MR);
-        sum                           = b.get<float>((size_t) KB * MR);
+        const int MR = 8 * int4::row_groups(M), KB = K / int4::QK;
+        host         = int4::make_activations(M, K, 77u + (uint32_t) M);
+        x            = b.get<float>(host.size());
+        float * bmax = b.get<float>((size_t) M * KB);
+        q8           = b.get<int8_t>(host.size());
+        sa           = b.get<float>(MR);
+        sum          = b.get<float>((size_t) KB * MR);
         q.memcpy(x, host.data(), host.size() * sizeof(float));
         q.memset(sa, 0, MR * sizeof(float));
         q.memset(sum, 0, (size_t) KB * MR * sizeof(float));
         round_max(q, x, bmax, M, K);
-        round_quantize(q, x, bmax, q8, sa, sum, M, K).wait_and_throw();
+        round_quantize(q, x, bmax, q8, sa, sum, M, K);
+        q8_blocks = b.get<int8_t>(host.size());
+        side      = b.get<float>((size_t) KB * MR * 2);
+        q.memset(side, 0, (size_t) KB * MR * 2 * sizeof(float));
+        round_blocks(q, x, q8_blocks, side, M, K).wait_and_throw();
     }
 
     esimd_ops ops(const U * w, float * out, int K, int N, int M, int ahead) const {
         return { w, reinterpret_cast<const U *>(q8), sum, sa, out, K, N, M, 8 * int4::row_groups(M), 0, ahead };
+    }
+
+    esimd_ops_k256 ops_blocks(const U * w, float * out, int K, int N, int M, int ahead) const {
+        esimd_ops_k256 o{ ops(w, out, K, N, M, ahead), side };
+        o.aq = reinterpret_cast<const U *>(q8_blocks);
+        return o;
     }
 };
 
@@ -575,6 +653,31 @@ void sweep(sycl::queue &         q,
     }
     std::printf("\n");
     std::fflush(stdout);
+}
+
+// Values of the first 64 outputs of a `k256` product that differ from the CPU reference.
+size_t differing_from_reference(sycl::queue &              q,
+                                const weight_copies &      w,
+                                const rounded_activation & a,
+                                const float *              out,
+                                int                        K,
+                                int                        N,
+                                int                        M) {
+    std::vector<int> outputs(std::min(N, 64));
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        outputs[i] = (int) i;
+    }
+    std::vector<float> want((size_t) M * outputs.size()), got((size_t) M * N);
+    int4::ref_product_blocks(w.host.data(), int4::quantize_blocks(a.host.data(), M, K), ggml_sycl_q4_int4_chunks(K),
+                             outputs, want.data());
+    q.memcpy(got.data(), out, got.size() * sizeof(float)).wait();
+    size_t differing = 0;
+    for (int r = 0; r < M; ++r) {
+        for (size_t o = 0; o < outputs.size(); ++o) {
+            differing += std::memcmp(&got[(size_t) r * N + outputs[o]], &want[(size_t) r * outputs.size() + o], 4) != 0;
+        }
+    }
+    return differing;
 }
 
 struct group {
@@ -617,11 +720,11 @@ void joint_case(sycl::queue & q, const options & o, const group & g, int M, size
         const size_t                  at = i / members;
         const int                     j  = (int) (i % members);
         const ggml_sycl_q4_int4_split s  = ggml_sycl_q4_int4_pick_split(g.K, g.n[j], M);
-        return launch_chunk(q, a.ops(w[j].copy(at), alone[j], g.K, g.n[j], M, s.prefetch), s.parts);
+        return launch_chunk(q, a.ops_blocks(w[j].copy(at), alone[j], g.K, g.n[j], M, s.prefetch), s.parts);
     };
     const auto together = [&](size_t at) {
-        joint_gemm<G> k{};
-        k.ops      = a.ops(nullptr, nullptr, g.K, 0, M, pick.prefetch);
+        joint_gemm<G, esimd_ops_k256> k{};
+        k.ops      = a.ops_blocks(nullptr, nullptr, g.K, 0, M, pick.prefetch);
         k.first[0] = 0;
         for (int j = 0; j < JOINT_MAX; ++j) {
             if (j < members) {
@@ -671,8 +774,17 @@ int walk(sycl::queue & q, const options & o, bool gpu) {
             char               head[96];
             std::snprintf(head, sizeof(head), "K %5d N %6d rows %2d | %4zu copies of %5.1f MB", s.K, s.N, M, w.count,
                           (double) w.bytes * 1e-6);
-            if (!gpu) {
-                std::printf("%s | products skipped\n", head);
+            if (!gpu) {  // the k256 rounding is plain SYCL, so it is checked here
+                const int4::block_activations want = int4::quantize_blocks(a.host.data(), M, s.K);
+                std::vector<int8_t>           got_q(want.q.size());
+                std::vector<float>            got_side(want.side.size());
+                q.memcpy(got_q.data(), a.q8_blocks, got_q.size());
+                q.memcpy(got_side.data(), a.side, got_side.size() * sizeof(float));
+                q.wait();
+                const bool equal =
+                    got_q == want.q && !std::memcmp(got_side.data(), want.side.data(), got_side.size() * sizeof(float));
+                failed += !equal;
+                std::printf("%s | k256 rounding %s | products skipped\n", head, equal ? "bit-exact" : "DIFFERS");
                 continue;
             }
             const size_t                  n_out   = (size_t) M * s.N;
@@ -684,6 +796,9 @@ int walk(sycl::queue & q, const options & o, bool gpu) {
             const int                     chunks  = ggml_sycl_q4_int4_chunks(s.K);
             const auto                    in_tree = [&](const U * copy, int p, int d) {
                 return launch_chunk(q, a.ops(copy, dout, s.K, s.N, M, d), p);
+            };
+            const auto blocks = [&](const U * copy, int p, int d) {
+                return launch_chunk(q, a.ops_blocks(copy, dout, s.K, s.N, M, d), p);
             };
             const auto probe = [&](const U * copy, int p, int d) {
                 return launch(q, a.ops(copy, dout, s.K, s.N, M, d), p);
@@ -703,12 +818,18 @@ int walk(sycl::queue & q, const options & o, bool gpu) {
             report("new", walk_rate(
                               q, [&](const U * c) { return in_tree(c, std::min(parts, chunks), ahead); }, w, dout,
                               n_out, o.reps, failed));
+            report("k256", walk_rate(
+                               q, [&](const U * c) { return blocks(c, std::min(parts, chunks), ahead); }, w, dout,
+                               n_out, o.reps, failed));
+            const size_t differing = differing_from_reference(q, w, a, dout, s.K, s.N, M);
+            failed += differing != 0;
+            std::printf(" (%s)", differing ? "bits DIFFER" : "bits = reference");
             report("probe",
                    walk_rate(q, [&](const U * c) { return probe(c, parts, ahead); }, w, dout, n_out, o.reps, failed));
             std::printf("\n");
             std::fflush(stdout);
             if (o.sweep) {
-                sweep(q, "new", in_tree, chunks, w, dout, n_out, failed);
+                sweep(q, "k256", blocks, chunks, w, dout, n_out, failed);
                 sweep(q, "probe", probe, std::min(16, KB), w, dout, n_out, failed);
             }
         }
@@ -719,7 +840,9 @@ int walk(sycl::queue & q, const options & o, bool gpu) {
             joint_case<2>(q, o, g, 16, want, failed);
         }
     }
-    std::printf("%s\n", failed ? "FAIL: a kernel left outputs unwritten, or the joint launch differs" : "walk done");
+    std::printf("%s\n", failed ?
+                            "FAIL: outputs unwritten, k256 differs from its reference, or the joint launch differs" :
+                            "walk done");
     return failed ? 1 : 0;
 }
 

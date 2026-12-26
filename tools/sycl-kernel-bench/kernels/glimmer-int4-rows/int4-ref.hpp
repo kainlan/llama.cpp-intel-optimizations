@@ -125,6 +125,89 @@ template <class F> void parallel_for(size_t n, F && f) {
     }
 }
 
+// One activation scale per 256 columns: the values of quantize_row_q8_K, which scales by the signed extreme to -127
+// and so differs only in the sign of the scale and of q together. side: [K / 256][G][16] for G groups of 8 rows, the
+// sums of q of a group's rows and then their scales.
+struct block_activations {
+    int                 M = 0, K = 0, G = 0;
+    std::vector<int8_t> q;  // [M][K]
+    std::vector<float>  side;
+};
+
+inline block_activations quantize_blocks(const float * x, int M, int K) {
+    block_activations a;
+    a.M = M;
+    a.K = K;
+    a.G = row_groups(M);
+    a.q.assign((size_t) M * K, 0);
+    a.side.assign((size_t) (K / QK) * a.G * 16, 0.f);
+    for (int r = 0; r < M; ++r) {
+        for (int ib = 0; ib < K / QK; ++ib) {
+            const float * v    = x + (size_t) r * K + (size_t) ib * QK;
+            float         amax = 0.f;
+            for (int k = 0; k < QK; ++k) {
+                amax = std::max(amax, std::fabs(v[k]));
+            }
+            const float iscale = amax > 0.f ? 127.f / amax : 0.f;
+            int         sum    = 0;
+            for (int k = 0; k < QK; ++k) {
+                const float q                              = std::nearbyint(v[k] * iscale);
+                a.q[(size_t) r * K + (size_t) ib * QK + k] = (int8_t) q;
+                sum += (int) q;
+            }
+            float * side    = a.side.data() + ((size_t) ib * a.G + r / 8) * 16;
+            side[r % 8]     = (float) sum;
+            side[8 + r % 8] = amax > 0.f ? 1.f / iscale : 0.f;
+        }
+    }
+    return a;
+}
+
+// The integer form with those activations: per block u = fma(dot, s, sum * -mm), F = fma(u, sx, F). K is cut into
+// `chunks` ranges, each summed from zero and added in order, as the backend's thread program sums.
+inline void ref_product_blocks(const block_q4_K *        w,
+                               const block_activations & a,
+                               int                       chunks,
+                               const std::vector<int> &  outputs,
+                               float *                   out) {
+    const int KB = a.K / QK;
+    parallel_for(outputs.size(), [&](size_t o) {
+        const block_q4_K *  row = w + (size_t) outputs[o] * KB;
+        std::vector<float>  s(KB), mm(KB);
+        std::vector<int8_t> qw((size_t) KB * QK);
+        for (int ib = 0; ib < KB; ++ib) {
+            int sc, mn;
+            block_codes(row[ib], 0, sc, mn);
+            s[ib]  = ggml_fp16_to_fp32(row[ib].d) * (float) sc;
+            mm[ib] = ggml_fp16_to_fp32(row[ib].dmin) * (float) mn;
+            for (int c = 0; c < 4; ++c) {
+                for (int l = 0; l < 32; ++l) {
+                    qw[ib * QK + 64 * c + l]      = (int8_t) (row[ib].qs[32 * c + l] & 0xF);
+                    qw[ib * QK + 64 * c + 32 + l] = (int8_t) (row[ib].qs[32 * c + l] >> 4);
+                }
+            }
+        }
+        for (int r = 0; r < a.M; ++r) {
+            const int8_t * q     = a.q.data() + (size_t) r * a.K;
+            float          total = 0.f;
+            for (int c = 0; c < chunks; ++c) {
+                float F = 0.f;
+                for (int ib = c * KB / chunks; ib < (c + 1) * KB / chunks; ++ib) {
+                    int32_t dot = 0;
+                    for (int k = ib * QK; k < (ib + 1) * QK; ++k) {
+                        dot += (int32_t) q[k] * (int32_t) qw[k];
+                    }
+                    const float * side = a.side.data() + ((size_t) ib * a.G + r / 8) * 16;
+                    const float   u    = std::fma((float) dot, s[ib], side[r % 8] * -mm[ib]);
+                    F                  = std::fma(u, side[8 + r % 8], F);
+                }
+                total = c == 0 ? F : total + F;
+            }
+            out[(size_t) r * outputs.size() + o] = total;
+        }
+    });
+}
+
 // The integer form for the outputs listed, one value per (row, listed output) in out[M][outputs.size()]. The float
 // operations are the kernel's: per block F = fma(dot, s, F), F = fma(sum, -m, F); the parts are added in their order;
 // the row scale is applied once at the end.
