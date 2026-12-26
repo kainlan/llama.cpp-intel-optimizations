@@ -241,10 +241,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('status', 'qualify', 'verify'))
     args = parser.parse_args()
-    require(not any(os.environ.get(k) for k in ('LD_PRELOAD', 'ZE_ENABLE_TRACING_LAYER', 'ZET_ENABLE_API_TRACING_EXP',
-                                                'ZE_AFFINITY_MASK', 'SYCL_DEVICE_FILTER', 'ZE_FLAT_DEVICE_HIERARCHY')),
-            'tracing, preload or device overrides present')
     if args.action == 'qualify':
+        require(not any(os.environ.get(k) for k in ('LD_PRELOAD', 'ZE_ENABLE_TRACING_LAYER',
+                                                    'ZET_ENABLE_API_TRACING_EXP', 'ZE_AFFINITY_MASK',
+                                                    'SYCL_DEVICE_FILTER', 'ZE_FLAT_DEVICE_HIERARCHY')),
+                'tracing, preload or device overrides present')
         require(os.environ.get('ONEAPI_DEVICE_SELECTOR') == SELECTOR, 'export ONEAPI_DEVICE_SELECTOR=level_zero:0')
     # The preflight makes its own process checks, as on a clean boot, so verify asks for the history alone.
     before = snapshot(processes=args.action != 'verify')
@@ -264,7 +265,7 @@ def main():
         with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as work:
             qualify(Path(work), receipt, before)
     require(passed(receipt) == before, 'no matching successful recovery')
-    print(f"[sycl-preflight] recovered {SELECTOR} pci={before['pci']} (not a clean boot)", file=sys.stderr)
+    print(f"[sycl-preflight] {SELECTOR} pci={before['pci']}: qualified after a teardown reset", file=sys.stderr)
 
 
 if __name__ == '__main__':

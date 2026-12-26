@@ -289,7 +289,7 @@ EOF
         cat >&2 <<EOF
 [sycl-preflight] refusing selector '$selector': GPU workload is stuck in uninterruptible kernel wait.
 $wedged_work
-[sycl-preflight] reboot before running more Level Zero workloads.
+[sycl-preflight] wait until it ends. If it never does, only a reboot clears it: ask the human.
 EOF
         return 4
     fi

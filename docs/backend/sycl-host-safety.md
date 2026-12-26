@@ -532,8 +532,13 @@ If guard descendants cannot be confirmed gone, the helper retains `GPU.lock` for
 boot-keyed receipt in the account's private `~/.local/state/llama-sycl-recovery/` directory survives logout.
 It is local operator state, not a security boundary. Every preflight compares the receipt with the boot, the
 PCI mapping and the reset records. Stop on any failure or new fault. Do not delete or edit the receipt to
-force another attempt, do not clear logs, and do not reset or unbind the PCI device. Do not use a qualified
-boot for clean-boot comparisons, for tracing, or to run the program that crashed again.
+force another attempt, do not clear logs, and do not reset or unbind the PCI device.
+
+A qualified card counts as a card on a clean boot (ruling 2026-12-26: the human allowed all work, timed runs
+included, without a reboot). Gates, `llama-bench`, A/B runs and new baselines are valid on it. The quiet hour
+that the qualification asks for is the same hour that a benchmark needs after a reset. Do not plan a reboot
+and do not ask other sessions to wait for one. What the qualification does not accept stays refused, and
+whether to reboot for that is the human's decision.
 
 ## 8. The integrated GPU and the VRAM budget
 
@@ -648,8 +653,8 @@ Rules:
   old comparison binaries (e.g. the `60a8c042` build) with `--help`/`--version`/
   `lsof /dev/dri/*` on the discrete render nodes — SYCL init alone left a process
   stuck in `xe_vm_destroy_ioctl` that FLR/GT reset could not clear. Use the
-  canonical gated inference command for cross-build comparisons after a fresh
-  reboot, and avoid DRM fdinfo checks while a SYCL process is hung.
+  canonical gated inference command for cross-build comparisons on a card
+  that passes the preflight, and avoid DRM fdinfo checks while a SYCL process is hung.
 
 Current-boot B70/B50 P2P topology warnings are diagnostic only. Frigate
 QSV/OpenVINO jobs on the iGPU render node are not B70/B50 consumers — **re-verified

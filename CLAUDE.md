@@ -64,6 +64,10 @@ History and measurements: `docs/backend/sycl-host-safety.md`.
   `journalctl -k --since "1 hour ago" --no-pager | grep -iE 'GT reset|guc_id|GPU hang|xe.*reset'`
 - After any OOM, crash or forced stop, benchmark numbers on that card are invalid until this is clean:
   `journalctl -k --since "1 hour ago" --no-pager | grep -iE 'GT reset|guc_id|CAT error'`
+- An engine reset does not call for a reboot (ruling 2026-12-26). When `scripts/sycl-gpu-preflight.sh` refuses the
+  B70, wait for that clean hour and run `scripts/sycl-gpu-recover.py qualify`. After a pass the card is good for
+  everything a clean boot is good for: gates, timed runs and baselines. The B50 alone stays usable meanwhile. Detail,
+  and the faults this does not cover: `docs/backend/sycl-host-safety.md`, "B70 recovery after a teardown reset".
 ```bash
 source /opt/intel/oneapi/setvars.sh --force
 # Form 1 (preferred): run only what your change gates.
@@ -170,7 +174,7 @@ ONEAPI_DEVICE_SELECTOR=level_zero:0 ./build/bin/llama-bench \
   `GGML_SYCL_VISIBLE_DEVICES` does not work. Parser rule: `.claude/rules/arg-parser.md`.
 - Never use `sycl-ls` as a health check: it has hung this host. Do not run old comparison binaries (for example
   the `60a8c042` build) with `--help`, `--version` or `lsof /dev/dri/*` on the discrete render nodes. Compare
-  builds with the gate command after a fresh reboot. No DRM fdinfo checks while a SYCL process is hung.
+  builds with the gate command on a card that passes the preflight. No DRM fdinfo checks while a SYCL process is hung.
 - Before you trust a B70 benchmark, check free VRAM in the startup log: ~32.6 GB when the card is free. Frigate
   `ffmpeg` jobs on `renderD128` use the iGPU, not the B70, but cost CPU (~250 %). Any B580 figure is history.
 - **Patched compute-runtime & P2P topology.** Read the driver version live before you attribute a throughput
@@ -245,7 +249,7 @@ criteria. Do not accept lower post-merge or post-debug numbers as new baselines.
 - B70 TG is noisy: ignore differences below ~10% between single runs. A B50 move of a few percent is real.
 - Dead figures, wrong wherever quoted: B50 GPT-OSS `≥1100 PP512, ~50+ TG128`; B70 GPT-OSS `~44 TG128` (that was
   driver 26.27); every B580 figure.
-- Keep opt-in until same-build B50 GPT-OSS and B70 Mistral gates pass on a clean boot:
+- Keep opt-in until same-build B50 GPT-OSS and B70 Mistral gates pass on cards that pass the preflight:
   `GGML_SYCL_MOE_BLOCK_GRAPHLETS`, `GGML_SYCL_XMX_MOE_PP` / `GGML_SYCL_XMX_MOE_ALLOW_UNSAFE_PP`,
   `GGML_SYCL_PP_PIPELINE`.
 
