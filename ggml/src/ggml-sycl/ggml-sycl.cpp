@@ -50542,7 +50542,9 @@ static bool ggml_sycl_q4_int4_device_has_kernels(int device) {
 static std::atomic<uint64_t> g_ggml_sycl_q4_int4_scan_ns{ 0 };
 
 // A weight that stops being admitted: a recorded graph may hold the int4 product on it, so every context drops what it
-// recorded before it replays (the epoch of the retired optional layouts).
+// recorded before it replays (the epoch of the retired optional layouts). A context that holds nothing but the keyed
+// decode slots of a MoE model is not tested by that drop and keeps them; nothing in the tree writes a loaded dense
+// weight.
 static void ggml_sycl_q4_int4_note_change(const ggml_sycl_q4_int4_scan::state before,
                                           const ggml_sycl_q4_int4_scan::state at) {
     if (before == ggml_sycl_q4_int4_scan::UNIFORM && at != ggml_sycl_q4_int4_scan::UNIFORM) {
