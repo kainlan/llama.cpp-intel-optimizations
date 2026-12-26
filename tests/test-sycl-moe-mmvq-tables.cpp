@@ -1328,6 +1328,7 @@ int main() {
             { GGML_TYPE_Q1_0,    use_none   },
             { GGML_TYPE_Q2_0,    use_staged },
             { GGML_TYPE_F8_E4M3, use_none   },
+            { GGML_TYPE_PTQ1_0,  use_none   },
         };
         for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
             const ggml_type type = static_cast<ggml_type>(t);
