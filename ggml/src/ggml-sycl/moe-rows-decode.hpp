@@ -31,8 +31,8 @@ namespace ggml_sycl {
 //   slots     8    12    16    20    24    32
 //   route   154   157   166   163   168   168
 //   off      95   120   144   166   190   229
-// The route pays through 16 rows and is about even at 20: its time grows with the rows, while the prompt route's cost
-// is mostly fixed. The B50's speed on this route is not measured.
+// The route pays through 16 rows and is about even at 20: its time grows with the rows, the prompt route's hardly does.
+// B50, bound 16 against off, at 2, 4, 8, 12 and 16 slots: 51, 63, 69, 70 and 71 t/s against 18, 29, 44, 55 and 67.
 constexpr int MOE_DECODE_ROWS_MAX_DEFAULT = 16;
 
 // The largest override accepted: a prompt micro-batch.
