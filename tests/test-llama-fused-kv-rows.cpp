@@ -22,7 +22,9 @@
 //   - some layers on the CPU and some on the device: off without the kernel, and the same logits; on with it, although
 //     op offload moves the CPU layer's attention to the device at a prompt's size;
 //   - a k-pool model (Qwen4): unchanged, its row lists stay;
-//   - LLAMA_KV_ROWS_DISABLE: nothing probed.
+//   - LLAMA_KV_ROWS_DISABLE: nothing probed;
+//   - NVFP4 K and V in host memory with the layers on the device: every rotation by a K or V matrix runs on the
+//     device, and on the CPU in a CPU-only context.
 
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../src/llama-context.h"
@@ -283,10 +285,13 @@ static const uint32_t k_n_seqs   = 4;
 static const uint32_t k_n_ubatch = 64;
 
 struct context_case {
-    uint32_t n_seq_max  = k_n_seqs;
-    bool     offload_kv = true;
-    bool     kv_unified = true;
-    bool     flash_attn = true;
+    uint32_t  n_seq_max  = k_n_seqs;
+    bool      offload_kv = true;
+    bool      kv_unified = true;
+    bool      flash_attn = true;
+    ggml_type type_kv    = GGML_TYPE_F16;
+
+    ggml_backend_sched_eval_callback cb_eval = nullptr;
 };
 
 static llama_context_ptr build_context(llama_model * model, const context_case & cc) {
@@ -300,6 +305,9 @@ static llama_context_ptr build_context(llama_model * model, const context_case &
     cp.flash_attn_type      = cc.flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cp.n_threads            = 2;
     cp.n_threads_batch      = 2;
+    cp.type_k               = cc.type_kv;
+    cp.type_v               = cc.type_kv;
+    cp.cb_eval              = cc.cb_eval;
 
     g_log.clear();
     llama_context_ptr ctx;
@@ -725,6 +733,42 @@ static void case_kpool() {
     }
 }
 
+// the multiplications by a K or V rotation matrix that the graphs computed, and how many of them the device ran
+static int g_rotations        = 0;
+static int g_rotations_on_dev = 0;
+
+static bool count_rotations(ggml_tensor * t, bool ask, void *) {
+    if (ask && t->op == GGML_OP_MUL_MAT && strstr(t->src[0]->name, "_rot") != nullptr) {
+        g_rotations++;
+        g_rotations_on_dev += ggml_backend_buffer_get_type(t->buffer) == &g_buft;
+    }
+    return false;
+}
+
+static void case_quantized_host_kv() {
+    for (const int n_gpu_layers : { 99, 0 }) {
+        llama_model_ptr model = build_model(LLM_ARCH_LLAMA, n_gpu_layers);
+        if (!model) {
+            return;
+        }
+        context_case cc;
+        cc.offload_kv = false;
+        cc.type_kv    = GGML_TYPE_NVFP4;
+        cc.cb_eval    = count_rotations;
+
+        llama_context_ptr ctx = build_context(model.get(), cc);
+        if (!ctx) {
+            return;
+        }
+        g_rotations = g_rotations_on_dev = 0;
+        run(ctx.get(), cc.n_seq_max, false);
+        CHECK(g_rotations > 0, "quantized host K/V, %d GPU layers: the graphs rotate nothing", n_gpu_layers);
+        CHECK(g_rotations_on_dev == (n_gpu_layers == 0 ? 0 : g_rotations),
+              "quantized host K/V, %d GPU layers: the device ran %d of %d rotations", n_gpu_layers, g_rotations_on_dev,
+              g_rotations);
+    }
+}
+
 int main() {
     ggml_time_init();
     init_fake_device();
@@ -740,6 +784,7 @@ int main() {
     case_shared_cells();
     case_no_sharing();
     case_kpool();
+    case_quantized_host_kv();
 
     if (n_failed != 0) {
         fprintf(stderr, "%d check(s) failed\n", n_failed);

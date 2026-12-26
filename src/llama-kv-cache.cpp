@@ -426,8 +426,6 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
         llama_kv_cache::kv_layer * layer;
         ggml_tensor *              k;
         ggml_tensor *              v;
-        ggml_tensor *              k_rot;
-        ggml_tensor *              v_rot;
     };
 
     std::vector<attached> layers;
@@ -452,7 +450,7 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
                 res->twins.push_back({ layer->v_host, v });
             }
 
-            layers.push_back({ cache, layer, k, v, nullptr, nullptr });
+            layers.push_back({ cache, layer, k, v });
         }
 
         try {
@@ -460,48 +458,6 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
         } catch (const std::runtime_error & err) {
             LLAMA_LOG_WARN("%s: layer %u: %s\n", __func__, il, err.what());
             return nullptr;
-        }
-    }
-
-    // A quantized type such as NVFP4 has a rotation, which sits beside the host K and V. A graph in room form runs on the
-    // device and needs it there. A room slot is sized for rows, so these small matrices get a buffer of their own.
-    ggml_init_params rot_params = { 2 * layers.size() * ggml_tensor_overhead(), nullptr, true };
-    ggml_context_ptr rot_ctx(ggml_init(rot_params));
-    if (!rot_ctx) {
-        return nullptr;
-    }
-
-    bool       has_rot = false;
-    const auto add_rot = [&](const ggml_tensor * host, const char * what) -> ggml_tensor * {
-        if (!host) {
-            return nullptr;
-        }
-        ggml_tensor * t = ggml_dup_tensor(rot_ctx.get(), host);
-        ggml_format_name(t, "%s_room_%s", what, host->name);
-        has_rot = true;
-        return t;
-    };
-    for (attached & a : layers) {
-        a.k_rot = add_rot(a.layer->k_rot, "cache_k");
-        a.v_rot = add_rot(a.layer->v_rot, "cache_v");
-    }
-
-    if (has_rot) {
-        const ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
-        try {
-            auto * buf = res->bufs.emplace(std::move(rot_ctx), dev ? ggml_backend_dev_buffer_type(dev) : buft,
-                                           "decode room rotation");
-            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        } catch (const std::runtime_error & err) {
-            LLAMA_LOG_WARN("%s: %s\n", __func__, err.what());
-            return nullptr;
-        }
-        for (const attached & a : layers) {
-            for (ggml_tensor * t : { a.k_rot, a.v_rot }) {
-                if (t) {
-                    ggml_backend_tensor_set(t, a.cache->attn_rot_hadamard.at(t->ne[0]).data(), 0, ggml_nbytes(t));
-                }
-            }
         }
     }
 
@@ -515,9 +471,6 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
         a.layer->room   = res.get();
         a.layer->k_room = a.k;
         a.layer->v_room = a.v;
-
-        a.layer->k_rot_room = a.k_rot;
-        a.layer->v_rot_room = a.v_rot;
     }
     for (llama_kv_cache * cache : caches) {
         cache->room = res.get();
@@ -1130,6 +1083,8 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
     for (auto & layer : layers) {
+        layer.k_rot_dev = layer.v_rot_dev = nullptr;
+
         for (bool is_k : { true, false }) {
             const uint32_t n_rot = is_k ? n_rot_k : n_rot_v;
             auto * cache = is_k ? layer.k(LLAMA_KV_INTENT_GRAPH) : layer.v(LLAMA_KV_INTENT_GRAPH);
@@ -1137,19 +1092,32 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
-            auto & ctx = ctx_map[buft];
-            if (!ctx) {
-                ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
-                ctx.reset(ggml_init(params));
+            const auto new_rot = [&](ggml_backend_buffer_type_t buft, const char * where) {
+                auto & ctx = ctx_map[buft];
                 if (!ctx) {
-                    throw std::runtime_error("failed to create ggml context for rotation matrices");
+                    ggml_init_params params = { 4 * layers.size() * ggml_tensor_overhead(), nullptr, true };
+                    ctx.reset(ggml_init(params));
+                    if (!ctx) {
+                        throw std::runtime_error("failed to create ggml context for rotation matrices");
+                    }
+                }
+
+                auto * rot = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_rot, n_rot);
+                ggml_format_name(rot, "cache_%s%s_rot%s_l%d", name_tag, is_k ? "k" : "v", where, layer.il);
+                return rot;
+            };
+
+            (is_k ? layer.k_rot : layer.v_rot) = new_rot(ggml_backend_buffer_get_type(cache->buffer), "");
+
+            // A matrix in host memory holds its multiplication on the CPU. For quantized K and V of a layer on a device
+            // that would be a CPU step between device steps, for each of q, k, v and the output.
+            const ggml_backend_dev_t dev = model.find_dev_layer(layer.il);
+            if (dev && ggml_is_quantized(cache->type) && ggml_backend_buffer_is_host(cache->buffer)) {
+                const ggml_backend_buffer_type_t dev_buft = ggml_backend_dev_buffer_type(dev);
+                if (!ggml_backend_buft_is_host(dev_buft)) {
+                    (is_k ? layer.k_rot_dev : layer.v_rot_dev) = new_rot(dev_buft, "_dev");
                 }
             }
-
-            auto * rot = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_rot, n_rot);
-            ggml_format_name(rot, "cache_%s%s_rot_l%d", name_tag, is_k ? "k" : "v", layer.il);
-            (is_k ? layer.k_rot : layer.v_rot) = rot;
         }
     }
 
@@ -1162,7 +1130,7 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 
     if (!attn_rot_bufs.no_alloc) {
         for (const auto & layer : layers) {
-            for (auto * t : { layer.k_rot, layer.v_rot }) {
+            for (auto * t : { layer.k_rot, layer.v_rot, layer.k_rot_dev, layer.v_rot_dev }) {
                 if (t) {
                     ggml_backend_tensor_set(t, attn_rot_hadamard.at(t->ne[0]).data(), 0, ggml_nbytes(t));
                 }

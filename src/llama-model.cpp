@@ -274,14 +274,14 @@ static bool llama_model_buft_backend_is_sycl(ggml_backend_buffer_type_t buft) {
     return llama_model_dev_is_sycl(dev);
 }
 
-// The shape every load-time measure of this model runs at: the context, micro-batch, rollback sequences and context
-// type the caller told the load (llama_model_params::n_ctx_hint, n_ubatch_hint, n_rs_seq_hint, ctx_type_hint). The
-// measures and the inventory's n_ubatch_measure read the same resolver over the context and micro-batch hints, so
-// the backend credits the term at the micro-batch it was measured at.
+// The shape every load-time measure of this model runs at: the context, micro-batch, rollback sequences, context type
+// and KV type the caller told the load (llama_model_params::n_ctx_hint, n_ubatch_hint, n_rs_seq_hint, ctx_type_hint,
+// kv_hint). The measures and the inventory's n_ubatch_measure read the same resolver over the context and micro-batch
+// hints, so the backend credits the term at the micro-batch it was measured at.
 static llama_load_measure_shape llama_model_load_measure_shape(const llama_model & model) {
     return llama_load_measure_shape_resolve(model.get_n_ctx_hint(), model.get_n_ubatch_hint(),
                                             model.hparams.n_ctx_train, model.get_n_rs_seq_hint(),
-                                            model.get_ctx_type_hint());
+                                            model.get_ctx_type_hint(), model.get_kv_hint());
 }
 
 // The flash attention the load plans for: the caller's hint (llama_model_params::flash_attn_type_hint), or DISABLED
@@ -4624,6 +4624,10 @@ void llama_model::print_info() const {
 
 ggml_backend_dev_t llama_model::dev_layer(int il) const {
     return pimpl->dev_layer.at(il).dev;
+}
+
+ggml_backend_dev_t llama_model::find_dev_layer(int il) const {
+    return (size_t) il < pimpl->dev_layer.size() ? pimpl->dev_layer[il].dev : nullptr;
 }
 
 bool llama_model::dev_layer_is_sycl(int il) const {

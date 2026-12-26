@@ -415,6 +415,36 @@ static bool check_unsupported_arch(llm_arch arch, bool by_memory_kind) {
     return true;
 }
 
+static ggml_sycl_measure_kv_shape g_installed_kv_shape;
+
+static bool fake_install_keeps_shape(uint64_t,
+                                     enum ggml_sycl_measure_stage,
+                                     const ggml_sycl_measure_kv_shape * kv_shape) {
+    g_installed_kv_shape = *kv_shape;
+    return true;
+}
+
+// A load that hinted an NVFP4 KV is measured with one: the plan override's KV re-fit gets NVFP4, and the context the
+// graphs are reserved on builds and reserves with it.
+static void check_nvfp4_kv_measure() {
+    fixture fx;
+    if (!build_model(fx, LLM_ARCH_QWEN4EXP)) {
+        CHECK(false, "the qwen4exp fixture did not build");
+        return;
+    }
+    const llama_model &            model = *fx.model;
+    const llama_load_measure_shape shape = llama_load_measure_shape_resolve(
+        512, 0, model.hparams.n_ctx_train, 0, LLAMA_CONTEXT_TYPE_DEFAULT, LLAMA_KV_HINT_NOT_F16 | LLAMA_KV_HINT_NVFP4);
+    llama_measure_context_args         args  = cpu_args();
+    const llama_measure_override_procs procs = { &fake_install_keeps_shape, &fake_clear_counted };
+    g_installed_kv_shape                     = {};
+    const llama_load_measure_result r =
+        llama_load_measure_run(model, args, procs, shape, 7, GGML_SYCL_MEASURE_STAGE_PROBE, 0);
+    CHECK(r.ok && !r.unsupported, "the NVFP4 measure refused: %s", r.refusal.c_str());
+    CHECK(g_installed_kv_shape.type_k == GGML_TYPE_NVFP4 && g_installed_kv_shape.type_v == GGML_TYPE_NVFP4,
+          "the KV re-fit got %d/%d", (int) g_installed_kv_shape.type_k, (int) g_installed_kv_shape.type_v);
+}
+
 // M1: a measure that fails after the override went in unwinds it. The model builds, the override is
 // installed and cleared exactly once on a good run, a refused install is a named refusal with no clear, and a
 // missing proc is a named refusal that never builds the context.
@@ -710,6 +740,7 @@ int main() {
     check_run_paths();
     check_rs_seq_state(LLM_ARCH_QWEN4EXP);
     check_qwen4exp_head_only_load();
+    check_nvfp4_kv_measure();
 
     // every memory kind without a no_alloc form: the architectures that reach one. A kind no fixture
     // reaches is covered by test-layer-shapes' by-kind table; this arm shows the measure's own mapping.

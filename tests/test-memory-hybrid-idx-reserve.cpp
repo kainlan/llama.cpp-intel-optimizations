@@ -140,7 +140,7 @@ static void run(bool kv_unified, uint32_t n_seq_max) {
 struct kv_refs {
     uint32_t host = 0;
     uint32_t room = 0;
-    uint32_t rot  = 0;  // those of them that are rotation matrices
+    uint32_t rot  = 0;  // rotation matrices, which have no form: one serves both
 };
 
 static bool count_kv_refs(ggml_tensor * t, bool ask, void * user_data) {
@@ -148,8 +148,11 @@ static bool count_kv_refs(ggml_tensor * t, bool ask, void * user_data) {
         auto * refs = static_cast<kv_refs *>(user_data);
         for (const ggml_tensor * src : t->src) {
             if (src && !src->view_src && (strstr(src->name, "cache_k") || strstr(src->name, "cache_v"))) {
-                (strstr(src->name, "_room_") ? refs->room : refs->host)++;
-                refs->rot += strstr(src->name, "_rot_") != nullptr;
+                if (strstr(src->name, "_rot_")) {
+                    refs->rot++;
+                } else {
+                    (strstr(src->name, "_room_") ? refs->room : refs->host)++;
+                }
             }
         }
     }
@@ -315,7 +318,7 @@ struct room_fixture {
         llama_log_set(log_callback, log_user_data);
         CHECK(ret == 0, "step %d, room", i);
         CHECK((refs.host > 0) != (refs.room > 0), "step %d names %u host and %u room tensors", i, refs.host, refs.room);
-        // a quantized type is rotated, so these steps cover the rotation matrices of each form
+        // a quantized type is rotated, in each form
         CHECK(!ggml_is_quantized(type_k) || refs.rot > 0, "step %d names no rotation", i);
 
         return refs.room > 0 ? LLAMA_KV_FORM_ROOM : LLAMA_KV_FORM_HOST;

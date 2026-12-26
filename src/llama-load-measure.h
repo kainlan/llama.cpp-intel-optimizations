@@ -241,6 +241,9 @@ struct llama_load_measure_shape {
     enum llama_context_type ctx_type = LLAMA_CONTEXT_TYPE_DEFAULT;  // MTP: the draft context beside the target
     // the caller's rollback sequences; a recurrent or hybrid state holds a copy per sequence for each
     uint32_t                n_rs_seq = 0;
+    // K and V of the measure context: NVFP4 when the caller hinted it (LLAMA_KV_HINT_NVFP4), else F16, the size the
+    // planner counts every other type at
+    enum ggml_type          type_kv  = GGML_TYPE_F16;
 };
 
 inline llama_load_measure_shape llama_load_measure_shape_resolve(
@@ -248,7 +251,8 @@ inline llama_load_measure_shape llama_load_measure_shape_resolve(
     uint32_t                n_ubatch_hint,
     uint32_t                n_ctx_train,
     uint32_t                n_rs_seq_hint = 0,
-    enum llama_context_type ctx_type_hint = LLAMA_CONTEXT_TYPE_DEFAULT) {
+    enum llama_context_type ctx_type_hint = LLAMA_CONTEXT_TYPE_DEFAULT,
+    uint32_t                kv_hint       = 0) {
     const llama_n_ctx_hint_resolution resolved = llama_n_ctx_hint_resolve(n_ctx_hint, n_ctx_train);
     const bool                        named    = resolved.n_ctx_context != 0 && !resolved.is_default;
     const uint32_t                    n_ctx    = llama_load_measure_n_ctx(named ? n_ctx_hint : 0, n_ctx_train);
@@ -259,6 +263,7 @@ inline llama_load_measure_shape llama_load_measure_shape_resolve(
     shape.n_ubatch = n_ctx != 0 ? std::min(n_ubatch, n_ctx) : n_ubatch;
     shape.ctx_type = ctx_type_hint;
     shape.n_rs_seq = n_rs_seq_hint;
+    shape.type_kv  = (kv_hint & LLAMA_KV_HINT_NVFP4) != 0 ? GGML_TYPE_NVFP4 : GGML_TYPE_F16;
     return shape;
 }
 
@@ -274,6 +279,8 @@ inline llama_context_params llama_load_measure_context_params(const llama_load_m
     params.n_batch              = std::max(params.n_batch, params.n_ubatch);
     params.ctx_type             = shape.ctx_type;
     params.n_rs_seq             = shape.n_rs_seq;
+    params.type_k               = shape.type_kv;
+    params.type_v               = shape.type_kv;
     return params;
 }
 
@@ -371,6 +378,7 @@ inline void llama_load_measure_count_draft(llama_load_measure_result & measured,
     if (shape.ctx_type != LLAMA_CONTEXT_TYPE_MTP) {
         shape.ctx_type                        = LLAMA_CONTEXT_TYPE_MTP;
         shape.n_rs_seq                        = 0;  // as the draft context is created (common_speculative_init)
+        shape.type_kv                         = GGML_TYPE_F16;  // the draft has KV types of its own, F16 by default
         const llama_load_measure_result draft = measure(shape);
         if (!draft.ok) {
             measured.draft_uncounted = draft.refusal;

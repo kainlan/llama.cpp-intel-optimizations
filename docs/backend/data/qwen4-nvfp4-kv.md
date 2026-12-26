@@ -102,8 +102,8 @@ Opt-in: `-ctk nvfp4 -ctv nvfp4`. Without it the types are F16.
 | card write | `SET_ROWS` F32 to NVFP4, with the codec of `ggml/src/ggml-sycl/nvfp4-row.hpp` |
 | card read | the row-list attention decodes the 64-value blocks in registers |
 | prompt attention | stays on the CPU and reads NVFP4 there |
-| planner | at load, `llama_model_params::kv_hint` (the common tools set `LLAMA_KV_HINT_NVFP4` for K and V both NVFP4) sizes the KV and the decode room; at context open llama names the types with `ggml_backend_sycl_set_context_kv_types`. NVFP4 K and V are counted in blocks, every other type as F16 |
-| rotation | ggml counts NVFP4 as quantized, so the Hadamard K/V rotation is on; the room holds a device copy of the matrices |
+| planner | at load, `llama_model_params::kv_hint` (the common tools set `LLAMA_KV_HINT_NVFP4` for K and V both NVFP4) sizes the KV and the decode room; at context open llama names the types with `ggml_backend_sycl_set_context_kv_types`. NVFP4 K and V are counted in blocks, every other type as F16. The load measurement builds its graph with the same types |
+| rotation | ggml counts NVFP4 as quantized, so the Hadamard K/V rotation is on. A layer on a device with K and V in host memory has a copy of its matrices on that device, so that the rotations run there (`tests/test-llama-fused-kv-rows.cpp`) |
 | saved state | a state restores into the types it was saved with; otherwise the refusal names both types and the option to set |
 
 The results above were measured with the rotation on, and on the CPU backend.

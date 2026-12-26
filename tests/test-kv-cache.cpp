@@ -479,11 +479,6 @@ static void room_set_env(const char * name, const char * value) {
 #endif
 }
 
-// a room holds one buffer a layer, and one more for the rotation matrices that a quantized type turns on
-static int room_buffers_expected() {
-    return (int) ROOM_N_LAYER + (ggml_is_quantized(room_type) ? 1 : 0);
-}
-
 static void test_decode_room() {
     // a room reads its hooks when it is made: a caller's environment must not change what is tested here
     room_set_env("LLAMA_ATTN_ROT_DISABLE", nullptr);
@@ -765,10 +760,10 @@ static void test_decode_room() {
         buft.iface.alloc_buffer              = room_alloc_limited;
 
         auto mem          = room_memory(*model, false);
-        room_buffers_left = room_buffers_expected() - 1;
+        room_buffers_left = (int) ROOM_N_LAYER - 1;
         room_expect(!mem->room_create(&buft, ROOM_CELLS) && mem->get_room() == nullptr,
                     "a room came up without a buffer for every layer", "too few buffers");
-        room_buffers_left = room_buffers_expected();
+        room_buffers_left = (int) ROOM_N_LAYER;
         room_expect(mem->room_create(&buft, ROOM_CELLS), "no room with a buffer for every layer", "too few buffers");
     }
 
@@ -894,7 +889,7 @@ static void test_decode_room() {
         }
         m.dev.reset();
         room_expect(n_drops == 1, "the recordings were not dropped exactly once", m.name);
-        room_expect(room_buffers_freed == room_buffers_expected(), "not every buffer of the room was freed", m.name);
+        room_expect(room_buffers_freed == (int) ROOM_N_LAYER, "not every buffer of the room was freed", m.name);
         room_expect(used == copies, "a release copied cells back", m.name);
     }
 
