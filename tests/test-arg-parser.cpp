@@ -262,6 +262,24 @@ static void test(const char * executable) {
         assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), grammar_eos_params, LLAMA_EXAMPLE_COMMON));
     }
 
+    {
+        // the speculative examples do not draw by the Gumbel-max rule: the value is refused, not ignored
+        common_params coupled_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-draft-sampling", "coupled"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), coupled_params,
+                                           LLAMA_EXAMPLE_SPECULATIVE));
+
+        common_params coupled_server_params;
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), coupled_server_params,
+                                           LLAMA_EXAMPLE_SERVER));
+        assert(coupled_server_params.speculative.draft.coupled);
+
+        common_params probabilistic_params;
+        argv = {"binary_name", "-m", "model_file.gguf", "--spec-draft-sampling", "probabilistic"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), probabilistic_params,
+                                           LLAMA_EXAMPLE_SPECULATIVE));
+    }
+
     printf("test-arg-parser: test valid usage\n\n");
 
     argv = {"binary_name", "-m", "model_file.gguf"};
