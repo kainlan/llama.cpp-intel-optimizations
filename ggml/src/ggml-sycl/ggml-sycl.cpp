@@ -143044,13 +143044,6 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
                 return max_bias == 0.0f;
             }
         case GGML_OP_ROPE:
-            // The kernels predate upstream b10630's ggml_rope_set_offset
-            // (n_offs, op_params[15]) and would silently compute the
-            // unshifted rotation, so refuse any nonzero offset until the
-            // offset-aware kernel is ported.
-            if (((const int32_t *) op->op_params)[15] != 0) {
-                return false;
-            }
             // ROPE kernels consume src0 row/channel strides, but every variant
             // writes dst with packed offsets. An in-place result is a view and
             // inherits src0's strides, so only the non-contiguous in-place case
@@ -143060,8 +143053,8 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
         case GGML_OP_IM2COL:
             return true;
         case GGML_OP_UPSCALE:
-            return op->src[0]->type == GGML_TYPE_F32 && op->op_params[0] == GGML_SCALE_MODE_NEAREST &&
-                   !(op->op_params[0] & GGML_SCALE_FLAG_ANTIALIAS);
+            // upscale.cpp has a kernel for every scale mode and flag of ggml_interpolate
+            return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_SUM:
         case GGML_OP_SUM_ROWS:
 
