@@ -15,6 +15,11 @@
 // once, from the host bytes, while they are uploaded (ggml_sycl_q4_int4_scan). One scale per row of activations is too
 // coarse: on Glimmer 30B it gave a KL divergence of 0.0245 from exact f16 and 1.2 % more perplexity, one per 256
 // columns 0.0024 and no more perplexity (llama.cpp-mshx, llama.cpp-tic4).
+//
+// A NaN or an infinity in an activation does not come out as NaN: the maximum skips a NaN, which then rounds to some
+// int8 like any value, and a block whose maximum is infinite takes no scales and adds nothing. The CPU backend's
+// quantize_row_q8_K loses a NaN too, but gives a block with an infinity an infinite scale, which puts NaN in its
+// outputs.
 
 #include <cmath>
 #include <cstddef>
@@ -142,6 +147,9 @@ struct ggml_sycl_q4_int4_scan {
     void invalidate() { at = BROKEN; }
 
     bool uniform() const { return at == UNIFORM; }
+
+    // Whether the whole weight has been judged: a second read of the same bytes would say the same.
+    bool decided() const { return at == UNIFORM || at == MIXED; }
 
     // Bytes [offset, offset + size) of a weight of `total` bytes.
     void feed(const void * data, uint64_t offset, uint64_t size, uint64_t total) {
