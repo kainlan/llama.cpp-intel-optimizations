@@ -298,6 +298,43 @@ def fallback_return_violations(source: str) -> list[str]:
     return found
 
 
+FALLBACK_READS_FN = (
+    "static bool ggml_sycl_fallback_arm_reads(const ggml_tensor * src0, const ggml_tensor * dst, layout_mode layout) {"
+)
+
+
+def squeeze(text: str) -> str:
+    return re.sub(r"\s+", "", re.sub(r"//[^\n]*", "", text))
+
+
+def fallback_arm_reads_violations(source: str) -> list[str]:
+    """llama.cpp-ppzd: the loaded order is asked for only where the fallback's dequant arm has a converter for it. Its
+    AOS converter decodes reordered bytes as garbage, so every other case must end in the named abort."""
+    body = function_or_none(source, FALLBACK_READS_FN)
+    if body is None:
+        return [f"{FALLBACK_READS_FN} is missing"]
+    code = squeeze(body)
+    return [
+        what
+        for statement, what in (
+            ("if (src0->view_src || (layout != GGML_LAYOUT_SOA && layout != GGML_LAYOUT_COALESCED)) { return false; }",
+             "a view or another layout is not read"),
+            ("const bool f16_arm = dst->op_params[0] == GGML_PREC_UNDEFINED && ggml_is_contiguous(src0);",
+             "the f16 arm runs without an accumulator precision on a contiguous weight"),
+            ("const bool whole_weight = ggml_nrows(src0) == src0->ne[1] && "
+             "!(src0->buffer && ggml_backend_buffer_is_sycl_split(src0->buffer));",
+             "the flat converters take a whole 2-D weight"),
+            ("case GGML_TYPE_Q8_0: return layout == GGML_LAYOUT_SOA || !f16_arm || "
+             "ggml_sycl_q8_0_onednn_coalesced_enabled();", "Q8_0 coalesced needs its converter enabled in the f16 arm"),
+            ("case GGML_TYPE_Q4_0: return !f16_arm && whole_weight;", "only the f32 arm reads reordered Q4_0"),
+            ("case GGML_TYPE_Q4_K: case GGML_TYPE_Q6_K: return layout == GGML_LAYOUT_SOA && whole_weight;",
+             "no arm reads coalesced Q4_K or Q6_K"),
+            ("default: return false;", "no other type is read reordered"),
+        )
+        if squeeze(statement) not in code
+    ]
+
+
 def fallback_layout_violations(source: str) -> list[str]:
     """llama.cpp-ppzd: the generic fallback asks for the order a device weight is loaded in. Asking AOS for an SOA or
     coalesced weight is refused by the getter, and before that it renamed the weight's bytes AOS."""
@@ -310,8 +347,9 @@ def fallback_layout_violations(source: str) -> list[str]:
         for statement, what in (
             ("const ggml_sycl::resolved_ptr fallback_loaded = ggml_sycl_resolve(src0, ctx.device);",
              "the fallback reads what the weight is loaded as"),
-            ("fallback_loaded && fallback_loaded.on_device && (fallback_loaded.layout == GGML_LAYOUT_SOA || "
-             "fallback_loaded.layout == GGML_LAYOUT_COALESCED);", "a device SOA or coalesced weight is reordered"),
+            ("fallback_loaded && fallback_loaded.on_device && "
+             "ggml_sycl_fallback_arm_reads(src0, dst, static_cast<layout_mode>(fallback_loaded.layout));",
+             "a device weight is asked for reordered only where the arm reads that order"),
             ("fallback_reordered ? static_cast<layout_mode>(fallback_loaded.layout) : GGML_LAYOUT_AOS;",
              "the request is the loaded order"),
             ("ggml_sycl_op_mul_mat_sycl, fallback_layout)) {", "the call passes that order"),
@@ -326,12 +364,26 @@ def test_generic_blas_fallback_asks_for_the_loaded_layout() -> None:
     for old, new in (
         ("fallback_reordered ? static_cast<layout_mode>(fallback_loaded.layout) : GGML_LAYOUT_AOS",
          "GGML_LAYOUT_AOS"),
-        ("fallback_loaded.layout == GGML_LAYOUT_COALESCED", "false"),
+        ("ggml_sycl_fallback_arm_reads(src0, dst, static_cast<layout_mode>(fallback_loaded.layout))", "true"),
         ("                                                        fallback_layout)) {",
          "                                                        GGML_LAYOUT_AOS)) {"),
     ):
         assert source.count(old) == 1, f"mutation target not unique: {old!r}"
         assert fallback_layout_violations(source.replace(old, new, 1)), f"not caught: {old!r} -> {new!r}"
+
+
+def test_generic_blas_fallback_asks_only_for_orders_its_arm_reads() -> None:
+    source = SOURCE.read_text()
+    assert fallback_arm_reads_violations(source) == []
+    body = function(source, FALLBACK_READS_FN)
+    assert source.count(body) == 1
+    for old, new in (
+        ("default:\n            return false;", "default:\n            return true;"),
+        ("return !f16_arm && whole_weight;", "return whole_weight;"),
+    ):
+        assert body.count(old) == 1, f"mutation target not unique: {old!r}"
+        mutated = source.replace(body, body.replace(old, new, 1), 1)
+        assert fallback_arm_reads_violations(mutated), f"not caught: {old!r} -> {new!r}"
 
 
 def test_an_aos_request_for_a_reordered_own_range_is_not_answered_with_it() -> None:

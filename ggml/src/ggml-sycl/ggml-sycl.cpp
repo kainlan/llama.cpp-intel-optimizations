@@ -66727,21 +66727,22 @@ template <typename call_t> static void ggml_sycl_op_mul_mat_call(call_t && call)
     }
 }
 
-// llama.cpp-ppzd: reports, once per weight, that mul_mat found no pointer to the weight in the order its kernel
-// asked for. The dispatch then tries other routes and names at most the last of them, so without this line the cause
+// llama.cpp-ppzd: reports, once per weight and order, that mul_mat found no pointer to the weight in the order its
+// kernel asked for. The dispatch then tries other routes and names at most the last of them, so without this line the cause
 // of a slow or refused product is not in the log. Bounded and logged outside the mutex, as
 // ggml_sycl_warn_short_layout_record is.
 static void ggml_sycl_warn_no_weight_pointer(const ggml_tensor * tensor, ggml_layout_mode layout, int device) {
     static std::mutex                      warned_mutex;
     static std::unordered_set<std::string> warned_keys;
+    const std::string                      key = std::string(tensor->name) + '/' + ggml_sycl_layout_mode_name(layout);
     {
         std::lock_guard<std::mutex> lock(warned_mutex);
-        if (warned_keys.size() >= k_short_record_warn_names || !warned_keys.insert(tensor->name).second) {
+        if (warned_keys.size() >= k_short_record_warn_names || !warned_keys.insert(key).second) {
             return;
         }
     }
-    GGML_LOG_WARN("[MUL_MAT] layout %s unavailable for %s on device %d\n", ggml_sycl_layout_mode_name(layout),
-                  tensor->name[0] != '\0' ? tensor->name : "(unnamed)", device);
+    GGML_LOG_WARN("[MUL_MAT] layout %s unavailable for %s on device %d, trying another route\n",
+                  ggml_sycl_layout_mode_name(layout), tensor->name[0] != '\0' ? tensor->name : "(unnamed)", device);
 }
 
 template <template <int> typename quantize_f>
@@ -86569,6 +86570,35 @@ static void ggml_sycl_mul_mat_bf16_weight(ggml_backend_sycl_context & ctx,
     ggml_sycl_fatal_exit(ggml_sycl_fatal_exit_code(exc.what()), "ggml_sycl_mul_mat_bf16_weight");
 }
 
+// llama.cpp-ppzd: whether the generic fallback's dequant arm (ggml_sycl_op_mul_mat_sycl) has a converter for a weight
+// loaded in `layout`. Where it has none its AOS converter would decode the bytes as garbage, so the caller asks for
+// AOS, gets no pointer to a reordered weight, and the op fails by name. A view keeps the AOS request: the getter
+// answers it with the view's own address.
+static bool ggml_sycl_fallback_arm_reads(const ggml_tensor * src0, const ggml_tensor * dst, layout_mode layout) {
+    if (src0->view_src || (layout != GGML_LAYOUT_SOA && layout != GGML_LAYOUT_COALESCED)) {
+        return false;
+    }
+#if GGML_SYCL_F16
+    const bool f16_arm = dst->op_params[0] == GGML_PREC_UNDEFINED && ggml_is_contiguous(src0);
+#else
+    const bool f16_arm = false;
+#endif
+    // The flat converters take a whole 2-D weight, and a row-split weight reaches the arm a slice at a time.
+    const bool whole_weight =
+        ggml_nrows(src0) == src0->ne[1] && !(src0->buffer && ggml_backend_buffer_is_sycl_split(src0->buffer));
+    switch (src0->type) {
+        case GGML_TYPE_Q8_0:
+            return layout == GGML_LAYOUT_SOA || !f16_arm || ggml_sycl_q8_0_onednn_coalesced_enabled();
+        case GGML_TYPE_Q4_0:
+            return !f16_arm && whole_weight;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q6_K:
+            return layout == GGML_LAYOUT_SOA && whole_weight;
+        default:
+            return false;
+    }
+}
+
 static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
                               const ggml_tensor *         src0,
                               const ggml_tensor *         src1,
@@ -88998,12 +89028,12 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
             fallback_decision.valid       = true;
             fallback_decision.backend     = ggml_sycl::MatmulBackend::LegacyKernel;
             fallback_decision.kernel      = ggml_sycl_mul_mat_kernel::ONEDNN_AOS;
-            // llama.cpp-ppzd: a device weight that is loaded SOA or coalesced is asked for in that order. The arm's
-            // converters read it, and the getter hands out no AOS pointer to such a range.
+            // llama.cpp-ppzd: a device weight loaded SOA or coalesced is asked for in that order where the arm has a
+            // converter for it; elsewhere AOS is asked, the getter refuses it, and the op fails by name.
             const ggml_sycl::resolved_ptr fallback_loaded = ggml_sycl_resolve(src0, ctx.device);
             const bool                    fallback_reordered =
                 fallback_loaded && fallback_loaded.on_device &&
-                (fallback_loaded.layout == GGML_LAYOUT_SOA || fallback_loaded.layout == GGML_LAYOUT_COALESCED);
+                ggml_sycl_fallback_arm_reads(src0, dst, static_cast<layout_mode>(fallback_loaded.layout));
             const layout_mode fallback_layout =
                 fallback_reordered ? static_cast<layout_mode>(fallback_loaded.layout) : GGML_LAYOUT_AOS;
             fallback_decision.layout      = fallback_layout;
