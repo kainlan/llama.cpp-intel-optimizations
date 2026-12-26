@@ -6887,6 +6887,24 @@ struct test_mul_mat_w4a8 : public test_mul_mat {
     }
 };
 
+// A quantized src0 in a weights buffer and an accumulator precision, as the vision encoders of tools/mtmd set on every
+// product. A backend that stores such a weight in its own layout must still serve the op from that layout.
+struct test_mul_mat_prec_acc : public test_mul_mat {
+    const ggml_prec prec;
+
+    test_mul_mat_prec_acc(ggml_type type_a, int64_t m, int64_t n, int64_t k, ggml_prec prec) :
+        test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, { 1, 1 }, { 1, 1 }, { 0, 1, 2, 3 }, 0, 1, false, 0, 0, 0, true),
+        prec(prec) {}
+
+    std::string vars() override { return test_mul_mat::vars() + ",prec=" + var_to_str(prec); }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
+        ggml_prec_set_acc(out, prec);
+        return out;
+    }
+};
+
 // src1 GGML_PREC_BF16: the implementation may keep src1 in F32 or BF16, but must not convert it down to F16,
 // which cannot hold the src1 values that the BF16 range allows
 struct test_mul_mat_prec_src1_bf16 : public test_mul_mat {
@@ -14947,6 +14965,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q5_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 21, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+    // Q8_0 weight with an accumulator precision: a small shape and a vision encoder's ffn_down
+    for (ggml_prec prec : { GGML_PREC_BF16, GGML_PREC_F32 }) {
+        test_cases.emplace_back(new test_mul_mat_prec_acc(GGML_TYPE_Q8_0, 48, 40, 224, prec));
+        test_cases.emplace_back(new test_mul_mat_prec_acc(GGML_TYPE_Q8_0, 1536, 400, 8960, prec));
+    }
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));

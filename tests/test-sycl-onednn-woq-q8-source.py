@@ -680,14 +680,35 @@ def test_single_gemm_call_site_consumes_the_soa_plane_and_declines_safely():
 def test_q8_0_soa_bytes_never_reach_an_aos_converter():
     op_body = function_body(backend, OP_SIG)
     assert ws_count(op_body, "ggml_sycl_resolve(src0, ctx.device)") == 1, "one resolve answers for the loaded layout"
-    # The three arms that convert from src0_dd_i: the f16 dequant, the oneMath dequant and the fp32 dequant.
+    # The three arms that convert from src0_dd_i: the f16 dequant, the oneMath dequant and the fp32 dequant. The two
+    # f16 ones have no SOA kernel for what reaches them and refuse; the fp32 one reads the plane (llama.cpp-ppzd).
     aborts = [m.start() for m in ws_pattern("if (q8_0_bytes_are_soa) { abort_on_q8_0_soa(); }").finditer(op_body)]
-    assert len(aborts) == 3, f"each AOS arm must refuse SOA bytes, found {len(aborts)} guards"
+    assert len(aborts) == 2, f"each f16 AOS arm must refuse SOA bytes, found {len(aborts)} guards"
     converters = [m.start() for m in re.finditer(r"ggml_get_to_fp(?:16|32)_sycl(?:_for_layout)?\(src0->type", op_body)]
     assert len(converters) == 3, f"expected the three AOS converter lookups, found {len(converters)}"
     assert 0 < converters[0] - aborts[0] < 600, "the first guard is not beside its converter"
-    assert aborts[1] > converters[1] and aborts[2] < converters[2], "a guard is not beside its converter"
+    assert aborts[1] > converters[1], "the oneMath guard is not beside its converter"
+    soa_reads = [
+        m.start()
+        for m in ws_pattern("} else if (q8_0_bytes_are_soa) { ggml_sycl_dequant_q8_0_soa_to_f32(").finditer(op_body)
+    ]
+    assert len(soa_reads) == 1, f"the fp32 arm must read the SOA plane, found {len(soa_reads)} branches"
+    assert 0 < converters[2] - soa_reads[0] < 600, "the fp32 SOA branch is not beside the AOS converter"
     assert ws_count(op_body, "hold_q8_0_soa_plane();") == 2, "the oneDNN and the dequant reads must both hold the plane"
+
+
+def test_q8_0_soa_fp32_read_holds_the_plane_and_runs_the_header_kernel():
+    body = function_body(backend, "static void ggml_sycl_dequant_q8_0_soa_to_f32(")
+    assert_statements(
+        body,
+        [
+            "ggml_sycl::mem_handle owner = ggml_sycl_own_soa_plane(src0, ctx.device, loaded, &plane);",
+            "ggml_sycl::retain_handles_until_event({ std::move(owner) }, std::move(read_done));",
+        ],
+        "the fp32 SOA read holds the plane's owner until the kernel's reads complete",
+    )
+    assert ws_count(body, "ggml_sycl_q8_0_soa_kbn_rows_to_f32(") == 1, "the kernel the host test runs"
+    assert ws_count(body, "ggml_sycl_chain_ready_event_if_needed(") == 1, "the plane's upload is waited for"
 
 
 def squash(text):

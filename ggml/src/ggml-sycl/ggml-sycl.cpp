@@ -166,6 +166,7 @@
 #include "ggml-sycl/q4-int8-plan.hpp"
 #include "ggml-sycl/q4-int8-prompt.hpp"
 #include "ggml-sycl/q4-prompt.hpp"
+#include "ggml-sycl/q8-soa-f32-rows.hpp"
 #include "ggml-sycl/quantize.hpp"
 #include "ggml-sycl/queue-profiling.hpp"
 #include "ggml-sycl/qwen4-decode-gdn.hpp"
@@ -65496,6 +65497,42 @@ static void ggml_sycl_dequant_f16_from_loaded_layout(ggml_backend_sycl_context &
 }
 #endif  // GGML_SYCL_DNNL
 
+// llama.cpp-ppzd: the fp32 dequant arm's read of a Q8_0 weight loaded SOA, as f32: rows [row_low, row_low + row_diff)
+// of the matrix src0_dd_i points into. An op that sets an accumulator precision takes that arm, and the loaded layout is
+// the answer, so the arm reads the plane. src0_dd_i is the plane's base advanced by AOS offsets: whole matrices name the
+// matrix, and the rows of a slice stay inside it, where row_low already counts them.
+static void ggml_sycl_dequant_q8_0_soa_to_f32(ggml_backend_sycl_context &     ctx,
+                                              const ggml_tensor *             src0,
+                                              const char *                    src0_dd_i,
+                                              const ggml_sycl::resolved_ptr & loaded,
+                                              int64_t                         row_low,
+                                              int64_t                         row_diff,
+                                              float *                         dst_f32,
+                                              const queue_ptr &               stream) {
+    void *                 plane    = nullptr;
+    ggml_sycl::mem_handle  owner    = ggml_sycl_own_soa_plane(src0, ctx.device, loaded, &plane);
+    const sycl::usm::alloc ptr_type = plane ? ggml_sycl_get_alloc_type(plane) : sycl::usm::alloc::unknown;
+    if (ptr_type != sycl::usm::alloc::device && ptr_type != sycl::usm::alloc::shared) {
+        const char * reason = "mul_mat's fp32 arm: the Q8_0 SOA plane has no device owner the arm can hold";
+        GGML_LOG_ERROR("[SYCL] %s: %s\n", reason, src0->name);
+        throw ggml_sycl_fallback_error(reason);
+    }
+    size_t stream_identity = 0;
+    ggml_sycl_chain_ready_event_if_needed(*stream, loaded,
+                                          ggml_sycl_chain_same_queue_identity(*stream, &stream_identity),
+                                          GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT);
+    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    const int64_t     matrix = (src0_dd_i - static_cast<const char *>(loaded.ptr)) / static_cast<int64_t>(src0->nb[2]);
+    const sycl::event kernel = ggml_sycl_profile_op(*stream, "mulmat.dequant.q8_0.soa_f32", [&] {
+        return ggml_sycl_q8_0_soa_kbn_rows_to_f32(*stream, plane, dst_f32, src0->ne[0] / QK8_0, ggml_nrows(src0),
+                                                  src0->ne[1], matrix * src0->ne[1] + row_low, row_diff);
+    });
+    // The owner is held until the kernel's reads complete. Recording lands it in the graph's sink for the graph's life;
+    // the event is unused there.
+    sycl::event       read_done = g_ggml_sycl_graph_recording ? sycl::event{} : kernel;
+    ggml_sycl::retain_handles_until_event({ std::move(owner) }, std::move(read_done));
+}
+
 static ggml_sycl::zone_onednn_pp_chunks ggml_sycl_q4_0_chunked_f16_weight(const ggml_tensor * src0, int device);
 
 inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
@@ -66077,11 +66114,9 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
             // COALESCED (see that helper's comment above the function) --
             // this lookup used to fire for any Q8_0 weight unconditionally,
             // which could hand a tile-misaligned/SOA-planned weight's SOA
-            // plane to this coalesced dequant. No SOA-aware fp32 dequant
-            // kernel exists (only dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor,
-            // no _to_fp32 sibling), so a planned-SOA weight aborts below
-            // (abort_on_q8_0_soa; llama.cpp-kpvf). The src0_full_tensor gap
-            // noted above is tracked as llama.cpp-zq23.
+            // plane to this coalesced dequant. A weight loaded SOA takes the
+            // SOA read below (llama.cpp-ppzd). The src0_full_tensor gap noted
+            // above is tracked as llama.cpp-zq23.
             void * dkw0_q8_0_coalesced_ptr = nullptr;
             if (q8_0_dense_planned_layout == GGML_LAYOUT_COALESCED && src0->type == GGML_TYPE_Q8_0) {
                 void * dkw0_candidate = ggml_sycl_get_weight_layout_ptr(src0, ctx.device, GGML_LAYOUT_COALESCED);
@@ -66097,10 +66132,10 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                 dequantize_row_q8_0_coalesced_to_fp32_rowmajor(dkw0_q8_0_coalesced_ptr, src0_ddq_as_f32.get(),
                                                                blocks_per_row, static_cast<int>(row_diff), stream);
                 ggml_sycl_trace_q8_0_coalesced_dequant(src0, "dequant_fp32");
+            } else if (q8_0_bytes_are_soa) {
+                ggml_sycl_dequant_q8_0_soa_to_f32(ctx, src0, src0_dd_i, q8_0_loaded, row_low, row_diff,
+                                                  src0_ddq_as_f32.get(), stream);
             } else {
-                if (q8_0_bytes_are_soa) {
-                    abort_on_q8_0_soa();
-                }
                 const to_fp32_sycl_t to_fp32_sycl = ggml_get_to_fp32_sycl(src0->type, dst, src0_full_tensor);
                 GGML_ASSERT(to_fp32_sycl != nullptr);
                 to_fp32_sycl(src0_dd_i, src0_ddq_as_f32.get(), row_diff * ne00, stream);
