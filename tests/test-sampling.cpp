@@ -340,38 +340,48 @@ static void test_card_choice() {
     struct test_case {
         const char * name;
         void (*set)(common_params_sampling & params);
-        common_sampler_card_choice expected;
+        int32_t expected; // candidates kept in the graph: 0 is the whole row, 1 is greedy
     };
-
-    const auto none   = COMMON_SAMPLER_CARD_CHOICE_NONE;
-    const auto greedy = COMMON_SAMPLER_CARD_CHOICE_GREEDY;
 
     // every case starts from temp 0, which alone is greedy, and changes one thing
     const test_case cases[] = {
-        { "temp 0",            [](common_params_sampling &)     {},                                       greedy },
-        { "drawn",             [](common_params_sampling & p)   { p.temp = 0.8f; },                       none   },
-        { "drawn, top_k 1",    [](common_params_sampling & p)   { p.temp = 0.8f; p.top_k = 1; },          greedy },
-        { "cut tails",         [](common_params_sampling & p)   { p.top_p = 0.5f; p.min_p = 0.5f;
-                                                                  p.top_n_sigma = 1.0f; },                greedy },
-        { "no temp stage",     [](common_params_sampling & p)   { p.samplers = { COMMON_SAMPLER_TYPE_TOP_P }; },
-                                                                                                          none   },
-        { "n_probs",           [](common_params_sampling & p)   { p.n_probs = 1; },                       none   },
-        { "mirostat",          [](common_params_sampling & p)   { p.mirostat = 2; },                      none   },
-        { "dynatemp",          [](common_params_sampling & p)   { p.dynatemp_range = 0.5f; },             none   },
-        { "repeat penalty",    [](common_params_sampling & p)   { p.penalty_repeat = 1.1f; },             none   },
-        { "frequency penalty", [](common_params_sampling & p)   { p.penalty_freq = 0.1f; },               none   },
-        { "presence penalty",  [](common_params_sampling & p)   { p.penalty_present = 0.1f; },            none   },
-        { "penalty over none", [](common_params_sampling & p)   { p.penalty_repeat = 1.1f;
-                                                                  p.penalty_last_n = 0; },                greedy },
-        { "dry",               [](common_params_sampling & p)   { p.dry_multiplier = 1.0f; },             none   },
-        { "typical",           [](common_params_sampling & p)   { p.typ_p = 0.9f; },                      none   },
-        { "xtc",               [](common_params_sampling & p)   { p.xtc_probability = 0.5f; },            none   },
+        { "temp 0",            [](common_params_sampling &)     {},                              1  },
+        { "drawn",             [](common_params_sampling & p)   { p.temp = 0.8f; },              40 },
+        { "drawn, top_k 1",    [](common_params_sampling & p)   { p.temp = 0.8f; p.top_k = 1; }, 1  },
+        { "drawn, no top_k",   [](common_params_sampling & p)   { p.temp = 0.8f; p.top_k = 0; }, 0  },
+        { "drawn, long list",  [](common_params_sampling & p)   {
+                                   p.temp = 0.8f; p.top_k = 100000; },                           0  },
+        { "cut tails",         [](common_params_sampling & p)   {
+                                   p.top_p = 0.5f; p.min_p = 0.5f; p.top_n_sigma = 1.0f; },      1  },
+        { "no temp stage",     [](common_params_sampling & p)   {
+                                   p.samplers = { COMMON_SAMPLER_TYPE_TOP_P }; },                0  },
+        { "cut before top_k",  [](common_params_sampling & p)   {
+                                   p.temp = 0.8f; p.top_p = 0.5f;
+                                   p.samplers = { COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TOP_K }; },
+                                                                                                 0  },
+        { "temperature first", [](common_params_sampling & p)   {
+                                   p.temp = 0.8f;
+                                   p.samplers = { COMMON_SAMPLER_TYPE_TEMPERATURE, COMMON_SAMPLER_TYPE_TOP_K }; },
+                                                                                                 40 },
+        { "n_probs",           [](common_params_sampling & p)   { p.n_probs = 1; },              0  },
+        { "mirostat",          [](common_params_sampling & p)   { p.mirostat = 2; },             0  },
+        { "dynatemp",          [](common_params_sampling & p)   { p.dynatemp_range = 0.5f; },    0  },
+        // on before top_k, each needs the whole row
+        { "repeat penalty",    [](common_params_sampling & p)   { p.penalty_repeat = 1.1f; },    0  },
+        { "frequency penalty", [](common_params_sampling & p)   { p.penalty_freq = 0.1f; },      0  },
+        { "presence penalty",  [](common_params_sampling & p)   { p.penalty_present = 0.1f; },   0  },
+        { "penalty over none", [](common_params_sampling & p)   {
+                                   p.penalty_repeat = 1.1f; p.penalty_last_n = 0; },             1  },
+        { "dry",               [](common_params_sampling & p)   { p.dry_multiplier = 1.0f; },    0  },
+        // on after top_k, the CPU chain applies each to the candidates
+        { "typical",           [](common_params_sampling & p)   { p.typ_p = 0.9f; },             40 },
+        { "xtc",               [](common_params_sampling & p)   { p.xtc_probability = 0.5f; },   40 },
         { "adaptive_p",        [](common_params_sampling & p)   {
-                                   p.samplers.push_back(COMMON_SAMPLER_TYPE_ADAPTIVE_P); },               none   },
+                                   p.samplers.push_back(COMMON_SAMPLER_TYPE_ADAPTIVE_P); },      0  },
         { "infill",            [](common_params_sampling & p)   {
-                                   p.samplers.push_back(COMMON_SAMPLER_TYPE_INFILL); },                   none   },
+                                   p.samplers.push_back(COMMON_SAMPLER_TYPE_INFILL); },          0  },
         { "unnamed stage",     [](common_params_sampling & p)   {
-                                   p.samplers.push_back(COMMON_SAMPLER_TYPE_NONE); },                     none   },
+                                   p.samplers.push_back(COMMON_SAMPLER_TYPE_NONE); },            0  },
     };
 
     bool ok = true;
@@ -380,8 +390,9 @@ static void test_card_choice() {
         common_params_sampling params;
         params.temp = 0.0f;
         c.set(params);
-        if (common_sampler_get_card_choice(params, false, false, false) != c.expected) {
-            printf("%s: wrong choice for '%s'\n", __func__, c.name);
+        const int32_t got = common_sampler_get_card_candidates(params, false, false, false);
+        if (got != c.expected) {
+            printf("%s: '%s' keeps %d candidates, expected %d\n", __func__, c.name, got, c.expected);
             ok = false;
         }
     }
@@ -389,9 +400,9 @@ static void test_card_choice() {
     // what the parameters alone do not say
     common_params_sampling params;
     params.temp = 0.0f;
-    ok = ok && common_sampler_get_card_choice(params, true,  false, false) == none;
-    ok = ok && common_sampler_get_card_choice(params, false, true,  false) == none;
-    ok = ok && common_sampler_get_card_choice(params, false, false, true)  == none;
+    ok = ok && common_sampler_get_card_candidates(params, true,  false, false) == 0;
+    ok = ok && common_sampler_get_card_candidates(params, false, true,  false) == 0;
+    ok = ok && common_sampler_get_card_candidates(params, false, false, true)  == 0;
 
     GGML_ASSERT(ok);
 }

@@ -1237,22 +1237,6 @@ struct llama_sampler * llama_sampler_init_greedy() {
     );
 }
 
-bool llama_sampler_chain_is_greedy(const llama_sampler * smpl) {
-    if (smpl == nullptr || smpl->iface != &llama_sampler_chain_i) {
-        return false;
-    }
-
-    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
-
-    for (const auto & entry : chain->samplers) {
-        if (entry.ptr->iface != &llama_sampler_greedy_i) {
-            return false;
-        }
-    }
-
-    return !chain->samplers.empty();
-}
-
 // dist
 
 struct llama_sampler_dist : public llama_sampler_backend {
@@ -1623,7 +1607,10 @@ static void llama_sampler_top_k_backend_apply(
 
     struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
 
-    struct ggml_tensor * top_k = ggml_top_k(ctx, logits, sctx->k);
+    // a k above the vocabulary keeps all of it, as on the CPU
+    const int k = (int) std::min<int64_t>(sctx->k, logits->ne[0]);
+
+    struct ggml_tensor * top_k = ggml_top_k(ctx, logits, k);
     ggml_set_name(top_k, "top_k");
 
     if (data->candidates) {
@@ -1670,6 +1657,22 @@ struct llama_sampler * llama_sampler_init_top_k(int32_t k) {
             /* .k = */ k,
         }
     );
+}
+
+bool llama_sampler_chain_is_per_row(const llama_sampler * smpl) {
+    if (smpl == nullptr || smpl->iface != &llama_sampler_chain_i) {
+        return false;
+    }
+
+    const auto * chain = (const llama_sampler_chain *) smpl->ctx;
+
+    for (const auto & entry : chain->samplers) {
+        if (entry.ptr->iface != &llama_sampler_greedy_i && entry.ptr->iface != &llama_sampler_top_k_i) {
+            return false;
+        }
+    }
+
+    return !chain->samplers.empty();
 }
 
 // top-p

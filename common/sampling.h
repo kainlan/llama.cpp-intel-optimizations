@@ -93,27 +93,24 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 
-// what the backend may choose inside the graph, so that less than a row of logits is read back per output
-enum common_sampler_card_choice {
-    COMMON_SAMPLER_CARD_CHOICE_NONE,   // the whole row of logits is read back
-    COMMON_SAMPLER_CARD_CHOICE_GREEDY, // the graph takes the highest logit, one token id is read back
-};
-
-// GREEDY when no enabled stage changes a logit or drops the highest one, and one stage leaves only the highest; the
-// cases are test_card_choice() in tests/test-sampling.cpp. An exact tie of two logits may then go to the other
-// token, since the CPU chain breaks it by its own candidate order. NONE otherwise, so also for a stage that the
-// function does not name
-common_sampler_card_choice common_sampler_get_card_choice(
+// How many candidates of each output row the backend may keep, choosing them inside the graph, so that less than the
+// row of logits is read back:
+//   0  the whole row is read back
+//   1  the graph takes the highest logit and one token id is read back
+//   k  the graph takes top_k(k) and the CPU chain runs on those k
+// The cases are test_card_choice() in tests/test-sampling.cpp. An exact tie of two logits may then go to the other
+// token, since the CPU chain breaks it by its own candidate order. 0 also for a stage that the function does not name
+int32_t common_sampler_get_card_candidates(
         const common_params_sampling & params,
         bool has_grammar,
         bool has_reasoning_budget,
         bool has_logit_bias);
 
 // the same for a built sampler, which knows its grammar, its reasoning budget and the model's suppressed tokens
-common_sampler_card_choice common_sampler_get_card_choice(const struct common_sampler * gsmpl);
+int32_t common_sampler_get_card_candidates(const struct common_sampler * gsmpl);
 
-// the backend sampler chain for a choice, to pass to llama_set_sampler(); the caller owns it. NULL for NONE
-struct llama_sampler * common_sampler_init_card_chain(common_sampler_card_choice choice);
+// the backend sampler chain that keeps that many, to pass to llama_set_sampler(); the caller owns it. NULL for 0
+struct llama_sampler * common_sampler_init_card_chain(int32_t candidates);
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 

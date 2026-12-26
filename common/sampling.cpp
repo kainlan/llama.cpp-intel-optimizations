@@ -1034,7 +1034,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     ] = params;
 }
 
-common_sampler_card_choice common_sampler_get_card_choice(
+// a longer list is not chosen in the graph: the whole row of logits is read back
+static const int32_t CARD_TOP_K_MAX = 1024;
+
+int32_t common_sampler_get_card_candidates(
         const common_params_sampling & params,
         bool has_grammar,
         bool has_reasoning_budget,
@@ -1042,66 +1045,88 @@ common_sampler_card_choice common_sampler_get_card_choice(
     // probabilities need the row, mirostat replaces the list of stages and dynatemp reads the whole distribution
     if (has_grammar || has_reasoning_budget || has_logit_bias ||
         params.n_probs > 0 || params.mirostat != 0 || params.dynatemp_range > 0.0f) {
-        return COMMON_SAMPLER_CARD_CHOICE_NONE;
+        return 0;
     }
 
-    bool one = false; // a stage leaves only the highest logit
+    bool    one    = false; // a stage leaves only the highest logit
+    bool    greedy = true;  // no stage changes a logit or drops the highest one
+    bool    whole  = true;  // every candidate is left and ranks as the logits do
+    int32_t top_k  = 0;     // the top_k stage that found the list whole
 
     for (const auto type : params.samplers) {
         switch (type) {
             // these drop candidates from the bottom, never the highest
             case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                whole &= params.top_n_sigma <= 0.0f;
+                break;
             case COMMON_SAMPLER_TYPE_TOP_P:
+                whole &= params.top_p >= 1.0f;
+                break;
             case COMMON_SAMPLER_TYPE_MIN_P:
+                whole &= params.min_p <= 0.0f;
                 break;
             case COMMON_SAMPLER_TYPE_TOP_K:
-                one |= params.top_k == 1;
+                if (params.top_k > 0) {
+                    one |= params.top_k == 1;
+                    if (whole) {
+                        top_k = params.top_k;
+                    }
+                    whole = false;
+                }
                 break;
+            // a positive temperature keeps the ranking, so a later top_k leaves the same candidates
             case COMMON_SAMPLER_TYPE_TEMPERATURE:
-                one |= params.temp <= 0.0f;
+                if (params.temp <= 0.0f) {
+                    one   = true;
+                    whole = false;
+                }
                 break;
-            // the rest change logits or drop from the top: they must be switched off
+            // the rest change logits or drop from the top. After a top_k, the CPU chain does so with its candidates
             case COMMON_SAMPLER_TYPE_PENALTIES:
                 if (params.penalty_last_n != 0 && (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f ||
                                                    params.penalty_present != 0.0f)) {
-                    return COMMON_SAMPLER_CARD_CHOICE_NONE;
+                    greedy = whole = false;
                 }
                 break;
             case COMMON_SAMPLER_TYPE_DRY:
                 if (params.dry_multiplier != 0.0f && params.dry_penalty_last_n != 0) {
-                    return COMMON_SAMPLER_CARD_CHOICE_NONE;
+                    greedy = whole = false;
                 }
                 break;
             case COMMON_SAMPLER_TYPE_TYPICAL_P:
                 if (params.typ_p < 1.0f) {
-                    return COMMON_SAMPLER_CARD_CHOICE_NONE;
+                    greedy = whole = false;
                 }
                 break;
             case COMMON_SAMPLER_TYPE_XTC:
                 if (params.xtc_probability > 0.0f) {
-                    return COMMON_SAMPLER_CARD_CHOICE_NONE;
+                    greedy = whole = false;
                 }
                 break;
             default:
-                return COMMON_SAMPLER_CARD_CHOICE_NONE;
+                return 0;
         }
     }
 
-    return one ? COMMON_SAMPLER_CARD_CHOICE_GREEDY : COMMON_SAMPLER_CARD_CHOICE_NONE;
+    if (greedy && one) {
+        return 1;
+    }
+
+    return top_k <= CARD_TOP_K_MAX ? top_k : 0;
 }
 
-common_sampler_card_choice common_sampler_get_card_choice(const struct common_sampler * gsmpl) {
-    return common_sampler_get_card_choice(
+int32_t common_sampler_get_card_candidates(const struct common_sampler * gsmpl) {
+    return common_sampler_get_card_candidates(
             gsmpl->params, gsmpl->grmr != nullptr, gsmpl->rbudget != nullptr, gsmpl->logit_bias);
 }
 
-struct llama_sampler * common_sampler_init_card_chain(common_sampler_card_choice choice) {
-    if (choice == COMMON_SAMPLER_CARD_CHOICE_NONE) {
+struct llama_sampler * common_sampler_init_card_chain(int32_t candidates) {
+    if (candidates <= 0) {
         return nullptr;
     }
 
     llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-    llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+    llama_sampler_chain_add(chain, candidates == 1 ? llama_sampler_init_greedy() : llama_sampler_init_top_k(candidates));
 
     return chain;
 }

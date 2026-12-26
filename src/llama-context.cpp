@@ -6735,10 +6735,10 @@ bool llama_context::check_token_trees(const llama_batch_allocr & balloc) const {
             return false;
         }
 
-        // a backend sampler may keep a history of the sequence, which the branches of a tree do not share. A greedy
-        // one takes the highest logit of each row and keeps nothing
+        // a backend sampler may keep a history of the sequence, which the branches of a tree do not share. Greedy
+        // and top_k take from each row on its own and keep nothing
         const auto sampler = sampling.samplers.find(seq_id);
-        if (sampler != sampling.samplers.end() && !llama_sampler_chain_is_greedy(sampler->second)) {
+        if (sampler != sampling.samplers.end() && !llama_sampler_chain_is_per_row(sampler->second)) {
             LLAMA_LOG_ERROR("%s: a token tree is refused: sequence %d has a backend sampler\n", __func__, seq_id);
             return false;
         }

@@ -1148,11 +1148,13 @@ static void test_rollback_sizes() {
     check(1000, 1, true, 1, 1280);     // 1000 + 64 for a draft decoded one row per micro-batch
 }
 
-// a greedy backend chain keeps nothing of the sequence, so it picks a token for every entry of a tree: the highest
-// logit of the entry's own row. The row itself is not copied
-static void test_greedy_tree(llama_model * model, bool fa) {
+// a greedy or top_k backend chain keeps nothing of the sequence, so it takes from the own row of every entry of a tree:
+// the highest logit, or the k highest (all of them for a k above the vocabulary). The row itself is not copied
+static void test_sampled_tree(llama_model * model, bool fa, int32_t k) {
+    const int32_t kept = std::min<int32_t>(k, N_VOCAB);
+
     llama_sampler * smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
-    llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+    llama_sampler_chain_add(smpl, k == 1 ? llama_sampler_init_greedy() : llama_sampler_init_top_k(k));
 
     llama_sampler_seq_config config = { 0, smpl };
 
@@ -1194,11 +1196,31 @@ static void test_greedy_tree(llama_model * model, bool fa) {
                     continue;
                 }
 
-                const llama_token got  = llama_get_sampled_token_ith(ctx.get(), i);
-                const float       best = *std::max_element(want[0].begin(), want[0].end());
+                // the lowest logit of the entry's row that may be taken
+                std::vector<float> sorted = want[0];
+                std::sort(sorted.begin(), sorted.end(), std::greater<float>());
+                const float least = sorted[kept - 1] - tolerance;
 
-                CHECK(got >= 0 && got < (llama_token) N_VOCAB && want[0][got] >= best - tolerance,
-                        "round %d: entry %d picked token %d, which is not the highest of its row", round, i, got);
+                if (k == 1) {
+                    const llama_token got = llama_get_sampled_token_ith(ctx.get(), i);
+
+                    CHECK(got >= 0 && got < (llama_token) N_VOCAB && want[0][got] >= least,
+                            "round %d: entry %d picked token %d, which is not the highest of its row", round, i, got);
+                    continue;
+                }
+
+                const llama_token * got = llama_get_sampled_candidates_ith(ctx.get(), i);
+                CHECK(got != nullptr && llama_get_sampled_candidates_count_ith(ctx.get(), i) == (uint32_t) kept,
+                        "round %d: entry %d has no %d candidates", round, i, kept);
+                if (got == nullptr) {
+                    continue;
+                }
+
+                for (int32_t c = 0; c < kept; ++c) {
+                    CHECK(got[c] >= 0 && got[c] < (llama_token) N_VOCAB && want[0][got[c]] >= least,
+                            "round %d: entry %d kept token %d, which is not among the highest of its row",
+                            round, i, got[c]);
+                }
             }
         }
     }
@@ -1342,10 +1364,10 @@ static void test_refusals(llama_model * model) {
         check_refused_by("a tree with pooled embeddings", "pooled embeddings");
     }
 
-    // a sampler that runs inside the graph keeps a history of the sequence
+    // a sampler that runs inside the graph and may keep a history of the sequence
     {
         llama_sampler * smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
-        llama_sampler_chain_add(smpl, llama_sampler_init_top_k(4));
+        llama_sampler_chain_add(smpl, llama_sampler_init_dist(1));
 
         llama_sampler_seq_config config = { 0, smpl };
 
@@ -1485,7 +1507,9 @@ int main(int argc, char ** argv) {
         run("copy_old_tree", test_copy_old_tree);
         run("copy_pending",  test_copy_pending);
         run("shifted_tree",  test_shifted_tree);
-        run("greedy_tree",   test_greedy_tree);
+        run("greedy_tree",   [](llama_model * m, bool fa) { test_sampled_tree(m, fa, 1); });
+        run("top_k_tree",    [](llama_model * m, bool fa) { test_sampled_tree(m, fa, 4); });
+        run("top_k_all",     [](llama_model * m, bool fa) { test_sampled_tree(m, fa, N_VOCAB + 1); });
         run("rollback", test_rollback);
         run("rollback_room", test_rollback_room);
         run("rollback_streams", test_rollback_streams);
