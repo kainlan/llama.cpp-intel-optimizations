@@ -43,21 +43,24 @@ static constexpr int max_nodes = 32;
 
 struct chain {
     const ggml_tensor * node[max_nodes];
+    int                 reads[max_nodes];  // how often the chain itself reads the node
     int                 count;
 
-    void add(const ggml_tensor * t) {
+    void add(const ggml_tensor * t, int n_reads) {
         if (count < max_nodes) {
-            node[count++] = t;
+            node[count]    = t;
+            reads[count++] = n_reads;
         }
     }
 
-    bool has(const ggml_tensor * t) const {
+    // -1 for a node that is not of the chain
+    int reads_of(const ggml_tensor * t) const {
         for (int i = 0; i < count; ++i) {
             if (node[i] == t) {
-                return true;
+                return reads[i];
             }
         }
-        return false;
+        return -1;
     }
 };
 
@@ -82,18 +85,6 @@ static inline size_t offset(const ggml_tensor * t) {
 static inline bool reshape_of(const ggml_tensor * t, const ggml_tensor * src) {
     return f32(t, GGML_OP_RESHAPE) && t->src[0] == src && root(t) == root(src) && offset(t) == offset(src) &&
            ggml_is_contiguous(src) && ggml_is_contiguous(t);
-}
-
-// How many source slots of the graph's nodes read t.
-static inline int reads(ggml_cgraph * graph, const ggml_tensor * t) {
-    int n = 0;
-    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
-        const ggml_tensor * node = ggml_graph_node(graph, i);
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            n += node->src[s] == t;
-        }
-    }
-    return n;
 }
 
 struct expect {
@@ -285,27 +276,31 @@ static inline bool ggml_sycl_dflash_conv_match_at(ggml_cgraph *           graph,
         if (!e.t) {
             continue;
         }
-        if ((e.t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || reads(graph, e.t) != e.reads) {
+        if ((e.t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
             return false;
         }
-        c.add(e.t);
+        c.add(e.t, e.reads);
     }
     if (n_taps == 2) {
-        if ((term[0]->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || reads(graph, term[0]) != 1) {
+        if ((term[0]->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
             return false;
         }
-        c.add(term[0]);
+        c.add(term[0], 1);
     }
-    c.add(result);
+    c.add(result, 0);
 
-    // The chain is what runs from `first` to `last`, with no other node between.
+    // The chain is what runs from `first` to `last`, with no other node between. The structure above proves the reads
+    // inside the chain. The use count is the whole graph's, so a higher one is a reader outside the chain, in this
+    // graph or in a later split of it. A node of the chain ahead of `first` is a view of an input, or a PAD that has
+    // already run, so another reader of one does no harm.
     if (ggml_graph_node(graph, first) != coeff_cont) {
         return false;
     }
     for (int i = first; i <= last; ++i) {
         const ggml_tensor * node = ggml_graph_node(graph, i);
-        if (!c.has(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
-            (node != result && ggml_node_get_use_count(graph, i) != reads(graph, node))) {
+        const int           want = c.reads_of(node);
+        if (want < 0 || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            (node != result && ggml_node_get_use_count(graph, i) != want)) {
             return false;
         }
     }

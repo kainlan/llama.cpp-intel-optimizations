@@ -22,6 +22,8 @@
 #include "llama.h"
 #include "test-sycl-dflash-conv-graph.h"
 
+#include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -272,6 +274,23 @@ static void check_drafter_graph(llama_model * model, uint32_t n_ctx, uint32_t n_
               chains, c.result->name, over ? over->name : "nothing", c.hidden->name, c.dynamic->name);
         i = c.last;
     }
+    // the host time one walk spends in the match, the shortest of many: the walk asks at every node that could start one
+    int64_t shortest = INT64_MAX;
+    for (int repeat = 0; repeat < 200; ++repeat) {
+        int           found = 0;
+        const int64_t start = ggml_time_us();
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            ggml_sycl_dflash_conv c{};
+            if (ggml_sycl_dflash_conv_match(graph, i, c)) {
+                ++found;
+                i = c.last;
+            }
+        }
+        shortest = std::min(shortest, ggml_time_us() - start);
+        CHECK(found == chains, "a repeated walk found %d chains, not %d", found, chains);
+    }
+    printf("match time: n_ctx %4u, rows %2u, slots %u: %lld us a walk\n", n_ctx, n_tokens, n_seqs,
+           (long long) shortest);
     printf("drafter graph: n_ctx %4u, rows %2u, slots %u: %d chains, %d admitted, %d over an input (%d nodes)\n", n_ctx,
            n_tokens, n_seqs, chains, admitted, overlaps, ggml_graph_n_nodes(graph));
     CHECK(admitted == (block < 2 ? 0 : 4 * n_layer) && overlaps == (block < 2 ? 4 * n_layer : 0),
@@ -493,29 +512,33 @@ static void check_followers() {
     {
         // An output that shares one byte with any input is reported, and one that only touches it is not. The check
         // compares addresses and reads nothing, so the tensors get made-up places far apart.
-        alone               a(1, 8, 0);
-        ggml_tensor * const tensors[] = { a.conv.hidden, a.conv.dynamic, a.conv.base, a.conv.result };
-        void *              data[4];
-        for (int i = 0; i < 4; ++i) {
-            data[i]          = tensors[i]->data;
-            tensors[i]->data = reinterpret_cast<void *>((uintptr_t(1) << 40) + uintptr_t(i) * (1 << 20));
-        }
-        ggml_tensor * const out = a.conv.result;
-        for (int i = 0; i < 3; ++i) {
-            const ggml_tensor * const input = tensors[i];
-            char * const              at    = static_cast<char *>(input->data);
-            const auto                over  = [&](char * place) {
-                out->data = place;
-                return ggml_sycl_dflash_conv_overlap(a.conv, false);
-            };
-            CHECK(over(at) == input, "an output at %s was not reported", input->name);
-            CHECK(over(at + ggml_nbytes(input) - 1) == input, "an output over the last byte of %s", input->name);
-            CHECK(over(at - ggml_nbytes(out) + 1) == input, "an output ending in the first byte of %s", input->name);
-            CHECK(over(at + ggml_nbytes(input)) == nullptr, "an output right after %s was reported", input->name);
-            CHECK(over(at - ggml_nbytes(out)) == nullptr, "an output right before %s was reported", input->name);
-        }
-        for (int i = 0; i < 4; ++i) {
-            tensors[i]->data = data[i];
+        alone a(1, 8, 0);
+        CHECK(a.chains == 1, "no chain");
+        if (a.chains == 1) {
+            ggml_tensor * const tensors[] = { a.conv.hidden, a.conv.dynamic, a.conv.base, a.conv.result };
+            void *              data[4];
+            for (int i = 0; i < 4; ++i) {
+                data[i]          = tensors[i]->data;
+                tensors[i]->data = reinterpret_cast<void *>((uintptr_t(1) << 40) + uintptr_t(i) * (1 << 20));
+            }
+            ggml_tensor * const out = a.conv.result;
+            for (int i = 0; i < 3; ++i) {
+                const ggml_tensor * const input = tensors[i];
+                char * const              at    = static_cast<char *>(input->data);
+                const auto                over  = [&](char * place) {
+                    out->data = place;
+                    return ggml_sycl_dflash_conv_overlap(a.conv, false);
+                };
+                CHECK(over(at) == input, "an output at %s was not reported", input->name);
+                CHECK(over(at + ggml_nbytes(input) - 1) == input, "an output over the last byte of %s", input->name);
+                CHECK(over(at - ggml_nbytes(out) + 1) == input, "an output ending in the first byte of %s",
+                      input->name);
+                CHECK(over(at + ggml_nbytes(input)) == nullptr, "an output right after %s was reported", input->name);
+                CHECK(over(at - ggml_nbytes(out)) == nullptr, "an output right before %s was reported", input->name);
+            }
+            for (int i = 0; i < 4; ++i) {
+                tensors[i]->data = data[i];
+            }
         }
     }
     {
