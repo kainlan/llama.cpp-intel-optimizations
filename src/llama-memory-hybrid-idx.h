@@ -84,9 +84,9 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
-    // A second set of K and V, n_cells cells a layer in buffers of buft, that a one-token decode step runs on
-    // (llama_kv_room). False, and no room, if the caches cannot have one. The constructor asks the backend for the
-    // buffer type; this is also the test's way in.
+    // A second set of K and V, n_cells cells a layer in buffers of buft, that a decode step, of one token or a check
+    // batch, runs on (llama_kv_room). False, and no room, if the caches cannot have one. The constructor asks the
+    // backend for the buffer type; this is also the test's way in.
     bool room_create(ggml_backend_buffer_type_t buft, uint32_t n_cells);
 
     llama_kv_room * get_room() const { return room.get(); }

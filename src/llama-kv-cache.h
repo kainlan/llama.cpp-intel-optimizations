@@ -120,9 +120,12 @@ enum llama_kv_intent {
     LLAMA_KV_INTENT_GRAPH,       // the tensor of the current form, for a graph; copies nothing
 };
 
-// What the one-token steps of one form did.
+// What the decode steps of one form did: one-token steps and check batches (llama-check-batch.h).
 struct llama_kv_room_steps {
+    static constexpr uint32_t MAX_ROWS = 4;  // of a check batch
+
     uint32_t n_steps     = 0;
+    uint32_t n_by_rows[MAX_ROWS] = {};  // n_steps by the rows of the step, from one row up
     int      max_splits  = 0;
     size_t   max_input   = 0;  // copies of one step, by kind (llama_sched_copies)
     size_t   max_kv      = 0;
@@ -133,13 +136,13 @@ struct llama_kv_room_steps {
 
 // The stay rule (docs/design/sycl-kv-commits-with-fill.md 8.6). A stay is the time the room has the authority, from its
 // first step to the next move back. A move there and back in the middle of decode costs many steps of gain, so after a
-// stay shorter than MIN_STAY steps the next move in waits for MIN_STAY one-token batches in a row. Otherwise the first
-// one-token batch moves in.
+// stay shorter than MIN_STAY steps the next move in waits for MIN_STAY decode steps in a row. Otherwise the first
+// decode step moves in. A decode step is a one-token batch or a check batch, however many of its rows are rejected.
 struct llama_kv_room_stay {
     static constexpr uint32_t MIN_STAY = 32;
 
-    // counts the batch of an apply, one token or not; true if it may run in the room
-    bool count_batch(bool one_token);
+    // counts the batch of an apply, a decode step or not; true if it may run in the room
+    bool count_batch(bool decode_step);
 
     // a step runs in the room
     void count_step();
@@ -151,7 +154,7 @@ struct llama_kv_room_stay {
 
   private:
     uint32_t n_steps = 0;  // steps of the stay in progress, 0 outside one, counted up to MIN_STAY
-    uint32_t n_run   = 0;  // one-token batches in a row, counted up to MIN_STAY
+    uint32_t n_run   = 0;  // decode steps in a row, counted up to MIN_STAY
     uint32_t n_need  = 1;  // the run the next move in asks for
 };
 
@@ -162,10 +165,10 @@ inline bool llama_kv_room_arch(llm_arch arch) {
     return arch == LLM_ARCH_QWEN4EXP;
 }
 
-// A second set of K and V tensors, with fewer cells, for the layers of one memory whose KV is in host memory. A
-// one-token decode step can run on it (LLAMA_KV_FORM_ROOM). Each side records the cells it wrote that the other one
-// does not have, and is brought up to date before it is used. llama_kv_cache reaches its K and V only through an
-// accessor that takes the room's cells back first.
+// A second set of K and V tensors, with fewer cells, for the layers of one memory whose KV is in host memory. A decode
+// step, of one token or a check batch, can run on it (LLAMA_KV_FORM_ROOM). Each side records the cells it wrote that the
+// other one does not have, and is brought up to date before it is used. llama_kv_cache reaches its K and V only through
+// an accessor that takes the room's cells back first.
 class llama_kv_room {
 public:
     // Copies size bytes at offset of src to the same offset of dst; false if it could not. The copy may be queued: it
@@ -199,6 +202,12 @@ public:
 
     llama_kv_room_stay & get_stay() { return stay; }
 
+    // The caller's mark on the ubatch it is about to apply: a check batch, whose 2 to 4 rows are decode work
+    // (llama_is_check_batch). The row count alone does not say so: the end of a prompt has as few.
+    void set_check_batch(bool value) { check_batch = value; }
+
+    bool is_check_batch() const { return check_batch; }
+
     // Bring the room up to date. False: a copy failed, the host still holds everything and the call can be repeated.
     bool move_in();
     // Bring the host up to date. False: a copy failed, the room still holds everything and the call can be repeated.
@@ -207,7 +216,7 @@ public:
     // Waits for the queued copies and room graphs. False: they may not have run.
     bool sync();
 
-    // GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY=k, a test hook read when the room is made: every k-th one-token step that
+    // GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY=k, a test hook read when the room is made: every k-th decode step that
     // fits the room first moves every cell of the room back to the host and, for a step in room form, in again. The
     // copies change no byte, the stay goes on, and the step waits on the host. Call it after the step's form is chosen
     // and before its cells are marked. False: a copy failed, no graph may run.
@@ -249,9 +258,9 @@ public:
 
     uint64_t count_submits() const { return submit_count ? submit_count() : 0; }
 
-    // Counts a one-token step of the current form. Says so at the first step in the room, and at the first one there
-    // that copied KV.
-    void note_step(int n_splits, const llama_sched_copies & copies, uint64_t submits);
+    // Counts a decode step of n_rows tokens in the current form. Says so at the first step in the room, and at the
+    // first one there that copied KV.
+    void note_step(uint32_t n_rows, int n_splits, const llama_sched_copies & copies, uint64_t submits);
 
     const llama_kv_room_steps & get_steps(llama_kv_form value) const { return steps[value]; }
 
@@ -274,9 +283,10 @@ private:
 
     const uint32_t n_cells;
 
-    llama_kv_form      form      = LLAMA_KV_FORM_HOST;
-    bool               retired   = false;
-    bool               host_only = false;
+    llama_kv_form      form        = LLAMA_KV_FORM_HOST;
+    bool               retired     = false;
+    bool               host_only   = false;
+    bool               check_batch = false;
     llama_kv_room_stay stay;
 
     uint32_t move_every = 0;  // the period of force_move(), 0 is off

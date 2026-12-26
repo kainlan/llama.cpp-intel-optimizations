@@ -171,6 +171,12 @@ struct room_fixture {
     std::string dev_log;         // the lines of `dev`'s decodes
     bool        mtp    = false;  // both contexts run the draft graph of the model's MTP block
     llama_pos   n_past = 0;
+    int         wrong  = 0;      // picks the tokens of the drafts that `dev` gets wrong
+
+    // of both contexts, set before init()
+    uint32_t n_ubatch  = 64;
+    uint32_t n_rs_seq  = 0;
+    uint32_t n_seq_max = 1;  // over one stream
 
     llama_model_ptr   model;
     llama_context_ptr host;
@@ -209,7 +215,10 @@ struct room_fixture {
         cp.n_ctx                = n_ctx;
         cp.flash_attn_type      = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         cp.n_batch              = 64;
-        cp.n_ubatch             = 64;
+        cp.n_ubatch             = n_ubatch;
+        cp.n_rs_seq             = n_rs_seq;
+        cp.n_seq_max            = n_seq_max;
+        cp.kv_unified           = true;
         cp.n_threads            = 1;
         cp.n_threads_batch      = 1;
         cp.ctx_type             = mtp ? LLAMA_CONTEXT_TYPE_MTP : LLAMA_CONTEXT_TYPE_DEFAULT;
@@ -272,46 +281,110 @@ struct room_fixture {
         return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
     }
 
-    // Decodes the same n_tokens in both contexts and compares the logits. The form of dev's graph: the names of its
-    // K and V, which are all of one form.
-    llama_kv_form step(int32_t n_tokens, int i) {
-        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
-
-        std::vector<llama_token> tokens;
+    std::vector<llama_token> next_tokens(int32_t n_tokens) {
+        const int32_t            n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        std::vector<llama_token> res;
         for (int32_t t = 0; t < n_tokens; ++t) {
-            tokens.push_back(1 + (token++ % (n_vocab - 1)));
+            res.push_back(1 + (token++ % (n_vocab - 1)));
         }
-        refs = {};
-        CHECK(decode(host.get(), tokens) == 0, "step %d, host", i);
+        return res;
+    }
+
+    // One decode of `dev`: the form of its graph, from the names of its K and V, which are all of one form. A call that
+    // is split into ubatches has them all in one form as well.
+    template <typename F> llama_kv_form decode_dev(F && run, int i) {
+        refs                            = {};
         ggml_log_callback log_callback  = nullptr;
         void *            log_user_data = nullptr;
         llama_log_get(&log_callback, &log_user_data);
         llama_log_set(collect_log, &dev_log);
-        const int ret = decode(dev.get(), tokens);
+        const int ret = run();
         llama_log_set(log_callback, log_user_data);
         CHECK(ret == 0, "step %d, room", i);
-        n_past += n_tokens;
         CHECK((refs.host > 0) != (refs.room > 0), "step %d names %u host and %u room tensors", i, refs.host, refs.room);
 
-        const llama_kv_form form = refs.room > 0 ? LLAMA_KV_FORM_ROOM : LLAMA_KV_FORM_HOST;
+        return refs.room > 0 ? LLAMA_KV_FORM_ROOM : LLAMA_KV_FORM_HOST;
+    }
 
-        const float * a = llama_get_logits_ith(host.get(), -1);
-        const float * b = llama_get_logits_ith(dev.get(), -1);
+    // the masked attention of the room adds in another order than the row lists of the host
+    void compare_logits(int32_t i_host, int32_t i_dev, int i) const {
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const float * a       = llama_get_logits_ith(host.get(), i_host);
+        const float * b       = llama_get_logits_ith(dev.get(), i_dev);
         CHECK(a != nullptr && b != nullptr, "step %d has no logits", i);
         if (a == nullptr || b == nullptr) {
-            return form;
+            return;
         }
-        // the masked attention of the room adds in another order than the row lists of the host
         for (int32_t t = 0; t < n_vocab; ++t) {
-            if (std::fabs(a[t] - b[t]) > 1e-3f * (1.0f + std::fabs(a[t]))) {
-                CHECK(false, "step %d, token %d: logit %g against %g", i, t, b[t], a[t]);
+            if (!(std::fabs(a[t] - b[t]) <= 1e-3f * (1.0f + std::fabs(a[t])))) {
+                CHECK(false, "step %d, row %d, token %d: logit %g against %g", i, i_dev, t, b[t], a[t]);
                 break;
             }
+        }
+    }
+
+    // Decodes the same n_tokens in both contexts and compares the logits of the last one.
+    llama_kv_form step(int32_t n_tokens, int i) {
+        std::vector<llama_token> tokens = next_tokens(n_tokens);
+        CHECK(decode(host.get(), tokens) == 0, "step %d, host", i);
+        const llama_kv_form form = decode_dev([&]() { return decode(dev.get(), tokens); }, i);
+        n_past += n_tokens;
+        compare_logits(-1, -1, i);
+
+        return form;
+    }
+
+    // Decodes tokens at pos and asks for the logits of each, as a check of a draft does.
+    static int decode_all(llama_context *                  ctx,
+                          const std::vector<llama_token> & tokens,
+                          llama_pos                        pos,
+                          llama_seq_id                     seq_id = 0) {
+        llama_batch batch = llama_batch_init(tokens.size(), 0, 1);
+        for (size_t t = 0; t < tokens.size(); ++t) {
+            batch.token[t]     = tokens[t];
+            batch.pos[t]       = pos + t;
+            batch.n_seq_id[t]  = 1;
+            batch.seq_id[t][0] = seq_id;
+            batch.logits[t]    = 1;
+        }
+        batch.n_tokens = tokens.size();
+        const int ret  = llama_decode(ctx, batch);
+        llama_batch_free(batch);
+        return ret;
+    }
+
+    // A draft: `dev` decodes n_tokens and then drops all but the first n_keep, whose tokens alone were right. `host`
+    // never drafts: it decodes the n_keep tokens. The logits of the kept rows are compared. The first token is always
+    // right, as the one the target chose itself: the recurrent state rolls back all of a batch but one token.
+    llama_kv_form check(int32_t n_tokens, int32_t n_keep, int i) {
+        const int32_t            n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        std::vector<llama_token> tokens  = next_tokens(n_keep);
+        CHECK(decode_all(host.get(), tokens, n_past) == 0, "step %d, host", i);
+        for (int32_t t = n_keep; t < n_tokens; ++t) {
+            tokens.push_back(1 + ((token + 11 + 17 * wrong + 5 * t) % (n_vocab - 1)));
+        }
+        const llama_kv_form form = decode_dev([&]() { return decode_all(dev.get(), tokens, n_past); }, i);
+        for (int32_t t = 0; t < n_keep; ++t) {
+            compare_logits(t, t, i);
+        }
+        n_past += n_keep;
+        if (n_keep < n_tokens) {
+            CHECK(llama_memory_seq_rm(llama_get_memory(dev.get()), 0, n_past, -1), "step %d: not rolled back", i);
         }
 
         return form;
     }
 };
+
+static std::vector<uint8_t> state_of(llama_context * ctx) {
+    std::vector<uint8_t> res(llama_state_seq_get_size(ctx, 0));
+    CHECK(llama_state_seq_get_data(ctx, res.data(), res.size(), 0) == res.size(), "no state");
+    return res;
+}
+
+static const char * form_name(llama_kv_form form) {
+    return form == LLAMA_KV_FORM_ROOM ? "room" : "host";
+}
 
 // One-token steps in the room give the logits of the host tensors, and each step's graph names the K and V of its own
 // form. A step falls back to the host tensors between two room steps of the same shape, so a graph reused across the
@@ -338,7 +411,7 @@ static void run_room_decode(bool dense) {
         f.fail_move_in           = false;
 
         CHECK(form == (to_host ? LLAMA_KV_FORM_HOST : LLAMA_KV_FORM_ROOM), "step %d ran in %s form", i,
-              form == LLAMA_KV_FORM_ROOM ? "room" : "host");
+              form_name(form));
     }
 
     // the context counts the one-token steps of each form, not the prompt; one backend makes one split and no copy
@@ -371,8 +444,7 @@ static void run_room_stay() {
     auto run_steps = [&](int n, int32_t n_tokens, llama_kv_form want, const char * what) {
         for (int k = 0; k < n; ++k, ++i) {
             const llama_kv_form form = f.step(n_tokens, i);
-            CHECK(form == want, "step %d, %s %d of %d: ran in %s form", i, what, k + 1, n,
-                  form == LLAMA_KV_FORM_ROOM ? "room" : "host");
+            CHECK(form == want, "step %d, %s %d of %d: ran in %s form", i, what, k + 1, n, form_name(form));
         }
     };
     auto read_kv = [&]() {
@@ -394,6 +466,12 @@ static void run_room_stay() {
     // and a read after one step makes a short stay
     read_kv();
     run_steps(1, 1, LLAMA_KV_FORM_HOST, "after a short stay, batch");
+    // a check batch counts as a decode step: 32 batches of either kind in a row
+    for (int k = 2; k <= 32; ++k, ++i) {
+        const llama_kv_form form = k % 2 == 0 ? f.check(2, 2, i) : f.step(1, i);
+        CHECK(form == (k == 32 ? LLAMA_KV_FORM_ROOM : LLAMA_KV_FORM_HOST), "waiting, decode step %d: ran in %s form", k,
+              form_name(form));
+    }
 
     fprintf(stderr, "test-memory-hybrid-idx-reserve: the stay rule checked\n");
 }
@@ -421,7 +499,7 @@ static void run_room_reserve() {
     auto run_steps = [&](int n, int32_t n_tokens, llama_kv_form want) {
         for (int k = 0; k < n; ++k, ++i) {
             const llama_kv_form form = f.step(n_tokens, i);
-            CHECK(form == want, "step %d ran in %s form", i, form == LLAMA_KV_FORM_ROOM ? "room" : "host");
+            CHECK(form == want, "step %d ran in %s form", i, form_name(form));
         }
     };
     auto check_lines = [&](int n_move_in, int n_again, const char * when) {
@@ -478,8 +556,11 @@ static void run_room_mtp() {
         const llama_kv_form form = f.step(1, i);
         f.fail_move_in           = false;
         CHECK(form == (to_host ? LLAMA_KV_FORM_HOST : LLAMA_KV_FORM_ROOM), "draft step %d ran in %s form", i,
-              form == LLAMA_KV_FORM_ROOM ? "room" : "host");
+              form_name(form));
     }
+
+    // the catch-up on a checked batch is a draft call, but no check batch
+    CHECK(f.step(2, LONG_STAY + 3) == LLAMA_KV_FORM_HOST, "a catch-up of 2 tokens ran in the room");
 
     fprintf(stderr, "test-memory-hybrid-idx-reserve: the draft graph's form checked\n");
 }
@@ -533,7 +614,7 @@ static void run_room_forced_moves(bool host_only) {
     for (int i = 1; i <= 9; ++i) {
         const llama_kv_form form = f.step(1, i);
         CHECK(form == (host_only ? LLAMA_KV_FORM_HOST : LLAMA_KV_FORM_ROOM), "step %d ran in %s form", i,
-              form == LLAMA_KV_FORM_ROOM ? "room" : "host");
+              form_name(form));
         if (host_only) {
             CHECK(memcmp(llama_get_logits_ith(f.host.get(), -1), llama_get_logits_ith(f.dev.get(), -1),
                          n_vocab * sizeof(float)) == 0,
@@ -573,11 +654,6 @@ static void run_room_shadow() {
               "step %d: the shadow changed the logits", i);
     }
 
-    auto state_of = [](llama_context * ctx) {
-        std::vector<uint8_t> res(llama_state_seq_get_size(ctx, 0));
-        CHECK(llama_state_seq_get_data(ctx, res.data(), res.size(), 0) == res.size(), "no state");
-        return res;
-    };
     CHECK(state_of(f.dev.get()) == state_of(plain.dev.get()), "the shadow changed the state");
 
     const std::string & log      = f.dev_log;
@@ -631,6 +707,226 @@ static void run_room_device() {
     fprintf(stderr, "test-memory-hybrid-idx-reserve: the room's device checked\n");
 }
 
+// The most rows of a check batch, and the rollback the recurrent state then needs.
+static constexpr int32_t CHECK_ROWS = llama_kv_room_steps::MAX_ROWS;
+
+// Forty rounds of a check batch and, in every second round, a one-token step. All row counts and all counts of kept
+// rows take turns, so the rejections fall on every position of a batch and of a pool. A rejected draft leaves no trace:
+// - the logits of the kept rows are those of a context that never drafted;
+// - with other wrong tokens in the rejected rows, every bit of the logits and of the state is the same;
+// - the stay goes on: one move in, nothing copied back, no graph reserved again.
+static void run_room_check_batch(bool dense) {
+    room_fixture f;
+    room_fixture other;
+    f.n_rs_seq     = CHECK_ROWS;
+    other.n_rs_seq = CHECK_ROWS;
+    other.wrong    = 1;
+    if (!f.init(512, 256, dense) || !other.init(512, 256, dense)) {
+        return;
+    }
+
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(f.model.get()));
+
+    const auto compare = [&](int32_t n_rows, int i) {
+        for (int32_t t = 0; t < n_rows; ++t) {
+            CHECK(memcmp(llama_get_logits_ith(f.dev.get(), t), llama_get_logits_ith(other.dev.get(), t),
+                         n_vocab * sizeof(float)) == 0,
+                  "round %d, row %d: the rejected tokens changed the logits", i, t);
+        }
+    };
+
+    CHECK(f.step(20, 0) == LLAMA_KV_FORM_HOST, "the prompt names room tensors");
+    other.step(20, 0);
+
+    uint32_t      n_by_rows[CHECK_ROWS] = {};
+    int32_t       n_tokens              = 2;
+    int32_t       n_keep                = 1;
+    constexpr int N_ROUNDS              = 40;
+    for (int i = 1; i <= N_ROUNDS; ++i) {
+        CHECK(f.check(n_tokens, n_keep, i) == LLAMA_KV_FORM_ROOM, "round %d: %d rows ran in host form", i, n_tokens);
+        other.check(n_tokens, n_keep, i);
+        compare(n_keep, i);
+        n_by_rows[n_tokens - 1]++;
+
+        if (i % 2 == 0) {
+            CHECK(f.step(1, i) == LLAMA_KV_FORM_ROOM, "round %d: the one-token step ran in host form", i);
+            other.step(1, i);
+            compare(1, i);
+            n_by_rows[0]++;
+        }
+
+        if (++n_keep > n_tokens) {
+            n_keep   = 1;
+            n_tokens = n_tokens == CHECK_ROWS ? 2 : n_tokens + 1;
+        }
+    }
+
+    CHECK(count_of(f.dev_log, "llama_kv_room: move in") == 1, "%d moves in",
+          count_of(f.dev_log, "llama_kv_room: move in"));
+    CHECK(count_of(f.dev_log, "llama_kv_room: reserve again") == 0, "the stay reserved its graph again");
+
+    const llama_kv_room_steps & in_room = f.room->get_steps(LLAMA_KV_FORM_ROOM);
+    const llama_kv_room_steps & in_host = f.room->get_steps(LLAMA_KV_FORM_HOST);
+    CHECK(in_host.n_steps == 0, "counted %u host steps", in_host.n_steps);
+    for (int32_t r = 0; r < CHECK_ROWS; ++r) {
+        CHECK(in_room.n_by_rows[r] == n_by_rows[r], "counted %u steps of %d rows, not %u", in_room.n_by_rows[r], r + 1,
+              n_by_rows[r]);
+    }
+
+    // The recurrent state keeps the inputs of the last batch to replay them, rejected rows included, and a save writes
+    // those rows too. A batch of the most rows, all kept, writes over every one of them.
+    CHECK(f.check(CHECK_ROWS, CHECK_ROWS, N_ROUNDS + 1) == LLAMA_KV_FORM_ROOM, "the last check ran in host form");
+    other.check(CHECK_ROWS, CHECK_ROWS, N_ROUNDS + 1);
+    compare(CHECK_ROWS, N_ROUNDS + 1);
+    CHECK(state_of(f.dev.get()) == state_of(other.dev.get()), "the rejected tokens changed the state");
+
+    // the state above moved the room back: the host tensors go on from the same bytes. A host write of one cell gives
+    // the failing move in a cell to copy.
+    f.room->mark(LLAMA_KV_FORM_HOST, 0);
+    f.fail_move_in = true;
+    CHECK(f.step(1, N_ROUNDS + 2) == LLAMA_KV_FORM_HOST, "the step after a failed move in names room tensors");
+    CHECK(f.check(3, 1, N_ROUNDS + 3) == LLAMA_KV_FORM_HOST, "the check after a failed move in names room tensors");
+    CHECK(in_host.n_by_rows[0] == 1 && in_host.n_by_rows[2] == 1, "the host steps are not counted by rows");
+    f.fail_move_in = false;
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: check batches in the room checked%s\n", dense ? ", dense" : "");
+}
+
+// A rejection, then a move of the authority before the next step writes over the rejected cells. The copy back takes the
+// cells the room wrote, rejected ones included, and none of them may land on a kept row.
+static void run_room_check_take_back() {
+    for (int32_t n_tokens = 2; n_tokens <= CHECK_ROWS; ++n_tokens) {
+        for (int32_t n_keep = 1; n_keep <= n_tokens; ++n_keep) {
+            room_fixture f;
+            f.n_rs_seq = CHECK_ROWS;
+            if (!f.init()) {
+                return;
+            }
+            f.step(20 + n_keep, 0);  // another place in the pool for each
+            // long enough that the next decode step after the stay moves in at once
+            for (int i = 1; i <= (int) llama_kv_room_stay::MIN_STAY; ++i) {
+                f.step(1, i);
+            }
+
+            int i = 100 * n_tokens + 10 * n_keep;
+            CHECK(f.check(n_tokens, n_keep, i) == LLAMA_KV_FORM_ROOM, "check %d ran in host form", i);
+            CHECK(f.room->take_back(), "check %d: no take back", i);
+
+            // the host writes the cells of the rejected rows, then rejects as well. Its write of one cell before that
+            // gives the failing move in a cell to copy.
+            f.room->mark(LLAMA_KV_FORM_HOST, 0);
+            f.fail_move_in = true;
+            CHECK(f.step(1, i + 1) == LLAMA_KV_FORM_HOST, "step %d ran in room form", i + 1);
+            CHECK(f.check(n_tokens, n_keep, i + 2) == LLAMA_KV_FORM_HOST, "check %d ran in room form", i + 2);
+            f.fail_move_in = false;
+
+            // and the room takes over from there
+            CHECK(f.check(n_tokens, n_keep, i + 3) == LLAMA_KV_FORM_ROOM, "check %d ran in host form", i + 3);
+            CHECK(f.step(1, i + 4) == LLAMA_KV_FORM_ROOM, "step %d ran in host form", i + 4);
+        }
+    }
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: a move after a rejection checked\n");
+}
+
+// Another sequence of the same stream ends right after a rejection, and the next batch takes its cells instead of the
+// rejected ones. The sequence then has as many cells as before the rejection, but other ones: the pools have to follow.
+static void run_room_check_other_cells() {
+    for (int32_t n_tokens = 2; n_tokens <= CHECK_ROWS; ++n_tokens) {
+        for (int32_t n_pos = 0; n_pos < 4; ++n_pos) {  // each place in a pool
+            room_fixture f;
+            f.n_rs_seq  = CHECK_ROWS;
+            f.n_seq_max = 2;
+            if (!f.init()) {
+                return;
+            }
+
+            const std::vector<llama_token> tokens = f.next_tokens(20);
+            for (llama_context * ctx : { f.host.get(), f.dev.get() }) {
+                CHECK(f.decode_all(ctx, tokens, 0, 1) == 0, "the other sequence's prompt failed");
+            }
+            f.step(20 + n_pos, 0);
+            for (int i = 1; i <= (int) llama_kv_room_stay::MIN_STAY; ++i) {
+                f.step(1, i);
+            }
+
+            const int i = 100 * n_tokens + 10 * n_pos;
+            CHECK(f.check(n_tokens, 1, i) == LLAMA_KV_FORM_ROOM, "check %d ran in host form", i);
+            for (llama_context * ctx : { f.host.get(), f.dev.get() }) {
+                CHECK(llama_memory_seq_rm(llama_get_memory(ctx), 1, -1, -1), "the other sequence did not end");
+            }
+            // as many tokens as were rejected, then enough to read every pool again
+            f.check(n_tokens - 1, n_tokens - 1, i + 1);
+            for (int k = 2; k < 8; ++k) {
+                f.check(1, 1, i + k);
+            }
+        }
+    }
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: other cells after a rejection checked\n");
+}
+
+// A check batch runs in the room only when all its cells are below the room's size.
+static void run_room_check_edge() {
+    room_fixture f;
+    f.n_rs_seq = CHECK_ROWS;
+    if (!f.init(512, 256)) {
+        return;
+    }
+
+    int i = 0;
+    for (; i < 4; ++i) {
+        f.step(54, i);
+    }
+    while (f.n_past < 252) {
+        CHECK(f.step(1, i) == LLAMA_KV_FORM_ROOM, "step %d ran in host form", i);
+        i++;
+    }
+    CHECK(f.check(4, 2, i) == LLAMA_KV_FORM_ROOM, "the last 4 cells: the check ran in host form");
+    CHECK(f.check(3, 1, i + 1) == LLAMA_KV_FORM_HOST, "one cell past the room: the check ran in room form");
+    // cell 255: the rejection freed what lay past the room
+    CHECK(f.step(1, i + 2) == LLAMA_KV_FORM_ROOM, "the last cell: the step ran in host form");
+    CHECK(f.check(2, 1, i + 3) == LLAMA_KV_FORM_HOST, "past the room: the check ran in room form");
+    CHECK(f.step(1, i + 4) == LLAMA_KV_FORM_HOST, "past the room: the step ran in room form");
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: check batches at the room's edge checked\n");
+}
+
+// The caller's mark admits a batch of 2 to 4 rows, not its row count.
+static void run_room_check_mark() {
+    room_fixture f;
+    f.n_ubatch = 32;
+    if (!f.init()) {
+        return;
+    }
+    int i = 0;
+    for (const int32_t n_rest : { 2, 3, 4 }) {
+        CHECK(f.step(32 + n_rest, i++) == LLAMA_KV_FORM_HOST, "a prompt remainder of %d ran in the room", n_rest);
+        CHECK(f.step(n_rest, i++) == LLAMA_KV_FORM_HOST, "a prompt of %d ran in the room", n_rest);
+    }
+    CHECK(f.check(5, 5, i++) == LLAMA_KV_FORM_HOST, "5 rows ran in the room");
+    CHECK(f.check(4, 4, i++) == LLAMA_KV_FORM_ROOM, "a check batch ran in host form");
+    CHECK(!f.room->is_check_batch(), "the mark outlived its batch");
+
+    // a batch that fails takes the mark with it as well
+    f.room->set_copy([](const ggml_tensor *, ggml_tensor *, size_t, size_t) { return false; });
+    std::vector<llama_token> tokens = f.next_tokens(33);
+    CHECK(f.decode(f.dev.get(), tokens) != 0, "a prompt ran without the rows of the room");
+    CHECK(!f.room->is_check_batch(), "the mark outlived a failed batch");
+
+    // a check batch of two ubatches
+    room_fixture split;
+    split.n_ubatch = 2;
+    if (!split.init()) {
+        return;
+    }
+    split.step(20, 0);
+    CHECK(split.check(4, 4, 1) == LLAMA_KV_FORM_HOST, "a check batch of two ubatches ran in the room");
+    CHECK(split.check(2, 2, 2) == LLAMA_KV_FORM_ROOM, "a check batch of one ubatch ran in host form");
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: the check batch's mark checked\n");
+}
+
 int main() {
     run_room_shadow();
     run_room_device();
@@ -641,6 +937,12 @@ int main() {
     run_room_decode(false);
     run_room_decode(true);
     run_room_stay();
+    run_room_check_mark();
+    run_room_check_batch(false);
+    run_room_check_batch(true);
+    run_room_check_take_back();
+    run_room_check_other_cells();
+    run_room_check_edge();
     run(true, 1);
     run(false, 3);
     run(true, 3);

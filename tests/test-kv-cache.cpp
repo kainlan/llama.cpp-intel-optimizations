@@ -382,6 +382,22 @@ struct room_pair {
         return d.form;
     }
 
+    // A check of a draft: n tokens under the caller's mark, of which all but the first n_keep are then dropped.
+    llama_kv_form check(uint32_t n, uint32_t n_keep, llama_seq_id seq = 0, bool write = true) {
+        const llama_pos end = next[seq] + n_keep;
+        dev->get_room()->set_check_batch(true);
+        const llama_kv_form form = step(n, seq, write);
+        dev->get_room()->set_check_batch(false);
+        // a failed step kept nothing
+        if (next[seq] >= end) {
+            if (n_keep < n) {
+                seq_rm(seq, end, -1);
+            }
+            next[seq] = end;
+        }
+        return form;
+    }
+
     // one-token steps that each run in the room
     void room_steps(int n, llama_seq_id seq = 0) {
         for (int i = 0; i < n; ++i) {
@@ -580,6 +596,36 @@ static void test_decode_room() {
         m.seq_rm(0, 2, 4);
         room_expect(m.step() == LLAMA_KV_FORM_ROOM, "a decode step is not in the room", m.name);
         m.step();
+        m.check_state();
+    }
+
+    // drafts of 1 to 3 tokens checked in the room, rejected at each position; the next step is a room step, or a move
+    // back and a host step, which write over the rejected cells
+    for (const bool to_host : { false, true }) {
+        room_pair m(*model, to_host ? "check batches, moves between" : "check batches");
+        int       budget = INT_MAX;
+        int       used   = 0;
+        m.dev->get_room()->set_copy(room_copy_limited(&budget, &used));
+        m.step(5);
+        for (uint32_t n = 2; n <= 4; ++n) {
+            for (uint32_t n_keep = 0; n_keep <= n; ++n_keep) {
+                m.long_stay();
+                room_expect(m.check(n, n_keep) == LLAMA_KV_FORM_ROOM, "a check batch is not in the room", m.name);
+                if (to_host) {
+                    m.check_state();
+                    // a host write gives the move in a cell to copy
+                    m.dev->get_room()->mark(LLAMA_KV_FORM_HOST, 0);
+                    budget = used;
+                    room_expect(m.step() == LLAMA_KV_FORM_HOST, "a move in with no copies passed", m.name);
+                    budget = INT_MAX;
+                }
+                m.long_stay();
+                // a batch of as many rows without the mark is a prompt's
+                room_expect(m.step(n) == LLAMA_KV_FORM_HOST, "an unmarked batch is not host form", m.name);
+                m.seq_rm(0, 5, -1);
+                m.next[0] = 5;
+            }
+        }
         m.check_state();
     }
 
@@ -847,6 +893,7 @@ static void test_decode_room() {
     uint32_t n_refused_reads = 0;
     uint32_t n_copies_of_seq = 0;
     uint32_t n_keeps         = 0;
+    uint32_t n_room_checks   = 0;
     for (uint32_t seed = 1; seed <= 20; ++seed) {
         room_queue q;  // outlives the memory
         room_pair  m(*model, "random");
@@ -980,6 +1027,20 @@ static void test_decode_room() {
                     m.seq_keep(seq);
                     ++n_keeps;
                     break;
+                case 16:
+                case 17:
+                case 18:
+                    // a check batch, its draft rejected anywhere; a copy may fail, or the graph never run
+                    {
+                        if (rand(3) == 0) {
+                            limit();
+                        }
+                        const uint32_t n      = 2 + rand(3);
+                        const bool     ran    = rand(6) != 0;
+                        const uint32_t n_keep = ran ? rand(n + 1) : 0;
+                        n_room_checks += m.check(n, n_keep, seq, ran) == LLAMA_KV_FORM_ROOM;
+                    }
+                    break;
                 default:
                     n_room += m.step(1, seq) == LLAMA_KV_FORM_ROOM;
                     break;
@@ -992,6 +1053,7 @@ static void test_decode_room() {
     }
     room_expect(n_refused_steps > 0 && n_refused_reads > 0, "no copy of the run failed a step and a state read",
                 "random");
+    room_expect(n_room_checks > 0, "no check batch of the run was in the room", "random");
     room_expect(n_copies_of_seq > 0 && n_keeps > 0, "the run copied or kept no sequence", "random");
 }
 
