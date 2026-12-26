@@ -4179,25 +4179,23 @@ int main() {
         };
 
         const std::vector<layout> layouts = {
-            { "one model with one context", { qwen4_one }, qwen4_dense, 65792, 74752 },
-            { "one model with two contexts", { qwen4_mtp }, 2 * qwen4_dense, 2 * 65792, 2 * 74752 },
+            { "one model with one context",              { qwen4_one },    qwen4_dense,     65792,     74752     },
+            { "one model with two contexts",             { qwen4_mtp },    2 * qwen4_dense, 2 * 65792, 2 * 74752 },
             { "two models with one context each",
              { qwen4_one, glimmer_one },
              qwen4_dense + glimmer_dense,
-             65792,
-             74752 },
+             65792,                                                                                    74752     },
             { "two models, the first with two contexts",
              { qwen4_mtp, glimmer_one },
              2 * qwen4_dense + glimmer_dense,
              2 * 65792,
-             2 * 74752 },
+             2 * 74752                                                                                           },
             { "two models, the other with two contexts",
              { qwen4_one, glimmer_two },
              qwen4_dense + 2 * glimmer_dense,
-             65792,
-             74752 },
-            { "a load that has not said how many", { qwen4_unsaid }, qwen4_dense, 65792, 74752 },
-            { "no model", {}, 0, 0, 0 },
+             65792,                                                                                    74752     },
+            { "a load that has not said how many",       { qwen4_unsaid }, qwen4_dense,     65792,     74752     },
+            { "no model",                                {},               0,               0,         0         },
         };
 
         for (const auto & l : layouts) {

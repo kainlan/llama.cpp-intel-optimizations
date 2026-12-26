@@ -22819,7 +22819,7 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     const size_t kv_pending    = (kv_with_slack > kv_admitted ? kv_with_slack - kv_admitted : 0) +
                               ggml_sycl_kv_decode_room_pending_bytes(next_plan, ctx->device);
     const ggml_sycl_hold_fit_query hold_query   = { ctx->device, ctx->planned_scratch_owner, next_kv_info.n_ubatch,
-                                                    kv_pending, /*rung_live=*/false, current_token.owner };
+                                                    kv_pending,  /*rung_live=*/false,        current_token.owner };
     // The KV room this publish judged with, kept for the epoch it starts (the realized check asks over the same room).
     const size_t                   hold_kv_room = ggml_sycl_hold_kv_room(ctx->device, kv_pending);
     if (!ggml_sycl_check_nonfa_attn_scratch(ctx->device, n_ctx, next_kv_info.n_ubatch, next_plan.planner_n_head_all_max,

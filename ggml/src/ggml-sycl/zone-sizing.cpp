@@ -1047,8 +1047,8 @@ zone_dense_halves zone_requirement_dense_halves(const zone_model_scratch * model
         const zone_scratch_set & set      = models[i].set;
         const uint32_t           contexts = zone_counted_contexts(models[i].contexts);
         const size_t             f16      = zone_saturating_add(set.dequant_f16_src0, set.dequant_f16_src1);
-        halves.mmq_src1    = std::max(halves.mmq_src1, zone_saturating_shares(set.mmq_src1, contexts));
-        halves.dequant_f16 = std::max(halves.dequant_f16, zone_saturating_shares(f16, contexts));
+        halves.mmq_src1                   = std::max(halves.mmq_src1, zone_saturating_shares(set.mmq_src1, contexts));
+        halves.dequant_f16                = std::max(halves.dequant_f16, zone_saturating_shares(f16, contexts));
     }
     return halves;
 }
