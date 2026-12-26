@@ -4,6 +4,8 @@
 // activation tensors live on one device). The first device written gets the slot inside the object; a write for a
 // second device adds a table for all of them, which stays until the object is destroyed.
 //
+// Do not hold a reference from operator[] across a slot() write of that device: it may be the shared empty value.
+//
 // Reading never adds anything: operator[] on a device that was never written, or on an index outside [0, N), yields
 // T{}. A write names itself, slot(dev), so that a read through a non-const owner cannot create a slot.
 //
@@ -86,6 +88,10 @@ template <typename T, int N> class ggml_sycl_per_device {
 
     // Empty every slot there is, in device order.
     void reset_all() {
+        if (table_.load(std::memory_order_acquire) == nullptr) {
+            reset(inline_device_.load(std::memory_order_acquire));  // -1, no slot yet, is out of range
+            return;
+        }
         for (int dev = 0; dev < N; ++dev) {
             reset(dev);
         }

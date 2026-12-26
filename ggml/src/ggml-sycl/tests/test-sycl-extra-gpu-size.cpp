@@ -28,8 +28,8 @@
 // test-sycl-runtime-alloc/test-mem-handle-* targets do, for a much heavier
 // build); every check below is a compile-time static_assert over common.hpp
 // alone or a run of the header-only slot template, so this binary links against
-// ggml-base (for GGML_ABORT) and the SYCL runtime only and builds in seconds. Real construction/destruction of these extras is
-// already exercised by test-sycl-compute-buffer-extra-reuse and
+// ggml-base (for GGML_ABORT) and the SYCL runtime only and builds in seconds. Real construction/destruction of these
+// extras is already exercised by test-sycl-compute-buffer-extra-reuse and
 // test-sycl-kv-view-extra-reuse (GPU-gated).
 #include "common.hpp"
 
@@ -199,6 +199,15 @@ static void reset_releases_one_device() {
     CHECK(slots[3].value == 30);
 }
 
+static void reset_all_empties_the_only_slot() {
+    probe_slots slots;
+    slots.slot(5) = probe(50);
+    g_released.clear();
+    slots.reset_all();
+    CHECK(g_released == std::vector<int>({ 50 }));
+    CHECK(slots[5].value == 0);
+}
+
 static void reset_all_releases_in_device_order() {
     probe_slots slots;
     slots.slot(5) = probe(50);
@@ -254,6 +263,7 @@ int main() {
     one_written_device_leaves_the_others_without_a_slot();
     a_second_device_keeps_the_first_value_where_it_was();
     reset_releases_one_device();
+    reset_all_empties_the_only_slot();
     reset_all_releases_in_device_order();
     destruction_releases_from_the_highest_device_down();
     concurrent_first_writes_keep_every_device();
