@@ -1264,8 +1264,8 @@ extern "C" {
     // in the order they have appeared in the batch.
     // Rows: number of tokens for which llama_batch.logits[i] != 0
     // Cols: n_vocab
-    // When every output of a ubatch belongs to a sequence with a backend sampler, its rows are not read back: what is
-    // here is stale, and llama_get_logits_ith() returns NULL for them.
+    // When a backend sampler chooses for every output row of a ubatch, the rows are not read back: what is here is
+    // stale, and llama_get_logits_ith() returns NULL for them.
     // TODO: deprecate in favor of llama_get_logits_ith() (ref: https://github.com/ggml-org/llama.cpp/pull/14853#issuecomment-3113143522)
     LLAMA_API float * llama_get_logits(struct llama_context * ctx);
 
