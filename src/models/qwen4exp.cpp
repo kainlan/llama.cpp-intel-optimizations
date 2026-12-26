@@ -205,6 +205,13 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     const int trunk_flags = nf.trunk;
     const int mtp_flags   = nf.mtp;
 
+    // a head with no trunk runs as a draft only; a synthesised model has neither and still loads
+    if (trunk_flags != 0 && (mtp_flags & TENSOR_NOT_REQUIRED) == 0 &&
+        !(get_ctx_type_hint() == LLAMA_CONTEXT_TYPE_MTP && ml.load_mtp)) {
+        throw std::runtime_error("the file has no trunk layers, only an MTP head: it is a draft, so load it as the "
+                                 "draft model of its target (--spec-type draft-mtp)");
+    }
+
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, 0);
 
     // there is no output_norm: the final hyper-connection mixer carries it
