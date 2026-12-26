@@ -5,10 +5,11 @@
 // Each weight is multiplied by two rows at a time (one graph of two-row products, so that every row is in one of them)
 // and by M rows, for M from 2 to 63 (the row counts around the split table's steps for the large shapes). Row r of
 // every M-row product must have the bits that row r has in its two-row product. Selected outputs are compared with
-// ggml's dequantisation of the bytes times the activations rounded to int8 with one scale per 256 columns, as upstream's
-// quantize_row_q8_K_ref rounds them, which is what the route computes. An activation 100 times its neighbours must not
-// cost the other columns their steps, as one scale a row would. The route trace and the route's product counter must show that the int4 kernels ran. A product of one
-// row, a weight with one unequal sub-scale, and a weight written again in part must not take the route.
+// ggml's dequantisation of the bytes times the activations rounded to int8 with one scale per 256 columns, as
+// upstream's quantize_row_q8_K_ref rounds them, which is what the route computes. An activation 100 times its
+// neighbours must not cost the other columns their steps, as one scale a row would. The route trace and the route's
+// product counter must show that the int4 kernels ran. A product of one row, a weight with one unequal sub-scale, and a
+// weight written again in part must not take the route.
 //
 // Graph cases: several weights times one activation, a refused one among them, and command-graph replay of a decode
 // graph that holds a product of one row and one of many, with a replay count above zero.
@@ -513,8 +514,8 @@ void run_rows_case(ggml_backend_t               backend,
     report(label + text, "");
 }
 
-// An activation of 300 in each row but the first, over a weight block of zeros: the product is then all in how the other
-// columns are rounded. One scale per 256 columns keeps their steps; the control, one scale a row, does not.
+// An activation of 300 in each row but the first, over a weight block of zeros: the product is then all in how the rest
+// is rounded. One scale per 256 columns keeps their steps; the control, one scale a row, does not.
 void run_outlier_case(ggml_backend_t backend) {
     const std::string label = "outlier";
     const int64_t     k = 1280, n = 128, m = 8, big = 2;
