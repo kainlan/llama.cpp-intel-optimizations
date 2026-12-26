@@ -4705,8 +4705,8 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     endforeach()
 
     # llama.cpp-54rz: the Q4_K int4 few-row route (GGML_SYCL_Q4_K_INT4_ROWS=1) on one-scale weights the test makes: each
-    # row of a product of up to 63 rows in the bits of the one-row product, the refusals, a shared activation and replay.
-    # It loads no model. Battlemage G31 or G21 only (exit 77 elsewhere).
+    # row of a product of 2 to 63 rows in the bits it has in a two-row product, one activation scale per 256 columns, the
+    # refusals, a shared activation and replay. It loads no model. Battlemage G31 or G21 only (exit 77 elsewhere).
     add_executable(test-sycl-q4-k-int4-rows-backend test-sycl-q4-k-int4-rows-backend.cpp)
     target_link_libraries(test-sycl-q4-k-int4-rows-backend PRIVATE ggml-sycl-private-fixtures)
     target_include_directories(test-sycl-q4-k-int4-rows-backend PRIVATE
