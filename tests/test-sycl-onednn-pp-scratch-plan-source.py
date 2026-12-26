@@ -75,7 +75,7 @@ sycl = root / "ggml/src/ggml-sycl"
 # describes room the zone does not hold.
 _KEEP = r"keep_arena_as_built\(\);\s*onednn_zone_plan_keep_and_store\(live_plan\);\s*"
 KEPT_ZONE_EXITS = {
-    "sufficient": r"if \(!surplus_asked && \(zones_sufficient\b[^{]*\{\s*keep_arena_as_built\(\);\s*"
+    "sufficient": r"if \(!surplus_asked && !graph_cap_moves && \(zones_sufficient\b[^{]*\{\s*keep_arena_as_built\(\);\s*"
                   r"if \(zones_sufficient\) \{\s*onednn_zone_plan_keep_and_store\(live_plan\);\s*\}\s*return true;",
     "give-back held": r"options\.give_back->held = true;\s*" + _KEEP + r"return true;",
     "compute term kept": r"if \(arena_zones\.scratch >= scratch_zone && arena_zones\.onednn >= onednn_zone\) \{\s*"

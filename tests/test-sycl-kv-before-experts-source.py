@@ -241,13 +241,13 @@ def claim_extra_is_the_context_minus_the_charge(hpp: str) -> bool:
     n = norm(hpp)
     return ("size_t kv_bytes_for_layer(uint32_t slot) const { return kv_bytes_for_layer_at(slot, n_ctx); }" in n
             and ordered(n, "size_t kv_context_extra_bytes_for_layer(uint32_t il) const {",
-                        "const size_t at_context = kv_bytes_for_layer_at(il, n_ctx_context);",
+                        "const size_t at_context = kv_bytes_for_layer_at(il, n_ctx_context, kv_context_n_ubatch);",
                         "const size_t charged = kv_bytes_for_layer(il);",
                         "return at_context > charged ? at_context - charged : 0;"))
 
 
-KV_AT_SIG = "size_t kv_bytes_for_layer_at(uint32_t slot, uint32_t ctx) const"
-UNIFORM_FALLBACK = ("return is_swa_layer(static_cast<int>(slot)) ? kv_bytes_per_swa_layer(ctx) : "
+KV_AT_SIG = "size_t kv_bytes_for_layer_at(uint32_t slot, uint32_t ctx, uint32_t ubatch = 0) const"
+UNIFORM_FALLBACK = ("return is_swa_layer(static_cast<int>(slot)) ? kv_bytes_per_swa_layer(ctx, ubatch) : "
                     "kv_bytes_per_layer(ctx);")
 
 
@@ -577,7 +577,8 @@ def test_mutant_room_line_keeps_the_old_limit_fails():
 
 def test_mutant_extra_at_the_planning_context_fails():
     assert not claim_extra_is_the_context_minus_the_charge(
-        _once(CACHE_HPP, "kv_bytes_for_layer_at(il, n_ctx_context);", "kv_bytes_for_layer_at(il, n_ctx);"))
+        _once(CACHE_HPP, "kv_bytes_for_layer_at(il, n_ctx_context, kv_context_n_ubatch);",
+              "kv_bytes_for_layer_at(il, n_ctx, kv_context_n_ubatch);"))
 
 
 def test_mutant_room_survives_the_runtime_shape_fails():

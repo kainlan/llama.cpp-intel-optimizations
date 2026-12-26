@@ -1327,7 +1327,7 @@ class common_draft_announcement {
 
     ~common_draft_announcement() {
         if (announce != nullptr) {
-            announce(nullptr, nullptr, 0, 0, 0);
+            announce(nullptr, nullptr, 0, 0, 0, nullptr);
         }
     }
 
@@ -1371,13 +1371,16 @@ common_draft_announcement::common_draft_announcement(const common_params &      
         }
         LOG_INF("%s: the draft model measures: %s\n", __func__, figures.c_str());
 
+        // llama.cpp-ufix: and what the target's load is not told of its context
+        const ggml_sycl_target_kv_shape target = { cparams.n_seq_max, cparams.kv_unified, cparams.swa_full };
+
         announce = proc;  // first, so that a throw inside the call still takes the announcement back
-        proc(draft.devs.data(), draft.bytes.data(), draft.devs.size(), draft.n_layer, draft.n_weights);
+        proc(draft.devs.data(), draft.bytes.data(), draft.devs.size(), draft.n_layer, draft.n_weights, &target);
     } catch (const std::exception & e) {
         LOG_WRN("%s: could not measure the draft model, loading the target without room kept for it: %s\n", __func__,
                 e.what());
         if (announce == nullptr) {
-            proc(nullptr, nullptr, 0, 0, 0);  // closes the draft measure the failed one may have left open
+            proc(nullptr, nullptr, 0, 0, 0, nullptr);  // closes the draft measure the failed one may have left open
         }
     }
 }
