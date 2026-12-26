@@ -4167,6 +4167,18 @@ size_t unified_cache_get_planned_scratch_hold_part(int device_id, uint64_t owner
     return it == state.parts.end() ? 0 : it->second;
 }
 
+// The announced draft's dense scratch set on `device_id`, 0 with no announcement.
+static size_t announced_draft_scratch_bytes(int device_id) {
+    const lifecycle::SlotToken       draft = unified_cache_draft_terms_owner();
+    std::lock_guard<std::mutex>      lock(g_planned_load_terms.mutex);
+    const planned_dense_scratch_plan plan  = planned_dense_scratch_owner_plan_locked(device_id, draft);
+    size_t                           bytes = 0;
+    for (const size_t part : { plan.q8_bytes, plan.f16_src0_bytes, plan.f16_src1_bytes }) {
+        bytes = part > SIZE_MAX - bytes ? SIZE_MAX : bytes + part;
+    }
+    return bytes;
+}
+
 // llama.cpp-5ozz: the announced draft has no context while the target's compute buffers are placed, and a buffer placed
 // then may never move, so its set is held for it. The recorded owner, its records and its latches stay the publishing
 // context's. With no announcement the plan is zero and the part goes.
@@ -4177,17 +4189,8 @@ void unified_cache_hold_announced_draft_scratch(int device_id, void (*between_re
         return;
     }
     planned_scratch_hold_state & state = g_planned_scratch_hold_state[device_id];
-    // No lock is held while another is taken, so a withdrawal on another thread can run between the steps.
-    for (lifecycle::SlotToken draft = unified_cache_draft_terms_owner();;) {
-        planned_dense_scratch_plan plan;
-        {
-            std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
-            plan = planned_dense_scratch_owner_plan_locked(device_id, draft);
-        }
-        size_t bytes = 0;
-        for (const size_t part : { plan.q8_bytes, plan.f16_src0_bytes, plan.f16_src1_bytes }) {
-            bytes = part > SIZE_MAX - bytes ? SIZE_MAX : bytes + part;
-        }
+    // No lock is held while another is taken, so another thread can withdraw, announce or publish between the steps.
+    for (size_t bytes = announced_draft_scratch_bytes(device_id);;) {
         if (between_read_and_store != nullptr) {
             std::exchange(between_read_and_store, nullptr)();
         }
@@ -4200,13 +4203,13 @@ void unified_cache_hold_announced_draft_scratch(int device_id, void (*between_re
             }
             planned_scratch_hold_sum_locked(state);
         }
-        // The withdrawal retires the owner before it drops the part. So either it drops what was just stored, or this
-        // sees the next owner and stores that one's figure instead.
-        const lifecycle::SlotToken now = unified_cache_draft_terms_owner();
-        if (now.generation == draft.generation) {
+        // Read again: a figure that moved since it was read is stored anew. A withdrawal retires the owner before it
+        // drops the part, so one that this read does not see drops what was just stored.
+        const size_t now = announced_draft_scratch_bytes(device_id);
+        if (now == bytes) {
             return;
         }
-        draft = now;
+        bytes = now;
     }
 }
 

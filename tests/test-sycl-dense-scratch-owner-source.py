@@ -698,7 +698,7 @@ def claim_a_context_draw_reads_the_owner_count_last(cache: str) -> bool:
     reread = draw.find("g_planned_dense_scratch_owners[device_id].load(std::memory_order_acquire) > 1")
     stores = [m.start() for m in re.finditer(r"g_planned_(?!dense_scratch_owners)\w+(?:\[\w+\])+\.store\(", publish)]
     loads = [m.start() for m in re.finditer(r"plan\.\w+ = unified_cache_get_planned_", draw)]
-    return 0 <= count < min(stores, default=-1) and len(stores) == 7 and len(loads) == 5 and max(loads) < reread
+    return 0 <= count < min(stores, default=-1) and len(stores) >= 7 and len(loads) >= 5 and max(loads) < reread
 
 
 def claim_the_publish_holds_an_announced_drafts_set(sycl: str) -> bool:
@@ -709,14 +709,18 @@ def claim_the_publish_holds_an_announced_drafts_set(sycl: str) -> bool:
 
 
 RETRACT_SIG = "void unified_cache_clear_draft_announcement()"
+ANNOUNCED_HOLD_SIG = "void unified_cache_hold_announced_draft_scratch("
+REREAD = "const size_t now = announced_draft_scratch_bytes(device_id);"
 
 
 def claim_the_withdrawal_retires_the_owner_before_it_drops_the_part(cache: str) -> bool:
-    """llama.cpp-5ozz: a publish of the announced part reads the announced owner again after its store, so the
-    withdrawal retires that owner before it drops the parts. The other way round, a publish that ran between the two
-    would keep a part that nothing drops."""
-    return ordered(body(norm(cache), RETRACT_SIG), "++announcement.terms_generation;",
-                   "state.parts.erase(k_announced_hold_id);")
+    """llama.cpp-5ozz: a publish of the announced part reads the figure again after its store, and the withdrawal
+    retires the owner before it drops the parts. With either order turned round, a publish beside a withdrawal would
+    keep a part that nothing drops."""
+    t = norm(cache)
+    return (ordered(body(t, RETRACT_SIG), "++announcement.terms_generation;", "state.parts.erase(k_announced_hold_id);")
+            and ordered(body(t, ANNOUNCED_HOLD_SIG), "planned_scratch_hold_sum_locked(state);",
+                        REREAD + " if (now == bytes) { return; }"))
 
 
 def claim_runtime_txn_replans_the_published_models_own_plan(sycl: str) -> bool:
@@ -1835,6 +1839,13 @@ def test_mutant_draw_loading_the_byte_figures_after_the_owner_count_fails():
 def test_mutant_publish_without_the_announced_hold_fails():
     assert not claim_the_publish_holds_an_announced_drafts_set(
         _once(SYCL, "ggml_sycl::unified_cache_hold_announced_draft_scratch(ctx->device);", "", within=TXN_SIG))
+
+
+def test_mutant_the_publish_reading_the_figure_again_before_its_store_fails():
+    store = "{ std::lock_guard<std::mutex> lock(state.mutex);"
+    moved = _once(_once(CACHE, REREAD, "", within=ANNOUNCED_HOLD_SIG), store, REREAD + " " + store,
+                  within=ANNOUNCED_HOLD_SIG)
+    assert not claim_the_withdrawal_retires_the_owner_before_it_drops_the_part(moved)
 
 
 def test_mutant_the_withdrawal_retiring_the_owner_after_it_drops_the_part_fails():

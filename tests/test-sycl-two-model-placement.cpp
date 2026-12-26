@@ -1335,6 +1335,17 @@ void test_announced_draft_withdrawal_beside_a_publish() {
     CHECK(unified_cache_get_planned_scratch_hold(DEVICE) == 0, "a withdrawal beside a publish leaves nothing held");
 }
 
+// llama.cpp-5ozz: the draft is announced and another context publishes its part after a publish read no figure and
+// before it stored. The stale figure does not take the part away.
+void test_announced_draft_publish_beside_an_announcement() {
+    unified_cache_hold_announced_draft_scratch(DEVICE, [] {
+        publish_dense(unified_cache_draft_terms_owner(), DRAFT_DENSE, 512);
+        unified_cache_hold_announced_draft_scratch(DEVICE);
+    });
+    CHECK(unified_cache_get_planned_scratch_hold(DEVICE) == draft_set_bytes(512), "a stale publish keeps the part");
+    unified_cache_clear_draft_announcement();
+}
+
 // The target's load: its own terms, and the announced draft's. Returns the cache, its zones built.
 unified_cache * load_target(sycl::queue &               q,
                             const dense_terms &         target,
@@ -1375,6 +1386,7 @@ alloc_owner hold_arena() {
 void test_zones_of_the_q4_pair(sycl::queue & q) {
     test_announced_draft_hold();
     test_announced_draft_withdrawal_beside_a_publish();
+    test_announced_draft_publish_beside_an_announcement();
     const zone_onednn_pp_pair target_pair = onednn_pair(0, 512);
     const zone_onednn_pp_pair draft_pair  = onednn_pair(39936, 512);
     unified_cache *           cache       = load_target(q, TARGET_DENSE, COMPUTE, target_pair, draft_pair);
