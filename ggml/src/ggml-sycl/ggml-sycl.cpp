@@ -130431,8 +130431,12 @@ static bool ggml_sycl_mmq_src1_ensure_for_graph(ggml_backend_sycl_context & ctx,
         if (!decode) {
 #    if GGML_SYCL_DNNL
             // oneDNN PP does not quantize src1: same exemption the graph-recording prealloc applies. The router's
-            // few-row MMVQ rule is ahead of oneDNN, so the rows it takes are asked first.
-            if (!ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) &&
+            // few-row MMVQ rule is ahead of oneDNN, so the rows it takes are asked first. An accumulator precision
+            // closes the legacy oneDNN arms, so MMQ serves the node and quantizes src1 (llama.cpp-uo61). The unified
+            // kernel's oneDNN route has no precision filter and keeps the exemption.
+            const bool precision_closes_onednn = node->op_params[0] != GGML_PREC_UNDEFINED &&
+                                                 !ggml_sycl_mul_mat_takes_unified_arm(src0, src1, ctx.device);
+            if (!precision_closes_onednn && !ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) &&
                 ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device)) {
                 continue;
             }
@@ -130774,8 +130778,11 @@ static void ggml_sycl_mmvq_soa_pre_allocate_buffers(ggml_backend_sycl_context & 
         // guard (planned-host weight, src0 pointer kind) goes to the dense
         // dispatcher and its floor of 16, and would lose a buffer it may need
         // during recording (llama.cpp-je3b).
-        // The few rows the MMVQ rule takes run on MMVQ ahead of oneDNN, so they are counted (llama.cpp-612r).
-        if (!ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) &&
+        // The few rows the MMVQ rule takes run on MMVQ ahead of oneDNN, so they are counted (llama.cpp-612r). So is
+        // a product whose accumulator precision closes the oneDNN arms (llama.cpp-uo61), as in the graph-entry walk.
+        const bool precision_closes_onednn =
+            node->op_params[0] != GGML_PREC_UNDEFINED && !ggml_sycl_mul_mat_takes_unified_arm(src0, src1, ctx.device);
+        if (!precision_closes_onednn && !ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) &&
             ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device)) {
             continue;
         }
