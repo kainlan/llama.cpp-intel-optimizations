@@ -1259,7 +1259,8 @@ struct common_draft_model {
             cparams.ctx_type      = LLAMA_CONTEXT_TYPE_MTP;
             mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP;
         }
-        cparams.n_rs_seq = 0;
+        cparams.n_rs_seq      = 0;
+        mparams.n_rs_seq_hint = 0;  // as the draft's own load says (common_speculative_init_result)
     }
 
     common_draft_model(const common_draft_model &)             = delete;

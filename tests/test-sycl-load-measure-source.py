@@ -1277,6 +1277,7 @@ def test_mutant_measure_rides_the_envelope_again_fails():
 # qwen4exp refuses a file that has only a head.
 _FIT_DRAFT_HINT = (
     "if (spec_mtp) { cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP; mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP; }"
+    " cparams.n_rs_seq = 0; mparams.n_rs_seq_hint = 0;"
 )
 _INIT_DRAFT_HINT = "if (spec_mtp) { mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP; }"
 _INIT_DRAFT_LOAD = "llama_model * model_dft = common_model_load("
@@ -1298,6 +1299,8 @@ def test_every_draft_load_hints_the_mtp_context():
     assert draft_hint_ok(common, speculative, imatrix)
     hint = "mparams.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP;"
     assert not draft_hint_ok(mutate(common, hint, ""), speculative, imatrix), "the fit's draft params lost the hint"
+    rs_hint = "mparams.n_rs_seq_hint = 0;"
+    assert not draft_hint_ok(mutate(common, rs_hint, ""), speculative, imatrix), "the fit counts the target's rollback"
     assert not draft_hint_ok(common, mutate(speculative, hint, ""), imatrix), "the draft's load lost the hint"
     sidecar_hint = "mparams_sidecar.ctx_type_hint = LLAMA_CONTEXT_TYPE_MTP;"
     assert not draft_hint_ok(common, speculative, mutate(imatrix, sidecar_hint, "")), "imatrix's draft lost the hint"
