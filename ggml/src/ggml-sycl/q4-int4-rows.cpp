@@ -134,6 +134,10 @@ struct esimd_ops {
         }
     }
 
+    // d and dmin are halves, and below 6.1e-5 a half is subnormal (0.5 % of Glimmer 30B's blocks have such a d).
+    // Whether the conversion to float below keeps such a value or reads zero is decided by the denormal mode the kernel
+    // is compiled with (a field of cr0), not by this source. The card test draws such scales and demands the host
+    // reference's bits, so a build that flushed them fails there.
     ESIMD_INLINE void scales(const Block & b, Scale & s) const {
         esimd::simd<U, 64>     hdr  = b.hdr;
         esimd::simd<U, 16>     dm   = hdr.template select<16, 1>(0);

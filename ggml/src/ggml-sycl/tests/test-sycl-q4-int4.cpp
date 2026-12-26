@@ -139,16 +139,16 @@ static void check_scan() {
     const size_t pieces[] = { uniform.size(), 1, 7, 15, 16, 17, 143, 144, 145, 1000, 0 };
     for (size_t piece : pieces) {
         state scan;
-        CHECK(!scan.uniform(), "an empty record is uniform");
+        CHECK(!scan.uniform() && !scan.decided(), "an empty record is uniform or judged");
         feed_all(scan, uniform, piece);
-        CHECK(scan.at == state::UNIFORM, "piece %zu: state %d", piece, (int) scan.at);
+        CHECK(scan.at == state::UNIFORM && scan.decided(), "piece %zu: state %d", piece, (int) scan.at);
         for (size_t bad : { (size_t) 0, blocks / 2, blocks - 1 }) {
             // The last scale byte of the header: a piece boundary before it must not hide it.
             std::vector<uint8_t> m = uniform;
             m[bad * BLOCK_BYTES + 15] ^= 0x10;
             state s;
             feed_all(s, m, piece);
-            CHECK(s.at == state::MIXED, "piece %zu, block %zu broken: state %d", piece, bad, (int) s.at);
+            CHECK(s.at == state::MIXED && s.decided(), "piece %zu, block %zu broken: state %d", piece, bad, (int) s.at);
             feed_all(s, uniform, piece);
             CHECK(s.at == state::UNIFORM, "a whole re-upload after a mixed one: state %d", (int) s.at);
         }
@@ -158,9 +158,9 @@ static void check_scan() {
     {
         state s;
         s.feed(d, 0, 1000, n);
-        CHECK(s.at == state::PARTIAL && !s.uniform(), "part of a weight: state %d", (int) s.at);
+        CHECK(s.at == state::PARTIAL && !s.uniform() && !s.decided(), "part of a weight: state %d", (int) s.at);
         s.feed(d + 1100, 1100, n - 1100, n);
-        CHECK(s.at == state::BROKEN, "a gap: state %d", (int) s.at);
+        CHECK(s.at == state::BROKEN && !s.decided(), "a gap: state %d", (int) s.at);
         s.feed(d + 1000, 1000, n - 1000, n);
         CHECK(s.at == state::BROKEN, "the missing piece afterwards: state %d", (int) s.at);
         s.feed(d, 0, n, n);
@@ -228,6 +228,20 @@ static void check_rounding() {
     }
     CHECK(bad == 0, "%zu of %zu values differ from quantize_row_q8_K", bad, values);
     std::printf("activation scales vs quantize_row_q8_K: %zu values\n", values);
+
+    CHECK(ggml_sycl_q4_int4_iscale(std::numeric_limits<float>::infinity()) == 0.f, "an infinite block takes scales");
+#ifdef NDEBUG  // with assertions ggml-base stops at a NaN
+    float x[QK] = {};
+    x[3]        = 1.f;
+    x[5]        = std::numeric_limits<float>::quiet_NaN();
+    block_q8_K upstream;
+    quantize_row_q8_K_ref(x, &upstream, QK);
+    CHECK(upstream.d == -1.f / 127.f && upstream.qs[5] == 0, "upstream: a NaN gives scale %g and %d", upstream.d,
+          (int) upstream.qs[5]);
+    x[5] = std::numeric_limits<float>::infinity();
+    quantize_row_q8_K_ref(x, &upstream, QK);
+    CHECK(std::isinf(upstream.d), "upstream: an infinity gives the block scale %g", upstream.d);
+#endif
 }
 
 static float bits_float(uint32_t u) {
@@ -628,16 +642,21 @@ static std::vector<float> reference_row(const std::vector<block_q4_K> & w, const
 static std::vector<block_q4_K> make_weight(int k, int n, uint32_t seed) {
     std::vector<block_q4_K>               w((size_t) n * (k / QK));
     std::mt19937                          rng(seed);
-    std::uniform_real_distribution<float> d(1e-4f, 4e-4f);
+    // Below 6.1e-5 a half is subnormal: about one d in ten here, and one dmin in twenty (0.5 % of Glimmer 30B's blocks
+    // have such a d).
+    std::uniform_real_distribution<float> d(2e-5f, 4e-4f);
+    size_t                                subnormal = 0;
     for (block_q4_K & b : w) {
         std::memset(&b, 0, sizeof(b));
         b.d    = ggml_fp32_to_fp16(d(rng));
-        b.dmin = ggml_fp32_to_fp16(d(rng) * 7.5f);
+        b.dmin = ggml_fp32_to_fp16(d(rng) * (rng() & 1 ? 7.5f : 1.f));
+        subnormal += (b.d & 0x7c00) == 0;
         set_codes(b.scales, (int) (rng() & 63), (int) (rng() & 63));
         for (uint8_t & q : b.qs) {
             q = (uint8_t) rng();
         }
     }
+    CHECK(w.size() < 128 || subnormal > 0, "no subnormal d in %zu blocks", w.size());
     return w;
 }
 

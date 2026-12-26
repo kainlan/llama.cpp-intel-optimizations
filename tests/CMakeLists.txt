@@ -4726,6 +4726,17 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
         SKIP_RETURN_CODE 77
         TIMEOUT 900
     )
+    # Whether the route is on, in the library, for each way a process can be started. The answer asks no device; the
+    # selector keeps the cards out all the same.
+    foreach(mode default on forced-kernel forced-mmq)
+        add_test(NAME test-sycl-q4-int4-route-${mode}
+            COMMAND $<TARGET_FILE:test-sycl-q4-k-int4-rows-backend> --route ${mode})
+        set_tests_properties(test-sycl-q4-int4-route-${mode} PROPERTIES
+            LABELS "sycl;fusion;host"
+            ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+            TIMEOUT 60
+        )
+    endforeach()
 
     # llama.cpp-ceoz: several activation rows over a Q4_K weight in one MMVQ launch give the bits of one launch a row.
     # It builds the kernel bodies of ggml-sycl/mmvq-rows-kernels.hpp for itself and runs them on the SYCL CPU device: no

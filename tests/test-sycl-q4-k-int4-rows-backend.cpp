@@ -9,11 +9,15 @@
 // upstream's quantize_row_q8_K_ref rounds them, which is what the route computes. In the two-row products and the
 // outlier case they must also have the bits of those terms summed in the kernel's float order. An activation 100 times
 // its neighbours must not cost the other columns their steps, as one scale a row would. The route trace and the route's
-// product counter must show that the int4 kernels ran. A product of one row, a weight with one unequal sub-scale, and a
-// weight written again in part must not take the route.
+// product counter must show that the int4 kernels ran. A product of one row, a weight with one unequal sub-scale, a
+// weight written again in part and a cleared weight must not take the route. Some block scales are subnormal halves.
 //
 // Graph cases: several weights times one activation, a refused one among them, and command-graph replay of a decode
-// graph that holds a product of one row and one of many, with a replay count above zero.
+// graph that holds a product of one row and one of many, with a replay count above zero; then the weight is written
+// again with unequal scales and the same graph must give the new weight's product.
+//
+// With `--route <mode>` the binary only asks the library whether the route is on in a process started that way (off by
+// default, on with the variable, off when a kernel is forced by name). No device: registered as host tests.
 //
 // GPU work runs only from the lead session, one binary at a time:
 //
@@ -21,7 +25,8 @@
 //   ONEAPI_DEVICE_SELECTOR=level_zero:1 ./build/bin/test-sycl-q4-k-int4-rows-backend    (B50)
 //   ONEAPI_DEVICE_SELECTOR=level_zero:0 ./build/bin/test-sycl-q4-k-int4-rows-backend    (B70)
 //
-// Exit 0: every case passed. Exit 1: a case failed. Exit 77: no Battlemage G31 or G21.
+// Exit 0: every case passed. Exit 1: a case failed, or a Battlemage is present and the backend did not start on it.
+// Exit 77: no Battlemage G31 or G21.
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -65,11 +70,13 @@ weight_bytes make_weight(int64_t k, int64_t n, uint32_t seed) {
     weight_bytes w{ k, n, {} };
     w.blocks.resize(static_cast<size_t>(n * (k / QK)) * sizeof(block_q4_K));
     std::mt19937                          rng(seed);
-    std::uniform_real_distribution<float> d(1e-4f, 4e-4f);
+    // Below 6.1e-5 a half is subnormal: about one d in ten here, and one dmin in twenty (0.5 % of Glimmer 30B's blocks
+    // have such a d). A kernel whose conversion to float flushed them would not have the reference's bits.
+    std::uniform_real_distribution<float> d(2e-5f, 4e-4f);
     for (size_t at = 0; at < w.blocks.size(); at += sizeof(block_q4_K)) {
         block_q4_K b;
         b.d          = ggml_fp32_to_fp16(d(rng));
-        b.dmin       = ggml_fp32_to_fp16(d(rng) * 7.5f);
+        b.dmin       = ggml_fp32_to_fp16(d(rng) * (rng() & 1 ? 7.5f : 1.f));
         const int sc = static_cast<int>(rng() & 63);
         const int mn = static_cast<int>(rng() & 63);
         for (int j = 0; j < 4; ++j) {
@@ -89,6 +96,31 @@ weight_bytes make_weight(int64_t k, int64_t n, uint32_t seed) {
 weight_bytes make_mixed_weight(int64_t k, int64_t n, uint32_t seed) {
     weight_bytes w = make_weight(k, n, seed);
     w.blocks[w.blocks.size() - sizeof(block_q4_K) + 4 + 11] ^= 0x01;
+    return w;
+}
+
+// The blocks of `w` whose scale is a subnormal half.
+size_t subnormal_scales(const weight_bytes & w) {
+    size_t found = 0;
+    for (size_t at = 0; at < w.blocks.size(); at += sizeof(block_q4_K)) {
+        block_q4_K b;
+        std::memcpy(&b, w.blocks.data() + at, sizeof(b));
+        found += (b.d & 0x7c00) == 0 && (b.d & 0x03ff) != 0;
+    }
+    return found;
+}
+
+// The same weight with another scale in sub-blocks 1 to 3 of every block. The int4 kernels take a block's scale from
+// its first sub-block, so what they give on these bytes is far off.
+weight_bytes make_unequal_weight(weight_bytes w) {
+    for (size_t at = 0; at < w.blocks.size(); at += sizeof(block_q4_K)) {
+        block_q4_K b;
+        std::memcpy(&b, w.blocks.data() + at, sizeof(b));
+        for (int j = 1; j < 4; ++j) {
+            b.scales[j] ^= 0x3F;
+        }
+        std::memcpy(w.blocks.data() + at, &b, sizeof(b));
+    }
     return w;
 }
 
@@ -494,7 +526,11 @@ void run_rows_case(ggml_backend_t               backend,
         firsts.push_back(max_m - 2);
     }
 
-    const weight_bytes         bytes = make_weight(k, n, static_cast<uint32_t>(k + n));
+    const weight_bytes bytes = make_weight(k, n, static_cast<uint32_t>(k + n));
+    if (subnormal_scales(bytes) == 0) {
+        report(label, "the weight has no subnormal scale");
+        return;
+    }
     fixture                    fx;
     ggml_tensor *              w = fx.weight(bytes, "blk.0.attn_q.weight");
     std::vector<ggml_tensor *> pair_in, pair_out, rows_in, rows_out;
@@ -806,6 +842,55 @@ void run_replay_case(ggml_backend_t backend, int64_t batch) {
     const uint64_t replays = ggml_sycl::test_backend_graph_replay_count(replay.get());
     report(label + " replayed_computes=" + std::to_string(replays),
            replays > 0 ? "" : "four computes of one graph replayed none");
+
+    // The weight is written again under the recording, with unequal scales. The recorded graph holds the int4 product:
+    // replayed, it would be far off and would submit nothing that the count or the trace shows.
+    const weight_bytes unequal = make_unequal_weight(bytes);
+    ggml_backend_tensor_set(w, unequal.blocks.data(), 0, unequal.blocks.size());
+    const std::vector<float> x = make_activations(k, batch, 50);
+    set_rows(one_in, x, 1);
+    set_rows(rows_in, x, 0);
+    for (int pass = 0; pass < 2; ++pass) {
+        const computed got = compute(replay.get(), mixed);
+        if (!got.ok || got.products != 0 || !int4_line(got.trace, "rows_out").empty()) {
+            report(label + " rewritten", "the int4 route took the rewritten weight" + declines(got.trace));
+            return;
+        }
+        const double error = worst_row_error(read(rows_out), n, reference(unequal, 1, x, batch, false), 1, batch);
+        if (!(error <= 5e-2)) {
+            report(label + " rewritten", "compute " + std::to_string(pass) + " after the rewrite is " +
+                                             std::to_string(error) + " (rms) off the reference");
+            return;
+        }
+    }
+    report(label + " rewritten", "");
+}
+
+// A cleared weight loses its record: the route must not take it until it is written again, although the zeroed scales
+// are all equal. The product before the clear is the control.
+void run_clear_case(ggml_backend_t backend) {
+    const std::string  label = "clear";
+    const int64_t      k = 256, n = 64, m = 4;
+    const weight_bytes bytes = make_weight(k, n, 41);
+    fixture            fx;
+    ggml_tensor *      w   = fx.weight(bytes, "blk.0.attn_v.weight");
+    ggml_tensor *      in  = fx.input(k, m, "in");
+    ggml_tensor *      out = fx.product(w, in, "out");
+    ggml_cgraph *      g   = fx.graph({ out });
+    fx.alloc(backend);
+
+    const std::vector<float> x = make_activations(k, m, 17);
+    set_rows(in, x, 0);
+    const computed before = compute(backend, g);
+    ggml_backend_buffer_clear(fx.weights[0], 0);
+    const computed after = compute(backend, g);
+    if (!before.ok || before.products != 1) {
+        report(label, "the product before the clear did not take the int4 route" + declines(before.trace));
+    } else if (!after.ok || after.products != 0 || !int4_line(after.trace, "out").empty()) {
+        report(label, "the int4 route took the cleared weight" + declines(after.trace));
+    } else {
+        report(label, "");
+    }
 }
 
 bool battlemage_present() {
@@ -819,9 +904,37 @@ bool battlemage_present() {
     return false;
 }
 
+// `--route <default|on|forced-kernel|forced-mmq>`: what the library says about the route in a process started that way.
+// The answer is read once a process, so each way is a run of its own. It asks no device.
+int run_route_mode(const std::string & mode) {
+    unsetenv("GGML_SYCL_Q4_K_INT4_ROWS");
+    unsetenv("GGML_SYCL_FORCE_KERNEL");
+    unsetenv("GGML_SYCL_FORCE_MMQ");
+    if (mode != "default" && mode != "on" && mode != "forced-kernel" && mode != "forced-mmq") {
+        std::printf("FAILED: unknown --route mode %s\n", mode.c_str());
+        return 1;
+    }
+    if (mode != "default") {
+        setenv("GGML_SYCL_Q4_K_INT4_ROWS", "1", 1);
+    }
+    if (mode == "forced-kernel") {
+        setenv("GGML_SYCL_FORCE_KERNEL", "MMVQ_AOS", 1);
+    } else if (mode == "forced-mmq") {
+        setenv("GGML_SYCL_FORCE_MMQ", "1", 1);
+    }
+    const bool want = mode == "on";  // "default": the route is off without the variable
+    const bool got  = ggml_sycl::test_q4_int4_route_enabled();
+    std::printf("%s: route %s: enabled=%d, wanted %d\n", got == want ? "PASS" : "FAILED", mode.c_str(), got ? 1 : 0,
+                want ? 1 : 0);
+    return got == want ? 0 : 1;
+}
+
 }  // namespace
 
-int main(int, char ** argv) {
+int main(int argc, char ** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--route") == 0) {
+        return run_route_mode(argv[2]);
+    }
     // A plain setenv() in main() is too late for the selector; see tests/sycl-selector-fallback.hpp.
     sycl_test_selector_fallback(argv, "level_zero:1");
 
@@ -839,8 +952,8 @@ int main(int, char ** argv) {
     }
     ggml_backend_t backend = ggml_backend_sycl_init(0);
     if (!backend) {
-        std::printf("SKIP: no SYCL GPU device available\n");
-        return LLAMA_TEST_EXIT_SKIP;
+        std::printf("FAILED: a Battlemage is present and the SYCL backend did not start on it\n");
+        return 1;
     }
 
     std::vector<int64_t> every;
@@ -857,6 +970,7 @@ int main(int, char ** argv) {
     run_rows_case(backend, 19968, 6656, steps, 331);
     run_outlier_case(backend);
     run_refusal_case(backend);
+    run_clear_case(backend);
     run_group_case(backend);
     for (const int64_t batch : { 5, 16, 33 }) {
         run_replay_case(backend, batch);
