@@ -89,3 +89,30 @@ The `mask` rows are compared with `f16-mask`, the others with `f16`. The storage
 nats a token at 32K, under a quarter of the bar. NVFP4 loses more than Q8_0 at 32K (0.0029 against 0.0009). The scored
 text is this repository's own English markdown and nothing longer than 32K was scored: other text and deeper contexts
 are not measured.
+
+## What SYCL does with an NVFP4 KV cache (llama.cpp-o6kh)
+
+Opt-in: `-ctk nvfp4 -ctv nvfp4`. Without it the types are F16.
+
+| piece | behaviour |
+|---|---|
+| size | K and V of 512 values are 288 bytes each: 576 bytes a layer and cell against 2,048 in F16 |
+| indexer | its raw and pooled keys stay F16 on `qwen4exp` whatever `-ctk` says (`llama_kv_idx_type`) |
+| K and V types | the card's row-list attention and the decode room take K and V of one type, both F16 or both NVFP4 |
+| card write | `SET_ROWS` F32 to NVFP4, with the codec of `ggml/src/ggml-sycl/nvfp4-row.hpp` |
+| card read | the row-list attention decodes the 64-value blocks in registers |
+| prompt attention | stays on the CPU and reads NVFP4 there |
+| planner | llama names the types with `ggml_backend_sycl_set_context_kv_types`; NVFP4 K and V are counted in blocks, every other type as F16 |
+| rotation | ggml counts NVFP4 as quantized, so the Hadamard K/V rotation is on; the room holds a device copy of the matrices |
+| saved state | a state restores into the types it was saved with; otherwise the refusal names both types and the option to set |
+
+The results above were measured with the rotation on, and on the CPU backend.
+
+`tests/test-sycl-kv-nvfp4-plan.cpp` compiles the codec for the host and compares it with `quantize_row_nvfp4_ref`,
+which is what the CPU backend writes with. `ggml/src/ggml-sycl/tests/test-sycl-kv-nvfp4.cpp` compares the bytes and
+the attention output of the card with the CPU's. It needs a GPU and runs by hand:
+
+```bash
+ONEAPI_DEVICE_SELECTOR=level_zero:0 <build>/bin/test-sycl-kv-nvfp4
+ONEAPI_DEVICE_SELECTOR=level_zero:1 <build>/bin/test-sycl-kv-nvfp4
+```
