@@ -379,8 +379,8 @@ struct server_slot {
     common_draft_tree spec_tree;
     bool spec_tree_reason_logged = false;
     bool backend_sampler = false;  // the target samples this slot inside its graph
-    // the backend chain that keeps only the candidates the request can draw from, so that no row of logits is read
-    // back, see common_sampler_get_card_candidates(). It stays set from one request to the next: a change makes the
+    // the backend chain that keeps only the candidates the request can draw from, so that a row it chooses for is not
+    // read back, see common_sampler_get_card_candidates(). It stays set from one request to the next: a change makes the
     // context reserve its graph again
     llama_sampler_ptr card_chain;
     int32_t           card_candidates = 0;  // what card_chain keeps, 0: there is none
