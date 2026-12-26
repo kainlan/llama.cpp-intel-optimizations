@@ -693,12 +693,12 @@ def claim_a_context_draw_reads_the_owner_count_last(cache: str) -> bool:
     """llama.cpp-5ozz: the publish stores the owner count before every figure and a context's draw loads it after them,
     so figures merged from two models are never taken for one model's own."""
     t = norm(cache)
-    return (ordered(body(t, DENSE_PUBLISH_SIG), "g_planned_dense_scratch_owners[device_id].store(n_owners,",
-                    "g_planned_dense_scratch_n_ubatch[device_id][0].store(",
-                    "g_planned_mmq_src1_scratch_bytes[device_id].store(")
-            and ordered(body(t, CONTEXT_PLAN_SIG),
-                        "plan.f16_n_ubatch = unified_cache_get_planned_dense_scratch_n_ubatch(device_id, true);",
-                        "g_planned_dense_scratch_owners[device_id].load(std::memory_order_acquire) > 1"))
+    publish, draw = body(t, DENSE_PUBLISH_SIG), body(t, CONTEXT_PLAN_SIG)
+    count = publish.find("g_planned_dense_scratch_owners[device_id].store(n_owners,")
+    reread = draw.find("g_planned_dense_scratch_owners[device_id].load(std::memory_order_acquire) > 1")
+    stores = [m.start() for m in re.finditer(r"g_planned_(?!dense_scratch_owners)\w+(?:\[\w+\])+\.store\(", publish)]
+    loads = [m.start() for m in re.finditer(r"plan\.\w+ = unified_cache_get_planned_", draw)]
+    return 0 <= count < min(stores, default=-1) and len(stores) == 7 and len(loads) == 5 and max(loads) < reread
 
 
 def claim_the_publish_holds_an_announced_drafts_set(sycl: str) -> bool:
@@ -706,6 +706,17 @@ def claim_the_publish_holds_an_announced_drafts_set(sycl: str) -> bool:
     scheduler places the context's compute buffers."""
     return ordered(body(norm(sycl), TXN_SIG), "ggml_sycl_planned_scratch_hold_refresh(*ctx);",
                    "ggml_sycl::unified_cache_hold_announced_draft_scratch(ctx->device);")
+
+
+RETRACT_SIG = "void unified_cache_clear_draft_announcement()"
+
+
+def claim_the_withdrawal_retires_the_owner_before_it_drops_the_part(cache: str) -> bool:
+    """llama.cpp-5ozz: a publish of the announced part reads the announced owner again after its store, so the
+    withdrawal retires that owner before it drops the parts. The other way round, a publish that ran between the two
+    would keep a part that nothing drops."""
+    return ordered(body(norm(cache), RETRACT_SIG), "++announcement.terms_generation;",
+                   "state.parts.erase(k_announced_hold_id);")
 
 
 def claim_runtime_txn_replans_the_published_models_own_plan(sycl: str) -> bool:
@@ -1125,6 +1136,10 @@ def test_a_context_draw_reads_the_owner_count_last():
 
 def test_the_publish_holds_an_announced_drafts_set():
     assert claim_the_publish_holds_an_announced_drafts_set(SYCL)
+
+
+def test_the_withdrawal_retires_the_owner_before_it_drops_the_part():
+    assert claim_the_withdrawal_retires_the_owner_before_it_drops_the_part(CACHE)
 
 
 def test_decision_is_recorded():
@@ -1800,9 +1815,32 @@ def test_mutant_publish_storing_the_owner_count_after_a_figure_fails():
     assert not claim_a_context_draw_reads_the_owner_count_last(moved)
 
 
+def test_mutant_publish_storing_one_byte_figure_before_the_owner_count_fails():
+    src0 = "g_planned_dequant_f16_src0_bytes[device_id].store(f16_valid ? src0_bytes : 0, std::memory_order_release);"
+    first = "g_planned_dense_scratch_owners[device_id].store(n_owners, std::memory_order_release);"
+    moved = _once(_once(CACHE, src0, "", within=DENSE_PUBLISH_SIG), first, src0 + " " + first, within=DENSE_PUBLISH_SIG)
+    assert not claim_a_context_draw_reads_the_owner_count_last(moved)
+
+
+def test_mutant_draw_loading_the_byte_figures_after_the_owner_count_fails():
+    figures = ("plan.q8_bytes = unified_cache_get_planned_mmq_src1_scratch_bytes(device_id); "
+               "plan.f16_src0_bytes = unified_cache_get_planned_dequant_f16_buffer_bytes(device_id, false); "
+               "plan.f16_src1_bytes = unified_cache_get_planned_dequant_f16_buffer_bytes(device_id, true);")
+    end = "planned_dense_scratch_owner_plan_locked(device_id, owner); } } "
+    moved = _once(_once(CACHE, figures, "", within=CONTEXT_PLAN_SIG), end, end + figures + " ",
+                  within=CONTEXT_PLAN_SIG)
+    assert not claim_a_context_draw_reads_the_owner_count_last(moved)
+
+
 def test_mutant_publish_without_the_announced_hold_fails():
     assert not claim_the_publish_holds_an_announced_drafts_set(
         _once(SYCL, "ggml_sycl::unified_cache_hold_announced_draft_scratch(ctx->device);", "", within=TXN_SIG))
+
+
+def test_mutant_the_withdrawal_retiring_the_owner_after_it_drops_the_part_fails():
+    retire, drop = "++announcement.terms_generation;", "state.parts.erase(k_announced_hold_id);"
+    moved = _once(_once(CACHE, retire, "", within=RETRACT_SIG), drop, drop + " " + retire, within=RETRACT_SIG)
+    assert not claim_the_withdrawal_retires_the_owner_before_it_drops_the_part(moved)
 
 
 def test_mutant_guard_re_planning_an_earlier_n_ubatch_fails():

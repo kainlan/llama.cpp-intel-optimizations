@@ -1353,8 +1353,8 @@ struct zone_arena_sizes {
 // TEARDOWN_REFUSED, teardown is why the teardown refused. Each is 0 or NONE otherwise. keep_deferred is true at
 // REBUILD_HELD when the PP MoE ring alone holds the arena, the caller asked to release it first
 // (zone_arena_ensure_options::ring_release_first), and a keep may still serve the load: the ONEDNN zone is short of a
-// reservation alone (zone_arena_shortfall_is_reservation_only), or the RUNTIME zone of the compute term. The ask
-// without that request decides.
+// reservation alone (zone_arena_shortfall_is_reservation_only), the RUNTIME zone of the compute term, or the SCRATCH
+// zone of what it can go without (zone_scratch_kept_bytes). The ask without that request decides.
 struct zone_arena_refusal {
     zone_arena_refusal_reason   reason = zone_arena_refusal_reason::NONE;
     int                         device = -1;

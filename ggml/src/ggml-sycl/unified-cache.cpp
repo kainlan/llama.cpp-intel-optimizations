@@ -3744,7 +3744,9 @@ planned_dense_scratch_plan unified_cache_get_planned_context_dense_scratch(int d
     plan.q8_n_ubatch    = unified_cache_get_planned_dense_scratch_n_ubatch(device_id, false);
     plan.f16_n_ubatch   = unified_cache_get_planned_dense_scratch_n_ubatch(device_id, true);
     // Read after the figures: the publish stores the count before them, so a merge that grew to two models is never
-    // taken for one model's. A model that leaves can still give one draw the old merge, which the zone was sized for.
+    // taken for one model's. A model that leaves can still give one draw the old merge, which can be a little more than
+    // the two models' sets; RUNTIME serves it or the graph is refused by name, and the next draw reads its own model's
+    // plan.
     if (g_planned_dense_scratch_owners[device_id].load(std::memory_order_acquire) > 1) {
         std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
         lifecycle::SlotToken        owner{};
@@ -4168,28 +4170,44 @@ size_t unified_cache_get_planned_scratch_hold_part(int device_id, uint64_t owner
 // llama.cpp-5ozz: the announced draft has no context while the target's compute buffers are placed, and a buffer placed
 // then may never move, so its set is held for it. The recorded owner, its records and its latches stay the publishing
 // context's. With no announcement the plan is zero and the part goes.
-void unified_cache_hold_announced_draft_scratch(int device_id) {
+// The announcement ends with the target's constructor, so a reserve that grows the target's buffers after it and before
+// the draft's context publishes (an adapter or a control vector, at the warmup decode) is placed without this part.
+void unified_cache_hold_announced_draft_scratch(int device_id, void (*between_read_and_store)()) {
     if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
         return;
     }
-    const lifecycle::SlotToken draft = unified_cache_draft_terms_owner();
-    planned_dense_scratch_plan plan;
-    {
-        std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
-        plan = planned_dense_scratch_owner_plan_locked(device_id, draft);
-    }
-    size_t bytes = 0;
-    for (const size_t part : { plan.q8_bytes, plan.f16_src0_bytes, plan.f16_src1_bytes }) {
-        bytes = part > SIZE_MAX - bytes ? SIZE_MAX : bytes + part;
-    }
     planned_scratch_hold_state & state = g_planned_scratch_hold_state[device_id];
-    std::lock_guard<std::mutex>  lock(state.mutex);
-    if (bytes != 0) {
-        state.parts[k_announced_hold_id] = bytes;
-    } else {
-        state.parts.erase(k_announced_hold_id);
+    // No lock is held while another is taken, so a withdrawal on another thread can run between the steps.
+    for (lifecycle::SlotToken draft = unified_cache_draft_terms_owner();;) {
+        planned_dense_scratch_plan plan;
+        {
+            std::lock_guard<std::mutex> lock(g_planned_load_terms.mutex);
+            plan = planned_dense_scratch_owner_plan_locked(device_id, draft);
+        }
+        size_t bytes = 0;
+        for (const size_t part : { plan.q8_bytes, plan.f16_src0_bytes, plan.f16_src1_bytes }) {
+            bytes = part > SIZE_MAX - bytes ? SIZE_MAX : bytes + part;
+        }
+        if (between_read_and_store != nullptr) {
+            std::exchange(between_read_and_store, nullptr)();
+        }
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            if (bytes != 0) {
+                state.parts[k_announced_hold_id] = bytes;
+            } else {
+                state.parts.erase(k_announced_hold_id);
+            }
+            planned_scratch_hold_sum_locked(state);
+        }
+        // The withdrawal retires the owner before it drops the part. So either it drops what was just stored, or this
+        // sees the next owner and stores that one's figure instead.
+        const lifecycle::SlotToken now = unified_cache_draft_terms_owner();
+        if (now.generation == draft.generation) {
+            return;
+        }
+        draft = now;
     }
-    planned_scratch_hold_sum_locked(state);
 }
 
 size_t unified_cache_get_planned_scratch_hold(int device_id) {
@@ -31013,18 +31031,21 @@ void unified_cache_clear_draft_announcement() {
     const lifecycle::SlotToken owner = unified_cache_draft_terms_owner();
     // The terms first, with the announcement's lock free: the table has its own.
     (void) unified_cache_drop_planned_load_terms(owner);
-    // And the announced part of each device's hold, whose mutex is a leaf.
+    {
+        draft_announcement &        announcement = the_draft_announcement();
+        std::lock_guard<std::mutex> lock(announcement.mutex);
+        announcement.bytes.clear();
+        announcement.logged.clear();
+        announcement.onednn.clear();
+        ++announcement.terms_generation;
+    }
+    // The announced part of each device's hold goes last, after the owner is retired: a publish on another thread has
+    // stored its part before this, or sees the owner gone (unified_cache_hold_announced_draft_scratch).
     for (planned_scratch_hold_state & state : g_planned_scratch_hold_state) {
         std::lock_guard<std::mutex> hold_lock(state.mutex);
         state.parts.erase(k_announced_hold_id);
         planned_scratch_hold_sum_locked(state);
     }
-    draft_announcement &        announcement = the_draft_announcement();
-    std::lock_guard<std::mutex> lock(announcement.mutex);
-    announcement.bytes.clear();
-    announcement.logged.clear();
-    announcement.onednn.clear();
-    ++announcement.terms_generation;
 }
 
 lifecycle::SlotToken unified_cache_draft_terms_owner() {

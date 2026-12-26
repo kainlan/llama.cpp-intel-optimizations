@@ -3486,7 +3486,8 @@ size_t           unified_cache_get_planned_scratch_hold_part(int device_id, uint
 size_t   unified_cache_get_planned_scratch_hold(int device_id);
 // llama.cpp-5ozz: adds the announced draft's set on `device_id` to the hold, and takes it away again with no
 // announcement. The recorded owner does not change. unified_cache_clear_draft_announcement() drops it on every device.
-void             unified_cache_hold_announced_draft_scratch(int device_id);
+// `between_read_and_store` is for a host test: it runs once, after the figure is read and before it is stored.
+void             unified_cache_hold_announced_draft_scratch(int device_id, void (*between_read_and_store)() = nullptr);
 void     unified_cache_get_planned_scratch_hold_state(int device_id, size_t * bytes, uint64_t * owner);
 bool     unified_cache_release_planned_scratch_hold(int device_id, uint64_t owner);
 // The scheduler compute-buffer requests the device has been asked for, PER RUNG (per n_ubatch): the largest one made

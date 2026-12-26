@@ -1327,6 +1327,14 @@ void test_announced_draft_hold() {
           "and the context's teardown leaves nothing held");
 }
 
+// llama.cpp-5ozz: a withdrawal on another thread between a publish's read of the figure and its store. The publish
+// runs the withdrawal at that point, so every run meets the case. Nothing may stay held once both have returned.
+void test_announced_draft_withdrawal_beside_a_publish() {
+    publish_dense(unified_cache_draft_terms_owner(), DRAFT_DENSE, 512);
+    unified_cache_hold_announced_draft_scratch(DEVICE, unified_cache_clear_draft_announcement);
+    CHECK(unified_cache_get_planned_scratch_hold(DEVICE) == 0, "a withdrawal beside a publish leaves nothing held");
+}
+
 // The target's load: its own terms, and the announced draft's. Returns the cache, its zones built.
 unified_cache * load_target(sycl::queue &               q,
                             const dense_terms &         target,
@@ -1366,6 +1374,7 @@ alloc_owner hold_arena() {
 // its compute term among it, that the built zone does not hold.
 void test_zones_of_the_q4_pair(sycl::queue & q) {
     test_announced_draft_hold();
+    test_announced_draft_withdrawal_beside_a_publish();
     const zone_onednn_pp_pair target_pair = onednn_pair(0, 512);
     const zone_onednn_pp_pair draft_pair  = onednn_pair(39936, 512);
     unified_cache *           cache       = load_target(q, TARGET_DENSE, COMPUTE, target_pair, draft_pair);
