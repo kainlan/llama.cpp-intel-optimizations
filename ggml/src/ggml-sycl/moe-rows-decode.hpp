@@ -6,11 +6,11 @@
 //
 // The prompt route repacks the active experts' weights every pass and runs one GEMM per expert, which is a fixed cost
 // that a pass of a few rows does not repay (measured on the B70, GPT-OSS 20B: a pass of 1 row 16.8 ms, of 2 rows
-// 53.8 ms). At default settings each row of a rows-route pass is computed as the same row alone would be: the
-// activation is quantized block by block within its own row, and the gate-up and down kernels reduce one (row, expert)
-// batch at a time. Opt-in kernels that exist for one row only can differ (docs/backend/sycl-env-vars.md,
-// GGML_SYCL_MOE_DECODE_ROWS). The packed activation is device scratch that grows with the rows, about 0.2 MiB a row on
-// GPT-OSS 20B (3.2 MiB at the default bound of 16 rows), and the load plan does not count it.
+// 53.8 ms). At default settings the expert kernels of a rows-route pass compute each row as they compute that row alone
+// on the same input: the activation is quantized block by block within its own row, and the gate-up and down kernels
+// reduce one (row, expert) batch at a time. Opt-in kernels that exist for one row only can differ
+// (docs/backend/sycl-env-vars.md, GGML_SYCL_MOE_DECODE_ROWS). The packed activation is device scratch that grows with
+// the rows, about 0.2 MiB a row on GPT-OSS 20B (3.2 MiB at the default bound of 16 rows), not in the load plan's count.
 //
 // SYCL-free on purpose, so tests/test-sycl-moe-rows-decode.cpp runs it without a device.
 
@@ -27,7 +27,7 @@ namespace ggml_sycl {
 // the route off); it is read once.
 //
 // The default is measured: GPT-OSS 20B on the B70, total generation t/s of that many busy slots, with the bound at 32
-// against the route off (two runs each, equal within 0.5 %):
+// against the route off (two runs each, equal within 0.6 %):
 //   slots     8    12    16    20    24    32
 //   route   154   157   166   163   168   168
 //   off      95   120   144   166   190   229

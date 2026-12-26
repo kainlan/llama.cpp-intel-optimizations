@@ -3,10 +3,17 @@
 // decode expert route (ggml-sycl/moe-rows-decode.hpp), so one llama_decode goes from the one to the other.
 //
 // For tails of 2, 3, 4, 8, 12 and 16 rows the same tokens are decoded twice from an empty memory: as one batch, and as
-// the full micro-batch followed by the tail one token at a time. Every tail row's logits must agree. The two differ in
-// attention too (several rows against one), so agreement is judged against how much two neighbouring positions differ:
-// the error has to be under 1 % of that. The log has to show the tail on the route in every layer, down included, in
-// the first arm.
+// the full micro-batch followed by the tail one token at a time. The log has to show the tail on the route in every
+// layer, down included, in the first arm.
+//
+// A tail row's logits need not be equal in the two arms. The router values of the arms already differ slightly before
+// any expert has run for the tail (seen at layer 0; which operation does it is not known), and a row whose 4th and 5th
+// experts are nearly tied can then pick another expert. So an error is judged against how much two neighbouring
+// positions differ: each row's error has to be under 5 % of that distance, and the sum of a tail's errors under 1 % of
+// the sum of its distances. Measured on GPT-OSS 20B at a tail of 16 rows: the largest row is at 1.42 % with the route
+// on and 1.21 % with it off (GGML_SYCL_MOE_DECODE_ROWS=0), the sum at 0.27 % and 0.21 %. As a control, row i of the
+// first arm judged by the same rule against row i + 1 of the second has to be refused. That the expert kernels give a
+// row the bits they give it alone is not judged here: test-sycl-moe-rows-decode-device does that.
 //
 // It loads a model onto the GPU, so it is for the lead session, one run at a time, on a GPT-OSS MXFP4 GGUF:
 //
@@ -34,6 +41,10 @@ namespace {
 
 constexpr int N_UBATCH = 32;  // the full micro-batch: above the route's row limit, so it takes the prompt route
 constexpr int MAX_TAIL = 16;  // the default bound of the route
+
+// Of a row's distance to its neighbouring position, and of the sum of a tail's distances for the sum of its errors.
+constexpr double ROW_LIMIT = 0.05;
+constexpr double SUM_LIMIT = 0.01;
 
 // Gate nodes the decode route took with their down projection, by row count.
 int g_route_rows[MAX_TAIL + 1];
@@ -115,6 +126,64 @@ size_t argmax(const std::vector<float> & v) {
     return best;
 }
 
+struct row_judgement {
+    double error;
+    double neighbour;
+    bool   ok;
+};
+
+// The one judgement of a row, for the check (`against` == `row`) and for its control (`against` == `row` + 1). The
+// distance is that of position `row` to its neighbour in the one-at-a-time arm, whatever the row is judged against.
+row_judgement judge_row(const std::vector<std::vector<float>> & in_one_batch,
+                        const std::vector<std::vector<float>> & one_at_a_time,
+                        int                                     row,
+                        int                                     against) {
+    const double error     = nmse(in_one_batch[row], one_at_a_time[against]);
+    const double neighbour = nmse(one_at_a_time[row], one_at_a_time[row == 0 ? 1 : row - 1]);
+    return { error, neighbour, error < ROW_LIMIT * neighbour };
+}
+
+// The tail's rows in both arms, at least two of them. Returns the number of failures.
+int judge_tail(const std::vector<std::vector<float>> & in_one_batch,
+               const std::vector<std::vector<float>> & one_at_a_time) {
+    const int tail          = static_cast<int>(one_at_a_time.size());
+    int       failures      = 0;
+    double    sum_error     = 0.0;
+    double    sum_neighbour = 0.0;
+    for (int i = 0; i < tail; ++i) {
+        const row_judgement row = judge_row(in_one_batch, one_at_a_time, i, i);
+        std::printf(
+            "%s: tail of %d rows, row %d: error %.3g, neighbouring positions %.3g, ratio %.3g %% (limit %g %%), "
+            "top token %zu against %zu\n",
+            row.ok ? "OK" : "FAIL", tail, i, row.error, row.neighbour, 100.0 * row.error / row.neighbour,
+            100.0 * ROW_LIMIT, argmax(in_one_batch[i]), argmax(one_at_a_time[i]));
+        failures += row.ok ? 0 : 1;
+        sum_error += row.error;
+        sum_neighbour += row.neighbour;
+    }
+    const bool sum_ok = sum_error < SUM_LIMIT * sum_neighbour;
+    std::printf("%s: tail of %d rows, sum: errors %.3g, neighbouring positions %.3g, ratio %.3g %% (limit %g %%)\n",
+                sum_ok ? "OK" : "FAIL", tail, sum_error, sum_neighbour, 100.0 * sum_error / sum_neighbour,
+                100.0 * SUM_LIMIT);
+    failures += sum_ok ? 0 : 1;
+
+    // The control: a rule that accepts the next position's row would accept a wrong result.
+    int    accepted = 0;
+    double closest  = 0.0;
+    for (int i = 0; i + 1 < tail; ++i) {
+        const row_judgement row   = judge_row(in_one_batch, one_at_a_time, i, i + 1);
+        const double        ratio = row.error / row.neighbour;
+        closest                   = i == 0 || ratio < closest ? ratio : closest;
+        accepted += row.ok ? 1 : 0;
+    }
+    std::printf(
+        "%s: tail of %d rows, control: %d of %d rows accepted against the next position's row, the closest at "
+        "%.3g %%\n",
+        accepted == 0 ? "OK" : "FAIL", tail, accepted, tail - 1, 100.0 * closest);
+    failures += accepted == 0 ? 0 : 1;
+    return failures;
+}
+
 // One tail width. Returns the number of failures.
 int run_tail(llama_context * ctx, const std::vector<llama_token> & tokens, int tail) {
     const int                       total = N_UBATCH + tail;
@@ -147,15 +216,7 @@ int run_tail(llama_context * ctx, const std::vector<llama_token> & tokens, int t
                     n_layer);
         ++failures;
     }
-    for (int i = 0; i < tail; ++i) {
-        const double error     = nmse(in_one_batch[i], one_at_a_time[i]);
-        const double neighbour = nmse(one_at_a_time[i], one_at_a_time[i == 0 ? 1 : i - 1]);
-        const bool   ok        = error < 0.01 * neighbour;
-        std::printf("%s: tail of %d rows, row %d: error %.3g, neighbouring positions %.3g, top token %zu against %zu\n",
-                    ok ? "OK" : "FAIL", tail, i, error, neighbour, argmax(in_one_batch[i]), argmax(one_at_a_time[i]));
-        failures += ok ? 0 : 1;
-    }
-    return failures;
+    return failures + judge_tail(in_one_batch, one_at_a_time);
 }
 
 }  // namespace
