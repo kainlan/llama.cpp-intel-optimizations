@@ -483,9 +483,10 @@ Where the time goes: a check batch of two tokens costs 3.8 plain tokens, and eac
 mostly the step from one token to two. Read in the code, not profiled: the hybrid decode route takes exactly one token
 (`moe-decode-hostpath.hpp`), and recorded segments are kept for decode steps only. So a check batch runs on the prompt path.
 
-That describes the build measured there. Since 2026-12-25 llama marks a check batch (`src/llama-check-batch.h`): its graph is
-classified as decode, both decode routes accept its 2 to 4 tokens, and its recorded segments are replayed. The draft graph
-also drops the rows without an output before its FFN, so the catch-up on a checked batch reads no experts.
+That describes the build measured there. Since 2026-12-25 llama marks a check batch of a model with experts
+(`src/llama-check-batch.h`): its graph is classified as decode, both decode routes accept its 2 to 4 tokens, and its recorded
+segments are replayed. A dense model's check batch keeps the prompt path (llama.cpp-8873). The draft graph also drops the rows
+without an output before its FFN, so the catch-up on a checked batch reads no experts.
 
 Measured again at `fae10baf3e` (B70, full context, code prompt, 256 tokens, KV room on for plain decode; order plain, 1, 2, 3,
 3, 2, 1, plain; one load an arm, no build running). Both passes are given:

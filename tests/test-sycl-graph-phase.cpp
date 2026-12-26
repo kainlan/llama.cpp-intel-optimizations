@@ -237,23 +237,28 @@ int test_signature_separates_row_counts() {
 }
 
 int test_check_batch_rule() {
-    // (batch tokens, batch outputs, ubatch tokens, ubatch sequences, causal, embeddings, token tree)
+    // (batch tokens, batch outputs, ubatch tokens, ubatch sequences, causal, embeddings, token tree, experts)
     for (uint32_t n = 2; n <= 4; ++n) {
-        CHECK(llama_is_check_batch(n, n, n, 1, true, false, false),
+        CHECK(llama_is_check_batch(n, n, n, 1, true, false, false, true),
               "2 to 4 tokens of one sequence, every one with an output, are a check batch");
     }
-    CHECK(llama_is_check_batch(4, 4, 2, 1, true, false, false), "a ubatch of a check batch split in two is still one");
-    CHECK(!llama_is_check_batch(1, 1, 1, 1, true, false, false), "one token is plain decode, not a check batch");
-    CHECK(!llama_is_check_batch(5, 5, 5, 1, true, false, false), "five tokens are a prompt");
-    CHECK(!llama_is_check_batch(515, 1, 3, 1, true, false, false),
+    CHECK(llama_is_check_batch(4, 4, 2, 1, true, false, false, true),
+          "a ubatch of a check batch split in two is still one");
+    CHECK(!llama_is_check_batch(1, 1, 1, 1, true, false, false, true), "one token is plain decode, not a check batch");
+    CHECK(!llama_is_check_batch(5, 5, 5, 1, true, false, false, true), "five tokens are a prompt");
+    CHECK(!llama_is_check_batch(515, 1, 3, 1, true, false, false, true),
           "a 3-token prompt remainder stays on the prompt path");
-    CHECK(!llama_is_check_batch(3, 1, 3, 1, true, false, false), "a 3-token prompt with one output is a prompt");
-    CHECK(!llama_is_check_batch(4, 4, 4, 4, true, false, false),
+    CHECK(!llama_is_check_batch(3, 1, 3, 1, true, false, false, true), "a 3-token prompt with one output is a prompt");
+    CHECK(!llama_is_check_batch(4, 4, 4, 4, true, false, false, true),
           "four sequences decoding one token each are not marked");
-    CHECK(!llama_is_check_batch(3, 3, 3, 1, true, true, false), "an embedding batch is not marked");
-    CHECK(!llama_is_check_batch(3, 3, 3, 1, false, false, false), "a non-causal batch is not marked");
+    CHECK(!llama_is_check_batch(3, 3, 3, 1, true, true, false, true), "an embedding batch is not marked");
+    CHECK(!llama_is_check_batch(3, 3, 3, 1, false, false, false, true), "a non-causal batch is not marked");
     for (uint32_t n = 2; n <= 4; ++n) {
-        CHECK(!llama_is_check_batch(n, n, n, 1, true, false, true), "a token tree is not marked at any size");
+        CHECK(!llama_is_check_batch(n, n, n, 1, true, false, true, true), "a token tree is not marked at any size");
+    }
+    for (uint32_t n = 2; n <= 4; ++n) {
+        CHECK(!llama_is_check_batch(n, n, n, 1, true, false, false, false),
+              "a model without experts is not marked, its few rows stay on the prompt path");
     }
     return 0;
 }

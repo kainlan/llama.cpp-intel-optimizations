@@ -31,10 +31,10 @@
 // Matmuls rank first so a split that has one is classified exactly as before.
 //
 // One thing outranks all of it. llama marks the graph of a check batch: a llama_decode call of 2 to 4 tokens of one
-// sequence that asks for every token's output, which speculative decoding sends to check a draft
-// (src/llama-check-batch.h holds the rule). Such a graph is classified as decode at any row count, so its splits are
-// keyed as decode splits and its routed matmuls try the decode routes. The mark comes from the caller: a row count
-// alone cannot tell a check batch from the last rows of a prompt, which stay on the prompt path. The calls of
+// sequence that asks for every token's output, which speculative decoding sends to check a draft, on a model with
+// experts (src/llama-check-batch.h holds the rule). Such a graph is classified as decode at any row count: its splits
+// are keyed as decode splits and its routed matmuls try the decode routes. A dense model's stays on the prompt path, as
+// the last rows of a prompt do. A row count alone cannot tell those apart, so the mark is the caller's. The calls of
 // an MTP draft context that carry 1 to 4 tokens have the mark too, a draft step and the catch-up on a checked batch: the
 // first matmul can have several rows per token (qwen4exp projects a row per hyper-connection stream), which rule 1 would
 // read as a prompt.

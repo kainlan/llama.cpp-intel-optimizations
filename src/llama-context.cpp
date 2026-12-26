@@ -7189,7 +7189,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         const bool check_batch =
             llama_is_check_batch(n_tokens_all, n_outputs_all, ubatch.n_tokens, ubatch.n_seqs_unq, cparams.causal_attn,
-                                 cparams.embeddings, !balloc->get_parents().empty());
+                                 cparams.embeddings, !balloc->get_parents().empty(), model.hparams.n_expert > 0);
         const bool draft_call =
             llama_is_draft_call(cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP, n_tokens_all, ubatch.n_seqs_unq);
 

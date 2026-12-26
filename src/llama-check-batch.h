@@ -16,14 +16,20 @@
 // Nor is a batch with a token tree (llama_batch_ext_set_parent()), though it checks a draft too. Its rows are not a
 // chain: branches share positions and must not see each other, which only the attention mask says. The decode paths a
 // marked graph takes at 2 to 4 rows were checked with chains alone, so a tree of any size keeps the prompt path.
+//
+// Nor is a call on a model without experts (expert_model false). The mark opens the decode routes of routed experts
+// (MUL_MAT_ID). A dense model has none, and its few rows are faster on the prompt path: Glimmer Q8 with draft chains of
+// up to 7 tokens ran 2 to 5 % slower on the build that marked its calls of 2 to 4 than on the one before
+// (llama.cpp-8873).
 inline bool llama_is_check_batch(uint32_t n_tokens_batch,
                                  uint32_t n_outputs_batch,
                                  uint32_t n_tokens_ubatch,
                                  uint32_t n_seqs_ubatch,
                                  bool     causal_attn,
                                  bool     embeddings,
-                                 bool     token_tree) {
-    return causal_attn && !embeddings && !token_tree && n_tokens_batch >= 2 && n_tokens_batch <= 4 &&
+                                 bool     token_tree,
+                                 bool     expert_model) {
+    return expert_model && causal_attn && !embeddings && !token_tree && n_tokens_batch >= 2 && n_tokens_batch <= 4 &&
            n_outputs_batch == n_tokens_batch && n_tokens_ubatch >= 2 && n_seqs_ubatch == 1;
 }
 
