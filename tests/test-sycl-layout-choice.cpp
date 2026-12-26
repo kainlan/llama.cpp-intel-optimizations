@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <vector>
 #ifndef GGML_SYCL_WARP_SIZE
@@ -17,6 +18,7 @@
 #endif
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/ggml-sycl-test.hpp"
+#include "ggml-sycl/moe-mmvq-tables.hpp"
 #include "ggml-sycl/moe-stream-plan.hpp"
 #include "ggml-sycl/soa-reorder-types.hpp"
 #include "ggml-sycl/unified-cache.hpp"
@@ -7585,6 +7587,137 @@ static bool run_planned_layout_materializable_test() {
     return true;
 }
 
+// llama.cpp-fqkw: decode reads an expert in the layout the planner gave it, so every (type, layout) the planner gives a
+// device-resident expert of an admitted MUL_MAT_ID type needs a row in moe_mmvq_capability_supports_layout, or decode
+// is refused at the first token. Swept through the real planner: one card with and without XMX, and two cards. A pair
+// with no row is listed here, and the change that writes its kernel deletes the line.
+struct expert_decode_gap {
+    ggml_type        type;
+    ggml_layout_mode layout;
+};
+
+// The planner loads a second card's Q4_0 experts SOA for the secondary executor; the card's own retained-decode table
+// has no SOA kernel for them.
+static constexpr expert_decode_gap k_secondary_card_decode_gaps[] = {
+    { GGML_TYPE_Q4_0, GGML_LAYOUT_SOA },
+};
+
+static bool run_planned_expert_layout_has_decode_kernel_test() {
+    constexpr int     n_layers = 4;
+    constexpr int     n_exps   = 4;
+    constexpr int64_t nrows    = 64;
+    constexpr size_t  budget   = 64ull * 1024ull * 1024ull * 1024ull;
+
+    bool   ok                                                = true;
+    size_t primary_seen                                      = 0;
+    size_t second_seen                                       = 0;
+    bool   gap_seen[std::size(k_secondary_card_decode_gaps)] = {};
+
+    const auto check = [&](const ggml_sycl::placement_plan & plan, ggml_type type, const char * where) {
+        for (const ggml_sycl::placement_entry & entry : plan.entries) {
+            if (entry.expert_id < 0 || !entry.on_device) {
+                continue;
+            }
+            const bool secondary = entry.target_device != 0;
+            (secondary ? second_seen : primary_seen)++;
+            if (moe_mmvq_capability_supports_layout(type, entry.layout)) {
+                continue;
+            }
+            bool listed = false;
+            for (size_t g = 0; secondary && g < std::size(k_secondary_card_decode_gaps); ++g) {
+                if (k_secondary_card_decode_gaps[g].type == type &&
+                    k_secondary_card_decode_gaps[g].layout == entry.layout) {
+                    gap_seen[g] = true;
+                    listed      = true;
+                }
+            }
+            if (!listed) {
+                printf("FAIL: %s: the planner gives card %d a %s expert in layout %d, which decode has no kernel for\n",
+                       where, entry.target_device, ggml_type_name(type), (int) entry.layout);
+                ok = false;
+                return;
+            }
+        }
+    };
+
+    for (const bool xmx : { true, false }) {
+        ggml_sycl_device_info info = make_mock_sycl_info(2);
+        for (int d = 0; d < 2; ++d) {
+            info.devices[d].xmx_caps.supported = xmx;
+        }
+        ggml_sycl::test_sycl_info_override_guard info_guard(info);
+
+        for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
+            const ggml_type type = static_cast<ggml_type>(t);
+            if (!moe_mmvq_admission_supports_type(type)) {
+                continue;
+            }
+            const int64_t ncols = static_cast<int64_t>(ggml_blck_size(type)) * 8;
+
+            std::vector<ggml_sycl::placement_tensor_info> inventory;
+            for (int il = 0; il < n_layers; ++il) {
+                for (const char * role : { "gate", "up", "down" }) {
+                    ggml_sycl::placement_tensor_info tensor(
+                        "blk." + std::to_string(il) + ".ffn_" + role + "_exps.weight", 0);
+                    tensor.type  = type;
+                    tensor.ne[0] = ncols;
+                    tensor.ne[1] = nrows;
+                    tensor.ne[2] = n_exps;
+                    tensor.ne[3] = 1;
+                    tensor.size  = ggml_row_size(type, ncols) * static_cast<size_t>(nrows) * n_exps;
+                    inventory.push_back(tensor);
+                }
+            }
+
+            ggml_sycl::placement_kv_info kv_info{};
+            kv_info.n_ubatch = 512;
+            check(ggml_sycl::compute_placement_plan(inventory, budget, 0, kv_info, nullptr, n_exps,
+                                                    ggml_sycl::host_ledger_budget()),
+                  type, xmx ? "one card with XMX" : "one card without XMX");
+
+            const std::vector<ggml_sycl::device_budget> devices = {
+                { 0, budget, budget, 1.0, true },
+                { 1, budget, budget, 1.0, true },
+            };
+            check(ggml_sycl::compute_multi_device_plan(devices, inventory, n_layers, ggml_sycl::multi_gpu_mode::LAYER,
+                                                       kv_info, nullptr, n_exps, ggml_sycl::host_ledger_budget()),
+                  type, xmx ? "two cards with XMX" : "two cards without XMX");
+
+            // A first card that holds only half the experts, so the second card gets some.
+            size_t total = 0;
+            for (const ggml_sycl::placement_tensor_info & tensor : inventory) {
+                total += tensor.size;
+            }
+            const std::vector<ggml_sycl::device_budget> split = {
+                { 0, total / 2, total / 2, 1.0, true },
+                { 1, budget,    budget,    1.0, true },
+            };
+            check(ggml_sycl::compute_multi_device_plan(split, inventory, n_layers, ggml_sycl::multi_gpu_mode::LAYER,
+                                                       kv_info, nullptr, n_exps, ggml_sycl::host_ledger_budget()),
+                  type, xmx ? "two cards, first one short, with XMX" : "two cards, first one short, without XMX");
+        }
+    }
+
+    // Positive controls: both cards held experts, and every listed gap is still one the planner makes.
+    if (primary_seen == 0 || second_seen == 0) {
+        printf("FAIL: vacuous expert sweep: %zu primary-card entries, %zu second-card entries\n", primary_seen,
+               second_seen);
+        ok = false;
+    }
+    for (size_t g = 0; g < std::size(k_secondary_card_decode_gaps); ++g) {
+        if (!gap_seen[g]) {
+            printf("FAIL: %s layout %d is no longer a second-card decode gap; delete it from the list\n",
+                   ggml_type_name(k_secondary_card_decode_gaps[g].type), (int) k_secondary_card_decode_gaps[g].layout);
+            ok = false;
+        }
+    }
+    if (ok) {
+        printf("PASS: every planned expert layout has a decode kernel (%zu entries, %zu on a second card)\n",
+               primary_seen + second_seen, second_seen);
+    }
+    return ok;
+}
+
 int main(int argc, char ** argv) {
     // ctest sycl-layout-choice-q8-dense-aos runs this case alone, under GGML_SYCL_Q8_DENSE_AOS=1.
     if (argc > 1 && std::strcmp(argv[1], "unnamed-dense-under-aos") == 0) {
@@ -7668,6 +7801,8 @@ int main(int argc, char ** argv) {
         mock_ok = run_multi_device_no_p2p_cohesive_moe_layer_test() && mock_ok;
         mock_ok = run_regression_guard_policy_test() && mock_ok;
     }
+    // Its own device infos, with and without XMX, so it runs outside the shared mock's guard.
+    mock_ok = run_planned_expert_layout_has_decode_kernel_test() && mock_ok;
     // Its own device-info overrides (1 and 2 exposed of 2 physical), so it runs outside the shared mock's guard.
     mock_ok = run_multi_device_mmid_owner_exposure_test() && mock_ok;
     // Its own device info with a direct peer path, for the same reason.

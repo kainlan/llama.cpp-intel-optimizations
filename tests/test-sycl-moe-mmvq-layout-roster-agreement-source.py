@@ -165,8 +165,8 @@ non-AOS under a non-AOS-target guard). Constraining storage by kernel
 availability would invert the ruling that weights are materialized in the
 layout optimal for the residency they are in -- kernel availability is the
 right authority for ADVERTISEMENT, not for STORAGE. Do not "fix" that site by
-widening this gate to common.hpp; the endgame item (a layout-aware Q6_K _id
-launcher, generalized) is tracked separately, post-merge, per the ruling.
+widening this gate to common.hpp; the SOA _id kernel serves Q8_0 and Q6_K
+(mul_mat_vec_q_q8_1_soa_id_kernel), and Q4_0 has none.
 
 The exemption is SITE-scoped (the get_optimal function body), not FILE-scoped
 -- common.hpp is otherwise fully covered by the broad enumeration check, so a

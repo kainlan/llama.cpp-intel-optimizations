@@ -7385,6 +7385,72 @@ set_tests_properties(test-moe-decode-q8-0-soa-mutant-wrong-scale PROPERTIES
 )
 endif() # private SYCL backend fixture
 
+# The Q6_K sibling of test-moe-decode-q8-0-soa: the planner materializes Q6_K experts SOA on every card, so decode
+# must run them there. Same fixture, same pass conditions (NMSE <= 5e-4 and max difference <= 1.0 against the CPU, the
+# preload's layout=soa line, no refusal line, the dispatcher and pointer table each case names). Pinned to the B50; a
+# run with no SYCL GPU, or with GGML_SYCL_WEIGHTS_EVICTABLE off, exits 77. It loads a planned model onto the card, so
+# it carries the `model` label, which the full sweep excludes.
+if (NOT GGML_BACKEND_DL)
+add_executable(test-moe-decode-q6-k-soa
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-moe-decode-q6-k-soa.cpp
+)
+target_include_directories(test-moe-decode-q6-k-soa PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-moe-decode-q6-k-soa PRIVATE "-fsycl" "-Wno-narrowing")
+target_link_options(test-moe-decode-q6-k-soa PRIVATE "-fsycl")
+target_link_libraries(test-moe-decode-q6-k-soa PRIVATE ggml-base ggml ggml-cpu ggml-sycl)
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-moe-decode-q6-k-soa PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+set_target_properties(test-moe-decode-q6-k-soa PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME test-moe-decode-q6-k-soa COMMAND test-moe-decode-q6-k-soa)
+set_tests_properties(test-moe-decode-q6-k-soa PROPERTIES
+    LABELS "sycl;moe;device;B50;model"
+    SKIP_RETURN_CODE 77
+    RUN_SERIAL TRUE
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 600
+)
+endif() # static SYCL backend fixture
+
+# The positive control of test-moe-decode-q6-k-soa: the same source linked against the private backend objects, with
+# the Q6_K SOA MUL_MAT_ID kernel's planted fault switched on (every block reads the next block's scales). It passes
+# only when the kernel announced the fault and then prompt-batched (on the per-expert table), decode-base and
+# decode-ids-table (on the per-expert table) failed on NMSE, in that output order. No SKIP_RETURN_CODE: a run that
+# skips prints none of those lines and fails, never reading as a kill. It loads the same planned models, so it carries
+# the `model` label too.
+if (NOT GGML_BACKEND_DL)
+add_executable(test-moe-decode-q6-k-soa-mutant-wrong-scale
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-moe-decode-q6-k-soa.cpp
+)
+target_include_directories(test-moe-decode-q6-k-soa-mutant-wrong-scale PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+)
+# The fault is compiled only into the private backend objects; the ordinary DSO carries none of it.
+target_link_libraries(test-moe-decode-q6-k-soa-mutant-wrong-scale PRIVATE ggml-sycl-private-fixtures)
+set_target_properties(test-moe-decode-q6-k-soa-mutant-wrong-scale PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+string(CONCAT _q6_k_soa_mutant_regex
+    "\\[MMVQ-MUTANT\\] q6_K-soa-id wrong-scale-block active.*"
+    "CASE name=prompt-batched [^\n]* table=ids [^\n]*-> FAIL: nmse.*"
+    "CASE name=decode-base [^\n]*-> FAIL: nmse.*"
+    "CASE name=decode-ids-table [^\n]* table=ids [^\n]*-> FAIL: nmse")
+add_test(NAME test-moe-decode-q6-k-soa-mutant-wrong-scale COMMAND test-moe-decode-q6-k-soa-mutant-wrong-scale)
+set_tests_properties(test-moe-decode-q6-k-soa-mutant-wrong-scale PROPERTIES
+    LABELS "sycl;moe;device;B50;mutant;model"
+    RUN_SERIAL TRUE
+    ENVIRONMENT "GGML_SYCL_TEST_MUTANT_Q6_K_SOA_ID=wrong-scale-block;ONEAPI_DEVICE_SELECTOR=level_zero:1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 600
+    PASS_REGULAR_EXPRESSION "${_q6_k_soa_mutant_regex}"
+)
+endif() # private SYCL backend fixture
+
 # Mixed residency for Q1_0 and NVFP4 experts: on a planned model whose plan the fixture edits to put 7 of 16 experts on
 # the host, each MUL_MAT_ID op runs on the MMID direct route, its card experts in the route's device kernel and its host
 # experts in the route's host leg (the HOST_CPU recipe), at 1, 7 and 512 tokens, on the gate (ne11 1) and down (ne11 4)
