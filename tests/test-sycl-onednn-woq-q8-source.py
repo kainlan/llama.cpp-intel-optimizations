@@ -702,8 +702,8 @@ def test_q8_0_soa_fp32_read_holds_the_plane_and_runs_the_header_kernel():
     assert_statements(
         body,
         [
-            "ggml_sycl::mem_handle owner = ggml_sycl_own_soa_plane(src0, ctx.device, loaded, &plane);",
-            "ggml_sycl::retain_handles_until_event({ std::move(owner) }, std::move(read_done));",
+            "ggml_sycl::mem_handle plane_owner = ggml_sycl_own_soa_plane(src0, ctx.device, loaded, &plane);",
+            "ggml_sycl::retain_handles_until_event({ std::move(plane_owner) }, std::move(plane_read_done));",
         ],
         "the fp32 SOA read holds the plane's owner until the kernel's reads complete",
     )
