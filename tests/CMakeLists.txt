@@ -4525,6 +4525,27 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
         )
     endforeach()
 
+    # llama.cpp-54rz: the Q4_K int4 few-row route (GGML_SYCL_Q4_K_INT4_ROWS=1) on one-scale weights the test makes: each
+    # row of a product of up to 63 rows in the bits of the one-row product, the refusals, a shared activation and replay.
+    # It loads no model. Battlemage G31 or G21 only (exit 77 elsewhere).
+    add_executable(test-sycl-q4-k-int4-rows-backend test-sycl-q4-k-int4-rows-backend.cpp)
+    target_link_libraries(test-sycl-q4-k-int4-rows-backend PRIVATE ggml-sycl-private-fixtures)
+    target_include_directories(test-sycl-q4-k-int4-rows-backend PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_definitions(test-sycl-q4-k-int4-rows-backend PRIVATE
+        GGML_SYCL_WARP_SIZE=32
+        GGML_SYCL_PRIVATE_TESTING=1)
+    target_compile_options(test-sycl-q4-k-int4-rows-backend PRIVATE "-fsycl" "-Wno-narrowing")
+    target_link_options(test-sycl-q4-k-int4-rows-backend PRIVATE "-fsycl")
+    add_test(NAME test-sycl-q4-k-int4-rows-backend COMMAND $<TARGET_FILE:test-sycl-q4-k-int4-rows-backend>)
+    set_tests_properties(test-sycl-q4-k-int4-rows-backend PROPERTIES
+        LABELS "sycl;mmvq;quant;device;gpu-serial"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77
+        TIMEOUT 900
+    )
+
     # llama.cpp-ceoz: several activation rows over a Q4_K weight in one MMVQ launch give the bits of one launch a row.
     # It builds the kernel bodies of ggml-sycl/mmvq-rows-kernels.hpp for itself and runs them on the SYCL CPU device: no
     # model, no card, and no backend library, whose spir64 module of the MMVQ kernels does not compile for a CPU. The

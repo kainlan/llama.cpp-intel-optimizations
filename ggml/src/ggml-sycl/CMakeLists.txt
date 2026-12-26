@@ -86,11 +86,11 @@ endif()
 file(GLOB   GGML_SOURCES_SYCL "*.cpp")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_joint_matrix.*\\.cpp$")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_tensor_parallel\\.cpp$")
-# q4-prompt.cpp is the Q4_K prompt projection kernels, norm-prompt.cpp the fused norm kernel that feeds them and
-# q4-int8-prompt.cpp the 8-bit FFN product (the default, GGML_SYCL_PP_FFN_INT8=0 turns it off): their
-# own shared library when the AOT large-GRF link is available (ggml-sycl-prompt, below), else compiled into ggml-sycl
-# there.
-list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "/(q4|norm)-prompt\\.cpp$|/q4-int8-prompt\\.cpp$")
+# q4-prompt.cpp is the Q4_K prompt projection kernels, norm-prompt.cpp the fused norm kernel that feeds them,
+# q4-int8-prompt.cpp the 8-bit FFN product (the default, GGML_SYCL_PP_FFN_INT8=0 turns it off) and q4-int4-rows.cpp
+# the few-row int4 product (off unless GGML_SYCL_Q4_K_INT4_ROWS=1): their own shared library when the AOT large-GRF
+# link is available (ggml-sycl-prompt, below), else compiled into ggml-sycl there.
+list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "/(q4|norm)-prompt\\.cpp$|/q4-int8-prompt\\.cpp$|/q4-int4-rows\\.cpp$")
 
 if (GGML_SYCL_MMQ_XMX)
     message(STATUS "Compiling with experimental GGML_SYCL_MMQ_XMX kernels.")
@@ -273,6 +273,18 @@ if (BUILD_TESTING)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_test(NAME test-sycl-q4-int8-plan COMMAND test-sycl-q4-int8-plan)
     set_tests_properties(test-sycl-q4-int8-plan PROPERTIES LABELS "sycl;fusion;host")
+
+    # The Q4_K int4 few-row route (GGML_SYCL_Q4_K_INT4_ROWS, llama.cpp-54rz): its host decisions (q4-int4-plan.hpp)
+    # and the kernel's thread program (q4-int4-tile.hpp) over host operations. ggml-base only, for ggml's Q4_K decoding.
+    add_executable(test-sycl-q4-int4
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-q4-int4.cpp)
+    target_include_directories(test-sycl-q4-int4 PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
+    target_link_libraries(test-sycl-q4-int4 PRIVATE ggml-base)
+    set_target_properties(test-sycl-q4-int4 PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME test-sycl-q4-int4 COMMAND test-sycl-q4-int4)
+    set_tests_properties(test-sycl-q4-int4 PROPERTIES LABELS "sycl;fusion;host")
 
     # The FILE_MAPPED tier's raw file-mapping primitives (llama.cpp-5efe C2). file-mapping.cpp includes no SYCL
     # header, so this target links it alone: no device, no model, no ggml. The test needs POSIX (mmap, /proc/self/maps),
@@ -1269,6 +1281,9 @@ endif()
 # translation unit is compiled with -fp-model=precise (so is norm-prompt.cpp, the fused norm kernel); icpx defaults to fast, which contracts and reassociates.
 # No other file in this target changes its flags.
 set_source_files_properties(q4-prompt.cpp norm-prompt.cpp q4-int8-prompt.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+# The few-row int4 product (q4-int4-rows.cpp) rounds its activations with a correctly rounded division, so the int8
+# values are those of the host reference; its kernels are otherwise built like the prompt kernels.
+set_source_files_properties(q4-int4-rows.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise;-foffload-fp32-prec-div")
 
 if (WIN32)
     # To generate a Visual Studio solution, using Intel C++ Compiler for ggml-sycl is mandatory
@@ -1457,9 +1472,10 @@ target_link_options(ggml-sycl PRIVATE ${_ggml_sycl_device_link_options})
 # -ze-opt-large-grf-kernel does not either: without the auto large-GRF mode those kernels come out at 128 registers
 # with about 10 KiB of scratch spill per thread. The mode lets IGC retry a spilling kernel with 256 registers, so on
 # a device link it recompiles every kernel of that link that spills at 128. It therefore goes on a link of its own:
-# ggml-sycl-prompt holds the prompt kernels and nothing else (further prompt kernels join it), and the device code
-# of ggml-sycl stays as it was. It is always a shared library, whatever BUILD_SHARED_LIBS says, because a static
-# archive has no device link of its own. Only the G31 image gets the mode; G21 is left alone.
+# ggml-sycl-prompt holds the prompt kernels and the few-row int4 kernels (q4-int4-rows.cpp) and nothing else, and
+# the device code of ggml-sycl stays as it was. It is always a shared library, whatever BUILD_SHARED_LIBS says,
+# because a static archive has no device link of its own. The G31 and G21 images both get the mode: the int4 kernels
+# run on both cards, the other kernels of the library are launched on the G31 alone.
 #
 # It needs the BMG AOT targets (the option names a BMG target) and Linux (its entry points are exported by default
 # symbol visibility, with no dllexport). Without them q4-prompt.cpp is compiled into ggml-sycl and the kernels run at
@@ -1467,7 +1483,8 @@ target_link_options(ggml-sycl PRIVATE ${_ggml_sycl_device_link_options})
 if (GGML_SYCL_BMG_AOT_ENABLED AND GGML_SYCL_TARGET STREQUAL "INTEL" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_library(ggml-sycl-prompt SHARED q4-prompt.cpp q4-prompt.hpp q4-prompt-split.hpp xmx-compat.hpp
                                         norm-prompt.cpp norm-prompt.hpp norm-prompt-plan.hpp
-                                        q4-int8-prompt.cpp q4-int8-prompt.hpp q4-int8-plan.hpp)
+                                        q4-int8-prompt.cpp q4-int8-prompt.hpp q4-int8-plan.hpp
+                                        q4-int4-rows.cpp q4-int4-rows.hpp q4-int4-tile.hpp q4-int4-plan.hpp)
     set_target_properties(ggml-sycl-prompt PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         VERSION ${GGML_VERSION}
@@ -1492,7 +1509,8 @@ if (GGML_SYCL_BMG_AOT_ENABLED AND GGML_SYCL_TARGET STREQUAL "INTEL" AND CMAKE_SY
         "SHELL:-Xspirv-translator=intel_gpu_bmg_g21 -spirv-ext=+SPV_INTEL_split_barrier"
         "SHELL:-Xspirv-translator=intel_gpu_bmg_g31 -spirv-ext=+SPV_INTEL_split_barrier"
         ${_ggml_sycl_device_link_options}
-        "SHELL:-Xsycl-target-backend=intel_gpu_bmg_g31 -options -Xsycl-target-backend=intel_gpu_bmg_g31 -ze-opt-enable-auto-large-GRF-mode")
+        "SHELL:-Xsycl-target-backend=intel_gpu_bmg_g31 -options -Xsycl-target-backend=intel_gpu_bmg_g31 -ze-opt-enable-auto-large-GRF-mode"
+        "SHELL:-Xsycl-target-backend=intel_gpu_bmg_g21 -options -Xsycl-target-backend=intel_gpu_bmg_g21 -ze-opt-enable-auto-large-GRF-mode")
     if (GGML_SYCL_CPU_DEVICE)
         target_link_options(ggml-sycl-prompt PRIVATE
             "SHELL:-Xspirv-translator=spir64_x86_64 -spirv-ext=+SPV_INTEL_split_barrier")
@@ -1513,7 +1531,7 @@ if (GGML_SYCL_BMG_AOT_ENABLED AND GGML_SYCL_TARGET STREQUAL "INTEL" AND CMAKE_SY
     endif()
     target_link_libraries(ggml-sycl PRIVATE ggml-sycl-prompt)
 else()
-    target_sources(ggml-sycl PRIVATE q4-prompt.cpp norm-prompt.cpp q4-int8-prompt.cpp)
+    target_sources(ggml-sycl PRIVATE q4-prompt.cpp norm-prompt.cpp q4-int8-prompt.cpp q4-int4-rows.cpp)
 endif()
 
 # Link against oneDNN (primary math backend for Intel targets)

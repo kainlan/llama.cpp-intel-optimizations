@@ -199,6 +199,9 @@ FILES = [
     # (ggml-sycl.cpp, fusion site bit 10) on the default route for the chain of the 6656-wide model it names, at the same
     # row counts
     "norm-prompt.cpp",
+    # the Q4_K int4 few-row product: the graph walk calls ggml_sycl_q4_int4_try (ggml-sycl.cpp) for 1 to 63 rows of a
+    # Q4_K weight. Opt-in (GGML_SYCL_Q4_K_INT4_ROWS=1), kept on the list so the route stays censused
+    "q4-int4-rows.cpp",
     # quantized_allreduce, called by ggml_sycl_mul_mat_tp_row_parallel_post (ggml-sycl.cpp), which ggml_sycl_mul_mat
     # calls on every MUL_MAT; it runs for a TP-sharded row-parallel weight, where the quantized all-reduce is on by
     # default (GGML_SYCL_QUANT_ALLREDUCE unset reads as 1). Listed by the rule that already censuses that function's
@@ -523,6 +526,11 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:moe-sort.hpp:moe_sort_tokens_by_expert": (1, MOE_XMX),
     "shortcut:moe-xmx.hpp:extract_q8_0_scales": (1, MOE_XMX),
     "shortcut:pad.cpp:pad_f32_sycl": (1, shortcut("PAD")),
+    "shortcut:q4-int4-rows.cpp:launch":
+        (1, shortcut("the int4 few-row Q4_K product, timed by ggml_sycl_q4_int4_try from the returned event")),
+    "shortcut:q4-int4-rows.cpp:round_max": (1, shortcut("the int4 rounding's block maxima, not timed")),
+    "shortcut:q4-int4-rows.cpp:round_quantize":
+        (1, shortcut("the int4 rounding to int8, timed by ggml_sycl_q4_int4_try from the returned event")),
     "shortcut:q4-int8-prompt.cpp:launch":
         (1, shortcut("the 8-bit joint gate and up with the SwiGLU, and the 8-bit down")),
     "shortcut:q4-int8-prompt.cpp:quantize": (1, shortcut("the activation rounding to int8")),
