@@ -642,6 +642,11 @@ private:
         ggml_tensor * k(llama_kv_intent intent) const { return get(k_host, k_room, intent); }
         ggml_tensor * v(llama_kv_intent intent) const { return get(v_host, v_room, intent); }
 
+        // k_rot and v_rot of the current form, for a graph
+        ggml_tensor * k_rot_graph() const { return get(k_rot, k_rot_room, LLAMA_KV_INTENT_GRAPH); }
+
+        ggml_tensor * v_rot_graph() const { return get(v_rot, v_rot_room, LLAMA_KV_INTENT_GRAPH); }
+
         // one stream of the host tensors, for reading or writing its bytes
         ggml_tensor * k_stream(uint32_t s) const { take_back(); return k_host_stream[s]; }
         ggml_tensor * v_stream(uint32_t s) const { take_back(); return v_host_stream[s]; }
@@ -655,7 +660,11 @@ private:
         size_t    nbytes_v() const { return v_host ? ggml_nbytes(v_host) : 0; }
 
         llama_kv_room * get_room() const { return room; }
-        void detach_room() { room = nullptr; k_room = nullptr; v_room = nullptr; }
+
+        void detach_room() {
+            room   = nullptr;
+            k_room = v_room = k_rot_room = v_rot_room = nullptr;
+        }
 
     private:
         friend class llama_kv_room;
@@ -673,6 +682,9 @@ private:
         llama_kv_room * room   = nullptr;
         ggml_tensor *   k_room = nullptr;
         ggml_tensor *   v_room = nullptr;
+
+        ggml_tensor * k_rot_room = nullptr;
+        ggml_tensor * v_rot_room = nullptr;
     };
 
     llama_kv_room * room = nullptr;

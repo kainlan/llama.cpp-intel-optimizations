@@ -64,6 +64,10 @@ llama_hparams llama_kv_idx_hparams(const llama_hparams & hparams) {
     return hp;
 }
 
+ggml_type llama_kv_idx_type(llm_arch arch, ggml_type type_k) {
+    return arch == LLM_ARCH_QWEN4EXP ? GGML_TYPE_F16 : type_k;
+}
+
 // The kinds whose caches hold tensors the shape structs have no place for (an indexer key cache, the DSV4
 // compressor state). Named, so a publisher refuses by the name instead of publishing a guess.
 const char * llama_memory_kind_unsupported(llama_memory_kind kind) {
@@ -117,6 +121,7 @@ llama_kv_layer_shapes_result llama_kv_layer_shapes(const llama_model &         m
 
     res.type_k   = params_mem.type_k;
     res.type_v   = params_mem.type_v;
+    res.type_idx = llama_kv_idx_type(model.arch, params_mem.type_k);
     res.v_trans  = !cparams.flash_attn;
     res.no_alloc = params_mem.no_alloc || model.no_alloc();
     res.n_stream = cparams.kv_unified ? 1 : cparams.n_seq_max;

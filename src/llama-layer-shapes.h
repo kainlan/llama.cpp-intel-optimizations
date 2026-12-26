@@ -78,6 +78,10 @@ const char * llama_memory_kind_unsupported(llama_memory_kind kind);
 // layer, no rotation (the cached keys are raw), and an MLA-shaped cache so it holds no V.
 llama_hparams llama_kv_idx_hparams(const llama_hparams & hparams);
 
+// The element type of the indexer key cache of a context whose K type is `type_k`. qwen4exp caches its keys and pooled
+// keys in f16 whatever -ctk says, as its k-pool kernels and saved state read them so; the other indexers follow type_k.
+ggml_type llama_kv_idx_type(llm_arch arch, ggml_type type_k);
+
 // One layer of one llama_kv_cache.
 struct llama_kv_layer_shape {
     uint32_t n_embd_k_gqa  = 0;
@@ -114,6 +118,7 @@ llama_kv_layer_decision llama_kv_layer_decide(const llama_hparams &             
 struct llama_kv_layer_shapes_result {
     ggml_type type_k   = GGML_TYPE_F16;
     ggml_type type_v   = GGML_TYPE_F16;
+    ggml_type type_idx = GGML_TYPE_F16;  // llama_kv_idx_type() of the arch and type_k
     bool      v_trans  = false;
     bool      no_alloc = false;
     bool      sidecar  = false;  // the backend, not llama, knows whether it keeps a packed-K sidecar
@@ -126,7 +131,7 @@ struct llama_kv_layer_shapes_result {
     // indexed by the model's layer index, size n_layer_all (empty when there is no KV cache)
     std::vector<llama_kv_layer_shape> layers;
 
-    // The indexer key cache of a llama_memory_hybrid_idx: K only (n_embd_v_gqa 0), of type_k, over the same
+    // The indexer key cache of a llama_memory_hybrid_idx: K only (n_embd_v_gqa 0), of type_idx, over the same
     // cells and streams as `layers`. Indexed like `layers`; empty when the memory has no indexer cache.
     std::vector<llama_kv_layer_shape> layers_idx;
 };

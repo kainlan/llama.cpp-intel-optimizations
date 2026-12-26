@@ -41,6 +41,9 @@ static constexpr uint32_t ROOM_CELLS   = 256;  // the padded KV length of a shor
 static constexpr uint32_t ROOM_N_LAYER = 2;
 static constexpr uint32_t ROOM_POOLED  = 4;    // indexer_head_size: the pooled key at the end of an indexer row
 
+// the K and V type of the room cases, which run once with each; the indexer is F16
+static ggml_type room_type = GGML_TYPE_F16;
+
 struct room_io_write : llama_io_write_i {
     std::vector<uint8_t> data;
 
@@ -127,9 +130,9 @@ static std::unique_ptr<llama_memory_hybrid_idx> room_memory(const llama_model & 
         return false;
     };
 
-    auto mem = std::make_unique<llama_memory_hybrid_idx>(model, false, GGML_TYPE_F16, GGML_TYPE_F16, false,
-                                                         ROOM_KV_SIZE, 0, LLAMA_SWA_TYPE_NONE, GGML_TYPE_F16,
-                                                         GGML_TYPE_F16, 2, 2, 0, false, false, true, all, none, all);
+    auto mem = std::make_unique<llama_memory_hybrid_idx>(model, false, room_type, room_type, false, ROOM_KV_SIZE, 0,
+                                                         LLAMA_SWA_TYPE_NONE, GGML_TYPE_F16, GGML_TYPE_F16, 2, 2, 0,
+                                                         false, false, true, all, none, all);
     if (with_room) {
         GGML_ASSERT(mem->room_create(ggml_backend_cpu_buffer_type(), ROOM_CELLS));
     }
@@ -476,14 +479,22 @@ static void room_set_env(const char * name, const char * value) {
 #endif
 }
 
+// a room holds one buffer a layer, and one more for the rotation matrices that a quantized type turns on
+static int room_buffers_expected() {
+    return (int) ROOM_N_LAYER + (ggml_is_quantized(room_type) ? 1 : 0);
+}
+
 static void test_decode_room() {
     // a room reads its hooks when it is made: a caller's environment must not change what is tested here
+    room_set_env("LLAMA_ATTN_ROT_DISABLE", nullptr);
     room_set_env("GGML_SYCL_KV_DECODE_ROOM_HOST", nullptr);
     room_set_env("GGML_SYCL_KV_DECODE_ROOM_MOVE_EVERY", nullptr);
     room_set_env("GGML_SYCL_KV_DECODE_ROOM_SHADOW", nullptr);
 
     std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_QWEN4EXP, llama_model_default_params()));
     init_model(*model, ROOM_N_LAYER);
+    // a head of a quantized type is a whole number of blocks
+    model->hparams.n_embd_head_k_full = model->hparams.n_embd_head_v_full = ggml_blck_size(room_type) > 1 ? 64 : 4;
     model->hparams.indexer_head_size = ROOM_POOLED;
     model->hparams.indexer_kpool     = 2;
     model->hparams.indexer_kpool_row = 2;
@@ -754,10 +765,10 @@ static void test_decode_room() {
         buft.iface.alloc_buffer              = room_alloc_limited;
 
         auto mem          = room_memory(*model, false);
-        room_buffers_left = ROOM_N_LAYER - 1;
+        room_buffers_left = room_buffers_expected() - 1;
         room_expect(!mem->room_create(&buft, ROOM_CELLS) && mem->get_room() == nullptr,
                     "a room came up without a buffer for every layer", "too few buffers");
-        room_buffers_left = ROOM_N_LAYER;
+        room_buffers_left = room_buffers_expected();
         room_expect(mem->room_create(&buft, ROOM_CELLS), "no room with a buffer for every layer", "too few buffers");
     }
 
@@ -883,7 +894,7 @@ static void test_decode_room() {
         }
         m.dev.reset();
         room_expect(n_drops == 1, "the recordings were not dropped exactly once", m.name);
-        room_expect(room_buffers_freed == (int) ROOM_N_LAYER, "not every buffer of the room was freed", m.name);
+        room_expect(room_buffers_freed == room_buffers_expected(), "not every buffer of the room was freed", m.name);
         room_expect(used == copies, "a release copied cells back", m.name);
     }
 
@@ -1092,7 +1103,12 @@ int main() {
 
     llama_backend_init();
 
-    test_decode_room();
+    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_NVFP4 }) {
+        room_type = type;
+        fprintf(stderr, "decode room with %s K and V\n", ggml_type_name(type));
+        test_decode_room();
+    }
+    room_type = GGML_TYPE_F16;
 
     {
         std::string errors;
@@ -1257,7 +1273,7 @@ int main() {
         for (ggml_backend_dev_t dev : { cpu, (ggml_backend_dev_t) nullptr }) {
             for (ggml_type type :
                  { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0,
-                   GGML_TYPE_Q4_1, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1 }) {
+                   GGML_TYPE_Q4_1, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_NVFP4 }) {
                 GGML_ASSERT(llama_kv_cache_type_writable(dev, cpu_buft, type));
             }
             GGML_ASSERT(!llama_kv_cache_type_writable(dev, cpu_buft, GGML_TYPE_IQ2_XXS));

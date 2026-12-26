@@ -53,10 +53,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
-        return new llama_kv_cache(
-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
-            kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
+        return new llama_kv_cache(model, no_alloc, hparams_idx, llama_kv_idx_type(model.arch, type_k), type_v, v_trans,
+                                  offload, unified, kv_size, n_seq_max, n_swa, swa_type, nullptr, filter_idx, nullptr,
+                                  nullptr, "idx_");
     }()) {
     if (no_alloc || !llama_kv_room_arch(model.arch)) {
         return;

@@ -390,7 +390,7 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
     std::map<uint32_t, std::vector<std::pair<llama_kv_cache *, llama_kv_cache::kv_layer *>>> by_layer;
 
     for (llama_kv_cache * cache : caches) {
-        // the copies are made cell by cell over one stream of untransposed F16 rows
+        // the copies are made cell by cell over one stream of untransposed rows, of the types the layer has
         if (cache->n_stream != 1 || cache->v_trans) {
             return nullptr;
         }
@@ -398,8 +398,12 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
         n_cells = std::min(n_cells, cache->get_size());
 
         for (auto & layer : cache->layers) {
-            // an indexer cache has no V
-            if (layer.shared || layer.type_k() != GGML_TYPE_F16 || (layer.has_v() && layer.type_v() != GGML_TYPE_F16)) {
+            // the row-list attention takes K and V of one type, F16 or NVFP4; an indexer cache has no V and F16 K
+            const bool types_ok = layer.has_v() ?
+                                      layer.type_k() == layer.type_v() &&
+                                          (layer.type_k() == GGML_TYPE_F16 || layer.type_k() == GGML_TYPE_NVFP4) :
+                                      layer.type_k() == GGML_TYPE_F16;
+            if (layer.shared || !types_ok) {
                 return nullptr;
             }
 
@@ -418,9 +422,12 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
     std::unique_ptr<llama_kv_room> res(new llama_kv_room(n_cells));
 
     struct attached {
+        llama_kv_cache *           cache;
         llama_kv_cache::kv_layer * layer;
         ggml_tensor *              k;
         ggml_tensor *              v;
+        ggml_tensor *              k_rot;
+        ggml_tensor *              v_rot;
     };
 
     std::vector<attached> layers;
@@ -433,21 +440,19 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
         }
 
         for (auto & [cache, layer] : group) {
-            GGML_UNUSED(cache);
-
             // named after the host tensor: the attention code looks for cache_k and cache_v in a name
-            ggml_tensor * k = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, layer->k_host->ne[0], res->n_cells, 1);
+            ggml_tensor * k = ggml_new_tensor_3d(ctx.get(), layer->type_k(), layer->k_host->ne[0], res->n_cells, 1);
             ggml_format_name(k, "cache_k_room_%s", layer->k_host->name);
             res->twins.push_back({ layer->k_host, k });
 
             ggml_tensor * v = nullptr;
             if (layer->has_v()) {
-                v = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, layer->v_host->ne[0], res->n_cells, 1);
+                v = ggml_new_tensor_3d(ctx.get(), layer->type_v(), layer->v_host->ne[0], res->n_cells, 1);
                 ggml_format_name(v, "cache_v_room_%s", layer->v_host->name);
                 res->twins.push_back({ layer->v_host, v });
             }
 
-            layers.push_back({ layer, k, v });
+            layers.push_back({ cache, layer, k, v, nullptr, nullptr });
         }
 
         try {
@@ -455,6 +460,48 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
         } catch (const std::runtime_error & err) {
             LLAMA_LOG_WARN("%s: layer %u: %s\n", __func__, il, err.what());
             return nullptr;
+        }
+    }
+
+    // A quantized type such as NVFP4 has a rotation, which sits beside the host K and V. A graph in room form runs on the
+    // device and needs it there. A room slot is sized for rows, so these small matrices get a buffer of their own.
+    ggml_init_params rot_params = { 2 * layers.size() * ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr rot_ctx(ggml_init(rot_params));
+    if (!rot_ctx) {
+        return nullptr;
+    }
+
+    bool       has_rot = false;
+    const auto add_rot = [&](const ggml_tensor * host, const char * what) -> ggml_tensor * {
+        if (!host) {
+            return nullptr;
+        }
+        ggml_tensor * t = ggml_dup_tensor(rot_ctx.get(), host);
+        ggml_format_name(t, "%s_room_%s", what, host->name);
+        has_rot = true;
+        return t;
+    };
+    for (attached & a : layers) {
+        a.k_rot = add_rot(a.layer->k_rot, "cache_k");
+        a.v_rot = add_rot(a.layer->v_rot, "cache_v");
+    }
+
+    if (has_rot) {
+        const ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        try {
+            auto * buf = res->bufs.emplace(std::move(rot_ctx), dev ? ggml_backend_dev_buffer_type(dev) : buft,
+                                           "decode room rotation");
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        } catch (const std::runtime_error & err) {
+            LLAMA_LOG_WARN("%s: %s\n", __func__, err.what());
+            return nullptr;
+        }
+        for (const attached & a : layers) {
+            for (ggml_tensor * t : { a.k_rot, a.v_rot }) {
+                if (t) {
+                    ggml_backend_tensor_set(t, a.cache->attn_rot_hadamard.at(t->ne[0]).data(), 0, ggml_nbytes(t));
+                }
+            }
         }
     }
 
@@ -468,6 +515,9 @@ std::unique_ptr<llama_kv_room> llama_kv_room::create(ggml_backend_buffer_type_t 
         a.layer->room   = res.get();
         a.layer->k_room = a.k;
         a.layer->v_room = a.v;
+
+        a.layer->k_rot_room = a.k_rot;
+        a.layer->v_rot_room = a.v_rot;
     }
     for (llama_kv_cache * cache : caches) {
         cache->room = res.get();
@@ -2691,7 +2741,7 @@ ggml_tensor * llama_kv_cache::build_input_v_idxs(ggml_context * ctx, const llama
 std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
     std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
     for (const auto & [il, idx] : map_layer_ids) {
-        res[il] = layers[idx].k_rot;
+        res[il] = layers[idx].k_rot_graph();
     }
     return res;
 }
@@ -2699,7 +2749,7 @@ std::vector<ggml_tensor *> llama_kv_cache::get_k_rot() const {
 std::vector<ggml_tensor *> llama_kv_cache::get_v_rot() const {
     std::vector<ggml_tensor *> res(hparams.n_layer_all, nullptr);
     for (const auto & [il, idx] : map_layer_ids) {
-        res[il] = layers[idx].v_rot;
+        res[il] = layers[idx].v_rot_graph();
     }
     return res;
 }
@@ -4010,6 +4060,18 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
     return true;
 }
 
+// The type a state was saved with is the type it restores into, so the refusal names both and the option that sets it.
+static void llama_kv_state_type_mismatch(const char * what,
+                                         const char * option,
+                                         ggml_type    have,
+                                         int32_t      saved,
+                                         uint32_t     il) {
+    const char * name = saved >= 0 && saved < GGML_TYPE_COUNT ? ggml_type_name((ggml_type) saved) : nullptr;
+    LLAMA_LOG_ERROR("%s: mismatched %s type (layer %u): the state has %s, this context %s; restore it with %s %s\n",
+                    __func__, what, il, name ? name : "an unknown type", ggml_type_name(have), option,
+                    name ? name : "<type>");
+}
+
 bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo) {
     auto & cells = v_cells[strm];
 
@@ -4058,15 +4120,15 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         return false;
     }
 
-    if (n_rot_k_ref != n_rot_k) {
-        LLAMA_LOG_ERROR("%s: incompatible key rotation (%u instead of %u)\n", __func__, n_rot_k_ref, n_rot_k);
-        return false;
-    }
-
-    if (n_rot_v_ref != n_rot_v) {
-        LLAMA_LOG_ERROR("%s: incompatible value rotation (%u instead of %u)\n", __func__, n_rot_v_ref, n_rot_v);
-        return false;
-    }
+    // A quantized type turns the rotation on, so the rotations are compared after the types: a type mismatch has to be
+    // refused with the option that fixes it.
+    const auto rot_matches = [](const char * what, uint32_t saved, uint32_t have) {
+        if (saved != have) {
+            LLAMA_LOG_ERROR("%s: incompatible %s rotation (%u instead of %u, see LLAMA_ATTN_ROT_DISABLE)\n",
+                            "state_read_data", what, saved, have);
+        }
+        return saved == have;
+    };
 
     // For each layer, read the keys for each cell, one row is one cell, read as one contiguous block
     for (const auto & layer : layers) {
@@ -4081,7 +4143,10 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         io.read(&k_type_i_ref, sizeof(k_type_i_ref));
         const int32_t k_type_i = (int32_t) k->type;
         if (k_type_i != k_type_i_ref) {
-            LLAMA_LOG_ERROR("%s: mismatched key type (%d != %d, layer %d)\n", __func__, k_type_i, k_type_i_ref, il);
+            llama_kv_state_type_mismatch("key", "-ctk", k->type, k_type_i_ref, il);
+            return false;
+        }
+        if (!rot_matches("key", n_rot_k_ref, n_rot_k)) {
             return false;
         }
 
@@ -4115,7 +4180,10 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             io.read(&v_type_i_ref, sizeof(v_type_i_ref));
             const int32_t v_type_i = (int32_t) v->type;
             if (v_type_i != v_type_i_ref) {
-                LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, v_type_i, v_type_i_ref, il);
+                llama_kv_state_type_mismatch("value", "-ctv", v->type, v_type_i_ref, il);
+                return false;
+            }
+            if (!rot_matches("value", n_rot_v_ref, n_rot_v)) {
                 return false;
             }
 
@@ -4149,7 +4217,10 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             io.read(&v_type_i_ref, sizeof(v_type_i_ref));
             const int32_t v_type_i = (int32_t) v->type;
             if (v_type_i != v_type_i_ref) {
-                LLAMA_LOG_ERROR("%s: mismatched value type (%d != %d, layer %d)\n", __func__, v_type_i, v_type_i_ref, il);
+                llama_kv_state_type_mismatch("value", "-ctv", v->type, v_type_i_ref, il);
+                return false;
+            }
+            if (!rot_matches("value", n_rot_v_ref, n_rot_v)) {
                 return false;
             }
 

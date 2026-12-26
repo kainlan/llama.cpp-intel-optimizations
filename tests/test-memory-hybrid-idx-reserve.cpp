@@ -24,6 +24,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 static int n_failed = 0;
@@ -37,6 +38,9 @@ static int n_failed = 0;
             fprintf(stderr, "\n");                                            \
         }                                                                     \
     } while (0)
+
+// the K and V type of the room cases, which run once with each; the indexer keeps F16 whatever this says
+static ggml_type kv_type_under_test = GGML_TYPE_F16;
 
 // kpool_pad of the library: one spare pool, rounded up to 64, never below 64
 static uint32_t padded(uint32_t n_pool) {
@@ -136,6 +140,7 @@ static void run(bool kv_unified, uint32_t n_seq_max) {
 struct kv_refs {
     uint32_t host = 0;
     uint32_t room = 0;
+    uint32_t rot  = 0;  // those of them that are rotation matrices
 };
 
 static bool count_kv_refs(ggml_tensor * t, bool ask, void * user_data) {
@@ -144,6 +149,7 @@ static bool count_kv_refs(ggml_tensor * t, bool ask, void * user_data) {
         for (const ggml_tensor * src : t->src) {
             if (src && !src->view_src && (strstr(src->name, "cache_k") || strstr(src->name, "cache_v"))) {
                 (strstr(src->name, "_room_") ? refs->room : refs->host)++;
+                refs->rot += strstr(src->name, "_rot_") != nullptr;
             }
         }
     }
@@ -177,6 +183,9 @@ struct room_fixture {
     uint32_t n_ubatch  = 64;
     uint32_t n_rs_seq  = 0;
     uint32_t n_seq_max = 1;  // over one stream
+    ggml_type type_k    = kv_type_under_test;
+    ggml_type type_v    = kv_type_under_test;
+    bool      can_room  = true;  // false: the K and V types are ones the room refuses
 
     llama_model_ptr   model;
     llama_context_ptr host;
@@ -222,6 +231,8 @@ struct room_fixture {
         cp.n_threads            = 1;
         cp.n_threads_batch      = 1;
         cp.ctx_type             = mtp ? LLAMA_CONTEXT_TYPE_MTP : LLAMA_CONTEXT_TYPE_DEFAULT;
+        cp.type_k               = type_k;
+        cp.type_v               = type_v;
 
         host.reset(llama_init_from_model(model.get(), cp));
 
@@ -235,7 +246,9 @@ struct room_fixture {
         }
 
         auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(dev.get()));
-        CHECK(mem != nullptr && mem->room_create(ggml_backend_cpu_buffer_type(), n_room), "no room");
+        CHECK(mem == nullptr || mem->get_mem_idx()->type_k() == GGML_TYPE_F16, "the indexer keys are not F16");
+        CHECK(mem != nullptr && mem->room_create(ggml_backend_cpu_buffer_type(), n_room) == can_room, "room: %s",
+              can_room ? "none" : "one for types it cannot attend to");
         if (!mem || !mem->get_room()) {
             return false;
         }
@@ -302,6 +315,8 @@ struct room_fixture {
         llama_log_set(log_callback, log_user_data);
         CHECK(ret == 0, "step %d, room", i);
         CHECK((refs.host > 0) != (refs.room > 0), "step %d names %u host and %u room tensors", i, refs.host, refs.room);
+        // a quantized type is rotated, so these steps cover the rotation matrices of each form
+        CHECK(!ggml_is_quantized(type_k) || refs.rot > 0, "step %d names no rotation", i);
 
         return refs.room > 0 ? LLAMA_KV_FORM_ROOM : LLAMA_KV_FORM_HOST;
     }
@@ -380,6 +395,104 @@ static std::vector<uint8_t> state_of(llama_context * ctx) {
     std::vector<uint8_t> res(llama_state_seq_get_size(ctx, 0));
     CHECK(llama_state_seq_get_data(ctx, res.data(), res.size(), 0) == res.size(), "no state");
     return res;
+}
+
+// A state saved after steps in the room restores into a new context, which then decodes as the one that saved it.
+static void run_room_state() {
+    room_fixture f;
+    room_fixture g;
+    if (!f.init() || !g.init()) {
+        return;
+    }
+
+    f.step(20, 0);
+    for (int i = 1; i <= 8; ++i) {
+        CHECK(f.step(1, i) == LLAMA_KV_FORM_ROOM, "step %d ran in host form", i);
+    }
+
+    const std::vector<uint8_t> state = state_of(f.dev.get());
+    CHECK(llama_state_seq_set_data(g.dev.get(), state.data(), state.size(), 0) == state.size(), "not restored");
+    CHECK(llama_state_seq_set_data(g.host.get(), state.data(), state.size(), 0) == state.size(), "not restored");
+    g.n_past = f.n_past;
+    g.token  = f.token;
+    CHECK(state_of(g.dev.get()) == state, "the restored state differs");
+
+    for (int i = 9; i <= 12; ++i) {
+        f.step(1, i);
+        g.step(1, i);
+    }
+    CHECK(state_of(f.dev.get()) == state_of(g.dev.get()), "the restored context decodes another state");
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: state saved in the room checked\n");
+}
+
+// The row-list attention reads K and V of one type, so a context whose K and V differ has no room.
+static void run_room_mixed_types() {
+    const std::pair<ggml_type, ggml_type> mixed[] = {
+        { GGML_TYPE_F16,   GGML_TYPE_NVFP4 },
+        { GGML_TYPE_NVFP4, GGML_TYPE_F16   },
+    };
+    for (const auto & [k, v] : mixed) {
+        room_fixture f;
+        f.type_k   = k;
+        f.type_v   = v;
+        f.can_room = false;
+        f.init();
+    }
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: no room for K and V of two types\n");
+}
+
+// A state saved with one K or V type is refused by a context of another, with a message that says which option to set.
+static void run_state_type_mismatch() {
+    struct type_pair {
+        ggml_type    k, v;
+        const char * flag;  // the option the refusal has to name
+    };
+
+    const type_pair saved_f16[] = {
+        { GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "-ctk f16" },
+        { GGML_TYPE_F16,   GGML_TYPE_NVFP4, "-ctv f16" },
+    };
+    const type_pair saved_nvfp4[] = {
+        { GGML_TYPE_F16,   GGML_TYPE_F16, "-ctk nvfp4" },
+        { GGML_TYPE_NVFP4, GGML_TYPE_F16, "-ctv nvfp4" },
+    };
+
+    for (const ggml_type saved : { GGML_TYPE_F16, GGML_TYPE_NVFP4 }) {
+        kv_type_under_test = saved;
+        room_fixture f;
+        if (!f.init()) {
+            break;
+        }
+        f.step(20, 0);
+        const std::vector<uint8_t> state = state_of(f.dev.get());
+
+        for (const type_pair & other : saved == GGML_TYPE_F16 ? saved_f16 : saved_nvfp4) {
+            room_fixture g;
+            g.type_k   = other.k;
+            g.type_v   = other.v;
+            g.can_room = other.k == other.v;
+            g.init();
+            if (!g.host) {
+                break;
+            }
+            std::string       log;
+            ggml_log_callback log_callback  = nullptr;
+            void *            log_user_data = nullptr;
+            llama_log_get(&log_callback, &log_user_data);
+            llama_log_set(collect_log, &log);
+            const size_t n_read = llama_state_seq_set_data(g.host.get(), state.data(), state.size(), 0);
+            llama_log_set(log_callback, log_user_data);
+            CHECK(n_read == 0, "a %s state restored into %s / %s", ggml_type_name(saved), ggml_type_name(other.k),
+                  ggml_type_name(other.v));
+            CHECK(log.find(other.flag) != std::string::npos, "the refusal does not name %s:\n%s", other.flag,
+                  log.c_str());
+        }
+    }
+    kv_type_under_test = GGML_TYPE_F16;
+
+    fprintf(stderr, "test-memory-hybrid-idx-reserve: a state of another KV type refused\n");
 }
 
 static const char * form_name(llama_kv_form form) {
@@ -928,21 +1041,29 @@ static void run_room_check_mark() {
 }
 
 int main() {
-    run_room_shadow();
-    run_room_device();
-    run_room_forced_moves(true);
-    run_room_forced_moves(false);
-    run_room_reserve();
-    run_room_mtp();
-    run_room_decode(false);
-    run_room_decode(true);
-    run_room_stay();
-    run_room_check_mark();
-    run_room_check_batch(false);
-    run_room_check_batch(true);
-    run_room_check_take_back();
-    run_room_check_other_cells();
-    run_room_check_edge();
+    for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_NVFP4 }) {
+        kv_type_under_test = type;
+        fprintf(stderr, "test-memory-hybrid-idx-reserve: the room cases with %s K and V\n", ggml_type_name(type));
+        run_room_shadow();
+        run_room_device();
+        run_room_forced_moves(true);
+        run_room_forced_moves(false);
+        run_room_reserve();
+        run_room_mtp();
+        run_room_decode(false);
+        run_room_decode(true);
+        run_room_stay();
+        run_room_check_mark();
+        run_room_check_batch(false);
+        run_room_check_batch(true);
+        run_room_check_take_back();
+        run_room_check_other_cells();
+        run_room_check_edge();
+        run_room_state();
+    }
+    run_state_type_mismatch();
+    run_room_mixed_types();
+    kv_type_under_test = GGML_TYPE_F16;
     run(true, 1);
     run(false, 3);
     run(true, 3);
