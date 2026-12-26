@@ -6,8 +6,7 @@
 // to have the SAME BITS as that row run alone through the one-row decode. Rows share experts, and one expert is
 // picked by every row. The passes run in an order that grows and shrinks the row count (1, 2, 1, 8, 2, 4, 3, 1, 9, 2,
 // 16, 12, 1), with and without the per-graph reset of the decode's reuse store between them, so a pass that read
-// another pass's quantized activation or packed scratch would differ. From 9 rows on a pass has more (row, expert)
-// batches than the model has experts.
+// another pass's quantized activation or packed scratch would differ.
 //
 // It loads no model and allocates a few hundred MB. It runs GPU kernels, so it is for the lead session, one at a
 // time, on each discrete card:
