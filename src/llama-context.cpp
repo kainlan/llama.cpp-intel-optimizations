@@ -2535,9 +2535,10 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
     GGML_ASSERT(state.resolution != nullptr);
     fused_resolution & resolution = *state.resolution;
 
-    // one probe graph, split and not allocated: the fused nodes of `probe.op` it holds and where each of them landed
+    // one probe graph, split and not allocated: the fused nodes of `probe.op` it holds and where each of them landed.
+    // `offload_ok`: the shape is a prompt's, at which op offload may move a CPU layer's node to a device.
     auto probe_at = [&](const llm_fused_op_probe & probe, uint32_t n_tokens_probe, uint32_t n_outputs_probe,
-                        bool host_kv_is_placement) {
+                        bool host_kv_is_placement, bool offload_ok) {
         auto * gf = graph_reserve(state, n_tokens_probe, n_seqs, n_outputs_probe, mctx, true);
         if (!gf) {
             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
@@ -2581,6 +2582,13 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
                 // compute-buffer request at n_ctx=131072 on GPT-OSS 20B traced to exactly
                 // this codepath).
                 if (!device_fused || ggml_backend_dev_type(device_fused) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    // Op offload at a prompt's size moves the attention of a layer on the CPU to a device that has the
+                    // kernel. That is no refusal, so the prompt-size probe lets it through; the decode probe keeps the
+                    // rule every fused op has.
+                    if (offload_ok && device_fused && device_layer &&
+                        ggml_backend_dev_type(device_layer) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        continue;
+                    }
                     entry.mismatch           = true;
                     entry.mismatch_layer     = node.il;
                     entry.mismatch_layer_dev = device_layer ? ggml_backend_dev_name(device_layer) : "none";
@@ -2626,13 +2634,14 @@ void llama_context::resolve_fused_ops(sched_reserve_state &          state,
 
         const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
 
-        fused_resolution_entry_data entry = probe_at(probe, n_tokens_probe, n_tokens_probe, by_shape);
+        fused_resolution_entry_data entry = probe_at(probe, n_tokens_probe, n_tokens_probe, by_shape, false);
         if (by_shape) {
             // a backend can have the op for a few query rows only, so ask for a prompt-size batch too
             const uint32_t n_tokens_prompt  = std::min(state.cparams.n_ctx, state.cparams.n_ubatch);
             const uint32_t n_outputs_prompt = std::min(n_tokens_prompt, state.cparams.n_outputs_max);
 
-            const fused_resolution_entry_data prompt = probe_at(probe, n_tokens_prompt, n_outputs_prompt, by_shape);
+            const fused_resolution_entry_data prompt =
+                probe_at(probe, n_tokens_prompt, n_outputs_prompt, by_shape, true);
             entry = fused_resolution_combine_shapes(entry, n_tokens_probe, prompt, n_tokens_prompt);
         } else if (kv_rows) {
             entry.takes_decode = entry.enabled;

@@ -326,8 +326,8 @@ def evaluate(ctx, hdr, be, sh, res, hzp):
                   r"\s*host_kv_is_placement\s*\)", flat_resolve))
     checks["only the K/V rows entry outside k-pool models is switched off for a capability gap"] = bool(
         re.search(r"const bool by_shape = kv_rows && model\.hparams\.indexer_kpool == 0 ?;", flat_resolve) and
-        re.search(r"probe_at\s*\(\s*probe\s*,\s*n_tokens_probe\s*,\s*n_tokens_probe\s*,\s*by_shape\s*\)", flat_resolve) and
-        re.search(r"probe_at\s*\(\s*probe\s*,\s*n_tokens_prompt\s*,\s*n_outputs_prompt\s*,\s*by_shape\s*\)", flat_resolve) and
+        re.search(r"probe_at\s*\(\s*probe\s*,\s*n_tokens_probe\s*,\s*n_tokens_probe\s*,\s*by_shape\s*,\s*false\s*\)", flat_resolve) and
+        re.search(r"probe_at\s*\(\s*probe\s*,\s*n_tokens_prompt\s*,\s*n_outputs_prompt\s*,\s*by_shape\s*,\s*true\s*\)", flat_resolve) and
         re.search(r"if \(by_shape\) \{[^{}]*fused_resolution_combine_shapes\s*\(", flat_resolve) and
         len(re.findall(r"fused_resolution_combine_shapes\s*\(", flat_resolve)) == 1)
     # The English is not pinned, the shape is: resolve_fused_ops counts each kind of landing into its own entry field,
@@ -472,7 +472,9 @@ if args.self_test:
         ("k-pool models switched off too", "only the K/V rows entry outside k-pool models is switched off for a capability gap",
          with_(ctx=mutate(sources["ctx"], "kv_rows && model.hparams.indexer_kpool == 0", "kv_rows"))),
         ("host K not placement at the prompt shape", "only the K/V rows entry outside k-pool models is switched off for a capability gap",
-         with_(ctx=mutate(sources["ctx"], "probe_at(probe, n_tokens_prompt, n_outputs_prompt, by_shape)", "probe_at(probe, n_tokens_prompt, n_outputs_prompt, false)"))),
+         with_(ctx=mutate(sources["ctx"], "probe_at(probe, n_tokens_prompt, n_outputs_prompt, by_shape, true)", "probe_at(probe, n_tokens_prompt, n_outputs_prompt, false, true)"))),
+        ("offload tolerated at the decode shape too", "only the K/V rows entry outside k-pool models is switched off for a capability gap",
+         with_(ctx=mutate(sources["ctx"], "probe_at(probe, n_tokens_probe, n_tokens_probe, by_shape, false)", "probe_at(probe, n_tokens_probe, n_tokens_probe, by_shape, true)"))),
         ("capability warning loses the device", "capability warning counts the gaps, names the layer and the device",
          with_(res=mutate(sources["res"], "e.cpu_gap_dev + \" does not support it\"", "\" does not support it\""))),
         ("capability warning counts placement landings", "capability warning counts the gaps, names the layer and the device",

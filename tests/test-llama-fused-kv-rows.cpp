@@ -15,7 +15,8 @@
 //     takes one only from the SYCL registry), so here the classifier's fallback calls a host K placement by itself; the
 //     rule a backend with a query needs is checked by test-llama-fused-landing and its wiring by
 //     test-llama-context-fused-landing-source.py;
-//   - some layers on the CPU and some on the device: off, and the same logits;
+//   - some layers on the CPU and some on the device: off without the kernel, and the same logits; on with it, although
+//     op offload moves the CPU layer's attention to the device at a prompt's size;
 //   - a k-pool model (Qwen4): unchanged, its row lists stay;
 //   - LLAMA_KV_ROWS_DISABLE: nothing probed.
 
@@ -165,8 +166,10 @@ static bool fake_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_
     return buft == &g_buft;
 }
 
-static bool fake_dev_offload_op(ggml_backend_dev_t, const ggml_tensor *) {
-    return false;
+// op offload as CUDA does it: a MUL_MAT of a batch with its weights in host memory goes to the device, and the nodes
+// around it can follow
+static bool fake_dev_offload_op(ggml_backend_dev_t, const ggml_tensor * op) {
+    return op->op == GGML_OP_MUL_MAT && op->ne[1] >= 32;
 }
 
 static const char * fake_reg_name(ggml_backend_reg_t) {
@@ -515,6 +518,15 @@ static void case_mixed(const reference & ref) {
     }
     check_off("mixed layers", model.get(), 0, {}, false, false);
     check_results("mixed layers", model.get(), {}, ref);
+
+    // the kernel exists: op offload moving the CPU layer's attention to the device at a prompt's size is no refusal
+    g_rows_max            = -1;
+    llama_context_ptr ctx = build_context(model.get(), {});
+    if (ctx) {
+        check_flags("mixed layers, kernel", ctx.get(), { true, true, true, true });
+        CHECK(!log_has(k_line_off), "mixed layers, kernel: switched off:\n%s", g_log.c_str());
+    }
+    check_results("mixed layers, kernel", model.get(), {}, ref);
 }
 
 static void case_kpool() {
