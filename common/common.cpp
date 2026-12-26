@@ -1241,6 +1241,26 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
 
     info.is_enc_dec = gguf_find_key(gguf_ctx.get(), (arch + ".decoder_start_token_id").c_str()) >= 0;
 
+    info.arch = arch;
+
+    // same keys and types as the model loader
+    const auto get_u32 = [&](const std::string & key) -> uint32_t {
+        const int64_t id = gguf_find_key(gguf_ctx.get(), key.c_str());
+        return id >= 0 && gguf_get_kv_type(gguf_ctx.get(), id) == GGUF_TYPE_UINT32 ?
+                   gguf_get_val_u32(gguf_ctx.get(), id) :
+                   0;
+    };
+    const uint32_t n_block = get_u32(arch + ".block_count");
+    const uint32_t n_nextn = get_u32(arch + ".nextn_predict_layers");
+    if (n_nextn > 0 && n_nextn <= n_block) {
+        // the key can stay in a file whose head was stripped; a split file can hold the weights in a later part
+        const std::string weight   = "blk." + std::to_string(n_block - n_nextn) + ".nextn.eh_proj.weight";
+        const int64_t     split_id = gguf_find_key(gguf_ctx.get(), "split.count");
+        const bool        split    = split_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), split_id) == GGUF_TYPE_UINT16 &&
+                           gguf_get_val_u16(gguf_ctx.get(), split_id) > 1;
+        info.has_mtp_head = split || gguf_find_tensor(gguf_ctx.get(), weight.c_str()) >= 0;
+    }
+
     return info;
 }
 
@@ -1300,16 +1320,23 @@ common_draft_measure common_draft_model_measure(const common_params &        par
     return draft;
 }
 
+bool common_devices_use_sycl(const std::vector<ggml_backend_dev_t> & devices) {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_SYCL_NAME);
+    if (reg == nullptr || ggml_backend_reg_dev_count(reg) == 0) {
+        return false;
+    }
+    return devices.empty() || std::any_of(devices.begin(), devices.end(), [reg](ggml_backend_dev_t dev) {
+               return dev != nullptr && ggml_backend_dev_backend_reg(dev) == reg;
+           });
+}
+
 // the SYCL backend's draft announcement, or null without that backend or with devices named and none of them its own
 static decltype(&ggml_backend_sycl_announce_draft_model) common_draft_announce_proc(
     const std::vector<ggml_backend_dev_t> & devices) {
-    ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_SYCL_NAME);
-    const bool used = devices.empty() || std::any_of(devices.begin(), devices.end(), [reg](ggml_backend_dev_t dev) {
-                          return dev != nullptr && ggml_backend_dev_backend_reg(dev) == reg;
-                      });
-    if (reg == nullptr || !used) {
+    if (!common_devices_use_sycl(devices)) {
         return nullptr;
     }
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name(GGML_SYCL_NAME);
     return reinterpret_cast<decltype(&ggml_backend_sycl_announce_draft_model)>(
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_sycl_announce_draft_model"));
 }
