@@ -21,6 +21,7 @@
 #include <cstring>
 #include <functional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1303,7 +1304,79 @@ static void test_plain_beside_sampled(llama_model * model, bool fa) {
           "common_sampler_sample() did not take the sampled token");
 }
 
-// llama.h: a backend sampler chooses for at most 32 rows of its sequence in a ubatch
+// the token that a chain which runs on the CPU takes from a row of logits
+static llama_token sample_row(llama_sampler * smpl, const std::vector<float> & logits) {
+    std::vector<llama_token_data> data;
+    for (size_t id = 0; id < logits.size(); ++id) {
+        data.push_back({ (llama_token) id, logits[id], 0.0f });
+    }
+
+    llama_token_data_array cur = { data.data(), data.size(), -1, false };
+    llama_sampler_apply(smpl, &cur);
+    GGML_ASSERT(cur.selected >= 0);
+
+    const llama_token res = data[cur.selected].id;
+    llama_sampler_accept(smpl, res);
+
+    return res;
+}
+
+// llama.h: a chain with a dist stage chooses for every row of its sequence, and each row takes one draw, as with the
+// same chain on the CPU
+static void test_rows_beyond_chains_dist(llama_model * model, bool fa) {
+    const auto make_chain = [] {
+        llama_sampler_ptr res(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        llama_sampler_chain_add(res.get(), llama_sampler_init_top_k(4));
+        llama_sampler_chain_add(res.get(), llama_sampler_init_dist(1));
+        return res;
+    };
+
+    llama_sampler_ptr smpl = make_chain();
+    llama_sampler_ptr cpu  = make_chain();
+
+    llama_sampler_seq_config config = { 0, smpl.get() };
+
+    llama_context_params cp  = context_params(fa);
+    cp.n_ubatch              = N_BATCH;
+    cp.samplers              = &config;
+    cp.n_samplers            = 1;
+    cp.n_outputs_max_per_seq = 40;
+
+    llama_context_ptr ctx = make_context(model, cp);
+    llama_context_ptr ref = make_context(model, fa);
+
+    std::mt19937 rng(15);
+
+    llama_pos pos = 0;
+
+    // the rows of the second ubatch get the draws of the CPU chain only if each row of the first one took one
+    for (const size_t n : { (size_t) 36, (size_t) 8 }) {
+        const std::vector<llama_token> tokens = random_tokens(rng, n);
+
+        const int32_t rc = decode(ctx.get(), chain_entries(0, tokens, pos));
+        CHECK(rc == 0, "rows of a dist chain: decode failed, rc = %d", rc);
+        if (rc != 0) {
+            return;
+        }
+
+        const logits_t want = decode_chain(ref.get(), 0, tokens, pos, n);
+        pos += (llama_pos) n;
+
+        for (size_t i = 0; i < n && i < want.size(); ++i) {
+            const llama_token chosen = llama_get_sampled_token_ith(ctx.get(), i);
+            CHECK(chosen >= 0, "row %zu of %zu: no token from the sampler", i, n);
+            if (chosen < 0) {
+                return;
+            }
+
+            const llama_token got = llama_sampler_sample(smpl.get(), ctx.get(), i);
+            const llama_token exp = sample_row(cpu.get(), want[i]);
+            CHECK(got == exp, "row %zu of %zu: token %d, the chain on the CPU takes %d", i, n, got, exp);
+        }
+    }
+}
+
+// llama.h: a chain of greedy and top_k chooses for at most 32 rows of its sequence in a ubatch
 static void test_rows_beyond_chains(llama_model * model, bool fa) {
     const size_t n_chosen = 32;
     const size_t n_rows   = 36;
@@ -1348,7 +1421,68 @@ static void test_rows_beyond_chains(llama_model * model, bool fa) {
               data ? "there" : "missing");
         if (data != nullptr) {
             check_logits(std::vector<float>(data, data + N_VOCAB), want[i], "row beyond the chains", i);
+
+            // the chain of the context takes such a row too, with the stages the graph ran for the others
+            const llama_token id = llama_sampler_sample(smpl.get(), ctx.get(), i);
+            CHECK(id >= 0 && want[i][id] >= *std::max_element(want[i].begin(), want[i].end()) - tolerance,
+                  "row %zu: the chain itself gives %d, not the highest", i, id);
         }
+    }
+}
+
+// a reserve that fails with a sampler set gives -2 and leaves nothing behind: without the sampler the same batch decodes
+static void test_failed_reserve(llama_model * model, bool fa) {
+    static bool reserve_fails = false;
+
+    static llama_sampler_i failing_sampler_i = {
+        /* .name              = */ [](const llama_sampler *) { return "failing"; },
+        /* .accept            = */ nullptr,
+        /* .apply             = */ [](llama_sampler *, llama_token_data_array *) {},
+        /* .reset             = */ nullptr,
+        /* .clone             = */ nullptr,
+        /* .free              = */ nullptr,
+        /* .backend_init      = */ [](llama_sampler *, ggml_backend_buffer_type_t, uint32_t) { return true; },
+        /* .backend_accept    = */ nullptr,
+        /* .backend_apply     = */ [](llama_sampler *, ggml_context *, ggml_cgraph *, llama_sampler_data *) {
+            if (reserve_fails) {
+                throw std::runtime_error("no room for the sampler");
+            }
+        },
+        /* .backend_set_input = */ nullptr,
+        /* .backend_reset     = */ nullptr,
+        /* .copy_state        = */ nullptr,
+    };
+
+    llama_sampler_ptr smpl(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(smpl.get(), llama_sampler_init(&failing_sampler_i, nullptr));
+
+    llama_context_ptr ctx = make_context(model, fa);
+    llama_context_ptr ref = make_context(model, fa);
+
+    std::mt19937 rng(14);
+    const std::vector<llama_token> prefix = random_tokens(rng, 5);
+    const std::vector<llama_token> next   = random_tokens(rng, 4);
+
+    CHECK(decode(ctx.get(), chain_entries(0, prefix, 0)) == 0, "prefix decode failed");
+    // the chain builds a probe graph here, so the flag is still off
+    CHECK(llama_set_sampler(ctx.get(), 0, smpl.get()), "the sampler was refused");
+
+    reserve_fails = true;
+    const int32_t rc = decode(ctx.get(), chain_entries(0, next, prefix.size()));
+    reserve_fails = false;
+    CHECK(rc == -2, "a failed reserve gave rc = %d", rc);
+
+    llama_set_sampler(ctx.get(), 0, nullptr);
+
+    logits_t got;
+    CHECK(decode(ctx.get(), chain_entries(0, next, prefix.size()), &got) == 0, "the retry failed");
+
+    decode_chain(ref.get(), 0, prefix, 0, prefix.size());
+    const logits_t want = decode_chain(ref.get(), 0, next, prefix.size(), next.size());
+
+    CHECK(got.size() == want.size(), "the retry gave %zu rows, the chain %zu", got.size(), want.size());
+    for (size_t i = 0; i < got.size() && i < want.size(); ++i) {
+        check_logits(got[i], want[i], "after a failed reserve", i);
     }
 }
 
@@ -1635,7 +1769,9 @@ int main(int argc, char ** argv) {
         run("top_k_tree",    [](llama_model * m, bool fa) { test_sampled_tree(m, fa, 4); });
         run("top_k_all",     [](llama_model * m, bool fa) { test_sampled_tree(m, fa, N_VOCAB + 1); });
         run("plain_beside", test_plain_beside_sampled);
+        run("beyond_chains_dist", test_rows_beyond_chains_dist);
         run("beyond_chains", test_rows_beyond_chains);
+        run("failed_reserve", test_failed_reserve);
         run("rollback", test_rollback);
         run("rollback_room", test_rollback_room);
         run("rollback_streams", test_rollback_streams);
