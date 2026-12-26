@@ -200,7 +200,8 @@ differs. 3.73 tokens at 105 t/s is a round of 35.5 ms.
 | Feature pass, sampling, commit | in the above | about 4 ms | 0.5 ms | 4 |
 
 **Measured 2026-12-26, after this budget was written** (llama.cpp-54rz, c-rwny): the 590 GB/s came from reading one 15 MB weight again and again, probably
-from the card's cache. Over distinct weights the kernel has reached at most 484 GB/s, so its products take about 37 ms at the best settings found, not 25.
+from the card's cache. Over distinct weights the probe's kernel has reached at most 484 GB/s, so the products would take about 37 ms at its rates, not 25,
+and take about 50 ms at the backend's. Both ran with the same split and prefetch, so the cause is the kernel program or its build; it is not found yet.
 Joining the products that read one activation into one launch is estimated to bring about 33 ms. Q8_0 through oneDNN reads distinct weights at 549 to
 587 GB/s on this card, so the memory allows more than this kernel gets yet. Closing that difference belongs to package 1.
 
