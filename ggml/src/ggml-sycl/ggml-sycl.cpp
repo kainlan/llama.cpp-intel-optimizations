@@ -50552,9 +50552,25 @@ static void ggml_sycl_q4_int4_note_change(const ggml_sycl_q4_int4_scan::state be
     }
 }
 
+// A write whose bytes are not read: a copy from another buffer, a memset, a buffer clear, or an upload to a device
+// without the kernels.
+static void ggml_sycl_q4_int4_scan_forget(const ggml_tensor * t) {
+    if (!t) {
+        return;
+    }
+    const ggml_tensor * root = t->view_src ? t->view_src : t;
+    if (root->type == GGML_TYPE_Q4_K && root->extra) {
+        auto &     scan   = static_cast<ggml_tensor_extra_gpu *>(root->extra)->q4_int4_scan;
+        const auto before = scan.at;
+        scan.invalidate();
+        ggml_sycl_q4_int4_note_change(before, scan.at);
+    }
+}
+
 // Feeds the host bytes [offset, offset + size) that an upload to device `device` writes to `t` into the one-scale
 // record of a Q4_K weight (q4-int4-plan.hpp). This is the only place the record is made: no dispatch reads a weight to
-// decide it. A write through a view is not the weight in order, so it leaves the weight refused.
+// decide it. A write through a view is not the weight in order, so it leaves the weight refused, and so does an upload
+// to a device without the kernels. A tensor of experts is not read: the claim takes matrices only.
 static void ggml_sycl_q4_int4_scan_upload(const ggml_tensor * t,
                                           int                 device,
                                           const void *        data,
@@ -50562,7 +50578,11 @@ static void ggml_sycl_q4_int4_scan_upload(const ggml_tensor * t,
                                           size_t              size) {
     const ggml_tensor * root = t->view_src ? t->view_src : t;
     if (!ggml_sycl_q4_int4_enabled() || root->type != GGML_TYPE_Q4_K || !root->extra || size == 0 ||
-        !ggml_sycl_q4_int4_device_has_kernels(device)) {
+        ggml_nrows(root) != root->ne[1]) {
+        return;
+    }
+    if (!ggml_sycl_q4_int4_device_has_kernels(device)) {
+        ggml_sycl_q4_int4_scan_forget(t);  // the new bytes are not read, so no record describes them
         return;
     }
     auto &     scan   = static_cast<ggml_tensor_extra_gpu *>(root->extra)->q4_int4_scan;
@@ -50577,20 +50597,6 @@ static void ggml_sycl_q4_int4_scan_upload(const ggml_tensor * t,
             uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(spent).count()), std::memory_order_relaxed);
     }
     ggml_sycl_q4_int4_note_change(before, scan.at);
-}
-
-// A write whose bytes are not seen on the host: a copy from another buffer, a memset or a buffer clear.
-static void ggml_sycl_q4_int4_scan_forget(const ggml_tensor * t) {
-    if (!t) {
-        return;
-    }
-    const ggml_tensor * root = t->view_src ? t->view_src : t;
-    if (root->type == GGML_TYPE_Q4_K && root->extra) {
-        auto &     scan   = static_cast<ggml_tensor_extra_gpu *>(root->extra)->q4_int4_scan;
-        const auto before = scan.at;
-        scan.invalidate();
-        ggml_sycl_q4_int4_note_change(before, scan.at);
-    }
 }
 
 static bool ggml_sycl_mapped_buffer_owner(ggml_backend_buffer_t buffer, ggml_sycl::mem_handle * out);
@@ -52049,13 +52055,15 @@ static void ggml_sycl_preload_model_weights() {
                     const size_t src_size = ggml_nbytes(tensor);
                     // A weight in a SYCL device buffer changes only through this backend's set_tensor,
                     // set_tensor_async, cpy_tensor, memset_tensor and clear, and each of those feeds or forgets the
-                    // one-scale record: a record that has judged the whole weight is of the bytes a second read would
-                    // see. A host or mapped buffer can be written behind the backend, so its bytes are read here.
+                    // one-scale record (a graph node could write one too; none in the tree does): a record that has
+                    // judged the whole weight is of the bytes a second read would see. A host or mapped buffer can be
+                    // written behind the backend, so its bytes are read here. For a device without the kernels the
+                    // preload reads nothing: an upload there drops the record, and this is no write.
                     const auto * q4_extra = static_cast<const ggml_tensor_extra_gpu *>(tensor->extra);
                     const bool q4_judged  = q4_extra && tensor->buffer && ggml_backend_buffer_is_sycl(tensor->buffer) &&
                                            q4_extra->q4_int4_scan.decided();
                     if (ggml_sycl_q4_int4_enabled() && tensor->type == GGML_TYPE_Q4_K && tensor->extra && !q4_judged &&
-                        src_alloc != sycl::usm::alloc::device &&
+                        ggml_sycl_q4_int4_device_has_kernels(device) && src_alloc != sycl::usm::alloc::device &&
                         ggml_sycl_get_alloc_type(src_ptr) != sycl::usm::alloc::device) {
                         ggml_sycl_q4_int4_scan_upload(tensor, device, src_ptr, 0, src_size);
                     }
@@ -113438,6 +113446,7 @@ static bool can_fuse_all_projections(const ggml_tensor * rms_norm,
     // src[0], mulmat->src[1], mulmat, device) is true, so it falls back to
     // an unfused MUL_MAT -> oneDNN/XMX instead of silently landing every
     // projection on mmq_generic again.
+    // And leave a consumer that ggml_sycl_q4_int4_claims takes (llama.cpp-54rz).
 
     return false;
     // Skip fusion for small batches (token generation)
@@ -121348,26 +121357,32 @@ static bool ggml_sycl_q4_int4_claims(ggml_backend_sycl_context & ctx, const ggml
            ggml_sycl_dense_weight_layout(w, ctx.device, nullptr) == GGML_LAYOUT_AOS;
 }
 
-// At the first graph of a model computed with the route on that multiplies by a Q4_K weight: how many of that graph's
-// Q4_K weights the route may take, or why none, and what reading their block headers has cost. A device without the
-// kernels says nothing unless the variable says 1: a route on by default is not the business of its user.
+// At the first graph of each model on each card, computed with the route on, that multiplies by a Q4_K weight: how many
+// of that graph's Q4_K weights the route may take, or why none, and what reading their block headers has cost. A device
+// without the kernels says nothing unless the variable says 1: a route on by default is not the business of its user.
 static void ggml_sycl_q4_int4_report(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph) {
-    static std::mutex                   mutex;
-    static std::unordered_set<uint64_t> reported;  // model ids
-    const bool                          asked     = ggml_sycl_q4_int4_switch_value() == GGML_SYCL_Q4_INT4_SWITCH_ON;
-    const bool                          device_ok = ggml_sycl_q4_int4_device_ok(ctx);
+    // (model id, device): the graphs seen without a Q4_K product, or SETTLED once there is nothing more to say. A model
+    // with no such product is given up after GRAPHS_ASKED, so that not every graph of it is walked for one.
+    static std::mutex                              mutex;
+    static std::map<std::pair<uint64_t, int>, int> graphs_without;
+    constexpr int                                  SETTLED      = -1;
+    constexpr int                                  GRAPHS_ASKED = 8;
+
+    const bool asked     = ggml_sycl_q4_int4_switch_value() == GGML_SYCL_Q4_INT4_SWITCH_ON;
+    const bool device_ok = ggml_sycl_q4_int4_device_ok(ctx);
     if (!device_ok && !asked) {
         return;
     }
     std::lock_guard<std::mutex> lock(mutex);
-    if (reported.count(ctx.execution_root_model_id) != 0) {
+    int &                       without = graphs_without[{ ctx.execution_root_model_id, ctx.device }];
+    if (without == SETTLED) {
         return;
     }
     if (!device_ok) {
-        reported.insert(ctx.execution_root_model_id);
+        without = SETTLED;
         GGML_LOG_WARN(
-            "[SYCL] Q4_K int4 few-row route: no weight admitted, device %d is not a Battlemage G31 or G21 with XMX on "
-            "an in-order Level Zero queue\n",
+            "[SYCL] Q4_K int4 few-row route: no weight is admitted on device %d, which is not a Battlemage G31 or G21 "
+            "with XMX on an in-order Level Zero queue\n",
             ctx.device);
         return;
     }
@@ -121393,9 +121408,12 @@ static void ggml_sycl_q4_int4_report(ggml_backend_sycl_context & ctx, const ggml
         }
     }
     if (seen.empty()) {
-        return;  // a later graph of this model may have one
+        if (++without == GRAPHS_ASKED) {
+            without = SETTLED;
+        }
+        return;
     }
-    reported.insert(ctx.execution_root_model_id);
+    without = SETTLED;
     GGML_LOG_WARN(
         "[SYCL] Q4_K int4 few-row route: of the %zu Q4_K weights this graph multiplies by, %u are admitted (one scale "
         "and min per 256 columns), %u refused for unequal scales or mins, %u not read whole; reading block headers has "

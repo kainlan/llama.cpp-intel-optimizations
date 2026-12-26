@@ -14,10 +14,12 @@
 //
 // Graph cases: several weights times one activation, a refused one among them, and command-graph replay of a decode
 // graph that holds a product of one row and one of many, with a replay count above zero; then the weight is written
-// again with unequal scales and the same graph must give the new weight's product.
+// again with unequal scales: the next compute must not replay the recording and no compute may take the int4 route.
+// Which weight the ordinary kernels then read is printed, not asserted (llama.cpp-ogkl).
 //
-// With `--route <mode>` the binary only asks the library whether the route is on in a process started that way (off by
-// default, on with the variable, off when a kernel is forced by name). No device: registered as host tests.
+// With `--route <mode>` the binary only asks the library whether the route is on in a process started that way (without
+// the variable as ggml_sycl_q4_int4_default_on says, on with it, off when a kernel is forced by name). No device:
+// registered as host tests.
 //
 // GPU work runs only from the lead session, one binary at a time:
 //
@@ -929,7 +931,7 @@ int run_route_mode(const std::string & mode) {
     } else if (mode == "forced-mmq") {
         setenv("GGML_SYCL_FORCE_MMQ", "1", 1);
     }
-    const bool want = mode == "on";  // "default": the route is off without the variable
+    const bool want = mode == "on" || (mode == "default" && ggml_sycl_q4_int4_default_on);
     const bool got  = ggml_sycl::test_q4_int4_route_enabled();
     std::printf("%s: route %s: enabled=%d, wanted %d\n", got == want ? "PASS" : "FAILED", mode.c_str(), got ? 1 : 0,
                 want ? 1 : 0);
