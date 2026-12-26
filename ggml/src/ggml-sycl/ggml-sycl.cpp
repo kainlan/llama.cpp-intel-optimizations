@@ -119989,9 +119989,10 @@ static bool ggml_sycl_q4_int4_device_ok(ggml_backend_sycl_context & ctx) {
 
 // Whether a MUL_MAT takes the int4 few-row route: the one predicate the dispatch (ggml_sycl_q4_int4_try, on eager and
 // recorded walks), the Q8_1 buffer's graph-entry sizing and the fusions that would otherwise take the node all ask. It
-// is decided by facts alone: a dense F32 product of 1 to 63 rows, a Q4_K weight with one scale and one minimum per 256
-// columns (recorded at upload), resident in AOS on a device the kernels run on. Acquiring the operands can still fail,
-// in which case the node runs on the ordinary path.
+// is decided by facts alone: a dense F32 product of 2 to 63 rows (ggml_sycl_q4_int4_rows_min; one row keeps the
+// ordinary route), a Q4_K weight with one scale and one minimum per 256 columns (recorded at upload), resident in AOS
+// on a device the kernels run on. Acquiring the operands can still fail, in which case the node runs on the ordinary
+// path and ggml_sycl_q4_int4_try says so once.
 static bool ggml_sycl_q4_int4_claims(ggml_backend_sycl_context & ctx, const ggml_tensor * dst) {
     if (!ggml_sycl_q4_int4_enabled() || !dst || dst->op != GGML_OP_MUL_MAT || !ggml_sycl_graph_node_is_computed(dst)) {
         return false;
@@ -120005,7 +120006,7 @@ static bool ggml_sycl_q4_int4_claims(ggml_backend_sycl_context & ctx, const ggml
     const int64_t n    = w->ne[1];
     const int64_t rows = a->ne[1];
     if (k % ggml_sycl_q4_int4_qk != 0 || n % 16 != 0 || ggml_nrows(w) != n || k > INT32_MAX || n > INT32_MAX ||
-        rows < 1 || rows > ggml_sycl_q4_int4_rows_max) {
+        rows < ggml_sycl_q4_int4_rows_min || rows > ggml_sycl_q4_int4_rows_max) {
         return false;
     }
     if (a->ne[0] != k || ggml_nrows(a) != rows || a->view_src || !ggml_is_contiguous(a) || dst->ne[0] != n ||
@@ -120045,9 +120046,11 @@ static void ggml_sycl_q4_int4_report(ggml_backend_sycl_context & ctx) {
     }
     GGML_LOG_WARN(
         "[SYCL] Q4_K int4 few-row route: %u Q4_K weights admitted (one scale and min per 256 columns), %u refused for "
-        "unequal scales or mins, %u refused as not read whole. MUL_MAT of 1 to %d rows on an admitted weight in device "
-        "memory runs the int4 kernels%s\n",
-        uniform, mixed, broken, ggml_sycl_q4_int4_rows_max, uniform ? "" : "; none will, since no weight was admitted");
+        "unequal scales or mins, %u refused as not read whole. A MUL_MAT of %d to %d rows on an admitted weight in "
+        "device memory takes the int4 kernels if its operands can be bound when it runs; the first that cannot is "
+        "reported and runs on the ordinary path%s\n",
+        uniform, mixed, broken, ggml_sycl_q4_int4_rows_min, ggml_sycl_q4_int4_rows_max,
+        uniform ? "" : ". None will, since no weight was admitted");
 }
 
 #ifdef GGML_SYCL_GRAPH
@@ -121039,7 +121042,16 @@ static int ggml_sycl_q4_int4_try(ggml_backend_sycl_context &                    
            !fused.count(nodes[count]) && ggml_sycl_q4_int4_claims(ctx, nodes[count])) {
         ++count;
     }
+    // Every caller of this has an admitted product in hand: the first one in the process is reported, so a route that
+    // is admitted and never runs does not stay silent.
     const auto reject = [&](const char * what, const char * why) {
+        static std::atomic<bool> reported{ false };
+        if (!reported.exchange(true)) {
+            GGML_LOG_WARN(
+                "[SYCL] Q4_K int4 few-row route: %s (%d rows) was admitted and declined when it ran: %s: %s. It "
+                "runs on the ordinary path. Later declines are not reported (GGML_SYCL_GRAPH_DIAG=1 prints each)\n",
+                nodes[0]->name, rows, what, why ? why : "?");
+        }
         if (ggml_sycl_graph_diag_enabled()) {
             fprintf(stderr, "[SYCL-GRAPH] Q4_K int4 rows declined at %s: %s: %s\n", nodes[0]->name, what,
                     why ? why : "?");
@@ -121101,8 +121113,9 @@ static int ggml_sycl_q4_int4_try(ggml_backend_sycl_context &                    
     split_merge_drain();
     scratch.slot(ctx.device).invalidate();  // the buffer no longer holds the Q8_1 form its cache entry describes
 
-    // A recorded command is timed by the replay, not here.
-    const auto submit = [&](const char * name, auto && fn) -> sycl::event {
+    // A recorded command is timed by the replay, not here. The label carries the shape, and `bytes` what the kernel
+    // reads of its operand, so the profile's rows give a rate per shape.
+    const auto submit = [&](const char * name, const char * shape, size_t bytes, auto && fn) -> sycl::event {
         if (recording) {
             return fn(*q);
         }
@@ -121110,14 +121123,20 @@ static int ggml_sycl_q4_int4_try(ggml_backend_sycl_context &                    
         label.name       = name;
         label.category   = "mul_mat";
         label.queue_kind = "compute";
+        label.metadata   = shape;
         label.device     = ctx.device;
+        label.bytes      = bytes;
         return ggml_sycl_profile_submit(*q, label, fn);
     };
-    submit("q4_int4_round", [&](sycl::queue & sq) { return ggml_sycl_q4_int4_round(sq, x, k, rows, rounded); });
+    char shape[64];
+    snprintf(shape, sizeof(shape), "K=%d;M=%d", k, rows);
+    submit("q4_int4_round", shape, ggml_nbytes(act),
+           [&](sycl::queue & sq) { return ggml_sycl_q4_int4_round(sq, x, k, rows, rounded); });
     sycl::event done;
     for (int j = 0; j < bound; ++j) {
         const int n = int(nodes[j]->ne[0]);
-        done        = submit("q4_int4_product", [&](sycl::queue & sq) {
+        snprintf(shape, sizeof(shape), "K=%d;N=%d;M=%d", k, n, rows);
+        done = submit("q4_int4_product", shape, ggml_nbytes(nodes[j]->src[0]), [&](sycl::queue & sq) {
             return ggml_sycl_q4_int4_product(sq, w[j], rounded, out[j], k, n, rows);
         });
         if (ggml_sycl_mul_mat_route_trace_enabled()) {

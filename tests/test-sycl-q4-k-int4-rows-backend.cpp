@@ -1,12 +1,13 @@
 // Card test of the Q4_K int4 few-row route (GGML_SYCL_Q4_K_INT4_ROWS=1, llama.cpp-54rz), on weights made here whose
-// blocks have one scale and one minimum for all their sub-blocks. It loads no model.
+// blocks have one scale and one minimum for all their sub-blocks. It reads no model file. The weights go through a
+// model load, which is what makes the resident cache entry the route binds.
 //
-// Each weight is multiplied by one row at a time (one graph of one-row products) and by M rows, for M from 1 to 63 (the
-// row counts around the split table's steps for the large shapes). Row r of every M-row product must have the bits of
-// the one-row product of row r. Selected outputs are compared with ggml's dequantisation of the bytes times the
-// activations rounded to int8 with one fp16 scale a row, which is what the route computes. The route trace and the
-// route's product counter must show that the int4 kernels ran. A weight with one unequal sub-scale, and a weight
-// written again in part, must not take the route.
+// Each weight is multiplied by two rows at a time (one graph of two-row products, so that every row is in one of them)
+// and by M rows, for M from 2 to 63 (the row counts around the split table's steps for the large shapes). Row r of
+// every M-row product must have the bits that row r has in its two-row product. Selected outputs are compared with
+// ggml's dequantisation of the bytes times the activations rounded to int8 with one fp16 scale a row, which is what the
+// route computes. The route trace and the route's product counter must show that the int4 kernels ran. A product of one
+// row, a weight with one unequal sub-scale, and a weight written again in part must not take the route.
 //
 // Graph cases: several weights times one activation, a refused one among them, and command-graph replay of a decode
 // graph that holds a product of one row and one of many, with a replay count above zero.
@@ -43,6 +44,7 @@
 #include <random>
 #include <string>
 #include <sycl/sycl.hpp>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -237,6 +239,23 @@ std::string int4_line(const std::string & trace, const std::string & dst) {
     return std::string();
 }
 
+// What a failure shows: the route's lines about products it was given and could not run, the first few of them.
+std::string declines(const std::string & trace) {
+    std::string found;
+    int         lines = 0;
+    for (size_t at = 0; at < trace.size() && lines < 8;) {
+        size_t end             = trace.find('\n', at);
+        end                    = end == std::string::npos ? trace.size() : end;
+        const std::string line = trace.substr(at, end - at);
+        at                     = end + 1;
+        if (line.find("Q4_K int4") != std::string::npos && line.find("declined") != std::string::npos) {
+            found += "\n    " + line;
+            ++lines;
+        }
+    }
+    return found.empty() ? " (the route printed no declined line)" : found;
+}
+
 struct computed {
     bool        ok = false;
     std::string trace;
@@ -261,13 +280,19 @@ std::vector<float> read(const ggml_tensor * t) {
     return out;
 }
 
-// One ggml context with its weights, each in a weight buffer of its own, and one buffer for every other tensor.
+// One ggml context. Its weights go through one model load (alloc()), each in a device buffer of its own, and every
+// other tensor is in one buffer. The load is what gives a weight its resident cache entry; a device buffer because the
+// route does not bind a weight in a SYCL_Host buffer.
 struct fixture {
-    ggml_context *                     ctx   = nullptr;
-    ggml_backend_buffer_t              other = nullptr;
-    std::vector<ggml_backend_buffer_t> weights;
+    ggml_context *                                              ctx   = nullptr;
+    ggml_backend_buffer_t                                       other = nullptr;
+    std::vector<ggml_backend_buffer_t>                          weights;
+    std::vector<std::pair<ggml_tensor *, std::vector<uint8_t>>> to_load;
+    ggml_sycl_model_token                                       model{};
+    bool                                                        loaded = false;
 
     fixture() {
+        ggml_sycl::test_clear_host_weight_registry();
         ggml_init_params params = {
             /*.mem_size   =*/1 << 23,
             /*.mem_buffer =*/nullptr,
@@ -286,21 +311,20 @@ struct fixture {
         if (ctx) {
             ggml_free(ctx);
         }
+        if (loaded) {
+            (void) ggml_backend_sycl_model_unloaded_token(model);
+        }
     }
 
     fixture(const fixture &)             = delete;
     fixture & operator=(const fixture &) = delete;
 
-    ggml_tensor * weight(ggml_backend_t backend, const weight_bytes & w, const std::string & name) {
+    // A weight with these bytes, which alloc() uploads.
+    ggml_tensor * weight(const weight_bytes & w, const std::string & name) {
         ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, w.k, w.n);
         ggml_set_name(t, name.c_str());
-        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
-        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, t));
-        GGML_ASSERT(buf && ggml_nbytes(t) == w.blocks.size());
-        weights.push_back(buf);
-        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        ggml_backend_tensor_alloc(buf, t, ggml_backend_buffer_get_base(buf));
-        ggml_backend_tensor_set(t, w.blocks.data(), 0, w.blocks.size());
+        GGML_ASSERT(ggml_nbytes(t) == w.blocks.size());
+        to_load.emplace_back(t, w.blocks);
         return t;
     }
 
@@ -326,6 +350,21 @@ struct fixture {
     }
 
     void alloc(ggml_backend_t backend) {
+        ggml_sycl_load_txn load{};
+        GGML_ASSERT(ggml_backend_sycl_model_load_begin(&load) == GGML_SYCL_LIFECYCLE_OK);
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+        for (const auto & [t, blocks] : to_load) {
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, t));
+            GGML_ASSERT(buf);
+            weights.push_back(buf);
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_tensor_alloc(buf, t, ggml_backend_buffer_get_base(buf));
+            ggml_backend_sycl_register_host_weight_tensor(ggml_backend_get_device(backend), t);
+            ggml_backend_tensor_set(t, blocks.data(), 0, blocks.size());
+        }
+        GGML_ASSERT(ggml_backend_sycl_model_load_end(load, true, &model) == GGML_SYCL_LIFECYCLE_OK);
+        loaded = true;
+
         other = ggml_backend_alloc_ctx_tensors(ctx, backend);
         GGML_ASSERT(other);
         ggml_backend_buffer_set_usage(other, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
@@ -346,7 +385,8 @@ void report(const std::string & label, const std::string & failure) {
     std::fflush(stdout);
 }
 
-// Row r of every M-row product has the bits of the one-row product of row r, and both match the reference.
+// Row r of every M-row product has the bits it has in its two-row product, and both match the reference. A product of
+// one row is not the route's.
 void run_rows_case(ggml_backend_t               backend,
                    int64_t                      k,
                    int64_t                      n,
@@ -355,19 +395,31 @@ void run_rows_case(ggml_backend_t               backend,
     const std::string label = "rows k=" + std::to_string(k) + " n=" + std::to_string(n);
     const int64_t     max_m = *std::max_element(row_counts.begin(), row_counts.end());
 
+    // The first row of each two-row product: rows 0..max_m - 1 are all in one, the last two in two when max_m is odd.
+    std::vector<int64_t> firsts;
+    for (int64_t r = 0; r + 1 < max_m; r += 2) {
+        firsts.push_back(r);
+    }
+    if (max_m % 2 != 0) {
+        firsts.push_back(max_m - 2);
+    }
+
     const weight_bytes         bytes = make_weight(k, n, static_cast<uint32_t>(k + n));
     fixture                    fx;
-    ggml_tensor *              w = fx.weight(backend, bytes, "blk.0.attn_q.weight");
-    std::vector<ggml_tensor *> single_in, single_out, rows_in, rows_out;
-    for (int64_t r = 0; r < max_m; ++r) {
-        single_in.push_back(fx.input(k, 1, "one_in_" + std::to_string(r)));
-        single_out.push_back(fx.product(w, single_in.back(), "one_out_" + std::to_string(r)));
+    ggml_tensor *              w = fx.weight(bytes, "blk.0.attn_q.weight");
+    std::vector<ggml_tensor *> pair_in, pair_out, rows_in, rows_out;
+    for (const int64_t first : firsts) {
+        pair_in.push_back(fx.input(k, 2, "pair_in_" + std::to_string(first)));
+        pair_out.push_back(fx.product(w, pair_in.back(), "pair_out_" + std::to_string(first)));
     }
     for (const int64_t m : row_counts) {
         rows_in.push_back(fx.input(k, m, "rows_in_" + std::to_string(m)));
         rows_out.push_back(fx.product(w, rows_in.back(), "rows_out_" + std::to_string(m)));
     }
-    ggml_cgraph *              singles = fx.graph(single_out);
+    ggml_tensor *              one_in  = fx.input(k, 1, "one_in");
+    ggml_tensor *              one_out = fx.product(w, one_in, "one_out");
+    ggml_cgraph *              pairs   = fx.graph(pair_out);
+    ggml_cgraph *              single  = fx.graph({ one_out });
     std::vector<ggml_cgraph *> graphs;
     for (ggml_tensor * out : rows_out) {
         graphs.push_back(fx.graph({ out }));
@@ -375,28 +427,35 @@ void run_rows_case(ggml_backend_t               backend,
     fx.alloc(backend);
 
     const std::vector<float> x = make_activations(k, max_m, 7);
-    for (int64_t r = 0; r < max_m; ++r) {
-        set_rows(single_in[r], x, r);
+    for (size_t p = 0; p < firsts.size(); ++p) {
+        set_rows(pair_in[p], x, firsts[p]);
     }
     for (ggml_tensor * in : rows_in) {
         set_rows(in, x, 0);
     }
+    set_rows(one_in, x, 1);  // row 0 is all zero
 
-    const computed one = compute(backend, singles);
-    if (!one.ok || one.products != static_cast<uint64_t>(max_m) ||
-        count_of(one.trace, "[MUL-MAT-ROUTE] dispatched-int4 ") != static_cast<size_t>(max_m)) {
-        report(label, "the one-row products did not all run on the int4 route: " + std::to_string(one.products) +
-                          " of " + std::to_string(max_m) + "\n" + one.trace.substr(0, 2000));
+    const computed two = compute(backend, pairs);
+    if (!two.ok || two.products != firsts.size() ||
+        count_of(two.trace, "[MUL-MAT-ROUTE] dispatched-int4 ") != firsts.size()) {
+        report(label, "the two-row products did not all run on the int4 route: " + std::to_string(two.products) +
+                          " of " + std::to_string(firsts.size()) + declines(two.trace));
         return;
     }
-    std::vector<float> single_rows(static_cast<size_t>(max_m * n));
-    for (int64_t r = 0; r < max_m; ++r) {
-        const std::vector<float> out = read(single_out[r]);
-        std::copy(out.begin(), out.end(), single_rows.begin() + r * n);
+    std::vector<float> pair_rows(static_cast<size_t>(max_m * n));
+    for (size_t p = 0; p < firsts.size(); ++p) {
+        const std::vector<float> out = read(pair_out[p]);
+        // With max_m odd the row before the last is in two pairs, second in one and first in the other.
+        if (p > 0 && firsts[p] == firsts[p - 1] + 1 &&
+            std::memcmp(out.data(), pair_rows.data() + firsts[p] * n, static_cast<size_t>(n) * 4) != 0) {
+            report(label, "row " + std::to_string(firsts[p]) + " differs in bits between its two two-row products");
+            return;
+        }
+        std::copy(out.begin(), out.end(), pair_rows.begin() + firsts[p] * n);
     }
-    const double error = worst_row_error(single_rows, n, reference(bytes, ref_step, x, max_m, true), ref_step, max_m);
+    const double error = worst_row_error(pair_rows, n, reference(bytes, ref_step, x, max_m, true), ref_step, max_m);
     if (!(error <= 1e-4)) {
-        report(label, "the one-row products are " + std::to_string(error) + " (rms) off the reference");
+        report(label, "the two-row products are " + std::to_string(error) + " (rms) off the reference");
         return;
     }
     for (size_t i = 0; i < row_counts.size(); ++i) {
@@ -405,31 +464,44 @@ void run_rows_case(ggml_backend_t               backend,
         const computed    got  = compute(backend, graphs[i]);
         const std::string line = int4_line(got.trace, name);
         if (!got.ok || got.products != 1 || line.find(" M=" + std::to_string(m) + " ") == std::string::npos) {
-            report(label, std::to_string(m) + " rows did not run on the int4 route: " + got.trace.substr(0, 2000));
+            report(label, std::to_string(m) + " rows did not run on the int4 route" + declines(got.trace));
             return;
         }
         const std::vector<float> out = read(rows_out[i]);
         for (int64_t r = 0; r < m; ++r) {
-            if (std::memcmp(out.data() + r * n, single_rows.data() + r * n, static_cast<size_t>(n) * 4) != 0) {
+            if (std::memcmp(out.data() + r * n, pair_rows.data() + r * n, static_cast<size_t>(n) * 4) != 0) {
                 report(label, "row " + std::to_string(r) + " of " + std::to_string(m) +
-                                  " rows differs in bits from the one-row product of that row");
+                                  " rows differs in bits from that row of its two-row product");
                 return;
             }
         }
+    }
+    const computed           one = compute(backend, single);
+    const std::vector<float> row1(x.begin() + k, x.begin() + 2 * k);
+    if (!one.ok || one.products != 0 || !int4_line(one.trace, "one_out").empty() ||
+        declines(one.trace).find("declined at") != std::string::npos) {
+        report(label, "a product of one row was taken by the int4 route" + declines(one.trace));
+        return;
+    }
+    const double one_error = worst_row_error(read(one_out), n, reference(bytes, ref_step, row1, 1, false), ref_step, 1);
+    if (!(one_error <= 5e-2)) {
+        report(label, "the one-row product is " + std::to_string(one_error) + " (rms) off the reference");
+        return;
     }
     char text[64];
     std::snprintf(text, sizeof(text), " rows_up_to=%lld error=%.1e", static_cast<long long>(max_m), error);
     report(label + text, "");
 }
 
-// A weight with one unequal sub-scale, and a weight written again in part, keep the ordinary route and its results.
+// A weight with one unequal sub-scale, and a weight written again in part, are not the route's: it neither runs them
+// nor says it declined them.
 void run_refusal_case(ggml_backend_t backend) {
     const int64_t k = 4096, n = 128, m = 5;
     for (const bool rewritten : { false, true }) {
         const std::string  label = rewritten ? "refused: written again in part" : "refused: one unequal sub-scale";
         const weight_bytes bytes = rewritten ? make_weight(k, n, 3) : make_mixed_weight(k, n, 3);
         fixture            fx;
-        ggml_tensor *      w   = fx.weight(backend, bytes, "blk.1.attn_q.weight");
+        ggml_tensor *      w   = fx.weight(bytes, "blk.1.attn_q.weight");
         ggml_tensor *      in  = fx.input(k, m, "in");
         ggml_tensor *      out = fx.product(w, in, "out");
         ggml_cgraph *      g   = fx.graph({ out });
@@ -440,9 +512,11 @@ void run_refusal_case(ggml_backend_t backend) {
         }
         const std::vector<float> x = make_activations(k, m, 11);
         set_rows(in, x, 0);
-        const computed got = compute(backend, g);
-        if (!got.ok || got.products != 0 || !int4_line(got.trace, "out").empty()) {
-            report(label, "the int4 route ran: " + got.trace.substr(0, 2000));
+        const computed    got  = compute(backend, g);
+        const std::string said = declines(got.trace);
+        if (!got.ok || got.products != 0 || !int4_line(got.trace, "out").empty() ||
+            said.find("declined at") != std::string::npos) {
+            report(label, "the int4 route took the product" + said);
             continue;
         }
         const double error = worst_row_error(read(out), n, reference(bytes, 1, x, m, false), 1, m);
@@ -462,7 +536,7 @@ void run_group_case(ggml_backend_t backend) {
     for (int j = 0; j < 4; ++j) {
         // Weight 1 is the refused one.
         bytes.push_back(j == 1 ? make_mixed_weight(k, ns[j], 20 + j) : make_weight(k, ns[j], 20 + j));
-        w.push_back(fx.weight(backend, bytes.back(), "blk." + std::to_string(j) + ".attn_k.weight"));
+        w.push_back(fx.weight(bytes.back(), "blk." + std::to_string(j) + ".attn_k.weight"));
     }
     for (int j = 0; j < 4; ++j) {
         out.push_back(fx.product(w[j], x_in, "out_" + std::to_string(j)));
@@ -498,7 +572,7 @@ void run_group_case(ggml_backend_t backend) {
     const computed g3 = compute(backend, three);
     std::string    failure;
     if (!g3.ok || g3.products != 3 || g3.trace.find("Q4_K int4 rows: out_0 count=3 ") == std::string::npos) {
-        failure = "three products of one activation were not one group: " + g3.trace.substr(0, 2000);
+        failure = "three products of one activation were not one group" + declines(g3.trace);
     } else if (differs(0) || differs(2) || differs(3)) {
         failure = "a product of the group differs in bits from the product alone";
     }
@@ -508,7 +582,7 @@ void run_group_case(ggml_backend_t backend) {
     failure.clear();
     if (!gs.ok || gs.products != 2 || int4_line(gs.trace, "out_0").empty() || !int4_line(gs.trace, "out_1").empty() ||
         int4_line(gs.trace, "out_2").empty()) {
-        failure = "the refused weight between two admitted ones was not kept apart: " + gs.trace.substr(0, 2000);
+        failure = "the refused weight between two admitted ones was not kept apart" + declines(gs.trace);
     } else if (differs(0) || differs(2) ||
                !(worst_row_error(read(out[1]), ns[1], reference(bytes[1], 1, x, m, false), 1, m) <= 5e-2)) {
         failure = "a product differs from the product alone, or the refused one from the reference";
@@ -516,8 +590,9 @@ void run_group_case(ggml_backend_t backend) {
     report("group with a refused weight", failure);
 }
 
-// A decode graph (its first MUL_MAT has one row) that also holds a product of `batch` rows, computed four times on a
-// backend of its own with new activations each time: the second compute records it and the later ones replay it.
+// A decode graph (its first MUL_MAT has one row, which is not the route's) that also holds a product of `batch` rows,
+// computed four times on a backend of its own with new activations each time: the second compute records it and the
+// later ones replay it.
 void run_replay_case(ggml_backend_t backend, int64_t batch) {
     const std::string label = "replay rows=" + std::to_string(batch);
     const int64_t     k = 6656, n = 256;
@@ -528,16 +603,17 @@ void run_replay_case(ggml_backend_t backend, int64_t batch) {
         report(label, "no second backend, or graphs are off for it");
         return;
     }
-    fixture       fx;
-    ggml_tensor * w         = fx.weight(backend, make_weight(k, n, 31), "blk.0.ffn_gate.weight");
-    ggml_tensor * one_in    = fx.input(k, 1, "one_in");
-    ggml_tensor * rows_in   = fx.input(k, batch, "rows_in");
-    ggml_tensor * eager_in  = fx.input(k, batch, "eager_in");
-    ggml_tensor * one_out   = fx.product(w, one_in, "one_out");
-    ggml_tensor * rows_out  = fx.product(w, rows_in, "rows_out");
-    ggml_tensor * eager_out = fx.product(w, eager_in, "eager_out");
-    ggml_cgraph * mixed     = fx.graph({ one_out, rows_out });
-    ggml_cgraph * eager     = fx.graph({ eager_out });
+    fixture            fx;
+    const weight_bytes bytes     = make_weight(k, n, 31);
+    ggml_tensor *      w         = fx.weight(bytes, "blk.0.ffn_gate.weight");
+    ggml_tensor *      one_in    = fx.input(k, 1, "one_in");
+    ggml_tensor *      rows_in   = fx.input(k, batch, "rows_in");
+    ggml_tensor *      eager_in  = fx.input(k, batch, "eager_in");
+    ggml_tensor *      one_out   = fx.product(w, one_in, "one_out");
+    ggml_tensor *      rows_out  = fx.product(w, rows_in, "rows_out");
+    ggml_tensor *      eager_out = fx.product(w, eager_in, "eager_out");
+    ggml_cgraph *      mixed     = fx.graph({ one_out, rows_out });
+    ggml_cgraph *      eager     = fx.graph({ eager_out });
     fx.alloc(backend);
 
     for (uint32_t pass = 0; pass < 4; ++pass) {
@@ -548,25 +624,31 @@ void run_replay_case(ggml_backend_t backend, int64_t batch) {
         const computed want = compute(backend, eager);
         const computed got  = compute(replay.get(), mixed);
         if (!want.ok || !got.ok || want.products != 1) {
-            report(label, "compute " + std::to_string(pass) + " failed: " + got.trace.substr(0, 2000));
+            report(label, "compute " + std::to_string(pass) + " failed" + declines(got.trace));
             return;
         }
         // The first compute warms up and the second records: their route lines say what is recorded.
         if (pass < 2) {
             const std::string flag = pass == 1 ? " recorded=1" : " recorded=0";
-            if (got.products != 2 || int4_line(got.trace, "one_out").find(flag) == std::string::npos ||
+            if (got.products != 1 || !int4_line(got.trace, "one_out").empty() ||
                 int4_line(got.trace, "rows_out").find(flag) == std::string::npos) {
-                report(label, "compute " + std::to_string(pass) + " did not submit both on the int4 route" + flag +
-                                  ": " + got.trace.substr(0, 2000));
+                report(label, "compute " + std::to_string(pass) + " did not submit the rows alone on the int4 route" +
+                                  flag + declines(got.trace));
                 return;
             }
         }
         const std::vector<float> a = read(rows_out);
         const std::vector<float> b = read(eager_out);
         const std::vector<float> o = read(one_out);
-        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0 ||
-            std::memcmp(o.data(), b.data() + o.size(), o.size() * sizeof(float)) != 0) {
+        if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) {
             report(label, "compute " + std::to_string(pass) + " differs in bits from the eager product");
+            return;
+        }
+        const std::vector<float> row1(x.begin() + k, x.begin() + 2 * k);
+        const double             error = worst_row_error(o, n, reference(bytes, 1, row1, 1, false), 1, 1);
+        if (!(error <= 5e-2)) {
+            report(label, "compute " + std::to_string(pass) + ": the one-row product is " + std::to_string(error) +
+                              " (rms) off the reference");
             return;
         }
     }
@@ -612,10 +694,10 @@ int main(int, char ** argv) {
     }
 
     std::vector<int64_t> every;
-    for (int64_t m = 1; m <= 63; ++m) {
+    for (int64_t m = 2; m <= 63; ++m) {
         every.push_back(m);
     }
-    const std::vector<int64_t> steps = { 1, 2, 8, 9, 11, 12, 16, 33, 63 };
+    const std::vector<int64_t> steps = { 2, 8, 9, 11, 12, 16, 33, 63 };
 
     run_rows_case(backend, 256, 128, every, 1);     // one chunk of K
     run_rows_case(backend, 768, 160, every, 1);     // three
@@ -635,6 +717,6 @@ int main(int, char ** argv) {
         std::printf("FAILED: %d check(s)\n", g_failures);
         return 1;
     }
-    std::printf("PASS: Q4_K int4 few-row products in the bits of one row at a time, refusals, groups and replay\n");
+    std::printf("PASS: Q4_K int4 few-row products in the bits of two rows at a time, refusals, groups and replay\n");
     return 0;
 }

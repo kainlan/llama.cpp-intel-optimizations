@@ -4,7 +4,8 @@
 // takes, how K is split over threads and how much scratch a pass needs. No SYCL and no ggml here, so
 // tests/test-sycl-q4-int4.cpp exercises every one of them.
 //
-// The route takes a dense MUL_MAT of a Q4_K weight with 1 to 63 rows of F32 activations. The activations are rounded
+// The route takes a dense MUL_MAT of a Q4_K weight with 2 to 63 rows of F32 activations (the kernels take 1 row as
+// well). The activations are rounded
 // to int8 with one fp16 scale per row, and the weight is used as it is stored: with all 8 sub-scales and sub-mins of a
 // block equal, w = s q - m (q in 0..15) for the whole block, so an output is
 //
@@ -17,6 +18,10 @@
 #include <cstdint>
 #include <cstring>
 
+// Products of fewer rows keep the ordinary route: one-row graphs have their own fused kernels and replay, and on the
+// card one row took 46.7 ms a pass here against 32.6 ms there, two rows were equal and three and more were faster here
+// (B70, Glimmer 30B, llama.cpp-54rz).
+constexpr int    ggml_sycl_q4_int4_rows_min    = 2;
 constexpr int    ggml_sycl_q4_int4_rows_max    = 63;
 constexpr int    ggml_sycl_q4_int4_qk          = 256;  // columns of a Q4_K block
 constexpr size_t ggml_sycl_q4_int4_block_bytes = 144;  // block_q4_K: d, dmin, 12 scale bytes, 128 bytes of nibbles

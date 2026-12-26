@@ -7,6 +7,14 @@
 //
 // --split: parts of K, one thread each, per 16 outputs (1..16; 0 picks). --prefetch D: blocks fetched ahead into L2.
 // On a device without ESIMD (opencl:cpu) only the activation rounding runs and is compared.
+//
+//   int4-rows --walk <GiB> [--shape KxN]... [--reps 7] [--split 0] [--prefetch d]
+//
+// Walk mode: the memory rate of the product when no cache holds the weight. Per shape and at 8 and 16 rows, one launch
+// over each of many copies of one weight at different addresses, at least <GiB> of them, against as many launches over
+// the first copy. It times this probe's kernel (split and prefetch from the backend's table unless given) and, when
+// the build has libggml-sycl-prompt, the backend's own kernels.
+#include "ggml-sycl/q4-int4-plan.hpp"
 #include "int4-ref.hpp"
 #include "int4-tile.hpp"
 
@@ -19,6 +27,9 @@
 #include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/sycl.hpp>
+#ifdef PROBE_BACKEND_KERNELS
+#    include "ggml-sycl/q4-int4-rows.hpp"
+#endif
 
 namespace {
 
@@ -308,7 +319,8 @@ int auto_split(int tiles, int KB) {
 struct options {
     std::vector<int>   rows = { 2, 4, 8, 12, 16, 24 };
     std::vector<shape> shapes;
-    int                reps = 7, split = 0, ahead = 0, check = 4096;  // check: outputs compared, 0 all, -1 none
+    int                reps = 7, split = 0, ahead = -1, check = 4096;  // check: outputs compared, 0 all, -1 none
+    double             walk = 0;                                       // GiB of weight copies a shape; 0: no walk
 };
 
 bool parse(int argc, char ** argv, options & o) {
@@ -347,6 +359,11 @@ bool parse(int argc, char ** argv, options & o) {
             o.split = std::atoi(v);
         } else if (a == "--prefetch") {
             o.ahead = std::atoi(v);
+        } else if (a == "--walk") {
+            o.walk = std::atof(v);
+            if (o.walk <= 0) {
+                return false;
+            }
         } else if (a == "--check") {
             o.check = std::string(v) == "all" ? 0 : std::string(v) == "none" ? -1 : 4096;
         } else {
@@ -364,7 +381,7 @@ struct device_buffers {
     std::vector<void *> all;
 
     template <class T> T * get(size_t n) {
-        T * p = sycl::malloc_device<T>(n, q);
+        T * p = sycl::aligned_alloc_device<T>(64, n, q);  // the backend's kernels ask for 64 bytes
         if (!p) {
             std::fprintf(stderr, "cannot allocate %zu bytes on the device\n", n * sizeof(T));
             std::exit(2);
@@ -380,6 +397,134 @@ struct device_buffers {
     }
 };
 
+// Weight GB/s over kernel time: the median of `reps` passes, after one that warms up, of `launches` products in a row.
+// product(i) submits the i-th.
+template <class F> double pass_rate(F && product, size_t launches, size_t wbytes, int reps) {
+    std::vector<double>      t;
+    std::vector<sycl::event> e(launches);
+    for (int rep = -1; rep < reps; ++rep) {
+        for (size_t i = 0; i < launches; ++i) {
+            e[i] = product(i);
+        }
+        e.back().wait_and_throw();  // the queue is in order
+        if (rep >= 0) {
+            double total = 0;
+            for (const sycl::event & done : e) {
+                total += ms(done, done);
+            }
+            t.push_back(total);
+        }
+    }
+    return (double) launches * (double) wbytes * 1e-6 / median(t);
+}
+
+// "same W walk W" of one kernel. product(w) submits the product of the weight at w into `out`; the outputs are NaN
+// before the walk, and one that is still NaN after it was not written.
+template <class F>
+std::string walk_pair(sycl::queue &   q,
+                      F &&            product,
+                      const uint8_t * weights,
+                      size_t          copies,
+                      size_t          wbytes,
+                      float *         out,
+                      size_t          n_out,
+                      int             reps,
+                      int &           failed) {
+    const double same = pass_rate([&](size_t) { return product(weights); }, copies, wbytes, reps);
+    q.fill(reinterpret_cast<U *>(out), U(0x7fc00000), n_out).wait();
+    const double       walk = pass_rate([&](size_t i) { return product(weights + i * wbytes); }, copies, wbytes, reps);
+    std::vector<float> got(n_out);
+    q.memcpy(got.data(), out, n_out * sizeof(float)).wait();
+    size_t unwritten = 0;
+    for (const float v : got) {
+        unwritten += !std::isfinite(v);
+    }
+    failed += unwritten != 0;
+    char text[96];
+    std::snprintf(text, sizeof(text), "same %5.0f walk %5.0f%s", same, walk,
+                  unwritten ? " FAIL: outputs not written" : "");
+    return text;
+}
+
+int walk(sycl::queue & q, const options & o, bool gpu) {
+    const size_t want   = (size_t) (o.walk * (double) (1u << 30));
+    int          failed = 0;
+    std::printf(
+        "walk: at least %.2f GiB of copies a shape; GB/s of weight bytes per second of kernel time, median of "
+        "%d passes; same = the first copy at every launch\n",
+        o.walk, o.reps);
+    for (const shape & s : o.shapes) {
+        const int      KB     = s.K / int4::QK;
+        const size_t   wbytes = (size_t) s.N * KB * sizeof(block_q4_K);
+        const size_t   copies = std::max<size_t>(2, (want + wbytes - 1) / wbytes);
+        device_buffers weights{ q, {} };
+        uint8_t *      dw = weights.get<uint8_t>(copies * wbytes);
+        {
+            const std::vector<block_q4_K> w = int4::make_weights(s.K, s.N, 1234);
+            for (size_t c = 0; c < copies; ++c) {
+                q.memcpy(dw + c * wbytes, w.data(), wbytes);
+            }
+            q.wait();
+        }
+        for (const int M : { 8, 16 }) {
+            const int                MR = 8 * int4::row_groups(M);
+            const std::vector<float> x  = int4::make_activations(M, s.K, 77u + (uint32_t) M);
+            device_buffers           b{ q, {} };
+            float *                  dx   = b.get<float>(x.size());
+            float *                  dmax = b.get<float>((size_t) M * KB);
+            int8_t *                 dq   = b.get<int8_t>(x.size());
+            float *                  dsa  = b.get<float>(MR);
+            float *                  dsum = b.get<float>((size_t) KB * MR);
+            q.memcpy(dx, x.data(), x.size() * sizeof(float));
+            q.memset(dsa, 0, MR * sizeof(float));
+            q.memset(dsum, 0, (size_t) KB * MR * sizeof(float));
+            round_max(q, dx, dmax, M, s.K);
+            round_quantize(q, dx, dmax, dq, dsa, dsum, M, s.K).wait_and_throw();
+            char head[96];
+            std::snprintf(head, sizeof(head), "K %5d N %6d rows %2d | %4zu copies of %5.1f MB", s.K, s.N, M, copies,
+                          (double) wbytes * 1e-6);
+            if (!gpu) {
+                std::printf("%s | products skipped\n", head);
+                continue;
+            }
+            const size_t                  n_out = (size_t) M * s.N;
+            float *                       dout  = b.get<float>(n_out);
+            const ggml_sycl_q4_int4_split pick  = ggml_sycl_q4_int4_pick_split(s.K, s.N, M);
+            const int                     parts = o.split ? std::min(o.split, KB) : pick.parts;
+            const int                     ahead = o.ahead >= 0 ? o.ahead : pick.prefetch;
+            const auto                    probe = [&](const uint8_t * w) {
+                const esimd_ops ops{ reinterpret_cast<const U *>(w),
+                                     reinterpret_cast<const U *>(dq),
+                                     dsum,
+                                     dsa,
+                                     dout,
+                                     s.K,
+                                     s.N,
+                                     M,
+                                     MR,
+                                     0,
+                                     ahead };
+                return launch(q, ops, parts);
+            };
+            std::string line = walk_pair(q, probe, dw, copies, wbytes, dout, n_out, o.reps, failed);
+            std::printf("%s | probe split %2d prefetch %d: %s", head, parts, ahead, line.c_str());
+#ifdef PROBE_BACKEND_KERNELS
+            uint8_t * scratch = b.get<uint8_t>(ggml_sycl_q4_int4_scratch_layout(s.K, M).bytes);
+            ggml_sycl_q4_int4_round(q, dx, s.K, M, scratch).wait_and_throw();
+            const auto backend = [&](const uint8_t * w) {
+                return ggml_sycl_q4_int4_product(q, w, scratch, dout, s.K, s.N, M);
+            };
+            line = walk_pair(q, backend, dw, copies, wbytes, dout, n_out, o.reps, failed);
+            std::printf(" | backend: %s", line.c_str());
+#endif
+            std::printf("\n");
+            std::fflush(stdout);
+        }
+    }
+    std::printf("%s\n", failed ? "FAIL: a kernel left outputs unwritten" : "walk done");
+    return failed ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -387,7 +532,7 @@ int main(int argc, char ** argv) {
     if (!parse(argc, argv, o)) {
         std::fprintf(stderr,
                      "usage: %s [--rows 2,4,..] [--shape KxN]... [--reps n] [--split 0..16] [--prefetch d] "
-                     "[--check sample|all|none]\n",
+                     "[--check sample|all|none] [--walk GiB]\n",
                      argv[0]);
         return 2;
     }
@@ -399,6 +544,9 @@ int main(int argc, char ** argv) {
     std::printf("device: %s\n", dev.get_info<sycl::info::device::name>().c_str());
     if (!gpu) {
         std::printf("GEMM SKIPPED: ESIMD needs an Intel GPU; only the activation rounding runs here\n");
+    }
+    if (o.walk > 0) {
+        return walk(q, o, gpu);
     }
 
     int                                                   failed = 0;
@@ -440,7 +588,9 @@ int main(int argc, char ** argv) {
             }
             q.wait();
 
-            const esimd_ops ops{ dw, reinterpret_cast<const U *>(dq), dsum, dsa, dout, s.K, s.N, M, MR, 0, o.ahead };
+            const esimd_ops ops{
+                dw, reinterpret_cast<const U *>(dq), dsum, dsa, dout, s.K, s.N, M, MR, 0, std::max(0, o.ahead)
+            };
             std::vector<double> t_quant, t_gemm, t_wall;
             for (int rep = -2; rep < o.reps; ++rep) {
                 const auto  t0 = std::chrono::steady_clock::now();
