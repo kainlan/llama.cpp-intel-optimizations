@@ -83631,6 +83631,7 @@ static bool ggml_sycl_q8_0_woq_serves_node(ggml_backend_sycl_context & ctx, cons
 #endif
 
 static int64_t     ggml_sycl_mmvq_max_rows(ggml_type type);
+static bool        ggml_sycl_q4_int4_device_ok(ggml_backend_sycl_context & ctx);
 static layout_mode ggml_sycl_dense_weight_layout(const ggml_tensor * src0,
                                                  int                 device,
                                                  const layout_mode * override_layout);
@@ -83685,6 +83686,9 @@ struct ggml_sycl_dense_probe {
 
     bool serves(ggml_sycl_dense_route route, int64_t /*rows*/) const {
         switch (route) {
+            case GGML_SYCL_DENSE_ROUTE_INT4_ROWS:
+                return ctx && ggml_sycl_q4_int4_enabled() && ggml_sycl_q4_int4_device_ok(*ctx) &&
+                       !ggml_sycl_weight_is_planned_on_host(src0, device);
 #if GGML_SYCL_DEQUANT_F16_ARM
             case GGML_SYCL_DENSE_ROUTE_WOQ_ROWS:
                 return ctx && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device);
@@ -121509,41 +121513,17 @@ static bool ggml_sycl_q4_int4_device_ok(ggml_backend_sycl_context & ctx) {
 }
 
 // Whether a MUL_MAT takes the int4 few-row route: the one predicate the dispatch (ggml_sycl_q4_int4_try, on eager and
-// recorded walks), the Q8_1 buffer's graph-entry sizing and the fusions that would otherwise take the node all ask. It
-// is decided by facts alone: a dense F32 product of 2 to 63 rows (ggml_sycl_q4_int4_rows_min; one row keeps the
-// ordinary route), and a Q4_K weight with one scale and one minimum per 256 columns (recorded at upload) that is in AOS
-// on the device, or would be stored in it, not planned on the host, on a device the kernels run on. A weight that turns
-// out not to be on the device is a failed operand like any other: the node runs on the ordinary path and
-// ggml_sycl_q4_int4_try says so once.
+// recorded walks), the Q8_1 buffer's graph-entry sizing and the fusions that would otherwise take the node all ask. The
+// rule is GGML_SYCL_DENSE_ROUTE_INT4_ROWS. A weight that turns out not to be on the device is a failed operand like any
+// other: the node runs on the ordinary path and ggml_sycl_q4_int4_try says so once.
 static bool ggml_sycl_q4_int4_claims(ggml_backend_sycl_context & ctx, const ggml_tensor * dst) {
-    if (!ggml_sycl_q4_int4_enabled() || !dst || dst->op != GGML_OP_MUL_MAT || !ggml_sycl_graph_node_is_computed(dst)) {
+    if (!dst || dst->op != GGML_OP_MUL_MAT || !ggml_sycl_graph_node_is_computed(dst) || !dst->src[0] || !dst->src[1]) {
         return false;
     }
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * a = dst->src[1];
-    if (!w || !a || w->type != GGML_TYPE_Q4_K || a->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
-        return false;
-    }
-    const int64_t k    = w->ne[0];
-    const int64_t n    = w->ne[1];
-    const int64_t rows = a->ne[1];
-    if (k % ggml_sycl_q4_int4_qk != 0 || n % 16 != 0 || ggml_nrows(w) != n || k > INT32_MAX || n > INT32_MAX ||
-        rows < ggml_sycl_q4_int4_rows_min || rows > ggml_sycl_q4_int4_rows_max) {
-        return false;
-    }
-    if (a->ne[0] != k || ggml_nrows(a) != rows || a->view_src || !ggml_is_contiguous(a) || dst->ne[0] != n ||
-        ggml_nrows(dst) != rows || dst->view_src || !ggml_is_contiguous(dst) || ggml_sycl_mul_mat_has_scale(dst) ||
-        ggml_get_op_params_i32(dst, 0) != GGML_PREC_UNDEFINED) {
-        return false;
-    }
-    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
-    if (!extra || !extra->q4_int4_scan.uniform() || extra->optimized_feature.is_reordered() || !w->buffer ||
-        ggml_backend_buffer_is_sycl_tp(w->buffer) || ggml_backend_sycl_buffer_is_lazy(w->buffer)) {
-        return false;
-    }
-    return ggml_sycl_q4_int4_device_ok(ctx) && !ggml_sycl_mul_mat_src0_is_split(w, ggml_backend_buffer_is_sycl_split) &&
-           !ggml_sycl_weight_is_planned_on_host(w, ctx.device) &&
-           ggml_sycl_dense_weight_layout(w, ctx.device, nullptr) == GGML_LAYOUT_AOS;
+    return ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_INT4_ROWS, ggml_sycl_dense_facts(&ctx, w, a, dst),
+                                         ggml_sycl_dense_probe{ &ctx, w, a, dst, ctx.device, nullptr });
 }
 
 // At the first graph of each model on each card, computed with the route on, that multiplies by a Q4_K weight: how many
