@@ -17,7 +17,7 @@ check_tip() (
     # Only export the source and tests needed here. Never stash or change the checkout.
     tree=$(mktemp -d "${TMPDIR:-/tmp}/llama-smoke.XXXXXXXX")
     trap 'rm -rf -- "$tree"' EXIT
-    git archive "$1" src include common ggml/include ggml/src \
+    git archive "$1" src include common ggml/include ggml/src tools/imatrix/imatrix.cpp \
         tests/test-llama-context-cpu-only-compile.py tests/test-sycl-load-measure-source.py \
         tests/test-sycl-reserve-state-source.py | tar -x -C "$tree"
     cd "$tree"
