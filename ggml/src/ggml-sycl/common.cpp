@@ -1490,7 +1490,7 @@ void release_extra_gpu(ggml_tensor_extra_gpu * extra, std::vector<queue_ptr> str
             ggml_sycl_set_device(i);
             // Owning tensor storage is released by clearing data_handle.
             if (extra->data_handle[i].valid()) {
-                extra->data_handle[i] = {};
+                extra->data_handle.reset(i);
             } else {
                 // Check if this is a pool allocation (via alloc_registry)
                 const auto * reg = ggml_sycl::alloc_registry::instance().lookup(extra->data_device[i]);
@@ -1504,9 +1504,9 @@ void release_extra_gpu(ggml_tensor_extra_gpu * extra, std::vector<queue_ptr> str
                     GGML_ASSERT(false && "data_device release without unified allocation handle");
                 }
             }
-            extra->data_device[i]      = nullptr;
-            extra->data_handle[i]      = ggml_sycl::mem_handle{};
-            extra->data_device_size[i] = 0;
+            extra->data_device.reset(i);
+            extra->data_handle.reset(i);
+            extra->data_device_size.reset(i);
         }
         // Free XMX MXFP4 tiled cache. The tensor layout is a non-owning view of
         // the smart handle, so clear any alias before releasing the handle.

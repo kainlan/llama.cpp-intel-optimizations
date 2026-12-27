@@ -210,6 +210,8 @@ int main() {
         { GGML_TYPE_Q4_K,  GGML_LAYOUT_AOS, "q4_K/AOS"  },
         { GGML_TYPE_Q5_K,  GGML_LAYOUT_AOS, "q5_K/AOS"  },
         { GGML_TYPE_Q6_K,  GGML_LAYOUT_AOS, "q6_K/AOS"  },
+        // Q6_K experts are materialized SOA, and decode reads them there with the same SOA _id kernel template.
+        { GGML_TYPE_Q6_K,  GGML_LAYOUT_SOA, "q6_K/SOA"  },
         { GGML_TYPE_Q5_0,  GGML_LAYOUT_AOS, "q5_0/AOS"  },
         { GGML_TYPE_Q5_1,  GGML_LAYOUT_AOS, "q5_1/AOS"  },
         { GGML_TYPE_Q2_K,  GGML_LAYOUT_AOS, "q2_K/AOS"  },
@@ -1085,7 +1087,7 @@ int main() {
     // needs an SOA decode executor too. The pairs below are the known support gaps: each is a missing kernel, and the
     // change that writes it deletes its line.
     {
-        const ggml_type decode_soa_gaps[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K };
+        const ggml_type decode_soa_gaps[] = { GGML_TYPE_Q4_0, GGML_TYPE_Q4_K };
         for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
             const ggml_type type = static_cast<ggml_type>(t);
             const char *    name = ggml_type_name(type);
@@ -1326,6 +1328,7 @@ int main() {
             { GGML_TYPE_Q1_0,    use_none   },
             { GGML_TYPE_Q2_0,    use_staged },
             { GGML_TYPE_F8_E4M3, use_none   },
+            { GGML_TYPE_PTQ1_0,  use_none   },
         };
         for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
             const ggml_type type = static_cast<ggml_type>(t);

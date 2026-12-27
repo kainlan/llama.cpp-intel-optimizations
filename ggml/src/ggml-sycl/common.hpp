@@ -16,6 +16,7 @@
 #include "alloc-registry.hpp"
 #include "async-failure.hpp"
 #include "cpu-dispatch-buffers.hpp"
+#include "device-slots.hpp"
 #include "dpct/helper.hpp"
 #include "fallback-error.hpp"
 #include "ggml-sycl.h"
@@ -3998,7 +3999,7 @@ template <typename T> struct ggml_sycl_pool_alloc {
 
 // backend interface
 
-// Bounds check for the fixed-size per-device arrays below (data_device[],
+// Bounds check for the per-device members below (data_device[],
 // data_handle[], the xmx tiling handles, the MoE pointer tables).  Every device
 // id that reaches those accessors today comes from get_current_device_id(),
 // main_device, or a loop bounded by the live device count, so an out-of-range
@@ -4007,14 +4008,15 @@ template <typename T> struct ggml_sycl_pool_alloc {
 // checks first.  One compare against a compile-time constant.
 //
 // THE RULE: every member of ggml_tensor_extra_gpu that subscripts a
-// [GGML_SYCL_MAX_DEVICES] array must bounds-check the index first -- via this
+// [GGML_SYCL_MAX_DEVICES] array or a ggml_sycl_device_slots member must bounds-check the index first -- via this
 // helper, which is the canonical form.  As of llama.cpp-uc7s it is the ONLY
 // form: this function body is the single place in this file that spells the
 // bound out, both inside the struct and outside it.  A hand-written
 // `d >= 0 && d < GGML_SYCL_MAX_DEVICES` reappearing anywhere else is a
 // regression to collapse, not a style choice.  The other surviving mentions of
-// GGML_SYCL_MAX_DEVICES here are array declarations, two full-range `for` loop
-// bounds, a clamp, and log-message text -- none of them guards.
+// GGML_SYCL_MAX_DEVICES here are array declarations, the slot alias, a
+// full-range `for` loop bound, a clamp, and log-message text -- none of them
+// guards.
 //
 // ENFORCEMENT: scripts/check-sycl-device-index-guard.sh, run by
 // tests/test-sycl-device-index-policy.sh.  It discovers the per-device arrays
@@ -4023,7 +4025,7 @@ template <typename T> struct ggml_sycl_pool_alloc {
 // script for the counts instead of trusting a number written here, which is
 // exactly what went stale before.  Note the script deliberately still ACCEPTS
 // the inline-literal form: that kept it green while the copies were being
-// collapsed, and clear_data_authority()'s loop bound needs it.  So the script
+// collapsed, and a member looping over the full range needs it.  So the script
 // enforces "guarded", not "collapsed"; the paragraph above is what enforces
 // "collapsed", and only a reader does.
 //
@@ -4673,14 +4675,18 @@ struct ggml_tensor_extra_gpu_weight_ext {
     std::vector<float> moe_expert_scores;
 };
 
+// Per-device state of an extra: one slot inside the struct, a table only when a second device is written
+// (device-slots.hpp). Almost every tensor lives on one device.
+template <typename T> using ggml_sycl_device_slots = ggml_sycl_per_device<T, GGML_SYCL_MAX_DEVICES>;
+
 struct ggml_tensor_extra_gpu {
-    std::atomic<int>      refcount{ 1 };
-    uint64_t              cache_uuid = 0;                                   // Monotonic cache identity for weights
-    uint64_t              model_id   = 0;                                   // Model identifier for cache keys
-    void *                data_device[GGML_SYCL_MAX_DEVICES];               // 1 pointer for each device for split
-                                                                            // tensors (legacy — use data_handle)
-    ggml_sycl::mem_handle data_handle[GGML_SYCL_MAX_DEVICES];               // Smart handles (P12 migration)
-    size_t                data_device_size[GGML_SYCL_MAX_DEVICES] = { 0 };  // Allocation sizes for data_device
+    std::atomic<int>                              refcount{ 1 };
+    uint64_t                                      cache_uuid = 0;    // Monotonic cache identity for weights
+    uint64_t                                      model_id   = 0;    // Model identifier for cache keys
+    ggml_sycl_device_slots<void *>                data_device;       // 1 pointer for each device for split
+                                                                     // tensors (legacy — use data_handle)
+    ggml_sycl_device_slots<ggml_sycl::mem_handle> data_handle;       // Smart handles (P12 migration)
+    ggml_sycl_device_slots<size_t>                data_device_size;  // Allocation sizes for data_device
 
     // Stamped by ggml_backend_sycl_buffer_init_tensor() from the owning compute
     // buffer's ggml_backend_sycl_buffer_context::alloc_generation (llama.cpp-dfo0,
@@ -4730,11 +4736,10 @@ struct ggml_tensor_extra_gpu {
     // violation that is silently latent today (no member of this struct
     // happens to be touched from any of those directly-compiled TUs) and
     // would become memory corruption the moment one is. A bare `bool` costs
-    // nothing next to this struct's ~25 KB (sizeof(ggml_tensor_extra_gpu) =
-    // 25,048 B post-h9uv -- this field lives on the CORE struct, not the
+    // nothing next to the rest of this struct (the CORE struct, not the
     // events/XMX/MoE cluster llama.cpp-h9uv moved into
-    // ggml_tensor_extra_gpu_weight_ext; the pre-split struct was 277,712 B),
-    // so there is no reason to take the risk for it. Only the counter and
+    // ggml_tensor_extra_gpu_weight_ext), so there is no reason to take the
+    // risk for it. Only the counter and
     // its accessors stay guarded
     // below -- they are free functions, not part of this struct's layout,
     // so guarding them cannot cause an ODR mismatch.
@@ -4826,12 +4831,13 @@ struct ggml_tensor_extra_gpu {
                            GGML_SYCL_MAX_DEVICES - 1);
             GGML_ABORT("set_data_device: device index out of range");
         }
-        data_device[dev] = ptr;
         if (ptr) {
-            data_handle[dev] = ggml_sycl::mem_handle::from_chunk_ptr(ptr, dev, layout, on_device,
-                                                                     ggml_sycl::chunk_lease_site::TENSOR_EXTRA);
+            data_device.slot(dev) = ptr;
+            data_handle.slot(dev) = ggml_sycl::mem_handle::from_chunk_ptr(ptr, dev, layout, on_device,
+                                                                          ggml_sycl::chunk_lease_site::TENSOR_EXTRA);
         } else {
-            data_handle[dev] = ggml_sycl::mem_handle{};
+            data_device.reset(dev);
+            data_handle.reset(dev);
         }
     }
 
@@ -4854,12 +4860,12 @@ struct ggml_tensor_extra_gpu {
         }
         auto resolved = handle.resolve(dev);
         if (!resolved.ptr) {
-            data_device[dev] = nullptr;
-            data_handle[dev] = ggml_sycl::mem_handle{};
+            data_device.reset(dev);
+            data_handle.reset(dev);
             return;
         }
-        data_device[dev] = resolved.ptr;
-        data_handle[dev] = std::move(handle);
+        data_device.slot(dev) = resolved.ptr;
+        data_handle.slot(dev) = std::move(handle);
     }
 
     bool set_owned_data_device(int                     dev,
@@ -4875,34 +4881,32 @@ struct ggml_tensor_extra_gpu {
                            GGML_SYCL_MAX_DEVICES - 1);
             GGML_ABORT("set_owned_data_device: device index out of range");
         }
-        data_device[dev]      = nullptr;
-        data_handle[dev]      = ggml_sycl::mem_handle{};
-        data_device_size[dev] = 0;
+        data_device.reset(dev);
+        data_handle.reset(dev);
+        data_device_size.reset(dev);
         if (!owner.ptr) {
             return false;
         }
 
-        data_handle[dev] = ggml_sycl::detail::from_legacy_owned_alloc(std::move(owner), layout);
-        auto resolved    = data_handle[dev].resolve(dev);
+        data_handle.slot(dev) = ggml_sycl::detail::from_legacy_owned_alloc(std::move(owner), layout);
+        auto resolved         = data_handle[dev].resolve(dev);
         if (!resolved) {
-            data_handle[dev] = ggml_sycl::mem_handle{};
+            data_handle.reset(dev);
             return false;
         }
-        data_device[dev]      = resolved.ptr;
-        data_device_size[dev] = bytes;
+        data_device.slot(dev)      = resolved.ptr;
+        data_device_size.slot(dev) = bytes;
         return true;
     }
 
     // Clear only tensor-storage authority. Backend metadata such as TP state,
     // layout policy, graph/MoE tables, and events is intentionally preserved.
     void clear_data_authority() {
-        for (int d = 0; d < GGML_SYCL_MAX_DEVICES; ++d) {
-            data_device[d]      = nullptr;
-            data_handle[d]      = ggml_sycl::mem_handle{};
-            data_device_size[d] = 0;
-            resolved_ptr[d]     = nullptr;
-            resolved_gen[d]     = 0;
-        }
+        data_device.reset_all();
+        data_handle.reset_all();
+        data_device_size.reset_all();
+        resolved_ptr.reset_all();
+        resolved_gen.reset_all();
     }
 
     // Install storage for a synthetic direct slice/view tensor. The caller may
@@ -4927,14 +4931,14 @@ struct ggml_tensor_extra_gpu {
 
         clear_data_authority();
 
-        data_device[dev]      = ptr;
-        data_device_size[dev] = bytes;
+        data_device.slot(dev)      = ptr;
+        data_device_size.slot(dev) = bytes;
 
         bool installed_source_handle = false;
         if (source_handle != nullptr && source_handle->valid()) {
             auto resolved = source_handle->resolve(dev);
             if (resolved.ptr == ptr) {
-                data_handle[dev]        = *source_handle;
+                data_handle.slot(dev)   = *source_handle;
                 installed_source_handle = true;
             } else {
                 static std::atomic<int> mismatch_warns{ 0 };
@@ -4949,7 +4953,7 @@ struct ggml_tensor_extra_gpu {
         }
 
         if (!installed_source_handle) {
-            data_handle[dev] =
+            data_handle.slot(dev) =
                 on_device ?
                     ggml_sycl::mem_handle::from_chunk_ptr(ptr, dev, storage_layout, true,
                                                           ggml_sycl::chunk_lease_site::TENSOR_EXTRA) :
@@ -4966,9 +4970,9 @@ struct ggml_tensor_extra_gpu {
     // Cached layout pointer resolution — avoids repeated string hashing, mutex
     // acquisition, and hash map lookups in get_layout_ptr_impl() on the hot path.
     // Populated on first resolve; invalidated by setting resolved_gen to 0 on eviction.
-    void *   resolved_ptr[GGML_SYCL_MAX_DEVICES] = { nullptr };
-    uint32_t resolved_gen[GGML_SYCL_MAX_DEVICES] = { 0 };                   // generation counter
-    optimize_feature optimized_feature = {};  // Must have = {} to ensure default member initializers apply
+    ggml_sycl_device_slots<void *>   resolved_ptr;
+    ggml_sycl_device_slots<uint32_t> resolved_gen;  // generation counter
+    optimize_feature optimized_feature = {};        // Must have = {} to ensure default member initializers apply
 
     // Unified layout descriptor (new system - coexists with optimize_feature during migration)
     tensor_layout_info layout;
@@ -5859,8 +5863,8 @@ inline void * ggml_sycl_get_layout_ptr_impl(const ggml_tensor * tensor, int devi
     auto cache_and_return = [&](void * ptr) -> void * {
         if (ptr && tensor->extra && ggml_sycl_valid_device_index(device)) {
             auto * extra = static_cast<ggml_tensor_extra_gpu *>(const_cast<ggml_tensor *>(tensor)->extra);
-            extra->resolved_ptr[device] = ptr;
-            extra->resolved_gen[device] = ggml_sycl_resolve_generation().load(std::memory_order_acquire);
+            extra->resolved_ptr.slot(device) = ptr;
+            extra->resolved_gen.slot(device) = ggml_sycl_resolve_generation().load(std::memory_order_acquire);
         }
         return ptr;
     };
@@ -6356,7 +6360,11 @@ inline void ggml_sycl_set_tensor_ready_event(ggml_tensor *       tensor,
         return;
     }
     auto * extra = static_cast<ggml_tensor_extra_gpu *>(cur->extra);
-    auto & handle = extra->data_handle[device];
+    auto * slot  = extra->data_handle.find(device);
+    if (slot == nullptr) {
+        return;
+    }
+    auto & handle = *slot;
     if (handle.valid()) {
         if (producer) {
             handle.set_ready_event(event, *producer);

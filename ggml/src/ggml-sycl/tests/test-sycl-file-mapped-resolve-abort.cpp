@@ -119,7 +119,7 @@ int run_abort_raw(checks & c) {
     alloc_registry::instance().register_alloc(other_device_storage, sizeof(other_device_storage), 1,
                                               alloc_type::DEVICE);
     ggml_tensor_extra_gpu root_extra{};
-    root_extra.data_device[1] = other_device_storage;
+    root_extra.data_device.slot(1) = other_device_storage;
 
     ggml_tensor root{};
     tensor_over(root, m, "blk.0.file_mapped_resolve_abort_raw.root");

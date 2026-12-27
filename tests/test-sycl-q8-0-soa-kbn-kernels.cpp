@@ -26,7 +26,7 @@
 //     which one ran. GGML_SYCL_DMMV_SIMPLE_SOA and GGML_SYCL_DMMV_DIRECT_SOA select the kernel; the test sets and
 //     clears them itself.
 // Readers of the plane that have no entry a test can call, and that no case here reaches: the MoE id kernel
-// (mul_mat_vec_q8_0_q8_1_soa_id_kernel, which test-moe-decode-q8-0-soa runs through its op), the coalesced converter
+// (mul_mat_vec_q_q8_1_soa_id_kernel, which test-moe-decode-q8-0-soa runs through its op), the coalesced converter
 // (convert_q8_0_to_coalesced_sycl), the stream copies (mmvq_stream_copy, mmq_stream_copy, mmq_stream_slice and
 // dmmv_stream_copy), the fused XMX MoE prompt kernel (launch_fused_xmx_moe_q8_0_soa_kbn, moe-xmx.hpp) and
 // mul_mat_vec_q_reorder_slm, which nothing launches.

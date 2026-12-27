@@ -19,36 +19,33 @@
 // extra's weight_ext stays null for its entire life, so it only ever pays
 // for the core struct.
 //
+// llama.cpp-02gg: what was left of the core struct was one value per device of pointers, sizes and 488 B memory
+// handles, ~25 KB cleared for every tensor of every graph rebuild. Those members are ggml_sycl_per_device slots
+// now (device-slots.hpp); the slot rules are run here with a stand-in value that records its releases.
+//
 // This test intentionally avoids constructing a ggml_tensor_extra_gpu (that
 // needs mem-handle.cpp/unified-cache.cpp linked in, like the sibling
 // test-sycl-runtime-alloc/test-mem-handle-* targets do, for a much heavier
 // build); every check below is a compile-time static_assert over common.hpp
-// alone, so this binary links against nothing but the SYCL runtime and
-// builds in seconds. Real construction/destruction of these extras is
-// already exercised by test-sycl-compute-buffer-extra-reuse and
+// alone or a run of the header-only slot template, so this binary links against
+// ggml-base (for GGML_ABORT) and the SYCL runtime only and builds in seconds. Real construction/destruction of these
+// extras is already exercised by test-sycl-compute-buffer-extra-reuse and
 // test-sycl-kv-view-extra-reuse (GPU-gated).
 #include "common.hpp"
 
 #include <cstdio>
+#include <thread>
 #include <type_traits>
+#include <vector>
 
-// The activation-only budget. data_handle[GGML_SYCL_MAX_DEVICES] alone (a
-// ggml_sycl::mem_handle per device, 488 B each) is 23,424 B and cannot move
-// out of the core struct: it is the storage handle for EVERY tensor, weight
-// or activation, so it is not part of this ticket's fix. Shrinking it
-// further would mean sizing ggml_tensor_extra_gpu's per-device tables by
-// runtime device count instead of GGML_SYCL_MAX_DEVICES=48 -- a much larger,
-// riskier change touching hundreds of raw `[]` call sites across the
-// 60k-line ggml-sycl.cpp, flagged as a possible follow-up rather than done
-// here. 32 KB comfortably covers the achieved ~25 KB core struct with
-// headroom for the small scalar/TP fields that stay on it.
-#define GGML_TENSOR_EXTRA_GPU_ACTIVATION_BUDGET_BYTES (32 * 1024)
+// The activation-only budget. An activation or view extra lives on one device, so its core struct holds one memory
+// handle (488 B) and small fields. A second inline handle would not fit, and neither would one value per device.
+#define GGML_TENSOR_EXTRA_GPU_ACTIVATION_BUDGET_BYTES 1024
 
 static_assert(sizeof(ggml_tensor_extra_gpu) <= GGML_TENSOR_EXTRA_GPU_ACTIVATION_BUDGET_BYTES,
-              "ggml_tensor_extra_gpu grew past its activation-only budget -- "
-              "see llama.cpp-h9uv for the per-device array audit that explains "
-              "why events/xmx_*/moe_* belong on ggml_tensor_extra_gpu_weight_ext, "
-              "not on the core struct");
+              "ggml_tensor_extra_gpu grew past its activation-only budget: a per-device member belongs in "
+              "ggml_sycl_device_slots (llama.cpp-02gg), and events/xmx_*/moe_* belong on "
+              "ggml_tensor_extra_gpu_weight_ext (llama.cpp-h9uv)");
 
 // This is the actual gate: a >= 10x reduction from the measured RED baseline
 // (see the header comment). Written against the literal RED number rather
@@ -116,13 +113,168 @@ static_assert(std::is_same<decltype(ggml_tensor_extra_gpu::debug_is_kv_view_extr
     ] = e;
 }
 
+// A stand-in for a memory handle: moving it leaves the source empty, and it records its value when it lets go of it.
+static std::vector<int> g_released;
+
+struct probe {
+    int value = 0;
+
+    probe() = default;
+
+    explicit probe(int v) : value(v) {}
+
+    probe(probe && other) noexcept : value(other.value) { other.value = 0; }
+
+    probe & operator=(probe && other) noexcept {
+        if (this != &other) {
+            release();
+            value       = other.value;
+            other.value = 0;
+        }
+        return *this;
+    }
+
+    ~probe() { release(); }
+
+    void release() {
+        if (value != 0) {
+            g_released.push_back(value);
+            value = 0;
+        }
+    }
+};
+
+using probe_slots = ggml_sycl_per_device<probe, 8>;
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                                       \
+    do {                                                                                  \
+        if (!(cond)) {                                                                    \
+            fprintf(stderr, "[test-sycl-extra-gpu-size] line %d: %s\n", __LINE__, #cond); \
+            ++g_failures;                                                                 \
+        }                                                                                 \
+    } while (0)
+
+static void unwritten_device_reads_empty_and_gets_no_slot() {
+    probe_slots slots;
+    for (int dev : { -1, 0, 7, 8 }) {
+        CHECK(slots[dev].value == 0);
+        CHECK(slots.find(dev) == nullptr);
+    }
+    slots.reset(0);
+    slots.reset_all();
+    CHECK(slots.find(0) == nullptr);
+}
+
+static void one_written_device_leaves_the_others_without_a_slot() {
+    probe_slots slots;
+    slots.slot(3) = probe(30);
+    CHECK(slots[3].value == 30);
+    CHECK(&slots.slot(3) == slots.find(3));
+    CHECK(slots[0].value == 0);
+    CHECK(slots.find(0) == nullptr);
+    CHECK(slots[-1].value == 0);
+    CHECK(slots[8].value == 0);
+}
+
+static void a_second_device_keeps_the_first_value_where_it_was() {
+    probe_slots slots;
+    slots.slot(3)      = probe(30);
+    const probe * held = slots.find(3);
+    slots.slot(1)      = probe(10);
+    CHECK(slots.find(3) == held);
+    CHECK(slots[3].value == 30);
+    CHECK(slots[1].value == 10);
+    CHECK(slots[0].value == 0);
+}
+
+static void reset_releases_one_device() {
+    probe_slots slots;
+    slots.slot(3) = probe(30);
+    slots.slot(1) = probe(10);
+    g_released.clear();
+    slots.reset(1);
+    CHECK(g_released == std::vector<int>({ 10 }));
+    CHECK(slots[1].value == 0);
+    CHECK(slots[3].value == 30);
+}
+
+static void reset_all_empties_the_only_slot() {
+    probe_slots slots;
+    slots.slot(5) = probe(50);
+    g_released.clear();
+    slots.reset_all();
+    CHECK(g_released == std::vector<int>({ 50 }));
+    CHECK(slots[5].value == 0);
+}
+
+static void reset_all_releases_in_device_order() {
+    probe_slots slots;
+    slots.slot(5) = probe(50);
+    slots.slot(2) = probe(20);
+    slots.slot(7) = probe(70);
+    g_released.clear();
+    slots.reset_all();
+    CHECK(g_released == std::vector<int>({ 20, 50, 70 }));
+}
+
+static void destruction_releases_from_the_highest_device_down() {
+    g_released.clear();
+    {
+        probe_slots slots;
+        slots.slot(2) = probe(20);
+        slots.slot(5) = probe(50);
+        slots.slot(0) = probe(5);
+        g_released.clear();
+    }
+    CHECK(g_released == std::vector<int>({ 50, 20, 5 }));
+}
+
+// The first writes of different devices run side by side: no value may be lost to another device's claim of the
+// inline slot or to another thread's table.
+static void concurrent_first_writes_keep_every_device() {
+    constexpr int devices = 4;
+    for (int round = 0; round < 2000; ++round) {
+        ggml_sycl_per_device<int, devices> slots;
+        std::atomic<int>                   waiting{ devices };
+        std::vector<std::thread>           threads;
+        for (int dev = 0; dev < devices; ++dev) {
+            threads.emplace_back([&, dev] {
+                waiting.fetch_sub(1);
+                while (waiting.load() != 0) {
+                }
+                slots.slot(dev) = dev + 1;
+            });
+        }
+        for (std::thread & thread : threads) {
+            thread.join();
+        }
+        for (int dev = 0; dev < devices; ++dev) {
+            if (slots[dev] != dev + 1) {
+                CHECK(slots[dev] == dev + 1);
+                return;
+            }
+        }
+    }
+}
+
 int main() {
+    unwritten_device_reads_empty_and_gets_no_slot();
+    one_written_device_leaves_the_others_without_a_slot();
+    a_second_device_keeps_the_first_value_where_it_was();
+    reset_releases_one_device();
+    reset_all_empties_the_only_slot();
+    reset_all_releases_in_device_order();
+    destruction_releases_from_the_highest_device_down();
+    concurrent_first_writes_keep_every_device();
+
     printf("[test-sycl-extra-gpu-size] sizeof(ggml_tensor_extra_gpu) = %zu bytes (budget %d, RED baseline 277712)\n",
            sizeof(ggml_tensor_extra_gpu), GGML_TENSOR_EXTRA_GPU_ACTIVATION_BUDGET_BYTES);
     printf("[test-sycl-extra-gpu-size] sizeof(ggml_tensor_extra_gpu_weight_ext) = %zu bytes\n",
            sizeof(ggml_tensor_extra_gpu_weight_ext));
     printf("[test-sycl-extra-gpu-size] sizeof(ggml_tensor_extra_gpu::weight_ext) = %zu bytes\n",
            sizeof(decltype(ggml_tensor_extra_gpu::weight_ext)));
-    printf("[test-sycl-extra-gpu-size] PASS\n");
-    return 0;
+    printf("[test-sycl-extra-gpu-size] %s\n", g_failures == 0 ? "PASS" : "FAIL");
+    return g_failures == 0 ? 0 : 1;
 }

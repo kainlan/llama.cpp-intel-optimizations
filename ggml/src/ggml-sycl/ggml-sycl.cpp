@@ -33642,10 +33642,10 @@ static bool ggml_sycl_publish_existing_storage_handle_for_device(const ggml_tens
         return false;
     }
 
-    root_extra->data_device[device]      = resolved.ptr;
-    root_extra->data_handle[device]      = handle;
-    root_extra->data_device_size[device] = root_size;
-    root->data                           = resolved.ptr;
+    root_extra->data_device.slot(device)      = resolved.ptr;
+    root_extra->data_handle.slot(device)      = handle;
+    root_extra->data_device_size.slot(device) = root_size;
+    root->data                                = resolved.ptr;
     // llama.cpp-fzem: tag the persistent per-tensor cache copy so a reclaim-scan
     // dump can attribute a surviving lease to this holder instead of the
     // generic "mem_handle/copy-assign".
@@ -33653,11 +33653,11 @@ static bool ggml_sycl_publish_existing_storage_handle_for_device(const ggml_tens
         "extra->data_handle[]/publish_existing_storage_handle_for_device(root)");
 
     if (tensor != root && tensor->extra) {
-        auto * tensor_extra               = static_cast<ggml_tensor_extra_gpu *>(tensor->extra);
-        void * view_ptr                   = static_cast<char *>(resolved.ptr) + view_offset;
-        tensor_extra->data_device[device] = view_ptr;
-        tensor_extra->data_handle[device] = handle;
-        tensor_extra->data_device_size[device] =
+        auto * tensor_extra                    = static_cast<ggml_tensor_extra_gpu *>(tensor->extra);
+        void * view_ptr                        = static_cast<char *>(resolved.ptr) + view_offset;
+        tensor_extra->data_device.slot(device) = view_ptr;
+        tensor_extra->data_handle.slot(device) = handle;
+        tensor_extra->data_device_size.slot(device) =
             root_size > view_offset ? root_size - view_offset : ggml_nbytes(tensor);
         const_cast<ggml_tensor *>(tensor)->data = view_ptr;
         tensor_extra->data_handle[device].tag_persistent_lease_site(
@@ -44741,12 +44741,13 @@ static moe_route_capability ggml_sycl_moe_query_route_capability(
     // A (type, layout) the MMVQ id table above does not serve still has a prompt executor when the batched oneDNN
     // prompt executor takes it: it dequantizes the active experts to f16, in groups that fit the weight slot the plan
     // sized, and runs batched GEMMs over each group. That covers a type with no MMVQ id kernel at all (IQ4_XS, IQ1_S,
-    // IQ1_M) and a layout the table has no kernel for, such as Q4_0, Q4_K and Q6_K loaded SOA. Prompt only, since that
+    // IQ1_M) and a layout the table has no kernel for, such as Q4_0 and Q4_K loaded SOA. Prompt only, since that
     // executor declines one-token rows, so decode stays refused; and only for a K the dequant reads in whole blocks.
-    // Q8_0 SOA never reaches this branch: the table lists its SOA MMVQ id kernel, so the branch above answers
-    // MMVQ_COMPAT for it in both phases. At dispatch its prompts still go to the batched executor by default, which
-    // claims a multi-token op whose planned (type, layout) its own table lists before the MMVQ probes run; the SOA
-    // kernel takes a prompt only when that executor does not claim it, as with GGML_SYCL_MOE_PP_ONEDNN_F16=0.
+    // Q8_0 SOA and Q6_K SOA never reach this branch: the table lists their SOA MMVQ id kernel, so the branch above
+    // answers MMVQ_COMPAT for them in both phases. At dispatch their prompts still go to the batched executor by
+    // default, which claims a multi-token op whose planned (type, layout) its own table lists before the MMVQ probes
+    // run; the SOA kernel takes a prompt only when that executor does not claim it, as with
+    // GGML_SYCL_MOE_PP_ONEDNN_F16=0.
     if (phase == moe_route_phase::PROMPT && ggml_sycl_moe_pp_batched_takes_layout(type, layout) &&
         K % ggml_blck_size(type) == 0) {
         cap.supported     = true;
@@ -50344,12 +50345,12 @@ static void ggml_sycl_release_stale_materialization_handles(const std::vector<gg
             continue;
         }
 
-        auto * extra                    = static_cast<ggml_tensor_extra_gpu *>(tensor->extra);
-        extra->data_handle[device]      = ggml_sycl::mem_handle{};
-        extra->data_device[device]      = nullptr;
-        extra->data_device_size[device] = 0;
-        extra->resolved_ptr[device]     = nullptr;
-        extra->resolved_gen[device]     = 0;
+        auto * extra = static_cast<ggml_tensor_extra_gpu *>(tensor->extra);
+        extra->data_handle.reset(device);
+        extra->data_device.reset(device);
+        extra->data_device_size.reset(device);
+        extra->resolved_ptr.reset(device);
+        extra->resolved_gen.reset(device);
 
         std::shared_ptr<const std::vector<ggml_sycl::mem_handle>> dropped_bundle;
         std::vector<ggml_sycl::mem_handle>                        old_leases;
@@ -51991,9 +51992,9 @@ static void ggml_sycl_preload_model_weights() {
                                                 "SYCL mapped host weight registration returned no ownership handle");
                                         }
                                         if (auto * extra = static_cast<ggml_tensor_extra_gpu *>(tensor->extra)) {
-                                            extra->data_handle[device]      = std::move(handle);
-                                            extra->data_device[device]      = resolved.ptr;
-                                            extra->data_device_size[device] = nbytes;
+                                            extra->data_handle.slot(device)      = std::move(handle);
+                                            extra->data_device.slot(device)      = resolved.ptr;
+                                            extra->data_device_size.slot(device) = nbytes;
                                         }
                                         GGML_SYCL_DEBUG("[S1-PRELOAD] mapped host weight: %s (%.1f MB)\n", tensor->name,
                                                         nbytes / (1024.0f * 1024.0f));
@@ -52030,9 +52031,9 @@ static void ggml_sycl_preload_model_weights() {
                                                 "SYCL host weight registration returned no ownership handle");
                                         }
                                         if (auto * extra = static_cast<ggml_tensor_extra_gpu *>(tensor->extra)) {
-                                            extra->data_handle[device]      = std::move(handle);
-                                            extra->data_device[device]      = resolved.ptr;
-                                            extra->data_device_size[device] = nbytes;
+                                            extra->data_handle.slot(device)      = std::move(handle);
+                                            extra->data_device.slot(device)      = resolved.ptr;
+                                            extra->data_device_size.slot(device) = nbytes;
                                         }
                                         GGML_SYCL_DEBUG("[S1-PRELOAD] host-arena weight: %s (%.1f MB)\n", tensor->name,
                                                         nbytes / (1024.0f * 1024.0f));
@@ -52755,15 +52756,15 @@ static void ggml_sycl_preload_model_weights() {
                         }
                     }
                     if (resolved.ptr) {
-                        extra->data_handle[device]      = pin_info.handle;
+                        extra->data_handle.slot(device) = pin_info.handle;
                         // llama.cpp-fzem: terminal persistent publish for these
                         // tensors -- no later publish_existing_storage_handle_for_device()
                         // call overwrites this copy, so tag it explicitly instead of
                         // leaving the generic "mem_handle/copy-assign".
                         extra->data_handle[device].tag_persistent_lease_site(
                             "extra->data_handle[]/preload_model_weights(dense-pin)");
-                        extra->data_device[device]      = resolved.ptr;
-                        extra->data_device_size[device] = pin_info.key.nbytes;
+                        extra->data_device.slot(device)      = resolved.ptr;
+                        extra->data_device_size.slot(device) = pin_info.key.nbytes;
                         // Record the layout these bytes are in alongside the pointer. Without
                         // this, extra->layout kept the AOS default from set_tensor while
                         // data_device pointed at SOA bytes -- every reader that took the layout
@@ -72959,15 +72960,15 @@ static bool ggml_sycl_publish_f16_attention_dst_handle(ggml_tensor *           d
         if (!clear_device_slot) {
             continue;
         }
-        extra->data_device[d]      = nullptr;
-        extra->data_handle[d]      = ggml_sycl::mem_handle{};
-        extra->data_device_size[d] = 0;
+        extra->data_device.reset(d);
+        extra->data_handle.reset(d);
+        extra->data_device_size.reset(d);
     }
 
-    extra->data_device[target_device]      = produced_base;
-    extra->data_handle[target_device]      = std::move(published_handle);
-    extra->data_device_size[target_device] = bytes;
-    root->data                             = produced_base;
+    extra->data_device.slot(target_device)      = produced_base;
+    extra->data_handle.slot(target_device)      = std::move(published_handle);
+    extra->data_device_size.slot(target_device) = bytes;
+    root->data                                  = produced_base;
 
     if (dst != root && dst->extra) {
         auto * dst_extra = static_cast<ggml_tensor_extra_gpu *>(dst->extra);
@@ -72990,9 +72991,9 @@ static bool ggml_sycl_publish_f16_attention_dst_handle(ggml_tensor *           d
             if (!clear_device_slot) {
                 continue;
             }
-            dst_extra->data_device[d]      = nullptr;
-            dst_extra->data_handle[d]      = ggml_sycl::mem_handle{};
-            dst_extra->data_device_size[d] = 0;
+            dst_extra->data_device.reset(d);
+            dst_extra->data_handle.reset(d);
+            dst_extra->data_device_size.reset(d);
         }
         dst_extra->set_data_device(target_device, view_ptr, GGML_LAYOUT_AOS, /*on_device=*/true);
         dst->data = view_ptr;
@@ -73911,9 +73912,9 @@ static bool ggml_sycl_try_route_simple_consumer(ggml_backend_sycl_context & ctx,
 
         ~scoped_handle_override() {
             if (active && extra && device >= 0 && device < GGML_SYCL_MAX_DEVICES) {
-                extra->data_handle[device]      = std::move(old_handle);
-                extra->data_device[device]      = old_data_device;
-                extra->data_device_size[device] = old_size;
+                extra->data_handle.slot(device)      = std::move(old_handle);
+                extra->data_device.slot(device)      = old_data_device;
+                extra->data_device_size.slot(device) = old_size;
                 ggml_sycl_data_ptr_cache_new_graph();
             }
         }
@@ -73957,16 +73958,16 @@ static bool ggml_sycl_try_route_simple_consumer(ggml_backend_sycl_context & ctx,
         if (!resolved || !resolved.on_device) {
             return false;
         }
-        void * base                                    = resolved.ptr;
-        ov.extra                                       = extra;
-        ov.device                                      = plan.execution_device;
-        ov.old_handle                                  = std::move(extra->data_handle[plan.execution_device]);
-        ov.old_data_device                             = extra->data_device[plan.execution_device];
-        ov.old_size                                    = extra->data_device_size[plan.execution_device];
-        ov.active                                      = true;
-        extra->data_device[plan.execution_device]      = base;
-        extra->data_handle[plan.execution_device]      = handle;
-        extra->data_device_size[plan.execution_device] = bytes;
+        void * base                                         = resolved.ptr;
+        ov.extra                                            = extra;
+        ov.device                                           = plan.execution_device;
+        ov.old_handle                                       = std::move(extra->data_handle.slot(plan.execution_device));
+        ov.old_data_device                                  = extra->data_device[plan.execution_device];
+        ov.old_size                                         = extra->data_device_size[plan.execution_device];
+        ov.active                                           = true;
+        extra->data_device.slot(plan.execution_device)      = base;
+        extra->data_handle.slot(plan.execution_device)      = handle;
+        extra->data_device_size.slot(plan.execution_device) = bytes;
         ggml_sycl_data_ptr_cache_new_graph();
         return true;
     };
@@ -74230,9 +74231,9 @@ static bool ggml_sycl_try_cross_device_f16_attention(ggml_backend_sycl_context &
 
         ~scoped_handle_override() {
             if (active && extra && device >= 0 && device < GGML_SYCL_MAX_DEVICES) {
-                extra->data_handle[device]      = std::move(old);
-                extra->data_device[device]      = old_data_device;
-                extra->data_device_size[device] = old_size;
+                extra->data_handle.slot(device)      = std::move(old);
+                extra->data_device.slot(device)      = old_data_device;
+                extra->data_device_size.slot(device) = old_size;
                 ggml_sycl_data_ptr_cache_new_graph();
             }
         }
@@ -74285,15 +74286,15 @@ static bool ggml_sycl_try_cross_device_f16_attention(ggml_backend_sycl_context &
         if (!resolved || !resolved.on_device) {
             return false;
         }
-        override.extra                         = extra;
-        override.device                        = target_device;
-        override.old                           = std::move(extra->data_handle[target_device]);
-        override.old_data_device               = extra->data_device[target_device];
-        override.old_size                      = extra->data_device_size[target_device];
-        override.active                        = true;
-        extra->data_device[target_device]      = resolved.ptr;
-        extra->data_handle[target_device]      = handle;
-        extra->data_device_size[target_device] = bytes;
+        override.extra                              = extra;
+        override.device                             = target_device;
+        override.old                                = std::move(extra->data_handle.slot(target_device));
+        override.old_data_device                    = extra->data_device[target_device];
+        override.old_size                           = extra->data_device_size[target_device];
+        override.active                             = true;
+        extra->data_device.slot(target_device)      = resolved.ptr;
+        extra->data_handle.slot(target_device)      = handle;
+        extra->data_device_size.slot(target_device) = bytes;
         ggml_sycl_data_ptr_cache_new_graph();
         return true;
     };
@@ -74479,9 +74480,9 @@ static bool ggml_sycl_try_route_flash_attn_ext(ggml_backend_sycl_context & ctx, 
 
         ~scoped_handle_override() {
             if (active && extra && device >= 0 && device < GGML_SYCL_MAX_DEVICES) {
-                extra->data_handle[device]      = std::move(old_handle);
-                extra->data_device[device]      = old_data_device;
-                extra->data_device_size[device] = old_size;
+                extra->data_handle.slot(device)      = std::move(old_handle);
+                extra->data_device.slot(device)      = old_data_device;
+                extra->data_device_size.slot(device) = old_size;
                 ggml_sycl_data_ptr_cache_new_graph();
             }
         }
@@ -74525,16 +74526,16 @@ static bool ggml_sycl_try_route_flash_attn_ext(ggml_backend_sycl_context & ctx, 
         if (!resolved || !resolved.on_device) {
             return false;
         }
-        void * base                     = resolved.ptr;
-        ov.extra                        = extra;
-        ov.device                       = target;
-        ov.old_handle                   = std::move(extra->data_handle[target]);
-        ov.old_data_device              = extra->data_device[target];
-        ov.old_size                     = extra->data_device_size[target];
-        ov.active                       = true;
-        extra->data_device[target]      = base;
-        extra->data_handle[target]      = handle;
-        extra->data_device_size[target] = bytes;
+        void * base                          = resolved.ptr;
+        ov.extra                             = extra;
+        ov.device                            = target;
+        ov.old_handle                        = std::move(extra->data_handle.slot(target));
+        ov.old_data_device                   = extra->data_device[target];
+        ov.old_size                          = extra->data_device_size[target];
+        ov.active                            = true;
+        extra->data_device.slot(target)      = base;
+        extra->data_handle.slot(target)      = handle;
+        extra->data_device_size.slot(target) = bytes;
         ggml_sycl_data_ptr_cache_new_graph();
         return true;
     };
@@ -74731,9 +74732,9 @@ static bool ggml_sycl_try_route_mul_mat_weight_owner(ggml_backend_sycl_context &
 
         ~scoped_handle_override() {
             if (active && extra && device >= 0 && device < GGML_SYCL_MAX_DEVICES) {
-                extra->data_handle[device]      = std::move(old_handle);
-                extra->data_device[device]      = old_data_device;
-                extra->data_device_size[device] = old_size;
+                extra->data_handle.slot(device)      = std::move(old_handle);
+                extra->data_device.slot(device)      = old_data_device;
+                extra->data_device_size.slot(device) = old_size;
                 ggml_sycl_data_ptr_cache_new_graph();
             }
         }
@@ -74791,17 +74792,17 @@ static bool ggml_sycl_try_route_mul_mat_weight_owner(ggml_backend_sycl_context &
         if (!resolved || !resolved.on_device) {
             return false;
         }
-        void * base                     = resolved.ptr;
-        auto * extra                    = static_cast<ggml_tensor_extra_gpu *>(root->extra);
-        ov.extra                        = extra;
-        ov.device                       = target;
-        ov.old_handle                   = std::move(extra->data_handle[target]);
-        ov.old_data_device              = extra->data_device[target];
-        ov.old_size                     = extra->data_device_size[target];
-        ov.active                       = true;
-        extra->data_device[target]      = base;
-        extra->data_handle[target]      = handle;
-        extra->data_device_size[target] = bytes;
+        void * base                          = resolved.ptr;
+        auto * extra                         = static_cast<ggml_tensor_extra_gpu *>(root->extra);
+        ov.extra                             = extra;
+        ov.device                            = target;
+        ov.old_handle                        = std::move(extra->data_handle.slot(target));
+        ov.old_data_device                   = extra->data_device[target];
+        ov.old_size                          = extra->data_device_size[target];
+        ov.active                            = true;
+        extra->data_device.slot(target)      = base;
+        extra->data_handle.slot(target)      = handle;
+        extra->data_device_size.slot(target) = bytes;
         ggml_sycl_data_ptr_cache_new_graph();
         return true;
     };
@@ -74945,9 +74946,9 @@ static bool ggml_sycl_try_route_mul_mat_activation(ggml_backend_sycl_context & c
 
         ~scoped_handle_override() {
             if (active && extra && device >= 0 && device < GGML_SYCL_MAX_DEVICES) {
-                extra->data_handle[device]      = std::move(old_handle);
-                extra->data_device[device]      = old_data_device;
-                extra->data_device_size[device] = old_size;
+                extra->data_handle.slot(device)      = std::move(old_handle);
+                extra->data_device.slot(device)      = old_data_device;
+                extra->data_device_size.slot(device) = old_size;
                 ggml_sycl_data_ptr_cache_new_graph();
             }
         }
@@ -74965,17 +74966,17 @@ static bool ggml_sycl_try_route_mul_mat_activation(ggml_backend_sycl_context & c
         if (!resolved || !resolved.on_device) {
             return false;
         }
-        void * base                     = resolved.ptr;
-        auto * extra                    = static_cast<ggml_tensor_extra_gpu *>(root->extra);
-        ov.extra                        = extra;
-        ov.device                       = target;
-        ov.old_handle                   = std::move(extra->data_handle[target]);
-        ov.old_data_device              = extra->data_device[target];
-        ov.old_size                     = extra->data_device_size[target];
-        ov.active                       = true;
-        extra->data_device[target]      = base;
-        extra->data_handle[target]      = handle;
-        extra->data_device_size[target] = bytes;
+        void * base                          = resolved.ptr;
+        auto * extra                         = static_cast<ggml_tensor_extra_gpu *>(root->extra);
+        ov.extra                             = extra;
+        ov.device                            = target;
+        ov.old_handle                        = std::move(extra->data_handle.slot(target));
+        ov.old_data_device                   = extra->data_device[target];
+        ov.old_size                          = extra->data_device_size[target];
+        ov.active                            = true;
+        extra->data_device.slot(target)      = base;
+        extra->data_handle.slot(target)      = handle;
+        extra->data_device_size.slot(target) = bytes;
         ggml_sycl_data_ptr_cache_new_graph();
         return true;
     };
@@ -75035,16 +75036,16 @@ bool ggml_sycl_test_f16_staged_view_resolves_through_root(ggml_tensor * view, in
         return false;
     }
 
-    auto *                extra       = static_cast<ggml_tensor_extra_gpu *>(root->extra);
-    ggml_sycl::mem_handle old_handle  = std::move(extra->data_handle[target_device]);
-    void *                old_data    = extra->data_device[target_device];
-    extra->data_device[target_device] = staged_base;
-    extra->data_handle[target_device] = ggml_sycl::mem_handle::from_chunk_ptr(
+    auto *                extra            = static_cast<ggml_tensor_extra_gpu *>(root->extra);
+    ggml_sycl::mem_handle old_handle       = std::move(extra->data_handle.slot(target_device));
+    void *                old_data         = extra->data_device[target_device];
+    extra->data_device.slot(target_device) = staged_base;
+    extra->data_handle.slot(target_device) = ggml_sycl::mem_handle::from_chunk_ptr(
         staged_base, target_device, GGML_LAYOUT_AOS, /*on_device=*/true, ggml_sycl::chunk_lease_site::TENSOR_EXTRA);
     ggml_sycl_data_ptr_cache_new_graph();
-    void * resolved                   = ggml_sycl_resolve_tensor_ptr(view, target_device);
-    extra->data_handle[target_device] = std::move(old_handle);
-    extra->data_device[target_device] = old_data;
+    void * resolved                        = ggml_sycl_resolve_tensor_ptr(view, target_device);
+    extra->data_handle.slot(target_device) = std::move(old_handle);
+    extra->data_device.slot(target_device) = old_data;
     ggml_sycl_data_ptr_cache_new_graph();
 
     return resolved == static_cast<char *>(staged_base) + ggml_sycl_attention_view_offset(view);
@@ -116552,11 +116553,18 @@ struct block_exec_tensor_storage_slot_snapshot {
         if (!captured || !tensor || !extra || device < 0 || device >= GGML_SYCL_MAX_DEVICES) {
             return false;
         }
-        extra->data_device[device]      = data_device;
-        extra->data_handle[device]      = data_handle;
-        extra->data_device_size[device] = data_device_size;
-        tensor->data                    = tensor_data;
-        captured                        = false;
+        // A device without a slot had none at the capture either.
+        if (void ** slot = extra->data_device.find(device)) {
+            *slot = data_device;
+        }
+        if (ggml_sycl::mem_handle * slot = extra->data_handle.find(device)) {
+            *slot = data_handle;
+        }
+        if (size_t * slot = extra->data_device_size.find(device)) {
+            *slot = data_device_size;
+        }
+        tensor->data = tensor_data;
+        captured     = false;
         return true;
     }
 };
@@ -127130,10 +127138,17 @@ static void moe_graph_restore_extra_state(ggml_tensor_extra_gpu *       extra,
     if (!valid || !extra) {
         return;
     }
+    // An extra never drops a slot, so a device without one had none at the snapshot: nothing to put back there.
     for (int d = 0; d < GGML_SYCL_MAX_DEVICES; ++d) {
-        extra->data_device[d]      = data_device[d];
-        extra->data_handle[d]      = data_handle[d];
-        extra->data_device_size[d] = data_device_size[d];
+        if (void ** slot = extra->data_device.find(d)) {
+            *slot = data_device[d];
+        }
+        if (ggml_sycl::mem_handle * slot = extra->data_handle.find(d)) {
+            *slot = data_handle[d];
+        }
+        if (size_t * slot = extra->data_device_size.find(d)) {
+            *slot = data_device_size[d];
+        }
     }
 }
 
