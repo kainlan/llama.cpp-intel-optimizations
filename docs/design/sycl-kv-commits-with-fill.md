@@ -282,8 +282,13 @@ itself exactly, K and V writes match, and the top-k picks and the mask match on 
 may run on the GPU, opt-in, when its output differs from today's CPU by no more than the two CPU paths differ from
 each other on the same input, and the generated tokens are identical. How it is applied:
 
-- Since `llama.cpp-s3fq` the room is on by default and "the generated tokens are identical" is replaced by the quality
-  bar in 8.10.
+- **Changed by the rulings of 2026-12-24 and 2026-12-26** (`docs/plans/2026-12-24-qwen4-intel-kernels-mtp-nvfp4.md`,
+  "Rulings"). They replace "opt-in", "one-token" and "the generated tokens are identical" above:
+  - The room is on by default for Qwen4 (`llama.cpp-s3fq`) and is judged by the quality bar in 8.10, not by equal text.
+  - Check batches of up to 4 tokens run their attention on the GPU as well, judged by the quality of drafted against
+    one-token decode. Drafting itself is opt-in (`--spec-type draft-mtp`).
+  - The K and V rows of Qwen4 are NVFP4 by default, judged against an F16 cache at 2K and 32K context
+    (`docs/backend/data/qwen4-nvfp4-kv.md`). An explicit `-ctk` or `-ctv` wins.
 - Prompt attention is outside that spread and stays on the CPU. A device copy of the KV is therefore filled after the
   prompt, not by it.
 - The ruling covers the attention output. K and V writes, the top-k picks and the mask must stay bit-exact against
@@ -292,7 +297,7 @@ each other on the same input, and the generated tokens are identical. How it is 
   on the CPU. They stay where they run today, so the ruling changes nothing for them.
 - The fixture keeps its strict table, so it still prints NO-GO for decode. Read the decode row against this ruling.
 - Synthetic inputs do not admit anything. A shadow run in the real model still has to show both conditions, and the
-  net gain must still pass the 10 percent bar above. No default changes.
+  net gain must still pass the 10 percent bar above. This ruling by itself changes no default.
 
 Run it again with `ONEAPI_DEVICE_SELECTOR=level_zero:0 GGML_CPU_FA_F16_ROWS=1 LLAMA_KV_ROWS_DISABLE=1` and
 `test-sycl-fattn-cpu-gpu-parity`, under `GPU.lock`, by hand.

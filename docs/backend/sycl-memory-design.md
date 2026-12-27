@@ -402,9 +402,10 @@ Where the announced figure can be off:
   host too.
 - `-ngld` and `-otd` change what the measure counts, and the draft's own plan does not read them, so with either one set
   the room can be too small.
-- `examples/speculative` loads its draft with the target's cache types and micro-batch, not the draft's.
-- The target's own KV can differ from what the plan charges. The planner always charges F16, so with `-ctk` / `-ctv`
-  q8_0 is charged too much and f32 too little. Classifier-free guidance doubles the sequences and makes the KV unified
+- `examples/speculative` loads its draft with the target's cache types and micro-batch, not the draft's. Types that were
+  not named are chosen again for the draft model, so a Qwen4 draft gets NVFP4 there.
+- The target's own KV can differ from what the plan charges. The planner charges NVFP4 K and V at their size and every
+  other type as F16, so with `-ctk` / `-ctv` q8_0 is charged too much and f32 too little. Classifier-free guidance doubles the sequences and makes the KV unified
   after the announcement. HY_V4_FLASH with split streams is made unified by the context. Recurrent state is not in this
   charge: the load's measure reserves it in the RUNTIME zone, and that measure runs at one sequence. None of these gives
   wrong tokens: the context places its own KV, and the draft gets less room, or the target keeps room it does not use.

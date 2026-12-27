@@ -68,6 +68,15 @@ EXPECTED_PRE_INDEXED_GUARD_PREFIX = (
     "(ggml_backend_sycl_device_context*)dev->context;"
     "intdevice=sycl_ctx->device;"
 ) + re.sub(r"\s+", "", KV_HOST_RESIDENCY_BLOCK)
+# The placement decline of the row-list flash attention with host K/V, the one statement between the planner's rejection
+# and the switch. Pinned verbatim, comments aside: it can hold for no op but FLASH_ATTN_EXT, it only returns false, and
+# the capability form (placement_declines off) skips it.
+ROW_LIST_HOST_KV_BLOCK = """
+    if (placement_declines && op->op == GGML_OP_FLASH_ATTN_EXT && op->src[5] != nullptr &&
+        ggml_sycl::qsa_rows::kv_in_host_memory(op)) {
+        return false;
+    }
+"""
 TYPE_HELPER_START = "static bool ggml_sycl_mul_mat_type_supported(ggml_type type) {"
 TYPE_HELPER_END = FUNCTION_START
 MUL_MAT_TYPE_ORDER = (
@@ -287,7 +296,7 @@ def contract(text: str) -> bool:
              (("statement", "ggml_sycl_supports_op_debug_log_decline(op,device)"),)),
             ("return", "false"),
         )
-        and executable_body(function[planner_close + 1 : switch]) == ""
+        and executable_body(function[planner_close + 1 : switch]) == executable_body(ROW_LIST_HOST_KV_BLOCK)
         and later_indexed_case is None
         and len(re.findall(r"\bcase\s+GGML_OP_MUL_MAT\s*:", switch_body)) == 1
         and "op->op == GGML_OP_MUL_MAT" not in mul_mat_case
@@ -300,6 +309,18 @@ def contract(text: str) -> bool:
         and executable_body(mul_mat_case[type_guard_start:]) ==
             "if(!ggml_sycl_mul_mat_type_supported(a_type)){returnfalse;}returntrue;}"
     )
+
+
+def test_row_list_host_kv_decline_is_pinned():
+    condition = "if (placement_declines && op->op == GGML_OP_FLASH_ATTN_EXT && op->src[5] != nullptr &&"
+    assert contract(SOURCE)
+    assert SOURCE.count(condition) == 1
+    for mutant in (
+        condition.replace("placement_declines && ", ""),
+        condition.replace("op->op == GGML_OP_FLASH_ATTN_EXT && ", ""),
+        "if (op->op == GGML_OP_MUL_MAT) { return false; }\n    " + condition,
+    ):
+        assert not contract(SOURCE.replace(condition, mutant)), mutant
 
 
 def modeled_router_mul_mat_support(text: str, type_name: str, planned_on_host: bool) -> bool:

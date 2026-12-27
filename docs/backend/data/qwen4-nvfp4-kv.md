@@ -90,9 +90,51 @@ nats a token at 32K, under a quarter of the bar. NVFP4 loses more than Q8_0 at 3
 text is this repository's own English markdown and nothing longer than 32K was scored: other text and deeper contexts
 are not measured.
 
+### On the B70, with the shipped default (llama.cpp-9bww)
+
+**First run: 2K PASS; 32K FAIL, on recall by one item; the loss is within the bar. The larger run below passes.**
+Measured on 2026-12-26 at `64510593d0`, SYCL build, `level_zero:0`, same corpus and scorer, one load an arm: no `-ctk`
+(NVFP4 K and V, F16 indexer) against `-ctk f16 -ctv f16`. Archive `measurements/q4i-9bww-64510593d0/quality`.
+
+| context | NLL increase (nats/token) | upper 95% | mean KL | recall (arm / F16 / items) | verdict |
+|---|---|---|---|---|---|
+| 2K | -0.0032 | 0.0009 | 0.0284 | - | PASS |
+| 32K | 0.0045 | 0.0067 | 0.0191 | 64 / 65 / 65 | FAIL |
+
+The missed item is code 87799 at cell 17,250 of the first window, on its first digit. The other four digits are right
+in both arms. Every CPU arm above, F16 included, misses the same item. Probability of the right first digit:
+
+| B70 F16 | B70 NVFP4 | CPU F16 | CPU F16, mask | CPU Q8_0 | CPU NVFP4 | CPU NVFP4, mask |
+|---|---|---|---|---|---|---|
+| 0.561 | 0.159 | 0.008 | 0.451 | 0.007 | 0.016 | 0.001 |
+
+So this item does not separate the KV types on the CPU. That explains the miss; it does not change the verdict. There
+is no repeated F16 arm on the B70, and one item of 65 is one run of each arm. `llama-perplexity` runs the prompt path
+only, so decode is not covered here.
+
+**Larger recall run: PASS.** Asked for by the owner on 2026-12-26 and run that night at `c3f7ce8f4b` (same code as
+`0970011dac`), B70, one load an arm and file. The corpus is the docs text of `7f6cba97b3` after the first 600,000
+characters, so nothing the first run scored, with a code every 300 characters: four 32K windows, 534 recall items. The rule
+was written down before the run (llama.cpp-9bww): the upper 95% bound of the paired drop in recall (Tango score interval) is
+at most 1 percentage point, and the loss bar is the one above.
+
+| context | NLL increase (nats/token) | upper 95% | recall (arm / F16 / items) | drop, upper 95% | verdict |
+|---|---|---|---|---|---|
+| 32K | 0.0026 | 0.0044 | 533 / 533 / 534 | 0.50 points | PASS |
+
+Both arms miss the same item, so the plan's stricter bar (not one item lower) is met too. By the same interval the first
+run's 65 items allowed a drop of up to 6.6 points: they were too few to tell the two caches apart. The two runs are not
+pooled. Archive `measurements/q4i-9bww-c3f7ce8f4b/recall2`.
+
 ## What SYCL does with an NVFP4 KV cache (llama.cpp-o6kh)
 
-Opt-in: `-ctk nvfp4 -ctv nvfp4`. Without it the types are F16.
+Default for Qwen4 (llama.cpp-9bww): with neither `-ctk` nor `-ctv`, the common tools give a `qwen4exp` model NVFP4 for
+K and V when the KV is on a SYCL device, flash attention is not disabled, the split is not `-sm tensor` and the head
+size is a multiple of 64, and say so at WARN. Naming either flag turns the default off, and the one not named is F16,
+so `-ctk f16` alone gives an F16 cache. A draft or MTP context is F16 unless `-ctkd`/`-ctvd` say otherwise;
+`examples/speculative` alone chooses the draft's types as it does the target's. `llama-bench`, which has its own
+`-ctk`, and the library API stay F16. `common_params_kv_cache_types` (`common/common.cpp`) is the one place that
+decides, and `tests/test-kv-type-default.cpp` pins it. A session saved with an F16 cache is restored with `-ctk f16`.
 
 | piece | behaviour |
 |---|---|
