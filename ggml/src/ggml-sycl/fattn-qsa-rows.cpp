@@ -82,8 +82,8 @@ template <int N> static inline esimd::simd<uint32_t, N> qsa_load_dwords(const ui
 // A row of NVFP4 blocks (nvfp4-row.hpp): per block, the four scale codes in one dword and the 4-bit values in eight.
 // Decoding is exact, so a kernel over NVFP4 computes what the F16 one computes over the decoded values.
 //
-// The kernel leaves most hardware threads idle, so a row costs the length of its dependent instructions and not their
-// number of lanes: the values are decoded in 16-bit lanes without flags, the scales of the whole row at once.
+// The length of the decode sets the kernel's time, not the bytes read: the values are decoded in 16-bit lanes without
+// flags and the scales of a row at once, which took a decode step's call from 104 to 57 us on a B70 (F16: 27).
 template <int HeadDim> struct qsa_row<nvfp4_block, HeadDim> {
     static_assert(CHUNK == nvfp4::BLOCK_VALUES, "a chunk is one block");
     static constexpr int BLOCKS = HeadDim / nvfp4::BLOCK_VALUES;
@@ -99,7 +99,7 @@ template <int HeadDim> struct qsa_row<nvfp4_block, HeadDim> {
     void begin() {
         // nvfp4::scale_value() of the codes, as vectors: the vector backend cannot compile the switch LLVM makes of
         // its branches
-        esimd::simd<uint32_t, BLOCKS> packed = data.template select<BLOCKS, STRIDE>(0);
+        esimd::simd<uint32_t, BLOCKS> packed = data.template select<BLOCKS, (BLOCKS > 1 ? STRIDE : 1)>(0);
         esimd::simd<uint32_t, SCALES> code   = packed.template bit_cast_view<uint8_t>();
 
         const esimd::simd<uint32_t, SCALES> exp = (code >> 3) & 0xF;
@@ -120,9 +120,9 @@ template <int HeadDim> struct qsa_row<nvfp4_block, HeadDim> {
         const esimd::simd<int16_t, BYTES> pair  = block.template bit_cast_view<uint8_t>();
 
         // byte j of a sub-block holds its values j (low nibble) and j + 8 (high)
-        const esimd::simd<int16_t, BYTES> low  = pair & 0xF;
-        const esimd::simd<int16_t, BYTES> high = pair >> 4;
-        esimd::simd<int16_t, CHUNK>       nibble;
+        esimd::simd<int16_t, BYTES> low  = pair & 0xF;  // not const: select() needs a non-const simd
+        esimd::simd<int16_t, BYTES> high = pair >> 4;
+        esimd::simd<int16_t, CHUNK> nibble;
 #pragma unroll
         for (int s = 0; s < nvfp4::N_SUB; ++s) {
             nibble.template select<HALF, 1>(s * nvfp4::SUB_VALUES)        = low.template select<HALF, 1>(s * HALF);
