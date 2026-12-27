@@ -2361,11 +2361,34 @@ struct mmvq_id_expert_slots_checked {
 template <int qtype> class mmvq_soa_id_kernel_name;
 #if defined(GGML_SYCL_PRIVATE_TESTING)
 // The planted fault of a device test's mutant, in the private build only. It has its own kernel type name, and its
-// launcher submits it under its own profile label (mulmat.mmvq.id_soa_q8_0_mutant_wrong_scale), so a device-side
-// tool or a profile never counts its launches as the kernel's. Its [MMVQ-TRACE] q8_0-soa-id line is shared: the
-// mutant logs the kernel's own line, so a trace cannot tell the two apart; the [MMVQ-MUTANT] line says it ran.
+// launcher submits it under its own profile label (mmvq_soa_id_traits::mutant_profile_name), so a device-side
+// tool or a profile never counts its launches as the kernel's. Its [MMVQ-TRACE] line is the kernel's own, so a
+// trace cannot tell the two apart; the [MMVQ-MUTANT] line says it ran.
 template <int qtype> class mmvq_soa_id_mutant_kernel_name;
 #endif
+
+// The names of one type of the per-expert SOA MUL_MAT_ID kernel: what a log, a profile and a mutant test read.
+template <ggml_type QTYPE> struct mmvq_soa_id_traits;
+
+template <> struct mmvq_soa_id_traits<GGML_TYPE_Q8_0> {
+    static constexpr const char * type_name    = "Q8_0";
+    static constexpr const char * trace_name   = "q8_0-soa-id";
+    static constexpr const char * profile_name = "mulmat.mmvq.id_soa_q8_0";
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    static constexpr const char * mutant_profile_name = "mulmat.mmvq.id_soa_q8_0_mutant_wrong_scale";
+    static constexpr const char * mutant_env          = "GGML_SYCL_TEST_MUTANT_Q8_0_SOA_ID";
+#endif
+};
+
+template <> struct mmvq_soa_id_traits<GGML_TYPE_Q6_K> {
+    static constexpr const char * type_name    = "Q6_K";
+    static constexpr const char * trace_name   = "q6_K-soa-id";
+    static constexpr const char * profile_name = "mulmat.mmvq.id_soa_q6_K";
+#if defined(GGML_SYCL_PRIVATE_TESTING)
+    static constexpr const char * mutant_profile_name = "mulmat.mmvq.id_soa_q6_K_mutant_wrong_scale";
+    static constexpr const char * mutant_env          = "GGML_SYCL_TEST_MUTANT_Q6_K_SOA_ID";
+#endif
+};
 
 // SoA MMVQ kernel template
 // Note: total_nrows is the full tensor row count (ne01), used for SoA offset calculations
@@ -6816,15 +6839,17 @@ static __dpct_inline__ void mxfp4_soa_q8_1_block_dot_pair_slm(const uint8_t * __
     }
 }
 
-// MoE dispatch: Q8_0 experts in the SOA layout the planner materialized them in.
+// MoE dispatch: Q8_0 and Q6_K experts in the SOA layout the planner materialized them in.
 // Each entry of `expert_ptrs` is one expert's own SOA block, because the planner materializes and leases every expert
-// separately: the quant bytes of its nrows_per_expert * ncols / QK8_0 blocks, then its ggml_half scale plane, stored
-// [blocks_per_row][nrows_per_expert] (q8-scale-plane.hpp). So block and
-// scale offsets are relative to that expert's base, with that expert's row count. The activation is SOA Q8_1
+// separately, so block and scale offsets are relative to that expert's base, with that expert's row count. Q8_0: the
+// quant bytes of its nrows_per_expert * ncols / QK8_0 blocks, then its ggml_half scale plane, stored
+// [blocks_per_row][nrows_per_expert] (q8-scale-plane.hpp). Q6_K: the low four bits of every block, then the high two,
+// then the int8 sub-block scales, then one ggml_half per block, each in block order
+// (block_q_t<GGML_TYPE_Q6_K>, reorder_q6_k_cpu). The activation is SOA Q8_1
 // (quantize_and_reorder_q8_1_soa): per row, ncols_y quant bytes, then one half2 (d, sum) per block.
 // One sub-group computes one row of one (expert, token) slot. Its lanes are spread over the row's blocks as the dense
 // SOA kernel (mul_mat_vec_q_reorder) spreads them, and each block dot is that kernel's
-// reorder_vec_dot_q_sycl<GGML_TYPE_Q8_0>, so the tree keeps one Q8_0 SOA block dot.
+// reorder_vec_dot_q_sycl<QTYPE>, so the tree keeps one SOA block dot per type.
 // `ids` null: the dispatch passed a compact table with one entry per (id, token) slot.
 // `ids` non-null: the table has one entry per expert, and each slot reads its expert id from `ids` (strides ids_nb0,
 // ids_nb1). The batched dispatch passes this form when it cannot compact the table: when the caller gave no device ids
@@ -6836,27 +6861,27 @@ static __dpct_inline__ void mxfp4_soa_q8_1_block_dot_pair_slm(const uint8_t * __
 // table, which the dispatch compacts. vec_q, whose one caller passes its retained table, passes this form only when no
 // compact list is available.
 // WRONG_SCALE_BLOCK is a planted fault, instantiated only in the private test build: every block reads the next
-// block's scale (the expert's last block wraps to its first), so a test that cannot see a scale read from the wrong
+// block's scales (the expert's last block wraps to its first), so a test that cannot see a scale read from the wrong
 // block proves nothing about this kernel's scale offsets.
-template <bool WRONG_SCALE_BLOCK>
-static void mul_mat_vec_q8_0_q8_1_soa_id_kernel(const uint8_t * const * __restrict__ expert_ptrs,
-                                                const void * __restrict__ vy,
-                                                float * __restrict__ dst,
-                                                const int32_t * __restrict__ ids,
-                                                const int                ncols,
-                                                const int                ncols_y,
-                                                const int                nrows_per_expert,
-                                                const int                n_tokens,
-                                                const int                ne11,
-                                                const int64_t            ids_nb0,
-                                                const int64_t            ids_nb1,
-                                                const int64_t            nb11,
-                                                const int64_t            nb12,
-                                                const int64_t            nb1,
-                                                const int64_t            nb2,
-                                                const sycl::nd_item<3> & item_ct1) {
-    using block_type   = ggml_sycl_reordered::block_q_t<GGML_TYPE_Q8_0>;
-    using block_traits = block_type::traits;
+template <ggml_type QTYPE, bool WRONG_SCALE_BLOCK>
+static void mul_mat_vec_q_q8_1_soa_id_kernel(const uint8_t * const * __restrict__ expert_ptrs,
+                                             const void * __restrict__ vy,
+                                             float * __restrict__ dst,
+                                             const int32_t * __restrict__ ids,
+                                             const int                ncols,
+                                             const int                ncols_y,
+                                             const int                nrows_per_expert,
+                                             const int                n_tokens,
+                                             const int                ne11,
+                                             const int64_t            ids_nb0,
+                                             const int64_t            ids_nb1,
+                                             const int64_t            nb11,
+                                             const int64_t            nb12,
+                                             const int64_t            nb1,
+                                             const int64_t            nb2,
+                                             const sycl::nd_item<3> & item_ct1) {
+    using block_type   = ggml_sycl_reordered::block_q_t<QTYPE>;
+    using block_traits = typename block_type::traits;
 
     const int batch_idx = item_ct1.get_group(1);
     const int row       = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
@@ -6887,14 +6912,19 @@ static void mul_mat_vec_q8_0_q8_1_soa_id_kernel(const uint8_t * const * __restri
     const int lane_id     = item_ct1.get_local_id(2);
     float     partial_sum = 0.0f;
     for (int i = lane_id / block_elements_per_subgroup; i < blocks_per_row; i += blocks_per_subgroup) {
-        const int ibx        = row * blocks_per_row + i;
-        // The block whose scale is read: this one, or under the planted fault the next one in block order.
-        const int next_wraps = i + 1 == blocks_per_row;
-        const int scale_kb   = WRONG_SCALE_BLOCK ? (next_wraps ? 0 : i + 1) : i;
-        const int scale_row  = WRONG_SCALE_BLOCK && next_wraps ? (row + 1) % nrows_per_expert : row;
+        const int ibx       = row * blocks_per_row + i;
+        // The block whose scales are read: this one, or under the planted fault the next one in block order.
+        const int scale_ibx = WRONG_SCALE_BLOCK ? (ibx + 1) % nblocks : ibx;
 
-        const auto          bx_offset      = block_type::get_block_offset(ibx, nblocks);
-        const auto          d_offset       = block_type::get_d_offset_kbn(nrows_per_expert, ncols, scale_row, scale_kb);
+        const auto          bx_offset = block_type::get_block_offset(ibx, nblocks);
+        std::pair<int, int> d_offset;
+        if constexpr (QTYPE == GGML_TYPE_Q8_0) {
+            const int scale_row = WRONG_SCALE_BLOCK ? scale_ibx / blocks_per_row : row;
+            const int scale_kb  = WRONG_SCALE_BLOCK ? scale_ibx % blocks_per_row : i;
+            d_offset            = block_type::get_d_offset_kbn(nrows_per_expert, ncols, scale_row, scale_kb);
+        } else {
+            d_offset = block_type::get_d_offset(nrows_per_expert, ncols, scale_ibx);
+        }
         const int           iby            = i * block_type::block_to_q8_1_ratio();
         const int8_t *      q8_1_quant_ptr = (const int8_t *) y_row + iby * QK8_1;
         const sycl::half2 * q8_1_ds_ptr    = (const sycl::half2 *) (y_row + ncols_y + iby * sizeof(sycl::half2));
@@ -6902,8 +6932,7 @@ static void mul_mat_vec_q8_0_q8_1_soa_id_kernel(const uint8_t * const * __restri
 #pragma unroll
         for (int elem = 0; elem < block_elements_per_subgroup; elem += WARP_SIZE) {
             const int iqs = elem + block_traits::vdr_mmvq * (lane_id % block_elements_per_subgroup);
-            partial_sum +=
-                reorder_vec_dot_q_sycl<GGML_TYPE_Q8_0>()(x, bx_offset, d_offset, q8_1_quant_ptr, q8_1_ds_ptr, iqs);
+            partial_sum += reorder_vec_dot_q_sycl<QTYPE>()(x, bx_offset, d_offset, q8_1_quant_ptr, q8_1_ds_ptr, iqs);
         }
     }
 
@@ -6915,19 +6944,19 @@ static void mul_mat_vec_q8_0_q8_1_soa_id_kernel(const uint8_t * const * __restri
 }
 
 #if defined(GGML_SYCL_PRIVATE_TESTING)
-// The planted fault test-moe-decode-q8-0-soa-mutant-wrong-scale switches on. Read once: a value other than
+// The planted fault a type's mutant-wrong-scale test switches on. Read once per type: a value other than
 // wrong-scale-block leaves the kernel as shipped, and that mutant's registration then fails for want of its active line.
-static bool mmvq_q8_0_soa_id_mutant_wrong_scale_block() {
+template <ggml_type QTYPE> static bool mmvq_soa_id_mutant_wrong_scale_block() {
     static const bool on = [] {
-        const char * value = std::getenv("GGML_SYCL_TEST_MUTANT_Q8_0_SOA_ID");
+        const char * value = std::getenv(mmvq_soa_id_traits<QTYPE>::mutant_env);
         return value != nullptr && std::strcmp(value, "wrong-scale-block") == 0;
     }();
     return on;
 }
 #endif
 
-// Submits the Q8_0 SOA MUL_MAT_ID decode kernel over per-expert SOA blocks. Returns false, having submitted nothing,
-// for an operand this kernel does not read:
+// Submits the SOA MUL_MAT_ID decode kernel of one type (Q8_0, Q6_K) over per-expert SOA blocks. Returns false,
+// having submitted nothing, for an operand this kernel does not read:
 //   - no expert table: the operand is one SOA block over every expert (a device-buffer upload reorders the whole
 //     tensor that way). Nothing reaches here with one today: the batched dispatch refuses a null table before its
 //     type switch, and the one caller of ggml_sycl_mul_mat_id_vec_q passes its retained per-expert table and returns
@@ -6935,46 +6964,50 @@ static bool mmvq_q8_0_soa_id_mutant_wrong_scale_block() {
 //     would misread;
 //   - one expert's SOA block past INT_MAX bytes: the block dot takes int offsets.
 // A refusal fails the op, so each one is named, with the dispatcher (`site`), the tensor and its shape.
-// With GGML_SYCL_MMVQ_TRACE on, every launch logs one [MMVQ-TRACE] q8_0-soa-id line naming `site` and the table it
+// With GGML_SYCL_MMVQ_TRACE on, every launch logs one [MMVQ-TRACE] <trace_name> line naming `site` and the table it
 // passed (table=compact when `ids` is null, table=ids otherwise), through the log callback rather than stderr, so a
 // test can tell which dispatcher launched the kernel, and on which table form, for each op it runs.
-static bool mul_mat_vec_q8_0_q8_1_soa_id_sycl(const char *                     site,
-                                              const char *                     tensor_name,
-                                              const void * const *             expert_ptrs,
-                                              const void *                     vy,
-                                              float *                          dst,
-                                              const int32_t *                  ids,
-                                              const int                        ncols,
-                                              const int                        ncols_y,
-                                              const int                        nrows_per_expert,
-                                              const int                        n_experts,
-                                              const int                        total_batches,
-                                              const int                        n_tokens,
-                                              const int                        ne11,
-                                              const int64_t                    ids_nb0,
-                                              const int64_t                    ids_nb1,
-                                              const int64_t                    nb11,
-                                              const int64_t                    nb12,
-                                              const int64_t                    nb1,
-                                              const int64_t                    nb2,
-                                              dpct::queue_ptr                  stream,
-                                              const std::vector<sycl::event> * deps      = nullptr,
-                                              sycl::event *                    event_out = nullptr) {
-    GGML_ASSERT(ncols % QK8_0 == 0);
-    const int64_t expert_bytes = (int64_t) nrows_per_expert * (ncols / QK8_0) * (int64_t) (QK8_0 + sizeof(ggml_half));
+template <ggml_type QTYPE>
+static bool mul_mat_vec_q_q8_1_soa_id_sycl(const char *                     site,
+                                           const char *                     tensor_name,
+                                           const void * const *             expert_ptrs,
+                                           const void *                     vy,
+                                           float *                          dst,
+                                           const int32_t *                  ids,
+                                           const int                        ncols,
+                                           const int                        ncols_y,
+                                           const int                        nrows_per_expert,
+                                           const int                        n_experts,
+                                           const int                        total_batches,
+                                           const int                        n_tokens,
+                                           const int                        ne11,
+                                           const int64_t                    ids_nb0,
+                                           const int64_t                    ids_nb1,
+                                           const int64_t                    nb11,
+                                           const int64_t                    nb12,
+                                           const int64_t                    nb1,
+                                           const int64_t                    nb2,
+                                           dpct::queue_ptr                  stream,
+                                           const std::vector<sycl::event> * deps      = nullptr,
+                                           sycl::event *                    event_out = nullptr) {
+    using traits = mmvq_soa_id_traits<QTYPE>;
+
+    GGML_ASSERT(ncols % ggml_blck_size(QTYPE) == 0);
+    const int64_t expert_bytes = (int64_t) nrows_per_expert * (int64_t) ggml_row_size(QTYPE, ncols);
     const char *  name         = tensor_name ? tensor_name : "?";
     if (expert_ptrs == nullptr) {
         GGML_LOG_WARN(
-            "[MMVQ] Q8_0 SOA MUL_MAT_ID refused at %s for %s [%d, %d, %d]: the operand is one SOA block over all %d "
+            "[MMVQ] %s SOA MUL_MAT_ID refused at %s for %s [%d, %d, %d]: the operand is one SOA block over all %d "
             "experts (%lld bytes) with no per-expert table, and this kernel reads only per-expert SOA blocks\n",
-            site, name, ncols, nrows_per_expert, n_experts, n_experts, (long long) (expert_bytes * n_experts));
+            traits::type_name, site, name, ncols, nrows_per_expert, n_experts, n_experts,
+            (long long) (expert_bytes * n_experts));
         return false;
     }
     if (expert_bytes > INT_MAX) {
         GGML_LOG_WARN(
-            "[MMVQ] Q8_0 SOA MUL_MAT_ID refused at %s for %s [%d, %d, %d]: one expert's SOA block is %lld bytes, "
+            "[MMVQ] %s SOA MUL_MAT_ID refused at %s for %s [%d, %d, %d]: one expert's SOA block is %lld bytes, "
             "past the %d-byte limit of the block dot's int offsets\n",
-            site, name, ncols, nrows_per_expert, n_experts, (long long) expert_bytes, INT_MAX);
+            traits::type_name, site, name, ncols, nrows_per_expert, n_experts, (long long) expert_bytes, INT_MAX);
         return false;
     }
 
@@ -6984,16 +7017,16 @@ static bool mul_mat_vec_q8_0_q8_1_soa_id_sycl(const char *                     s
     const sycl::range<3> block_nums(1, total_batches, block_num_z);
     const sycl::range<3> block_dims(1, moe_mmv_y, WARP_SIZE);
 
-    const char * profile_name = "mulmat.mmvq.id_soa_q8_0";
+    const char * profile_name = traits::profile_name;
 #if defined(GGML_SYCL_PRIVATE_TESTING)
-    const bool wrong_scale_block = mmvq_q8_0_soa_id_mutant_wrong_scale_block();
+    const bool wrong_scale_block = mmvq_soa_id_mutant_wrong_scale_block<QTYPE>();
     if (wrong_scale_block) {
         // Its own label, so a profile never counts the planted fault's launches as the kernel's.
-        profile_name = "mulmat.mmvq.id_soa_q8_0_mutant_wrong_scale";
+        profile_name = traits::mutant_profile_name;
         static std::atomic<bool> announced{ false };
         if (!announced.exchange(true, std::memory_order_relaxed)) {
-            GGML_LOG_WARN(
-                "[MMVQ-MUTANT] q8_0-soa-id wrong-scale-block active: every block reads the next block's scale\n");
+            GGML_LOG_WARN("[MMVQ-MUTANT] %s wrong-scale-block active: every block reads the next block's scale\n",
+                          traits::trace_name);
         }
     }
 #endif
@@ -7010,22 +7043,22 @@ static bool mul_mat_vec_q8_0_q8_1_soa_id_sycl(const char *                     s
             const auto * x_ptrs = (const uint8_t * const *) expert_ptrs;
 #if defined(GGML_SYCL_PRIVATE_TESTING)
             if (wrong_scale_block) {
-                cgh.parallel_for<mmvq_soa_id_mutant_kernel_name<GGML_TYPE_Q8_0>>(
+                cgh.parallel_for<mmvq_soa_id_mutant_kernel_name<QTYPE>>(
                     sycl::nd_range<3>(block_nums * block_dims, block_dims),
                     [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                        mul_mat_vec_q8_0_q8_1_soa_id_kernel<true>(x_ptrs, vy, dst, ids, ncols, ncols_y,
-                                                                  nrows_per_expert, n_tokens, ne11, ids_nb0, ids_nb1,
-                                                                  nb11, nb12, nb1, nb2, item_ct1);
+                        mul_mat_vec_q_q8_1_soa_id_kernel<QTYPE, true>(x_ptrs, vy, dst, ids, ncols, ncols_y,
+                                                                      nrows_per_expert, n_tokens, ne11, ids_nb0,
+                                                                      ids_nb1, nb11, nb12, nb1, nb2, item_ct1);
                     });
                 return;
             }
 #endif
-            cgh.parallel_for<mmvq_soa_id_kernel_name<GGML_TYPE_Q8_0>>(
+            cgh.parallel_for<mmvq_soa_id_kernel_name<QTYPE>>(
                 sycl::nd_range<3>(block_nums * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    mul_mat_vec_q8_0_q8_1_soa_id_kernel<false>(x_ptrs, vy, dst, ids, ncols, ncols_y, nrows_per_expert,
-                                                               n_tokens, ne11, ids_nb0, ids_nb1, nb11, nb12, nb1, nb2,
-                                                               item_ct1);
+                    mul_mat_vec_q_q8_1_soa_id_kernel<QTYPE, false>(x_ptrs, vy, dst, ids, ncols, ncols_y,
+                                                                   nrows_per_expert, n_tokens, ne11, ids_nb0, ids_nb1,
+                                                                   nb11, nb12, nb1, nb2, item_ct1);
                 });
         });
     });
@@ -7033,9 +7066,9 @@ static bool mul_mat_vec_q8_0_q8_1_soa_id_sycl(const char *                     s
         *event_out = ev;
     }
     if (mmvq_moe_trace_enabled()) {
-        GGML_LOG_DEBUG(
-            "[MMVQ-TRACE] q8_0-soa-id site=%s table=%s tensor=%s experts=%d rows=%d cols=%d batches=%d tokens=%d\n",
-            site, ids ? "ids" : "compact", name, n_experts, nrows_per_expert, ncols, total_batches, n_tokens);
+        GGML_LOG_DEBUG("[MMVQ-TRACE] %s site=%s table=%s tensor=%s experts=%d rows=%d cols=%d batches=%d tokens=%d\n",
+                       traits::trace_name, site, ids ? "ids" : "compact", name, n_experts, nrows_per_expert, ncols,
+                       total_batches, n_tokens);
     }
     return true;
 }
@@ -18609,7 +18642,6 @@ bool mmvq_moe_batched_dispatch(ggml_backend_sycl_context &      ctx,
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q2_K:
@@ -18624,6 +18656,29 @@ bool mmvq_moe_batched_dispatch(ggml_backend_sycl_context &      ctx,
                                           static_cast<int>(total_batches), static_cast<int>(n_ids),
                                           static_cast<int>(num_tokens), static_cast<int>(ne11), ids_nb0, ids_nb1,
                                           q8_nb11, q8_nb12, nb1, nb2, &kernel_deps, &kernel_event)) {
+                return log_dispatch_reject("submit-precondition");
+            }
+            have_kernel_event = true;
+            break;
+        case GGML_TYPE_Q6_K:
+            if (total_batches > INT_MAX || n_ids > INT_MAX || num_tokens > INT_MAX || ne11 > INT_MAX ||
+                ne00 > INT_MAX || ne01 > INT_MAX) {
+                return log_dispatch_reject("int-max-bound");
+            }
+            // The kernel follows the layout the experts are loaded in: SOA bytes read as AOS blocks are garbage.
+            if (layout == GGML_LAYOUT_SOA) {
+                if (!mul_mat_vec_q_q8_1_soa_id_sycl<GGML_TYPE_Q6_K>(
+                        "batched", src0->name, dispatch_ptrs, q8_1_buffer, dst_d, dispatch_ids, ne00,
+                        ne10,  // ncols_y: the SOA Q8_1 row's quant bytes
+                        ne01, ne02, total_batches, num_tokens, ne11, ids_nb0, ids_nb1, q8_nb11, q8_nb12, nb1, nb2,
+                        stream, &kernel_deps, &kernel_event)) {
+                    return log_dispatch_reject("q6-k-soa-submit");
+                }
+            } else if (!mmvq_submit_quant_aos_id(*stream, src0->type, layout, dispatch_ptrs, q8_1_buffer, dispatch_ids,
+                                                 dst_d, static_cast<int>(ne00), static_cast<int>(ne01),
+                                                 static_cast<int>(total_batches), static_cast<int>(n_ids),
+                                                 static_cast<int>(num_tokens), static_cast<int>(ne11), ids_nb0, ids_nb1,
+                                                 q8_nb11, q8_nb12, nb1, nb2, &kernel_deps, &kernel_event)) {
                 return log_dispatch_reject("submit-precondition");
             }
             have_kernel_event = true;
@@ -18644,7 +18699,7 @@ bool mmvq_moe_batched_dispatch(ggml_backend_sycl_context &      ctx,
         case GGML_TYPE_Q8_0:
             // The kernel follows the layout the experts are loaded in: SOA bytes read as AOS blocks are garbage.
             if (layout == GGML_LAYOUT_SOA) {
-                if (!mul_mat_vec_q8_0_q8_1_soa_id_sycl(
+                if (!mul_mat_vec_q_q8_1_soa_id_sycl<GGML_TYPE_Q8_0>(
                         "batched", src0->name, dispatch_ptrs, q8_1_buffer, dst_d, dispatch_ids, ne00,
                         ne10,  // ncols_y: the SOA Q8_1 row's quant bytes
                         ne01, ne02, total_batches, num_tokens, ne11, ids_nb0, ids_nb1, q8_nb11, q8_nb12, nb1, nb2,
@@ -23069,13 +23124,13 @@ bool ggml_sycl_mul_mat_id_vec_q(ggml_backend_sycl_context & ctx,
             // The SOA kernel reads per-expert blocks only, so it refuses an operand with no expert table (src0_d,
             // the whole tensor in one SOA block) rather than reading it.
             if (layout == GGML_LAYOUT_SOA) {
-                if (!mul_mat_vec_q8_0_q8_1_soa_id_sycl("vec_q", src0->name, dispatch_ptrs, q8_1_buffer, dst_d,
-                                                       dispatch_ids,
-                                                       ne00,  // ncols
-                                                       ne10,  // ncols_y: the SOA Q8_1 row's quant bytes
-                                                       ne01,  // nrows_per_expert
-                                                       ne02, total_batches, num_tokens, ne11, ids_nb0, ids_nb1, q8_nb11,
-                                                       q8_nb12, nb1, nb2, stream, &kernel_deps, &kernel_event)) {
+                if (!mul_mat_vec_q_q8_1_soa_id_sycl<GGML_TYPE_Q8_0>(
+                        "vec_q", src0->name, dispatch_ptrs, q8_1_buffer, dst_d, dispatch_ids,
+                        ne00,  // ncols
+                        ne10,  // ncols_y: the SOA Q8_1 row's quant bytes
+                        ne01,  // nrows_per_expert
+                        ne02, total_batches, num_tokens, ne11, ids_nb0, ids_nb1, q8_nb11, q8_nb12, nb1, nb2, stream,
+                        &kernel_deps, &kernel_event)) {
                     mmvq_moe_trace(src0, "q8_0_soa_operand_refused", ctx.device, (int) layout, forced_layout != nullptr,
                                    batch_size, -1, host_weights, use_ptr_table, placement_plan_active,
                                    plan_has_host_experts);

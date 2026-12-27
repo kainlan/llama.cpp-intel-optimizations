@@ -598,9 +598,10 @@ enum class moe_route_kernel : uint8_t {
     MXFP4_DPAS               = 6,
     DEVICE_MMVQ_Q1_NVFP4_AOS = 7,
     // The batched oneDNN prompt executor, for a prompt whose (type, layout) the MMVQ id table does not serve: a type
-    // with no MMVQ id kernel (IQ4_XS, IQ1_S, IQ1_M), or Q4_0, Q4_K or Q6_K loaded SOA. Q8_0 SOA is not one of them:
-    // the table lists its SOA MMVQ id kernel, so the capability query answers MMVQ_COMPAT for it in decode and prompt
-    // alike, although dispatch still hands its prompts to this executor first (ggml_sycl_moe_query_route_capability).
+    // with no MMVQ id kernel (IQ4_XS, IQ1_S, IQ1_M), or Q4_0 or Q4_K loaded SOA. Q8_0 SOA and Q6_K SOA are not among
+    // them: the table lists their SOA MMVQ id kernel, so the capability query answers MMVQ_COMPAT for them in decode
+    // and prompt alike, although dispatch still hands their prompts to this executor first
+    // (ggml_sycl_moe_query_route_capability).
     ONEDNN_BATCHED_PROMPT    = 8,
 };
 

@@ -62,7 +62,7 @@ emit_struct "$TMP/good-inline-literal.cpp" '
     }'
 expect_status 0 "inline-literal-guarded member" "$TMP/good-inline-literal.cpp"
 
-# A loop bounded by the constant needs no per-entry guard (clear_data_authority).
+# A loop bounded by the constant needs no per-entry guard.
 emit_struct "$TMP/good-loop.cpp" '
     void *                data_device[GGML_SYCL_MAX_DEVICES];
     void clear_data_authority() {
@@ -87,6 +87,31 @@ emit_struct "$TMP/bad-write.cpp" '
         data_device[dev] = ptr;
     }'
 expect_status 1 "unguarded write accessor" "$TMP/bad-write.cpp"
+
+# The same members held as slots: discovered by their declared type, and a .slot() or .find() is a subscript.
+emit_struct "$TMP/good-slots.cpp" '
+    ggml_sycl_device_slots<void *> data_device;
+    void set_data_device(int dev, void * ptr) {
+        if (!ggml_sycl_valid_device_index(dev)) {
+            return;
+        }
+        data_device.slot(dev) = ptr;
+    }'
+expect_status 0 "guarded slot write" "$TMP/good-slots.cpp"
+
+emit_struct "$TMP/bad-slot-write.cpp" '
+    ggml_sycl_device_slots<ggml_sycl::mem_handle> data_handle;
+    void set_data_device(int dev, ggml_sycl::mem_handle handle) {
+        data_handle.slot(dev) = std::move(handle);
+    }'
+expect_status 1 "unguarded slot write" "$TMP/bad-slot-write.cpp"
+
+emit_struct "$TMP/bad-slot-read.cpp" '
+    ggml_sycl_device_slots<size_t> data_device_size;
+    size_t size_on(int dev) const {
+        return data_device_size[dev];
+    }'
+expect_status 1 "unguarded slot read" "$TMP/bad-slot-read.cpp"
 
 # The index identifier is free-form. This is the case the original sweep missed:
 # a regex keyed on [dev]/[device] cannot match [owner_device], so it returned a

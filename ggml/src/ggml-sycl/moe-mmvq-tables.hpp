@@ -39,18 +39,20 @@
 //
 // This header must stay free of SYCL and of ggml-sycl internals -- ggml.h only.
 //
-// Q8_0 is the one type besides MXFP4 with a non-AOS row: its SOA _id kernel
-// (mul_mat_vec_q8_0_q8_1_soa_id_sycl) reads the per-expert SOA blocks the planner
+// Q8_0 and Q6_K are the types besides MXFP4 with a non-AOS row: the SOA _id kernel
+// (mul_mat_vec_q_q8_1_soa_id_sycl) reads the per-expert SOA blocks the planner
 // materializes on an XMX card. A row is a (type, layout) pair and cannot say whether
 // the operand has a per-expert table. The kernel reads per-expert blocks only and
 // refuses, with a WARN, an operand that is one SOA block over every expert (what a
 // device-buffer upload makes). No route hands it one: that operand has no per-expert
 // entry, so the retained admission refuses the op before any dispatch; the batched
 // dispatcher refuses a null expert table; and the vec_q dispatcher's one caller passes
-// its retained per-expert table (see the launcher's comment).
+// its retained per-expert table (see the launcher's comment). vec_q takes Q8_0 and not Q6_K, so
+// only the batched dispatcher launches the Q6_K kernel.
 
 inline bool moe_mmvq_batched_dispatch_supports_layout(enum ggml_type type, enum ggml_layout_mode layout) {
     switch (type) {
+        case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q8_0:
             return layout == GGML_LAYOUT_AOS || layout == GGML_LAYOUT_SOA;
         case GGML_TYPE_Q1_0:
@@ -83,7 +85,6 @@ inline bool moe_mmvq_batched_dispatch_supports_layout(enum ggml_type type, enum 
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q2_K:
@@ -196,6 +197,7 @@ inline bool moe_mmvq_any_dispatch_supports_layout(enum ggml_type type, enum ggml
 
 inline bool moe_mmvq_capability_supports_layout(enum ggml_type type, enum ggml_layout_mode layout) {
     switch (type) {
+        case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q8_0:
             return layout == GGML_LAYOUT_AOS || layout == GGML_LAYOUT_SOA;
         case GGML_TYPE_Q1_0:
@@ -214,7 +216,6 @@ inline bool moe_mmvq_capability_supports_layout(enum ggml_type type, enum ggml_l
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q2_K:
