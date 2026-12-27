@@ -562,8 +562,11 @@ changes one thing against "on". "Off" turns the fused MoE blocks and the KV room
   top choices differs (mean KL 0.0004), because the card now holds 7,537 expert groups instead of 7,465: 72 groups of layer 29
   moved from the CPU to the card. With `GGML_SYCL_VRAM_ARENA_EXTERNAL_HEADROOM_MB=2278` the card holds 7,465 again, and all 128
   rows of logits are identical.
-- Quality, on against off, 5,800 tokens fed one at a time: the loss rises by 0.0025 nats a token, 90% interval -0.0050 to
-  +0.0108. The limit is 0.01, so this sample does not show that the limit holds. A larger run is planned (llama.cpp-rhns).
+- Quality, on against off, 21,000 tokens fed one at a time: PASS. The loss changes by -0.0006 nats a token, 90% interval
+  -0.0045 to +0.0025, limit 0.01; 4.0% of the top choices differ. Three texts of 7,000 tokens, each inside the 8,192-cell
+  room: `src/llama-graph.cpp` (+0.0006), `docs/backend/sycl-host-safety.md` (-0.0050) and `tools/server/README.md`
+  (+0.0026). The rule was written down before the run (llama.cpp-rhns), after a first sample of 5,800 tokens was too small to
+  decide (+0.0025, interval -0.0050 to +0.0108). That sample is not pooled in.
 - The first fused-off arm of the code prompt ended after 36 tokens and is not used; the figure above is a repeat beside its own
   "on" arm.
 
