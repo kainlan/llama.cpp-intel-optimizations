@@ -47,8 +47,9 @@
 // dispatch's activation-quantization kernel does ahead of every MMVQ call.
 //
 // TWO REFERENCES (llama.cpp-5nwf): with 2 or more rows of activations a SOA weight runs the oneDNN route
-// (GGML_SYCL_ONEDNN_WOQ_Q8, on by default), which multiplies with the activations in F16. There SOA is compared with
-// a reference that rounds them to F16 only, and (c) does not apply: the coalesced kernel still rounds to 8 bits.
+// (GGML_SYCL_ONEDNN_WOQ_Q8, on by default), which multiplies in F16: the activations are handed over in F16 and
+// oneDNN expands scale * int8 to F16. There SOA is compared with a reference that rounds both that way, and (c) does
+// not apply: the coalesced kernel still rounds the activations to 8 bits.
 //
 // llama.cpp-6cgq's TWO KERNEL-SIDE FIXES, BOTH REFUTED BY GPU MEASUREMENT
 // (neither shipped; recorded here so a future attempt does not repeat them
@@ -161,8 +162,8 @@ static void quantize_q8_1_ref(const float * x, int n, std::vector<int8_t> & qs_o
     }
 }
 
-// quantize_activations: the activations go through Q8_1 first, as in the MMVQ kernels; otherwise through F16, as in
-// the oneDNN route (see "TWO REFERENCES" in the file header).
+// quantize_activations: the activations go through Q8_1 first, as in the MMVQ kernels; otherwise activations and
+// weights are rounded to F16, as in the oneDNN route (see "TWO REFERENCES" in the file header).
 static void compute_reference(const block_q8_0_test * weights,
                               const float *           input,
                               float *                 output,
@@ -192,9 +193,10 @@ static void compute_reference(const block_q8_0_test * weights,
                 if (!quantize_activations) {
                     double dot = 0.0;
                     for (int j = 0; j < QK8_0; ++j) {
-                        dot += (double) w->qs[j] * (double) act_f16[(size_t) blk * QK8_0 + j];
+                        const float w_f16 = ggml_fp16_to_fp32(ggml_fp32_to_fp16(wd * (float) w->qs[j]));
+                        dot += (double) w_f16 * (double) act_f16[(size_t) blk * QK8_0 + j];
                     }
-                    sum += (double) wd * dot;
+                    sum += dot;
                     continue;
                 }
                 const float ad  = act_d[(size_t) blk];
@@ -400,14 +402,12 @@ static void run_shape(ggml_backend_t backend, const char * label, int ncols, int
     if (batch > 1 && (!woq || std::atoi(woq) != 0)) {
         std::vector<float> f16_ref((size_t) nrows * batch);
         compute_reference(weight_data.data(), input_data.data(), f16_ref.data(), ncols, nrows, batch, false);
-        const float f16_rel_tol = 1e-3f;
-        const float f16_abs_tol = 5e-2f;
-        compare("soa-vs-f16-cpu-reference", soa, f16_ref, f16_rel_tol, f16_abs_tol);
+        compare("soa-vs-f16-cpu-reference", soa, f16_ref, rel_tol, abs_tol);
         // Control: the Q8_1 reference must fail the same tolerance, or the comparison above cannot tell which
         // activations the kernel used.
         size_t apart = 0;
         for (size_t i = 0; i < ref.size(); ++i) {
-            apart += std::fabs(ref[i] - f16_ref[i]) > f16_abs_tol + f16_rel_tol * std::fabs(f16_ref[i]);
+            apart += std::fabs(ref[i] - f16_ref[i]) > abs_tol + rel_tol * std::fabs(f16_ref[i]);
         }
         std::printf("%s [control]: the references are apart on %zu/%zu outputs\n", apart ? "OK" : "FAIL", apart,
                     ref.size());
