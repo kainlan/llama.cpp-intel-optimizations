@@ -122561,7 +122561,7 @@ static int ggml_sycl_q4_prompt_try(ggml_backend_sycl_context &                  
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// The Q4_K int4 few-row route (q4-int4-rows.hpp), on with GGML_SYCL_Q4_K_INT4_ROWS=1. It runs on eager and recorded
+// The Q4_K int4 few-row route (q4-int4-rows.hpp), off with GGML_SYCL_Q4_K_INT4_ROWS=0. It runs on eager and recorded
 // graphs alike. The claimed products that start at graph->nodes[index] and read one activation form a group: the
 // activation is rounded once and the products follow in order. The rounded form lives in the planned Q8_1 src1 buffer
 // (RUNTIME zone; ggml_sycl_mmq_src1_ensure_for_graph counts it), which holds 9/8 bytes a column a row for the widest
@@ -124079,7 +124079,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     // the drafter's grouped convolutions this graph ran in one launch, and those it declined (bit 11)
     int dflash_fused    = 0;
     int dflash_declined = 0;
-    // The int4 few-row route (GGML_SYCL_Q4_K_INT4_ROWS=1) takes eager and recorded walks alike, but none that splits,
+    // The int4 few-row route (GGML_SYCL_Q4_K_INT4_ROWS) takes eager and recorded walks alike, but none that splits,
     // offloads, compares or dumps intermediates. Every fusion below that would take a product leaves a claimed one.
     const bool int4_walk = ggml_sycl_q4_int4_enabled() && !dense_run.ranges_active() && !cpu_offload_active &&
                            !host_compute_enabled && !g_sycl_tp_config.enabled && !g_sycl_tp_config.is_multiprocess &&

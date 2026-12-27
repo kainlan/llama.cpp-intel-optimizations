@@ -4746,7 +4746,7 @@ struct ggml_tensor_extra_gpu {
     bool debug_is_kv_view_extra = false;
 
     // Weights only: whether every block of a Q4_K weight has one scale and one minimum for all its sub-blocks, decided
-    // from the host bytes as they are uploaded (q4-int4-plan.hpp). Fed only when GGML_SYCL_Q4_K_INT4_ROWS=1; the int4
+    // from the host bytes as they are uploaded (q4-int4-plan.hpp). Not fed when GGML_SYCL_Q4_K_INT4_ROWS=0; the int4
     // few-row route takes a weight only when this says uniform. Unconditional, like the member above.
     ggml_sycl_q4_int4_scan q4_int4_scan;
 
