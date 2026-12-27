@@ -127,7 +127,9 @@ Each rule below cost a round of discarded measurements.
    index is assigned *after* selector filtering — a B50-only run and a B70-only
    run both print `device=0`.
 4. **Check for GT resets before and after.** Numbers taken across a card fault
-   are invalid; discard them and say so.
+   are invalid; discard them and say so. A teardown reset before the run does not
+   call for a reboot: after a clean hour and a passed `scripts/sycl-gpu-recover.py
+   qualify`, timed runs and baselines on that boot are valid (ruling 2026-12-26).
 5. **Interleave A/B arms.** Throughput drifts within a session. A B50 block here
    trended 31.00 → 31.44 → 33.20 → 33.22 → 32.95 across five consecutive
    identical runs — a 7% climb *within one configuration*, comparable to the
@@ -1691,8 +1693,8 @@ anywhere else, it is wrong there too.
   The figure `docs/backend/SYCL.md` records (`5b206c499-dirty`, 2173.92 PP512 /
   88.42 TG128) remains valid history *for that card only*. **Do not gate on it.**
 
-Keep these opt-in until same-build B50 GPT-OSS + B70 Mistral gates pass on a
-clean boot: `GGML_SYCL_MOE_BLOCK_GRAPHLETS`, `GGML_SYCL_XMX_MOE_PP` /
+Keep these opt-in until same-build B50 GPT-OSS + B70 Mistral gates pass on
+cards that pass the preflight: `GGML_SYCL_MOE_BLOCK_GRAPHLETS`, `GGML_SYCL_XMX_MOE_PP` /
 `GGML_SYCL_XMX_MOE_ALLOW_UNSAFE_PP`, `GGML_SYCL_PP_PIPELINE` (the last has shown
 GPT-OSS chat correctness failures).
 

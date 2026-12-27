@@ -321,7 +321,35 @@ fi
 # Expected total is a LITERAL, not derived from anything else in this file --
 # bump it whenever a case is added or removed above (llama.cpp-3e0f
 # convention).
-[ "$cases" -eq 16 ] || { echo "FAIL: expected 16 test cases to have run, got $cases (a case's cases=\$((cases+1)) increment is missing, misplaced, or this literal needs bumping)"; fail=1; }
+# --- a fault counts only for a selector that uses the faulted card; a line
+# that names no card counts for every selector ---
+check_scope() { # $1=journal line $2=selector $3=expected rc
+    local rc=0
+    cases=$((cases+1))
+    (
+        journalctl() { printf '%s\n' "$LINE"; }
+        python3() { return 1; }
+        sycl_preflight_uninterruptible_gpu_work() { :; }
+        sycl_preflight_external_gpu_consumers() { :; }
+        LINE="$1" SYCL_PREFLIGHT_DRM_ROOT="$T/drmroot" SYCL_PREFLIGHT_PCI_ROOT="$T/pciroot-good" \
+            sycl_gpu_preflight_check "$2"
+    ) 2>/dev/null || rc=$?
+    [ "$rc" -eq "$3" ] || { echo "FAIL: preflight on '$2' with '$1' gave rc=$rc, want $3"; fail=1; }
+}
+B70_RESET='host kernel: xe 0000:04:00.0: [drm] Tile0: GT0: Engine reset: engine_class=bcs, state=0x289'
+B50_RESET='host kernel: xe 0000:09:00.0: [drm] Tile0: GT0: Engine reset: engine_class=bcs, state=0x289'
+IGPU_RESET='host kernel: xe 0000:00:02.0: [drm] Tile0: GT0: Engine reset: engine_class=bcs, state=0x289'
+check_scope "$B70_RESET" level_zero:1 0
+check_scope "$B70_RESET" level_zero:0 4
+check_scope "$B70_RESET" level_zero:0,1 4
+check_scope "$B70_RESET" level_zero:gpu 4
+check_scope "$B50_RESET" level_zero:0 0
+check_scope "$B50_RESET" level_zero:1 4
+check_scope "$IGPU_RESET" level_zero:1 4
+check_scope 'host kernel: Oops: 0002 [#1] SMP' level_zero:1 4
+check_scope 'host kernel: Oops: 0002 [#1] SMP' level_zero:0 4
+
+[ "$cases" -eq 25 ] || { echo "FAIL: expected 25 test cases to have run, got $cases (a case's cases=\$((cases+1)) increment is missing, misplaced, or this literal needs bumping)"; fail=1; }
 
 if [ "$fail" -eq 0 ]; then
     echo "OK: sycl-gpu-preflight B50 live derivation ($cases cases)"
