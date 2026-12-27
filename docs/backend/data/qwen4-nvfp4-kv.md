@@ -90,6 +90,28 @@ nats a token at 32K, under a quarter of the bar. NVFP4 loses more than Q8_0 at 3
 text is this repository's own English markdown and nothing longer than 32K was scored: other text and deeper contexts
 are not measured.
 
+### On the B70, with the shipped default (llama.cpp-9bww)
+
+**2K: PASS. 32K: FAIL, on recall by one item; the loss is within the bar.** Measured on 2026-12-26 at `64510593d0`, SYCL
+build, `level_zero:0`, same corpus and scorer, one load an arm: no `-ctk` (NVFP4 K and V, F16 indexer) against
+`-ctk f16 -ctv f16`. Archive `measurements/q4i-9bww-64510593d0/quality`.
+
+| context | NLL increase (nats/token) | upper 95% | mean KL | recall (arm / F16 / items) | verdict |
+|---|---|---|---|---|---|
+| 2K | -0.0032 | 0.0009 | 0.0284 | - | PASS |
+| 32K | 0.0045 | 0.0067 | 0.0191 | 64 / 65 / 65 | FAIL |
+
+The missed item is code 87799 at cell 17,250 of the first window, on its first digit. The other four digits are right
+in both arms. Every CPU arm above, F16 included, misses the same item. Probability of the right first digit:
+
+| B70 F16 | B70 NVFP4 | CPU F16 | CPU F16, mask | CPU Q8_0 | CPU NVFP4 | CPU NVFP4, mask |
+|---|---|---|---|---|---|---|
+| 0.561 | 0.159 | 0.008 | 0.451 | 0.007 | 0.016 | 0.001 |
+
+So this item does not separate the KV types on the CPU. That explains the miss; it does not change the verdict. There
+is no repeated F16 arm on the B70, and one item of 65 is one run of each arm. `llama-perplexity` runs the prompt path
+only, so decode is not covered here.
+
 ## What SYCL does with an NVFP4 KV cache (llama.cpp-o6kh)
 
 Default for Qwen4 (llama.cpp-9bww): with neither `-ctk` nor `-ctv`, the common tools give a `qwen4exp` model NVFP4
