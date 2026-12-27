@@ -25,7 +25,9 @@ llama.cpp-h9c8 moves eight MMQ types to the same arm at PP batch (Q4_1 Q5_0 Q5_1
 kernel ran them ~35x below the oneDNN f16 GEMM on the same shapes). Planner and router must move together, so one
 list and one claim (unified-types.hpp: dense_pp_route_prefers_f16_dequant_arm, mmq_dequant_f16_plan_claims) are asked
 by the adapter AND by the router's one helper (ggml_sycl_dense_f16_arm_serves_pp), which the priority walk, the
-override switch and pick_kernel_for_layout all ask. The head comes from one classifier both sides call
+override switch and pick_kernel_for_layout all ask. The helper asks the dense route record (dense-route.hpp, route
+F16_ARM), so its terms are checked where they live: the record's case, ggml_sycl_dense_facts (precision, whole weight)
+and ggml_sycl_dense_probe (claim, converter, admission). The head comes from one classifier both sides call
 (ggml_sycl_weight_is_output_head). The arm converts from the layout the weight is loaded in and refuses by name a
 layout it has no converter for; the converter table answers nullptr for a (type, layout) pair it cannot decode
 (llama.cpp-pzu9), and the router asks it. The router also keeps on MMQ an op that asks for F32 accumulation and a
@@ -34,8 +36,8 @@ weight in a tensor-parallel buffer is refused with the row-split one, as the BF1
 selector's node parameter has no default, so a caller cannot drop the node without a compile error. Case 14l proves
 the list, the claim and the plan arithmetic.
 
-The router helper asks the type list before anything else, so a type it does not name (Q4_0, Q8_0) pays for no name
-scan, and it admits through the planner's own function (ggml_sycl_onednn_pp_mmq_types_admitted). Each refusal of the
+The record asks the type list before anything else and the facts scan no name, so a type the list does not name
+(Q4_0, Q8_0) pays for no name scan, and the probe admits through the planner's own function (ggml_sycl_onednn_pp_mmq_types_admitted). Each refusal of the
 loaded-layout helper is checked on its own and must precede the conversion it protects; one check that some refusal
 exists passes with any of them deleted. The SOA plane's lease is released by a barrier submitted after its conversion.
 With GGML_SYCL_ONEDNN_PP_TRACE=1 the arm prints one WARN line per conversion
@@ -67,6 +69,7 @@ parser.add_argument("--convert", default=str(sycl / "convert.cpp"))
 parser.add_argument("--catalog", default=str(root / "docs/backend/sycl-env-vars.md"))
 parser.add_argument("--selection", default=str(sycl / "kernel-selection.hpp"))
 parser.add_argument("--loader", default=str(root / "src/llama-model-loader.cpp"))
+parser.add_argument("--route", default=str(sycl / "dense-route.hpp"))
 parser.add_argument("--self-test", action="store_true")
 args = parser.parse_args()
 
@@ -79,6 +82,9 @@ PICK_SIG = "auto pick_kernel_for_layout = [&](layout_mode layout) -> std::option
 OP_SIG = "inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,"
 SERVES_SIG = "static bool ggml_sycl_dense_f16_arm_serves_pp("
 LOADED_SIG = "static void ggml_sycl_dequant_f16_from_loaded_layout("
+ACCEPTS_SIG = "bool ggml_sycl_dense_route_accepts("
+FACTS_SIG = "static ggml_sycl_dense_route_facts ggml_sycl_dense_facts("
+PROBE_SIG = "struct ggml_sycl_dense_probe {"
 KNOB_SIG = "static bool ggml_sycl_onednn_pp_mmq_types_enabled() {"
 ADMITTED_SIG = "bool ggml_sycl_onednn_pp_mmq_types_admitted(ggml_type type) {"
 TO_FP16_SIG = "to_fp16_sycl_t ggml_get_to_fp16_sycl_for_layout(ggml_type type, layout_mode layout) {"
@@ -90,9 +96,15 @@ WALK_SOA = ("ggml_sycl_select_preferred_kernel's priority walk: ONEDNN_SOA admit
 OVERRIDE_SOA = "ggml_sycl_select_preferred_kernel's override switch: ONEDNN_SOA accepts the same op"
 PICK_SOA = "UnifiedMatmulOrchestrator::select's pick_kernel_for_layout: the SOA case answers ONEDNN_SOA for the same op"
 SPLIT = "the router helper refuses a weight in a row-split or a tensor-parallel buffer"
+RECORD_ASKED = "the router helper is the record's F16_ARM route, asked with the dense facts and probe"
+CLAIM = ("the router helper asks the MMQ claim with the shared head classifier, the expert role, the 2-D shape "
+         "and the dequant support")
+CONVERTER = "the router helper asks for a converter for the layout it is given"
+PRECISION = "the router helper refuses an op that asks for F32 accumulation, and a call without the op"
+ARM_ONLY = "the router helper exists only in a build with the f16 dequant arm"
 NODE_REQUIRED = "the selector's node parameter has no default, so a call that forgets it does not compile"
-TYPE_FIRST = ("the router helper asks the type list first, so a type the list does not name pays for no name "
-              "scan")
+TYPE_FIRST = ("the record asks the type list before the claim, and the facts scan no name, so a type the list "
+              "does not name pays for no name scan")
 CHUNKED_DONE = "a chunked f16 product that ran is dispatched: the op returns before another kernel writes dst"
 CHUNKED_DONE_EXPR = "bool used_onednn_fp16 = chunked == ggml_sycl_chunked_f16::DONE;"
 CHUNKED_DECLINED = "the whole-weight f16 route runs only for a weight that is not chunked"
@@ -193,6 +205,24 @@ def function_body(source, signature):
     return ""
 
 
+def definition_body(source, signature):
+    """The body of the definition of `signature`, past any declaration of it."""
+    start = source.find(signature)
+    while start >= 0:
+        brace = source.find("{", start)
+        semi = source.find(";", start)
+        if brace >= 0 and (semi < 0 or brace < semi or source[start:brace + 1].endswith(signature)):
+            return function_body(source[start:], signature)
+        start = source.find(signature, start + 1)
+    return ""
+
+
+def between(text, first, last):
+    start = text.find(first)
+    end = text.find(last, start + 1) if start >= 0 else -1
+    return text[start:end] if end > 0 else ""
+
+
 def kernel_case(part, kernel):
     """The text of `case ggml_sycl_mul_mat_kernel::<kernel>:` in `part`, up to its first `break;`."""
     start = part.find(f"case ggml_sycl_mul_mat_kernel::{kernel}:")
@@ -231,7 +261,15 @@ def check(srcs):
     mmq_fn = function_body(backend_code, "inline bool ggml_sycl_supports_mmq(enum ggml_type type)")
     dense_fn = function_body(backend_code, "static bool ggml_sycl_mul_mat_type_supported(ggml_type type)")
     coalesced_fn = function_body(common_code, "inline bool is_coalesced_supported(ggml_type type) {")
-    serves = function_body(backend_code, SERVES_SIG)
+    serves = nows(definition_body(backend_code, SERVES_SIG))
+    accepts = function_body(strip_comments(srcs["route"]), ACCEPTS_SIG)
+    record_arm = nows(between(accepts, "case GGML_SYCL_DENSE_ROUTE_F16_ARM:",
+                              "case GGML_SYCL_DENSE_ROUTE_ORDINARY:"))
+    facts = nows(definition_body(backend_code, FACTS_SIG))
+    probe = function_body(backend_code, PROBE_SIG)
+    probe_serves = nows(function_body(probe, "bool serves("))
+    probe_claim = nows(function_body(probe, "bool f16_claim()"))
+    probe_arm = between(probe_serves, "caseGGML_SYCL_DENSE_ROUTE_F16_ARM:", "#endif")
     loaded = function_body(backend_code, LOADED_SIG)
     knob = function_body(backend_code, KNOB_SIG)
     admitted = nows(function_body(backend_code, ADMITTED_SIG))
@@ -299,39 +337,50 @@ def check(srcs):
         re.search(r"constboolmmq_dequant_type=mmq_dequant_f16_plan_claims\([^;]*\)&&"
                   r"ggml_sycl_onednn_pp_mmq_types_admitted\(item\.type\);", nows(adapter)) is not None
         and nows("if (unified_dequant_type || aos_dequant_type || mmq_dequant_type) {") in nows(adapter))
-    results["the router helper asks the MMQ claim with the shared head classifier, the expert role, the 2-D shape "
-            "and the dequant support"] = nows(
-        "ggml_sycl::mmq_dequant_f16_plan_claims(src0->type, quantized, ggml_sycl_weight_is_output_head(src0->name), "
+    results[RECORD_ASKED] = serves == nows(
+        "{ return src0 && src1 && ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_F16_ARM, "
+        "ggml_sycl_dense_facts(nullptr, src0, src1, dst), "
+        "ggml_sycl_dense_probe{ nullptr, src0, src1, dst, device, nullptr, layout }); }")
+    results[CLAIM] = "probe.f16_claim()" in record_arm and nows(
+        "ggml_sycl::mmq_dequant_f16_plan_claims( src0->type, quantized, ggml_sycl_weight_is_output_head(src0->name), "
         "ggml_sycl::expert_tensor_role_from_tensor_name(src0->name) != ggml_sycl::expert_tensor_role::UNKNOWN, "
         "src0->ne[2] == 1 && src0->ne[3] == 1, "
-        "quantized && ggml_sycl::onednn_woq::supports_dequant_fp16(src0->type))") in nows(serves)
-    results["the router helper asks for a converter for the layout it is given"] = (
-        nows("ggml_get_to_fp16_sycl_for_layout(src0->type, layout) == nullptr") in nows(serves))
-    # The batch question has one source (llama.cpp-je3b): the helper hands it to the PP admission and compares none.
+        "quantized && ggml_sycl::onednn_woq::supports_dequant_fp16(src0->type))") in probe_claim
+    results[CONVERTER] = (
+        nows("ggml_get_to_fp16_sycl_for_layout(src0->type, f16_layout) != nullptr &&") in probe_arm)
+    # The batch question has one source (llama.cpp-je3b): the probe hands it to the PP admission and compares none, and
+    # the record hands the row count on without a comparison of its own.
     results[ADMISSION] = (
-        nows(serves).count(nows("ggml_sycl_onednn_pp_mmq_types_admitted(src0->type)")) == 1
-        and "ggml_sycl_onednn_pp_mmq_types_enabled()" not in serves
-        and nows(serves).count("ggml_sycl_onednn_pp_candidate(") == 1
-        and nows("return ggml_sycl_onednn_pp_candidate(src0, src1, dst, device);") in nows(serves)
-        and "ne[1]" not in serves and "min_batch" not in serves)
+        probe_arm.count(nows("ggml_sycl_onednn_pp_mmq_types_admitted(src0->type) &&")) == 1
+        and "ggml_sycl_onednn_pp_mmq_types_enabled()" not in probe_serves
+        and probe_arm.count("ggml_sycl_onednn_pp_candidate(") == 1
+        and nows("&& ggml_sycl_onednn_pp_candidate(src0, src1, dst, device);") in probe_arm
+        and "ne[1]" not in probe_arm and "min_batch" not in probe_arm
+        and "probe.serves(route,f.rows)" in record_arm
+        and re.search(r"f\.rows[<>=!]=?|[<>=!]=?f\.rows", record_arm) is None)
     # The arm's f16 branch runs only at the default accumulator precision (ggml_sycl_op_mul_mat_sycl): an op that
     # asks for F32 accumulation (ffn_down and attn_output of GLM4, GLM4_MOE and JAIS2; a quantized ffn_gate_inp
     # under SQRT_SOFTPLUS gating) takes the fp32 branch, whose weight copy is not planned (llama.cpp-4bu9).
-    results["the router helper refuses an op that asks for F32 accumulation, and a call without the op"] = (
-        nows("if (!dst || dst->op_params[0] != GGML_PREC_UNDEFINED) {") in nows(serves))
+    results[PRECISION] = (
+        "&&f.default_precision&&" in record_arm
+        and nows("f.default_precision = dst && ggml_get_op_params_i32(dst, 0) == GGML_PREC_UNDEFINED;") in facts)
     # The f16 branch also needs every row of the weight: a row-split weight hands each device a slice, which takes the
     # same fp32 branch. A tensor-parallel weight is refused with it, as the BF16 route refuses both. The split
     # predicate dereferences the buffer, so the term asks for one first.
-    results[SPLIT] = nows(
-        "if (src0->buffer && (ggml_backend_buffer_is_sycl_split(src0->buffer) || "
-        "ggml_backend_buffer_is_sycl_tp(src0->buffer))) { return false; }") in nows(serves)
-    results["the router helper exists only in a build with the f16 dequant arm"] = (
-        nows(serves).startswith(nows("{ #if GGML_SYCL_DEQUANT_F16_ARM")))
+    results[SPLIT] = "&&f.whole_weight&&" in record_arm and nows(
+        "f.whole_weight = !src0->buffer || (!ggml_backend_buffer_is_sycl_split(src0->buffer) && "
+        "!ggml_backend_buffer_is_sycl_tp(src0->buffer));") in facts
+    results[ARM_ONLY] = (
+        re.findall(r"#(?:if\w*|endif|else)", probe_serves.split("caseGGML_SYCL_DENSE_ROUTE_F16_ARM:")[0])[-1:] == ["#ifGGML_SYCL_DEQUANT_F16_ARM"]
+        and probe_claim.startswith("{#ifGGML_SYCL_DEQUANT_F16_ARM")
+        and "#elsereturnfalse;#endif" in probe_claim)
     # The claim's arguments scan the weight's name twice (the head classifier, the expert role). The router asks the
-    # helper for every PP MUL_MAT that reaches MMQ_AOS, Q4_0 and Q8_0 included, so the type list answers first.
-    results[TYPE_FIRST] = nows(serves).startswith(nows(
-        "{ #if GGML_SYCL_DEQUANT_F16_ARM if (!src0 || !src1 || "
-        "!ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(src0->type) ||"))
+    # record for every PP MUL_MAT that reaches MMQ_AOS, Q4_0 and Q8_0 included, so the type list answers first.
+    results[TYPE_FIRST] = (
+        record_arm.startswith(nows("case GGML_SYCL_DENSE_ROUTE_F16_ARM: return "
+                                   "ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(f.wtype) &&"))
+        and "probe.f16_claim()" in record_arm
+        and not any(scan in facts for scan in ("expert_tensor_role_from_tensor_name", "output_head", "strstr")))
     results[WALK_MMQ] = (
         nows("if (use_mmq && !") + serves_aos + ")" in nows(kernel_case(loop_part, "MMQ_AOS")))
     results[WALK_SOA] = (
@@ -455,6 +504,7 @@ sources = {
     "catalog": Path(args.catalog).read_text(),
     "selection": Path(args.selection).read_text(),
     "loader": Path(args.loader).read_text(),
+    "route": Path(args.route).read_text(),
 }
 results = check(sources)
 
@@ -547,42 +597,36 @@ if args.self_test:
         ("the MMQ claim is gated on its own PP admission and feeds the if-unsupplied block", "cache",
          "if (unified_dequant_type || aos_dequant_type || mmq_dequant_type) {",
          "if (unified_dequant_type || aos_dequant_type) {"),
-        ("the router helper asks the MMQ claim with the shared head classifier, the expert role, the 2-D shape "
-         "and the dequant support", "backend",
-         "ggml_sycl_weight_is_output_head(src0->name),", "false,"),
-        ("the router helper asks the MMQ claim with the shared head classifier, the expert role, the 2-D shape "
-         "and the dequant support", "backend",
-         "src0->ne[2] == 1 && src0->ne[3] == 1,", "true,"),
-        ("the router helper asks for a converter for the layout it is given", "backend",
-         "if (ggml_get_to_fp16_sycl_for_layout(src0->type, layout) == nullptr) { return false; }", ""),
-        (ADMISSION, "backend",
-         "return ggml_sycl_onednn_pp_candidate(src0, src1, dst, device); #else",
-         "return src1->ne[1] >= 16; #else"),
-        # The bare knob, as before the admission was one function: the type admission then comes only from the
-        # candidate.
-        (ADMISSION, "backend",
-         "!ggml_sycl_onednn_pp_mmq_types_admitted(src0->type)", "!ggml_sycl_onednn_pp_mmq_types_enabled()"),
-        (ADMISSION, "backend", "|| !ggml_sycl_onednn_pp_mmq_types_admitted(src0->type)", ""),
-        (TYPE_FIRST, "backend", "!ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(src0->type) ||", ""),
-        # The same term asked after the claim's name scans.
-        (TYPE_FIRST, "backend", [
-            ("!ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(src0->type) ||", ""),
-            ("if (ggml_get_to_fp16_sycl_for_layout(src0->type, layout) == nullptr) {",
-             "if (!ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(src0->type) || "
-             "ggml_get_to_fp16_sycl_for_layout(src0->type, layout) == nullptr) {")], None),
-        ("the router helper refuses an op that asks for F32 accumulation, and a call without the op", "backend",
-         "if (!dst || dst->op_params[0] != GGML_PREC_UNDEFINED) {", "if (!dst) {"),
-        # The `return false` pins the helper's copy of the term: the chunked f16 plan asks it too (llama.cpp-wr5u).
-        (SPLIT, "backend",
-         "(ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_tp(src0->buffer))) "
-         "{ return false; }",
-         "ggml_backend_buffer_is_sycl_tp(src0->buffer)) { return false; }"),
-        (SPLIT, "backend",
-         "(ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_tp(src0->buffer))) "
-         "{ return false; }",
-         "ggml_backend_buffer_is_sycl_split(src0->buffer)) { return false; }"),
-        ("the router helper exists only in a build with the f16 dequant arm", "backend",
-         "#if GGML_SYCL_DEQUANT_F16_ARM if (!src0 || !src1 ||", "if (!src0 || !src1 ||"),
+        (RECORD_ASKED, "backend",
+         "ggml_sycl_dense_probe{ nullptr, src0, src1, dst, device, nullptr, layout }",
+         "ggml_sycl_dense_probe{ nullptr, src0, src1, dst, device, nullptr }"),
+        (CLAIM, "backend", "src0->type, quantized, ggml_sycl_weight_is_output_head(src0->name),",
+         "src0->type, quantized, false,"),
+        (CLAIM, "backend", "src0->ne[2] == 1 && src0->ne[3] == 1, quantized &&", "true, quantized &&"),
+        (CLAIM, "route", "probe.f16_claim() && probe.serves(route, f.rows);", "probe.serves(route, f.rows);"),
+        (CONVERTER, "backend", "ggml_get_to_fp16_sycl_for_layout(src0->type, f16_layout) != nullptr &&", ""),
+        (ADMISSION, "backend", "ggml_sycl_onednn_pp_candidate(src0, src1, dst, device); #endif",
+         "src1->ne[1] >= 16; #endif"),
+        (ADMISSION, "backend", "return ggml_sycl_onednn_pp_mmq_types_admitted(src0->type) &&",
+         "return ggml_sycl_onednn_pp_mmq_types_enabled() &&"),
+        (ADMISSION, "backend", "return ggml_sycl_onednn_pp_mmq_types_admitted(src0->type) &&", "return"),
+        (ADMISSION, "route", "probe.f16_claim() && probe.serves(route, f.rows);",
+         "probe.f16_claim() && f.rows >= 16 && probe.serves(route, f.rows);"),
+        (PRECISION, "route", "f.default_precision && f.whole_weight && probe.f16_claim()",
+         "f.whole_weight && probe.f16_claim()"),
+        (PRECISION, "backend", "f.default_precision = dst && ggml_get_op_params_i32(dst, 0) == GGML_PREC_UNDEFINED;",
+         "f.default_precision = dst != nullptr;"),
+        (SPLIT, "route", "f.whole_weight && probe.f16_claim()", "probe.f16_claim()"),
+        (SPLIT, "backend", "(!ggml_backend_buffer_is_sycl_split(src0->buffer) && "
+         "!ggml_backend_buffer_is_sycl_tp(src0->buffer));", "!ggml_backend_buffer_is_sycl_split(src0->buffer);"),
+        (SPLIT, "backend", "(!ggml_backend_buffer_is_sycl_split(src0->buffer) && "
+         "!ggml_backend_buffer_is_sycl_tp(src0->buffer));", "!ggml_backend_buffer_is_sycl_tp(src0->buffer);"),
+        (ARM_ONLY, "backend", "#if GGML_SYCL_DEQUANT_F16_ARM // The admission the planner asks too", "//"),
+        (ARM_ONLY, "backend", "#else return false; #endif } bool ordinary_f16", "#endif } bool ordinary_f16"),
+        (TYPE_FIRST, "route", "ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(f.wtype) && f.default_precision",
+         "f.default_precision"),
+        (TYPE_FIRST, "backend", "f.name = src0->name;",
+         "f.name = ggml_sycl_weight_is_output_head(src0->name) ? \"\" : src0->name;"),
         (WALK_MMQ, "backend",
          "if (use_mmq && !ggml_sycl_dense_f16_arm_serves_pp(src0, src1, dst, device, GGML_LAYOUT_AOS)) {",
          "if (use_mmq) {"),

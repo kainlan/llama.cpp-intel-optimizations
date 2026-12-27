@@ -44445,69 +44445,13 @@ static bool ggml_sycl_onednn_pp_candidate(
 static bool ggml_backend_buffer_is_sycl_split(ggml_backend_buffer_t buffer);  // defined with the split buffer type
 static bool ggml_backend_buffer_is_sycl_tp(ggml_backend_buffer_t buffer);     // defined with the TP buffer type
 
-// llama.cpp-h9c8: whether the oneDNN f16 dequant arm is this op's PP route when its weight is materialized in
-// `layout`, for the MMQ types dense_pp_route_prefers_f16_dequant_arm lists. The priority walk's MMQ_AOS and
-// ONEDNN_SOA entries, the override switch and pick_kernel_for_layout all ask it, so a forced layout, a layout mismatch
-// and the walk give one answer. Every term of the arm's f16 branch is asked here, in this order:
-//   - the build: the f16 branch exists only with oneDNN and GGML_SYCL_F16 (GGML_SYCL_DEQUANT_F16_ARM; the branch's
-//     use_fp16 is GGML_SYCL_F16), and without them this answers false;
-//   - a type the list names, first: the walk asks this for every PP MUL_MAT that reaches MMQ_AOS, Q4_0 and Q8_0
-//     included, and the claim below scans the weight's name twice, so an unlisted type answers before any scan;
-//   - the admission the planner asks too, ggml_sycl_onednn_pp_mmq_types_admitted (GGML_SYCL_ONEDNN_PP_MMQ_TYPES and
-//     the oneDNN PP type admission), so the router and the plan admit through one function;
-//   - the default accumulator precision: an op that asks for F32 accumulation takes the arm's fp32 branch, whose f32
-//     weight copy no plan reserves, so it keeps MMQ until a planned path exists (llama.cpp-4bu9). The setters that
-//     reach a 2-D weight are ffn_down and attn_output of GLM4, GLM4_MOE and JAIS2, and a quantized ffn_gate_inp
-//     under SQRT_SOFTPLUS gating (llama-graph.cpp). A call that does not name the op cannot be answered and keeps
-//     MMQ too;
-//   - every row of the weight: the f16 branch converts the whole weight, and a weight in a row-split buffer hands
-//     each device a slice, which would take the fp32 branch's unplanned f32 copy. It keeps MMQ, which runs a slice.
-//     A weight in a tensor-parallel buffer is refused with it, as the BF16 route refuses both: whether one reaches
-//     the arm with fewer rows is not established, and MMQ is the route it had;
-//   - the claim the zone planner asks (the head by the same classifier, the expert role, a 2-D weight, a type the
-//     router can dequantize), so the weight sent to the arm is a weight the plan reserved the buffers for;
-//   - a converter for `layout`: convert.cpp answers nullptr for a (type, layout) pair it cannot decode;
-//   - the oneDNN PP candidate, the one source of the batch floor, the oneDNN PP env gates, f32 activations and
-//     output, a contiguous quantized weight (the f16 branch's ggml_is_contiguous(src0)) and the placement refusals
-//     (llama.cpp-je3b). It runs last, so decode and the cheap terms never reach it.
+// llama.cpp-h9c8: whether the oneDNN f16 dequant arm is this op's PP route when its weight is materialized in `layout`.
+// Defined with the route record's facts below (GGML_SYCL_DENSE_ROUTE_F16_ARM).
 static bool ggml_sycl_dense_f16_arm_serves_pp(const ggml_tensor * src0,
                                               const ggml_tensor * src1,
                                               const ggml_tensor * dst,
                                               int                 device,
-                                              layout_mode         layout) {
-#if GGML_SYCL_DEQUANT_F16_ARM
-    if (!src0 || !src1 || !ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(src0->type) ||
-        !ggml_sycl_onednn_pp_mmq_types_admitted(src0->type)) {
-        return false;
-    }
-    if (!dst || dst->op_params[0] != GGML_PREC_UNDEFINED) {
-        return false;
-    }
-    if (src0->buffer &&
-        (ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_tp(src0->buffer))) {
-        return false;
-    }
-    const bool quantized = ggml_is_quantized(src0->type);
-    if (!ggml_sycl::mmq_dequant_f16_plan_claims(
-            src0->type, quantized, ggml_sycl_weight_is_output_head(src0->name),
-            ggml_sycl::expert_tensor_role_from_tensor_name(src0->name) != ggml_sycl::expert_tensor_role::UNKNOWN,
-            src0->ne[2] == 1 && src0->ne[3] == 1,
-            quantized && ggml_sycl::onednn_woq::supports_dequant_fp16(src0->type))) {
-        return false;
-    }
-    if (ggml_get_to_fp16_sycl_for_layout(src0->type, layout) == nullptr) {
-        return false;
-    }
-    return ggml_sycl_onednn_pp_candidate(src0, src1, dst, device);
-#else
-    GGML_UNUSED(src0);
-    GGML_UNUSED(src1);
-    GGML_UNUSED(dst);
-    GGML_UNUSED(device);
-    GGML_UNUSED(layout);
-    return false;
-#endif
-}
+                                              layout_mode         layout);
 
 // llama.cpp-8ony: "the oneDNN PP scratch supplies this op's f16 copies" -- the PP admission, the type/env enablement
 // of acquire_onednn_pp_scratch, and the zone plan -- as ONE function of (src0, src1, column count). The op arm
@@ -83737,6 +83681,7 @@ struct ggml_sycl_dense_probe {
     const ggml_tensor *         dst;
     int                         device;
     const layout_mode *         override_layout;
+    layout_mode                 f16_layout = GGML_LAYOUT_AOS;  // of the weight, as the f16 arm is asked about it
 
     bool serves(ggml_sycl_dense_route route, int64_t /*rows*/) const {
         switch (route) {
@@ -83747,6 +83692,15 @@ struct ggml_sycl_dense_probe {
             case GGML_SYCL_DENSE_ROUTE_MMVQ_ROWS:
                 // A kernel named by hand wins over the rule; the dispatch tuning file does not.
                 return !ggml_sycl_force_kernel_env().has_value() && std::getenv("GGML_SYCL_FORCE_MMQ") == nullptr;
+#if GGML_SYCL_DEQUANT_F16_ARM
+            // The admission the planner asks too (GGML_SYCL_ONEDNN_PP_MMQ_TYPES and the oneDNN PP type admission), a
+            // converter for the layout (convert.cpp has none for a pair it cannot decode), and last the oneDNN PP
+            // candidate: the batch floor, the env gates, the operands and the placement (llama.cpp-je3b).
+            case GGML_SYCL_DENSE_ROUTE_F16_ARM:
+                return ggml_sycl_onednn_pp_mmq_types_admitted(src0->type) &&
+                       ggml_get_to_fp16_sycl_for_layout(src0->type, f16_layout) != nullptr &&
+                       ggml_sycl_onednn_pp_candidate(src0, src1, dst, device);
+#endif
             default:
                 return false;
         }
@@ -83754,7 +83708,19 @@ struct ggml_sycl_dense_probe {
 
     layout_mode layout() const { return ggml_sycl_dense_weight_layout(src0, device, override_layout); }
 
-    bool f16_claim() const { return false; }
+    // The claim the zone planner asks, so that a weight sent to the f16 arm is one the plan reserved the buffers for.
+    bool f16_claim() const {
+#if GGML_SYCL_DEQUANT_F16_ARM
+        const bool quantized = ggml_is_quantized(src0->type);
+        return ggml_sycl::mmq_dequant_f16_plan_claims(
+            src0->type, quantized, ggml_sycl_weight_is_output_head(src0->name),
+            ggml_sycl::expert_tensor_role_from_tensor_name(src0->name) != ggml_sycl::expert_tensor_role::UNKNOWN,
+            src0->ne[2] == 1 && src0->ne[3] == 1,
+            quantized && ggml_sycl::onednn_woq::supports_dequant_fp16(src0->type));
+#else
+        return false;
+#endif
+    }
 
     bool ordinary_f16(int64_t /*rows*/) const { return false; }
 };
@@ -83806,6 +83772,20 @@ static layout_mode ggml_sycl_dense_weight_layout(const ggml_tensor * src0,
     return loaded && loaded.on_device ? loaded.layout :
            override_layout            ? ggml_sycl_adjust_layout_for_tensor(src0, *override_layout, device) :
                                         ggml_sycl_dense_stored_layout(src0, device);
+}
+
+// The priority walk's MMQ_AOS and ONEDNN_SOA entries, the override switch and pick_kernel_for_layout all ask this, so a
+// forced layout, a layout mismatch and the walk give one answer. The record asks the type list first, so that the walk's
+// question about a Q4_0 or Q8_0 weight scans no name, and refuses with it a product that asks for F32 accumulation
+// (llama.cpp-4bu9: no plan reserves that f32 copy) and a weight of which a device holds only a slice.
+static bool ggml_sycl_dense_f16_arm_serves_pp(const ggml_tensor * src0,
+                                              const ggml_tensor * src1,
+                                              const ggml_tensor * dst,
+                                              int                 device,
+                                              layout_mode         layout) {
+    return src0 && src1 &&
+           ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_F16_ARM, ggml_sycl_dense_facts(nullptr, src0, src1, dst),
+                                         ggml_sycl_dense_probe{ nullptr, src0, src1, dst, device, nullptr, layout });
 }
 
 // llama.cpp-612r, llama.cpp-ceoz: whether this product of few rows runs on MMVQ ahead of the other arms: MMVQ_SOA for a
