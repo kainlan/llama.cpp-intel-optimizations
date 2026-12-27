@@ -10,13 +10,22 @@ what it says. This gate checks who asks it.
   E. (one rule) zone_q8_0_woq_takes_rows and zone_mmvq_takes_rows, the two row rules of the record, are called
      once each, in dense-route.hpp.
   R. (readers) each decision function of ggml-sycl.cpp returns ggml_sycl_dense_route_accepts for its route and
-     nothing of its own, and nothing else in the file asks the record.
-  C. (consumers) the dispatcher, the fusion, the buffer walks and the int4 and prompt routes ask those readers. The
-     RMSNorm fusion asks the WoQ rows as if no kernel were forced, so a forced kernel leaves the product unfused.
+     nothing of its own, on the facts of that route, and nothing else in the file asks the record.
+  C. (consumers) the dispatcher, the fusion, the buffer walks and the int4 and prompt routes ask those readers and
+     use the answer. The RMSNorm fusion asks the WoQ rows as if no kernel were forced, so a forced kernel leaves the
+     product unfused.
   P. (planner) the f16 slots of a dense weight are reserved from the record, at the load's largest micro-batch, and
-     the claim predicates of the f16 arm have one caller in each of the planner and the backend.
-  D. (debug switch) the dispatch facts and the planner take the routes switched off from one getter, so a plan
-     does not reserve for a route the dispatch has off, or drop a reservation the dispatch still reads.
+     the claim predicates of the f16 arm have one caller in each of the planner and the backend. The inventory does
+     not fill planner_n_ubatch, which plan_moe_mmid_workspaces reads before the context's own micro-batch is known.
+  F. (facts) what a route accepts hangs on how the weight and the operands look: these come from the tensors and
+     the force switches alone.
+  D. (debug switch) the dispatch facts, the int4 route's own enable and the planner take the routes switched off from
+     one getter, so a plan does not reserve for a route the dispatch has off, or drop a reservation the dispatch
+     still reads.
+
+NOT COVERED.  The f16 slots of a Q8_0 weight are planned by their own rule in unified_cache_adapt_zone_inventory, not
+from the record, so P says nothing about them. Op support (supports_op) asks no reader: it answers for the type and the
+shape, and every route here declines to a later one, so no route makes an operation unsupported.
 
 NOT VACUOUS.  --self-test runs the gate on in-memory mutants of the real sources and requires each to FAIL on its
 own pin, then requires the unmodified tree to pass.
@@ -56,8 +65,9 @@ CONSUMERS = {
     "UnifiedMatmulOrchestrator::select":       ("ggml_sycl_q8_0_woq_takes_rows", "ggml_sycl_dense_f16_arm_serves_pp",
                                                 "ggml_sycl_mmvq_takes_rows"),
     "ggml_sycl_can_fuse_rmsnorm_mulmat":       ("ggml_sycl_q8_0_woq_takes_rows", "ggml_sycl_mmvq_takes_rows"),
-    "ggml_sycl_mmq_src1_ensure_for_graph":     ("ggml_sycl_mmvq_takes_rows", "ggml_sycl_q4_int4_claims"),
-    "ggml_sycl_mmvq_soa_pre_allocate_buffers": ("ggml_sycl_mmvq_takes_rows",),
+    "ggml_sycl_mmq_src1_ensure_for_graph":     ("ggml_sycl_mmvq_takes_rows", "ggml_sycl_q4_int4_claims",
+                                                "ggml_sycl_dense_f16_arm_serves_pp"),
+    "ggml_sycl_mmvq_soa_pre_allocate_buffers": ("ggml_sycl_mmvq_takes_rows", "ggml_sycl_dense_f16_arm_serves_pp"),
     "ggml_sycl_q4_int4_try":                   ("ggml_sycl_q4_int4_claims",),
     "ggml_sycl_q4_prompt_plan":                (PROMPT_READER,),
     "ggml_sycl_q4_prompt_plan_out":            (PROMPT_READER,),
@@ -155,12 +165,28 @@ def check_one_rule(sources: dict[str, str]) -> None:
                 fail("E", f"{name} calls {rule} {n} times, expected {want}: ask the record ({RECORD}) instead")
 
 
+# The guard the int4 claim puts before its question: a node with no operands to make facts from.
+INT4_GUARD = (r"if\s*\(\s*!dst\s*\|\|\s*dst->op\s*!=\s*GGML_OP_MUL_MAT\s*\|\|\s*!ggml_sycl_graph_node_is_computed\(dst\)"
+              r"\s*\|\|\s*!dst->src\[0\]\s*\|\|\s*!dst->src\[1\]\s*\)\s*\{\s*return\s+false\s*;\s*\}")
+FACTS = "ggml_sycl_dense_facts"
+
+
 def check_readers(main: str) -> None:
     for reader, route in READERS.items():
         body = definition(main, reader, "R")
         asked = calls(body, ACCEPTS)
         if len(asked) != 1 or asked[0][0] != route:
             fail("R", f"{reader} does not ask {ACCEPTS}({route}, ...) exactly once")
+        facts = calls(body, FACTS)
+        if len(facts) != 1 or facts[0][0] != route:
+            fail("R", f"{reader} does not gather the facts of {route}: the facts of another route stop at its types")
+        returns = len(re.findall(r"\breturn\b", body))
+        if reader == "ggml_sycl_q4_int4_claims":
+            if not re.search(INT4_GUARD, body):
+                fail("R", f"{reader} has another guard than the one for a node with no operands")
+            returns -= 1
+        if returns != 1:
+            fail("R", f"{reader} returns at {returns} places besides its guard: it decides something itself")
         # The record's answer is the reader's answer: only the null guard of its operands may stand before it.
         if not re.search(r"\breturn\s+(?:src0\s*&&\s*src1\s*&&\s*)?" + ACCEPTS + r"\s*\(", body):
             fail("R", f"{reader} does not return {ACCEPTS} as it is: it adds a rule of its own")
@@ -172,20 +198,31 @@ def check_readers(main: str) -> None:
     asked = calls(body, ACCEPTS)
     if len(asked) != 1 or asked[0][0] != "route":
         fail("R", f"{PROMPT_READER} does not ask {ACCEPTS}(route, ...) exactly once")
+    facts = calls(body, FACTS)
+    if len(facts) != 1 or facts[0][0] != "route":
+        fail("R", f"{PROMPT_READER} does not gather the facts of the route it asks about")
     if not re.search(r"if\s*\(\s*" + ACCEPTS + r"\s*\([^;]*\)\s*\{\s*return\s+true\s*;\s*\}", body) or \
             len(re.findall(r"\breturn\b", body)) != 2 or not re.search(r"return\s+false\s*;\s*$", body):
         fail("R", f"{PROMPT_READER} does not return the record's answer as it is")
     n = len(calls(main, ACCEPTS))
     if n != len(READERS) + 1:
         fail("R", f"{MAIN} asks {ACCEPTS} {n} times, expected {len(READERS) + 1}: a new reader belongs in this gate")
+    n = len(calls(main, FACTS)) - 1  # the definition reads as a call
+    if n != len(READERS) + 1:
+        fail("R", f"{MAIN} gathers the facts {n} times, expected {len(READERS) + 1}")
 
 
 def check_consumers(main: str) -> None:
     for consumer, readers in CONSUMERS.items():
         body = definition(main, consumer, "C")
         for reader in readers:
-            if not calls(body, reader):
+            sites = list(re.finditer(r"(?<![\w])" + re.escape(reader) + r"\s*\(", body))
+            if not sites:
                 fail("C", f"{consumer} does not ask {reader}")
+            for site in sites:
+                before = body[: site.start()].rstrip()
+                if before.endswith((";", "{", "}", "(void)", "static_cast<void>(")):
+                    fail("C", f"{consumer} calls {reader} and drops its answer")
     fused = definition(main, "ggml_sycl_can_fuse_rmsnorm_mulmat", "C")
     woq = calls(fused, "ggml_sycl_q8_0_woq_takes_rows")
     if len(woq) != 1 or len(woq[0]) != 6 or woq[0][5] != "true":
@@ -206,11 +243,13 @@ def check_planner(main: str, planner: str) -> None:
     asked = calls(adapt, "ggml_sycl_dense_planned_f16_from_rows")
     if len(asked) != 1:
         fail("P", "unified_cache_adapt_zone_inventory does not ask the record which rows read the f16 slots")
-    if not re.fullmatch(r"ggml_sycl_dense_planned_max_rows\s*\(\s*item\.planner_n_ubatch\s*\)", asked[0][1]):
+    if not re.fullmatch(r"ggml_sycl_dense_planned_max_rows\s*\(\s*item\.dense_route_n_ubatch\s*\)", asked[0][1]):
         fail("P", "the record is not asked about rows up to the load's micro-batch")
     reserve = r"desc\.dequant_f16_if_unsupplied_weight_bytes\s*="
-    if len(re.findall(reserve, planner)) != 1 or not re.search(
-            r"ggml_sycl_dense_planned_f16_from_rows\s*\([^{]*!=\s*0\s*\)\s*\{[^}]*?" + reserve, adapt, re.S):
+    condition = (r"if\s*\(\s*unified_cache_dense_planned_weight\s*\(\s*item\s*,\s*planned\s*\)\s*&&"
+                 r"\s*ggml_sycl_dense_planned_f16_from_rows\s*\(\s*planned\s*,\s*ggml_sycl_dense_planned_max_rows"
+                 r"\s*\(\s*item\.dense_route_n_ubatch\s*\)\s*\)\s*!=\s*0\s*\)\s*\{[^}]*?")
+    if len(re.findall(reserve, planner)) != 1 or not re.search(condition + reserve, adapt, re.S):
         fail("P", "the f16 slots of a dense weight are not reserved under the record's answer alone")
     probe = re.search(r"\bstruct\s+ggml_sycl_dense_probe\s*\{", main)
     if not probe:
@@ -219,9 +258,35 @@ def check_planner(main: str, planner: str) -> None:
     claim = "mmq_dequant_f16_plan_claims"
     if len(calls(body, claim)) != 1 or len(calls(main, claim)) != 1:
         fail("P", f"{MAIN} must call {claim} once, in ggml_sycl_dense_probe")
-    if not re.search(r"info\.planner_n_ubatch\s*=\s*std::max\s*\(\s*\{\s*inventory->n_ubatch\s*,\s*"
+    if not re.search(r"info\.dense_route_n_ubatch\s*=\s*std::max\s*\(\s*\{\s*inventory->n_ubatch\s*,\s*"
                      r"inventory->n_ubatch_context\s*,\s*inventory->n_ubatch_measure\s*\}\s*\)\s*;", main):
         fail("P", "the planner's inventory does not take the load's largest micro-batch")
+    if re.search(r"\bplanner_n_ubatch\s*=(?!=)", definition(main, "ggml_sycl_inventory_planner_detail", "P")):
+        fail("P", "the inventory fills planner_n_ubatch, which freezes the MMID workspaces at the load's micro-batch")
+
+
+# field of the facts -> the one value it is given
+FACT_PINS = {
+    "resident":       r"!ggml_backend_sycl_buffer_is_lazy\(src0->buffer\)\s*&&\s*"
+                      r"!\(extra\s*&&\s*extra->optimized_feature\.is_reordered\(\)\)",
+    "one_scale":      r"f\.wtype\s*==\s*GGML_TYPE_Q4_K\s*&&\s*extra\s*&&\s*extra->q4_int4_scan\.uniform\(\)",
+    "dense_operands": r"dst\s*&&\s*src1->ne\[0\]\s*==\s*f\.k\s*&&\s*ggml_nrows\(src1\)\s*==\s*f\.rows\s*&&\s*"
+                      r"!src1->view_src\s*&&\s*ggml_is_contiguous\(src1\)\s*&&\s*dst->ne\[0\]\s*==\s*f\.n\s*&&\s*"
+                      r"ggml_nrows\(dst\)\s*==\s*f\.rows\s*&&\s*!dst->view_src\s*&&\s*ggml_is_contiguous\(dst\)",
+    "has_scale":      r"ggml_sycl_mul_mat_has_scale\(dst\)",
+    "kernel_forced":  r"kernel_forced",
+}
+
+
+def check_facts(main: str) -> None:
+    body = definition(main, FACTS, "F")
+    for field, value in FACT_PINS.items():
+        writes = re.findall(r"\bf\." + field + r"\s*=(?!=)", body)
+        if len(writes) != 1 or not re.search(r"\bf\." + field + r"\s*=\s*" + value + r"\s*;", body):
+            fail("F", f"{FACTS} does not take {field} from the tensors and the force switches alone")
+    if not re.search(r"static\s+const\s+bool\s+kernel_forced\s*=\s*ggml_sycl_force_kernel_env\(\)\.has_value\(\)\s*\|\|"
+                     r"\s*std::getenv\(\"GGML_SYCL_FORCE_MMQ\"\)\s*!=\s*nullptr\s*;", body):
+        fail("F", f"{FACTS} does not read both ways of forcing a kernel")
 
 
 def check_switch(main: str, planner: str) -> None:
@@ -231,6 +296,9 @@ def check_switch(main: str, planner: str) -> None:
         body = definition(code, name, "D")
         if not re.search(r"\b" + field + r"\.off\s*=\s*(?:ggml_sycl::)?" + getter + r"\s*\(\s*\)\s*;", body):
             fail("D", f"{name} does not take the switched-off routes from {getter}")
+    if not re.search(getter + r"\s*\(\s*\)\s*>>\s*GGML_SYCL_DENSE_ROUTE_INT4_ROWS\b",
+                     definition(main, "ggml_sycl_q4_int4_enabled", "D")):
+        fail("D", f"the int4 route's enable does not ask {getter}: its scan and its report ignore the switch")
 
 
 def read_sources() -> dict[str, str]:
@@ -248,6 +316,7 @@ def check(raw: dict[str, str]) -> None:
     check_consumers(sources[MAIN])
     check_planner(sources[MAIN], sources[PLANNER])
     check_switch(sources[MAIN], sources[PLANNER])
+    check_facts(sources[MAIN])
 
 
 # --self-test ---------------------------------------------------------------------------------------------------
@@ -268,6 +337,7 @@ def self_test(raw: dict[str, str]) -> int:
 
     fusion = r"static bool ggml_sycl_can_fuse_rmsnorm_mulmat\("
     mmvq   = r"static bool ggml_sycl_mmvq_takes_rows\("
+    facts  = r"static ggml_sycl_dense_route_facts ggml_sycl_dense_facts\("
     mutants = [
         ("E", MAIN, "the fusion applies the MMVQ row rule itself",
          sub(r"ggml_sycl_mmvq_takes_rows\(", "ggml_sycl::zone_mmvq_takes_rows(rows) || ggml_sycl_mmvq_takes_rows(",
@@ -297,11 +367,41 @@ def self_test(raw: dict[str, str]) -> int:
          sub(r"ggml_sycl_dense_planned_f16_from_rows\(planned,", "planned_claim(planned,",
              r"std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory\(")),
         ("P", PLANNER, "the planner asks 512 rows whatever the micro-batch",
-         sub(r"ggml_sycl_dense_planned_max_rows\(item\.planner_n_ubatch\)", "512")),
+         sub(r"ggml_sycl_dense_planned_max_rows\(item\.dense_route_n_ubatch\)", "512")),
         ("P", PLANNER, "a second claim site in the planner",
          lambda c: c + "\nstatic bool f() { return mmq_dequant_f16_plan_claims(t, q, h, e, m, d); }\n"),
         ("P", MAIN, "the inventory drops the measured micro-batch",
          sub(r",\s*inventory->n_ubatch_measure \}", " }")),
+        ("P", MAIN, "the inventory fills the MMID planner's micro-batch",
+         sub(r"info\.dense_route_n_ubatch =",
+             "info.planner_n_ubatch = inventory->n_ubatch;\n        info.dense_route_n_ubatch =")),
+        ("P", PLANNER, "the reserve takes one more condition",
+         sub(r"if \(unified_cache_dense_planned_weight\(item, planned\) &&",
+             "if (item.ne[0] > 4096 && unified_cache_dense_planned_weight(item, planned) &&")),
+        ("R", MAIN, "a reader returns early",
+         sub(r"return ggml_sycl_dense_route_accepts",
+             "if (src1->ne[1] == 7) {\n        return false;\n    }\n    return ggml_sycl_dense_route_accepts", mmvq)),
+        ("R", MAIN, "a reader gathers another route's facts",
+         sub(r"ggml_sycl_dense_facts\(GGML_SYCL_DENSE_ROUTE_MMVQ_ROWS",
+             "ggml_sycl_dense_facts(GGML_SYCL_DENSE_ROUTE_INT4_ROWS", mmvq)),
+        ("C", MAIN, "a consumer drops the reader's answer",
+         sub(r"if \(ggml_sycl_mmvq_takes_rows\(",
+             "(void) ggml_sycl_mmvq_takes_rows(mulmat->src[0]);\n    if (never_takes(", fusion)),
+        ("C", MAIN, "the Q8_1 walk takes the oneDNN candidate for the route",
+         sub(r"ggml_sycl_dense_f16_arm_serves_pp\(", "never_takes(",
+             r"static bool ggml_sycl_mmq_src1_ensure_for_graph\(ggml_backend_sycl_context & ctx, "
+             r"const ggml_cgraph \* cgraph\) \{")),
+        ("F", MAIN, "every weight has one scale", sub(r"f\.one_scale = [^;]*;", "f.one_scale = true;", facts)),
+        ("F", MAIN, "a lazy buffer reads as resident",
+         sub(r"!ggml_backend_sycl_buffer_is_lazy\(src0->buffer\) && ", "", facts)),
+        ("F", MAIN, "a scaled MUL_MAT reads as unscaled",
+         sub(r"f\.has_scale\s*= [^;]*;", "f.has_scale = false;", facts)),
+        ("F", MAIN, "GGML_SYCL_FORCE_MMQ no longer counts as forced",
+         sub(r' \|\| std::getenv\("GGML_SYCL_FORCE_MMQ"\) != nullptr', "", facts)),
+        ("F", MAIN, "a view counts as a dense operand",
+         sub(r"!src1->view_src &&\s*ggml_is_contiguous\(src1\)", "ggml_is_contiguous(src1)", facts)),
+        ("D", MAIN, "the int4 enable ignores the switch",
+         sub(r"!\(ggml_sycl::unified_cache_dense_routes_off\(\) >> GGML_SYCL_DENSE_ROUTE_INT4_ROWS & 1u\) &&", "")),
         ("D", MAIN, "the dispatch ignores the switch",
          sub(r"f\.off\s*= ggml_sycl::unified_cache_dense_routes_off\(\);", "")),
         ("D", PLANNER, "the planner ignores the switch",

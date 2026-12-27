@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-#include <vector>
 
 static int g_failures = 0;
 
@@ -78,6 +77,16 @@ static ggml_sycl_dense_route_facts facts_of(ggml_type wtype, int64_t k, int64_t 
     return f;
 }
 
+// The first route of the record that takes the product.
+static ggml_sycl_dense_route pick(const ggml_sycl_dense_route_facts & f, probe_t & p) {
+    for (int r = 0; r < GGML_SYCL_DENSE_ROUTE_ORDINARY; ++r) {
+        if (ggml_sycl_dense_route_accepts(ggml_sycl_dense_route(r), f, p)) {
+            return ggml_sycl_dense_route(r);
+        }
+    }
+    return GGML_SYCL_DENSE_ROUTE_ORDINARY;
+}
+
 // Today's choice. The device's and the switches' answers are probe.serves_mask.
 static ggml_sycl_dense_route today_route(const ggml_sycl_dense_route_facts & f, const probe_t & p) {
     const bool        f32     = f.atype == GGML_TYPE_F32 && f.dtype == GGML_TYPE_F32;
@@ -98,7 +107,7 @@ static ggml_sycl_dense_route today_route(const ggml_sycl_dense_route_facts & f, 
         f.one_scale && f.whole_weight && f.resident && p.weight == GGML_LAYOUT_AOS) {
         return GGML_SYCL_DENSE_ROUTE_INT4_ROWS;
     }
-    // ggml_sycl_q4_prompt_matmul_ok and ggml_sycl_q4_prompt_onednn_route: Qwen3.8-Flash-Next's FFN and attention
+    // ggml_sycl_q4_prompt_matmul_ok and ggml_sycl_q4_prompt_onednn_route: Glimmer's FFN and attention
     // shapes at 64 to 512 rows. The 8-bit product is the FFN group's (ggml_sycl_q4_prompt_int8_enabled).
     const bool prompt = f.wtype == GGML_TYPE_Q4_K && f32 && f.rows >= 64 && f.rows <= 512 && f.dense_mul_mat &&
                         f.plain_2d && f.dense_operands && !f.has_scale && f.default_precision;
@@ -159,7 +168,7 @@ static const ggml_type types[] = {
 static const uint32_t capabilities[] = {
     INT4 | PINT8 | PF16 | WOQ | MMVQ | F16ARM,  // everything on (G31 with the int4 and prompt switches)
     INT4 | WOQ | MMVQ | F16ARM,                 // no prompt kernels (G21)
-    PF16 | WOQ | MMVQ | F16ARM,                 // the 8-bit prompt FFN and the int4 route off (B70 defaults)
+    PF16 | WOQ | MMVQ | F16ARM,                 // the 8-bit prompt FFN and the int4 route switched off
     MMVQ,                                       // a build without the f16 dequant arm, on a device without XMX
     0,
 };
@@ -174,7 +183,7 @@ static std::string facts_text(const ggml_sycl_dense_route_facts & f, const probe
 
 static void check_today(ggml_sycl_dense_route_facts f, probe_t p, long & walked) {
     const ggml_sycl_dense_route expected = today_route(f, p);
-    const ggml_sycl_dense_route got      = ggml_sycl_dense_route_pick(f, p);
+    const ggml_sycl_dense_route got      = pick(f, p);
     ++walked;
     CHECK(got == expected, "%s: record says %s, today is %s", facts_text(f, p).c_str(), ggml_sycl_dense_route_name(got),
           ggml_sycl_dense_route_name(expected));
@@ -256,7 +265,7 @@ static void test_questions_wait_for_the_cheap_facts() {
     probe_t p;
     p.serves_mask                         = capabilities[0];
     const ggml_sycl_dense_route_facts f32 = facts_of(GGML_TYPE_F32, 6656, 19968, 16, "blk.0.ffn_up.weight");
-    CHECK(ggml_sycl_dense_route_pick(f32, p) == GGML_SYCL_DENSE_ROUTE_ORDINARY, "f32 weight");
+    CHECK(pick(f32, p) == GGML_SYCL_DENSE_ROUTE_ORDINARY, "f32 weight");
     CHECK(p.layout_asked == 0 && p.serves_asked == 0, "layout %d serves %d", p.layout_asked, p.serves_asked);
 }
 
@@ -264,26 +273,23 @@ static void test_route_table() {
     struct row_t {
         ggml_sycl_dense_route   route;
         const char *            name;
-        bool                    int8;
-        bool                    recordable;
         bool                    may_decline;
         ggml_sycl_dense_scratch scratch;
     };
 
     const row_t rows[] = {
-        { GGML_SYCL_DENSE_ROUTE_INT4_ROWS,   "int4-rows",   true,  true,  true,  GGML_SYCL_DENSE_SCRATCH_Q8   },
-        { GGML_SYCL_DENSE_ROUTE_PROMPT_INT8, "prompt-int8", true,  false, true,  GGML_SYCL_DENSE_SCRATCH_F16  },
-        { GGML_SYCL_DENSE_ROUTE_PROMPT_F16,  "prompt-f16",  false, false, true,  GGML_SYCL_DENSE_SCRATCH_F16  },
-        { GGML_SYCL_DENSE_ROUTE_WOQ_ROWS,    "woq-rows",    false, false, false, GGML_SYCL_DENSE_SCRATCH_NONE },
-        { GGML_SYCL_DENSE_ROUTE_MMVQ_ROWS,   "mmvq-rows",   true,  true,  false, GGML_SYCL_DENSE_SCRATCH_Q8   },
-        { GGML_SYCL_DENSE_ROUTE_F16_ARM,     "f16-arm",     false, false, true,  GGML_SYCL_DENSE_SCRATCH_F16  },
-        { GGML_SYCL_DENSE_ROUTE_ORDINARY,    "ordinary",    true,  true,  false, GGML_SYCL_DENSE_SCRATCH_Q8   },
+        { GGML_SYCL_DENSE_ROUTE_INT4_ROWS,   "int4-rows",   true,  GGML_SYCL_DENSE_SCRATCH_Q8  },
+        { GGML_SYCL_DENSE_ROUTE_PROMPT_INT8, "prompt-int8", true,  GGML_SYCL_DENSE_SCRATCH_F16 },
+        { GGML_SYCL_DENSE_ROUTE_PROMPT_F16,  "prompt-f16",  true,  GGML_SYCL_DENSE_SCRATCH_F16 },
+        { GGML_SYCL_DENSE_ROUTE_WOQ_ROWS,    "woq-rows",    true,  GGML_SYCL_DENSE_SCRATCH_F16 },
+        { GGML_SYCL_DENSE_ROUTE_MMVQ_ROWS,   "mmvq-rows",   false, GGML_SYCL_DENSE_SCRATCH_Q8  },
+        { GGML_SYCL_DENSE_ROUTE_F16_ARM,     "f16-arm",     true,  GGML_SYCL_DENSE_SCRATCH_F16 },
+        { GGML_SYCL_DENSE_ROUTE_ORDINARY,    "ordinary",    false, GGML_SYCL_DENSE_SCRATCH_Q8  },
     };
     static_assert(sizeof(rows) / sizeof(rows[0]) == GGML_SYCL_DENSE_ROUTE_COUNT, "one row per route");
     for (const row_t & r : rows) {
         const ggml_sycl_dense_route_info & info = ggml_sycl_dense_route_info_of(r.route);
-        CHECK(std::string(info.name) == r.name && info.int8_activations == r.int8 && info.recordable == r.recordable &&
-                  info.may_decline == r.may_decline && info.scratch == r.scratch,
+        CHECK(std::string(info.name) == r.name && info.may_decline == r.may_decline && info.scratch == r.scratch,
               "route %s", r.name);
     }
 }
@@ -316,7 +322,7 @@ static void test_f16_from_rows() {
     // No route reads them: no claim, no prompt shape, and the router's own selection does not either.
     CHECK(from(GGML_TYPE_Q4_K, up, F16ARM, GGML_LAYOUT_AOS, false, false) == 0, "no claim");
     CHECK(from(GGML_TYPE_Q4_0, up, PF16 | PINT8 | F16ARM, GGML_LAYOUT_SOA, true, false) == 0, "Q4_0");
-    CHECK(from(GGML_TYPE_Q8_0, up, WOQ, GGML_LAYOUT_AOS, true, true) == 0, "WOQ takes every row from 2");
+    CHECK(from(GGML_TYPE_Q8_0, up, WOQ, GGML_LAYOUT_AOS, true, false) == 2, "WOQ reads the slot for its activations");
     // The router's own f16 copy (Q4_0, MXFP4 oneDNN PP) counts.
     CHECK(from(GGML_TYPE_Q4_0, up, 0, GGML_LAYOUT_SOA, false, true) == 2, "ordinary f16");
     CHECK(from(GGML_TYPE_Q4_0, up, MMVQ, GGML_LAYOUT_SOA, false, true) == 16, "MMVQ takes 2 to 15");
@@ -337,7 +343,7 @@ static void test_scratch_covers_a_decline() {
                         p.ordinary                          = true;
                         ggml_sycl_dense_route_facts f       = facts_of(type, s.k, s.n, rows, s.name);
                         const uint32_t              planned = ggml_sycl_dense_route_scratch_bits(f, p);
-                        for (ggml_sycl_dense_route r = ggml_sycl_dense_route_pick(f, p);;) {
+                        for (ggml_sycl_dense_route r = pick(f, p);;) {
                             const ggml_sycl_dense_route_info & info = ggml_sycl_dense_route_info_of(r);
                             const uint32_t need = info.scratch == GGML_SYCL_DENSE_SCRATCH_NONE ? 0 : 1u << info.scratch;
                             CHECK((planned & need) == need, "%s: %s needs 0x%x, planned 0x%x", facts_text(f, p).c_str(),
@@ -351,7 +357,7 @@ static void test_scratch_covers_a_decline() {
                             }
                             ++declines;
                             f.off |= bit(r);
-                            r = ggml_sycl_dense_route_pick(f, p);
+                            r = pick(f, p);
                         }
                     }
                 }
@@ -381,7 +387,7 @@ static void test_planned_f16() {
                     ggml_sycl_dense_prompt_shape_of(w.k, w.n, w.name) != GGML_SYCL_DENSE_PROMPT_NONE;
                 const bool q4k  = wtype == GGML_TYPE_Q4_K && w.plain_2d && w.mmq_admitted && prompt_shape;
                 const bool want = arm || q4k || w.ordinary_f16;
-                CHECK((ggml_sycl_dense_planned_f16_from_rows(w, 512, 1) != 0) == want, "%s %lld x %lld bits %d",
+                CHECK((ggml_sycl_dense_planned_f16_from_rows(w, 512) != 0) == want, "%s %lld x %lld bits %d",
                       ggml_type_name(wtype), (long long) w.k, (long long) w.n, bits);
             }
         }
@@ -395,22 +401,27 @@ static void test_planned_f16() {
     w.plain_2d     = true;
     w.mmq_admitted = true;
     w.f16_claim    = true;
-    // Rows from the oneDNN PP floor up read the slots, and none of a micro-batch below it does.
-    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 512, 16) == 16, "arm floor");
-    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 8, 16) == 0, "below the floor");
+    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 512) == 1, "the arm's claim");
     // With the arm off only the prompt routes are left, and they start at 64 rows.
     w.off = F16ARM;
-    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 512, 16) == 64, "prompt routes");
-    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 32, 16) == 0, "prompt routes, small micro-batch");
+    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 512) == 64, "prompt routes");
+    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 32) == 0, "prompt routes, small micro-batch");
     w.off = F16ARM | PF16 | PINT8;
-    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 512, 16) == 0, "every f16 route off");
+    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 512) == 0, "every f16 route off");
+    w.off          = 0;
+    w.mmq_admitted = false;
+    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 512) == 0, "oneDNN PP does not admit the type");
 }
 
 // Whatever the device and the switches answer for a product, the plan of its weight has the slots it may read. A route
-// that needs the MMQ admission serves only where the planner was told of it.
+// that needs the MMQ admission serves only where the planner was told of it. A Q8_0 weight is left out: its slots are
+// planned by their own rule, not by this answer.
 static void test_planned_f16_covers_the_products() {
     for (const shape_t & shape : shapes) {
         for (const ggml_type wtype : types) {
+            if (wtype == GGML_TYPE_Q8_0) {
+                continue;
+            }
             for (uint32_t mask = 0; mask < (1u << GGML_SYCL_DENSE_ROUTE_ORDINARY); ++mask) {
                 for (int claim = 0; claim < 2; ++claim) {
                     ggml_sycl_dense_planned_weight w;
@@ -421,7 +432,7 @@ static void test_planned_f16_covers_the_products() {
                     w.plain_2d      = true;
                     w.mmq_admitted  = (mask & (PINT8 | PF16 | F16ARM)) != 0;
                     w.f16_claim     = claim != 0;
-                    const bool kept = ggml_sycl_dense_planned_f16_from_rows(w, 512, 1) != 0;
+                    const bool kept = ggml_sycl_dense_planned_f16_from_rows(w, 512) != 0;
                     probe_t    p;
                     p.serves_mask = mask;
                     p.claim       = w.f16_claim;
@@ -435,23 +446,6 @@ static void test_planned_f16_covers_the_products() {
             }
         }
     }
-}
-
-static void test_describe() {
-    probe_t p;
-    p.serves_mask                         = INT4 | PF16 | MMVQ | F16ARM;
-    const ggml_sycl_dense_route_facts up  = facts_of(GGML_TYPE_Q4_K, 6656, 19968, 0, "blk.0.ffn_up.weight");
-    std::string                       got = ggml_sycl_dense_route_describe(up, p, 2048);
-    CHECK(got == "1 f16-arm, 2-63 int4-rows, 64-512 prompt-f16, 513-2048 f16-arm", "%s", got.c_str());
-    got = ggml_sycl_dense_route_describe(up, p, 512);
-    CHECK(got == "1 f16-arm, 2-63 int4-rows, 64-512 prompt-f16", "%s", got.c_str());
-    probe_t mmvq;
-    mmvq.serves_mask = MMVQ;
-    got              = ggml_sycl_dense_route_describe(up, mmvq, 512);
-    CHECK(got == "1 ordinary, 2-15 mmvq-rows, 16-512 ordinary", "%s", got.c_str());
-    probe_t none;
-    got = ggml_sycl_dense_route_describe(up, none, 1);
-    CHECK(got == "1 ordinary", "%s", got.c_str());
 }
 
 static void test_parse_off() {
@@ -479,7 +473,6 @@ int main() {
     test_scratch_covers_a_decline();
     test_planned_f16();
     test_planned_f16_covers_the_products();
-    test_describe();
     test_parse_off();
     test_planned_max_rows();
     if (g_failures) {

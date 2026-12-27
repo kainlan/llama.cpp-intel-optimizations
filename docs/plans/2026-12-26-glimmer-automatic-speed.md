@@ -103,6 +103,11 @@ The new form is one list of routes in a header without SYCL calls, so host tests
 - **At load** one log line per weight group names its route for 1, 2-63, 64-512 and more rows.
 - **One debug variable** switches routes off by name for bisecting. It replaces the per-kernel switches of the routes that move in.
 
+Amended when the record landed (llama.cpp-17wy): the load line says, per weight group, whether the plan reserves the
+f16 slots, not a route per row range; a route states which buffer it reads, and the zone plan sizes it; the record has
+no field for rounding or for recording, which are added when a reader needs them; op support asks no reader, since
+every route declines to a later one.
+
 I looked at two other forms. Another variable per kernel is the least work, but it is what the user asked us to stop. Moving every
 kernel of the backend at once would touch all models before anything gets faster. So only the dense routes this plan touches
 move now.

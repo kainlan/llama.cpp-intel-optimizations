@@ -1091,6 +1091,9 @@ arm_result leg_m() {
     info.ne[1]                                         = 1024;
     info.ne[2]                                         = 8;
     info.ne[3]                                         = 1;
+    // The load's micro-batch, kept for the dense route record, leaves the pool at the plan's 4096. In planner_n_ubatch
+    // it would freeze the pool at 512 rows and void this arm.
+    info.dense_route_n_ubatch                          = 512;
     const std::vector<placement_tensor_info> inventory = { info };
 
     // The re-plan bounds the workspace owners by the device table's count: one mocked device, so SYCL stays untouched.

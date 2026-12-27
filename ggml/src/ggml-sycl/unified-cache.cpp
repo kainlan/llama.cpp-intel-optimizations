@@ -38951,13 +38951,13 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
         const bool quantized = shaped && ggml_is_quantized(item.type);
         // Every route that may read the f16 slots (dense-route.hpp): the arm the MMQ types take at PP batch
         // (llama.cpp-h9c8), the prompt routes, and the router's own f16 arm. The claim asks no more rows than the
-        // load's micro-batch. The batch floor of oneDNN PP is left out (the 1), so a micro-batch below it keeps its
+        // load's micro-batch. The batch floor of oneDNN PP is left out, so a micro-batch below it keeps its
         // reservation.
         const bool is_matrix = item.ne[2] <= 1 && item.ne[3] <= 1;
         ggml_sycl_dense_planned_weight planned;
         if (unified_cache_dense_planned_weight(item, planned) &&
-            ggml_sycl_dense_planned_f16_from_rows(planned, ggml_sycl_dense_planned_max_rows(item.planner_n_ubatch),
-                                                  1) != 0) {
+            ggml_sycl_dense_planned_f16_from_rows(planned,
+                                                  ggml_sycl_dense_planned_max_rows(item.dense_route_n_ubatch)) != 0) {
             size_t weight_bytes = 0;
             size_t src1_bytes   = 0;
             if (zone_dequant_f16_weight_bytes(item.ne[0], item.ne[1] > 0 ? item.ne[1] : 1, &weight_bytes) &&

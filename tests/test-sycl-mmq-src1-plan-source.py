@@ -224,12 +224,16 @@ def evaluate(backend, common, cache, zone):
 
     # --- an accumulator precision closes the legacy oneDNN arms (llama.cpp-uo61) ----
     # The PP candidate does not look at the precision, so its exemption alone leaves out a product that MMQ then
-    # serves. The unified kernel's oneDNN route has no precision filter and keeps the exemption.
+    # serves. The unified kernel's oneDNN route has no precision filter and keeps the exemption. For an MMQ type the
+    # candidate is not the route either: the router keeps MMQ unless the f16 dequant arm serves.
     prealloc = function_body(backend, r"static void ggml_sycl_mmvq_soa_pre_allocate_buffers\([^)]*\)\s*\{")
     closes = ("const bool precision_closes_onednn = node->op_params[0] != GGML_PREC_UNDEFINED && "
               "!ggml_sycl_mul_mat_takes_unified_arm(src0, src1, ctx.device);")
     exempts = ("if (!precision_closes_onednn && !ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) && "
-               "ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device)) { continue; }")
+               "ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device) && "
+               "(!ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(src0->type) || "
+               "ggml_sycl_dense_f16_arm_serves_pp(src0, src1, node, ctx.device, "
+               "ggml_sycl_dense_weight_layout(src0, ctx.device, nullptr)))) { continue; }")
     for label, walk in (("Q8 walk", q8_walk), ("graph-recording prealloc", prealloc)):
         code = "".join((walk or "").split())
         results[label + " counts a precision product the oneDNN exemption would skip"] = \

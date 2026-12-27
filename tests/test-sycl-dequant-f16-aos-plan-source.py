@@ -83,6 +83,7 @@ OP_SIG = "inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
 SERVES_SIG = "static bool ggml_sycl_dense_f16_arm_serves_pp("
 LOADED_SIG = "static void ggml_sycl_dequant_f16_from_loaded_layout("
 ACCEPTS_SIG = "bool ggml_sycl_dense_route_accepts("
+MAY_TAKE_SIG = "inline bool ggml_sycl_dense_route_may_take("
 FACTS_SIG = "static ggml_sycl_dense_route_facts ggml_sycl_dense_facts("
 PROBE_SIG = "struct ggml_sycl_dense_probe {"
 KNOB_SIG = "static bool ggml_sycl_onednn_pp_mmq_types_enabled() {"
@@ -267,6 +268,9 @@ def check(srcs):
     accepts = function_body(strip_comments(srcs["route"]), ACCEPTS_SIG)
     record_arm = nows(between(accepts, "case GGML_SYCL_DENSE_ROUTE_F16_ARM:",
                               "case GGML_SYCL_DENSE_ROUTE_ORDINARY:"))
+    may_take = function_body(strip_comments(srcs["route"]), MAY_TAKE_SIG)
+    may_arm = nows(between(may_take, "case GGML_SYCL_DENSE_ROUTE_F16_ARM:", "case GGML_SYCL_DENSE_ROUTE_ORDINARY:"))
+    refused = nows("if (!ggml_sycl_dense_route_may_take(route, f.wtype, f.rows)) { return false; }")
     facts = nows(definition_body(backend_code, FACTS_SIG))
     probe = function_body(backend_code, PROBE_SIG)
     probe_serves = nows(function_body(probe, "bool serves("))
@@ -341,7 +345,7 @@ def check(srcs):
         and nows("ggml_sycl_dense_planned_f16_from_rows(planned,") in nows(adapter))
     results[RECORD_ASKED] = serves == nows(
         "{ return src0 && src1 && ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_F16_ARM, "
-        "ggml_sycl_dense_facts(nullptr, src0, src1, dst), "
+        "ggml_sycl_dense_facts(GGML_SYCL_DENSE_ROUTE_F16_ARM, nullptr, src0, src1, dst), "
         "ggml_sycl_dense_probe{ nullptr, src0, src1, dst, device, nullptr, layout }); }")
     results[CLAIM] = "probe.f16_claim()" in record_arm and nows(
         "ggml_sycl::mmq_dequant_f16_plan_claims( src0->type, quantized, ggml_sycl_weight_is_output_head(src0->name), "
@@ -364,7 +368,7 @@ def check(srcs):
     # asks for F32 accumulation (ffn_down and attn_output of GLM4, GLM4_MOE and JAIS2; a quantized ffn_gate_inp
     # under SQRT_SOFTPLUS gating) takes the fp32 branch, whose weight copy is not planned (llama.cpp-4bu9).
     results[PRECISION] = (
-        "&&f.default_precision&&" in record_arm
+        "returnf.default_precision&&" in record_arm
         and nows("f.default_precision = dst && ggml_get_op_params_i32(dst, 0) == GGML_PREC_UNDEFINED;") in facts)
     # The f16 branch also needs every row of the weight: a row-split weight hands each device a slice, which takes the
     # same fp32 branch. A tensor-parallel weight is refused with it, as the BF16 route refuses both. The split
@@ -379,8 +383,10 @@ def check(srcs):
     # The claim's arguments scan the weight's name twice (the head classifier, the expert role). The router asks the
     # record for every PP MUL_MAT that reaches MMQ_AOS, Q4_0 and Q8_0 included, so the type list answers first.
     results[TYPE_FIRST] = (
-        record_arm.startswith(nows("case GGML_SYCL_DENSE_ROUTE_F16_ARM: return "
-                                   "ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(f.wtype) &&"))
+        may_arm == nows("case GGML_SYCL_DENSE_ROUTE_F16_ARM: return "
+                        "ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(wtype);")
+        and nows(accepts).count(refused) == 1
+        and nows(accepts).find(refused) < nows(accepts).find("switch(route)")
         and "probe.f16_claim()" in record_arm
         and not any(scan in facts for scan in ("expert_tensor_role_from_tensor_name", "output_head", "strstr")))
     results[WALK_MMQ] = (
@@ -626,8 +632,9 @@ if args.self_test:
          "!ggml_backend_buffer_is_sycl_tp(src0->buffer));", "!ggml_backend_buffer_is_sycl_tp(src0->buffer);"),
         (ARM_ONLY, "backend", "#if GGML_SYCL_DEQUANT_F16_ARM // The admission the planner asks too", "//"),
         (ARM_ONLY, "backend", "#else return false; #endif } bool ordinary_f16", "#endif } bool ordinary_f16"),
-        (TYPE_FIRST, "route", "ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(f.wtype) && f.default_precision",
-         "f.default_precision"),
+        (TYPE_FIRST, "route", "return ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(wtype);", "return true;"),
+        (TYPE_FIRST, "route", "if (!ggml_sycl_dense_route_may_take(route, f.wtype, f.rows)) {",
+         "if (false) {"),
         (TYPE_FIRST, "backend", "f.name = src0->name;",
          "f.name = ggml_sycl_weight_is_output_head(src0->name) ? \"\" : src0->name;"),
         (WALK_MMQ, "backend",

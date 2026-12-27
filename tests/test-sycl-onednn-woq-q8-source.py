@@ -128,7 +128,7 @@ ADAPTER_SIG = "std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(
 PREPARE_SIG = "static woq_q8_0_plan woq_q8_0_prepare(ggml_backend_sycl_context & ctx,"
 PICK_SIG = "auto pick_kernel_for_layout = [&](layout_mode layout) -> std::optional<ggml_sycl_mul_mat_kernel> {"
 ROWS_SIG = "static bool ggml_sycl_q8_0_woq_takes_rows(ggml_backend_sycl_context * ctx,"
-FACTS_SIG = "static ggml_sycl_dense_route_facts ggml_sycl_dense_facts(const ggml_backend_sycl_context * ctx,"
+FACTS_SIG = "static ggml_sycl_dense_route_facts ggml_sycl_dense_facts(ggml_sycl_dense_route route,"
 PROBE_SIG = "bool serves(ggml_sycl_dense_route route, int64_t"
 SELECT_SIG = "std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel("
 FUSION_SIG = "static bool ggml_sycl_can_fuse_rmsnorm_mulmat(const ggml_tensor * rms_norm,"
@@ -901,7 +901,8 @@ def test_few_rows_ask_one_rule_before_mmvq():
     assert_statements(
         function_body(backend, ROWS_SIG),
         (
-            "ggml_sycl_dense_route_facts facts = ggml_sycl_dense_facts(ctx, src0, src1, dst);",
+            "ggml_sycl_dense_route_facts facts = "
+            "ggml_sycl_dense_facts(GGML_SYCL_DENSE_ROUTE_WOQ_ROWS, ctx, src0, src1, dst);",
             "facts.kernel_forced = facts.kernel_forced && !even_if_forced;",
             "return ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_WOQ_ROWS, facts, "
             "ggml_sycl_dense_probe{ ctx, src0, src1, dst, device, nullptr });",
