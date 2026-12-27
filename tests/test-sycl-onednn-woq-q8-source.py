@@ -901,12 +901,16 @@ def test_few_rows_ask_one_rule_before_mmvq():
     assert_statements(
         function_body(backend, ROWS_SIG),
         (
-            "return ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_WOQ_ROWS, "
-            "ggml_sycl_dense_facts(ctx, src0, src1, dst), "
+            "ggml_sycl_dense_route_facts facts = ggml_sycl_dense_facts(ctx, src0, src1, dst);",
+            "facts.kernel_forced = facts.kernel_forced && !even_if_forced;",
+            "return ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_WOQ_ROWS, facts, "
             "ggml_sycl_dense_probe{ ctx, src0, src1, dst, device, nullptr });",
         ),
         "the few-rows question",
     )
+    # A forced kernel wins over the rule in the router; the fusion's GEMM is not that kernel, so it alone ignores it.
+    past_forced = re.findall(r"ggml_sycl_q8_0_woq_takes_rows\([^;{]*, true\)", backend)
+    assert len(past_forced) == 1, "one caller asks past a forced kernel: the fusion, pinned below"
     assert_statements(
         function_body(backend, FACTS_SIG),
         (
@@ -949,7 +953,7 @@ def test_few_rows_ask_one_rule_before_mmvq():
     assert_statements(
         function_body(backend, FUSION_SIG),
         (
-            "if (ggml_sycl_q8_0_woq_takes_rows(ctx, mulmat->src[0], mulmat->src[1], mulmat, device)) { "
+            "if (ggml_sycl_q8_0_woq_takes_rows(ctx, mulmat->src[0], mulmat->src[1], mulmat, device, true)) { "
             "return false; }",
         ),
         "the RMSNorm->MUL_MAT fusion",
