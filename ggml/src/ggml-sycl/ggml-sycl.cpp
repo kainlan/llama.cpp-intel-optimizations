@@ -83635,6 +83635,11 @@ static bool        ggml_sycl_q4_int4_device_ok(ggml_backend_sycl_context & ctx);
 static layout_mode ggml_sycl_dense_weight_layout(const ggml_tensor * src0,
                                                  int                 device,
                                                  const layout_mode * override_layout);
+#ifdef GGML_SYCL_GRAPH
+static bool ggml_sycl_q4_prompt_int8_enabled();
+static bool ggml_sycl_q4_prompt_device_ok(ggml_backend_sycl_context & ctx);
+static bool ggml_sycl_q4_prompt_onednn_route(const ggml_tensor * dst, int device, const char *& why);
+#endif
 
 // The facts of src1 * src0 that dense-route.hpp decides on. `dst` is null for a caller that only asks which kernels
 // exist, and `ctx` with it: the routes that need the node or the graph then refuse.
@@ -83683,12 +83688,20 @@ struct ggml_sycl_dense_probe {
     int                         device;
     const layout_mode *         override_layout;
     layout_mode                 f16_layout = GGML_LAYOUT_AOS;  // of the weight, as the f16 arm is asked about it
+    mutable const char *        why        = nullptr;          // of the last prompt route that did not serve
 
     bool serves(ggml_sycl_dense_route route, int64_t /*rows*/) const {
         switch (route) {
             case GGML_SYCL_DENSE_ROUTE_INT4_ROWS:
                 return ctx && ggml_sycl_q4_int4_enabled() && ggml_sycl_q4_int4_device_ok(*ctx) &&
                        !ggml_sycl_weight_is_planned_on_host(src0, device);
+#ifdef GGML_SYCL_GRAPH
+            case GGML_SYCL_DENSE_ROUTE_PROMPT_INT8:
+            case GGML_SYCL_DENSE_ROUTE_PROMPT_F16:
+                return ctx && ggml_sycl_q4_prompt_device_ok(*ctx) &&
+                       ggml_sycl_q4_prompt_onednn_route(dst, device, why) &&
+                       (route != GGML_SYCL_DENSE_ROUTE_PROMPT_INT8 || ggml_sycl_q4_prompt_int8_enabled());
+#endif
 #if GGML_SYCL_DEQUANT_F16_ARM
             case GGML_SYCL_DENSE_ROUTE_WOQ_ROWS:
                 return ctx && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device);
@@ -122170,6 +122183,19 @@ static const char * ggml_sycl_q4_prompt_refusal(const char *        what,
     return text;
 }
 
+// Whether the route record (dense-route.hpp) sends this projection to `route`. False sets `why`.
+static bool ggml_sycl_q4_prompt_takes(ggml_backend_sycl_context & ctx,
+                                      ggml_sycl_dense_route       route,
+                                      const ggml_tensor *         dst,
+                                      const char *&               why) {
+    ggml_sycl_dense_probe probe{ &ctx, dst->src[0], dst->src[1], dst, ctx.device, nullptr };
+    if (ggml_sycl_dense_route_accepts(route, ggml_sycl_dense_facts(&ctx, dst->src[0], dst->src[1], dst), probe)) {
+        return true;
+    }
+    why = probe.why ? probe.why : "the route record does not send this projection to a prompt kernel";
+    return false;
+}
+
 // The half copy of the activation and the side buffer, both from the planned dequant slots. They must not
 // overlap each other or any output: the projections write while these are still being read.
 static bool ggml_sycl_q4_prompt_scratch(ggml_backend_sycl_context & ctx,
@@ -122303,6 +122329,9 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
     float *      out[4]{};
     ggml_sycl_fusion_operand reads[5] = { { a, input, false } }, writes[4]{};
     const int matrices = ffn ? 3 : count;
+    // The record answers per matrix; the group runs one path.
+    bool                     int8     = ffn;
+    bool                     exact    = true;
     for (int j = 0; j < matrices; ++j) {
         const bool down = ffn && j == 2;
         auto *     dst  = nodes[down ? 3 : j];
@@ -122311,7 +122340,9 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
                                            ffn ? ".ffn_" : ".attn_")) {
             return decline("projection shape, type or name does not match");
         }
-        if (!ggml_sycl_q4_prompt_onednn_route(dst, dev, why)) {
+        int8  = int8 && ggml_sycl_q4_prompt_takes(ctx, GGML_SYCL_DENSE_ROUTE_PROMPT_INT8, dst, why);
+        exact = exact && ggml_sycl_q4_prompt_takes(ctx, GGML_SYCL_DENSE_ROUTE_PROMPT_F16, dst, why);
+        if (!int8 && !exact) {
             return false;
         }
         w[j] = g.bindings.bind_weight(dst->src[0]);
@@ -122355,7 +122386,7 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
         return decline("an output overlaps the scratch buffers");
     }
 
-    if (ffn && ggml_sycl_q4_prompt_int8_enabled()) {
+    if (int8) {
         // Every refusal is decided here, before the first submission; the exact group runs instead.
         ggml_sycl_q4_int8_facts facts;
         facts.rows      = rows;
@@ -122369,6 +122400,9 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
             if (ggml_sycl_graph_diag_enabled()) {
                 fprintf(stderr, "[SYCL-GRAPH] Q4_K int8 FFN declined at %s: %s: %s\n", first->name,
                         ggml_sycl_q4_int8_decline_name(plan.reason), plan.detail);
+            }
+            if (!exact) {
+                return decline("the 8-bit FFN declined and the route record has no exact path for it");
             }
         } else {
             g.int8   = true;
@@ -122416,7 +122450,7 @@ static bool ggml_sycl_q4_prompt_plan_out(ggml_backend_sycl_context & ctx,
         !ggml_sycl_q4_prompt_matmul_ok(node, a, 4096, 6656, rows, ".attn_output.")) {
         return decline("not a G31 in-order queue with deterministic oneDNN, or the matmul does not match");
     }
-    if (!ggml_sycl_q4_prompt_onednn_route(node, ctx.device, why)) {
+    if (!ggml_sycl_q4_prompt_takes(ctx, GGML_SYCL_DENSE_ROUTE_PROMPT_F16, node, why)) {
         return false;
     }
     g.bindings.device = ctx.device;

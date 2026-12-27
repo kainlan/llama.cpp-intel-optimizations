@@ -99,7 +99,7 @@ static ggml_sycl_dense_route today_route(const ggml_sycl_dense_route_facts & f, 
     // ggml_sycl_q4_prompt_matmul_ok and ggml_sycl_q4_prompt_onednn_route: Qwen3.8-Flash-Next's FFN and attention
     // shapes at 64 to 512 rows. The 8-bit product is the FFN group's (ggml_sycl_q4_prompt_int8_enabled).
     const bool prompt = f.wtype == GGML_TYPE_Q4_K && f32 && f.rows >= 64 && f.rows <= 512 && f.dense_mul_mat &&
-                        f.dense_operands && !f.has_scale && f.default_precision;
+                        f.plain_2d && f.dense_operands && !f.has_scale && f.default_precision;
     if (may(PINT8) && prompt && ffn_shp) {
         return GGML_SYCL_DENSE_ROUTE_PROMPT_INT8;
     }

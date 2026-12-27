@@ -138,8 +138,8 @@ bool ggml_sycl_dense_route_accepts(ggml_sycl_dense_route               route,
                 const bool ffn = shape == GGML_SYCL_DENSE_PROMPT_FFN_UP || shape == GGML_SYCL_DENSE_PROMPT_FFN_DOWN;
                 return f.wtype == GGML_TYPE_Q4_K && f.atype == GGML_TYPE_F32 && f.dtype == GGML_TYPE_F32 &&
                        q4_prompt_rows_ok(f.rows) && shape != GGML_SYCL_DENSE_PROMPT_NONE &&
-                       (route != GGML_SYCL_DENSE_ROUTE_PROMPT_INT8 || ffn) && f.dense_mul_mat && f.dense_operands &&
-                       !f.has_scale && f.default_precision && probe.serves(route, f.rows);
+                       (route != GGML_SYCL_DENSE_ROUTE_PROMPT_INT8 || ffn) && f.dense_mul_mat && f.plain_2d &&
+                       f.dense_operands && !f.has_scale && f.default_precision && probe.serves(route, f.rows);
             }
         case GGML_SYCL_DENSE_ROUTE_WOQ_ROWS:
             {
