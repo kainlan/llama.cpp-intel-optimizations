@@ -288,6 +288,18 @@ if (BUILD_TESTING)
     add_test(NAME test-sycl-q4-int4 COMMAND test-sycl-q4-int4)
     set_tests_properties(test-sycl-q4-int4 PROPERTIES LABELS "sycl;fusion;host")
 
+    # Which route a dense MUL_MAT takes and what it needs (dense-route.hpp, llama.cpp-17wy). Header-only; ggml-base for
+    # ggml.h's types.
+    add_executable(test-sycl-dense-route
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-dense-route.cpp)
+    target_include_directories(test-sycl-dense-route PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
+    target_link_libraries(test-sycl-dense-route PRIVATE ggml-base)
+    set_target_properties(test-sycl-dense-route PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME test-sycl-dense-route COMMAND test-sycl-dense-route)
+    set_tests_properties(test-sycl-dense-route PROPERTIES LABELS "sycl;fusion;host" TIMEOUT 120)
+
     # The FILE_MAPPED tier's raw file-mapping primitives (llama.cpp-5efe C2). file-mapping.cpp includes no SYCL
     # header, so this target links it alone: no device, no model, no ggml. The test needs POSIX (mmap, /proc/self/maps),
     # so it is Linux-only; the stub the other platforms get is run by test-sycl-file-mapping-unsupported below.
