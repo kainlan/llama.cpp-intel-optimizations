@@ -824,7 +824,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
         llama_backend_free();
     };
 
-    // set before the model loads: a stop request during loading makes start_loop() return at once
+    // set before the model loads: a stop request during loading cancels the load, or makes start_loop() return at once
     shutdown_handler = [&](int) {
         sse_stopping.store(true);
         mcp_mgr.shutdown();
@@ -897,22 +897,29 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     notify_status(SERVER_MODEL_STATUS_LOADING);
 
+    // before the load: without a handler SIGTERM ends the process with the device still at work (llama.cpp-1ohw)
+    server_signal_handlers sig_handlers;
+    if (opts.install_signal_handlers) {
+        sig_handlers.install();
+    }
+
     if (!ctx_server.load_model(params)) {
-        notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", 1}});
+        const bool stopped = ctx_server.is_stopping();
+        if (stopped) {
+            SRV_INF("%s", "stopped while loading the model\n");
+        }
+        notify_status(SERVER_MODEL_STATUS_UNLOADED, {{"exit_code", stopped ? 0 : 1}});
         clean_up();
         ctx_http.join();
+        if (stopped) {
+            return 0;
+        }
         SRV_ERR("%s", "exiting due to model loading error\n");
         return 1;
     }
 
     routes.update_meta(ctx_server);
 
-    // before /health answers: a client may stop the server as soon as it is ready, and without a handler SIGTERM
-    // ends the process with the device still at work (llama.cpp-1ohw)
-    server_signal_handlers sig_handlers;
-    if (opts.install_signal_handlers) {
-        sig_handlers.install();
-    }
     ctx_http.is_ready.store(true);
 
     SRV_INF("%s", "model loaded\n");

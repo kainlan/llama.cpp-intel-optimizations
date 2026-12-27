@@ -256,3 +256,29 @@ def test_server_sigterm_as_soon_as_ready(role, tmp_path):
         with open(server.log_path, encoding="utf-8") as f:
             assert "cleaning up before exit" in f.read()
         server.stop()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signal")
+def test_server_sigterm_while_loading(tmp_path):
+    global server
+    server.log_path = str(tmp_path / "server.log")
+
+    def read_log() -> str:
+        with open(server.log_path, encoding="utf-8") as f:
+            return f.read()
+
+    # the load of this model is short, so one attempt can land behind it: the exit has to be clean either way
+    cancelled = 0
+    for _ in range(10):
+        server.start(wait_ready=False)
+        deadline = time.time() + 60
+        while "loading model '" not in read_log():
+            assert server.process.poll() is None
+            assert time.time() < deadline
+        server.process.send_signal(signal.SIGTERM)
+        assert server.process.wait(timeout=60) == 0
+        log = read_log()
+        assert "cleaning up before exit" in log
+        cancelled += "stopped while loading the model" in log
+        server.stop()
+    assert cancelled > 0

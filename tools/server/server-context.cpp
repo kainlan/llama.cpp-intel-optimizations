@@ -1365,6 +1365,8 @@ private:
 
     bool sleeping = false;
 
+    std::atomic<bool> stopping{false}; // terminate() was called
+
     int64_t t_last_load_progress_ms = 0;
 
     // keeps the prompts for the next start, the idle slots included
@@ -1428,6 +1430,10 @@ private:
     static bool load_progress_callback(float progress, void * user_data) {
         auto * d = static_cast<load_progress_data *>(user_data);
         GGML_ASSERT(d);
+        // cancel the first load only: a reload after sleeping has to succeed, and the loop ends right after it
+        if (d->ctx->stopping.load() && !d->ctx->sleeping) {
+            return false;
+        }
         // always emit the first and final sample; throttle the rest to one per 200ms
         {
             auto & t_last = d->t_last_load_progress_ms;
@@ -6071,7 +6077,12 @@ void server_context::start_loop() {
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
 }
 
+bool server_context::is_stopping() const {
+    return impl->stopping.load();
+}
+
 void server_context::terminate() {
+    impl->stopping.store(true);
     impl->queue_tasks.terminate();
     impl->queue_results.terminate();
 }
