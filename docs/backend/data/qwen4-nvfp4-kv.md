@@ -92,9 +92,9 @@ are not measured.
 
 ### On the B70, with the shipped default (llama.cpp-9bww)
 
-**First run: 2K PASS; 32K FAIL, on recall by one item; the loss is within the bar. The larger run below passes.** Measured on 2026-12-26 at `64510593d0`, SYCL
-build, `level_zero:0`, same corpus and scorer, one load an arm: no `-ctk` (NVFP4 K and V, F16 indexer) against
-`-ctk f16 -ctv f16`. Archive `measurements/q4i-9bww-64510593d0/quality`.
+**First run: 2K PASS; 32K FAIL, on recall by one item; the loss is within the bar. The larger run below passes.**
+Measured on 2026-12-26 at `64510593d0`, SYCL build, `level_zero:0`, same corpus and scorer, one load an arm: no `-ctk`
+(NVFP4 K and V, F16 indexer) against `-ctk f16 -ctv f16`. Archive `measurements/q4i-9bww-64510593d0/quality`.
 
 | context | NLL increase (nats/token) | upper 95% | mean KL | recall (arm / F16 / items) | verdict |
 |---|---|---|---|---|---|
