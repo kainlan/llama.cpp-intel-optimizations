@@ -111,6 +111,7 @@
 #include "ggml-sycl/convert.hpp"
 #include "ggml-sycl/cow-chunked-vector.hpp"
 #include "ggml-sycl/cpy.hpp"
+#include "ggml-sycl/dense-route.hpp"
 #include "ggml-sycl/dflash-conv.hpp"
 #include "ggml-sycl/dispatch-tuning.hpp"
 #include "ggml-sycl/dsv4-hc.hpp"
@@ -83685,37 +83686,89 @@ static bool ggml_sycl_q8_0_woq_serves_node(ggml_backend_sycl_context & ctx, cons
 }
 #endif
 
+static int64_t     ggml_sycl_mmvq_max_rows(ggml_type type);
+static layout_mode ggml_sycl_dense_weight_layout(const ggml_tensor * src0,
+                                                 int                 device,
+                                                 const layout_mode * override_layout);
+
+// The facts of src1 * src0 that dense-route.hpp decides on. `dst` is null for a caller that only asks which kernels
+// exist, and `ctx` with it: the routes that need the node or the graph then refuse.
+static ggml_sycl_dense_route_facts ggml_sycl_dense_facts(const ggml_backend_sycl_context * ctx,
+                                                         const ggml_tensor *               src0,
+                                                         const ggml_tensor *               src1,
+                                                         const ggml_tensor *               dst) {
+    ggml_sycl_dense_route_facts f;
+    f.wtype = src0->type;
+    f.atype = src1->type;
+    f.dtype = dst ? dst->type : GGML_TYPE_F32;
+    f.k     = src0->ne[0];
+    f.n     = src0->ne[1];
+    f.rows  = src1->ne[1];
+
+    f.dense_mul_mat     = dst && dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;
+    f.plain_2d          = src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1;
+    f.contiguous_weight = ggml_is_contiguous(src0);
+    f.dense_operands    = dst && src1->ne[0] == f.k && ggml_nrows(src1) == f.rows && !src1->view_src &&
+                       ggml_is_contiguous(src1) && dst->ne[0] == f.n && ggml_nrows(dst) == f.rows && !dst->view_src &&
+                       ggml_is_contiguous(dst);
+    f.whole_weight      = !src0->buffer || (!ggml_backend_buffer_is_sycl_split(src0->buffer) &&
+                                       !ggml_backend_buffer_is_sycl_tp(src0->buffer));
+    f.default_precision = dst && ggml_get_op_params_i32(dst, 0) == GGML_PREC_UNDEFINED;
+    f.has_scale         = ggml_sycl_mul_mat_has_scale(dst);
+    f.recordable_graph  = ctx && ctx->graph_may_be_recorded;
+    f.mmvq_max_rows     = f.wtype == GGML_TYPE_Q4_0 || f.wtype == GGML_TYPE_Q4_K ? ggml_sycl_mmvq_max_rows(f.wtype) : 0;
+    f.name              = src0->name;
+
+    // `extra` is this backend's own only for a weight in one of its buffers (ggml_sycl_weight_model_id).
+    if (src0->buffer && ggml_sycl_buft_is_ours(ggml_backend_buffer_get_type(src0->buffer))) {
+        const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+        f.resident =
+            !ggml_backend_sycl_buffer_is_lazy(src0->buffer) && !(extra && extra->optimized_feature.is_reordered());
+        f.one_scale = f.wtype == GGML_TYPE_Q4_K && extra && extra->q4_int4_scan.uniform();
+    }
+    return f;
+}
+
+// The questions of dense-route.hpp that cost something, about one product on one device.
+struct ggml_sycl_dense_probe {
+    ggml_backend_sycl_context * ctx;
+    const ggml_tensor *         src0;
+    const ggml_tensor *         src1;
+    const ggml_tensor *         dst;
+    int                         device;
+    const layout_mode *         override_layout;
+
+    bool serves(ggml_sycl_dense_route route, int64_t /*rows*/) const {
+        switch (route) {
+#if GGML_SYCL_DEQUANT_F16_ARM
+            case GGML_SYCL_DENSE_ROUTE_WOQ_ROWS:
+                return ctx && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device);
+#endif
+            default:
+                return false;
+        }
+    }
+
+    layout_mode layout() const { return ggml_sycl_dense_weight_layout(src0, device, override_layout); }
+
+    bool f16_claim() const { return false; }
+
+    bool ordinary_f16(int64_t /*rows*/) const { return false; }
+};
+
 // llama.cpp-jn7l: whether this product of few rows asks for the WoQ int8 arm in place of the MMVQ kernels, which read
 // every weight once per row of the product. The router's priority walk, pick_kernel_for_layout and the RMSNorm+MUL_MAT
-// fusion all ask it, and the rule is zone_q8_0_woq_takes_rows. A product the arm does not serve keeps MMVQ: the f16
-// dequant behind ONEDNN_SOA is no path for few rows. So does a product in a graph that may be recorded, where the arm's
-// oneDNN execute would go into the command graph. A null ctx (a caller that only asks which kernels exist) reads false.
+// fusion all ask it, and the rule is GGML_SYCL_DENSE_ROUTE_WOQ_ROWS. A product the arm does not serve keeps MMVQ: the
+// f16 dequant behind ONEDNN_SOA is no path for few rows. So does a product in a graph that may be recorded, where the
+// arm's oneDNN execute would go into the command graph. A null ctx (a caller that only asks which kernels exist) reads
+// false, as does a build without the f16 dequant arm.
 static bool ggml_sycl_q8_0_woq_takes_rows(ggml_backend_sycl_context * ctx,
                                           const ggml_tensor *         src0,
                                           const ggml_tensor *         src1,
                                           const ggml_tensor *         dst,
                                           int                         device) {
-#if GGML_SYCL_DEQUANT_F16_ARM
-    ggml_sycl::zone_q8_0_woq_rows_facts facts;
-    facts.rows              = src1->ne[1];
-    facts.q8_0_weight       = src0->type == GGML_TYPE_Q8_0;
-    facts.contiguous_weight = ggml_is_contiguous(src0);
-    facts.whole_weight      = !src0->buffer || (!ggml_backend_buffer_is_sycl_split(src0->buffer) &&
-                                           !ggml_backend_buffer_is_sycl_tp(src0->buffer));
-    facts.f32_activations   = src1->type == GGML_TYPE_F32;
-    facts.default_precision = dst && dst->op_params[0] == GGML_PREC_UNDEFINED;
-    facts.dense_mul_mat     = dst && dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;
-    facts.recordable_graph  = ctx != nullptr && ctx->graph_may_be_recorded;
-    return ggml_sycl::zone_q8_0_woq_takes_rows(
-        facts, [&] { return ctx != nullptr && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device); });
-#else
-    GGML_UNUSED(ctx);
-    GGML_UNUSED(src0);
-    GGML_UNUSED(src1);
-    GGML_UNUSED(dst);
-    GGML_UNUSED(device);
-    return false;
-#endif
+    return ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_WOQ_ROWS, ggml_sycl_dense_facts(ctx, src0, src1, dst),
+                                         ggml_sycl_dense_probe{ ctx, src0, src1, dst, device, nullptr });
 }
 
 // A row bound of zone_mmvq_takes_rows, which an environment variable moves for a measurement. Unset, or not a

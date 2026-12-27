@@ -57,6 +57,7 @@ common = COMMON.read_text()
 planner = PLANNER.read_text()
 GEMM = Path(os.environ.get("GGML_SYCL_WOQ_Q8_GEMM_SOURCE", str(ROOT / "ggml/src/ggml-sycl/gemm.hpp")))
 gemm = GEMM.read_text()
+dense_route = (ROOT / "ggml/src/ggml-sycl/dense-route.hpp").read_text()
 
 def test_the_recordable_graph_answer_is_set_before_the_walks():
     # llama.cpp-jn7l: the arm's oneDNN execute must not go into a command graph, whatever order the products come in. The
@@ -127,6 +128,8 @@ ADAPTER_SIG = "std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(
 PREPARE_SIG = "static woq_q8_0_plan woq_q8_0_prepare(ggml_backend_sycl_context & ctx,"
 PICK_SIG = "auto pick_kernel_for_layout = [&](layout_mode layout) -> std::optional<ggml_sycl_mul_mat_kernel> {"
 ROWS_SIG = "static bool ggml_sycl_q8_0_woq_takes_rows(ggml_backend_sycl_context * ctx,"
+FACTS_SIG = "static ggml_sycl_dense_route_facts ggml_sycl_dense_facts(const ggml_backend_sycl_context * ctx,"
+PROBE_SIG = "bool serves(ggml_sycl_dense_route route, int64_t"
 SELECT_SIG = "std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel("
 FUSION_SIG = "static bool ggml_sycl_can_fuse_rmsnorm_mulmat(const ggml_tensor * rms_norm,"
 GET_OPTIMAL_SIG = "static layout_mode get_optimal(ggml_type qtype, tensor_usage usage, int device_id = -1) {"
@@ -891,28 +894,41 @@ def test_a_declined_woq_shape_is_remembered():
 def test_few_rows_ask_one_rule_before_mmvq():
     # llama.cpp-jn7l: MMVQ reads every weight once per row of the product, so a product of 2 to 8 rows the WoQ int8 arm
     # serves leaves it. The router's walk, pick_kernel_for_layout and the RMSNorm fusion ask one function, which asks
-    # the rule in zone-sizing.hpp and, last, the walk's own served question. Unserved products keep MMVQ: the f16
+    # the route record (dense-route.hpp): the rule in zone-sizing.hpp on the gathered facts and, last, the walk's own
+    # served question. Unserved products keep MMVQ: the f16
     # dequant behind ONEDNN_SOA is not a path for them.
     assert ws_count(backend, ROWS_SIG) == 1, "ggml_sycl_q8_0_woq_takes_rows must be defined exactly once"
-    body = function_body(backend, ROWS_SIG)
     assert_statements(
-        body,
+        function_body(backend, ROWS_SIG),
         (
-            "facts.rows = src1->ne[1];",
-            "facts.q8_0_weight = src0->type == GGML_TYPE_Q8_0;",
-            "facts.contiguous_weight = ggml_is_contiguous(src0);",
-            "facts.whole_weight = !src0->buffer || "
-            "(!ggml_backend_buffer_is_sycl_split(src0->buffer) && !ggml_backend_buffer_is_sycl_tp(src0->buffer));",
-            "facts.f32_activations = src1->type == GGML_TYPE_F32;",
-            "facts.default_precision = dst && dst->op_params[0] == GGML_PREC_UNDEFINED;",
-            "facts.dense_mul_mat = dst && dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;",
-            "facts.recordable_graph = ctx != nullptr && ctx->graph_may_be_recorded;",
-            "return ggml_sycl::zone_q8_0_woq_takes_rows(facts, [&] { "
-            "return ctx != nullptr && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device); });",
+            "return ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_WOQ_ROWS, "
+            "ggml_sycl_dense_facts(ctx, src0, src1, dst), "
+            "ggml_sycl_dense_probe{ ctx, src0, src1, dst, device, nullptr });",
         ),
         "the few-rows question",
     )
-    assert backend.count("ggml_sycl::zone_q8_0_woq_takes_rows(") == 1, "one place asks the rule"
+    assert_statements(
+        function_body(backend, FACTS_SIG),
+        (
+            "f.rows = src1->ne[1];",
+            "f.wtype = src0->type;",
+            "f.atype = src1->type;",
+            "f.contiguous_weight = ggml_is_contiguous(src0);",
+            "f.whole_weight = !src0->buffer || "
+            "(!ggml_backend_buffer_is_sycl_split(src0->buffer) && !ggml_backend_buffer_is_sycl_tp(src0->buffer));",
+            "f.default_precision = dst && ggml_get_op_params_i32(dst, 0) == GGML_PREC_UNDEFINED;",
+            "f.dense_mul_mat = dst && dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;",
+            "f.recordable_graph = ctx && ctx->graph_may_be_recorded;",
+        ),
+        "the facts of a product",
+    )
+    assert_statements(
+        function_body(backend, PROBE_SIG),
+        ("return ctx && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device);",),
+        "the served question of the few-rows route",
+    )
+    assert dense_route.count("ggml_sycl::zone_q8_0_woq_takes_rows(") == 1, "the record asks the rule once"
+    assert "zone_q8_0_woq_takes_rows(" not in backend, "the backend asks the record, not the rule"
     assert_statements(
         function_body(backend, SELECT_SIG),
         (
