@@ -4736,6 +4736,40 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
         )
     endforeach()
 
+    # llama.cpp-54rz: the Q4_K int4 few-row route (GGML_SYCL_Q4_K_INT4_ROWS=1) on one-scale weights the test makes: each
+    # row of a product of 2 to 63 rows in the bits it has in a two-row product, the two-row products and the outlier case
+    # in a host reference's bits, one activation scale per 256 columns, the refusals, a shared activation and replay. It
+    # loads no model. Battlemage G31 or G21 only (exit 77 elsewhere).
+    add_executable(test-sycl-q4-k-int4-rows-backend test-sycl-q4-k-int4-rows-backend.cpp)
+    target_link_libraries(test-sycl-q4-k-int4-rows-backend PRIVATE ggml-sycl-private-fixtures)
+    target_include_directories(test-sycl-q4-k-int4-rows-backend PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_definitions(test-sycl-q4-k-int4-rows-backend PRIVATE
+        GGML_SYCL_WARP_SIZE=32
+        GGML_SYCL_PRIVATE_TESTING=1)
+    # Its reference repeats the kernel's float order bit for bit, which icpx's default fast float model would not keep.
+    target_compile_options(test-sycl-q4-k-int4-rows-backend PRIVATE "-fsycl" "-Wno-narrowing" "-fp-model=precise")
+    target_link_options(test-sycl-q4-k-int4-rows-backend PRIVATE "-fsycl")
+    add_test(NAME test-sycl-q4-k-int4-rows-backend COMMAND $<TARGET_FILE:test-sycl-q4-k-int4-rows-backend>)
+    set_tests_properties(test-sycl-q4-k-int4-rows-backend PROPERTIES
+        LABELS "sycl;mmvq;quant;device;gpu-serial"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77
+        TIMEOUT 900
+    )
+    # Whether the route is on, in the library, for each way a process can be started. The answer asks no device; the
+    # selector keeps the cards out all the same.
+    foreach(mode default on forced-kernel forced-mmq)
+        add_test(NAME test-sycl-q4-int4-route-${mode}
+            COMMAND $<TARGET_FILE:test-sycl-q4-k-int4-rows-backend> --route ${mode})
+        set_tests_properties(test-sycl-q4-int4-route-${mode} PROPERTIES
+            LABELS "sycl;fusion;host"
+            ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+            TIMEOUT 60
+        )
+    endforeach()
+
     # llama.cpp-ceoz: several activation rows over a Q4_K weight in one MMVQ launch give the bits of one launch a row.
     # It builds the kernel bodies of ggml-sycl/mmvq-rows-kernels.hpp for itself and runs them on the SYCL CPU device: no
     # model, no card, and no backend library, whose spir64 module of the MMVQ kernels does not compile for a CPU. The

@@ -69,6 +69,7 @@ enum ggml_sycl_fusion_alias_site {
     GGML_SYCL_FUSION_SITE_Q4_PREFIX,         // bits 1+4+8: write the residual and normalized activation
     GGML_SYCL_FUSION_SITE_Q4_GATE,           // bit8: sigmoid and product or split SwiGLU
     GGML_SYCL_FUSION_SITE_Q4_HEADS,          // bits 4+8: Q/K normalization and optional cache stores
+    GGML_SYCL_FUSION_SITE_Q4_INT4,           // GGML_SYCL_Q4_K_INT4_ROWS: few-row products of one activation
     GGML_SYCL_FUSION_SITE_COUNT,
 };
 
@@ -94,6 +95,8 @@ static inline const char * ggml_sycl_fusion_alias_site_name(ggml_sycl_fusion_ali
             return "Q4_K gate pack";
         case GGML_SYCL_FUSION_SITE_Q4_HEADS:
             return "Q4_K heads";
+        case GGML_SYCL_FUSION_SITE_Q4_INT4:
+            return "Q4_K int4 rows";
         case GGML_SYCL_FUSION_SITE_COUNT:
             break;
     }
