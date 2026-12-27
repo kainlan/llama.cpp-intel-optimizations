@@ -159,7 +159,10 @@ where k = 0 means no draft, with `t_draft` = 0.
   both model files, context and micro-batch. A later start reads it.
 - Choices depend only on the table and on token counts, never on the clock. The same table and the same prompt give the same text.
 - Few row counts, because a new row count rebuilds the graph (llama.cpp-lre8 measures 75 to 110 ms on Qwen).
-- The drafter always runs at its trained block size. Only the number of tokens to verify changes.
+- The drafter's block has a fixed size, and only the number of tokens to verify changes. A drafter that can make a tree runs
+  min(trained block, 8) rows: a chain of up to 7, and a tree of 15 for 16 target rows. Other drafters run their trained block.
+  Amended 2026-12-27 after a run on the B70 (llama.cpp-lvqj): Glimmer's drafter has a trained block of 16. At that size the automatic mode
+  gave 30.2 t/s on Q8_0, against 57.4 for the fixed chain of 7 with a tree of 15, and it never offered the tree.
 - After switching drafting off, the server tries one drafted round again after 32 tokens, then after 64, 128 and so on.
 
 A fixed length per model would be simpler, but it is wrong on another card, with more slots, or on text that drafts badly: chain drafting on
