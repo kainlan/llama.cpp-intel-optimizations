@@ -127,27 +127,31 @@ Workers may build and run focused host-only tests; hand device checks to the lea
 
 Checked against Pi 1.12.0 and CodeScout Toolkit 2.15.2 (`team-planning`, `team-driven-development`, built-in roles).
 The lead is **Astra** (`openai-codex/gpt-6.3-astra`). The lead's model does not select child models. At handoff all three
-tiers were unresolved. Use these **plan-local** pins, not implicit inheritance or a change to shared settings.
+tiers were unresolved. Use four **plan-local** model pins across Pi's three tiers. For mechanical work choose by role:
+Luna for exploration, bookkeeping and simple test runs; Terra for routine implementation and standard QA.
 
 | Tier | Explicit `model` | Default roles and thinking |
 |---|---|---|
-| mechanical | `openai-codex/gpt-6-luna` | `explorer`, `worker-mechanical` (low); `implementer`, `tester` (high) |
+| mechanical | `openai-codex/gpt-6-luna` | `explorer`, `worker-mechanical` (low) |
+| mechanical | `openai-codex/gpt-6.1-terra` | `implementer`, `tester` (high) |
 | bounded | `openai-codex/gpt-6.2-sol` | `implementer-deep`, `tester-deep`, `reviewer`, `worker-bounded` (high) |
 | hardest | `openai-codex/gpt-6.3-astra` | `reviewer-deep` (high); `implementer-max`, `tester-max`, `reviewer-max`, `worker-hardest` (xhigh) |
 
 Check `pi --list-models openai-codex`, `agent_define` (list) and `/codescout-setup --show` at resume. Pass the role,
-effective tier and corresponding full model ID on **each** launch. Verify the returned model, tier and
+effective tier and full model ID on **each** launch. A named risk override takes precedence over the role default.
+For example, standard QA uses `role: tester`, `tier: mechanical`, `model: openai-codex/gpt-6.1-terra`.
+Verify the returned model, tier and
 `modelSource: explicit`; stop a mismatched launch. No silent fallback. Use named background agents directly, not via
 codemode. Use a script instead of an agent when it settles the question. Generic workers are only for jobs with no
 matching role; use `worker-mechanical` for delegated bookkeeping, never `worker-hardest`.
 
 | Package or slice | Implementation route |
 |---|---|
-| 1, 15 | Luna `implementer` for fixed scripts or reporting only. The lead runs qualification and decides pass/fail. |
+| 1, 15 | Terra `implementer` for fixed scripts or reporting only. The lead runs qualification and decides pass/fail. |
 | 2, 7, 10 | Sol `implementer-deep` for measurement design, host-tier policy or drafting cost. |
 | 3, 4, 5, 6, 8, 9, 11, 12, 13, 14; 7 fill/unload | Astra `implementer-deep` with explicit `tier: hardest` (high) for the named risk only. |
 
-A package tier applies to its risk-bearing work, not every edit. Separate fixed fixtures, wiring and reports for Luna
+A package tier applies to its risk-bearing work, not every edit. Separate fixed fixtures, wiring and reports for Terra
 where independently testable; aim for 70% mechanical leaves without downgrading risks. For 3, start with a read-only
 mapping/lease investigation on Astra (`explorer`, override tier to `hardest` and thinking to `high`); no repair until
 the site and reproducer are pinned. This is a tier override, **not** permission to use `-max`.
@@ -164,7 +168,7 @@ managed scratch. Record the pass, IDs and base SHA on the join; stale or missing
 **Handoff and QA:** Follow `team-driven-development`'s plan-run and handoff references. Start a whole-plan run only on whole-plan authorization. Only the execution owner claims.
 Freeze scope, base, attempt, acceptance IDs, gates, ownership, tier reason and model source. Verify the returned revision,
 receipts and `check-handoff.mjs` before QA. Record timings and retries under the same ID. Review the green integrated
-feature with one fresh `tester` on a frozen SHA. Also isolate the high-risk checks for 4, 5, 12 and 13. No separate
+feature with one fresh `tester` on a frozen SHA. A simple Luna check does not replace this QA round. Also isolate the high-risk checks for 4, 5, 12 and 13. No separate
 review round for text/test-only changes. Use a read-only `reviewer` only on request or for a named question a run
 cannot answer. Only a reproduced HIGH starts a fresh `implementer-deep` fix and `tester-deep` re-test (plus
 `reviewer-deep` if previously used). Keep named risk tiers on fixes and QA (e.g. `tester-deep` with `tier: hardest` for lease safety). Follow `references/feature-review.md`
