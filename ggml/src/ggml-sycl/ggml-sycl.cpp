@@ -168,6 +168,7 @@
 #include "ggml-sycl/q4-int8-plan.hpp"
 #include "ggml-sycl/q4-int8-prompt.hpp"
 #include "ggml-sycl/q4-prompt.hpp"
+#include "ggml-sycl/q8-soa-f32-rows.hpp"
 #include "ggml-sycl/quantize.hpp"
 #include "ggml-sycl/queue-profiling.hpp"
 #include "ggml-sycl/qwen4-decode-gdn.hpp"
@@ -53069,6 +53070,29 @@ static size_t ggml_sycl_xmx_gemm_tiled_bytes(const ggml_tensor * tensor, int dev
 
 static int64_t ggml_sycl_onednn_pack_m_for_tensor(const ggml_tensor * tensor);
 
+// llama.cpp-ppzd: reports, once per tensor, a layout record that names the asked layout and device but is too short
+// to be used. The getter then looks elsewhere and may find nothing, and an operator that gets no pointer declines
+// without a line of its own. At most k_short_record_warn_names tensors are remembered. The line is logged after the
+// mutex is released: the log callback may be the user's and must not run under a backend lock.
+constexpr size_t k_short_record_warn_names = 64;
+
+static void ggml_sycl_warn_short_layout_record(const ggml_tensor * tensor,
+                                               layout_mode         layout,
+                                               size_t              recorded,
+                                               size_t              wanted) {
+    static std::mutex                      warned_mutex;
+    static std::unordered_set<std::string> warned_keys;
+    {
+        std::lock_guard<std::mutex> lock(warned_mutex);
+        if (warned_keys.size() >= k_short_record_warn_names || !warned_keys.insert(tensor->name).second) {
+            return;
+        }
+    }
+    GGML_LOG_WARN("[SYCL] layout record of %s (layout %s) holds %zu bytes, %zu wanted: not used\n",
+                  tensor->name[0] != '\0' ? tensor->name : "(unnamed)", ggml_sycl_layout_mode_name(layout), recorded,
+                  wanted);
+}
+
 void * ggml_sycl_get_weight_layout_ptr(const ggml_tensor * tensor, int device, layout_mode target) {
     return ggml_sycl_get_weight_layout_ptr(tensor, device, target, false);
 }
@@ -53249,14 +53273,28 @@ void * ggml_sycl_get_weight_layout_ptr(const ggml_tensor * tensor, int device, l
     // residency is always asked of the cache below.
     if (src_is_device && !request_prefer_host) {
         if (auto * extra = static_cast<ggml_tensor_extra_gpu *>(tensor->extra)) {
+            // llama.cpp-ppzd: set_tensor reorders a weight inside the tensor's own range and records
+            // ggml_nbytes. dst_size adds the buffer type's row pad when ne[0] % 512 != 0, which such a record
+            // never reaches: only a separate copy carries the pad in its size. The pad still exists behind the
+            // range (get_alloc_size), and no kernel needs a value in it.
+            const bool own_range_soa =
+                resolved == GGML_LAYOUT_SOA && extra->layout.data_ptr == tensor->data && src_ptr == tensor->data;
+            const size_t need_size = own_range_soa ? src_size : dst_size;
             if (resolved != GGML_LAYOUT_ONEDNN_WOQ && extra->layout.data_ptr != nullptr &&
-                extra->layout.mode == resolved && extra->layout.device_id == device && extra->layout.size >= dst_size) {
-                ggml_sycl_update_layout_from_cache(extra, tensor, device, resolved, extra->layout.data_ptr,
-                                                   extra->layout.size, xmx_info, onednn_pack_m);
-                return extra->layout.data_ptr;
+                extra->layout.mode == resolved && extra->layout.device_id == device) {
+                if (extra->layout.size >= need_size) {
+                    ggml_sycl_update_layout_from_cache(extra, tensor, device, resolved, extra->layout.data_ptr,
+                                                       extra->layout.size, xmx_info, onednn_pack_m);
+                    return extra->layout.data_ptr;
+                }
+                ggml_sycl_warn_short_layout_record(tensor, resolved, extra->layout.size, need_size);
             }
         }
-        if (resolved == GGML_LAYOUT_AOS) {
+        // llama.cpp-ppzd: a whole tensor whose own range holds another order is not handed out as AOS: the caller
+        // would read it with an AOS kernel, and the record written here would name the wrong order from then on. A
+        // view keeps the pointer: the Q8_0 arm addresses one matrix of an SOA root by AOS offset arithmetic.
+        if (resolved == GGML_LAYOUT_AOS &&
+            (tensor->view_src || ggml_sycl_own_range_layout(tensor) == GGML_LAYOUT_AOS)) {
             if (auto * extra = static_cast<ggml_tensor_extra_gpu *>(tensor->extra)) {
                 ggml_sycl_update_layout_from_cache(extra, tensor, device, resolved, const_cast<void *>(src_ptr),
                                                    src_size, xmx_info, onednn_pack_m);
@@ -65664,6 +65702,42 @@ static void ggml_sycl_dequant_f16_from_loaded_layout(ggml_backend_sycl_context &
 }
 #endif  // GGML_SYCL_DNNL
 
+// llama.cpp-ppzd: the fp32 dequant arm's read of a Q8_0 weight loaded SOA, as f32: rows [row_low, row_low + row_diff)
+// of the matrix src0_dd_i points into. An op that sets an accumulator precision takes that arm, and the loaded layout is
+// the answer, so the arm reads the plane. src0_dd_i is the plane's base advanced by AOS offsets: whole matrices name the
+// matrix, and the rows of a slice stay inside it, where row_low already counts them.
+static void ggml_sycl_dequant_q8_0_soa_to_f32(ggml_backend_sycl_context &     ctx,
+                                              const ggml_tensor *             src0,
+                                              const char *                    src0_dd_i,
+                                              const ggml_sycl::resolved_ptr & loaded,
+                                              int64_t                         row_low,
+                                              int64_t                         row_diff,
+                                              float *                         dst_f32,
+                                              const queue_ptr &               stream) {
+    void *                 plane       = nullptr;
+    ggml_sycl::mem_handle  plane_owner = ggml_sycl_own_soa_plane(src0, ctx.device, loaded, &plane);
+    const sycl::usm::alloc ptr_type    = plane ? ggml_sycl_get_alloc_type(plane) : sycl::usm::alloc::unknown;
+    if (ptr_type != sycl::usm::alloc::device && ptr_type != sycl::usm::alloc::shared) {
+        const char * reason = "mul_mat's fp32 arm: the Q8_0 SOA plane has no device owner the arm can hold";
+        GGML_LOG_ERROR("[SYCL] %s: %s\n", reason, src0->name);
+        throw ggml_sycl_fallback_error(reason);
+    }
+    size_t stream_identity = 0;
+    ggml_sycl_chain_ready_event_if_needed(*stream, loaded,
+                                          ggml_sycl_chain_same_queue_identity(*stream, &stream_identity),
+                                          GGML_SYCL_READY_QUERY_SITE_MUL_MAT_WEIGHT);
+    dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+    const int64_t     matrix = (src0_dd_i - static_cast<const char *>(loaded.ptr)) / static_cast<int64_t>(src0->nb[2]);
+    const sycl::event kernel = ggml_sycl_profile_op(*stream, "mulmat.dequant.q8_0.soa_f32", [&] {
+        return ggml_sycl_q8_0_soa_kbn_rows_to_f32(*stream, plane, dst_f32, src0->ne[0] / QK8_0, ggml_nrows(src0),
+                                                  src0->ne[1], matrix * src0->ne[1] + row_low, row_diff);
+    });
+    // The owner is held until the kernel's reads complete. Recording lands it in the graph's sink for the graph's life;
+    // the event is unused there.
+    sycl::event       plane_read_done = g_ggml_sycl_graph_recording ? sycl::event{} : kernel;
+    ggml_sycl::retain_handles_until_event({ std::move(plane_owner) }, std::move(plane_read_done));
+}
+
 static ggml_sycl::zone_onednn_pp_chunks ggml_sycl_q4_0_chunked_f16_weight(const ggml_tensor * src0, int device);
 
 inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
@@ -66245,11 +66319,9 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
             // COALESCED (see that helper's comment above the function) --
             // this lookup used to fire for any Q8_0 weight unconditionally,
             // which could hand a tile-misaligned/SOA-planned weight's SOA
-            // plane to this coalesced dequant. No SOA-aware fp32 dequant
-            // kernel exists (only dequantize_row_q8_0_soa_kbn_to_fp16_rowmajor,
-            // no _to_fp32 sibling), so a planned-SOA weight aborts below
-            // (abort_on_q8_0_soa; llama.cpp-kpvf). The src0_full_tensor gap
-            // noted above is tracked as llama.cpp-zq23.
+            // plane to this coalesced dequant. A weight loaded SOA takes the
+            // SOA read below (llama.cpp-ppzd). The src0_full_tensor gap noted
+            // above is tracked as llama.cpp-zq23.
             void * dkw0_q8_0_coalesced_ptr = nullptr;
             if (q8_0_dense_planned_layout == GGML_LAYOUT_COALESCED && src0->type == GGML_TYPE_Q8_0) {
                 void * dkw0_candidate = ggml_sycl_get_weight_layout_ptr(src0, ctx.device, GGML_LAYOUT_COALESCED);
@@ -66265,10 +66337,10 @@ inline void ggml_sycl_op_mul_mat_sycl(ggml_backend_sycl_context & ctx,
                 dequantize_row_q8_0_coalesced_to_fp32_rowmajor(dkw0_q8_0_coalesced_ptr, src0_ddq_as_f32.get(),
                                                                blocks_per_row, static_cast<int>(row_diff), stream);
                 ggml_sycl_trace_q8_0_coalesced_dequant(src0, "dequant_fp32");
+            } else if (q8_0_bytes_are_soa) {
+                ggml_sycl_dequant_q8_0_soa_to_f32(ctx, src0, src0_dd_i, q8_0_loaded, row_low, row_diff,
+                                                  src0_ddq_as_f32.get(), stream);
             } else {
-                if (q8_0_bytes_are_soa) {
-                    abort_on_q8_0_soa();
-                }
                 const to_fp32_sycl_t to_fp32_sycl = ggml_get_to_fp32_sycl(src0->type, dst, src0_full_tensor);
                 GGML_ASSERT(to_fp32_sycl != nullptr);
                 to_fp32_sycl(src0_dd_i, src0_ddq_as_f32.get(), row_diff * ne00, stream);
@@ -66823,6 +66895,24 @@ template <typename call_t> static void ggml_sycl_op_mul_mat_call(call_t && call)
     }
 }
 
+// llama.cpp-ppzd: reports, once per weight and order, that mul_mat found no pointer to the weight in the order its
+// kernel asked for. The dispatch then tries other routes and names at most the last of them, so without this line the cause
+// of a slow or refused product is not in the log. Bounded and logged outside the mutex, as
+// ggml_sycl_warn_short_layout_record is.
+static void ggml_sycl_warn_no_weight_pointer(const ggml_tensor * tensor, ggml_layout_mode layout, int device) {
+    static std::mutex                      warned_mutex;
+    static std::unordered_set<std::string> warned_keys;
+    const std::string                      key = std::string(tensor->name) + '/' + ggml_sycl_layout_mode_name(layout);
+    {
+        std::lock_guard<std::mutex> lock(warned_mutex);
+        if (warned_keys.size() >= k_short_record_warn_names || !warned_keys.insert(key).second) {
+            return;
+        }
+    }
+    GGML_LOG_WARN("[MUL_MAT] layout %s unavailable for %s on device %d, trying another route\n",
+                  ggml_sycl_layout_mode_name(layout), tensor->name[0] != '\0' ? tensor->name : "(unnamed)", device);
+}
+
 template <template <int> typename quantize_f>
 
 static bool ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx,
@@ -67177,8 +67267,7 @@ static bool ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx,
                 }
 
                 if (!dev[i].src0_dd) {
-                    GGML_SYCL_DEBUG("[MUL_MAT] layout=%d unavailable for tensor=%s on device=%d\n", (int) src0_layout,
-                                    src0->name, i);
+                    ggml_sycl_warn_no_weight_pointer(src0, src0_layout, i);
                     return false;
                 }
                 GGML_SYCL_DEBUG("[MUL_MAT] src0 device=%d ptr=%p (tensor=%s layout=%d)\n", i, (void *) dev[i].src0_dd,
@@ -84047,6 +84136,17 @@ const std::optional<ggml_sycl_mul_mat_kernel> & ggml_sycl_force_kernel_env() {
     return force_kernel_env;
 }
 
+#ifdef SYCL_USE_XMX
+// llama.cpp-ppzd: the MMQ batch limit is a speed choice, the dequantize path being faster above it. A Q8_0 product with
+// an accumulator precision has no such path, only a full f32 copy of the weight drawn from the op pool, so it keeps MMQ
+// at any batch. The MMQ kernels set no limit of their own, and a Q8_1 activation buffer above the planned figure grows
+// in the RUNTIME zone.
+static bool ggml_sycl_mmq_batch_admitted(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    const bool q8_0_precision = src0->type == GGML_TYPE_Q8_0 && dst && dst->op_params[0] != GGML_PREC_UNDEFINED;
+    return q8_0_precision || src1->ne[1] <= MMQ_MAX_BATCH_SIZE;
+}
+#endif
+
 // Unified kernel selection function - consolidates logic from layout selection and dispatch
 std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel(
     ggml_backend_sycl_context *             ctx,
@@ -84141,7 +84241,7 @@ std::optional<ggml_sycl_mul_mat_kernel> ggml_sycl_select_preferred_kernel(
     // Additional MMQ checks
     use_mmq = use_mmq && (src0->type != GGML_TYPE_IQ2_XXS);
 #ifdef SYCL_USE_XMX
-    use_mmq = use_mmq && (src1->ne[1] <= MMQ_MAX_BATCH_SIZE);
+    use_mmq = use_mmq && ggml_sycl_mmq_batch_admitted(src0, src1, dst);
 #endif
 
     const char *                            override_source = nullptr;
@@ -86638,6 +86738,37 @@ static void ggml_sycl_mul_mat_bf16_weight(ggml_backend_sycl_context & ctx,
     ggml_sycl_fatal_exit(ggml_sycl_fatal_exit_code(exc.what()), "ggml_sycl_mul_mat_bf16_weight");
 }
 
+// llama.cpp-ppzd: whether the generic fallback's dequant arm (ggml_sycl_op_mul_mat_sycl) has a converter for a weight
+// loaded in `layout`. Where it has none its AOS converter would decode the bytes as garbage, so the caller asks for
+// AOS, gets no pointer to a reordered weight, and the op fails by name. A view keeps the AOS request: the getter
+// answers it with the view's own address.
+static bool ggml_sycl_fallback_arm_reads(const ggml_tensor * src0, const ggml_tensor * dst, layout_mode layout) {
+    if (src0->view_src || (layout != GGML_LAYOUT_SOA && layout != GGML_LAYOUT_COALESCED)) {
+        return false;
+    }
+#if GGML_SYCL_F16
+    const bool f16_arm = dst->op_params[0] == GGML_PREC_UNDEFINED && ggml_is_contiguous(src0);
+#else
+    const bool f16_arm = false;
+#endif
+    // The flat and coalesced converters take a whole 2-D weight; a row-split weight reaches the arm in slices.
+    const bool whole_weight =
+        ggml_nrows(src0) == src0->ne[1] && !(src0->buffer && ggml_backend_buffer_is_sycl_split(src0->buffer));
+    switch (src0->type) {
+        case GGML_TYPE_Q8_0:
+            // The coalesced kernels start at row 0 (llama.cpp-zq23); the SOA ones take the row slice.
+            return layout == GGML_LAYOUT_SOA ||
+                   (whole_weight && (!f16_arm || ggml_sycl_q8_0_onednn_coalesced_enabled()));
+        case GGML_TYPE_Q4_0:
+            return !f16_arm && whole_weight;
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q6_K:
+            return layout == GGML_LAYOUT_SOA && whole_weight;
+        default:
+            return false;
+    }
+}
+
 static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
                               const ggml_tensor *         src0,
                               const ggml_tensor *         src1,
@@ -87905,7 +88036,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
     // Workaround in https://github.com/ggerganov/llama.cpp/commit/95f84d5ce8b449a9b16009434aca800df504a02e
     use_mul_mat_q = use_mul_mat_q && (src0->type != GGML_TYPE_IQ2_XXS);
 #ifdef SYCL_USE_XMX
-    use_mul_mat_q = use_mul_mat_q && (src1->ne[1] <= MMQ_MAX_BATCH_SIZE);
+    use_mul_mat_q = use_mul_mat_q && ggml_sycl_mmq_batch_admitted(src0, src1, dst);
 
 #endif  // SYCL_USE_XMX
     // DEBUG: Print path selection for Q4_0 (AFTER all checks)
@@ -89067,7 +89198,15 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
             fallback_decision.valid       = true;
             fallback_decision.backend     = ggml_sycl::MatmulBackend::LegacyKernel;
             fallback_decision.kernel      = ggml_sycl_mul_mat_kernel::ONEDNN_AOS;
-            fallback_decision.layout      = GGML_LAYOUT_AOS;
+            // llama.cpp-ppzd: a device weight loaded SOA or coalesced is asked for in that order where the arm has a
+            // converter for it; elsewhere AOS is asked, the getter refuses it, and the op fails by name.
+            const ggml_sycl::resolved_ptr fallback_loaded = ggml_sycl_resolve(src0, ctx.device);
+            const bool                    fallback_reordered =
+                fallback_loaded && fallback_loaded.on_device &&
+                ggml_sycl_fallback_arm_reads(src0, dst, static_cast<layout_mode>(fallback_loaded.layout));
+            const layout_mode fallback_layout =
+                fallback_reordered ? static_cast<layout_mode>(fallback_loaded.layout) : GGML_LAYOUT_AOS;
+            fallback_decision.layout      = fallback_layout;
             fallback_decision.onednn_path = ggml_sycl::OneDnnPath::DequantFp16;
             trace_decision("dispatch-generic-blas-fallback", fallback_decision);
             // The fallback's f16 dequant draws from the planned dense buffers; a breach must name this caller.
@@ -89088,7 +89227,7 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx,
             // strictly better than deterministic wrong output that survives
             // every other instrument, which is what happened.
             if (!ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_sycl,
-                                                        GGML_LAYOUT_AOS)) {
+                                                        fallback_layout)) {
                 GGML_ABORT(
                     "[MUL_MAT] generic BLAS fallback did not compute %s (type=%d, recording=%d) -- dst was left "
                     "unwritten instead of silently succeeding; see llama.cpp-dyi3",
@@ -130790,8 +130929,12 @@ static bool ggml_sycl_mmq_src1_ensure_for_graph(ggml_backend_sycl_context & ctx,
         if (!decode && !int4) {
 #    if GGML_SYCL_DNNL
             // oneDNN PP does not quantize src1: same exemption the graph-recording prealloc applies. The router's
-            // few-row MMVQ rule is ahead of oneDNN, so the rows it takes are asked first.
-            if (!ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) &&
+            // few-row MMVQ rule is ahead of oneDNN, so the rows it takes are asked first. An accumulator precision
+            // closes the legacy oneDNN arms, so MMQ serves the node and quantizes src1 (llama.cpp-uo61). The unified
+            // kernel's oneDNN route has no precision filter and keeps the exemption.
+            const bool precision_closes_onednn = node->op_params[0] != GGML_PREC_UNDEFINED &&
+                                                 !ggml_sycl_mul_mat_takes_unified_arm(src0, src1, ctx.device);
+            if (!precision_closes_onednn && !ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) &&
                 ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device)) {
                 continue;
             }
@@ -131138,8 +131281,11 @@ static void ggml_sycl_mmvq_soa_pre_allocate_buffers(ggml_backend_sycl_context & 
         // guard (planned-host weight, src0 pointer kind) goes to the dense
         // dispatcher and its floor of 16, and would lose a buffer it may need
         // during recording (llama.cpp-je3b).
-        // The few rows the MMVQ rule takes run on MMVQ ahead of oneDNN, so they are counted (llama.cpp-612r).
-        if (!ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) &&
+        // The few rows the MMVQ rule takes run on MMVQ ahead of oneDNN, so they are counted (llama.cpp-612r). So is
+        // a product whose accumulator precision closes the oneDNN arms (llama.cpp-uo61), as in the graph-entry walk.
+        const bool precision_closes_onednn =
+            node->op_params[0] != GGML_PREC_UNDEFINED && !ggml_sycl_mul_mat_takes_unified_arm(src0, src1, ctx.device);
+        if (!precision_closes_onednn && !ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) &&
             ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device)) {
             continue;
         }

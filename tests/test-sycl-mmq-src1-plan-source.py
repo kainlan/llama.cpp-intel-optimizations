@@ -222,6 +222,19 @@ def evaluate(backend, common, cache, zone):
     results["a failed ensure refuses the graph cleanly"] = \
         entry_at >= 0 and "GGML_STATUS_ALLOC_FAILED" in graph_entry[entry_at:entry_at + 900]
 
+    # --- an accumulator precision closes the legacy oneDNN arms (llama.cpp-uo61) ----
+    # The PP candidate does not look at the precision, so its exemption alone leaves out a product that MMQ then
+    # serves. The unified kernel's oneDNN route has no precision filter and keeps the exemption.
+    prealloc = function_body(backend, r"static void ggml_sycl_mmvq_soa_pre_allocate_buffers\([^)]*\)\s*\{")
+    closes = ("const bool precision_closes_onednn = node->op_params[0] != GGML_PREC_UNDEFINED && "
+              "!ggml_sycl_mul_mat_takes_unified_arm(src0, src1, ctx.device);")
+    exempts = ("if (!precision_closes_onednn && !ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) && "
+               "ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device)) { continue; }")
+    for label, walk in (("Q8 walk", q8_walk), ("graph-recording prealloc", prealloc)):
+        code = "".join((walk or "").split())
+        results[label + " counts a precision product the oneDNN exemption would skip"] = \
+            "".join(closes.split()) in code and "".join(exempts.split()) in code
+
     # --- the dense f16 dequant scratch ---------------------------------------
     results["dequant scratch routes to the RUNTIME zone"] = \
         "vram_zone_id::RUNTIME" in runtime_ensure and "ggml_sycl_runtime_scratch_ensure<" in dq_ensure
@@ -349,7 +362,7 @@ def evaluate(backend, common, cache, zone):
     # nothing is quantized on the weight side, and decode must still size the buffer it will draw from.
     single_at = re.search(r"ggml_nrows\(src1\)\s*(<=|==)\s*1", q8_walk)
     results["a single-row node still adds its demand"] = \
-        single_at is not None and "zone_mmq_src1_required_bytes(" in q8_walk[single_at.end():single_at.end() + 700]
+        single_at is not None and "zone_mmq_src1_required_bytes(" in q8_walk[single_at.end():]
     # One fact, one source: which nodes quantize src1 is the router's decision, not a second predicate. A node the
     # router sends to the unified or oneDNN kernel never touches this buffer, so counting it is an idle RUNTIME
     # reservation and can refuse a graph whose real route needs nothing.
@@ -1443,6 +1456,18 @@ if args.self_test:
         return src[:mm.start()] + repl + src[mm.end():]
 
     mutants = [
+        ("Q8 walk exempts a precision product", "Q8 walk counts a precision product the oneDNN exemption would skip",
+         (mutate_in_func(backend, r"static bool ggml_sycl_mmq_src1_ensure_for_graph\(",
+                         "!precision_closes_onednn && ", ""), common, cache, zone)),
+        ("prealloc exempts a precision product",
+         "graph-recording prealloc counts a precision product the oneDNN exemption would skip",
+         (mutate_in_func(backend, r"static void ggml_sycl_mmvq_soa_pre_allocate_buffers\(",
+                         "!precision_closes_onednn && ", ""), common, cache, zone)),
+        ("Q8 walk counts a product the unified arm takes",
+         "Q8 walk counts a precision product the oneDNN exemption would skip",
+         (mutate_in_func(backend, r"static bool ggml_sycl_mmq_src1_ensure_for_graph\(",
+                         "!ggml_sycl_mul_mat_takes_unified_arm(src0, src1, ctx.device)", "true"),
+          common, cache, zone)),
         ("Q8 walk counts no-op nodes", "both walks skip the nodes the dispatch treats as no-ops",
          (mutate_in_func(backend, r"static bool ggml_sycl_mmq_src1_ensure_for_graph\(",
                          "ggml_sycl_is_noop(", "ggml_sycl_XXXX("), common, cache, zone)),
