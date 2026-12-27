@@ -163,7 +163,9 @@ where k = 0 means no draft, with `t_draft` = 0.
   min(trained block, 8) rows: a chain of up to 7, and a tree of 15 for 16 target rows. Other drafters run their trained block.
   Amended 2026-12-27 after a run on the B70 (llama.cpp-lvqj): Glimmer's drafter has a trained block of 16. At that size the automatic mode
   gave 30.2 t/s on Q8_0, against 57.4 for the fixed chain of 7 with a tree of 15, and it never offered the tree.
-- After switching drafting off, the server tries one drafted round again after 32 tokens, then after 64, 128 and so on.
+- After switching drafting off, the server tries one drafted round again after 32 tokens, then after 64, 128 and at most 256.
+  Amended 2026-12-27 (llama.cpp-lvqj, review round 3): without a limit, a long stretch that does not draft kept drafting off for about as long
+  again. In a simulation with the B70's Q8_0 times, good text after 3000 bad tokens ran at 0.44 of the best fixed length, with the limit at 0.83.
 
 A fixed length per model would be simpler, but it is wrong on another card, with more slots, or on text that drafts badly: chain drafting on
 Q4_K gives 21 t/s where no draft gives 31. A controller that times every round would react to other programs on the host
