@@ -41,10 +41,18 @@ static ggml_backend_device fake_gpu(ggml_backend_reg_t reg) {
     return dev;
 }
 
-static std::string write_header(const char * arch) {
-    const std::string path = std::string("test-kv-type-default-") + arch + ".gguf";
+struct key_u32 {
+    const char * name;  // without the architecture
+    uint32_t     value;
+};
+
+static std::string write_header(const char * arch, const char * tag = "", const std::vector<key_u32> & keys = {}) {
+    const std::string path = std::string("test-kv-type-default-") + arch + tag + ".gguf";
     gguf_context *    ctx  = gguf_init_empty();
     gguf_set_val_str(ctx, "general.architecture", arch);
+    for (const auto & key : keys) {
+        gguf_set_val_u32(ctx, (std::string(arch) + "." + key.name).c_str(), key.value);
+    }
     if (!gguf_write_to_file(ctx, path.c_str(), /* only_meta */ true)) {
         fprintf(stderr, "cannot write %s\n", path.c_str());
         exit(1);
@@ -109,6 +117,36 @@ int main() {
         CHECK(is(resolve(p), F16, F16));
         p.model.path = "test-kv-type-default-missing.gguf";
         CHECK(is(resolve(p), F16, F16));
+    }
+    // a head that is not a whole number of NVFP4 blocks: the context would refuse NVFP4, so the default is F16
+    {
+        const struct {
+            std::vector<key_u32> keys;
+            ggml_type            type;
+        } cases[] = {
+            { { { "attention.key_length", 128 }, { "attention.value_length", 128 } }, NVFP4 },
+            { { { "attention.key_length", 96 }, { "attention.value_length", 128 } },  F16   },
+            { { { "attention.key_length", 128 }, { "attention.value_length", 80 } },  F16   },
+            // no lengths in the file: embedding / heads, as the model loader does
+            { { { "embedding_length", 2048 }, { "attention.head_count", 16 } },       NVFP4 },
+            { { { "embedding_length", 1536 }, { "attention.head_count", 16 } },       F16   },
+            // a length in the file goes before embedding / heads
+            { { { "embedding_length", 1536 },
+                { "attention.head_count", 16 },
+                { "attention.key_length", 128 },
+                { "attention.value_length", 128 } },
+             NVFP4                                                                          },
+        };
+
+        for (const auto & c : cases) {
+            auto p       = base;
+            p.model.path = write_header("qwen4exp", "-head", c.keys);
+            CHECK(is(resolve(p), c.type, c.type));
+            p.cache_type_k = NVFP4;
+            p.cache_type_v = NVFP4;
+            CHECK(is(resolve(p), NVFP4, NVFP4));  // a named type is not changed
+            remove(p.model.path.c_str());
+        }
     }
     // backend, and a KV that does not live on the SYCL device
     {

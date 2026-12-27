@@ -1073,6 +1073,8 @@ struct common_gguf_info {
     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
     std::string          arch;                                         // general.architecture, empty if unknown
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
+    uint32_t             n_embd_head_k = 0;                            // values of one attention head, 0 if unknown
+    uint32_t             n_embd_head_v = 0;
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
     bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
 };

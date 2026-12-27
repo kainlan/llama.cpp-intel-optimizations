@@ -1236,11 +1236,20 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
         info.decision_type = common_decision_type_from_string(gguf_get_val_str(gguf_ctx.get(), type_id));
     }
 
-    // same key and type as the model loader
-    const int64_t ctx_id = gguf_find_key(gguf_ctx.get(), (arch + ".context_length").c_str());
-    if (ctx_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), ctx_id) == GGUF_TYPE_UINT32) {
-        info.n_ctx_train = gguf_get_val_u32(gguf_ctx.get(), ctx_id);
-    }
+    // same keys and type as the model loader
+    const auto get_u32 = [&](const char * name, uint32_t fallback) {
+        const int64_t id = gguf_find_key(gguf_ctx.get(), (arch + "." + name).c_str());
+        return id >= 0 && gguf_get_kv_type(gguf_ctx.get(), id) == GGUF_TYPE_UINT32 ?
+                   gguf_get_val_u32(gguf_ctx.get(), id) :
+                   fallback;
+    };
+    info.n_ctx_train = get_u32("context_length", 0);
+
+    // a head is embedding / heads unless the file names its lengths. A head count per layer is an array: unknown here
+    const uint32_t n_head      = get_u32("attention.head_count", 0);
+    const uint32_t n_embd_head = n_head > 0 ? get_u32("embedding_length", 0) / n_head : 0;
+    info.n_embd_head_k         = get_u32("attention.key_length", n_embd_head);
+    info.n_embd_head_v         = get_u32("attention.value_length", n_embd_head);
 
     // same key as llama_model_chat_template(model, nullptr)
     info.has_chat_tmpl = gguf_find_key(gguf_ctx.get(), "tokenizer.chat_template") >= 0;
@@ -2357,7 +2366,11 @@ static bool common_params_kv_on_sycl(const common_params & params) {
     std::vector<ggml_backend_dev_t> devs;
     if (params.devices.empty()) {
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            devs.push_back(ggml_backend_dev_get(i));
+            ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+            if (!dev) {
+                continue;  // a disabled device; null ends the list below
+            }
+            devs.push_back(dev);
         }
     } else {
         devs = params.devices;  // null-terminated
@@ -2383,13 +2396,17 @@ static bool common_params_kv_on_sycl(const common_params & params) {
 common_kv_cache_types common_params_kv_cache_types(const common_params & params) {
     common_kv_cache_types res = { params.cache_type_k, params.cache_type_v, false };
 
-    if (res.type_k == GGML_TYPE_COUNT && res.type_v == GGML_TYPE_COUNT && !params.model.path.empty() &&
-        common_get_gguf_info(params.model.path).arch == "qwen4exp") {
-        res.by_model = true;
-        // an NVFP4 V needs flash attention
-        if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && common_params_kv_on_sycl(params)) {
-            res.type_k = GGML_TYPE_NVFP4;
-            res.type_v = GGML_TYPE_NVFP4;
+    if (res.type_k == GGML_TYPE_COUNT && res.type_v == GGML_TYPE_COUNT && !params.model.path.empty()) {
+        const common_gguf_info info = common_get_gguf_info(params.model.path);
+        if (info.arch == "qwen4exp") {
+            res.by_model           = true;
+            // an NVFP4 V needs flash attention, and a context refuses a head that is not a whole number of blocks
+            const uint32_t n_block = ggml_blck_size(GGML_TYPE_NVFP4);
+            if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && info.n_embd_head_k % n_block == 0 &&
+                info.n_embd_head_v % n_block == 0 && common_params_kv_on_sycl(params)) {
+                res.type_k = GGML_TYPE_NVFP4;
+                res.type_v = GGML_TYPE_NVFP4;
+            }
         }
     }
 

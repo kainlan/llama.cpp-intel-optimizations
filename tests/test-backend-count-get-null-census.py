@@ -16,7 +16,8 @@ DEFINITION_RE = re.compile(
 )
 EXPECTED_BY_FILE = {
     "common/arg.cpp": 2,
-    "common/common.cpp": 1,
+    # the second is the KV-type default's device walk: it keeps the non-null devices only (llama.cpp-9rjy)
+    "common/common.cpp": 2,
     "examples/llama.android/lib/src/main/cpp/ai_chat.cpp": 1,
     "src/llama-context.cpp": 1,
     # The SYCL lazy-storage adapter's registry walk: it reads the device, takes
@@ -145,14 +146,14 @@ expected_classes = Counter({
     # test-mtmd-model.cpp (aa16847 sync) make it 35. The probe harness no longer
     # walks the registry (llama.cpp-6ky6): 34. backend-ops/main.cpp's two walks,
     # backend-allreduce's and moe-cache-ops' make it 38; test-llama-draft-memory's
-    # card search makes it 39.
-    "null-checked-consumer": 39,
+    # card search makes it 39; the KV-type default's device walk makes it 40.
+    "null-checked-consumer": 40,
     "comparison-only": 9,
 })
 if classified != expected_classes:
     fail(f"classification drifted: {dict(classified)}")
-if sum(classified.values()) != 48:
-    fail(f"expected 48 classified calls, found {sum(classified.values())}")
+if sum(classified.values()) != 49:
+    fail(f"expected 49 classified calls, found {sum(classified.values())}")
 if Counter({path: count for path, count in COMPARISON_ONLY.items()}) != Counter(
     relative
     for relative, text, match, line in calls
@@ -162,5 +163,5 @@ if Counter({path: count for path, count in COMPARISON_ONLY.items()}) != Counter(
 
 print(
     "backend count/get census: PASS "
-    "(48/48 classified: 39 null-checked, 9 comparison-only; unsafe 0)"
+    "(49/49 classified: 40 null-checked, 9 comparison-only; unsafe 0)"
 )
