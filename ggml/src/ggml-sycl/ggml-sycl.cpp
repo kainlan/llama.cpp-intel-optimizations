@@ -142605,6 +142605,12 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
         }
         return false;
     }
+    // The row-list flash attention (src[5]) has no host dispatch, and a card reads no host K/V: a KV-host buft that
+    // GGML_SYCL_ATTN_HOST_DISPATCH let through above and --no-kv-offload's CPU buffer both run on the CPU.
+    if (placement_declines && op->op == GGML_OP_FLASH_ATTN_EXT && op->src[5] != nullptr &&
+        ggml_sycl::qsa_rows::kv_in_host_memory(op)) {
+        return false;
+    }
 
     switch (op->op) {
         case GGML_OP_CONV_TRANSPOSE_1D:
@@ -143182,11 +143188,6 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
         case GGML_OP_ARANGE:
             return op->type == GGML_TYPE_F32;
         case GGML_OP_FLASH_ATTN_EXT:
-            // The row-list form (src[5]) has no host dispatch, and a card reads no host K/V: a KV-host buft that
-            // GGML_SYCL_ATTN_HOST_DISPATCH let through above and --no-kv-offload's CPU buffer both run on the CPU.
-            if (placement_declines && op->src[5] != nullptr && ggml_sycl::qsa_rows::kv_in_host_memory(op)) {
-                return false;
-            }
             return ggml_sycl_flash_attn_ext_supported(op);
         case GGML_OP_ALL_REDUCE_SUM:
             // All-reduce sum is supported for F32 and F16
