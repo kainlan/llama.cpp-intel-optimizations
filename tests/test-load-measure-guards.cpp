@@ -80,7 +80,7 @@ static void reset_fakes(bool install_ok) {
 }
 
 static void test_guard() {
-    const ggml_sycl_measure_kv_shape shape = { 4096, 512, 1, false, false };
+    const ggml_sycl_measure_kv_shape shape = { 4096, 512, 1, false, false, GGML_TYPE_F16, GGML_TYPE_F16 };
 
     // installed: the entry sees the load, the stage and the KV shape, and the destructor clears once
     reset_fakes(true);
@@ -970,9 +970,12 @@ static void test_measure_kv_shape() {
         params.n_seq_max                       = 3;
         params.kv_unified                      = true;
         params.swa_full                        = true;
+        params.type_k                          = GGML_TYPE_NVFP4;
+        params.type_v                          = GGML_TYPE_F16;
         const ggml_sycl_measure_kv_shape shape = llama_load_measure_kv_shape(params);
         CHECK(shape.n_ctx == params.n_ctx && shape.n_ubatch == params.n_ubatch && shape.n_seq_max == 3 &&
-                  shape.kv_unified && shape.swa_full,
+                  shape.kv_unified && shape.swa_full && shape.type_k == GGML_TYPE_NVFP4 &&
+                  shape.type_v == GGML_TYPE_F16,
               "n_ctx %u: the shape is %u/%u/%u/%d/%d", n_ctx, shape.n_ctx, shape.n_ubatch, shape.n_seq_max,
               (int) shape.kv_unified, (int) shape.swa_full);
     }
@@ -981,6 +984,27 @@ static void test_measure_kv_shape() {
     CHECK(d.n_ctx == 262144 && !d.kv_unified == !llama_context_default_params().kv_unified &&
               !d.swa_full == !llama_context_default_params().swa_full,
           "the default shape is %u/%d/%d", d.n_ctx, (int) d.kv_unified, (int) d.swa_full);
+}
+
+// The measure context takes the KV type the caller hinted, so its graphs and the KV re-fit are the real context's. A
+// hint that only says "not F16" names no type, and is measured as F16.
+static void test_measure_kv_type_follows_the_hint() {
+    const struct {
+        uint32_t  hint;
+        ggml_type want;
+    } cases[] = {
+        { 0,                                           GGML_TYPE_F16   },
+        { LLAMA_KV_HINT_NOT_F16,                       GGML_TYPE_F16   },
+        { LLAMA_KV_HINT_NOT_F16 | LLAMA_KV_HINT_NVFP4, GGML_TYPE_NVFP4 },
+    };
+
+    for (const auto & c : cases) {
+        const llama_load_measure_shape shape =
+            llama_load_measure_shape_resolve(4096, 0, 262144, 0, LLAMA_CONTEXT_TYPE_DEFAULT, c.hint);
+        const ggml_sycl_measure_kv_shape kv = llama_load_measure_kv_shape(llama_load_measure_context_params(shape));
+        CHECK(kv.type_k == c.want && kv.type_v == c.want, "hint %u: the KV shape is %d/%d", c.hint, (int) kv.type_k,
+              (int) kv.type_v);
+    }
 }
 
 static llama_load_measure_device draft_case_device(int32_t device, size_t compute, size_t state) {
@@ -1033,6 +1057,15 @@ static void test_draft_context_counted_with_the_head_only() {
           "the draft is measured once, at the target's shape, as an MTP context");
     CHECK(!asked.empty() && llama_load_measure_context_params(asked[0]).n_rs_seq == 0,
           "the draft context is created with no rollback sequence");
+    {
+        llama_load_measure_shape nvfp4  = shape;
+        nvfp4.type_kv                   = GGML_TYPE_NVFP4;
+        llama_load_measure_result again = target;
+        asked.clear();
+        llama_load_measure_count_draft(again, true, 1, nvfp4, draft_of);
+        CHECK(asked.size() == 1 && llama_load_measure_context_params(asked[0]).type_k == GGML_TYPE_F16,
+              "the draft context has KV types of its own, not the target's NVFP4");
+    }
     CHECK(r.devices.size() == 3, "%zu devices", r.devices.size());
     if (r.devices.size() == 3) {
         const auto & d0 = r.devices[0];
@@ -1411,6 +1444,7 @@ int main() {
     test_refusal_text();
     test_measure_params_tie_to_the_ladder();
     test_measure_kv_shape();
+    test_measure_kv_type_follows_the_hint();
     test_draft_context_counted_with_the_head_only();
     test_load_counts_the_contexts_that_will_be_opened();
     test_measure_n_ctx();

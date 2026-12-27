@@ -3146,6 +3146,35 @@ else()
         LABELS "sycl;fattn;device;mem-handle;not-built")
 endif()
 
+# llama.cpp-o6kh: an NVFP4 KV cache on a card: SET_ROWS writes the CPU backend's bytes, and the row-list flash attention
+# reads them. No model and a few MB of device buffers; serial and outside the default sweep (mem-handle), like the other
+# row-list device test.
+if (NOT GGML_BACKEND_DL)
+    add_executable(test-sycl-kv-nvfp4
+        tests/test-sycl-kv-nvfp4.cpp
+    )
+    target_include_directories(test-sycl-kv-nvfp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(test-sycl-kv-nvfp4 PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+    target_link_options(test-sycl-kv-nvfp4 PRIVATE ${SYCL_LINK_ONLY_TEST_OPTIONS})
+    target_link_libraries(test-sycl-kv-nvfp4 PRIVATE ggml-base ggml ggml-sycl)
+    set_target_properties(test-sycl-kv-nvfp4 PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME sycl-kv-nvfp4 COMMAND test-sycl-kv-nvfp4)
+    set_tests_properties(sycl-kv-nvfp4 PROPERTIES
+        LABELS "sycl;fattn;device;mem-handle;gpu-serial"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77
+        TIMEOUT 300
+    )
+else()
+    add_test(NAME sycl-kv-nvfp4 COMMAND ${CMAKE_COMMAND} -E echo
+             "not built: needs -DGGML_BACKEND_DL=OFF (test links ggml-sycl directly)")
+    set_tests_properties(sycl-kv-nvfp4 PROPERTIES
+        DISABLED TRUE
+        LABELS "sycl;fattn;device;mem-handle;not-built")
+endif()
+
 # llama.cpp-36j0: the MoE executor's per-layer cost. The header includes only
 # ggml.h, kv-room-cost.hpp and the STL: host-only, no -fsycl, links only
 # ggml-base. Pins the Qwen3.8/B70 and GPT-OSS/B50 shapes the brief measured.

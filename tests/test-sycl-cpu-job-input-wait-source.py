@@ -172,6 +172,8 @@ with the knob unset, which was off there, against 9.69 and 9.65 on master), whil
 
 from __future__ import annotations
 
+import multiprocessing
+import os
 import re
 import sys
 from pathlib import Path
@@ -1795,27 +1797,40 @@ def mutants() -> list:
     ]
 
 
+_SELF_TEST: tuple[dict[str, str], list] = ({}, [])  # the sources and the mutants, inherited by the forked workers
+
+
+def run_mutant(index: int) -> tuple[str, str]:
+    """(failure or "", the line to print) of one mutant."""
+    s, muts = _SELF_TEST
+    pin, key, name, mutate = muts[index]
+    m = dict(s)
+    m[key] = mutate(s[key])
+    if m[key] == s[key]:
+        return f"mutant '{name}' did not apply", f"  self-test: mutant '{name}' did not apply"
+    try:
+        check(m)
+    except ContractError as e:
+        if f"[pin {pin}]" in str(e):
+            return "", f"  self-test: mutant '{name}' caught: {e}"
+        failure = f"mutant '{name}' failed on the wrong pin: {e}"
+        return failure, f"  self-test: {failure}"
+    return f"mutant '{name}' passed", f"  self-test: mutant '{name}' PASSED (not caught)"
+
+
 def self_test(s: dict[str, str]) -> int:
+    global _SELF_TEST
+    _SELF_TEST = (s, mutants())
     failures, caught = [], 0
-    for pin, key, name, mutate in mutants():
-        m = dict(s)
-        m[key] = mutate(s[key])
-        if m[key] == s[key]:
-            failures.append(f"mutant '{name}' did not apply")
-            print(f"  self-test: mutant '{name}' did not apply")
-            continue
-        try:
-            check(m)
-        except ContractError as e:
-            if f"[pin {pin}]" in str(e):
+    # A pass over the backend takes about a second and there are more than 150 mutants: in one process that is the
+    # test's whole time limit. fork, because the mutants are closures, which cannot be pickled.
+    with multiprocessing.get_context("fork").Pool(min(8, os.cpu_count() or 1)) as pool:
+        for failure, line in pool.imap(run_mutant, range(len(_SELF_TEST[1]))):
+            print(line)
+            if failure:
+                failures.append(failure)
+            else:
                 caught += 1
-                print(f"  self-test: mutant '{name}' caught: {e}")
-                continue
-            failures.append(f"mutant '{name}' failed on the wrong pin: {e}")
-            print(f"  self-test: mutant '{name}' failed on the wrong pin: {e}")
-            continue
-        failures.append(f"mutant '{name}' passed")
-        print(f"  self-test: mutant '{name}' PASSED (not caught)")
     try:
         check(s)
         print("  self-test: unmodified tree passes")

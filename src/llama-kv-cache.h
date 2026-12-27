@@ -636,11 +636,21 @@ private:
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
 
+        // Copies of k_rot and v_rot on the layer's device, for quantized K and V in host memory. A rotation runs where
+        // the queries and the output are.
+        ggml_tensor * k_rot_dev = nullptr;
+        ggml_tensor * v_rot_dev = nullptr;
+
         // the tensors belong to another cache (layer_share_cb)
         bool shared = false;
 
         ggml_tensor * k(llama_kv_intent intent) const { return get(k_host, k_room, intent); }
         ggml_tensor * v(llama_kv_intent intent) const { return get(v_host, v_room, intent); }
+
+        // the rotation that a graph multiplies by, in either form of K and V
+        ggml_tensor * k_rot_graph() const { return k_rot_dev ? k_rot_dev : k_rot; }
+
+        ggml_tensor * v_rot_graph() const { return v_rot_dev ? v_rot_dev : v_rot; }
 
         // one stream of the host tensors, for reading or writing its bytes
         ggml_tensor * k_stream(uint32_t s) const { take_back(); return k_host_stream[s]; }
@@ -655,7 +665,11 @@ private:
         size_t    nbytes_v() const { return v_host ? ggml_nbytes(v_host) : 0; }
 
         llama_kv_room * get_room() const { return room; }
-        void detach_room() { room = nullptr; k_room = nullptr; v_room = nullptr; }
+
+        void detach_room() {
+            room   = nullptr;
+            k_room = v_room = nullptr;
+        }
 
     private:
         friend class llama_kv_room;

@@ -18,7 +18,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent / "ggml" / "src" / "ggml-s
 OP_FILES = """
 binbcast.cpp concat.cpp conv2d-dw.cpp cpy.cpp cumsum.cpp element_wise.cpp fattn.cpp fattn-onednn.cpp fattn-qsa-rows.cpp
 fill.cpp gated_delta_net.cpp getrows.cpp ggml-sycl.cpp im2col.cpp norm.cpp pad.cpp repeat_back.cpp
-roll.cpp rope.cpp set.cpp set_rows.cpp softmax.cpp ssm_conv.cpp ssm_scan.cpp topk.cpp
+roll.cpp rope.cpp set.cpp set_rows.cpp softmax.cpp ssm_conv.cpp ssm_scan.cpp topk.cpp upscale.cpp
 dsv4-hc-kernels.hpp kv-cache-quant.hpp lightning-indexer-kernel.hpp top-k-mask-kernel.hpp top-k-rows-kernel.hpp
 """.split()
 

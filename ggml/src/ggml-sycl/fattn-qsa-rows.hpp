@@ -63,6 +63,7 @@ inline const char * reason_name(reason r) {
 struct plan {
     reason  why           = reason::NO_ROW_LIST;
     bool    accepted      = false;
+    bool    kv_nvfp4      = false;  // K and V are both NVFP4; else both F16
     int     head_dim      = 0;
     int     n_head        = 0;
     int     n_head_kv     = 0;
@@ -112,8 +113,10 @@ inline plan make_plan(const ggml_tensor * dst) {
     if (dst->op_params[5] != 0) {
         return decline(reason::PAGED);
     }
-    if ((q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_F16) || k->type != GGML_TYPE_F16 ||
-        v->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 || kv_rows->type != GGML_TYPE_I32 ||
+    // one form for K and V: the kernel reads both through one row reader
+    const bool kv_nvfp4 = k->type == GGML_TYPE_NVFP4;
+    if ((q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_F16) || (k->type != GGML_TYPE_F16 && !kv_nvfp4) ||
+        v->type != k->type || mask->type != GGML_TYPE_F16 || kv_rows->type != GGML_TYPE_I32 ||
         dst->type != GGML_TYPE_F32) {
         return decline(reason::TYPE);
     }
@@ -143,7 +146,7 @@ inline plan make_plan(const ggml_tensor * dst) {
         return decline(reason::SHAPE);
     }
     const size_t q_size = q->type == GGML_TYPE_F32 ? sizeof(float) : sizeof(ggml_fp16_t);
-    if (q->nb[0] != q_size || k->nb[0] != sizeof(ggml_fp16_t) || v->nb[0] != sizeof(ggml_fp16_t) ||
+    if (q->nb[0] != q_size || k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type) ||
         mask->nb[0] != sizeof(ggml_fp16_t) || kv_rows->nb[0] != sizeof(int32_t) || dst->nb[0] != sizeof(float) ||
         dst->nb[1] != dim * sizeof(float) || dst->nb[2] != dst->nb[1] * n_head || dst->nb[3] != dst->nb[2] * n_batch) {
         return decline(reason::LAYOUT);
@@ -152,6 +155,7 @@ inline plan make_plan(const ggml_tensor * dst) {
     plan p;
     p.why           = reason::ACCEPT;
     p.accepted      = true;
+    p.kv_nvfp4      = kv_nvfp4;
     p.head_dim      = (int) dim;
     p.n_head        = (int) n_head;
     p.n_head_kv     = (int) n_head_kv;

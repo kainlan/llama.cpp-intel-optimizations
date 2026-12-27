@@ -55,8 +55,8 @@ write_run_metadata() {
         printf "1\t06f8887a6\trestore unified-cache prompt headroom\tmemory/headroom accounting; keep if validated\n"
         printf "2\ta42a4c9a3\tharden unified-cache view ownership\townership fix; should keep unless tests contradict\n"
         printf "3\t129a04fcb\ttighten gpu performance gates\tgate-only; keep\n"
-        printf "4\tfeae906b4\trestore default MoE block graphlets\tsuspect default-on command graph path; must be opt-in until clean-boot proof\n"
-        printf "5\tf7a332578\tprefer MoE block graphlets for decode\tsuspect default-on command graph path; must be opt-in until clean-boot proof\n"
+        printf "4\tfeae906b4\trestore default MoE block graphlets\tsuspect default-on command graph path; must be opt-in until the gates prove it\n"
+        printf "5\tf7a332578\tprefer MoE block graphlets for decode\tsuspect default-on command graph path; must be opt-in until the gates prove it\n"
     } > "$suspects"
 }
 

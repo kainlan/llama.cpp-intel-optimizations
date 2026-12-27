@@ -105,7 +105,7 @@ _PARAMS = "inline llama_context_params llama_load_measure_context_params(const l
 _SHAPE = (
     "inline llama_load_measure_shape llama_load_measure_shape_resolve(uint32_t n_ctx_hint, uint32_t n_ubatch_hint, "
     "uint32_t n_ctx_train, uint32_t n_rs_seq_hint = 0, enum llama_context_type ctx_type_hint = "
-    "LLAMA_CONTEXT_TYPE_DEFAULT)"
+    "LLAMA_CONTEXT_TYPE_DEFAULT, uint32_t kv_hint = 0)"
 )
 _SHAPE_FALLBACK = "const uint32_t n_ubatch = n_ubatch_hint != 0 ? n_ubatch_hint : llama_auto_ubatch_ladder[0];"
 _SHAPE_N_CTX = "const uint32_t n_ctx = llama_load_measure_n_ctx(named ? n_ctx_hint : 0, n_ctx_train);"
@@ -698,6 +698,8 @@ def kv_shape_ok(code: str) -> bool:
         "shape.n_seq_max = params.n_seq_max;",
         "shape.kv_unified = params.kv_unified;",
         "shape.swa_full = params.swa_full;",
+        "shape.type_k = (uint8_t) params.type_k;",
+        "shape.type_v = (uint8_t) params.type_v;",
     ]
     return all(b.count(z(w)) == 1 for w in want) and b.count("shape.") == len(want)
 
@@ -710,6 +712,7 @@ def test_the_kv_shape_is_the_contexts():
         ("shape.n_ctx = params.n_ctx;", "shape.n_ctx = 512;"),
         ("shape.swa_full = params.swa_full;", "shape.swa_full = false;"),
         ("shape.n_seq_max = params.n_seq_max;", "shape.n_seq_max = 1;"),
+        ("shape.type_v = (uint8_t) params.type_v;", "shape.type_v = (uint8_t) params.type_k;"),
     ]:
         assert not kv_shape_ok(code.replace(b, mutate(b, old, new), 1)), f"mutant {old!r} slipped through"
 
@@ -1231,7 +1234,8 @@ def inventory_shape_ok(model_code: str) -> bool:
           "hparams.n_ctx_train).n_ubatch;") in model_code
         and model_code.count(z("inventory.n_ubatch_measure =")) == 1
         and helper.endswith(z("{ return llama_load_measure_shape_resolve(model.get_n_ctx_hint(), "
-                              "model.get_n_ubatch_hint(), model.hparams.n_ctx_train, model.get_n_rs_seq_hint(), model.get_ctx_type_hint()); }"))
+                              "model.get_n_ubatch_hint(), model.hparams.n_ctx_train, model.get_n_rs_seq_hint(), "
+                              "model.get_ctx_type_hint(), model.get_kv_hint()); }"))
     )
 
 
@@ -1250,6 +1254,7 @@ def test_the_inventory_carries_the_measured_micro_batch():
     assert not inventory_shape_ok(code.replace(helper, mutate(helper, "model.get_n_rs_seq_hint()", "0"), 1))
     assert not inventory_shape_ok(
         code.replace(helper, mutate(helper, "model.get_ctx_type_hint()", "LLAMA_CONTEXT_TYPE_DEFAULT"), 1))
+    assert not inventory_shape_ok(code.replace(helper, mutate(helper, "model.get_kv_hint()", "0"), 1))
 
 
 def test_mutant_measure_rides_the_envelope_again_fails():

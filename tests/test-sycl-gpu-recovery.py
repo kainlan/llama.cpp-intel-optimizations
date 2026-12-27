@@ -20,16 +20,22 @@ PREFIX = f'xe {PCI}: [drm] Tile0: GT0: '
 PASS = f'# bench-guard: VALID pci={PCI} card=card0\nEXACT pci={PCI} words=65536\n'
 
 
-def triple(engine):
+def triple(engine, asid=12):
     num = 5 if engine == 'ccs' else 3
-    return [PREFIX + 'ASID: 12\n Faulted Address: 0xabcd FaultType: 0 AccessType: 0 FaultLevel: 4 '
+    return [PREFIX + f'ASID: {asid}\n Faulted Address: 0xabcd FaultType: 0 AccessType: 0 FaultLevel: 4 '
             f'EngineClass: {num} {engine} EngineInstance: 0',
             PREFIX + 'Fault response: Unsuccessful -ENOENT',
             PREFIX + f'Engine reset: engine_class={engine}, logical_mask: 0x1, guc_id=6, state=0x289']
 
 
-START = ['Linux version 7.1', 'wPre[123]: segfault at 123']
-HISTORY = [*START, *triple('ccs'), *triple('bcs'), 'traps: smoke[45] general protection fault ip:abc', *triple('bcs')]
+def interleaved(asid=12, other=None):
+    """Both engines fault before either reset, as on 2026-12-26 16:54:13."""
+    ccs, bcs = triple('ccs', asid), triple('bcs', other or asid)
+    return [*ccs[:2], *bcs[:2], ccs[2], bcs[2]]
+
+
+START = ['Linux version 7.1']
+HISTORY = [*START, *triple('bcs', 11), *interleaved(12), *triple('ccs', 13), *triple('bcs', 13)]
 
 
 def records(messages):
@@ -41,18 +47,28 @@ class Recovery(unittest.TestCase):
     def test_clean_hour_and_device(self):
         entries = records(HISTORY)
         boundary = recovery.HOUR + int(entries[-1]['__MONOTONIC_TIMESTAMP'])
-        self.assertEqual(len(recovery.classify(entries, 'boot', PCI, boundary)['resets']), 3)
+        self.assertEqual(len(recovery.classify(entries, 'boot', PCI, boundary)['resets']), 5)
         for boot, pci, now in [('boot', PCI, boundary - 1), ('other', PCI, boundary),
                                ('boot', '0000:09:00.0', boundary)]:
             with self.subTest(boot=boot, pci=pci, now=now), self.assertRaises(recovery.Refused):
                 recovery.classify(entries, boot, pci, now)
 
     def test_incomplete_or_unexplained(self):
-        for bad in [[], START, HISTORY[1:], HISTORY[:-1], [HISTORY[0], *HISTORY[2:]],
+        fault, response, reset = triple('bcs')
+        for bad in [[], START, HISTORY[1:], HISTORY[:-1],
+                    # Each part of the triple is necessary, and in this order.
+                    [*START, reset], [*START, fault, response], [*START, fault, reset], [*START, response, reset],
+                    [*START, response, fault, reset], [*START, fault, response, response, reset],
+                    [*START, fault, response, reset, reset],
+                    # A bad address in a live process.
+                    [*START, fault, response.replace('ENOENT', 'EINVAL'), reset],
+                    [*START, fault, response, reset.replace('0x289', '0x1')],
+                    [*START, fault, response, triple('ccs')[2]], [*START, fault.replace('Level: 4', 'Level: 1')],
+                    [*START, fault, response, reset.replace(PCI, '0000:09:00.0')],
                     [*START, *triple('bcs'), *triple('bcs')], [*START, *triple('vcs')],
-                    [*START, *triple('ccs'), *[m.replace('ASID: 12', 'ASID: 13') for m in triple('bcs')]],
-                    [*HISTORY, START[1]], [*HISTORY, 'GT reset'], [*HISTORY, 'GPU hang'],
-                    [*HISTORY, 'CAT error'], [*HISTORY, 'job timed out'], [*HISTORY, 'Oops']]:
+                    [*START, *interleaved(12, 13)], [*START, fault, triple('ccs')[0], response, response],
+                    *[[*HISTORY, line] for line in ('GT reset', 'GPU hang', 'CAT error', 'job timed out', 'Oops',
+                                                    'Out of memory: Killed process 1')]]:
             with self.subTest(bad=bad), self.assertRaises(recovery.Refused):
                 recovery.classify(records(bad), 'boot', PCI, 2 * recovery.HOUR)
         entries = records([*START, *triple('bcs')])
@@ -64,12 +80,12 @@ class Recovery(unittest.TestCase):
         quiet = 'S 1 1 - systemd\nS 2 3 - Paseo Daemon\n'
         for rows, reason in [('', 'no process list'), ('S 1', 'incomplete process row'),
                              (quiet + 'S 4 5 - llama-cli', 'GPU consumer active'),
-                             (quiet + 'D 6 7 jbd2_log_wait_commit Paseo Daemon',
-                              'uninterruptible task: pid=6 tid=7 wchan=jbd2_log_wait_commit comm=Paseo Daemon'),
+                             (quiet + 'D 6 7 jbd2_log_wait_commit llama-bench', 'uninterruptible task: pid=6 tid=7'),
                              (quiet + 'D 8 9 dma_fence_wait worker', 'uninterruptible task: pid=8 tid=9')]:
             with self.subTest(rows=rows), self.assertRaisesRegex(recovery.Refused, reason):
                 recovery.check_processes(rows)
         recovery.check_processes(quiet)
+        recovery.check_processes(quiet + 'D 6 7 jbd2_log_wait_commit Paseo Daemon')
 
     def test_guard_and_exact_result(self):
         recovery.check_result(0, PASS, PCI)
@@ -105,6 +121,31 @@ class Recovery(unittest.TestCase):
                         self.assertFalse(receipt.exists())
                         self.assertEqual(run.call_count, 1)  # Compile only.
 
+    def test_only_a_passed_attempt_can_be_replaced(self):
+        old = recovery.classify(records(HISTORY[:4]), 'boot', PCI, 2 * recovery.HOUR)
+        new = recovery.classify(records(HISTORY), 'boot', PCI, 2 * recovery.HOUR)
+        for content, action, rc, attempts in [(None, 'qualify', 0, 1), (json.dumps(old), 'qualify', 0, 1),
+                                              (json.dumps(new), 'qualify', 0, 0), ('NOT QUALIFIED\n', 'qualify', 1, 0),
+                                              (json.dumps(new), 'verify', 0, 0), (json.dumps(old), 'verify', 1, 0),
+                                              ('NOT QUALIFIED\n', 'verify', 1, 0), (None, 'verify', 1, 0)]:
+            with self.subTest(content=content, action=action), tempfile.TemporaryDirectory() as tmp:
+                receipt = Path(tmp) / 'receipt'
+                if content is not None:
+                    receipt.write_text(content)
+                env = {'TMPDIR': tmp, 'ONEAPI_DEVICE_SELECTOR': recovery.SELECTOR}
+                with patch.dict(recovery.os.environ, env, clear=True), \
+                        patch.object(recovery.sys, 'argv', ['recover', action]), \
+                        patch.object(recovery, 'snapshot', return_value=new), \
+                        patch.object(recovery, 'receipt_path', return_value=receipt), \
+                        patch.object(recovery.signal, 'signal'), patch('builtins.print'), \
+                        patch.object(recovery, 'qualify',
+                                     side_effect=lambda w, r, b: r.write_text(json.dumps(b))) as qualify:
+                    if rc:
+                        self.assertRaises(recovery.Refused, recovery.main)
+                    else:
+                        recovery.main()
+                    self.assertEqual(qualify.call_count, attempts)
+
     def test_interrupted_or_orphaned_guard_retains_lock(self):
         for exception, sessions in [(KeyboardInterrupt(), '1'), (None, '1 42'), (None, ''), (None, '1 13')]:
             with self.subTest(sessions=sessions), patch.object(recovery, 'shell', return_value='/fake/.git') as shell, \
@@ -134,23 +175,20 @@ class Recovery(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     recovery.receipt_path('boot1').touch(exist_ok=False)
 
-    def test_preflight_is_opt_in_and_narrow(self):
+    def test_preflight_uses_a_verified_receipt(self):
         # Stub the receipt verifier: no system journal, selector enumeration or GPU operations.
         script = '''
             source "$1"
             sycl_preflight_journal_has_current_boot_gpu_faults() { return 0; }
+            sycl_preflight_b50_sysfs_bad() { return 1; }
             sycl_preflight_uninterruptible_gpu_work() { :; }
             sycl_preflight_external_gpu_consumers() { :; }
             python3() { [[ $3 == verify && $verified == yes ]]; }
-            unset ONEAPI_DEVICE_SELECTOR
-            if [[ $4 != unset ]]; then export ONEAPI_DEVICE_SELECTOR=$4; fi
-            SYCL_PREFLIGHT_USE_RECOVERY=$2 verified=$3 sycl_gpu_preflight_check "$5"
+            verified=$2 sycl_gpu_preflight_check "$3"
         '''
-        s = recovery.SELECTOR
-        for args, rc in [(('1', 'yes', s, s), 0), (('0', 'yes', s, s), 4), (('1', 'no', s, s), 4),
-                         (('1', 'yes', 'unset', s), 4), (('1', 'yes', '', s), 4), (('1', 'yes', s, 'opencl:0'), 4),
-                         (('1', 'yes', s, 'level_zero:1'), 4), (('1', 'yes', 'level_zero:0,1', s), 4),
-                         (('1', 'yes', 'level_zero:gpu', 'level_zero:gpu'), 4)]:
+        for args, rc in [(('yes', 'level_zero:0'), 0), (('yes', 'level_zero:0,1'), 0), (('no', 'level_zero:0'), 4),
+                         (('no', 'level_zero:0,1'), 4), (('yes', 'level_zero:1'), 4), (('yes', 'level_zero:gpu'), 4),
+                         (('yes', 'level_zero:0,1,2'), 4)]:
             with self.subTest(args=args):
                 command = ['bash', '-euc', script, '_', SCRIPTS / 'sycl-gpu-preflight.sh', *args]
                 self.assertEqual(subprocess.run(command, check=False, capture_output=True).returncode, rc)

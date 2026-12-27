@@ -27,6 +27,7 @@
 #include "moe-control-plan.hpp"
 #include "moe-mmid-workspace.hpp"
 #include "moe-scratch-admission.hpp"
+#include "nvfp4-row.hpp"
 #include "pinned-pool.hpp"
 #include "residency-plan.hpp"
 #include "tlsf-allocator.hpp"
@@ -580,6 +581,15 @@ enum class multi_gpu_mode : uint8_t {
     HYBRID = 2,  // Layer parallelism for dense + expert parallelism for MoE (default)
 };
 
+// Bytes of one unpadded row of `n` elements in a K/V of `type` (a ggml_type): whole blocks for NVFP4, and the f16
+// size for everything else, which is what the load plans with for any other -ctk/-ctv type.
+inline size_t kv_row_bytes(int32_t type, int64_t n) {
+    if (type == GGML_TYPE_NVFP4) {
+        return static_cast<size_t>((n + nvfp4::BLOCK_VALUES - 1) / nvfp4::BLOCK_VALUES) * nvfp4::BLOCK_BYTES;
+    }
+    return static_cast<size_t>(n) * sizeof(ggml_fp16_t);
+}
+
 // llama.cpp-3aos: the ONE per-layer KV byte formula every SYCL KV-sizing path
 // must share. Before this ticket, placement_kv_info::kv_bytes_per_swa_layer()
 // (input-side estimation, used while a plan is being built) and
@@ -650,10 +660,12 @@ inline size_t kv_layer_bytes_for_kind(uint8_t  kind,
                                       uint32_t n_ubatch,
                                       uint32_t n_seq_max,
                                       bool     kv_unified,
-                                      bool     swa_full) {
+                                      bool     swa_full,
+                                      int32_t  type_k = GGML_TYPE_F16,
+                                      int32_t  type_v = GGML_TYPE_F16) {
     // The cell arithmetic, and the K/V byte rule, are the one pair of functions
     // the region fit's slots use too (kv-runtime-demotion.hpp); this is the
-    // load-time estimate, which has no context to ask: an f16 shape, unpadded.
+    // load-time estimate, which has no context to ask: the context's K/V types, unpadded.
     static_assert(static_cast<int>(KV_CELLS_FULL) == static_cast<int>(GGML_SYCL_KV_LAYER_FULL) &&
                       static_cast<int>(KV_CELLS_SWA) == static_cast<int>(GGML_SYCL_KV_LAYER_SWA) &&
                       static_cast<int>(KV_CELLS_SHARED) == static_cast<int>(GGML_SYCL_KV_LAYER_SHARED),
@@ -663,11 +675,9 @@ inline size_t kv_layer_bytes_for_kind(uint8_t  kind,
     layer.n_embd_v_gqa = v_width;
     layer.has_kv       = 1;
     const size_t cells = kv_layer_cells(kind, n_ctx, n_ubatch, n_seq_max, kv_unified, swa_full, n_swa);
-    // The row-size lambda restates ggml_row_size for f16 so this header needs no
-    // ggml-base; test-sycl-kv-layer-sizing sweeps it against the real ggml_row_size.
-    return kv_layer_tensor_bytes(
-        layer, GGML_TYPE_F16, GGML_TYPE_F16, cells, /*pad_to=*/1,
-        [](int32_t, int64_t n_elements) { return static_cast<size_t>(n_elements) * sizeof(ggml_fp16_t); });
+    // kv_row_bytes() restates ggml_row_size so this header needs no ggml-base;
+    // test-sycl-kv-layer-sizing (f16) and test-sycl-kv-nvfp4-plan (NVFP4) sweep it.
+    return kv_layer_tensor_bytes(layer, type_k, type_v, cells, /*pad_to=*/1, kv_row_bytes);
 }
 
 // The inventory supplies kind and both widths together, one entry per slot (including shared and host-only
@@ -739,6 +749,10 @@ struct placement_kv_info {
     // ggml-sycl.cpp) sets it, and so does a plan beside an announced draft
     // model (placement_open_target_context).
     bool                  kv_unified   = false;
+    // The K and V element types of the context (-ctk/-ctv), ggml_type: at load from the caller's hints
+    // (placement_kv_apply_hints), then the runtime transaction's. The indexer's cached keys are F16 whatever these say.
+    ggml_type             type_k           = GGML_TYPE_F16;
+    ggml_type             type_v           = GGML_TYPE_F16;
     // llama.cpp-uajm: mirrors llama_context_params::swa_full (include/llama.h).
     // When set, llama_kv_cache_iswa::llama_kv_cache_iswa()
     // (src/llama-kv-cache-iswa.cpp) allocates every SWA layer at size_base
@@ -959,7 +973,7 @@ struct placement_kv_info {
         // n_swa/n_ubatch/n_seq_max/kv_unified/swa_full) so the arithmetic
         // lives in exactly one place, matching kv_bytes_per_swa_layer() below.
         return kv_layer_bytes_for_kind(GGML_SYCL_KV_LAYER_FULL, n_embd_k_gqa, n_embd_v_gqa, ctx, n_swa, n_ubatch,
-                                       n_seq_max, kv_unified, swa_full);
+                                       n_seq_max, kv_unified, swa_full, type_k, type_v);
     }
 
     size_t kv_bytes_per_swa_layer() const { return kv_bytes_per_swa_layer(n_ctx); }
@@ -979,9 +993,10 @@ struct placement_kv_info {
         // width (Gemma 4 E4B) is instead sized per-layer by
         // kv_bytes_for_layer() below once layer_kind/layer_k_width/
         // layer_v_width are populated.
-        // Tensor per layer: K=[n_embd_k_gqa, size_swa] + V=[n_embd_v_gqa, size_swa], both fp16.
+        // Tensor per layer: K=[n_embd_k_gqa, size_swa] + V=[n_embd_v_gqa, size_swa], of type_k and type_v.
         return kv_layer_bytes_for_kind(GGML_SYCL_KV_LAYER_SWA, n_embd_k_gqa, n_embd_v_gqa, ctx, n_swa,
-                                       ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, swa_full);
+                                       ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, swa_full, type_k,
+                                       type_v);
     }
 
     // llama.cpp-3aos: the one per-layer source of truth -- both the
@@ -1006,7 +1021,8 @@ struct placement_kv_info {
         }
         if (has_per_layer_kv_truth(slot)) {
             return kv_layer_bytes_for_kind(layer_kind[slot], layer_k_width[slot], layer_v_width[slot], ctx, n_swa,
-                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, swa_full) +
+                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, swa_full, type_k,
+                                           type_v) +
                    kv_idx_bytes_for_layer_at(slot, ctx, ubatch);
         }
         if (kv_shape_slot_count(layer_kind, layer_k_width, layer_v_width) != 0) {
@@ -1044,6 +1060,15 @@ struct placement_kv_info {
         return bytes;
     }
 };
+
+// What a load is told about its context's KV (ggml_sycl_tensor_inventory::kv_decode_room_hints): the decode room's
+// bits, and the K and V types. A load told of no NVFP4 sizes both as F16. The runtime context transaction sets the
+// context's own types later.
+inline void placement_kv_apply_hints(placement_kv_info & kv, uint8_t hints) {
+    kv.decode_room_hints = hints;
+    kv.type_k            = (hints & KV_DECODE_ROOM_HINT_NVFP4) != 0 ? GGML_TYPE_NVFP4 : GGML_TYPE_F16;
+    kv.type_v            = kv.type_k;
+}
 
 // The slot-to-layer map the planner keeps, from the one an inventory carries (its kv_layer_phys).
 // The map is accepted only when it has one entry per KV slot (kv_layer_phys_count == kv_layer_count) and every entry is
@@ -1468,6 +1493,9 @@ struct placement_plan {
     // llama.cpp-uajm: mirrors placement_kv_info::swa_full -- see that
     // field's comment. Default false matches common's default.
     bool                         planner_swa_full         = false;
+    // Mirrors placement_kv_info::type_k/type_v.
+    ggml_type                                  planner_type_k           = GGML_TYPE_F16;
+    ggml_type                                  planner_type_v           = GGML_TYPE_F16;
     bool                         planner_n_ctx_is_runtime = false;
     // llama.cpp-o3a0: max query-head count across all oneDNN-eligible layers,
     // split by attention window class and threaded from
@@ -1782,7 +1810,7 @@ struct placement_plan {
         if (has_per_layer_kv_truth(slot)) {
             return kv_layer_bytes_for_kind(layer_kind[slot], layer_k_width[slot], layer_v_width[slot], planner_n_ctx,
                                            planner_n_swa, planner_n_ubatch, planner_n_seq_max, planner_kv_unified,
-                                           planner_swa_full) +
+                                           planner_swa_full, planner_type_k, planner_type_v) +
                    kv_idx_size_for_layer(slot);
         }
         if (kv_shape_slot_count(layer_kind, layer_k_width, layer_v_width) != 0) {
@@ -2593,8 +2621,8 @@ struct placement_plan {
 };
 
 // The input of kv_decode_room_plan() for `plan` on `device_id`, after the KV phase and the KV context room: `remaining`
-// is what the routed experts would get, `pack_bound` at most what they charge (SIZE_MAX = unknown). Rows are f16, the
-// load-time KV estimate's type.
+// is what the routed experts would get, `pack_bound` at most what they charge (SIZE_MAX = unknown). K and V rows are of
+// the context's types (kv_info.type_k/type_v), the indexer keys' f16.
 inline kv_decode_room_input placement_kv_decode_room_input(const placement_plan &    plan,
                                                            const placement_kv_info & kv_info,
                                                            int                       device_id,
@@ -2622,9 +2650,9 @@ inline kv_decode_room_input placement_kv_decode_room_input(const placement_plan 
         s.kv_bytes =
             kv_info.kv_bytes_for_layer_at(static_cast<uint32_t>(i), in.n_ctx_context, kv_info.kv_context_n_ubatch);
         s.kv_device                       = plan.get_kv_device(slot);
-        s.k_row   = (shape ? kv_info.layer_k_width[i] : kv_info.n_embd_k_gqa) * sizeof(ggml_fp16_t);
-        s.v_row   = (shape ? kv_info.layer_v_width[i] : kv_info.n_embd_v_gqa) * sizeof(ggml_fp16_t);
-        s.idx_row = (shape ? kv_info.idx_k_width(static_cast<uint32_t>(i)) : 0) * sizeof(ggml_fp16_t);
+        s.k_row   = kv_row_bytes(kv_info.type_k, shape ? kv_info.layer_k_width[i] : kv_info.n_embd_k_gqa);
+        s.v_row   = kv_row_bytes(kv_info.type_v, shape ? kv_info.layer_v_width[i] : kv_info.n_embd_v_gqa);
+        s.idx_row = kv_row_bytes(GGML_TYPE_F16, shape ? kv_info.idx_k_width(static_cast<uint32_t>(i)) : 0);
     }
     return in;
 }

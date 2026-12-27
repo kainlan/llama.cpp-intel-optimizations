@@ -1071,6 +1071,9 @@ struct llama_model {
 
     ggml_backend_dev_t dev_layer(int il) const;
 
+    // dev_layer(), or null for a model whose layers no load has placed
+    ggml_backend_dev_t find_dev_layer(int il) const;
+
     // whether the device layer il is placed on is a SYCL device
     bool dev_layer_is_sycl(int il) const;
     ggml_backend_dev_t dev_output() const;

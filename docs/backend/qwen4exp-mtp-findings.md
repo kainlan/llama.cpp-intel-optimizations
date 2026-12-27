@@ -506,3 +506,23 @@ Memory of the draft context at the default context: 934 MiB of compute buffer on
 
 Raw logs, not in git: `.codescout/measurements/q4i-1cvc-cpu`, `.codescout/measurements/q4i-1cvc-b70-kpool-9fa93ad48f` and
 `.codescout/measurements/q4i-1yvn-a-arms5-fae10baf3e` in the main checkout.
+
+## Why drafting is opt-in
+
+Decision of 2026-12-26 (llama.cpp-17ri): without `--spec-type`, a Qwen4 file with an MTP head decodes plainly.
+`--spec-type draft-mtp` turns drafting on.
+
+A default that drafts was built on the branch `q4i-17ri`, with a gate that stops drafting for a while when the target takes
+too few drafts. It is not on master. Measured with `llama-cli` at `e27b561b70` (B70, Q8_0, 256 tokens, no build running, each
+prompt in both orders); generation time in seconds:
+
+| prompt | drafting default | `--spec-type none` | drafts accepted |
+|---|---|---|---|
+| chat | 7.25 / 6.90 | 5.97 / 5.89 | 0.56 |
+| 4457 tokens | 8.15 / 7.12 | 6.06 / 5.98 | 0.57 |
+
+The default lost all four pairs: about 19 % more time on chat and about 27 % on the long prompt. The long prompt itself also
+took longer, 13.85 and 12.77 s against 11.98 and 11.59 s. The gain of 1.08x above is for the code prompt, where the target
+takes most drafts.
+
+Raw logs, not in git: `.codescout/measurements/q4i-gate2-e27b561b70` in the main checkout.

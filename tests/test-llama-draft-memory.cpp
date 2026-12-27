@@ -532,9 +532,8 @@ int main(int argc, char ** argv) {
         }
     }
 
-    // What the announcement measures of the draft model of a run's params. The planner that places a draft charges its
-    // KV as F16 whatever type it is given (kv_layer_bytes_for_kind), so a draft with -ctkd q8_0 -ctvd q8_0 is announced
-    // as large as with F16.
+    // What the announcement measures of the draft model of a run's params. The planner that places a draft charges every
+    // K/V type but NVFP4 as F16 (kv_row_bytes), so a draft with -ctkd q8_0 -ctvd q8_0 is announced as large as with F16.
     {
         common_params params;
         params.speculative.draft.mparams.path = path_own;

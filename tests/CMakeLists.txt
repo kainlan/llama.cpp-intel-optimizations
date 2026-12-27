@@ -698,6 +698,28 @@ llama_build_and_test(test-sycl-qwen4-decode-gdn-plan.cpp LABEL "sycl hostonly" L
 target_include_directories(test-sycl-qwen4-decode-gdn-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src
                                                                   ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
 
+# An NVFP4 KV cache (llama.cpp-o6kh): the block ggml-sycl/nvfp4-row.hpp computes against ggml's quantizer, and the
+# planner's bytes for a quantized layer. It loads the backend library and opens no device.
+if (GGML_SYCL AND NOT GGML_BACKEND_DL)
+    llama_build(test-sycl-kv-nvfp4-plan.cpp)
+    target_include_directories(test-sycl-kv-nvfp4-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src
+                                                               ${PROJECT_SOURCE_DIR}/ggml/src/ggml-sycl)
+    target_link_libraries(test-sycl-kv-nvfp4-plan PRIVATE ggml-sycl)
+    target_compile_definitions(test-sycl-kv-nvfp4-plan PRIVATE $<TARGET_PROPERTY:ggml-sycl,COMPILE_DEFINITIONS>)
+    if (TARGET IntelSYCL::SYCL_CXX)
+        target_link_libraries(test-sycl-kv-nvfp4-plan PRIVATE IntelSYCL::SYCL_CXX)
+    else()
+        target_include_directories(test-sycl-kv-nvfp4-plan PRIVATE ${SYCL_INCLUDE_DIR})
+        target_compile_options(test-sycl-kv-nvfp4-plan PRIVATE "-fsycl")
+        target_link_options(test-sycl-kv-nvfp4-plan PRIVATE "-fsycl")
+    endif()
+    llama_test(test-sycl-kv-nvfp4-plan)
+    set_tests_properties(test-sycl-kv-nvfp4-plan PROPERTIES
+        LABELS "sycl;hostonly"
+        ENVIRONMENT "LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        TIMEOUT 120)
+endif()
+
 # The in-place compaction the unified cache's deferred-free walks drop their ready entries with: one pass, survivors in
 # order, each drop destroyed as soon as its visit returns true. ggml-sycl/vector-compact.hpp includes only the standard
 # library, so the test links nothing: no SYCL runtime is loaded and no device is opened.
@@ -2093,7 +2115,7 @@ if (NOT WIN32)
     if (Python3_Interpreter_FOUND)
         add_test(NAME test-sycl-gpu-recovery
             COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-gpu-recovery.py)
-        set_tests_properties(test-sycl-gpu-recovery PROPERTIES LABELS "sycl;source;hostonly")
+        set_tests_properties(test-sycl-gpu-recovery PROPERTIES LABELS "python;sycl;source;hostonly")
     endif()
 
     # sycl-decode-mode-capture unit tests (plan task S4, llama.cpp-gvu7): the

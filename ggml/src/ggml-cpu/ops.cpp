@@ -8,6 +8,10 @@
 #include "unary-ops.h"
 #include "vec.h"
 
+#define GGML_COMMON_IMPL_C  // kvalues_fp4
+#include "ggml-common.h"
+#include "ggml-quants.h"
+
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
@@ -9058,11 +9062,91 @@ static bool ggml_flash_attn_f16_rows_enabled() {
     return enabled;
 }
 
+#if defined(__AVX2__)
+// The doubled values of the two sub-blocks whose 16 bytes start at qs: sub[0] the first, sub[1] the second. A
+// sub-block has 8 bytes: their low nibbles are its first 8 values, their high nibbles its last 8.
+static inline void ggml_flash_attn_nvfp4_unpack(const uint8_t * qs, __m128i sub[2]) {
+    const __m128i values = _mm_loadu_si128((const __m128i *) kvalues_fp4);
+    const __m128i low    = _mm_set1_epi8(0x0f);
+    const __m128i x      = _mm_loadu_si128((const __m128i *) qs);
+    const __m128i lo     = _mm_shuffle_epi8(values, _mm_and_si128(x, low));
+    const __m128i hi     = _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(x, 4), low));
+
+    sub[0] = _mm_unpacklo_epi64(lo, hi);
+    sub[1] = _mm_unpackhi_epi64(lo, hi);
+}
+#endif
+
+// n NVFP4 values to F32: the values dequantize_row_nvfp4 gives, a sub-block of 16 at a time on AVX2.
+static void ggml_flash_attn_nvfp4_to_f32(const void * src, float * dst, int64_t n) {
+    const block_nvfp4 * x = (const block_nvfp4 *) src;
+#if defined(__AVX2__)
+    for (int64_t i = 0; i < n / QK_NVFP4; ++i) {
+        for (int pair = 0; pair < 2; ++pair) {
+            __m128i sub[2];
+            ggml_flash_attn_nvfp4_unpack(x[i].qs + 16 * pair, sub);
+            for (int j = 0; j < 2; ++j) {
+                const __m256 d = _mm256_set1_ps(GGML_CPU_UE4M3_TO_FP32(x[i].d[2 * pair + j]));
+                float *      y = dst + i * QK_NVFP4 + (2 * pair + j) * QK_NVFP4_SUB;
+                const __m256 a = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(sub[j]));
+                const __m256 b = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(sub[j], 8)));
+                _mm256_storeu_ps(y, _mm256_mul_ps(a, d));
+                _mm256_storeu_ps(y + 8, _mm256_mul_ps(b, d));
+            }
+        }
+    }
+#else
+    dequantize_row_nvfp4(x, dst, n);
+#endif
+}
+
+#if defined(__AVX2__) && defined(__FMA__)
+// ggml_vec_dot_nvfp4_q8_0 of one 256-value key with count <= 4 queries, in its operation order. The key is unpacked
+// once for all of them.
+static void ggml_flash_attn_nvfp4_dot(const void * key,
+                                      const block_q8_0 (*query)[256 / QK8_0],
+                                      int     count,
+                                      float * score) {
+    const block_nvfp4 * x   = (const block_nvfp4 *) key;
+    const __m256i       one = _mm256_set1_epi16(1);
+    __m256 accum[4]         = { _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps() };
+    for (int i = 0; i < 256 / QK_NVFP4; ++i) {
+        __m256i q4[2];
+        float   d4[4];
+        for (int pair = 0; pair < 2; ++pair) {
+            __m128i sub[2];
+            ggml_flash_attn_nvfp4_unpack(x[i].qs + 16 * pair, sub);
+            q4[pair]         = _mm256_set_m128i(sub[1], sub[0]);
+            d4[2 * pair]     = GGML_CPU_UE4M3_TO_FP32(x[i].d[2 * pair]);
+            d4[2 * pair + 1] = GGML_CPU_UE4M3_TO_FP32(x[i].d[2 * pair + 1]);
+        }
+        for (int b = 0; b < count; ++b) {
+            const block_q8_0 * y = query[b] + 2 * i;
+            for (int pair = 0; pair < 2; ++pair) {
+                const __m256i q8 = _mm256_loadu_si256((const __m256i *) y[pair].qs);
+                const __m256i p  = _mm256_madd_epi16(
+                    _mm256_maddubs_epi16(_mm256_sign_epi8(q4[pair], q4[pair]), _mm256_sign_epi8(q8, q4[pair])), one);
+                const float  dy = GGML_CPU_FP16_TO_FP32(y[pair].d);
+                const __m256 d  = _mm256_set_m128(_mm_set1_ps(d4[2 * pair + 1] * dy), _mm_set1_ps(d4[2 * pair] * dy));
+                accum[b]        = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(p), accum[b]);
+            }
+        }
+    }
+    for (int b = 0; b < count; ++b) {
+        __m128 r = _mm_add_ps(_mm256_extractf128_ps(accum[b], 1), _mm256_castps256_ps128(accum[b]));
+        r        = _mm_add_ps(r, _mm_movehl_ps(r, r));
+        r        = _mm_add_ss(r, _mm_movehdup_ps(r));
+        score[b] = _mm_cvtss_f32(r);
+    }
+}
+#endif
+
 // Interleave adjacent queries of one head without changing any row's online softmax order.
 // Unlike the tiled kernel, no KV block maximum or partial sum changes the rounding.
 // With row lists (ggml_flash_attn_ext_rows) each q slice reads the K and V rows its list names; without them there is
-// one slice, which reads every row.
-static void ggml_flash_attn_f16_rows_256(ggml_tensor * dst, int64_t first, int64_t last) {
+// one slice, which reads every row. K and V are both F16 or both NVFP4. NVFP4 keys are scored against Q in their
+// vec_dot type, and a value row is decoded once for the queries of a group, as one_chunk computes both.
+static void ggml_flash_attn_rows_256(ggml_tensor * dst, int64_t first, int64_t last) {
     const ggml_tensor * q       = dst->src[0];
     const ggml_tensor * k       = dst->src[1];
     const ggml_tensor * v       = dst->src[2];
@@ -9070,9 +9154,16 @@ static void ggml_flash_attn_f16_rows_256(ggml_tensor * dst, int64_t first, int64
     const ggml_tensor * kv_rows = dst->src[5];
     const float         scale   = ggml_get_op_params_f32(dst, 0);
     const int64_t       n_cols  = kv_rows ? kv_rows->ne[0] : k->ne[1];
+    const bool          packed  = k->type == GGML_TYPE_NVFP4;
 
     constexpr int D = 256;
     constexpr int B = 4;
+
+#if !(defined(__AVX2__) && defined(__FMA__))
+    const ggml_vec_dot_t packed_dot = packed ? ggml_get_type_traits_cpu(k->type)->vec_dot : nullptr;
+#endif
+    const ggml_from_float_t packed_q =
+        packed ? ggml_get_type_traits_cpu(ggml_get_type_traits_cpu(k->type)->vec_dot_type)->from_float : nullptr;
     while (first < last) {
         const int64_t       slice = first / (q->ne[1] * q->ne[2]);
         const int64_t       head  = first / q->ne[1] % q->ne[2];
@@ -9083,6 +9174,8 @@ static void ggml_flash_attn_f16_rows_256(ggml_tensor * dst, int64_t first, int64
         const int32_t *     cells =
             kv_rows ? (const int32_t *) ((const char *) kv_rows->data + slice * kv_rows->nb[1]) : nullptr;
         alignas(64) float   query[B][D];
+        block_q8_0          query_q8[B][D / QK8_0];
+        alignas(64) float   value[D];
         alignas(64) float   acc[B][D] = {};
         float               sum[B]    = {};
         float               maximum[B];
@@ -9091,21 +9184,49 @@ static void ggml_flash_attn_f16_rows_256(ggml_tensor * dst, int64_t first, int64
             maximum[b]        = -INFINITY;
             const char * data = (const char *) q->data + slice * q->nb[3] + head * q->nb[2] + (row + b) * q->nb[1];
             ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) data, query[b], D);
+            if (packed) {
+                packed_q(query[b], query_q8[b], D);
+            }
             masks[b] = (const ggml_fp16_t *) ((const char *) mask->data + slice % mask->ne[3] * mask->nb[3] +
                                               (row + b) * mask->nb[1]);
         }
         for (int64_t i = 0; i < n_cols; ++i) {
+            // most cells of a prompt are masked for the whole group: skip them before the key is read
+            float mask_val[B];
+            bool  visible = false;
+            for (int b = 0; b < count; ++b) {
+                mask_val[b] = GGML_CPU_FP16_TO_FP32(masks[b][i]);
+                visible     = visible || mask_val[b] != -INFINITY;
+            }
+            if (!visible) {
+                continue;
+            }
             // a padding entry (-1) is masked, name row 0 for it
             const int64_t cell = cells ? std::max<int32_t>(cells[i], 0) : i;
             const char *  key  = (const char *) k->data + kh * k->nb[2] + cell * k->nb[1];
             const char *  val  = (const char *) v->data + vh * v->nb[2] + cell * v->nb[1];
+            bool          decoded = false;
+#if defined(__AVX2__) && defined(__FMA__)
+            float packed_score[B];
+            if (packed) {
+                ggml_flash_attn_nvfp4_dot(key, query_q8, count, packed_score);
+            }
+#endif
             for (int b = 0; b < count; ++b) {
-                const float mv = GGML_CPU_FP16_TO_FP32(masks[b][i]);
+                const float mv = mask_val[b];
                 if (mv == -INFINITY) {
                     continue;
                 }
                 float score;
-                ggml_vec_dot_f16_f32(D, &score, 0, (const ggml_fp16_t *) key, 0, query[b], 0, 1);
+                if (packed) {
+#if defined(__AVX2__) && defined(__FMA__)
+                    score = packed_score[b];
+#else
+                    packed_dot(D, &score, 0, key, 0, query_q8[b], 0, 1);
+#endif
+                } else {
+                    ggml_vec_dot_f16_f32(D, &score, 0, (const ggml_fp16_t *) key, 0, query[b], 0, 1);
+                }
                 score *= scale;
                 score += mv;
 
@@ -9118,7 +9239,15 @@ static void ggml_flash_attn_f16_rows_256(ggml_tensor * dst, int64_t first, int64
                 } else {
                     vs = expf(score - maximum[b]);
                 }
-                ggml_vec_mad_f16_f32(D, acc[b], (const ggml_fp16_t *) val, vs);
+                if (packed) {
+                    if (!decoded) {
+                        ggml_flash_attn_nvfp4_to_f32(val, value, D);
+                        decoded = true;
+                    }
+                    ggml_vec_mad_f32(D, acc[b], value, vs);
+                } else {
+                    ggml_vec_mad_f16_f32(D, acc[b], (const ggml_fp16_t *) val, vs);
+                }
                 sum[b] = sum[b] * ms + vs;
             }
         }
@@ -9224,6 +9353,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
     GGML_ASSERT((                            q_to_vec_dot) && "fattn: unsupported K-type");
     GGML_ASSERT((v->type == GGML_TYPE_F32 || v_to_float  ) && "fattn: unsupported V-type");
+
+    // reference mode keeps the reference decode
+    const bool v_nvfp4 = v->type == GGML_TYPE_NVFP4 && !params->use_ref;
 
     int ith = params->ith;
 
@@ -9362,6 +9494,9 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             // V += v*expf(s - M)
             if (v->type == GGML_TYPE_F16) {
                 ggml_vec_mad_f16_f32(DV, VKQ32, (const ggml_fp16_t *) v_data, vs);
+            } else if (v_nvfp4) {
+                ggml_flash_attn_nvfp4_to_f32(v_data, V32, DV);
+                ggml_vec_mad_f32(DV, VKQ32, V32, vs);
             } else if (v_to_float) {
                 v_to_float(v_data, V32, DV);
                 ggml_vec_mad_f32(DV, VKQ32, V32, vs);
@@ -9935,10 +10070,11 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
         const ggml_tensor * mask     = dst->src[3];
         const bool use_rows = !use_ref && neq1 * neq3 >= 64 && (neq3 == 1 || kv_rows) && DK == 256 && DV == 256 &&
-                              q->type == GGML_TYPE_F16 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
-                              mask && mask->ne[2] == 1 && !dst->src[4] && !dst->src[6] && !dst->src[7] &&
-                              ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
-                              ggml_is_contiguous(dst) && ggml_flash_attn_f16_rows_enabled();
+                              q->type == GGML_TYPE_F16 && k->type == v->type &&
+                              (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_NVFP4) && mask && mask->ne[2] == 1 &&
+                              !dst->src[4] && !dst->src[6] && !dst->src[7] && ggml_get_op_params_f32(dst, 1) == 0.0f &&
+                              ggml_get_op_params_f32(dst, 2) == 0.0f && ggml_is_contiguous(dst) &&
+                              ggml_flash_attn_f16_rows_enabled();
         // Smaller chunks balance causal rows with different numbers of visible columns.
         const int64_t nth_scaled = int64_t(nth) * (use_rows ? 32 : 4);
         int64_t chunk_size = (nr + nth_scaled - 1) / nth_scaled;
@@ -9983,7 +10119,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             if (use_tiled) {
                 ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
             } else if (use_rows) {
-                ggml_flash_attn_f16_rows_256(dst, ir0, ir1);
+                ggml_flash_attn_rows_256(dst, ir0, ir1);
             } else {
                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0);
             }

@@ -57,6 +57,7 @@ static void rope_norm(const T *                x,
                       const int                s1,
                       const int                s2,
                       const int                n_dims,
+                      const int                n_offs,
                       const int32_t *          pos,
                       float                    freq_scale,
                       float                    ext_factor,
@@ -79,19 +80,20 @@ static void rope_norm(const T *                x,
     const int i  = row * ne0 + i0;
     const int i2 = channel0 * s2 + row0 * s1 + i0;
 
-    if (i0 >= n_dims) {
+    if (i0 < n_offs || i0 >= n_offs + n_dims) {
         *reinterpret_cast<sycl::vec<T, 2> *>(dst + i) = *reinterpret_cast<const sycl::vec<T, 2> *>(x + i2);
         return;
     }
 
-    const float theta_base = pos[channel0] * sycl::pow(theta_scale, i0 / 2.0f);
+    const int   iw         = i0 - n_offs;  // pair index inside the rotated window
+    const float theta_base = pos[channel0] * sycl::pow(theta_scale, iw / 2.0f);
 
-    const float freq_factor = has_ff ? freq_factors[i0 / 2] : 1.0f;
+    const float freq_factor = has_ff ? freq_factors[iw / 2] : 1.0f;
 
     float cos_theta;
     float sin_theta;
 
-    rope_yarn(theta_base / freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, &cos_theta, &sin_theta);
+    rope_yarn(theta_base / freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, &cos_theta, &sin_theta);
 
     const float x0 = x[i2 + 0];
     const float x1 = x[i2 + 1];
@@ -108,6 +110,7 @@ static void rope_neox(const T *                x,
                       const int                s1,
                       const int                s2,
                       const int                n_dims,
+                      const int                n_offs,
                       const int32_t *          pos,
                       const float              freq_scale,
                       const float              ext_factor,
@@ -130,26 +133,28 @@ static void rope_neox(const T *                x,
     const int i  = row * ne0 + i0 / 2;
     const int i2 = channel0 * s2 + row0 * s1 + i0 / 2;
 
-    if (i0 >= n_dims) {
+    if (i0 < n_offs || i0 >= n_offs + n_dims) {
         *reinterpret_cast<sycl::vec<T, 2> *>(dst + i + i0 / 2) =
             *reinterpret_cast<const sycl::vec<T, 2> *>(x + i2 + i0 / 2);
         return;
     }
 
-    const float theta_base = pos[channel0] * sycl::pow(theta_scale, i0 / 2.0f);
+    const int   iw         = i0 - n_offs;  // pair index inside the rotated window
+    const float theta_base = pos[channel0] * sycl::pow(theta_scale, iw / 2.0f);
 
-    const float freq_factor = has_ff ? freq_factors[i0 / 2] : 1.0f;
+    const float freq_factor = has_ff ? freq_factors[iw / 2] : 1.0f;
 
     float cos_theta;
     float sin_theta;
 
-    rope_yarn(theta_base / freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, &cos_theta, &sin_theta);
+    rope_yarn(theta_base / freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, &cos_theta, &sin_theta);
 
-    const float x0 = x[i2 + 0];
-    const float x1 = x[i2 + n_dims / 2];
+    // i and i2 point at channel i0 / 2; the pair starts at n_offs + iw / 2 = i0 / 2 + n_offs / 2
+    const float x0 = x[i2 + n_offs / 2];
+    const float x1 = x[i2 + n_offs / 2 + n_dims / 2];
 
-    dst[i + 0]          = x0 * cos_theta - x1 * sin_theta;
-    dst[i + n_dims / 2] = x0 * sin_theta + x1 * cos_theta;
+    dst[i + n_offs / 2]              = x0 * cos_theta - x1 * sin_theta;
+    dst[i + n_offs / 2 + n_dims / 2] = x0 * sin_theta + x1 * cos_theta;
 }
 
 template <typename T, bool has_ff>
@@ -161,6 +166,7 @@ static void rope_multi(const T *                x,
                        const size_t             s1,
                        const size_t             s2,
                        const int                n_dims,
+                       const int                n_offs,
                        const int32_t *          pos,
                        const float              freq_scale,
                        const float              ext_factor,
@@ -183,49 +189,51 @@ static void rope_multi(const T *                x,
     const int    idst      = (row_dst * ne0) + (i0 / 2);
     const size_t ix        = ((size_t) channel_x * s2) + ((size_t) row_x * s1) + (i0 / 2);
 
-    if (i0 >= n_dims) {
+    if (i0 < n_offs || i0 >= n_offs + n_dims) {
         *reinterpret_cast<sycl::vec<T, 2> *>(dst + idst + i0 / 2) =
             *reinterpret_cast<const sycl::vec<T, 2> *>(x + i0 / 2 + ix);
         return;
     }
 
+    const int iw        = i0 - n_offs;  // pair index inside the rotated window
     const int sect_dims = sections.v[0] + sections.v[1] + sections.v[2] + sections.v[3];
     const int sec_w     = sections.v[1] + sections.v[0];
-    const int sector    = (i0 / 2) % sect_dims;
+    const int sector    = (iw / 2) % sect_dims;
 
     float theta_base = 0.0;
     if (is_imrope) {
         if (sector % 3 == 1 && sector < 3 * sections.v[1]) {
-            theta_base = pos[channel_x + ne2 * 1] * sycl::pow(theta_scale, i0 / 2.0f);
+            theta_base = pos[channel_x + ne2 * 1] * sycl::pow(theta_scale, iw / 2.0f);
         } else if (sector % 3 == 2 && sector < 3 * sections.v[2]) {
-            theta_base = pos[channel_x + ne2 * 2] * sycl::pow(theta_scale, i0 / 2.0f);
+            theta_base = pos[channel_x + ne2 * 2] * sycl::pow(theta_scale, iw / 2.0f);
         } else if (sector % 3 == 0 && sector < 3 * sections.v[0]) {
-            theta_base = pos[channel_x] * sycl::pow(theta_scale, i0 / 2.0f);
+            theta_base = pos[channel_x] * sycl::pow(theta_scale, iw / 2.0f);
         } else {
-            theta_base = pos[channel_x + ne2 * 3] * sycl::pow(theta_scale, i0 / 2.0f);
+            theta_base = pos[channel_x + ne2 * 3] * sycl::pow(theta_scale, iw / 2.0f);
         }
     } else {
         if (sector < sections.v[0]) {
-            theta_base = pos[channel_x] * sycl::pow(theta_scale, i0 / 2.0f);
+            theta_base = pos[channel_x] * sycl::pow(theta_scale, iw / 2.0f);
         } else if (sector >= sections.v[0] && sector < sec_w) {
-            theta_base = pos[channel_x + ne2 * 1] * sycl::pow(theta_scale, i0 / 2.0f);
+            theta_base = pos[channel_x + ne2 * 1] * sycl::pow(theta_scale, iw / 2.0f);
         } else if (sector >= sec_w && sector < sec_w + sections.v[2]) {
-            theta_base = pos[channel_x + ne2 * 2] * sycl::pow(theta_scale, i0 / 2.0f);
+            theta_base = pos[channel_x + ne2 * 2] * sycl::pow(theta_scale, iw / 2.0f);
         } else if (sector >= sec_w + sections.v[2]) {
-            theta_base = pos[channel_x + ne2 * 3] * sycl::pow(theta_scale, i0 / 2.0f);
+            theta_base = pos[channel_x + ne2 * 3] * sycl::pow(theta_scale, iw / 2.0f);
         }
     }
 
-    const float freq_factor = has_ff ? freq_factors[i0 / 2] : 1.0f;
+    const float freq_factor = has_ff ? freq_factors[iw / 2] : 1.0f;
     float       cos_theta;
     float       sin_theta;
-    rope_yarn(theta_base / freq_factor, freq_scale, corr_dims, i0, ext_factor, attn_factor, &cos_theta, &sin_theta);
-    const float x0 = x[ix + 0];
-    const float x1 = x[ix + n_dims / 2];
+    rope_yarn(theta_base / freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, &cos_theta, &sin_theta);
+    // idst and ix point at channel i0 / 2; the pair starts at n_offs + iw / 2 = i0 / 2 + n_offs / 2
+    const float x0 = x[ix + n_offs / 2];
+    const float x1 = x[ix + n_offs / 2 + n_dims / 2];
 
     // store results in dst
-    dst[idst + 0]          = x0 * cos_theta - x1 * sin_theta;
-    dst[idst + n_dims / 2] = x0 * sin_theta + x1 * cos_theta;
+    dst[idst + n_offs / 2]              = x0 * cos_theta - x1 * sin_theta;
+    dst[idst + n_offs / 2 + n_dims / 2] = x0 * sin_theta + x1 * cos_theta;
 }
 
 template <typename T, bool has_ff>
@@ -290,6 +298,7 @@ static sycl::event rope_norm_sycl(const T *                       x,
                                   const int                       s1,
                                   const int                       s2,
                                   const int                       n_dims,
+                                  const int                       n_offs,
                                   int                             nr,
                                   const int32_t *                 pos,
                                   const float                     freq_scale,
@@ -323,8 +332,8 @@ static sycl::event rope_norm_sycl(const T *                       x,
             [&](sycl::queue & profiled_queue) {
                 return profiled_queue.parallel_for(
                     sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-                        rope_norm<T, false>(x, dst, ne0, ne1, s1, s2, n_dims, pos, freq_scale, ext_factor, attn_factor,
-                                            corr_dims, theta_scale, freq_factors, item_ct1);
+                        rope_norm<T, false>(x, dst, ne0, ne1, s1, s2, n_dims, n_offs, pos, freq_scale, ext_factor,
+                                            attn_factor, corr_dims, theta_scale, freq_factors, item_ct1);
                     });
             },
             file, line, function);
@@ -339,8 +348,8 @@ static sycl::event rope_norm_sycl(const T *                       x,
             [&](sycl::queue & profiled_queue) {
                 return profiled_queue.parallel_for(
                     sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-                        rope_norm<T, true>(x, dst, ne0, ne1, s1, s2, n_dims, pos, freq_scale, ext_factor, attn_factor,
-                                           corr_dims, theta_scale, freq_factors, item_ct1);
+                        rope_norm<T, true>(x, dst, ne0, ne1, s1, s2, n_dims, n_offs, pos, freq_scale, ext_factor,
+                                           attn_factor, corr_dims, theta_scale, freq_factors, item_ct1);
                     });
             },
             file, line, function);
@@ -355,6 +364,7 @@ static sycl::event rope_neox_sycl(const T *                       x,
                                   const int                       s1,
                                   const int                       s2,
                                   const int                       n_dims,
+                                  const int                       n_offs,
                                   const int                       nr,
                                   const int32_t *                 pos,
                                   const float                     freq_scale,
@@ -383,8 +393,8 @@ static sycl::event rope_neox_sycl(const T *                       x,
             [&](sycl::queue & profiled_queue) {
                 return profiled_queue.parallel_for(
                     sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-                        rope_neox<T, false>(x, dst, ne0, ne1, s1, s2, n_dims, pos, freq_scale, ext_factor, attn_factor,
-                                            corr_dims, theta_scale, freq_factors, item_ct1);
+                        rope_neox<T, false>(x, dst, ne0, ne1, s1, s2, n_dims, n_offs, pos, freq_scale, ext_factor,
+                                            attn_factor, corr_dims, theta_scale, freq_factors, item_ct1);
                     });
             },
             file, line, function);
@@ -394,8 +404,8 @@ static sycl::event rope_neox_sycl(const T *                       x,
             [&](sycl::queue & profiled_queue) {
                 return profiled_queue.parallel_for(
                     sycl::nd_range<3>(block_nums * block_dims, block_dims), [=](sycl::nd_item<3> item_ct1) {
-                        rope_neox<T, true>(x, dst, ne0, ne1, s1, s2, n_dims, pos, freq_scale, ext_factor, attn_factor,
-                                           corr_dims, theta_scale, freq_factors, item_ct1);
+                        rope_neox<T, true>(x, dst, ne0, ne1, s1, s2, n_dims, n_offs, pos, freq_scale, ext_factor,
+                                           attn_factor, corr_dims, theta_scale, freq_factors, item_ct1);
                     });
             },
             file, line, function);
@@ -411,6 +421,7 @@ static sycl::event rope_multi_sycl(const T *                       x,
                                    const size_t                    s1,
                                    const size_t                    s2,
                                    const int                       n_dims,
+                                   const int                       n_offs,
                                    const int                       nr,
                                    const int32_t *                 pos,
                                    const float                     freq_scale,
@@ -443,7 +454,7 @@ static sycl::event rope_multi_sycl(const T *                       x,
             *stream, profile_label,
             [&](sycl::queue & profiled_queue) {
                 return profiled_queue.parallel_for(nd_range, [=](sycl::nd_item<3> item_ct1) {
-                    rope_multi<T, false>(x, dst, ne0, ne1, ne2, s1, s2, n_dims, pos, freq_scale, ext_factor,
+                    rope_multi<T, false>(x, dst, ne0, ne1, ne2, s1, s2, n_dims, n_offs, pos, freq_scale, ext_factor,
                                          attn_factor, corr_dims, theta_scale, freq_factors, sections, is_imrope,
                                          item_ct1);
                 });
@@ -454,8 +465,9 @@ static sycl::event rope_multi_sycl(const T *                       x,
             *stream, profile_label,
             [&](sycl::queue & profiled_queue) {
                 return profiled_queue.parallel_for(nd_range, [=](sycl::nd_item<3> item_ct1) {
-                    rope_multi<T, true>(x, dst, ne0, ne1, ne2, s1, s2, n_dims, pos, freq_scale, ext_factor, attn_factor,
-                                        corr_dims, theta_scale, freq_factors, sections, is_imrope, item_ct1);
+                    rope_multi<T, true>(x, dst, ne0, ne1, ne2, s1, s2, n_dims, n_offs, pos, freq_scale, ext_factor,
+                                        attn_factor, corr_dims, theta_scale, freq_factors, sections, is_imrope,
+                                        item_ct1);
                 });
             },
             file, line, function);
@@ -539,6 +551,7 @@ inline void ggml_sycl_op_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     const int      mode       = ((int32_t *) dst->op_params)[2];
     //const int n_ctx       = ((int32_t *) dst->op_params)[3];
     const int      n_ctx_orig = ((int32_t *) dst->op_params)[4];
+    const int      n_offs     = ((int32_t *) dst->op_params)[15];  // first rotated dim (ggml_rope_set_offset)
     mrope_sections sections;
 
     // RoPE alteration for extended context
@@ -568,7 +581,10 @@ inline void ggml_sycl_op_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
     if (is_vision) {
         GGML_ASSERT(n_dims == ne00 / 2);
+        GGML_ASSERT(n_offs == 0);
     }
+
+    GGML_ASSERT(n_offs >= 0 && n_offs % 2 == 0 && n_offs + n_dims <= ne00);
 
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
@@ -638,8 +654,8 @@ inline void ggml_sycl_op_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     if (is_neox) {
         GGML_SYCL_DEBUG("%s: neox path\n", __func__);
         if (dst->src[0]->type == GGML_TYPE_F32) {
-            rope_neox_sycl((const float *) src0_d, (float *) dst_d, ne00, ne01, s01, s02, n_dims, nr, pos, freq_scale,
-                           freq_base, ext_factor, attn_factor, corr_dims, freq_factors, main_stream,
+            rope_neox_sycl((const float *) src0_d, (float *) dst_d, ne00, ne01, s01, s02, n_dims, n_offs, nr, pos,
+                           freq_scale, freq_base, ext_factor, attn_factor, corr_dims, freq_factors, main_stream,
                            rope_profile_label);
 
             // DEBUG: Capture Q values AFTER RoPE for both modes
@@ -656,8 +672,8 @@ inline void ggml_sycl_op_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst
                 }
             }
         } else if (dst->src[0]->type == GGML_TYPE_F16) {
-            rope_neox_sycl((const sycl::half *) src0_d, (sycl::half *) dst_d, ne00, ne01, s01, s02, n_dims, nr, pos,
-                           freq_scale, freq_base, ext_factor, attn_factor, corr_dims, freq_factors, main_stream,
+            rope_neox_sycl((const sycl::half *) src0_d, (sycl::half *) dst_d, ne00, ne01, s01, s02, n_dims, n_offs, nr,
+                           pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims, freq_factors, main_stream,
                            rope_profile_label);
 
             // DEBUG: Capture Q values AFTER RoPE for F16
@@ -680,12 +696,12 @@ inline void ggml_sycl_op_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     } else if (is_mrope && !is_vision) {
         GGML_SYCL_DEBUG("%s: mrope path\n", __func__);
         if (dst->src[0]->type == GGML_TYPE_F16) {
-            rope_multi_sycl((const sycl::half *) src0_d, (sycl::half *) dst_d, ne00, ne01, ne02, s01, s02, n_dims, nr,
-                            pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims, freq_factors, sections,
-                            is_imrope, main_stream, rope_profile_label);
+            rope_multi_sycl((const sycl::half *) src0_d, (sycl::half *) dst_d, ne00, ne01, ne02, s01, s02, n_dims,
+                            n_offs, nr, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims, freq_factors,
+                            sections, is_imrope, main_stream, rope_profile_label);
         } else if (dst->src[0]->type == GGML_TYPE_F32) {
-            rope_multi_sycl((const float *) src0_d, (float *) dst_d, ne00, ne01, ne02, s01, s02, n_dims, nr, pos,
-                            freq_scale, freq_base, ext_factor, attn_factor, corr_dims, freq_factors, sections,
+            rope_multi_sycl((const float *) src0_d, (float *) dst_d, ne00, ne01, ne02, s01, s02, n_dims, n_offs, nr,
+                            pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims, freq_factors, sections,
                             is_imrope, main_stream, rope_profile_label);
         } else {
             GGML_ABORT("Fatal error: Tensor type unsupported!");
@@ -706,8 +722,8 @@ inline void ggml_sycl_op_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst
     } else {
         GGML_SYCL_DEBUG("%s: norm path\n", __func__);
         if (dst->src[0]->type == GGML_TYPE_F32) {
-            rope_norm_sycl((const float *) src0_d, (float *) dst_d, ne00, ne01, s01, s02, n_dims, nr, pos, freq_scale,
-                           freq_base, ext_factor, attn_factor, corr_dims, freq_factors, main_stream,
+            rope_norm_sycl((const float *) src0_d, (float *) dst_d, ne00, ne01, s01, s02, n_dims, n_offs, nr, pos,
+                           freq_scale, freq_base, ext_factor, attn_factor, corr_dims, freq_factors, main_stream,
                            rope_profile_label);
 
             // DEBUG: Capture Q values AFTER RoPE for norm path (used by multi-process)
@@ -724,8 +740,8 @@ inline void ggml_sycl_op_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst
                 }
             }
         } else if (dst->src[0]->type == GGML_TYPE_F16) {
-            rope_norm_sycl((const sycl::half *) src0_d, (sycl::half *) dst_d, ne00, ne01, s01, s02, n_dims, nr, pos,
-                           freq_scale, freq_base, ext_factor, attn_factor, corr_dims, freq_factors, main_stream,
+            rope_norm_sycl((const sycl::half *) src0_d, (sycl::half *) dst_d, ne00, ne01, s01, s02, n_dims, n_offs, nr,
+                           pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims, freq_factors, main_stream,
                            rope_profile_label);
         } else {
             GGML_ABORT("fatal error");
