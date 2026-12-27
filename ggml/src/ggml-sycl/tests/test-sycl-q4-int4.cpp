@@ -730,7 +730,7 @@ static void check_tile_program() {
     std::vector<block_q4_K>  w = make_weight(k, n, 4);
     const std::vector<float> x = make_activations(rows, k, 4);
     const std::vector<float> a = host_product(w, x.data(), rows, k, n, 2);
-    w[(size_t) 21 * (k / QK) + 3].qs[77] ^= 0x10;
+    w[(size_t) 21 * (k / QK) + 3].qs[76] ^= 0x10;
     const std::vector<float> b    = host_product(w, x.data(), rows, k, n, 2);
     size_t                   diff = 0, elsewhere = 0;
     for (size_t i = 0; i < a.size(); ++i) {
