@@ -579,7 +579,14 @@ The same build on the two gate models (`llama-bench -p 512 -n 128 -fa on`, one r
 | Arc Pro B50 (`level_zero:1`) | Mistral 7B Q4_0 | 1403.3 | 46.4 |
 | Arc Pro B50 (`level_zero:1`) | GPT-OSS 20B MXFP4 | 922.7 | 40.9 |
 
-Raw logs, not in git: `.codescout/measurements/q4i-rhns-0970011dac` in the main checkout.
+Merged with master `30ccb285a6` (`ee7560b748`, 2026-12-27) the figures hold. Qwen4, 4,435-token text, ms a token in decode:
+NVFP4 23.71, 23.24 and 23.11, F16 22.49, 22.58 and 22.37; prompt 2.36 to 2.46. `llama-bench` PP512 / TG128: B70 Mistral
+3468.4 / 111.4 and GPT-OSS 2012.7 / 70.1, B50 Mistral 1404.9 / 46.5 and GPT-OSS 926.4 / 41.0. One more NVFP4 arm gave 42.02
+and is not used: another program indexed files on up to 24 threads during it, its prompt was slower too (4.54), and its plan
+was the same. Decode of a model with experts on the CPU needs a quiet host.
+
+Raw logs, not in git: `.codescout/measurements/q4i-rhns-*` (`0970011dac`, `c3f7ce8f4b`, `ee7560b748`, `8846caaaa5`) in the
+main checkout.
 
 ---
 
