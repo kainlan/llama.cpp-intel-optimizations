@@ -224,16 +224,36 @@ def evaluate(backend, common, cache, zone):
 
     # --- an accumulator precision closes the legacy oneDNN arms (llama.cpp-uo61) ----
     # The PP candidate does not look at the precision, so its exemption alone leaves out a product that MMQ then
-    # serves. The unified kernel's oneDNN route has no precision filter and keeps the exemption.
+    # serves. The unified kernel's oneDNN route has no precision filter and keeps the exemption. For an MMQ type the
+    # candidate is not the route either: the router keeps MMQ unless the f16 dequant arm serves.
     prealloc = function_body(backend, r"static void ggml_sycl_mmvq_soa_pre_allocate_buffers\([^)]*\)\s*\{")
     closes = ("const bool precision_closes_onednn = node->op_params[0] != GGML_PREC_UNDEFINED && "
               "!ggml_sycl_mul_mat_takes_unified_arm(src0, src1, ctx.device);")
     exempts = ("if (!precision_closes_onednn && !ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) && "
-               "ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device)) { continue; }")
-    for label, walk in (("Q8 walk", q8_walk), ("graph-recording prealloc", prealloc)):
+               "ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device) && "
+               "(!ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(src0->type) || "
+               "ggml_sycl_dense_f16_arm_serves_pp(src0, src1, node, ctx.device, "
+               "ggml_sycl_dense_weight_layout(src0, ctx.device, nullptr)))) { continue; }")
+    # The prealloc walk holds the layout in a variable: it has already dropped a weight that is not reordered.
+    asked = "ggml_sycl_dense_weight_layout(src0, ctx.device, nullptr)"
+    for label, walk, expected in (("Q8 walk", q8_walk, exempts),
+                                  ("graph-recording prealloc", prealloc, exempts.replace(asked, "layout"))):
         code = "".join((walk or "").split())
         results[label + " counts a precision product the oneDNN exemption would skip"] = \
-            "".join(closes.split()) in code and "".join(exempts.split()) in code
+            "".join(closes.split()) in code and "".join(expected.split()) in code
+    # The SoA Q8_1 buffers are drawn for a reordered weight only, so the walk that reserves them counts no other. Both
+    # sides of that condition are pinned: the walk's filter and the dispatch's draw.
+    reordered = ("const layout_mode layout = " + asked + "; "
+                 "if (layout != GGML_LAYOUT_SOA && layout != GGML_LAYOUT_COALESCED) { continue; }")
+    code = "".join((prealloc or "").split())
+    filter_at = code.find("".join(reordered.split()))
+    results["graph-recording prealloc counts only a reordered weight"] = \
+        0 <= filter_at < code.find("soa_mmvq_count++;")
+    whole = "".join(backend.split())
+    results["only a reordered weight draws a prealloc buffer"] = \
+        "constboolis_soa_active=src0_layout==GGML_LAYOUT_SOA||src0_layout==GGML_LAYOUT_COALESCED;" in whole and \
+        "constbooluse_reordered_prealloc=is_soa_active&&" in whole and \
+        whole.count("mmvq_soa_buffers.get_next_buffer(") == 1
 
     # --- the dense f16 dequant scratch ---------------------------------------
     results["dequant scratch routes to the RUNTIME zone"] = \
@@ -1479,6 +1499,14 @@ if args.self_test:
          "graph-recording prealloc counts a precision product the oneDNN exemption would skip",
          (mutate_in_func(backend, r"static void ggml_sycl_mmvq_soa_pre_allocate_buffers\(",
                          "!precision_closes_onednn && ", ""), common, cache, zone)),
+        ("prealloc counts a weight that is not reordered", "graph-recording prealloc counts only a reordered weight",
+         (mutate_in_func(backend, r"static void ggml_sycl_mmvq_soa_pre_allocate_buffers\(",
+                         "if (layout != GGML_LAYOUT_SOA && layout != GGML_LAYOUT_COALESCED) {",
+                         "if (false) {"), common, cache, zone)),
+        ("an AOS weight draws a prealloc buffer", "only a reordered weight draws a prealloc buffer",
+         (mutate_in_func(backend, r"static bool ggml_sycl_op_mul_mat\(",
+                         "const bool use_reordered_prealloc  = is_soa_active && ",
+                         "const bool use_reordered_prealloc  = "), common, cache, zone)),
         ("Q8 walk counts a product the unified arm takes",
          "Q8 walk counts a precision product the oneDNN exemption would skip",
          (mutate_in_func(backend, r"static bool ggml_sycl_mmq_src1_ensure_for_graph\(",

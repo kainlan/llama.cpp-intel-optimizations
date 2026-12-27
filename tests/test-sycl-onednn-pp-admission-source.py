@@ -500,7 +500,8 @@ def test_candidate_delegates_to_the_pure_predicate_and_asks_placement_once():
 
 def test_q4_prompt_planners_take_the_ordinary_paths_onednn_route():
     # The Q4_K prompt projections replace the ordinary f16-dequant + oneDNN GEMM, so they run only where that path
-    # would: the helper asks the shared admission (never the variables), and both planners ask the helper.
+    # would: the helper asks the shared admission (never the variables), the route record's probe asks the helper,
+    # and both planners ask the record.
     lo, hi = function_span(backend, "ggml_sycl_q4_prompt_onednn_route")
     body = backend[lo:hi]
     for callee in (
@@ -518,13 +519,20 @@ def test_q4_prompt_planners_take_the_ordinary_paths_onednn_route():
         "for an override the walk does not apply"
     )
     assert "getenv" not in body and "get_sycl_env" not in body, "the helper must not read a variable itself"
+    open_idx = backend.index("{", backend.index("struct ggml_sycl_dense_probe {"))
+    probe = backend[open_idx : matching(backend, open_idx, "{", "}")]
+    assert call_sites(probe, "ggml_sycl_q4_prompt_onednn_route"), (
+        "the route record's probe does not ask ggml_sycl_q4_prompt_onednn_route: a Q4_K projection would run where "
+        "the ordinary path does not take the oneDNN route (GGML_SYCL_ONEDNN_PP_MIN_BATCH, ONEDNN_PP=0, "
+        "ONEDNN_PP_MMQ_TYPES=0)"
+    )
+    tlo, thi = function_span(backend, "ggml_sycl_q4_prompt_takes")
+    assert call_sites(backend[tlo:thi], "ggml_sycl_dense_route_accepts"), (
+        "ggml_sycl_q4_prompt_takes does not ask the route record"
+    )
     for planner in ("ggml_sycl_q4_prompt_plan", "ggml_sycl_q4_prompt_plan_out"):
         plo, phi = function_span(backend, planner)
-        assert call_sites(backend[plo:phi], "ggml_sycl_q4_prompt_onednn_route"), (
-            f"{planner} does not ask ggml_sycl_q4_prompt_onednn_route: a Q4_K projection would run where the "
-            "ordinary path does not take the oneDNN route (GGML_SYCL_ONEDNN_PP_MIN_BATCH, ONEDNN_PP=0, "
-            "ONEDNN_PP_MMQ_TYPES=0)"
-        )
+        assert call_sites(backend[plo:phi], "ggml_sycl_q4_prompt_takes"), f"{planner} does not ask the route record"
 
 
 def test_fused_prompt_norm_site_needs_the_sites_whose_kernels_it_reproduces():

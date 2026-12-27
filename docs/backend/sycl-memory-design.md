@@ -5953,14 +5953,22 @@ mark is a type-level claim built from the router's own type lists in `ggml/src/g
 claim has a router-side twin that asks the same function. A weight the router sends to the arm without a mark is still
 found by the graph-entry walk, which grows the buffer inside the RUNTIME zone or refuses by name.
 
+Since `llama.cpp-17wy` the marks of every type but Q8_0 come from one question,
+`ggml_sycl_dense_planned_f16_from_rows` in `ggml/src/ggml-sycl/dense-route.hpp`: whether any route that may take this
+weight reads the f16 slots, the routes behind one that may decline included. The dispatcher's readers ask the same
+record. The oneDNN batch floor is left out, so a micro-batch below it keeps its reservation. A route named in
+`GGML_SYCL_DENSE_ROUTE_OFF` asks for nothing: a weight that only that route would have unpacked loses its mark. The
+Q8_0 marks do not read that variable.
+
 | claimant | types | when marked | router side |
 |---|---|---|---|
 | Q8_0 (`llama.cpp-479i`) | Q8_0 | activations always; the weight copy unless the WoQ int8 arm serves the weight (`llama.cpp-ipk5`, below) | `ONEDNN_SOA` / `ONEDNN_COALESCED`, selected whatever `GGML_SYCL_ONEDNN_PP` says |
 | unified kernel (`llama.cpp-8ony`) | Q4_0, MXFP4 | oneDNN PP type admission | the unified kernel's oneDNN f16 route |
 | AOS claim (`llama.cpp-gldu`) | quantized types no MMQ, coalesced or unified kernel serves (the IQ family) | always | `ONEDNN_AOS`, the only PP route they have |
 | MMQ claim (`llama.cpp-h9c8`) | Q4_1, Q5_0, Q5_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K | `GGML_SYCL_ONEDNN_PP_MMQ_TYPES` and the oneDNN PP type admission | `ggml_sycl_dense_f16_arm_serves_pp`, asked before `MMQ_AOS` and at `ONEDNN_SOA` |
+| prompt routes (`q4-prompt.cpp`) | Q4_K, the FFN and attention shapes of a 6656-wide model | with the MMQ claim, which covers the same weights | `ggml_sycl_q4_prompt_takes`; a group that declines falls to the f16 arm |
 
-All four exclude expert stacks (`MUL_MAT_ID` keeps its own workspace). The AOS and MMQ claims also exclude the LM head
+All of them exclude expert stacks (`MUL_MAT_ID` keeps its own workspace). The AOS and MMQ claims also exclude the LM head
 (`ggml_sycl_weight_is_output_head`): a completion runs it on one row per ubatch, so it never reaches the arm there, and
 its f16 copy would size the whole plan. The MMQ claim alone is restricted to 2-D weights, because the arm converts an
 SOA-resident weight only as a whole tensor and a 3-D dense operand is dispatched per plane on row slices.

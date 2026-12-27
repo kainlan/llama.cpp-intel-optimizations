@@ -24,6 +24,7 @@
 #include "compute-alloc-scope.hpp"
 #include "f16-dot4.hpp"
 #include "moe-host-scatter.hpp"
+#include "q4-int4-plan.hpp"
 #include "tlsf-allocator.hpp"
 #include "unified-types.hpp"
 #include "zone-raw-gate.hpp"
@@ -624,6 +625,23 @@ int main() {
         CHECK(!ggml_sycl::zone_mmq_src1_required_bytes(-1, 4096, true, &need), "negative rows must be refused");
         CHECK(!ggml_sycl::zone_mmq_src1_required_bytes(INT64_MAX / 2, 17408, true, &need),
               "an overflowing row count is refused, not wrapped into a small size");
+
+        // The int4 route keeps its activations in the planned Q8_1 buffer, so it needs no scratch of its own.
+        int64_t over_k = 0, over_rows = 0;
+        for (int64_t k = ggml_sycl_q4_int4_qk; k <= 65536; k += ggml_sycl_q4_int4_qk) {
+            for (int64_t rows = ggml_sycl_q4_int4_rows_min; rows <= ggml_sycl_q4_int4_rows_max; ++rows) {
+                const size_t int4 = ggml_sycl_q4_int4_scratch_layout(static_cast<int>(k), static_cast<int>(rows)).bytes;
+                if (!ggml_sycl::zone_mmq_src1_required_bytes(rows, k, true, &need) || int4 > need) {
+                    over_k    = k;
+                    over_rows = rows;
+                }
+            }
+        }
+        if (over_k != 0) {
+            std::fprintf(stderr, "int4 over the Q8_1 demand at K=%lld, %lld rows\n", (long long) over_k,
+                         (long long) over_rows);
+        }
+        CHECK(over_k == 0, "the int4 activations fit the Q8_1 demand of the same product");
 
         // bytes per token, which is what the inventory adapter hands the maxima.
         size_t bpt = 0;

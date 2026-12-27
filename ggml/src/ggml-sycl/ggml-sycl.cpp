@@ -111,6 +111,7 @@
 #include "ggml-sycl/convert.hpp"
 #include "ggml-sycl/cow-chunked-vector.hpp"
 #include "ggml-sycl/cpy.hpp"
+#include "ggml-sycl/dense-route.hpp"
 #include "ggml-sycl/dflash-conv.hpp"
 #include "ggml-sycl/dispatch-tuning.hpp"
 #include "ggml-sycl/dsv4-hc.hpp"
@@ -16815,6 +16816,9 @@ static std::vector<ggml_sycl::placement_tensor_info> ggml_sycl_inventory_planner
         info.get_rows_only     = t.get_rows_only;
         info.rows_per_token    = std::max<uint32_t>(t.rows_per_token, 1);
         info.model_shape_count = t.model_shape_count;
+        // The largest micro-batch the load names, for the dense route record alone (placement_tensor_info).
+        info.dense_route_n_ubatch =
+            std::max({ inventory->n_ubatch, inventory->n_ubatch_context, inventory->n_ubatch_measure });
         detail.push_back(std::move(info));
     }
     return detail;
@@ -18677,6 +18681,37 @@ static void ggml_sycl_warn_runtime_zone_kept_from_earlier_load(int device) {
         device, live / mb, reserved / mb);
 }
 
+// One line per weight group of the inventory: whether the plan reserves f16 dequant slots for it (dense-route.hpp, and
+// the Q8_0 rule of unified_cache_adapt_zone_inventory). What a graph node turns away at dispatch is not in it, and it
+// names no row count: the plan asks only whether any product of the weight may read the slots.
+static void ggml_sycl_log_dense_route_groups(int device) {
+    // type, k, n, micro-batch, slots planned -> count and first name
+    std::map<std::tuple<ggml_type, int64_t, int64_t, int64_t, bool>, std::pair<size_t, const char *>> groups;
+    for (const ggml_sycl::placement_tensor_info & item : g_tensor_inventory_detail) {
+        ggml_sycl_dense_planned_weight w;
+        if (item.get_rows_only || !ggml_is_quantized(item.type) ||
+            !ggml_sycl::unified_cache_dense_planned_weight(item, w)) {
+            continue;
+        }
+        const int64_t max_rows = ggml_sycl_dense_planned_max_rows(item.dense_route_n_ubatch);
+        const bool    planned  = ggml_sycl_dense_planned_f16_from_rows(w, max_rows) != 0;
+        auto &        group    = groups[{ item.type, w.k, w.n, max_rows, planned }];
+        if (group.first++ == 0) {
+            group.second = w.name;
+        }
+    }
+    for (const auto & [key, group] : groups) {
+        const auto & [type, k, n, max_rows, planned] = key;
+        const char * slots = type == GGML_TYPE_Q8_0 ? "f16 activation slot planned, and the weight's where the WoQ arm "
+                                                      "declines (the Q8_0 rule)" :
+                             planned                ? "f16 slots planned" :
+                                                      "no route reads the f16 slots";
+        GGML_LOG_INFO("[SYCL] dense route: device %d, %s %lldx%lld, %zu weights (first %s), micro-batch %lld: %s\n",
+                      device, ggml_type_name(type), (long long) k, (long long) n, group.first, group.second,
+                      (long long) max_rows, slots);
+    }
+}
+
 // The late inventory pass. *plan_refused (when given) is set, and no candidate is returned, when the arena's zones
 // cannot be sized for the plan; the refusal line is already logged. The pass configures no host zone, sets up no layer
 // streaming and releases no stale ring: what it decided to change is returned in *effects (device -1 when it planned
@@ -18714,6 +18749,7 @@ static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_set_t
     // The late inventory keeps only the tensors on SYCL buffers, so every entry the loader term counts is in the
     // loader's SYCL_Host buffer.
     g_placement_kv_info.load_inventory_unbound = false;
+    ggml_sycl_log_dense_route_groups(ctx->device);
 
     // Phase B: VRAM budget computation.
     size_t vram_budget = 0, base_mem = 0, free_mem = 0;
@@ -44446,69 +44482,13 @@ static bool ggml_sycl_onednn_pp_candidate(
 static bool ggml_backend_buffer_is_sycl_split(ggml_backend_buffer_t buffer);  // defined with the split buffer type
 static bool ggml_backend_buffer_is_sycl_tp(ggml_backend_buffer_t buffer);     // defined with the TP buffer type
 
-// llama.cpp-h9c8: whether the oneDNN f16 dequant arm is this op's PP route when its weight is materialized in
-// `layout`, for the MMQ types dense_pp_route_prefers_f16_dequant_arm lists. The priority walk's MMQ_AOS and
-// ONEDNN_SOA entries, the override switch and pick_kernel_for_layout all ask it, so a forced layout, a layout mismatch
-// and the walk give one answer. Every term of the arm's f16 branch is asked here, in this order:
-//   - the build: the f16 branch exists only with oneDNN and GGML_SYCL_F16 (GGML_SYCL_DEQUANT_F16_ARM; the branch's
-//     use_fp16 is GGML_SYCL_F16), and without them this answers false;
-//   - a type the list names, first: the walk asks this for every PP MUL_MAT that reaches MMQ_AOS, Q4_0 and Q8_0
-//     included, and the claim below scans the weight's name twice, so an unlisted type answers before any scan;
-//   - the admission the planner asks too, ggml_sycl_onednn_pp_mmq_types_admitted (GGML_SYCL_ONEDNN_PP_MMQ_TYPES and
-//     the oneDNN PP type admission), so the router and the plan admit through one function;
-//   - the default accumulator precision: an op that asks for F32 accumulation takes the arm's fp32 branch, whose f32
-//     weight copy no plan reserves, so it keeps MMQ until a planned path exists (llama.cpp-4bu9). The setters that
-//     reach a 2-D weight are ffn_down and attn_output of GLM4, GLM4_MOE and JAIS2, and a quantized ffn_gate_inp
-//     under SQRT_SOFTPLUS gating (llama-graph.cpp). A call that does not name the op cannot be answered and keeps
-//     MMQ too;
-//   - every row of the weight: the f16 branch converts the whole weight, and a weight in a row-split buffer hands
-//     each device a slice, which would take the fp32 branch's unplanned f32 copy. It keeps MMQ, which runs a slice.
-//     A weight in a tensor-parallel buffer is refused with it, as the BF16 route refuses both: whether one reaches
-//     the arm with fewer rows is not established, and MMQ is the route it had;
-//   - the claim the zone planner asks (the head by the same classifier, the expert role, a 2-D weight, a type the
-//     router can dequantize), so the weight sent to the arm is a weight the plan reserved the buffers for;
-//   - a converter for `layout`: convert.cpp answers nullptr for a (type, layout) pair it cannot decode;
-//   - the oneDNN PP candidate, the one source of the batch floor, the oneDNN PP env gates, f32 activations and
-//     output, a contiguous quantized weight (the f16 branch's ggml_is_contiguous(src0)) and the placement refusals
-//     (llama.cpp-je3b). It runs last, so decode and the cheap terms never reach it.
+// llama.cpp-h9c8: whether the oneDNN f16 dequant arm is this op's PP route when its weight is materialized in `layout`.
+// Defined with the route record's facts below (GGML_SYCL_DENSE_ROUTE_F16_ARM).
 static bool ggml_sycl_dense_f16_arm_serves_pp(const ggml_tensor * src0,
                                               const ggml_tensor * src1,
                                               const ggml_tensor * dst,
                                               int                 device,
-                                              layout_mode         layout) {
-#if GGML_SYCL_DEQUANT_F16_ARM
-    if (!src0 || !src1 || !ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(src0->type) ||
-        !ggml_sycl_onednn_pp_mmq_types_admitted(src0->type)) {
-        return false;
-    }
-    if (!dst || dst->op_params[0] != GGML_PREC_UNDEFINED) {
-        return false;
-    }
-    if (src0->buffer &&
-        (ggml_backend_buffer_is_sycl_split(src0->buffer) || ggml_backend_buffer_is_sycl_tp(src0->buffer))) {
-        return false;
-    }
-    const bool quantized = ggml_is_quantized(src0->type);
-    if (!ggml_sycl::mmq_dequant_f16_plan_claims(
-            src0->type, quantized, ggml_sycl_weight_is_output_head(src0->name),
-            ggml_sycl::expert_tensor_role_from_tensor_name(src0->name) != ggml_sycl::expert_tensor_role::UNKNOWN,
-            src0->ne[2] == 1 && src0->ne[3] == 1,
-            quantized && ggml_sycl::onednn_woq::supports_dequant_fp16(src0->type))) {
-        return false;
-    }
-    if (ggml_get_to_fp16_sycl_for_layout(src0->type, layout) == nullptr) {
-        return false;
-    }
-    return ggml_sycl_onednn_pp_candidate(src0, src1, dst, device);
-#else
-    GGML_UNUSED(src0);
-    GGML_UNUSED(src1);
-    GGML_UNUSED(dst);
-    GGML_UNUSED(device);
-    GGML_UNUSED(layout);
-    return false;
-#endif
-}
+                                              layout_mode         layout);
 
 // llama.cpp-8ony: "the oneDNN PP scratch supplies this op's f16 copies" -- the PP admission, the type/env enablement
 // of acquire_onednn_pp_scratch, and the zone plan -- as ONE function of (src0, src1, column count). The op arm
@@ -50518,13 +50498,15 @@ static ggml_sycl_q4_int4_switch ggml_sycl_q4_int4_switch_value() {
     return value;
 }
 
-// Whether the route may run in this process: the switch, and no kernel forced by name. GGML_SYCL_FORCE_KERNEL and
+// Whether the route may run in this process: the switch, no `int4-rows` in GGML_SYCL_DENSE_ROUTE_OFF (the upload scan
+// and the report of what the kernels take are skipped then too), and no kernel forced by name. GGML_SYCL_FORCE_KERNEL and
 // GGML_SYCL_FORCE_MMQ win over the route, as they do over the few-row MMVQ rule (ggml_sycl_mmvq_takes_rows) and the
 // prompt groups; the dispatch tuning file does not. Read once.
 static bool ggml_sycl_q4_int4_enabled() {
     static const bool forced =
         ggml_sycl_force_kernel_env().has_value() || std::getenv("GGML_SYCL_FORCE_MMQ") != nullptr;
-    return !forced && ggml_sycl_q4_int4_switch_on(ggml_sycl_q4_int4_switch_value());
+    return !forced && !(ggml_sycl::unified_cache_dense_routes_off() >> GGML_SYCL_DENSE_ROUTE_INT4_ROWS & 1u) &&
+           ggml_sycl_q4_int4_switch_on(ggml_sycl_q4_int4_switch_value());
 }
 
 namespace ggml_sycl {
@@ -83691,37 +83673,147 @@ static bool ggml_sycl_q8_0_woq_serves_node(ggml_backend_sycl_context & ctx, cons
 }
 #endif
 
+static int64_t     ggml_sycl_mmvq_max_rows(ggml_type type);
+static bool        ggml_sycl_q4_int4_device_ok(ggml_backend_sycl_context & ctx);
+static layout_mode ggml_sycl_dense_weight_layout(const ggml_tensor * src0,
+                                                 int                 device,
+                                                 const layout_mode * override_layout);
+#ifdef GGML_SYCL_GRAPH
+static bool ggml_sycl_q4_prompt_int8_enabled();
+static bool ggml_sycl_q4_prompt_device_ok(ggml_backend_sycl_context & ctx);
+static bool ggml_sycl_q4_prompt_onednn_route(const ggml_tensor * dst, int device, const char *& why);
+#endif
+
+// The facts of src1 * src0 that dense-route.hpp decides on. `dst` is null for a caller that only asks which kernels
+// exist, and `ctx` with it: the routes that need the node or the graph then refuse.
+static ggml_sycl_dense_route_facts ggml_sycl_dense_facts(ggml_sycl_dense_route             route,
+                                                         const ggml_backend_sycl_context * ctx,
+                                                         const ggml_tensor *               src0,
+                                                         const ggml_tensor *               src1,
+                                                         const ggml_tensor *               dst) {
+    ggml_sycl_dense_route_facts f;
+    f.wtype = src0->type;
+    f.atype = src1->type;
+    f.dtype = dst ? dst->type : GGML_TYPE_F32;
+    f.k     = src0->ne[0];
+    f.n     = src0->ne[1];
+    f.rows  = src1->ne[1];
+    // The record would refuse on the type and the row count alone: the rest is not looked at, `extra` included.
+    if (!ggml_sycl_dense_route_may_take(route, f.wtype, f.rows)) {
+        return f;
+    }
+
+    f.dense_mul_mat     = dst && dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;
+    f.plain_2d          = src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1;
+    f.contiguous_weight = ggml_is_contiguous(src0);
+    f.dense_operands    = dst && src1->ne[0] == f.k && ggml_nrows(src1) == f.rows && !src1->view_src &&
+                       ggml_is_contiguous(src1) && dst->ne[0] == f.n && ggml_nrows(dst) == f.rows && !dst->view_src &&
+                       ggml_is_contiguous(dst);
+    f.whole_weight      = !src0->buffer || (!ggml_backend_buffer_is_sycl_split(src0->buffer) &&
+                                       !ggml_backend_buffer_is_sycl_tp(src0->buffer));
+    f.default_precision = dst && ggml_get_op_params_i32(dst, 0) == GGML_PREC_UNDEFINED;
+    f.has_scale         = ggml_sycl_mul_mat_has_scale(dst);
+    f.recordable_graph  = ctx && ctx->graph_may_be_recorded;
+    f.mmvq_max_rows     = f.wtype == GGML_TYPE_Q4_0 || f.wtype == GGML_TYPE_Q4_K ? ggml_sycl_mmvq_max_rows(f.wtype) : 0;
+    f.name              = src0->name;
+    f.off               = ggml_sycl::unified_cache_dense_routes_off();
+    // A kernel named by hand wins over the few-row rules; the dispatch tuning file does not.
+    static const bool kernel_forced =
+        ggml_sycl_force_kernel_env().has_value() || std::getenv("GGML_SYCL_FORCE_MMQ") != nullptr;
+    f.kernel_forced = kernel_forced;
+
+    // `extra` is this backend's own only for a weight in one of its buffers (ggml_sycl_weight_model_id).
+    if (src0->buffer && ggml_sycl_buft_is_ours(ggml_backend_buffer_get_type(src0->buffer))) {
+        const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+        f.resident =
+            !ggml_backend_sycl_buffer_is_lazy(src0->buffer) && !(extra && extra->optimized_feature.is_reordered());
+        f.one_scale = f.wtype == GGML_TYPE_Q4_K && extra && extra->q4_int4_scan.uniform();
+    }
+    return f;
+}
+
+// The questions of dense-route.hpp that cost something, about one product on one device.
+struct ggml_sycl_dense_probe {
+    ggml_backend_sycl_context * ctx;
+    const ggml_tensor *         src0;
+    const ggml_tensor *         src1;
+    const ggml_tensor *         dst;
+    int                         device;
+    const layout_mode *         override_layout;
+    layout_mode                 f16_layout = GGML_LAYOUT_AOS;  // of the weight, as the f16 arm is asked about it
+    mutable const char *        why        = nullptr;          // of the last prompt route that did not serve
+
+    bool serves(ggml_sycl_dense_route route, int64_t rows) const {
+        // The device answers below read the node, so the record may only ask about the node's own row count.
+        GGML_ASSERT(rows == src1->ne[1]);
+        switch (route) {
+            case GGML_SYCL_DENSE_ROUTE_INT4_ROWS:
+                return ctx && ggml_sycl_q4_int4_enabled() && ggml_sycl_q4_int4_device_ok(*ctx) &&
+                       !ggml_sycl_weight_is_planned_on_host(src0, device);
+#ifdef GGML_SYCL_GRAPH
+            case GGML_SYCL_DENSE_ROUTE_PROMPT_INT8:
+            case GGML_SYCL_DENSE_ROUTE_PROMPT_F16:
+                return ctx && ggml_sycl_q4_prompt_device_ok(*ctx) &&
+                       ggml_sycl_q4_prompt_onednn_route(dst, device, why) &&
+                       (route != GGML_SYCL_DENSE_ROUTE_PROMPT_INT8 || ggml_sycl_q4_prompt_int8_enabled());
+#endif
+#if GGML_SYCL_DEQUANT_F16_ARM
+            case GGML_SYCL_DENSE_ROUTE_WOQ_ROWS:
+                return ctx && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device);
+#endif
+            case GGML_SYCL_DENSE_ROUTE_MMVQ_ROWS:
+                return true;  // the kernels exist wherever the backend does
+#if GGML_SYCL_DEQUANT_F16_ARM
+            // The admission the planner asks too (GGML_SYCL_ONEDNN_PP_MMQ_TYPES and the oneDNN PP type admission), a
+            // converter for the layout (convert.cpp has none for a pair it cannot decode), and last the oneDNN PP
+            // candidate: the batch floor, the env gates, the operands and the placement (llama.cpp-je3b).
+            case GGML_SYCL_DENSE_ROUTE_F16_ARM:
+                return ggml_sycl_onednn_pp_mmq_types_admitted(src0->type) &&
+                       ggml_get_to_fp16_sycl_for_layout(src0->type, f16_layout) != nullptr &&
+                       ggml_sycl_onednn_pp_candidate(src0, src1, dst, device);
+#endif
+            default:
+                return false;
+        }
+    }
+
+    layout_mode layout() const { return ggml_sycl_dense_weight_layout(src0, device, override_layout); }
+
+    // The claim the zone planner asks, so that a weight sent to the f16 arm is one the plan reserved the buffers for.
+    bool f16_claim() const {
+#if GGML_SYCL_DEQUANT_F16_ARM
+        const bool quantized = ggml_is_quantized(src0->type);
+        return ggml_sycl::mmq_dequant_f16_plan_claims(
+            src0->type, quantized, ggml_sycl_weight_is_output_head(src0->name),
+            ggml_sycl::expert_tensor_role_from_tensor_name(src0->name) != ggml_sycl::expert_tensor_role::UNKNOWN,
+            src0->ne[2] == 1 && src0->ne[3] == 1,
+            quantized && ggml_sycl::onednn_woq::supports_dequant_fp16(src0->type));
+#else
+        return false;
+#endif
+    }
+
+    bool ordinary_f16(int64_t /*rows*/) const { return false; }
+};
+
 // llama.cpp-jn7l: whether this product of few rows asks for the WoQ int8 arm in place of the MMVQ kernels, which read
 // every weight once per row of the product. The router's priority walk, pick_kernel_for_layout and the RMSNorm+MUL_MAT
-// fusion all ask it, and the rule is zone_q8_0_woq_takes_rows. A product the arm does not serve keeps MMVQ: the f16
-// dequant behind ONEDNN_SOA is no path for few rows. So does a product in a graph that may be recorded, where the arm's
-// oneDNN execute would go into the command graph. A null ctx (a caller that only asks which kernels exist) reads false.
+// fusion all ask it, and the rule is GGML_SYCL_DENSE_ROUTE_WOQ_ROWS. A product the arm does not serve keeps MMVQ: the
+// f16 dequant behind ONEDNN_SOA is no path for few rows. So does a product in a graph that may be recorded, where the
+// arm's oneDNN execute would go into the command graph. A null ctx (a caller that only asks which kernels exist) reads
+// false, as does a build without the f16 dequant arm. A forced kernel wins over the rule; `even_if_forced` is for the
+// fusion, whose GEMM is not the forced kernel, so the product has to stay unfused under one too. The MMVQ rows have
+// no such ask: under a forced kernel their products still fuse.
 static bool ggml_sycl_q8_0_woq_takes_rows(ggml_backend_sycl_context * ctx,
                                           const ggml_tensor *         src0,
                                           const ggml_tensor *         src1,
                                           const ggml_tensor *         dst,
-                                          int                         device) {
-#if GGML_SYCL_DEQUANT_F16_ARM
-    ggml_sycl::zone_q8_0_woq_rows_facts facts;
-    facts.rows              = src1->ne[1];
-    facts.q8_0_weight       = src0->type == GGML_TYPE_Q8_0;
-    facts.contiguous_weight = ggml_is_contiguous(src0);
-    facts.whole_weight      = !src0->buffer || (!ggml_backend_buffer_is_sycl_split(src0->buffer) &&
-                                           !ggml_backend_buffer_is_sycl_tp(src0->buffer));
-    facts.f32_activations   = src1->type == GGML_TYPE_F32;
-    facts.default_precision = dst && dst->op_params[0] == GGML_PREC_UNDEFINED;
-    facts.dense_mul_mat     = dst && dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;
-    facts.recordable_graph  = ctx != nullptr && ctx->graph_may_be_recorded;
-    return ggml_sycl::zone_q8_0_woq_takes_rows(
-        facts, [&] { return ctx != nullptr && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device); });
-#else
-    GGML_UNUSED(ctx);
-    GGML_UNUSED(src0);
-    GGML_UNUSED(src1);
-    GGML_UNUSED(dst);
-    GGML_UNUSED(device);
-    return false;
-#endif
+                                          int                         device,
+                                          bool                        even_if_forced = false) {
+    ggml_sycl_dense_route_facts facts = ggml_sycl_dense_facts(GGML_SYCL_DENSE_ROUTE_WOQ_ROWS, ctx, src0, src1, dst);
+    facts.kernel_forced               = facts.kernel_forced && !even_if_forced;
+    return ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_WOQ_ROWS, facts,
+                                         ggml_sycl_dense_probe{ ctx, src0, src1, dst, device, nullptr });
 }
 
 // A row bound of zone_mmvq_takes_rows, which an environment variable moves for a measurement. Unset, or not a
@@ -83758,35 +83850,34 @@ static layout_mode ggml_sycl_dense_weight_layout(const ggml_tensor * src0,
                                         ggml_sycl_dense_stored_layout(src0, device);
 }
 
+// The priority walk's MMQ_AOS and ONEDNN_SOA entries, the override switch and pick_kernel_for_layout all ask this, so a
+// forced layout, a layout mismatch and the walk give one answer. The record asks the type list first, so that the walk's
+// question about a Q4_0 or Q8_0 weight scans no name, and refuses with it a product that asks for F32 accumulation
+// (llama.cpp-4bu9: no plan reserves that f32 copy) and a weight of which a device holds only a slice.
+static bool ggml_sycl_dense_f16_arm_serves_pp(const ggml_tensor * src0,
+                                              const ggml_tensor * src1,
+                                              const ggml_tensor * dst,
+                                              int                 device,
+                                              layout_mode         layout) {
+    return src0 && src1 &&
+           ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_F16_ARM,
+                                         ggml_sycl_dense_facts(GGML_SYCL_DENSE_ROUTE_F16_ARM, nullptr, src0, src1, dst),
+                                         ggml_sycl_dense_probe{ nullptr, src0, src1, dst, device, nullptr, layout });
+}
+
 // llama.cpp-612r, llama.cpp-ceoz: whether this product of few rows runs on MMVQ ahead of the other arms: MMVQ_SOA for a
-// Q4_0 weight, MMVQ_AOS for a Q4_K weight. The rule is zone_mmvq_takes_rows, and the layout it reads is the one the
-// weight is in (ggml_sycl_dense_weight_layout). GGML_SYCL_FORCE_KERNEL and GGML_SYCL_FORCE_MMQ win over the rule, and
-// the dispatch tuning file does not. The router, the two walks that count the Q8_1 src1 buffer and the RMSNorm fusion
-// ask this one function, so they agree on which rows it takes.
+// Q4_0 weight, MMVQ_AOS for a Q4_K weight. The rule is GGML_SYCL_DENSE_ROUTE_MMVQ_ROWS, and the layout it reads is the
+// one the weight is in (ggml_sycl_dense_weight_layout). The router, the two walks that count the Q8_1 src1 buffer and
+// the RMSNorm fusion ask this one function, so they agree on which rows it takes.
 static bool ggml_sycl_mmvq_takes_rows(const ggml_tensor * src0,
                                       const ggml_tensor * src1,
                                       const ggml_tensor * dst,
                                       int                 device,
                                       const layout_mode * override_layout = nullptr) {
-    ggml_sycl::zone_mmvq_rows_facts facts;
-    facts.rows      = src1->ne[1];
-    facts.max_rows  = ggml_sycl_mmvq_max_rows(src0->type);
-    facts.rows_type = src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_K;
-    // Decode and every other weight type stop here, without a look at where the weight is.
-    if (!facts.rows_type || facts.rows < 2 || facts.rows > facts.max_rows) {
-        return false;
-    }
-    if (ggml_sycl_force_kernel_env().has_value() || std::getenv("GGML_SYCL_FORCE_MMQ") != nullptr) {
-        return false;
-    }
-    facts.plain_2d      = src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1;
-    facts.whole_weight  = !src0->buffer || (!ggml_backend_buffer_is_sycl_split(src0->buffer) &&
-                                           !ggml_backend_buffer_is_sycl_tp(src0->buffer));
-    facts.f32_operands  = src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
-    facts.dense_mul_mat = dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;
-    const layout_mode rows_layout = src0->type == GGML_TYPE_Q4_K ? GGML_LAYOUT_AOS : GGML_LAYOUT_SOA;
-    facts.rows_layout             = ggml_sycl_dense_weight_layout(src0, device, override_layout) == rows_layout;
-    return ggml_sycl::zone_mmvq_takes_rows(facts);
+    return ggml_sycl_dense_route_accepts(
+        GGML_SYCL_DENSE_ROUTE_MMVQ_ROWS,
+        ggml_sycl_dense_facts(GGML_SYCL_DENSE_ROUTE_MMVQ_ROWS, nullptr, src0, src1, dst),
+        ggml_sycl_dense_probe{ nullptr, src0, src1, dst, device, override_layout });
 }
 
 #if GGML_SYCL_DEQUANT_F16_ARM
@@ -113377,7 +113468,7 @@ static bool ggml_sycl_can_fuse_rmsnorm_mulmat(const ggml_tensor * rms_norm,
         return false;
     }
     // llama.cpp-jn7l: a product the WoQ int8 arm takes does not fuse onto mmq_generic.
-    if (ggml_sycl_q8_0_woq_takes_rows(ctx, mulmat->src[0], mulmat->src[1], mulmat, device)) {
+    if (ggml_sycl_q8_0_woq_takes_rows(ctx, mulmat->src[0], mulmat->src[1], mulmat, device, true)) {
         return false;
     }
     // llama.cpp-612r, llama.cpp-ceoz: nor do the few rows that run on MMVQ (Q4_0 SOA, Q4_K AOS).
@@ -121496,41 +121587,18 @@ static bool ggml_sycl_q4_int4_device_ok(ggml_backend_sycl_context & ctx) {
 }
 
 // Whether a MUL_MAT takes the int4 few-row route: the one predicate the dispatch (ggml_sycl_q4_int4_try, on eager and
-// recorded walks), the Q8_1 buffer's graph-entry sizing and the fusions that would otherwise take the node all ask. It
-// is decided by facts alone: a dense F32 product of 2 to 63 rows (ggml_sycl_q4_int4_rows_min; one row keeps the
-// ordinary route), and a Q4_K weight with one scale and one minimum per 256 columns (recorded at upload) that is in AOS
-// on the device, or would be stored in it, not planned on the host, on a device the kernels run on. A weight that turns
-// out not to be on the device is a failed operand like any other: the node runs on the ordinary path and
-// ggml_sycl_q4_int4_try says so once.
+// recorded walks), the Q8_1 buffer's graph-entry sizing and the fusions that would otherwise take the node all ask. The
+// rule is GGML_SYCL_DENSE_ROUTE_INT4_ROWS. A weight that turns out not to be on the device is a failed operand like any
+// other: the node runs on the ordinary path and ggml_sycl_q4_int4_try says so once.
 static bool ggml_sycl_q4_int4_claims(ggml_backend_sycl_context & ctx, const ggml_tensor * dst) {
-    if (!ggml_sycl_q4_int4_enabled() || !dst || dst->op != GGML_OP_MUL_MAT || !ggml_sycl_graph_node_is_computed(dst)) {
+    if (!dst || dst->op != GGML_OP_MUL_MAT || !ggml_sycl_graph_node_is_computed(dst) || !dst->src[0] || !dst->src[1]) {
         return false;
     }
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * a = dst->src[1];
-    if (!w || !a || w->type != GGML_TYPE_Q4_K || a->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
-        return false;
-    }
-    const int64_t k    = w->ne[0];
-    const int64_t n    = w->ne[1];
-    const int64_t rows = a->ne[1];
-    if (k % ggml_sycl_q4_int4_qk != 0 || n % 16 != 0 || ggml_nrows(w) != n || k > INT32_MAX || n > INT32_MAX ||
-        rows < ggml_sycl_q4_int4_rows_min || rows > ggml_sycl_q4_int4_rows_max) {
-        return false;
-    }
-    if (a->ne[0] != k || ggml_nrows(a) != rows || a->view_src || !ggml_is_contiguous(a) || dst->ne[0] != n ||
-        ggml_nrows(dst) != rows || dst->view_src || !ggml_is_contiguous(dst) || ggml_sycl_mul_mat_has_scale(dst) ||
-        ggml_get_op_params_i32(dst, 0) != GGML_PREC_UNDEFINED) {
-        return false;
-    }
-    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
-    if (!extra || !extra->q4_int4_scan.uniform() || extra->optimized_feature.is_reordered() || !w->buffer ||
-        ggml_backend_buffer_is_sycl_tp(w->buffer) || ggml_backend_sycl_buffer_is_lazy(w->buffer)) {
-        return false;
-    }
-    return ggml_sycl_q4_int4_device_ok(ctx) && !ggml_sycl_mul_mat_src0_is_split(w, ggml_backend_buffer_is_sycl_split) &&
-           !ggml_sycl_weight_is_planned_on_host(w, ctx.device) &&
-           ggml_sycl_dense_weight_layout(w, ctx.device, nullptr) == GGML_LAYOUT_AOS;
+    return ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_INT4_ROWS,
+                                         ggml_sycl_dense_facts(GGML_SYCL_DENSE_ROUTE_INT4_ROWS, &ctx, w, a, dst),
+                                         ggml_sycl_dense_probe{ &ctx, w, a, dst, ctx.device, nullptr });
 }
 
 // At the first graph of each model on each card, computed with the route on, that multiplies by a Q4_K weight: how many
@@ -122177,6 +122245,20 @@ static const char * ggml_sycl_q4_prompt_refusal(const char *        what,
     return text;
 }
 
+// Whether the route record (dense-route.hpp) sends this projection to `route`. False sets `why`.
+static bool ggml_sycl_q4_prompt_takes(ggml_backend_sycl_context & ctx,
+                                      ggml_sycl_dense_route       route,
+                                      const ggml_tensor *         dst,
+                                      const char *&               why) {
+    ggml_sycl_dense_probe probe{ &ctx, dst->src[0], dst->src[1], dst, ctx.device, nullptr };
+    if (ggml_sycl_dense_route_accepts(route, ggml_sycl_dense_facts(route, &ctx, dst->src[0], dst->src[1], dst),
+                                      probe)) {
+        return true;
+    }
+    why = probe.why ? probe.why : "the route record does not send this projection to a prompt kernel";
+    return false;
+}
+
 // The half copy of the activation and the side buffer, both from the planned dequant slots. They must not
 // overlap each other or any output: the projections write while these are still being read.
 static bool ggml_sycl_q4_prompt_scratch(ggml_backend_sycl_context & ctx,
@@ -122310,6 +122392,9 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
     float *      out[4]{};
     ggml_sycl_fusion_operand reads[5] = { { a, input, false } }, writes[4]{};
     const int matrices = ffn ? 3 : count;
+    // The record answers per matrix; the group runs one path.
+    bool                     int8     = ffn;
+    bool                     exact    = true;
     for (int j = 0; j < matrices; ++j) {
         const bool down = ffn && j == 2;
         auto *     dst  = nodes[down ? 3 : j];
@@ -122318,7 +122403,9 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
                                            ffn ? ".ffn_" : ".attn_")) {
             return decline("projection shape, type or name does not match");
         }
-        if (!ggml_sycl_q4_prompt_onednn_route(dst, dev, why)) {
+        int8  = int8 && ggml_sycl_q4_prompt_takes(ctx, GGML_SYCL_DENSE_ROUTE_PROMPT_INT8, dst, why);
+        exact = exact && ggml_sycl_q4_prompt_takes(ctx, GGML_SYCL_DENSE_ROUTE_PROMPT_F16, dst, why);
+        if (!int8 && !exact) {
             return false;
         }
         w[j] = g.bindings.bind_weight(dst->src[0]);
@@ -122362,7 +122449,7 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
         return decline("an output overlaps the scratch buffers");
     }
 
-    if (ffn && ggml_sycl_q4_prompt_int8_enabled()) {
+    if (int8) {
         // Every refusal is decided here, before the first submission; the exact group runs instead.
         ggml_sycl_q4_int8_facts facts;
         facts.rows      = rows;
@@ -122376,6 +122463,9 @@ static bool ggml_sycl_q4_prompt_plan(ggml_backend_sycl_context &                
             if (ggml_sycl_graph_diag_enabled()) {
                 fprintf(stderr, "[SYCL-GRAPH] Q4_K int8 FFN declined at %s: %s: %s\n", first->name,
                         ggml_sycl_q4_int8_decline_name(plan.reason), plan.detail);
+            }
+            if (!exact) {
+                return decline("the 8-bit FFN declined and the route record has no exact path for it");
             }
         } else {
             g.int8   = true;
@@ -122423,7 +122513,7 @@ static bool ggml_sycl_q4_prompt_plan_out(ggml_backend_sycl_context & ctx,
         !ggml_sycl_q4_prompt_matmul_ok(node, a, 4096, 6656, rows, ".attn_output.")) {
         return decline("not a G31 in-order queue with deterministic oneDNN, or the matmul does not match");
     }
-    if (!ggml_sycl_q4_prompt_onednn_route(node, ctx.device, why)) {
+    if (!ggml_sycl_q4_prompt_takes(ctx, GGML_SYCL_DENSE_ROUTE_PROMPT_F16, node, why)) {
         return false;
     }
     g.bindings.device = ctx.device;
@@ -130955,8 +131045,13 @@ static bool ggml_sycl_mmq_src1_ensure_for_graph(ggml_backend_sycl_context & ctx,
             // kernel's oneDNN route has no precision filter and keeps the exemption.
             const bool precision_closes_onednn = node->op_params[0] != GGML_PREC_UNDEFINED &&
                                                  !ggml_sycl_mul_mat_takes_unified_arm(src0, src1, ctx.device);
+            // For an MMQ type the candidate is not the route: the router keeps MMQ where the f16 arm does not serve
+            // (the LM head, the arm switched off), and MMQ quantizes src1.
             if (!precision_closes_onednn && !ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) &&
-                ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device)) {
+                ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device) &&
+                (!ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(src0->type) ||
+                 ggml_sycl_dense_f16_arm_serves_pp(src0, src1, node, ctx.device,
+                                                   ggml_sycl_dense_weight_layout(src0, ctx.device, nullptr)))) {
                 continue;
             }
 #    endif
@@ -131292,6 +131387,11 @@ static void ggml_sycl_mmvq_soa_pre_allocate_buffers(ggml_backend_sycl_context & 
         if (!ggml_is_quantized(src0->type)) {
             continue;
         }
+        // Only a reordered weight takes one of these buffers (use_reordered_prealloc in ggml_sycl_op_mul_mat).
+        const layout_mode layout = ggml_sycl_dense_weight_layout(src0, ctx.device, nullptr);
+        if (layout != GGML_LAYOUT_SOA && layout != GGML_LAYOUT_COALESCED) {
+            continue;
+        }
 #    if GGML_SYCL_DNNL
         // Skip PP-sized MUL_MATs when oneDNN handles them — they use FP16 dequant,
         // not Q8_1, so pre-allocating Q8_1 buffers wastes VRAM.
@@ -131306,8 +131406,11 @@ static void ggml_sycl_mmvq_soa_pre_allocate_buffers(ggml_backend_sycl_context & 
         // a product whose accumulator precision closes the oneDNN arms (llama.cpp-uo61), as in the graph-entry walk.
         const bool precision_closes_onednn =
             node->op_params[0] != GGML_PREC_UNDEFINED && !ggml_sycl_mul_mat_takes_unified_arm(src0, src1, ctx.device);
+        // As in the graph-entry walk, an MMQ type the f16 arm does not serve runs on MMQ and is counted.
         if (!precision_closes_onednn && !ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) &&
-            ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device)) {
+            ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device) &&
+            (!ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(src0->type) ||
+             ggml_sycl_dense_f16_arm_serves_pp(src0, src1, node, ctx.device, layout))) {
             continue;
         }
 #    endif

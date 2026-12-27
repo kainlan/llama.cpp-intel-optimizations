@@ -67,6 +67,8 @@
 #    include <unistd.h>
 #endif
 
+struct ggml_sycl_dense_planned_weight;
+
 namespace ggml_sycl {
 
 struct onednn_scratch_token;
@@ -510,9 +512,16 @@ struct placement_tensor_info {
     size_t      size              = 0;
     ggml_type   type              = GGML_TYPE_COUNT;
     int64_t     ne[GGML_MAX_DIMS] = {};
-    // Declared capacities copied into the immutable inventory; never live values.
+    // Declared capacities copied into the immutable inventory; never live values. The loader fills neither (a test
+    // may): plan_moe_mmid_workspaces then takes the plan's own figure.
     uint32_t    planner_n_ubatch  = 0;
     uint32_t    planner_n_seq_max = 0;
+    // The largest micro-batch the load names, for the dense route record alone
+    // (ggml_sycl_dense_planned_f16_from_rows). Not planner_n_ubatch: plan_moe_mmid_workspaces takes that one before the
+    // plan's own, which each runtime context transaction rewrites, so a load's value there would freeze the MMID pool.
+    // A later context with a larger micro-batch is not in this figure: the load plans no slots for a route that only
+    // such a context reaches, and the graph-entry walk sizes the buffers from the graph itself.
+    uint32_t    dense_route_n_ubatch = 0;
     // The model loader's role for the tensor: consumed only by a row gather (GET_ROWS), so no MUL_MAT scratch is
     // planned for it (ggml_sycl_tensor_info::get_rows_only).
     bool        get_rows_only     = false;
@@ -564,6 +573,14 @@ struct placement_lazy_table_info {
 // which is indistinguishable from the reclaim genuinely being zero. Shared so
 // there is one place for that to be right.
 std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vector<placement_tensor_info> & inventory);
+
+// What the dense route record (dense-route.hpp) is asked about a weight when its scratch is planned. False for a weight
+// with no shape and for an expert stack, whose workspace is its own.
+bool unified_cache_dense_planned_weight(const placement_tensor_info & item, ggml_sycl_dense_planned_weight & w);
+
+// The routes GGML_SYCL_DENSE_ROUTE_OFF switches off, a bit per ggml_sycl_dense_route. The plan and the dispatch both
+// read this, once per process.
+uint32_t unified_cache_dense_routes_off();
 
 // Per-device VRAM budget for multi-GPU placement planning.
 struct device_budget {
