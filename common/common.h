@@ -648,8 +648,9 @@ struct common_params {
 
     bool single_turn       = false; // single turn chat conversation
 
-    ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
-    ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    // GGML_TYPE_COUNT: none named, common_params_kv_cache_types() picks the type
+    ggml_type cache_type_k = GGML_TYPE_COUNT;  // KV cache data type for the K
+    ggml_type cache_type_v = GGML_TYPE_COUNT;  // KV cache data type for the V
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
@@ -1069,6 +1070,7 @@ common_decision_type common_get_decision_type(const struct llama_model * model);
 // metadata of a GGUF file, read without loading the model
 struct common_gguf_info {
     common_decision_type decision_type = COMMON_DECISION_TYPE_UNKNOWN; // UNKNOWN if the file is missing, unreadable, or invalid
+    std::string          arch;                                         // general.architecture, empty if unknown
     uint32_t             n_ctx_train   = 0;                            // 0 if unknown
     bool                 has_chat_tmpl = false;                        // has the default tokenizer.chat_template
     bool                 is_enc_dec    = false;                        // encoder-decoder model, it has a decoder start token
@@ -1113,6 +1115,17 @@ common_draft_measure common_draft_model_measure(const common_params &        par
                                                 const llama_model_params &   mparams,
                                                 const llama_context_params & cparams,
                                                 ggml_log_level               log_level);
+
+// The KV cache types of the context made from these params. A named type wins and the other one is F16. With neither
+// named, a qwen4exp model whose KV is on a SYCL device, with flash attention not disabled and no tensor split, gets
+// NVFP4 for both, and anything else F16 (tests/test-kv-type-default.cpp). kv_hint and the context's types both come from here.
+struct common_kv_cache_types {
+    ggml_type type_k;
+    ggml_type type_v;
+    bool      by_model;  // no type was named and the model is one with its own default
+};
+
+common_kv_cache_types common_params_kv_cache_types(const common_params & params);
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);

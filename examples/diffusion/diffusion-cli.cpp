@@ -139,8 +139,9 @@ int main(int argc, char ** argv) {
     ctx_params.n_ubatch             = params.n_ubatch;
     ctx_params.flash_attn_type      = params.flash_attn_type;
     ctx_params.no_perf              = params.no_perf;
-    ctx_params.type_k               = params.cache_type_k;
-    ctx_params.type_v               = params.cache_type_v;
+    const common_kv_cache_types kv  = common_params_kv_cache_types(params);
+    ctx_params.type_k               = kv.type_k;
+    ctx_params.type_v               = kv.type_v;
 
     llama_context * ctx = llama_init_from_model(model, ctx_params);
     if (!ctx) {

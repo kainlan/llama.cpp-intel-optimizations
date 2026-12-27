@@ -1223,6 +1223,8 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
         return info;
     }
 
+    info.arch = arch;
+
     const int64_t type_id = gguf_find_key(gguf_ctx.get(), (arch + ".decision.type").c_str());
     if (type_id < 0) {
         info.decision_type = COMMON_DECISION_TYPE_NONE;
@@ -2308,6 +2310,61 @@ uint32_t common_n_ctx_hint(int32_t n_ctx) {
     return n_ctx > 0 ? (uint32_t) n_ctx : n_ctx == 0 ? LLAMA_N_CTX_HINT_DEFAULT : 0;
 }
 
+// true if the context's KV will be on SYCL: it is offloaded, and every GPU the model may use is a SYCL device
+static bool common_params_kv_on_sycl(const common_params & params) {
+    // a tensor split is not one of the cases NVFP4 KV is run in
+    if (params.n_gpu_layers == 0 || params.no_kv_offload || params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+        return false;
+    }
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (params.devices.empty()) {
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            devs.push_back(ggml_backend_dev_get(i));
+        }
+    } else {
+        devs = params.devices;  // null-terminated
+    }
+
+    bool sycl = false;
+    for (ggml_backend_dev_t dev : devs) {
+        if (dev == nullptr) {
+            break;
+        }
+        const auto type = ggml_backend_dev_type(dev);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        if (std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "SYCL") != 0) {
+            return false;
+        }
+        sycl = true;
+    }
+    return sycl;
+}
+
+common_kv_cache_types common_params_kv_cache_types(const common_params & params) {
+    common_kv_cache_types res = { params.cache_type_k, params.cache_type_v, false };
+
+    if (res.type_k == GGML_TYPE_COUNT && res.type_v == GGML_TYPE_COUNT && !params.model.path.empty() &&
+        common_get_gguf_info(params.model.path).arch == "qwen4exp") {
+        res.by_model = true;
+        // an NVFP4 V needs flash attention
+        if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && common_params_kv_on_sycl(params)) {
+            res.type_k = GGML_TYPE_NVFP4;
+            res.type_v = GGML_TYPE_NVFP4;
+        }
+    }
+
+    if (res.type_k == GGML_TYPE_COUNT) {
+        res.type_k = GGML_TYPE_F16;
+    }
+    if (res.type_v == GGML_TYPE_COUNT) {
+        res.type_v = GGML_TYPE_F16;
+    }
+    return res;
+}
+
 struct llama_model_params common_model_params_to_llama(common_params & params) {
     auto mparams = llama_model_default_params();
 
@@ -2382,11 +2439,16 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     if (!params.kv_unified && params.n_parallel > 1) {
         mparams.kv_hint |= LLAMA_KV_HINT_SPLIT_STREAMS;
     }
-    if (params.cache_type_k != GGML_TYPE_F16 || params.cache_type_v != GGML_TYPE_F16) {
+    const common_kv_cache_types kv = common_params_kv_cache_types(params);
+    if (kv.by_model) {
+        LOG_WRN("%s: qwen4exp with no -ctk/-ctv: KV cache type K=%s, V=%s\n", __func__, ggml_type_name(kv.type_k),
+                ggml_type_name(kv.type_v));
+    }
+    if (kv.type_k != GGML_TYPE_F16 || kv.type_v != GGML_TYPE_F16) {
         mparams.kv_hint |= LLAMA_KV_HINT_NOT_F16;
     }
     // a decode KV room takes NVFP4 rows too, and the KV is then sized at their size
-    if (params.cache_type_k == GGML_TYPE_NVFP4 && params.cache_type_v == GGML_TYPE_NVFP4) {
+    if (kv.type_k == GGML_TYPE_NVFP4 && kv.type_v == GGML_TYPE_NVFP4) {
         mparams.kv_hint |= LLAMA_KV_HINT_NVFP4;
     }
 
@@ -2440,8 +2502,9 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
 
-    cparams.type_k = params.cache_type_k;
-    cparams.type_v = params.cache_type_v;
+    const common_kv_cache_types kv = common_params_kv_cache_types(params);
+    cparams.type_k                 = kv.type_k;
+    cparams.type_v                 = kv.type_v;
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
