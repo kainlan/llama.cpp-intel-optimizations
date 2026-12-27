@@ -83744,6 +83744,9 @@ struct ggml_sycl_dense_probe {
             case GGML_SYCL_DENSE_ROUTE_WOQ_ROWS:
                 return ctx && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device);
 #endif
+            case GGML_SYCL_DENSE_ROUTE_MMVQ_ROWS:
+                // A kernel named by hand wins over the rule; the dispatch tuning file does not.
+                return !ggml_sycl_force_kernel_env().has_value() && std::getenv("GGML_SYCL_FORCE_MMQ") == nullptr;
             default:
                 return false;
         }
@@ -83806,34 +83809,17 @@ static layout_mode ggml_sycl_dense_weight_layout(const ggml_tensor * src0,
 }
 
 // llama.cpp-612r, llama.cpp-ceoz: whether this product of few rows runs on MMVQ ahead of the other arms: MMVQ_SOA for a
-// Q4_0 weight, MMVQ_AOS for a Q4_K weight. The rule is zone_mmvq_takes_rows, and the layout it reads is the one the
-// weight is in (ggml_sycl_dense_weight_layout). GGML_SYCL_FORCE_KERNEL and GGML_SYCL_FORCE_MMQ win over the rule, and
-// the dispatch tuning file does not. The router, the two walks that count the Q8_1 src1 buffer and the RMSNorm fusion
-// ask this one function, so they agree on which rows it takes.
+// Q4_0 weight, MMVQ_AOS for a Q4_K weight. The rule is GGML_SYCL_DENSE_ROUTE_MMVQ_ROWS, and the layout it reads is the
+// one the weight is in (ggml_sycl_dense_weight_layout). The router, the two walks that count the Q8_1 src1 buffer and
+// the RMSNorm fusion ask this one function, so they agree on which rows it takes.
 static bool ggml_sycl_mmvq_takes_rows(const ggml_tensor * src0,
                                       const ggml_tensor * src1,
                                       const ggml_tensor * dst,
                                       int                 device,
                                       const layout_mode * override_layout = nullptr) {
-    ggml_sycl::zone_mmvq_rows_facts facts;
-    facts.rows      = src1->ne[1];
-    facts.max_rows  = ggml_sycl_mmvq_max_rows(src0->type);
-    facts.rows_type = src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_K;
-    // Decode and every other weight type stop here, without a look at where the weight is.
-    if (!facts.rows_type || facts.rows < 2 || facts.rows > facts.max_rows) {
-        return false;
-    }
-    if (ggml_sycl_force_kernel_env().has_value() || std::getenv("GGML_SYCL_FORCE_MMQ") != nullptr) {
-        return false;
-    }
-    facts.plain_2d      = src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1;
-    facts.whole_weight  = !src0->buffer || (!ggml_backend_buffer_is_sycl_split(src0->buffer) &&
-                                           !ggml_backend_buffer_is_sycl_tp(src0->buffer));
-    facts.f32_operands  = src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
-    facts.dense_mul_mat = dst->op == GGML_OP_MUL_MAT && dst->src[0] == src0;
-    const layout_mode rows_layout = src0->type == GGML_TYPE_Q4_K ? GGML_LAYOUT_AOS : GGML_LAYOUT_SOA;
-    facts.rows_layout             = ggml_sycl_dense_weight_layout(src0, device, override_layout) == rows_layout;
-    return ggml_sycl::zone_mmvq_takes_rows(facts);
+    return ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_MMVQ_ROWS,
+                                         ggml_sycl_dense_facts(nullptr, src0, src1, dst),
+                                         ggml_sycl_dense_probe{ nullptr, src0, src1, dst, device, override_layout });
 }
 
 #if GGML_SYCL_DEQUANT_F16_ARM
