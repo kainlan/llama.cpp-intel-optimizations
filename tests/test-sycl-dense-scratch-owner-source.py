@@ -44,8 +44,8 @@ The fix this gate pins: the inputs are terms in the owner table llama.cpp-ihk6 b
       through;
   D11. a context the model has no room to record (planned_context_capacity per model per device) is refused by name
       the same way, before the fit check, rather than left out of the plan its buffers are sized from;
-  D12. each reader of the published n_ubatch asks for its own half: the Q8_1 claim and ensure read the Q8_1 half, the
-      f16 ensure reads the f16 half.
+  D12. each reader of the published n_ubatch asks for its own half: the Q8_1 ensure reads the Q8_1 half, the f16 ensure
+      the f16 half, and the claim of the dense plan names each half's own beside that half's buffers.
   D13. the f16 figures follow the n_ubatch and the zone: the oneDNN PP scratch supplies a per-layer weight only while
       its pair fits the zone, so the f16 setter keeps the owner's every-n_ubatch inputs and its pair inputs beside the
       load's n_ubatch and stores the figures they give at that n_ubatch, and the re-plan derives them at the owner's
@@ -236,7 +236,7 @@ ROOM_SIG = ("bool unified_cache_planned_dense_scratch_context_room(int device_id
 CTX_REFUSED_SIG = ("static bool ggml_sycl_dense_scratch_context_refused(int device, ggml_sycl::lifecycle::SlotToken "
                    "owner, uint64_t context, bool probe_mode)")
 DTOR_SIG = "ggml_backend_sycl_context::~ggml_backend_sycl_context() {"
-Q8_CLAIM_SIG = "static void ggml_sycl_mmq_src1_claim_plan(ggml_backend_sycl_context & ctx)"
+DENSE_CLAIM_SIG = "static void ggml_sycl_dense_scratch_claim_plan(ggml_backend_sycl_context & ctx)"
 Q8_ENSURE_SIG = "static bool ggml_sycl_mmq_src1_ensure_for_graph(ggml_backend_sycl_context & ctx,"
 F16_ENSURE_SIG = "static bool ggml_sycl_dequant_f16_ensure_for_graph(ggml_backend_sycl_context & ctx,"
 POPULATE_SIG = ("static void populate_inventory_globals(ggml_backend_sycl_context * ctx, "
@@ -922,11 +922,11 @@ def claim_context_without_room_is_refused_by_name(sycl: str, cache: str, table: 
 
 
 def claim_readers_ask_for_their_own_half(sycl: str) -> bool:
-    """The Q8_1 claim (both of its log lines) and the Q8_1 ensure read the Q8_1 half's n_ubatch of the context's own
-    plan (ggml_sycl_context_dense_scratch, llama.cpp-5ozz); the f16 ensure reads the f16 half's. The transaction's
-    re-plan line prints both of the device's; no other reader of the device's exists."""
+    """The Q8_1 ensure reads the Q8_1 half's n_ubatch of the context's own plan (ggml_sycl_context_dense_scratch,
+    llama.cpp-5ozz), the f16 ensure the f16 half's, and the claim's log line names each half's beside that half's
+    buffers. The transaction's re-plan line prints both of the device's; no other reader of the device's exists."""
     t = norm(sycl)
-    claim = body(t, Q8_CLAIM_SIG)
+    claim = body(t, DENSE_CLAIM_SIG)
     q8 = body(t, Q8_ENSURE_SIG)
     f16 = body(t, F16_ENSURE_SIG)
     replan = body(t, TXN_SIG)
@@ -934,7 +934,9 @@ def claim_readers_ask_for_their_own_half(sycl: str) -> bool:
     device_read = "unified_cache_get_planned_dense_scratch_n_ubatch("
     return (bool(claim) and bool(q8) and bool(f16) and bool(replan)
             and own in claim and own in q8 and own in f16
-            and claim.count("plan.q8_n_ubatch") == 2 and "f16_n_ubatch" not in claim
+            and claim.count("plan.q8_bytes / mb, (unsigned) plan.q8_n_ubatch") == 1
+            and claim.count("plan.f16_src1_bytes / mb, (unsigned) plan.f16_n_ubatch") == 1
+            and claim.count("plan.q8_n_ubatch") == 1 and claim.count("plan.f16_n_ubatch") == 1
             and q8.count("plan.q8_n_ubatch") == 1 and "f16_n_ubatch" not in q8
             and f16.count("plan.f16_n_ubatch") == 1 and "q8_n_ubatch" not in f16
             and replan.count(device_read) == 2 and t.count(device_read) == 2)
@@ -2110,8 +2112,8 @@ def test_mutant_context_room_ignoring_a_free_entry_fails():
 
 def test_mutant_q8_claim_reading_the_f16_half_fails():
     assert not claim_readers_ask_for_their_own_half(
-        _once(SYCL, "(unsigned) plan.q8_n_ubatch, ctx.mmvq_q8_activation_cache.capacity(d)",
-              "(unsigned) plan.f16_n_ubatch, ctx.mmvq_q8_activation_cache.capacity(d)", within=Q8_CLAIM_SIG))
+        _once(SYCL, "plan.q8_bytes / mb, (unsigned) plan.q8_n_ubatch",
+              "plan.q8_bytes / mb, (unsigned) plan.f16_n_ubatch", within=DENSE_CLAIM_SIG))
 
 
 def test_mutant_q8_ensure_reading_the_f16_half_fails():

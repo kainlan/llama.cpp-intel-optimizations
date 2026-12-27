@@ -21795,44 +21795,30 @@ static ggml_sycl::zone_scratch_totals ggml_sycl_scratch_drawn_by_others(int     
                                                                         ggml_sycl::lifecycle::SlotToken   model);
 
 // llama.cpp-kpjw: publish the RUNTIME-zone bytes a spill-capable allocation must leave free for this context's
-// planned dense scratch (the Q8_1 src1 buffer and the two f16 dequant buffers). Without it the plan is only COUNTED
-// in the zone requirement: the compute buffers of the same context ask the same zone, may spill, and filled it before
-// the first graph materialized the planned buffer (B70, Qwen3.6-27B, "zone has 0.3 MB free"). The figure is the whole
-// plan of every buffer still short of it (zone_planned_scratch_hold_bytes), so it falls to zero as the walks bring
-// each buffer up to its plan, and the transaction recomputes it when a new n_ubatch moves the plan.
-//
-// All three buffers are held from the first plan, by one rule: a buffer short of its plan holds the whole plan.
-// Q8: a decode graph of any quantized dense model draws from it. f16: the plan exists only where something can draw
-// it. The load-time plan is zero for a build without the oneDNN f16 arm and for a model with no weight the zone adapter
-// claims (ggml_sycl_dequant_f16_scratch_drawable and the adapter), and where it is not zero the f16 arm is reachable:
-// the oneDNN PP route supplies its own copies from the ONEDNN zone only for a batch at or above its floor, a smaller
-// batch (a short prompt, the last chunk of a long one) and GGML_SYCL_ONEDNN_PP=0 go through the dequant arm, and so
-// does a node the unified kernel declines at run time. The hold, the fit check and the ring's pending RUNTIME demand
-// all read the same planned figures, so they count the same bytes: none of the three counts f16 where the plan is
-// zero, all three count it where it is not. (The previous rule held f16 only once it was backed and so reserved
-// nothing for the first draw, the one that is refused when the zone is full.)
+// planned dense scratch (the Q8_1 src1 buffer and the two f16 dequant buffers): the whole plan of every buffer still
+// short of it (zone_planned_scratch_hold_bytes). The publish claims all three before this runs
+// (ggml_sycl_dense_scratch_claim_plan, llama.cpp-8vq2), so the context's own part is zero unless a claim failed; the
+// hold then keeps the planned bytes off spill-capable allocations until a walk brings the buffer up to its plan. A byte
+// count cannot say whether the free bytes are in one piece, which is why the claim is the reservation and this is not.
 //
 // The hold is per device. Each context holds its own part, keyed by a monotonic context id (never an address, which a
 // later context can reuse), and the device holds their sum (llama.cpp-5ozz), so a teardown drops its own part alone.
 // The recorded owner is the context that set its part last: the spill counters, the rung records and the WARN latches
 // are its, and a change of owner restarts them. A draft that is announced and not loaded holds a part no context owns
-// (unified_cache_hold_announced_draft_scratch).
+// (unified_cache_hold_announced_draft_scratch): it has no context to claim from, so this hold is all that keeps its
+// room.
 //
 // A model whose file has an MTP head runs two contexts on one device, one after the other in one thread, and each holds
 // its own buffers. The load says so (planned_load_term::DENSE_SCRATCH_CONTEXTS). Until the draft's context is opened its
 // whole set, the host scatter and Qwen4 recurrent-layer scratches included, is held beside the target's part
-// (unified_cache_get_planned_unopened_held_bytes), and from then on it is the draft's own part. Those two scratches are
-// in no context's part: each is claimed when the context's plan is published, before a compute buffer.
+// (unified_cache_get_planned_unopened_held_bytes), and from then on it is the draft's own: what it claimed is out of the
+// zone's free bytes, and what it could not claim is its own part. The two other scratches are in no context's part: each
+// is claimed when the context's plan is published, before a compute buffer.
 //
-// A hold persists while a buffer is short of its plan, including for a graph that counts no node for it: such a
-// graph proves nothing about the next one (a PP graph can draw what a decode graph does not). The idle part is
-// bounded by the plan, which exists only for a model with dense quantized weights, and it binds only spill-capable
-// RUNTIME requests, which spill (counted, warned about, refused if the device cannot take them) rather than fail.
-// That bound is permanent in two runs that never draw the f16 buffers: a decode-only run (n_batch below every f16
-// route's floor, no prompt batch large enough) and a run whose prompts all take the oneDNN PP route, which brings
-// its own copies from the ONEDNN zone. The f16 plan stays unmet there, so its share of the hold stands for the whole
-// context lifetime. That is deliberate (the first draw is the one that is refused when the zone is full), and it is
-// bounded: the f16 plan only.
+// The claims hold the f16 buffers for the context's whole lifetime, also in a run that never draws them: a decode-only
+// run (n_batch below every f16 route's floor, no prompt batch large enough) and a run whose prompts all take the oneDNN
+// PP route, which brings its own copies from the ONEDNN zone. That is deliberate (the first draw is the one that was
+// refused when the zone was full or in pieces), and it is bounded by the plan the RUNTIME zone is sized from.
 static void ggml_sycl_planned_scratch_hold_refresh(ggml_backend_sycl_context & ctx) {
     const int                                   d         = ctx.device;
     const ggml_sycl::planned_dense_scratch_plan plan      = ggml_sycl_context_dense_scratch(ctx, d);
@@ -21848,44 +21834,48 @@ static void ggml_sycl_planned_scratch_hold_refresh(ggml_backend_sycl_context & c
     ggml_sycl::unified_cache_set_planned_scratch_hold(d, hold, ctx.planned_scratch_owner);
 }
 
-// llama.cpp-g6yk: claim the planned dense Q8_1 src1 buffer at its whole plan when the runtime-context transaction
-// publishes the plan, before any graph runs. Counting the plan in the RUNTIME zone (and charging it to the PP MoE ring's
-// admission) does not make the buffer exist: when the graph-entry walk does not count the node that draws it, the
-// first op finds the buffer empty and grows it to that op's own need, and a later, larger op grows it again while the
-// first backing is still retained behind its queue marker. The two backings together exceed the plan. On the B70 with
-// Qwen3.8 at -ub 512 that was 1.4 MB, then 3.4 MB, in a zone the 4265 MB ring had left with 2.6 MB, and the plan-breach
-// abort fired. Claimed here, the buffer holds its plan before the first graph and no op within n_ubatch grows it.
+// llama.cpp-g6yk, llama.cpp-8vq2: claim this context's planned dense scratch (the Q8_1 src1 buffer and the two f16
+// dequant buffers), each at its WHOLE plan, the moment the runtime-context transaction publishes it
+// (ggml_sycl_claim_planned_dense_scratch). The transaction publishes before any graph records and before the compute
+// buffers are placed, so the zone still has the room the plan was fitted against, in one piece each. A buffer left to
+// its first draw was counted and not reserved: the Q8_1 one grew twice over its first backing (B70, Qwen3.8: 1.4 MB,
+// then 3.4 MB, in a zone with 2.6 MB left), and the f16 weight copy found the zone's free bytes in pieces (B70, Glimmer
+// Q4_K with its drafter: a compute buffer the hold's byte count let in left 301.8 MB free and no piece of 253.5 MB).
 //
-// The claim goes through the same allocator as every planned RUNTIME scratch (ggml_sycl_runtime_scratch_ensure:
-// RUNTIME zone, spill forbidden). A claim the zone cannot meet is reported, not refused here (the plan is already
-// published), and is left to the existing defences, which do not cover every case: the hold keeps the planned bytes off
-// spill-capable allocations, and a node the graph-entry walk counts is refused before submission, but a node the walk
-// does not count (the case this claim exists for) still grows the buffer in the op and meets the 479i plan-breach
-// abort.
-static void ggml_sycl_mmq_src1_claim_plan(ggml_backend_sycl_context & ctx) {
-    const int                                   d       = ctx.device;
-    const ggml_sycl::planned_dense_scratch_plan plan    = ggml_sycl_context_dense_scratch(ctx, d);
-    const size_t                                planned = plan.q8_bytes;
-    if (planned == 0 || ctx.mmvq_q8_activation_cache.capacity(d) >= planned) {
+// The claims go through the same allocator as every planned RUNTIME scratch (ggml_sycl_runtime_scratch_ensure:
+// RUNTIME zone, spill forbidden) and are released with the context. A claim the zone cannot meet is reported, not
+// refused here (the plan is already published), and is left to the existing defences, which do not cover every case:
+// the hold keeps the planned bytes off spill-capable allocations, and a node the graph-entry walk counts is refused
+// before submission, but a node the walk does not count still grows the buffer in the op and meets the 479i
+// plan-breach abort.
+static void ggml_sycl_dense_scratch_claim_plan(ggml_backend_sycl_context & ctx) {
+    const int                                   d    = ctx.device;
+    const ggml_sycl::planned_dense_scratch_plan plan = ggml_sycl_context_dense_scratch(ctx, d);
+    const ggml_sycl_dense_scratch_claim         held =
+        ggml_sycl_claim_planned_dense_scratch(ctx.mmvq_q8_activation_cache, ctx.dequant_f16_src0_scratch,
+                                              ctx.dequant_f16_src1_scratch, plan, d, *ctx.stream(d, 0));
+    if (plan.q8_bytes == 0 && plan.f16_src0_bytes == 0 && plan.f16_src1_bytes == 0) {
         return;
     }
-    if (ctx.mmvq_q8_activation_cache.ensure_buffer(planned, d, *ctx.stream(d, 0)) != nullptr) {
-        GGML_LOG_INFO(
-            "[SYCL-PLAN] dense MMQ src1 Q8_1 scratch claimed on device %d: %.1f MB (plan %.1f MB at "
-            "n_ubatch=%u, RUNTIME zone)\n",
-            d, ctx.mmvq_q8_activation_cache.capacity(d) / (1024.0 * 1024.0), planned / (1024.0 * 1024.0),
-            (unsigned) plan.q8_n_ubatch);
+    constexpr double mb = 1024.0 * 1024.0;
+    GGML_LOG_INFO(
+        "[SYCL-PLAN] dense scratch claimed on device %d: Q8_1 src1 %.1f MB (plan %.1f MB at n_ubatch=%u), f16 src0 "
+        "%.1f MB (plan %.1f MB), f16 src1 %.1f MB (plan %.1f MB at n_ubatch=%u), RUNTIME zone\n",
+        d, ctx.mmvq_q8_activation_cache.capacity(d) / mb, plan.q8_bytes / mb, (unsigned) plan.q8_n_ubatch,
+        ctx.dequant_f16_src0_scratch.capacity(d) / mb, plan.f16_src0_bytes / mb,
+        ctx.dequant_f16_src1_scratch.capacity(d) / mb, plan.f16_src1_bytes / mb, (unsigned) plan.f16_n_ubatch);
+    if (held.q8 && held.src0 && held.src1) {
         return;
     }
     ggml_sycl::unified_cache * cache = ggml_sycl::get_unified_cache_for_device(d);
     GGML_LOG_WARN(
-        "[MMQ-SRC1] device %d: the planned Q8_1 src1 buffer (%.1f MB at n_ubatch=%u) could not be claimed when the "
-        "plan was published (buffer holds %.1f MB, RUNTIME zone has %.1f MB free); the hold keeps its bytes off "
-        "spill-capable allocations, a node the graph-entry walk counts is refused before submission, and a node it "
-        "does not count still meets the 479i plan-breach abort (llama.cpp-g6yk)\n",
-        d, planned / (1024.0 * 1024.0), (unsigned) plan.q8_n_ubatch,
-        ctx.mmvq_q8_activation_cache.capacity(d) / (1024.0 * 1024.0),
-        (cache ? cache->zone_available(ggml_sycl::vram_zone_id::RUNTIME) : 0) / (1024.0 * 1024.0));
+        "[SYCL-PLAN] device %d: the planned dense scratch could not be claimed when the plan was published (not "
+        "held:%s%s%s; "
+        "RUNTIME zone has %.1f MB free); the hold keeps the planned bytes off spill-capable allocations, a node the "
+        "graph-entry walk counts is refused before submission if the zone still cannot hold its buffer, and a node the "
+        "walk does not count still meets the 479i plan-breach abort (llama.cpp-8vq2)\n",
+        d, held.q8 ? "" : " Q8_1 src1", held.src0 ? "" : " f16 src0", held.src1 ? "" : " f16 src1",
+        (cache ? cache->zone_available(ggml_sycl::vram_zone_id::RUNTIME) : 0) / mb);
 }
 
 // llama.cpp-cre6: claim the planned host-expert MoE scatter scratch at its whole plan when the runtime-context
@@ -22964,6 +22954,15 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
         dense_scratch_runtime_bytes = std::max(dense_scratch_runtime_bytes, scratch_planned.dense_models);
     }
     dense_scratch_runtime_bytes -= std::min(dense_scratch_runtime_bytes, scratch_drawn.dense);
+    // llama.cpp-8vq2: and what this context claimed of its own model's set at an earlier publish is out of it too.
+    const ggml_sycl::zone_scratch_set own =
+        ggml_sycl::unified_cache_get_planned_model_scratch(ctx->device, current_token.owner).set;
+    const size_t own_dense_held = ggml_sycl::zone_saturating_add(
+        std::min(own.mmq_src1, ctx->mmvq_q8_activation_cache.capacity(ctx->device)),
+        ggml_sycl::zone_saturating_add(
+            std::min(own.dequant_f16_src0, ctx->dequant_f16_src0_scratch.capacity(ctx->device)),
+            std::min(own.dequant_f16_src1, ctx->dequant_f16_src1_scratch.capacity(ctx->device))));
+    dense_scratch_runtime_bytes -= std::min(dense_scratch_runtime_bytes, own_dense_held);
 
     // llama.cpp-ibj0: the PP MoE oneDNN scratch ring was sized at model load
     // for the loader's own inventory.n_ubatch (512, src/llama-model.cpp); a
@@ -23031,8 +23030,6 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // claimed after the ring as well. Still to be placed is every context's planned one less what the other contexts
     // have drawn, and less what this context holds of its own.
     {
-        const ggml_sycl::zone_scratch_set own =
-            ggml_sycl::unified_cache_get_planned_model_scratch(ctx->device, current_token.owner).set;
         const auto unheld = [](size_t planned, size_t drawn, size_t own_plan, size_t own_held) {
             return planned - std::min(planned, ggml_sycl::zone_saturating_add(drawn, std::min(own_plan, own_held)));
         };
@@ -23255,8 +23252,8 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     g_runtime_update_succeeded = true;
     // Published: the plan stands, so the hold is recomputed from it (and from what this context already holds).
     dense_guard.commit();
-    // The plan stands, so its Q8_1 src1 buffer is claimed now, before any graph; the hold below then sees it at plan.
-    ggml_sycl_mmq_src1_claim_plan(*ctx);
+    // The plan stands, so its dense scratch is claimed now, before any graph; the hold below then sees it at plan.
+    ggml_sycl_dense_scratch_claim_plan(*ctx);
     // So is the host-expert MoE scatter scratch (llama.cpp-cre6); the ring re-plan above left it that room.
     ggml_sycl_moe_host_scatter_claim_plan(*ctx);
     ggml_sycl_qwen4_gdn_claim_plan(*ctx);

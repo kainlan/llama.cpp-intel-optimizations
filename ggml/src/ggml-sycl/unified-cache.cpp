@@ -4739,10 +4739,11 @@ void unified_cache_note_zone_full_kv_placement(int device_id, const char * tag, 
     }
     if (first) {
         GGML_LOG_WARN(
-            "[SCRATCH] device %d: the compute buffer '%s' (%.1f MB) did not fit the RUNTIME zone (%.1f MB free) and "
+            "[SCRATCH] device %d: the compute buffer '%s' (%.1f MB) did not fit the RUNTIME zone (%.1f MB free%s) and "
             "was placed in the arena's KV zone instead of raw device memory; later ones are counted, not logged "
             "(see hold_spills_kv_zone_full in [SCRATCH-STATS])\n",
-            device_id, tag && tag[0] ? tag : "?", bytes / (1024.0 * 1024.0), runtime_free / (1024.0 * 1024.0));
+            device_id, tag && tag[0] ? tag : "?", bytes / (1024.0 * 1024.0), runtime_free / (1024.0 * 1024.0),
+            runtime_free >= bytes ? ", in no one piece large enough" : "");
     }
 }
 
@@ -23642,14 +23643,20 @@ bool unified_alloc(const alloc_request & req_in, alloc_handle * out) {
     if (tier == alloc_tier::DEVICE_VRAM && req.intent.constraints.spill_to_kv_zone_before_raw &&
         req.intent.constraints.prefer_vram_zone == vram_zone_id::RUNTIME && vram_arena_enabled()) {
         auto * kv_cache = get_unified_cache_for_device(req.device);
-        // The zone-miss predicate below restates the zone-full half of zone_runtime_alloc_held_back (the hold half is
-        // `hold_spill`, already decided above): the two are evaluated apart on purpose, because a request the hold did
-        // not hold back can still miss a full zone, and only the second needs the zone's free bytes read again here.
+        // The zone-miss predicate below is apart from the hold's (`hold_spill`, already decided above): a request the
+        // hold did not hold back can still miss the zone. It misses when no one free piece holds it, not only when the
+        // free bytes are fewer than it: a 220 MB buffer beside 239 MB free in pieces of 155 and 84 MB went to raw
+        // device memory past a KV zone with room for it (llama.cpp-8vq2).
+        size_t runtime_capacity = 0;
+        size_t runtime_used     = 0;
+        size_t runtime_free     = 0;
+        size_t runtime_piece    = 0;  // the largest free one
         if (kv_cache && kv_cache->arena_active() &&
-            zone_runtime_spill_prefers_kv_zone(
-                true, true, req.intent.constraints.forbid_vram_zone_spill,
-                hold_spill || kv_cache->zone_available(vram_zone_id::RUNTIME) < alloc_size,
-                kv_cache->zone_available(vram_zone_id::KV), alloc_size)) {
+            kv_cache->zone_free_figures(vram_zone_id::RUNTIME, runtime_capacity, runtime_used, runtime_free,
+                                        runtime_piece) &&
+            zone_runtime_spill_prefers_kv_zone(true, true, req.intent.constraints.forbid_vram_zone_spill,
+                                               hold_spill || runtime_piece < alloc_size,
+                                               kv_cache->zone_available(vram_zone_id::KV), alloc_size)) {
             if (!prepare_arena_publication(vram_zone_id::KV)) {
                 return false;
             }

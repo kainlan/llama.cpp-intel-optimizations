@@ -232,18 +232,18 @@ def claim_fit_counts_the_term(cache: str) -> bool:
 
 
 def claim_transaction_claims_after_commit_before_hold(sycl: str) -> bool:
-    """The publish path claims the scratch as the statement right after the Q8_1 claim (itself right after the
+    """The publish path claims the scratch as the statement right after the dense claim (itself right after the
     commit) and before the hold is recomputed: once, unconditionally, never on a probe."""
     txn = body(norm(sycl), TXN_SIG)
     if not txn:
         return False
     commit = txn.find("dense_guard.commit();")
-    q8 = txn.find("ggml_sycl_mmq_src1_claim_plan(*ctx);", commit)
+    q8 = txn.find("ggml_sycl_dense_scratch_claim_plan(*ctx);", commit)
     claim = txn.find("ggml_sycl_moe_host_scatter_claim_plan(*ctx);")
     if min(commit, q8, claim) < 0:
         return False
     hold = txn.find("ggml_sycl_planned_scratch_hold_refresh(*ctx);", claim)
-    between = txn[q8 + len("ggml_sycl_mmq_src1_claim_plan(*ctx);"):claim]
+    between = txn[q8 + len("ggml_sycl_dense_scratch_claim_plan(*ctx);"):claim]
     return (commit < q8 < claim < hold and between.strip() == ""
             and txn.count("ggml_sycl_moe_host_scatter_claim_plan(") == 1)
 

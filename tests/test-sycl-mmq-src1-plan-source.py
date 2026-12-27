@@ -900,7 +900,9 @@ def evaluate(backend, common, cache, zone):
     results["the KV-zone-first flag is set by exactly one request, the scheduler compute buffer's"] = \
         len(re.findall(r"spill_to_kv_zone_before_raw", backend)) == 1
     results["the KV pre-placement reads the zone-full arm as well as the hold"] = \
-        re.search(r"hold_spill\s*\|\|\s*kv_cache->zone_available\(\s*vram_zone_id::RUNTIME\s*\)\s*<\s*alloc_size", kvb) is not None
+        re.search(r"zone_free_figures\(\s*vram_zone_id::RUNTIME\s*,\s*runtime_capacity\s*,\s*runtime_used\s*,"
+                  r"\s*runtime_free\s*,\s*runtime_piece\s*\)", kvb) is not None and \
+        re.search(r"hold_spill\s*\|\|\s*runtime_piece\s*<\s*alloc_size", kvb) is not None
     results["the KV pre-placement publishes through the KV zone (record, allocation, metadata)"] = \
         re.search(r"prepare_arena_publication\(\s*vram_zone_id::KV\s*\)", kvb) is not None and \
         re.search(r"zone_alloc\(\s*vram_zone_id::KV\s*,\s*alloc_size\s*,\s*req\.alignment\s*!=\s*0\s*\?\s*req\.alignment\s*:\s*64", kvb) is not None and \
@@ -1939,7 +1941,11 @@ if args.self_test:
          (backend, common, mutate_after(cache, "bool kv_placed = false;", "if (hold_spill) {", "if (true) {"), zone)),
         ("zone-full arm dropped", "the KV pre-placement reads the zone-full arm as well as the hold",
          (backend, common, mutate_after(cache, "bool kv_placed = false;",
-                                        "hold_spill || kv_cache->zone_available(vram_zone_id::RUNTIME) < alloc_size", "hold_spill"), zone)),
+                                        "hold_spill || runtime_piece < alloc_size", "hold_spill"), zone)),
+        # llama.cpp-8vq2: free bytes that are in pieces are not room for the buffer.
+        ("zone-full arm counts free bytes, not a piece", "the KV pre-placement reads the zone-full arm as well as the hold",
+         (backend, common, mutate_after(cache, "bool kv_placed = false;",
+                                        "runtime_piece < alloc_size", "runtime_free < alloc_size"), zone)),
         ("KV-zone counter folded into raw", "the landing-site counters stay separate (the KV-zone counter is not the raw one)",
          (backend, common, mutate_in_func(cache, r"void unified_cache_note_planned_hold_spill\(", "spill_arena_count++;", "spill_count++;"), zone)),
         ("take leaves the arena counters", "a take hands every counter to the owner and clears every one",

@@ -6716,6 +6716,46 @@ inline void * ggml_sycl_runtime_scratch_ensure(ggml_sycl::mem_handle & backing,
     return resolved.ptr;
 }
 
+// llama.cpp-g6yk, llama.cpp-8vq2: a planned RUNTIME-zone scratch buffer is CLAIMED when its plan is published, before
+// any graph and before the compute buffers are placed. A buffer that exists only once an op asks for it is counted and
+// not reserved: the zone's free bytes can be in pieces by then (B70, Glimmer Q4_K with its drafter: 301.8 MB free and
+// no piece of the planned 253.5 MB). After a claim the buffer holds its plan. A claim a larger plan made (a rung of the
+// micro-batch ladder that lost) is given back first; a buffer an in-op growth took past an unchanged plan stays.
+template <typename Scratch>
+inline bool ggml_sycl_planned_scratch_claim(Scratch & buffer, size_t planned, int device, sycl::queue & queue) {
+    if (buffer.slot(device).claimed > planned) {
+        buffer.retire(device, queue);
+    }
+    if (planned > buffer.capacity(device) && buffer.ensure_buffer(planned, device, queue) == nullptr) {
+        return false;
+    }
+    buffer.slot(device).claimed = planned;
+    return true;
+}
+
+// The buffers of the dense plan, each true when it holds its plan.
+struct ggml_sycl_dense_scratch_claim {
+    bool q8   = false;  // the dense MMQ/MMVQ Q8_1 src1 buffer
+    bool src0 = false;  // the dense f16 dequant weight copy
+    bool src1 = false;  // the dense f16 dequant activation copy
+};
+
+// Claims one context's dense plan, the largest buffer first so that the piece it needs is taken while there is one.
+template <typename Q8Scratch, typename F16Scratch>
+inline ggml_sycl_dense_scratch_claim ggml_sycl_claim_planned_dense_scratch(
+    Q8Scratch &                                   q8,
+    F16Scratch &                                  src0,
+    F16Scratch &                                  src1,
+    const ggml_sycl::planned_dense_scratch_plan & plan,
+    int                                           device,
+    sycl::queue &                                 queue) {
+    ggml_sycl_dense_scratch_claim held;
+    held.src0 = ggml_sycl_planned_scratch_claim(src0, plan.f16_src0_bytes, device, queue);
+    held.src1 = ggml_sycl_planned_scratch_claim(src1, plan.f16_src1_bytes, device, queue);
+    held.q8   = ggml_sycl_planned_scratch_claim(q8, plan.q8_bytes, device, queue);
+    return held;
+}
+
 // Kernel name of the marker that gates the release of a staging buffer a size change displaced.
 struct graph_input_staging_retire_marker {};
 
@@ -7990,6 +8030,7 @@ struct ggml_backend_sycl_context {
         struct slot_t {
             ggml_sycl::mem_handle backing_handle;
             size_t                backing_capacity = 0;
+            size_t                claimed = 0;  // the plan the last claim took (ggml_sycl_planned_scratch_claim)
             planned_scratch_stats stats;
 
             // The source is named by a non-owning identity, never held: this cache
@@ -8043,7 +8084,24 @@ struct ggml_backend_sycl_context {
                 s.cached_q8_1      = nullptr;
                 s.backing_handle   = {};
                 s.backing_capacity = 0;
+                s.claimed          = 0;
             }
+        }
+
+        // Gives the device's backing back once the queue has passed what it holds now (and once no recorded graph
+        // holds it).
+        void retire(int device, sycl::queue & queue) {
+            slot_t & s = slot(device);
+            if (s.backing_handle.valid()) {
+                ggml_sycl::retain_handles_until_event(
+                    { std::move(s.backing_handle) },
+                    ggml_sycl_submit_marker<ggml_sycl_mmvq_q8_retire_marker_kernel>(queue));
+            }
+            s.invalidate();
+            s.cached_q8_1      = nullptr;
+            s.backing_handle   = {};
+            s.backing_capacity = 0;
+            s.claimed          = 0;
         }
 
         void * ensure_buffer(size_t required_size, int device, sycl::queue & queue) {
@@ -8131,6 +8189,7 @@ struct ggml_backend_sycl_context {
         struct slot_t {
             ggml_sycl::mem_handle backing_handle;
             size_t                backing_capacity = 0;
+            size_t                claimed = 0;  // the plan the last claim took (ggml_sycl_planned_scratch_claim)
             planned_scratch_stats stats;
         };
 
@@ -8150,7 +8209,21 @@ struct ggml_backend_sycl_context {
             for (slot_t & s : slots) {
                 s.backing_handle   = {};
                 s.backing_capacity = 0;
+                s.claimed          = 0;
             }
+        }
+
+        // Gives the device's backing back once the queue has passed what it holds now (and once no recorded graph
+        // holds it).
+        void retire(int device, sycl::queue & queue) {
+            slot_t & s = slot(device);
+            if (s.backing_handle.valid()) {
+                ggml_sycl::retain_handles_until_event({ std::move(s.backing_handle) },
+                                                      ggml_sycl_submit_marker<RetireMarkerKernel>(queue));
+            }
+            s.backing_handle   = {};
+            s.backing_capacity = 0;
+            s.claimed          = 0;
         }
 
         // Bytes the device's backing holds; zero before the first ensure_buffer().

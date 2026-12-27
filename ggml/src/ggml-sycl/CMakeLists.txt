@@ -4838,6 +4838,40 @@ set_tests_properties(test-sycl-zone-exact-alloc PROPERTIES
     SKIP_RETURN_CODE 77
 )
 
+# Test: a context claims its planned dense scratch when it publishes its plan (llama.cpp-8vq2). It replays the failing
+# runs' RUNTIME-zone allocations on a mock unified_cache on the OpenCL CPU device, registered through
+# unified_cache_register_for_queue(), so the selector is pinned to it: no GPU. It links the backend library, not the
+# private fixtures: a retired backing submits a kernel of this binary to the CPU device, and the fixtures' link options
+# record the GPU-only -cl-intel-greater-than-4GB-buffer-required for every image, which the CPU compiler rejects.
+add_executable(test-sycl-dense-scratch-claim
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../tests/test-sycl-dense-scratch-claim.cpp
+)
+target_include_directories(test-sycl-dense-scratch-claim PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-sycl-dense-scratch-claim PRIVATE ${MEM_HANDLE_CONCURRENCY_TEST_SYCL_OPTIONS})
+target_link_options(test-sycl-dense-scratch-claim PRIVATE ${MEM_HANDLE_CONCURRENCY_TEST_SYCL_OPTIONS})
+# GGML_SYCL_GRAPH: common.hpp declares the context's scratch types under it, and the library defines it privately.
+target_compile_definitions(test-sycl-dense-scratch-claim PRIVATE
+    GGML_SYCL_WARP_SIZE=32
+    GGML_SYCL_DNNL=${GGML_SYCL_DNNL}
+    GGML_SYCL_GRAPH
+)
+target_link_libraries(test-sycl-dense-scratch-claim PRIVATE ggml-base ggml ggml-sycl Threads::Threads)
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-dense-scratch-claim PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+add_test(NAME test-sycl-dense-scratch-claim COMMAND test-sycl-dense-scratch-claim)
+set_tests_properties(test-sycl-dense-scratch-claim PROPERTIES
+    LABELS "sycl;hostonly;tdd"
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 120
+    SKIP_RETURN_CODE 77
+)
+
 # Test: the host-only mock unified_cache the lazy-reclaim cases run on. A real unified_cache on the OpenCL CPU
 # device, registered through unified_cache_register_for_queue() with a one-chunk arena, so the selector is pinned to
 # it: no GPU.
