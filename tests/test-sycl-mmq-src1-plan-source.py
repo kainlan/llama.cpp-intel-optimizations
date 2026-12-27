@@ -834,6 +834,8 @@ def evaluate(backend, common, cache, zone):
         "unified_cache_begin_planned_hold_epoch(" in txn and \
         re.search(r"spill_bytes\s*=\s*0\s*;", epoch_fn) is not None and \
         re.search(r"spill_count\s*=\s*0\s*;", epoch_fn) is not None and \
+        re.search(r"raw_full_bytes\s*=\s*0\s*;", epoch_fn) is not None and \
+        re.search(r"raw_full_count\s*=\s*0\s*;", epoch_fn) is not None and \
         re.search(r"spill_arena_bytes\s*=\s*0\s*;", epoch_fn) is not None and \
         re.search(r"spill_arena_count\s*=\s*0\s*;", epoch_fn) is not None and "state.owner != owner" in epoch_fn and \
         re.search(r"baseline_owner\s*=\s*0\s*;", epoch_fn) is not None and "unified_cache_raw_device" not in epoch_fn
@@ -854,7 +856,8 @@ def evaluate(backend, common, cache, zone):
     # M4: spill attribution follows the current owner.
     set_hold_fn = function_body(cache, r"void unified_cache_set_planned_scratch_hold\([^)]*\)\s*\{") or ""
     results["a new owner starts with its own spill counts"] = \
-        "state.owner != owner" in set_hold_fn and re.search(r"spill_count\s*=\s*0\s*;", set_hold_fn) is not None
+        "state.owner != owner" in set_hold_fn and re.search(r"spill_count\s*=\s*0\s*;", set_hold_fn) is not None and \
+        re.search(r"raw_full_count\s*=\s*0\s*;", set_hold_fn) is not None
     # M1: the dispatch arm that draws the planned f16 buffers is compiled under the one macro too.
     op_body = op_sycl or ""
     dq_calls = [m.start() for m in re.finditer(r"ggml_sycl_dequant_f16_scratch\(", op_body)]
@@ -920,7 +923,9 @@ def evaluate(backend, common, cache, zone):
     results["the KV-zone-first flag is set by exactly one request, the scheduler compute buffer's"] = \
         len(re.findall(r"spill_to_kv_zone_before_raw", backend)) == 1
     results["the KV pre-placement reads the zone-full arm as well as the hold"] = \
-        re.search(r"hold_spill\s*\|\|\s*kv_cache->zone_available\(\s*vram_zone_id::RUNTIME\s*\)\s*<\s*alloc_size", kvb) is not None
+        re.search(r"zone_free_figures\(\s*vram_zone_id::RUNTIME\s*,\s*runtime_capacity\s*,\s*runtime_used\s*,"
+                  r"\s*runtime_free\s*,\s*runtime_piece\s*\)", kvb) is not None and \
+        re.search(r"hold_spill\s*\|\|\s*runtime_piece\s*<\s*alloc_size", kvb) is not None
     results["the KV pre-placement publishes through the KV zone (record, allocation, metadata)"] = \
         re.search(r"prepare_arena_publication\(\s*vram_zone_id::KV\s*\)", kvb) is not None and \
         re.search(r"zone_alloc\(\s*vram_zone_id::KV\s*,\s*alloc_size\s*,\s*req\.alignment\s*!=\s*0\s*\?\s*req\.alignment\s*:\s*64", kvb) is not None and \
@@ -939,16 +944,27 @@ def evaluate(backend, common, cache, zone):
     results["the zone-full KV placement has its own counter and a once-only WARN, separate from the hold spills"] = \
         "zone_full_count++" in zone_full_fn and "GGML_LOG_WARN" in zone_full_fn and "warned_zone_full" in zone_full_fn and \
         "spill_count++" not in zone_full_fn and "spill_arena_count++" not in zone_full_fn
+    raw_full_fn = function_body(cache, r"void unified_cache_note_zone_full_raw_placement\([^)]*\)\s*\{") or ""
+    results["the zone-full raw placement has its own counter and a once-only WARN, separate from the hold spills"] = \
+        "raw_full_count++" in raw_full_fn and "GGML_LOG_WARN" in raw_full_fn and "warned_raw_full" in raw_full_fn and \
+        "spill_count++" not in raw_full_fn and "spill_arena_count++" not in raw_full_fn and \
+        "zone_full_count++" not in raw_full_fn
+    results["a raw placement the hold had no part in is counted at the raw exit, for a flagged request and an arena"] = \
+        re.search(r"\}\s*else if\s*\(\s*ptr\s*&&\s*req\.intent\.constraints\.spill_to_kv_zone_before_raw\s*&&\s*"
+                  r"req\.intent\.constraints\.prefer_vram_zone\s*==\s*vram_zone_id::RUNTIME\s*&&\s*"
+                  r"vram_arena_enabled\(\)\s*\)\s*\{[^{}]*if\s*\(\s*full_cache\s*&&\s*full_cache->arena_active\(\)\s*\)\s*\{\s*"
+                  r"unified_cache_note_zone_full_raw_placement\(", unified_alloc_fn) is not None
     results["the landing-site counters stay separate (the KV-zone counter is not the raw one)"] = \
         re.search(r"if\s*\(\s*in_arena\s*\)\s*\{[^{}]*spill_arena_count\+\+\s*;[^{}]*\}\s*else\s*\{[^{}]*spill_count\+\+\s*;", note_spill_fn) is not None
     results["a take hands every counter to the owner and clears every one"] = all(
         re.search(rf"state\.{f}\s*=\s*(0|false)\s*;", take_fn) is not None
         for f in ("spill_count", "spill_bytes", "spill_arena_count", "spill_arena_bytes", "zone_full_count", "zone_full_bytes",
-                  "spill_owner", "warned_raw", "warned_arena", "warned_zone_full"))
+                  "raw_full_count", "raw_full_bytes", "spill_owner", "warned_raw", "warned_arena", "warned_zone_full",
+                  "warned_raw_full"))
     results["the stats line is printed whatever landed, not only for raw spills"] = \
-        re.search(r"if\s*\(\s*hold_spills\.raw_count\s*!=\s*0\s*\|\|\s*hold_spills\.arena_count\s*!=\s*0\s*\|\|\s*"
-                  r"hold_spills\.zone_full_count\s*!=\s*0\s*\)", stats_fn) is not None and \
-        "hold_spills_kv_zone_full=" in stats_fn
+        re.search(r"if\s*\(\s*hold_spills\.raw_count\s*!=\s*0\s*\|\|\s*hold_spills\.raw_full_count\s*!=\s*0\s*\|\|\s*"
+                  r"hold_spills\.arena_count\s*!=\s*0\s*\|\|\s*hold_spills\.zone_full_count\s*!=\s*0\s*\)", stats_fn) is not None and \
+        "hold_spills_raw_zone_full=" in stats_fn and "hold_spills_kv_zone_full=" in stats_fn
     # m5: the counters the final context reports are its own: a publish restarts them, so a losing rung's spills do
     # not appear in what the finished context prints, and the once-only WARN latches survive the restart.
     results["a publish restarts the counters the teardown stats report, and not the WARN latches"] = \
@@ -1967,13 +1983,23 @@ if args.self_test:
          (backend, common, mutate_after(cache, "bool kv_placed = false;", "if (hold_spill) {", "if (true) {"), zone)),
         ("zone-full arm dropped", "the KV pre-placement reads the zone-full arm as well as the hold",
          (backend, common, mutate_after(cache, "bool kv_placed = false;",
-                                        "hold_spill || kv_cache->zone_available(vram_zone_id::RUNTIME) < alloc_size", "hold_spill"), zone)),
+                                        "hold_spill || runtime_piece < alloc_size", "hold_spill"), zone)),
+        # llama.cpp-8vq2: free bytes that are in pieces are not room for the buffer.
+        ("zone-full arm counts free bytes, not a piece", "the KV pre-placement reads the zone-full arm as well as the hold",
+         (backend, common, mutate_after(cache, "bool kv_placed = false;",
+                                        "runtime_piece < alloc_size", "runtime_free < alloc_size"), zone)),
         ("KV-zone counter folded into raw", "the landing-site counters stay separate (the KV-zone counter is not the raw one)",
          (backend, common, mutate_in_func(cache, r"void unified_cache_note_planned_hold_spill\(", "spill_arena_count++;", "spill_count++;"), zone)),
         ("take leaves the arena counters", "a take hands every counter to the owner and clears every one",
          (backend, common, mutate_re_in_func(cache, r"void unified_cache_take_planned_hold_spills\(", r"state\.spill_arena_count\s*= 0;", ""), zone)),
         ("take keeps the WARN latch", "a take hands every counter to the owner and clears every one",
          (backend, common, mutate_re_in_func(cache, r"void unified_cache_take_planned_hold_spills\(", r"state\.warned_raw\s*= false;", ""), zone)),
+        ("zone-full raw note shares the hold counter", "the zone-full raw placement has its own counter and a once-only WARN, separate from the hold spills",
+         (backend, common, mutate_in_func(cache, r"void unified_cache_note_zone_full_raw_placement\(", "raw_full_count++", "spill_count++"), zone)),
+        ("zone-full raw placement not counted", "a raw placement the hold had no part in is counted at the raw exit, for a flagged request and an arena",
+         (backend, common, cache.replace("unified_cache_note_zone_full_raw_placement(req.device", "unified_cache_XXXX(req.device", 1), zone)),
+        ("take keeps the raw zone-full counter", "a take hands every counter to the owner and clears every one",
+         (backend, common, mutate_re_in_func(cache, r"void unified_cache_take_planned_hold_spills\(", r"state\.raw_full_count\s*= 0;", ""), zone)),
         ("zone-full note shares the hold counters", "the zone-full KV placement has its own counter and a once-only WARN, separate from the hold spills",
          (backend, common, mutate_in_func(cache, r"void unified_cache_note_zone_full_kv_placement\(", "zone_full_count++", "spill_count++"), zone)),
         ("epoch keeps the KV-zone counters", "a publish starts a new spill epoch (a losing rung's spills and mark do not carry to the next rung)",
@@ -1983,7 +2009,7 @@ if args.self_test:
                                              "state.zone_full_count = 0; state.warned_raw = false;"), zone)),
         ("stats gate fires on raw only", "the stats line is printed whatever landed, not only for raw spills",
          (mutate_re_in_func(backend, r"void ggml_backend_sycl_context::log_planned_scratch_stats\(\)",
-                            r"hold_spills\.raw_count != 0 \|\| hold_spills\.arena_count != 0 \|\| hold_spills\.zone_full_count != 0",
+                            r"hold_spills\.raw_count != 0 \|\| hold_spills\.raw_full_count != 0 \|\| hold_spills\.arena_count != 0 \|\|\s+hold_spills\.zone_full_count != 0",
                             "hold_spills.raw_count != 0"), common, cache, zone)),
         ("caller SCRATCH step reachable", "the caller's KV and SCRATCH fallbacks are unreachable for the flagged class",
          (mutate(backend, "if (!kv_zone_first && (alloc_role ==", "if ((alloc_role =="), common, cache, zone)),

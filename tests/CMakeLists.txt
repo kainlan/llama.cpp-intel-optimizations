@@ -4790,7 +4790,7 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
     )
     # Whether the route is on, in the library, for each way a process can be started. The answer asks no device; the
     # selector keeps the cards out all the same.
-    foreach(mode default on forced-kernel forced-mmq)
+    foreach(mode default on off forced-kernel forced-mmq)
         add_test(NAME test-sycl-q4-int4-route-${mode}
             COMMAND $<TARGET_FILE:test-sycl-q4-k-int4-rows-backend> --route ${mode})
         set_tests_properties(test-sycl-q4-int4-route-${mode} PROPERTIES

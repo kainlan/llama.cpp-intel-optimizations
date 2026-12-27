@@ -1237,10 +1237,13 @@ struct planned_scratch_hold_state {
     // The compute buffers the RUNTIME zone did not serve, SINCE THE OWNER'S LAST PUBLISH (a publish restarts them,
     // unified_cache_begin_planned_hold_epoch: a losing auto-ubatch rung's spills must not decide the next rung, and
     // the figures the finished context reports at teardown are its own, not the ladder's). By where each landed:
-    // RAW (outside the arena, eats the driver headroom), the arena's KV zone because the hold kept it out
-    // (hold-induced), and the arena's KV zone because the RUNTIME zone was simply full (not the hold's doing).
+    // RAW (outside the arena, eats the driver headroom) because the hold kept it out, RAW because neither zone had
+    // room, the arena's KV zone because the hold kept it out (hold-induced), and the arena's KV zone because the
+    // RUNTIME zone was simply full (not the hold's doing).
     uint64_t   spill_count          = 0;
     size_t     spill_bytes          = 0;
+    uint64_t   raw_full_count       = 0;
+    size_t     raw_full_bytes       = 0;
     uint64_t   spill_arena_count    = 0;
     size_t     spill_arena_bytes    = 0;
     uint64_t   zone_full_count      = 0;
@@ -1251,6 +1254,10 @@ struct planned_scratch_hold_state {
     bool       warned_raw           = false;
     bool       warned_arena         = false;
     bool       warned_zone_full     = false;
+    bool       warned_raw_full      = false;
+
+    // Nothing noted since the last restart: the next note names the owner the counts belong to.
+    bool nothing_spilled() const { return spill_count + raw_full_count + spill_arena_count + zone_full_count == 0; }
     // The largest scheduler compute request made under each rung's plan (n_ubatch), kept across publishes: a rung's
     // verdict is a function of its own measurement, not of the order the rungs ran in. Dropped with the owner.
     std::vector<zone_hold_rung_request> rung_requests;
@@ -4380,6 +4387,8 @@ void unified_cache_set_planned_scratch_hold(int device_id, size_t bytes, uint64_
     if (owner != 0 && state.owner != owner) {
         state.spill_count       = 0;
         state.spill_bytes       = 0;
+        state.raw_full_count    = 0;
+        state.raw_full_bytes    = 0;
         state.spill_arena_count = 0;
         state.spill_arena_bytes = 0;
         state.zone_full_count   = 0;
@@ -4388,6 +4397,7 @@ void unified_cache_set_planned_scratch_hold(int device_id, size_t bytes, uint64_
         state.warned_raw        = false;
         state.warned_arena      = false;
         state.warned_zone_full  = false;
+        state.warned_raw_full   = false;
         state.rung_requests.clear();
         // The previous owner's epoch and baseline are not this owner's: until its own first publish, a request is a
         // load-time one and the ledger has no window.
@@ -4695,7 +4705,7 @@ void unified_cache_note_planned_hold_spill(int          device_id,
     bool                         first = false;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.spill_count + state.spill_arena_count + state.zone_full_count == 0) {
+        if (state.nothing_spilled()) {
             state.spill_owner = state.owner;
         }
         if (in_arena) {
@@ -4730,7 +4740,7 @@ void unified_cache_note_zone_full_kv_placement(int device_id, const char * tag, 
     bool                         first = false;
     {
         std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.spill_count + state.spill_arena_count + state.zone_full_count == 0) {
+        if (state.nothing_spilled()) {
             state.spill_owner = state.owner;
         }
         first                  = !state.warned_zone_full;
@@ -4740,10 +4750,41 @@ void unified_cache_note_zone_full_kv_placement(int device_id, const char * tag, 
     }
     if (first) {
         GGML_LOG_WARN(
-            "[SCRATCH] device %d: the compute buffer '%s' (%.1f MB) did not fit the RUNTIME zone (%.1f MB free) and "
+            "[SCRATCH] device %d: the compute buffer '%s' (%.1f MB) did not fit the RUNTIME zone (%.1f MB free%s) and "
             "was placed in the arena's KV zone instead of raw device memory; later ones are counted, not logged "
             "(see hold_spills_kv_zone_full in [SCRATCH-STATS])\n",
-            device_id, tag && tag[0] ? tag : "?", bytes / (1024.0 * 1024.0), runtime_free / (1024.0 * 1024.0));
+            device_id, tag && tag[0] ? tag : "?", bytes / (1024.0 * 1024.0), runtime_free / (1024.0 * 1024.0),
+            runtime_free >= bytes ? ", in no one piece large enough" : "");
+    }
+}
+
+void unified_cache_note_zone_full_raw_placement(int          device_id,
+                                                const char * tag,
+                                                size_t       bytes,
+                                                size_t       runtime_free,
+                                                size_t       kv_free) {
+    if (device_id < 0 || device_id >= GGML_SYCL_MAX_DEVICES) {
+        return;
+    }
+    planned_scratch_hold_state & state = g_planned_scratch_hold_state[device_id];
+    bool                         first = false;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (state.nothing_spilled()) {
+            state.spill_owner = state.owner;
+        }
+        first                 = !state.warned_raw_full;
+        state.warned_raw_full = true;
+        state.raw_full_count++;
+        state.raw_full_bytes += bytes;
+    }
+    if (first) {
+        GGML_LOG_WARN(
+            "[SCRATCH] device %d: the compute buffer '%s' (%.1f MB) found no room in the RUNTIME zone (%.1f MB free) "
+            "or the KV zone (%.1f MB free) and is in raw device memory outside the arena; later ones are counted, not "
+            "logged (see hold_spills_raw_zone_full in [SCRATCH-STATS])\n",
+            device_id, tag && tag[0] ? tag : "?", bytes / (1024.0 * 1024.0), runtime_free / (1024.0 * 1024.0),
+            kv_free / (1024.0 * 1024.0));
     }
 }
 
@@ -4764,6 +4805,8 @@ void unified_cache_begin_planned_hold_epoch(int device_id, uint64_t owner, uint3
     // The counters restart; the WARN latches do not (see planned_scratch_hold_state).
     state.spill_count          = 0;
     state.spill_bytes          = 0;
+    state.raw_full_count       = 0;
+    state.raw_full_bytes       = 0;
     state.spill_arena_count    = 0;
     state.spill_arena_bytes    = 0;
     state.zone_full_count      = 0;
@@ -4807,6 +4850,8 @@ void unified_cache_get_recent_planned_hold_spills(int device_id, uint64_t owner,
     }
     out->raw_count       = state.spill_count;
     out->raw_bytes       = state.spill_bytes;
+    out->raw_full_count  = state.raw_full_count;
+    out->raw_full_bytes  = state.raw_full_bytes;
     out->arena_count     = state.spill_arena_count;
     out->arena_bytes     = state.spill_arena_bytes;
     out->zone_full_count = state.zone_full_count;
@@ -4829,12 +4874,16 @@ void unified_cache_take_planned_hold_spills(int device_id, uint64_t owner, plann
     }
     out->raw_count          = state.spill_count;
     out->raw_bytes          = state.spill_bytes;
+    out->raw_full_count     = state.raw_full_count;
+    out->raw_full_bytes     = state.raw_full_bytes;
     out->arena_count        = state.spill_arena_count;
     out->arena_bytes        = state.spill_arena_bytes;
     out->zone_full_count    = state.zone_full_count;
     out->zone_full_bytes    = state.zone_full_bytes;
     state.spill_count       = 0;
     state.spill_bytes       = 0;
+    state.raw_full_count    = 0;
+    state.raw_full_bytes    = 0;
     state.spill_arena_count = 0;
     state.spill_arena_bytes = 0;
     state.zone_full_count   = 0;
@@ -4843,6 +4892,7 @@ void unified_cache_take_planned_hold_spills(int device_id, uint64_t owner, plann
     state.warned_raw        = false;
     state.warned_arena      = false;
     state.warned_zone_full  = false;
+    state.warned_raw_full   = false;
 }
 
 bool unified_cache_get_planned_runtime_zone_requirement(int device_id, size_t * out) {
@@ -23633,7 +23683,7 @@ bool unified_alloc(const alloc_request & req_in, alloc_handle * out) {
         }
     }
     // llama.cpp-kpjw: a compute buffer the RUNTIME zone will not serve (held back by the hold above, or larger than
-    // the zone's free bytes) is placed in the arena's KV zone before anything else is tried. Raw device memory
+    // every free piece of the zone) is placed in the arena's KV zone before anything else is tried. Raw device memory
     // outside the arena is the last resort: it is what eats the driver headroom (B50 / B70 Qwen at auto-ub1024: a
     // 460-512 MB buffer). An in-arena placement is memory the arena already reserved, so it never reaches the raw
     // gate at the raw exit below and never evicts cached weights. Only a request the caller marked
@@ -23643,14 +23693,20 @@ bool unified_alloc(const alloc_request & req_in, alloc_handle * out) {
     if (tier == alloc_tier::DEVICE_VRAM && req.intent.constraints.spill_to_kv_zone_before_raw &&
         req.intent.constraints.prefer_vram_zone == vram_zone_id::RUNTIME && vram_arena_enabled()) {
         auto * kv_cache = get_unified_cache_for_device(req.device);
-        // The zone-miss predicate below restates the zone-full half of zone_runtime_alloc_held_back (the hold half is
-        // `hold_spill`, already decided above): the two are evaluated apart on purpose, because a request the hold did
-        // not hold back can still miss a full zone, and only the second needs the zone's free bytes read again here.
+        // The zone-miss predicate below is apart from the hold's (`hold_spill`, already decided above): a request the
+        // hold did not hold back can still miss the zone. It misses when no one free piece holds it, not only when the
+        // free bytes are fewer than it: a 220 MB buffer beside 239 MB free in pieces of 155 and 84 MB went to raw
+        // device memory past a KV zone with room for it (llama.cpp-8vq2).
+        size_t runtime_capacity = 0;
+        size_t runtime_used     = 0;
+        size_t runtime_free     = 0;
+        size_t runtime_piece    = 0;  // the largest free one
         if (kv_cache && kv_cache->arena_active() &&
-            zone_runtime_spill_prefers_kv_zone(
-                true, true, req.intent.constraints.forbid_vram_zone_spill,
-                hold_spill || kv_cache->zone_available(vram_zone_id::RUNTIME) < alloc_size,
-                kv_cache->zone_available(vram_zone_id::KV), alloc_size)) {
+            kv_cache->zone_free_figures(vram_zone_id::RUNTIME, runtime_capacity, runtime_used, runtime_free,
+                                        runtime_piece) &&
+            zone_runtime_spill_prefers_kv_zone(true, true, req.intent.constraints.forbid_vram_zone_spill,
+                                               hold_spill || runtime_piece < alloc_size,
+                                               kv_cache->zone_available(vram_zone_id::KV), alloc_size)) {
             if (!prepare_arena_publication(vram_zone_id::KV)) {
                 return false;
             }
@@ -23804,13 +23860,22 @@ bool unified_alloc(const alloc_request & req_in, alloc_handle * out) {
             // request that caused it (see unified_cache_raw_malloc_device).
             ext_alloc_request_scope raw_exit_request(&req);
             ptr = unified_cache_malloc_device_tracked(alloc_size, *req.queue, "unified_alloc:device");
-            // A hold-induced spill is counted once it holds raw device memory: one the raw gate refused, or the driver
-            // did not serve, spilled nothing. Only a flagged compute buffer feeds the count, as at the hold decision.
+            // A spill is counted once it holds raw device memory: one the raw gate refused, or the driver did not
+            // serve, spilled nothing. Only a flagged compute buffer feeds the counts, as at the hold decision.
             if (ptr && hold_spill) {
                 if (req.intent.constraints.spill_to_kv_zone_before_raw) {
                     unified_cache_note_planned_hold_spill(req.device, req.intent.cohort_id, alloc_size,
                                                           hold_at_decision, hold_spill_zone_free,
                                                           /*in_arena=*/false);
+                }
+            } else if (ptr && req.intent.constraints.spill_to_kv_zone_before_raw &&
+                       req.intent.constraints.prefer_vram_zone == vram_zone_id::RUNTIME && vram_arena_enabled()) {
+                // Neither zone had room for it and the hold had no part: without an arena every buffer is made here.
+                auto * full_cache = get_unified_cache_for_device(req.device);
+                if (full_cache && full_cache->arena_active()) {
+                    unified_cache_note_zone_full_raw_placement(req.device, req.intent.cohort_id, alloc_size,
+                                                               full_cache->zone_available(vram_zone_id::RUNTIME),
+                                                               full_cache->zone_available(vram_zone_id::KV));
                 }
             }
         }

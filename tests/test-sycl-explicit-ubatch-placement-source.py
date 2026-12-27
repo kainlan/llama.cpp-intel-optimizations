@@ -176,7 +176,7 @@ FIT_PLAN = "const auto room_plan = ggml_sycl_global_plan_owner();"
 # The realized check charges a rung that recorded a request held outside the arena; the read resets nothing.
 FIT_HELD_OUT = ("bool held_out = false; if (q.rung_live) { ggml_sycl::planned_hold_spill_totals totals; "
                 "ggml_sycl::unified_cache_get_recent_planned_hold_spills(q.device, q.owner, &totals); "
-                "held_out = totals.raw_count != 0; }")
+                "held_out = totals.raw_count != 0 || totals.raw_full_count != 0; }")
 # The micro-batch the load measured the term at: it places a plan's room and bounds the no-record credit. The record
 # can be replaced by the next load once no load holds a term, so the fit reads the rung, then the term's bytes, then
 # the rung again, and a rung that changed between the two reads credits nothing: 0 term bytes into the room, rung 0.
@@ -1076,7 +1076,15 @@ def test_mutant_fit_holds_out_every_rung_fails():
 
 def test_mutant_fit_never_reads_the_held_out_record_fails():
     assert not claim_fit_credits_the_placed_compute_room(
-        _once(SYCL_CPP, FIT_HELD_OUT, FIT_HELD_OUT.replace("held_out = totals.raw_count != 0;", "held_out = false;")),
+        _once(SYCL_CPP, FIT_HELD_OUT,
+              FIT_HELD_OUT.replace("held_out = totals.raw_count != 0 || totals.raw_full_count != 0;",
+                                   "held_out = false;")),
+        ZONE_CPP, CACHE_CPP)
+
+
+def test_mutant_fit_blind_to_a_raw_placement_of_a_full_zone_fails():
+    assert not claim_fit_credits_the_placed_compute_room(
+        _once(SYCL_CPP, FIT_HELD_OUT, FIT_HELD_OUT.replace(" || totals.raw_full_count != 0", "")),
         ZONE_CPP, CACHE_CPP)
 
 

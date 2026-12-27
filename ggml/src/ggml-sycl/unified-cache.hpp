@@ -3749,10 +3749,12 @@ void         unified_cache_note_planned_hold_spill(int          device_id,
                                                    bool         in_arena);
 
 struct planned_hold_spill_totals {
-    uint64_t raw_count   = 0;  // outside the arena
-    size_t   raw_bytes   = 0;
+    uint64_t raw_count       = 0;  // outside the arena, kept out of the RUNTIME zone by the hold
+    size_t   raw_bytes       = 0;
+    uint64_t raw_full_count  = 0;  // outside the arena because neither the RUNTIME zone nor the KV zone had room
+    size_t   raw_full_bytes  = 0;
     uint64_t arena_count     = 0;  // in the arena's KV zone, kept out of the RUNTIME zone by the hold
-    size_t   arena_bytes = 0;
+    size_t   arena_bytes     = 0;
     uint64_t zone_full_count = 0;  // in the arena's KV zone because the RUNTIME zone was simply full
     size_t   zone_full_bytes = 0;
 };
@@ -3768,6 +3770,13 @@ void         unified_cache_begin_planned_hold_epoch(int device_id, uint64_t owne
 // A compute buffer the RUNTIME zone did not serve for want of room (not because the hold kept it out) and the KV zone
 // took instead of raw device memory: counted, and warned about once per context.
 void unified_cache_note_zone_full_kv_placement(int device_id, const char * tag, size_t bytes, size_t runtime_free);
+// A compute buffer neither zone had room for, made in raw device memory outside the arena and not because the hold kept
+// it out: counted (the realized check charges its rung as for a raw hold spill), and warned about once per context.
+void         unified_cache_note_zone_full_raw_placement(int          device_id,
+                                                        const char * tag,
+                                                        size_t       bytes,
+                                                        size_t       runtime_free,
+                                                        size_t       kv_free);
 void unified_cache_get_recent_planned_hold_spills(int device_id, uint64_t owner, planned_hold_spill_totals * out);
 
 void   unified_cache_set_planned_onednn_scratchpad_bytes(int device_id, size_t bytes);

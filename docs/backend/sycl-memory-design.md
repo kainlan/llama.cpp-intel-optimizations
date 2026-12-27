@@ -5548,8 +5548,9 @@ exit and its raw-allocation gate. (The first version of the predicate was true f
 serve, so it refused ordinary spills the overcommit guard used to resolve by evicting, logged a false "held back ...
 (hold 0.0 MB)" and inflated the counts; review r2 F1.)
 The hold is per device, published by the context that owns the buffers
-(`ggml_sycl_planned_scratch_hold_refresh()`) with that context recorded as its owner, falls as the graph-entry walks
-bring each buffer to its plan, and is released by the same context's teardown (`unified_cache_release_planned_scratch_hold`
+(`ggml_sycl_planned_scratch_hold_refresh()`) with that context recorded as its owner, is zero for a context whose
+publish claimed its buffers (below) and otherwise falls as the graph-entry walks bring each buffer to its plan, and is
+released by the same context's teardown (`unified_cache_release_planned_scratch_hold`
 gives back only the caller's part, so one context going away cannot drop what another still needs). The device holds the
 sum of what each context last set, since each has buffers of its own (`llama.cpp-5ozz`), and the plans of the contexts a
 load counted and nobody has opened yet ("Every context of every model", above). The owner is a
@@ -5569,6 +5570,30 @@ the same planned figures: a build without oneDNN or `GGML_SYCL_F16` plans no f16
 (the claimants are listed under "Who the dense f16 dequant plan covers" below). Where it is reachable all three count
 it.
 
+**Held is not placed, so the publish claims (`llama.cpp-8vq2`).** A byte count does not say whether the free bytes are
+in one piece. B70, Muse Glimmer 1.5 30B Q4_K with its drafter, a 698.9 MB RUNTIME zone: the target's 155 MB compute
+buffer was released and reserved again at 220 MB. 301.8 MB stayed free after it, more than the 282.8 MB hold, so the
+hold let it in; the free bytes were a 155 MB hole and a 146.7 MB tail, the 253.5 MB f16 weight copy fit neither, and
+every prompt failed. Under the pre-allocation ruling (2026-11-27) the runtime-context transaction therefore claims all
+three dense buffers at their whole plan when it publishes (`ggml_sycl_dense_scratch_claim_plan`, through
+`ggml_sycl_claim_planned_dense_scratch`), before any graph records and before the compute buffers are placed, as it has
+claimed the Q8_1 buffer since `llama.cpp-g6yk`. A compute buffer that no free piece of the zone then holds takes the KV
+zone (below). The same failure without a drafter: Qwen3.8-27B Q4_K_M with its image projector, 267.7 MB free in a
+851.2 MB zone and no piece of the 170.0 MB weight copy. A claim made by a larger micro-batch rung that lost is given
+back by the next publish, which takes the smaller block BEFORE it gives the larger one back
+(`ggml_sycl_planned_scratch_replace`): a retired block is free only once its marker has passed and the drain has run.
+Where no piece of the zone holds the smaller block beside the larger one, the larger one stays and serves, and a later
+publish tries again. The context's teardown releases the claims. A claim the zone cannot meet is a WARN, and the hold
+covers it: the hold's figure is the plan of every buffer still short of it, so it remains for a failed claim and for a
+draft that is announced and not yet loaded, which has no context to claim from. It also remains for a backend context
+that publishes no plan (an image projector's): its graph-entry walks hold the device's plan, which that context does not
+claim (`llama.cpp-i46n`). The ring re-plan's pending demand leaves out what the context itself claimed at an earlier
+publish, as it leaves out the other contexts' claims; a buffer short of its plan is pending whole, because growth takes
+the new block while the old one is live. One accounting follows: claimed bytes are occupied, not held, so a compute
+buffer they push out counts as a zone-full placement (`hold_spills_kv_zone_full`) and not as a hold spill. A raw one
+(the KV zone full too) has a count of its own (`hold_spills_raw_zone_full`), and the realized check charges the rung for
+it as for a hold spill.
+
 A compute buffer that the RUNTIME zone will not serve lands in the arena's KV zone, not in raw device memory. The
 zone is a fixed 512 MB by default (`GGML_SYCL_RUNTIME_ARENA_MB`, raised only to the planned PP/MoE/dense requirement),
 it is built once, and it cannot be rebuilt once weights are live, so a 460-512 MB compute buffer plus the planned dense
@@ -5576,8 +5601,10 @@ scratch does not fit it and one of the two must live elsewhere; the planned cons
 buffer is the one that moves. It used to move to raw device memory outside the arena, which is where the driver headroom
 lives (B50, Qwen PPL at auto-ub1024: a 461 MB buffer held back, 107.8 MB left against 256 MB, flash attention out of
 resources). The buffer allocator now marks its request (`alloc_constraints::spill_to_kv_zone_before_raw`), and
-`unified_alloc` places such a request, when the zone will not serve it (held back by the hold, or larger than the zone's
-free bytes), in the KV zone before anything raw (`zone_runtime_spill_prefers_kv_zone`, host-tested). An in-arena
+`unified_alloc` places such a request, when the zone will not serve it (held back by the hold, or larger than every free
+piece of the zone), in the KV zone before anything raw (`zone_runtime_spill_prefers_kv_zone`, host-tested). The test is
+the zone's largest free piece and not its free bytes (`llama.cpp-8vq2`): with 239 MB free in pieces of 155 and 84 MB a
+220 MB buffer counted as served, was refused by the allocator and went to raw device memory past a KV zone with room. An in-arena
 placement is memory the arena already reserved, so it never reaches the raw-allocation gate at the raw exit (below) and
 never evicts cached weights. Only that request class takes the path; a forbid-spill claimant is still refused, and any
 other RUNTIME request keeps the previous spill path unchanged. Raw device memory is the last resort, taken only when the
@@ -5592,14 +5619,15 @@ step must stay unreachable for this class). Only the unflagged class (a model lo
 
 A compute buffer the RUNTIME zone did not serve is not silent, and is counted by where it landed: in the KV zone because
 the hold kept it out (`unified_cache_note_planned_hold_spill`, in-arena), in the KV zone because the zone was simply full
-(`unified_cache_note_zone_full_kv_placement`), or RAW (outside the arena, which is what eats the headroom; counted at
-the raw exit once the raw allocation is made, so a spill the raw gate refuses is not one). The first
-one of each kind per context is a WARN naming the requester tag and the bytes; the counts are taken at teardown and
-printed as `hold_spills_raw` / `hold_spills_kv_zone` / `hold_spills_kv_zone_full` (with bytes) in the `[SCRATCH-STATS]`
-line, whichever of the three is non-zero. The counters restart at every publish, so the figures a finished context
-prints are its own and not the auto-ubatch ladder's (the once-only WARN latches do not restart). Each flagged scheduler
-compute buffer also prints one line as it is allocated, `[SCRATCH-STATS] device=D compute_buffer=<buffer type name>
-size=<MB> zone=<kv|runtime|...|raw|host-pinned> planned_compute_term=<MiB>` (`ggml_sycl_log_compute_buffer_landing`), so
+(`unified_cache_note_zone_full_kv_placement`), or RAW (outside the arena, which is what eats the headroom), there
+because the hold kept it out or because neither zone had room (`unified_cache_note_zone_full_raw_placement`). A raw
+placement is counted at the raw exit once the allocation is made, so a spill the raw gate refuses is not one, and only
+with an active arena. The first one of each kind per context is a WARN naming the requester tag and the bytes; the
+counts are taken at teardown and printed as `hold_spills_raw` / `hold_spills_raw_zone_full` / `hold_spills_kv_zone` /
+`hold_spills_kv_zone_full` (with bytes) in the `[SCRATCH-STATS]` line, whichever of the four is non-zero. The counters
+restart at every publish, so the figures a finished context prints are its own and not the auto-ubatch ladder's (the
+once-only WARN latches do not restart). Each flagged scheduler compute buffer also prints one line as it is allocated,
+`[SCRATCH-STATS] device=D compute_buffer=<buffer type name> size=<MB> zone=<kv|runtime|...|raw|host-pinned> planned_compute_term=<MiB>` (`ggml_sycl_log_compute_buffer_landing`), so
 a throughput difference between two builds can be attributed to where
 a buffer physically sits. A buffer the arena placed is logged where it is placed; one nothing in the arena placed is
 placed by the legacy path in the allocator, which logs the buffer it makes, so the line names the FINAL landing (raw
@@ -5811,25 +5839,21 @@ Two defects found on the way are tickets, not part of this change: the process h
 `ggml_backend_sycl_graph_compute`), and the f16 buffers never being planned for non-Q8_0 dense weights below the f16
 route's floor (`llama.cpp-ejr2`).
 
-*The idle hold, precisely.* The hold persists while a buffer is short of its plan, including across a graph that counts
-no node for it (the Q8 walk now refreshes the hold on that exit too, so it falls the moment the buffers reach their
-plan by any route). A graph that counts no node proves nothing about the next graph, since a PP graph can draw what a
-decode graph does not, so the hold is not released on that evidence. The idle part is bounded: the plan exists only for
-a model with dense quantized weights (so the Q8 buffer is drawn by its decode graphs), the hold binds only spill-capable
-RUNTIME requests, and those spill (counted, warned about, refused if the device cannot take them) rather than fail.
-Two runs never draw the f16 buffers, and for them the f16 share of the hold stands for the whole context lifetime: a
-decode-only run, and a run whose prompts all take the oneDNN PP route (which brings its own copies from the ONEDNN zone).
-That is deliberate, because the first f16 draw is the one a full zone refuses, and it is bounded by the f16 plan.
+*What an idle context keeps.* The claims hold the three buffers for the context's whole lifetime, also in a run that
+never draws the f16 buffers: a decode-only run, and a run whose prompts all take the oneDNN PP route (which brings its
+own copies from the ONEDNN zone). That is deliberate, because the first f16 draw is the one a full or fragmented zone
+refuses, and it is bounded by the plan the zone is sized from. The hold persists only while a buffer is short of its
+plan, including across a graph that counts no node for it (both walks refresh it on that exit, so it falls the moment
+the buffers reach their plan by any route): a graph that counts no node proves nothing about the next graph. The hold
+binds only spill-capable RUNTIME requests, and those spill (counted, warned about, refused if the device cannot take
+them) rather than fail.
 
-*Hold versus fragmentation.* The hold is an aggregate byte bound (the sum of the plans), not a contiguity guarantee, and
-the planned buffers need contiguous room each. TLSF coalesces adjacent free blocks on free, and the compute buffers (the
-consumers the hold constrains) are allocated after the MoE pools and the ring, which the transaction places first, so
-what the compute buffers free is the contiguous tail of the zone, not holes between long-lived allocations. The plan
-sizes seen on the B70 are a 39.2 MB Q8 buffer and a 61.4 MB + 24.6 MB f16 pair in a 512 MB default RUNTIME zone. If a
-layout nonetheless fragmented the zone, the failure is the clean one that already exists: the walk's `ensure_buffer`
-cannot place the buffer and the graph is refused before submission, naming the zone's free bytes. `zone_largest_free`
-is not consulted: `largest_free_block()` is the exact size of the largest free block, but it bounds one allocation, not
-the set of planned buffers, so it would be a second check beside the aggregate one rather than a contiguity proof.
+*Hold versus claim.* The hold is an aggregate byte bound, not a contiguity guarantee, and the planned buffers need
+contiguous room each, which is why the claim is the reservation and the hold only covers what could not be claimed. A
+claim can still be refused in a zone another context's buffers have fragmented or that is too small for every context
+(a second model whose load could not rebuild a zone that was not empty). The publish then warns, the hold applies, and
+the walk's `ensure_buffer` either places the buffer later or refuses the graph before submission, naming the zone's free
+bytes.
 
 *Plan inputs are per owner (llama.cpp-45qo).* The per-token and weight maxima and the `n_ubatch` are each model's own
 terms in the planned load terms' owner table (`planned-load-terms.hpp`, canonical contract 12.4), keyed by the model's
