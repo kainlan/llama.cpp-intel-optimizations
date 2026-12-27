@@ -18681,6 +18681,37 @@ static void ggml_sycl_warn_runtime_zone_kept_from_earlier_load(int device) {
         device, live / mb, reserved / mb);
 }
 
+// One line per weight group of the inventory: whether the planned routes read the f16 dequant slots, and from how
+// many rows (dense-route.hpp). Like the plan, it leaves out the oneDNN PP batch floor, and what a graph node turns
+// away at dispatch is not in it.
+static void ggml_sycl_log_dense_route_groups(int device) {
+    // type, k, n, micro-batch, fewest rows -> count and first name
+    std::map<std::tuple<ggml_type, int64_t, int64_t, int64_t, int64_t>, std::pair<size_t, const char *>> groups;
+    for (const ggml_sycl::placement_tensor_info & item : g_tensor_inventory_detail) {
+        ggml_sycl_dense_planned_weight w;
+        if (item.get_rows_only || !ggml_is_quantized(item.type) ||
+            !ggml_sycl::unified_cache_dense_planned_weight(item, w)) {
+            continue;
+        }
+        const int64_t max_rows = ggml_sycl_dense_planned_max_rows(item.planner_n_ubatch);
+        const int64_t from     = ggml_sycl_dense_planned_f16_from_rows(w, max_rows, 1);
+        auto &        group    = groups[{ item.type, w.k, w.n, max_rows, from }];
+        if (group.first++ == 0) {
+            group.second = w.name;
+        }
+    }
+    for (const auto & [key, group] : groups) {
+        const auto & [type, k, n, max_rows, from] = key;
+        std::string slots                         = "no route reads the f16 slots";
+        if (from != 0) {
+            slots = "f16 slots planned for products of " + std::to_string(from) + " rows and up, before batch floors";
+        }
+        GGML_LOG_INFO("[SYCL] dense route: device %d, %s %lldx%lld, %zu weights (first %s), micro-batch %lld: %s\n",
+                      device, ggml_type_name(type), (long long) k, (long long) n, group.first, group.second,
+                      (long long) max_rows, slots.c_str());
+    }
+}
+
 // The late inventory pass. *plan_refused (when given) is set, and no candidate is returned, when the arena's zones
 // cannot be sized for the plan; the refusal line is already logged. The pass configures no host zone, sets up no layer
 // streaming and releases no stale ring: what it decided to change is returned in *effects (device -1 when it planned
@@ -18718,6 +18749,7 @@ static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_set_t
     // The late inventory keeps only the tensors on SYCL buffers, so every entry the loader term counts is in the
     // loader's SYCL_Host buffer.
     g_placement_kv_info.load_inventory_unbound = false;
+    ggml_sycl_log_dense_route_groups(ctx->device);
 
     // Phase B: VRAM budget computation.
     size_t vram_budget = 0, base_mem = 0, free_mem = 0;
@@ -83671,6 +83703,7 @@ static ggml_sycl_dense_route_facts ggml_sycl_dense_facts(const ggml_backend_sycl
     f.recordable_graph  = ctx && ctx->graph_may_be_recorded;
     f.mmvq_max_rows     = f.wtype == GGML_TYPE_Q4_0 || f.wtype == GGML_TYPE_Q4_K ? ggml_sycl_mmvq_max_rows(f.wtype) : 0;
     f.name              = src0->name;
+    f.off               = ggml_sycl::unified_cache_dense_routes_off();
     // A kernel named by hand wins over the few-row rules; the dispatch tuning file does not.
     f.kernel_forced     = ggml_sycl_force_kernel_env().has_value() || std::getenv("GGML_SYCL_FORCE_MMQ") != nullptr;
 

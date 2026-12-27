@@ -464,6 +464,12 @@ static void test_parse_off() {
     CHECK(bad == "ordinary,int4", "%s", bad.c_str());
 }
 
+static void test_planned_max_rows() {
+    CHECK(ggml_sycl_dense_planned_max_rows(0) == 512, "an inventory that names no micro-batch");
+    CHECK(ggml_sycl_dense_planned_max_rows(128) == 128, "below the default");
+    CHECK(ggml_sycl_dense_planned_max_rows(2048) == 2048, "above the default");
+}
+
 int main() {
     test_today_over_types_layouts_rows_and_devices();
     test_today_with_one_fact_changed();
@@ -475,6 +481,7 @@ int main() {
     test_planned_f16_covers_the_products();
     test_describe();
     test_parse_off();
+    test_planned_max_rows();
     if (g_failures) {
         return 1;
     }

@@ -229,6 +229,12 @@ int64_t ggml_sycl_dense_route_f16_from_rows(ggml_sycl_dense_route_facts f, probe
     return 0;
 }
 
+// The most rows one product can have under a micro-batch of n_ubatch; an inventory that names none is read at
+// llama.cpp's default.
+inline int64_t ggml_sycl_dense_planned_max_rows(uint32_t n_ubatch) {
+    return n_ubatch != 0 ? n_ubatch : 512;
+}
+
 // What the zone plan knows of a weight. It has no graph node, so the facts a node answers are taken as those of the
 // common product: F32 in and out, dense operands, the default precision, the weight whole on the device.
 struct ggml_sycl_dense_planned_weight {

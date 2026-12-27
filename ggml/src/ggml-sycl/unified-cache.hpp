@@ -571,6 +571,10 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
 // with no shape and for an expert stack, whose workspace is its own.
 bool unified_cache_dense_planned_weight(const placement_tensor_info & item, ggml_sycl_dense_planned_weight & w);
 
+// The routes GGML_SYCL_DENSE_ROUTE_OFF switches off, a bit per ggml_sycl_dense_route. The plan and the dispatch both
+// read this, once per process.
+uint32_t unified_cache_dense_routes_off();
+
 // Per-device VRAM budget for multi-GPU placement planning.
 struct device_budget {
     int    device_id       = 0;     // SYCL device index

@@ -15,6 +15,8 @@ what it says. This gate checks who asks it.
      RMSNorm fusion asks the WoQ rows as if no kernel were forced, so a forced kernel leaves the product unfused.
   P. (planner) the f16 slots of a dense weight are reserved from the record, at the load's largest micro-batch, and
      the claim predicates of the f16 arm have one caller in each of the planner and the backend.
+  D. (debug switch) the dispatch facts and the planner take the routes switched off from one getter, so a plan
+     does not reserve for a route the dispatch has off, or drop a reservation the dispatch still reads.
 
 NOT VACUOUS.  --self-test runs the gate on in-memory mutants of the real sources and requires each to FAIL on its
 own pin, then requires the unmodified tree to pass.
@@ -204,7 +206,7 @@ def check_planner(main: str, planner: str) -> None:
     asked = calls(adapt, "ggml_sycl_dense_planned_f16_from_rows")
     if len(asked) != 1:
         fail("P", "unified_cache_adapt_zone_inventory does not ask the record which rows read the f16 slots")
-    if not re.fullmatch(r"item\.planner_n_ubatch\s*!=\s*0\s*\?\s*item\.planner_n_ubatch\s*:\s*512", asked[0][1]):
+    if not re.fullmatch(r"ggml_sycl_dense_planned_max_rows\s*\(\s*item\.planner_n_ubatch\s*\)", asked[0][1]):
         fail("P", "the record is not asked about rows up to the load's micro-batch")
     reserve = r"desc\.dequant_f16_if_unsupplied_weight_bytes\s*="
     if len(re.findall(reserve, planner)) != 1 or not re.search(
@@ -222,6 +224,15 @@ def check_planner(main: str, planner: str) -> None:
         fail("P", "the planner's inventory does not take the load's largest micro-batch")
 
 
+def check_switch(main: str, planner: str) -> None:
+    getter = "unified_cache_dense_routes_off"
+    for code, name, field in ((main, "ggml_sycl_dense_facts", "f"),
+                              (planner, "unified_cache_dense_planned_weight", "w")):
+        body = definition(code, name, "D")
+        if not re.search(r"\b" + field + r"\.off\s*=\s*(?:ggml_sycl::)?" + getter + r"\s*\(\s*\)\s*;", body):
+            fail("D", f"{name} does not take the switched-off routes from {getter}")
+
+
 def read_sources() -> dict[str, str]:
     paths = sorted(BACKEND.glob("*.cpp")) + sorted(BACKEND.glob("*.hpp"))
     return {p.name: p.read_text(encoding="utf-8") for p in paths}
@@ -236,6 +247,7 @@ def check(raw: dict[str, str]) -> None:
     check_readers(sources[MAIN])
     check_consumers(sources[MAIN])
     check_planner(sources[MAIN], sources[PLANNER])
+    check_switch(sources[MAIN], sources[PLANNER])
 
 
 # --self-test ---------------------------------------------------------------------------------------------------
@@ -285,11 +297,15 @@ def self_test(raw: dict[str, str]) -> int:
          sub(r"ggml_sycl_dense_planned_f16_from_rows\(planned,", "planned_claim(planned,",
              r"std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory\(")),
         ("P", PLANNER, "the planner asks 512 rows whatever the micro-batch",
-         sub(r"item\.planner_n_ubatch != 0 \? item\.planner_n_ubatch : 512", "512")),
+         sub(r"ggml_sycl_dense_planned_max_rows\(item\.planner_n_ubatch\)", "512")),
         ("P", PLANNER, "a second claim site in the planner",
          lambda c: c + "\nstatic bool f() { return mmq_dequant_f16_plan_claims(t, q, h, e, m, d); }\n"),
         ("P", MAIN, "the inventory drops the measured micro-batch",
          sub(r",\s*inventory->n_ubatch_measure \}", " }")),
+        ("D", MAIN, "the dispatch ignores the switch",
+         sub(r"f\.off\s*= ggml_sycl::unified_cache_dense_routes_off\(\);", "")),
+        ("D", PLANNER, "the planner ignores the switch",
+         sub(r"w\.off\s*= unified_cache_dense_routes_off\(\);", "")),
     ]
     failures = []
     caught = 0

@@ -38788,6 +38788,24 @@ bool onednn_pp_unified_scratch_enabled(ggml_type type) {
         mode, type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_MXFP4);
 }
 
+uint32_t unified_cache_dense_routes_off() {
+    static const uint32_t off = [] {
+        std::string    bad;
+        const uint32_t bits = ggml_sycl_dense_route_parse_off(std::getenv("GGML_SYCL_DENSE_ROUTE_OFF"), &bad);
+        if (!bad.empty()) {
+            GGML_LOG_WARN("[SYCL] GGML_SYCL_DENSE_ROUTE_OFF names no route: %s\n", bad.c_str());
+        }
+        for (int r = 0; r < GGML_SYCL_DENSE_ROUTE_ORDINARY; ++r) {
+            if (bits >> r & 1u) {
+                GGML_LOG_WARN("[SYCL] dense route %s is switched off\n",
+                              ggml_sycl_dense_route_name(ggml_sycl_dense_route(r)));
+            }
+        }
+        return bits;
+    }();
+    return off;
+}
+
 // llama.cpp-gldu: a quantized type no MMQ, coalesced or unified kernel serves takes the f16 slots from the router's own
 // type lists (aos_dequant_f16_plan_claims in unified-types.hpp composes them: !coalesced && !MMQ, a type SYCL executes
 // as a dense MUL_MAT, not an expert stack, not the LM head; ggml_sycl_supports_mmq, is_coalesced_supported and
@@ -38823,6 +38841,7 @@ bool unified_cache_dense_planned_weight(const placement_tensor_info & item, ggml
     w.n        = item.ne[1];
     w.name     = item.name.c_str();
     w.plain_2d = is_matrix;
+    w.off      = unified_cache_dense_routes_off();
     w.mmq_admitted =
         dense_pp_route_prefers_f16_dequant_arm(item.type) && ggml_sycl_onednn_pp_mmq_types_admitted(item.type);
     w.f16_claim = mmq_dequant_f16_plan_claims(item.type, quantized, lm_head, is_expert, is_matrix, dequant_supported);
@@ -38932,12 +38951,12 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
         const bool quantized = shaped && ggml_is_quantized(item.type);
         // Every route that may read the f16 slots (dense-route.hpp): the arm the MMQ types take at PP batch
         // (llama.cpp-h9c8), the prompt routes, and the router's own f16 arm. The claim asks no more rows than the
-        // load's micro-batch; an inventory that names none is read at llama.cpp's default. The batch floor of oneDNN
-        // PP is left out (the 1), so a micro-batch below it keeps its reservation.
+        // load's micro-batch. The batch floor of oneDNN PP is left out (the 1), so a micro-batch below it keeps its
+        // reservation.
         const bool is_matrix = item.ne[2] <= 1 && item.ne[3] <= 1;
         ggml_sycl_dense_planned_weight planned;
         if (unified_cache_dense_planned_weight(item, planned) &&
-            ggml_sycl_dense_planned_f16_from_rows(planned, item.planner_n_ubatch != 0 ? item.planner_n_ubatch : 512,
+            ggml_sycl_dense_planned_f16_from_rows(planned, ggml_sycl_dense_planned_max_rows(item.planner_n_ubatch),
                                                   1) != 0) {
             size_t weight_bytes = 0;
             size_t src1_bytes   = 0;
