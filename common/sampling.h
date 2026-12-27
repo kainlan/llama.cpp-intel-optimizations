@@ -93,6 +93,26 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 
+// How many candidates of each output row the backend may keep, choosing them inside the graph, so that less than the
+// row of logits is read back:
+//   0  the whole row is read back
+//   1  the graph takes the highest logit and one token id is read back
+//   k  the graph takes top_k(k) and the CPU chain runs on those k
+// The cases are test_card_choice() in tests/test-sampling.cpp. 0 also for a stage that the function does not name.
+// Two equal highest logits may give another token than the CPU chain does: with them at ids 45 and 300, the chain takes
+// 45 for top_k 0 or 1 (for a larger top_k its sort leaves the order open), the SYCL ARGMAX takes the lowest column
+// mod 256, which is 300, and ggml-cpu takes the last maximum, 300
+int32_t common_sampler_get_card_candidates(const common_params_sampling & params,
+                                           bool                           has_grammar,
+                                           bool                           has_reasoning_budget,
+                                           bool                           has_logit_bias);
+
+// the same for a built sampler, which knows its grammar, its reasoning budget and the model's suppressed tokens
+int32_t common_sampler_get_card_candidates(const struct common_sampler * gsmpl);
+
+// the backend sampler chain that keeps that many, to pass to llama_set_sampler(); the caller owns it. NULL for 0
+struct llama_sampler * common_sampler_init_card_chain(int32_t candidates);
+
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.

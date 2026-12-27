@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from utils import *
 
@@ -283,3 +285,144 @@ def test_mtp_draft_matches_target():
     assert res.status_code == 200
     assert res.body["timings"]["draft_n"] > 0
     assert res.body["tokens"] == tokens_no_draft
+
+
+def test_a_greedy_request_leaves_the_next_one_the_whole_row():
+    # a greedy request has the target choose its tokens inside the graph. A request that reads the logits
+    # themselves, on the same slot, gets them again, and the greedy tokens are those of the full row
+    global server
+    server.n_slots = 1
+    server.start()
+
+    greedy = {
+        "prompt": "I believe the meaning of life is",
+        "temperature": 0.0,
+        "top_k": 1,
+        "n_predict": 16,
+        "return_tokens": True,
+        "cache_prompt": False,
+    }
+
+    def complete(**extra):
+        res = server.make_request("POST", "/completion", data={**greedy, **extra})
+        assert res.status_code == 200
+        return res.body
+
+    first = complete()
+    assert first["timings"]["draft_n"] > 0
+    tokens = first["tokens"]
+
+    probs = complete(n_probs=3)
+    assert probs["tokens"] == tokens
+    assert all(len(t["top_logprobs"]) == 3 for t in probs["completion_probabilities"])
+
+    assert complete()["tokens"] == tokens
+    assert complete(logit_bias=[[tokens[0], False]])["tokens"][0] != tokens[0]
+
+    assert complete()["tokens"] == tokens
+    assert re.fullmatch(r"[0-9]+", complete(grammar="root ::= [0-9]+")["content"])
+
+    assert complete()["tokens"] == tokens
+
+
+def card_candidates(log_path, id_slot):
+    # what each launch on the slot left of the choice of the token to the graph, 0: the whole row is read back
+    with open(log_path) as f:
+        return [int(n) for n in re.findall(rf"id +{id_slot} \| task -?\d+ \| card candidates: (\d+)", f.read())]
+
+
+def completion(id_slot, **extra):
+    res = server.make_request("POST", "/completion", data={
+        "prompt": "I believe the meaning of life is",
+        "temperature": 0.0,
+        "top_k": 1,
+        "n_predict": 16,
+        "return_tokens": True,
+        "cache_prompt": False,
+        "id_slot": id_slot,
+        **extra,
+    })
+    assert res.status_code == 200, res.body
+    return res.body
+
+
+def assert_probs(body, n):
+    probs = body["completion_probabilities"]
+    assert len(probs) > 0
+    assert all(len(t["top_logprobs"]) == n for t in probs)
+    assert any(t["logprob"] < 0 for t in probs)
+
+
+def test_slots_with_different_settings_each_get_their_own(tmp_path):
+    global server
+    server.n_slots = 2
+    server.debug = True
+    server.log_path = str(tmp_path / "server.log")
+    server.start()
+
+    tokens = completion(0)["tokens"]
+
+    # the other slot reads the logits themselves while slot 0 has its choice made in the graph
+    probs = completion(1, n_probs=3)
+    assert probs["tokens"] == tokens
+    assert_probs(probs, 3)
+
+    # both at once
+    res = parallel_function_calls([
+        (completion, (0,)),
+        (lambda: completion(1, n_probs=3), ()),
+    ])
+    assert res[0]["tokens"] == res[1]["tokens"] == tokens
+    assert_probs(res[1], 3)
+
+    assert completion(1, top_k=40, temperature=0.8, seed=1)["tokens"]
+    assert completion(0)["tokens"] == tokens
+
+    server.stop()
+    assert set(card_candidates(server.log_path, 0)) == {1}
+    assert card_candidates(server.log_path, 1) == [0, 0, 40]
+
+
+@pytest.mark.parametrize("extra", [
+    {"grammar": "root ::= [0-9]+"},
+    {"n_probs": 3},
+])
+def test_backend_sampling_server_takes_any_first_request(extra, tmp_path):
+    # the chains that --backend-sampling installs at context creation go before a request that cannot use one
+    global server
+    server.model_draft = None
+    server.spec_type = None
+    server.backend_sampling = True
+    # the graph has no form of dry, second in the default order, so that chain would choose no token there
+    server.samplers = "top_k;temperature"
+    server.n_slots = 2
+    server.debug = True
+    server.log_path = str(tmp_path / "server.log")
+    server.start()
+
+    body = completion(0, **extra)
+    if "grammar" in extra:
+        assert re.fullmatch(r"[0-9]+", body["content"])
+    else:
+        assert_probs(body, 3)
+        assert completion(1)["tokens"] == body["tokens"]
+
+    server.stop()
+    # a device that refuses a sampler of the chain only warns, and then the chain at creation chose no token
+    with open(server.log_path) as f:
+        assert "does not have support for op" not in f.read()
+
+
+def test_embedding_server_still_drafts_for_a_greedy_request(tmp_path):
+    global server
+    server.server_embeddings = True
+    server.pooling = "none"
+    server.n_slots = 1
+    server.debug = True
+    server.log_path = str(tmp_path / "server.log")
+    server.start()
+
+    assert completion(0)["timings"]["draft_n"] > 0
+
+    server.stop()
+    assert card_candidates(server.log_path, 0) == [0]

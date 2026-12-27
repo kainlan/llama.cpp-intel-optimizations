@@ -1,3 +1,4 @@
+import http.client
 import pytest
 import requests
 import signal
@@ -212,3 +213,46 @@ def test_server_second_sigterm():
     # exit code 1 means the second signal forced the exit
     assert server.process.wait(timeout=10) == 1
     sock.close()
+
+
+def _sigterm_at_first_health_200(server: ServerProcess, timeout: float = 60):
+    # one connection and no sleep, so the signal lands as close to the first 200 as a client can get it
+    conn = http.client.HTTPConnection(server.server_host, server.server_port)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        assert server.process.poll() is None
+        try:
+            conn.request("GET", "/health")
+            res = conn.getresponse()
+            res.read()
+            if res.status == 200:
+                server.process.send_signal(signal.SIGTERM)
+                return
+        except (OSError, http.client.HTTPException):
+            conn.close()
+    raise TimeoutError("the server did not become ready")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signal")
+@pytest.mark.parametrize("role", ["instance", "router"])
+def test_server_sigterm_as_soon_as_ready(role, tmp_path):
+    global server
+    if role == "router":
+        preset = tmp_path / "preset.ini"
+        preset.write_text(
+            "[tiny]\n"
+            "hf-repo = ggml-org-dev/test-model-stories260K\n"
+            "ctx-size = 256\n"
+            "load-on-startup = true\n"
+        )
+        server = ServerPreset.router()
+        server.models_preset = str(preset)
+    server.log_path = str(tmp_path / "server.log")
+    # the gap this guards is short, one attempt can miss it
+    for _ in range(5):
+        server.start(wait_ready=False)
+        _sigterm_at_first_health_200(server)
+        assert server.process.wait(timeout=60) == 0
+        with open(server.log_path, encoding="utf-8") as f:
+            assert "cleaning up before exit" in f.read()
+        server.stop()

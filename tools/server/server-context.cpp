@@ -57,11 +57,6 @@ static common_speculative_output_limits server_output_limits(const common_params
         }
     }
 
-    if (params.embedding ||
-            (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
-        return { params.n_batch, 1 };
-    }
-
     int32_t n_draft = common_speculative_n_max(&params.speculative);
     if (params.speculative.draft.tree_n > 0) {
         // a tree has a row of logits per node, see --spec-draft-tree
@@ -72,6 +67,13 @@ static common_speculative_output_limits server_output_limits(const common_params
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
+
+    // an embedding reads a row for every token. A sequence that samples drafts here as without embeddings
+    if (params.embedding ||
+        (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
+        result.total = params.n_batch;
+    }
+
     return result;
 }
 
@@ -377,6 +379,11 @@ struct server_slot {
     common_draft_tree spec_tree;
     bool spec_tree_reason_logged = false;
     bool backend_sampler = false;  // the target samples this slot inside its graph
+    // the backend chain that keeps only the candidates the request can draw from, so that a row it chooses for is not
+    // read back, see common_sampler_get_card_candidates(). It stays set from one request to the next: a change makes the
+    // context reserve its graph again
+    llama_sampler_ptr card_chain;
+    int32_t           card_candidates = 0;  // what card_chain keeps, 0: there is none
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -567,8 +574,7 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
-        backend_sampler = false;
+        drop_backend_sampler();  // card_chain stays set for the next request
 
         // clear alora start
         alora_invocation_start = -1;
@@ -689,6 +695,30 @@ struct server_slot {
 
     bool can_speculate() const {
         return !!spec;
+    }
+
+    // the sampler of the last request: it goes with that request's common_sampler
+    void drop_backend_sampler() {
+        if (backend_sampler) {
+            llama_set_sampler(ctx_tgt, id, nullptr);
+            backend_sampler = false;
+        }
+    }
+
+    void set_card_candidates(int32_t candidates) {
+        if (candidates == card_candidates) {
+            return;
+        }
+
+        llama_sampler_ptr chain(common_sampler_init_card_chain(candidates));  // null for 0
+        if (!llama_set_sampler(ctx_tgt, id, chain.get())) {
+            // the context took no sampler for this slot: the whole row is read back
+            chain.reset();
+            candidates = 0;
+        }
+
+        card_chain      = std::move(chain);
+        card_candidates = candidates;
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
@@ -1282,6 +1312,7 @@ private:
     // --spec-draft-sampling coupled: what cannot use it is logged once
     bool coupled_backend_logged = false;
     bool coupled_draw_logged    = false;
+    bool card_off               = false;  // no card chain until a reload: embeddings, or a failed compute
 
     // a new task can wait for a busy slot with the same prompt prefix and copy it, see find_donor()
     bool can_share_prompt = false;
@@ -1527,7 +1558,12 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+        params_base.card_sampling = true;  // the card chooses the token, see set_card_candidates()
+
         llama_init = common_init_from_params(params_base);
+
+        // an embedding reads a row for every token: with a chain set, each of them would also take room for sampled rows
+        card_off = params_base.embedding;
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -1818,6 +1854,10 @@ private:
             slot.mem.init(ctx_tgt, ctx_dft);
             slot.spec    = spec.get();
             slot.n_ctx   = n_ctx_slot();
+
+            // what the context creation installed for this sequence
+            slot.backend_sampler = params_base.sampling.backend_sampling;
+            slot.card_candidates = llama_init->card_candidates();
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -2435,6 +2475,12 @@ private:
         task.params.sampling.coupled = params_base.speculative.draft.coupled &&
             !(spec && !common_speculative_get_synth_probs(spec.get()).empty());
 
+        // a launch that failed leaves its sampler behind, and the common_sampler that owns it is replaced below
+        slot.drop_backend_sampler();
+
+        // for a request that reads the logits themselves, this stays 0
+        int32_t card_candidates = 0;
+
         // initialize samplers
         if (task.need_sampling()) {
             try {
@@ -2478,10 +2524,10 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
+                slot.set_card_candidates(0);  // the request's own sampler takes its place
                 slot.backend_sampler = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
-            } else {
-                slot.backend_sampler = false;
-                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+            } else if (task.type != SERVER_TASK_TYPE_TTS) {
+                card_candidates = common_sampler_get_card_candidates(slot.smpl.get());
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
@@ -2496,6 +2542,9 @@ private:
         } else {
             slot.smpl.reset();
         }
+
+        slot.set_card_candidates(card_off ? 0 : card_candidates);
+        SLT_TRC(slot, "card candidates: %d\n", slot.card_candidates);
 
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
@@ -5337,6 +5386,20 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+
+        // -2 is a failed allocation too, and the card chains need memory of their own: take them out and go on with
+        // the whole row. The next decode reserves again. If a later micro-batch failed, the retry is refused, since the
+        // earlier ones are in the memory: the request fails, the next one works
+        if (ret == -2 &&
+            std::any_of(slots.begin(), slots.end(), [](const auto & s) { return s.card_candidates > 0; })) {
+            SRV_WRN("%s", "decode failed with the choice of the token in the graph, it is off until the next load\n");
+            for (auto & slot : slots) {
+                slot.set_card_candidates(0);
+            }
+            card_off = true;
+
+            return false;  // retry
+        }
 
         if (ret != 0) {
             // the trees are in the first sub-batch and are verified right after it, so they are dropped before anything

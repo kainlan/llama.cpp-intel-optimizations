@@ -693,13 +693,6 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         SRV_ERR("%s", "exiting due to HTTP server error\n");
         return 1;
     }
-    // the socket answers before /health does, so a client that saw the port up can use it
-    if (service.has_value() && !service->start()) {
-        clean_up();
-        return 1;
-    }
-    ctx_http.is_ready.store(true);
-
     shutdown_handler = [&](int) {
         if (models_routes.has_value()) {
             // important to disconnect any SSE clients
@@ -712,6 +705,20 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         ctx_http.stop();
     };
 
+    // before the service socket and /health answer: a client may stop the router as soon as either does, and
+    // without a handler SIGTERM ends the process with no cleanup
+    server_signal_handlers sig_handlers;
+    if (opts.install_signal_handlers) {
+        sig_handlers.install();
+    }
+
+    // the socket answers before /health does, so a client that saw the port up can use it
+    if (service.has_value() && !service->start()) {
+        clean_up();
+        return 1;
+    }
+    ctx_http.is_ready.store(true);
+
     try {
         models_routes->models.load_startup_models();
     } catch (const std::exception & e) {
@@ -720,11 +727,6 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         ctx_http.join();
         clean_up();
         return 1;
-    }
-
-    server_signal_handlers sig_handlers;
-    if (opts.install_signal_handlers) {
-        sig_handlers.install();
     }
 
     server_connect connect_proc;
@@ -904,6 +906,13 @@ static int server_run_instance(common_params & params, server_role & role, commo
     }
 
     routes.update_meta(ctx_server);
+
+    // before /health answers: a client may stop the server as soon as it is ready, and without a handler SIGTERM
+    // ends the process with the device still at work (llama.cpp-1ohw)
+    server_signal_handlers sig_handlers;
+    if (opts.install_signal_handlers) {
+        sig_handlers.install();
+    }
     ctx_http.is_ready.store(true);
 
     SRV_INF("%s", "model loaded\n");
@@ -920,11 +929,6 @@ static int server_run_instance(common_params & params, server_role & role, commo
             data["memory"] = memory;
         }
         notify_status(SERVER_MODEL_STATUS_LOADED, data);
-    }
-
-    server_signal_handlers sig_handlers;
-    if (opts.install_signal_handlers) {
-        sig_handlers.install();
     }
 
     server_connect connect_proc;

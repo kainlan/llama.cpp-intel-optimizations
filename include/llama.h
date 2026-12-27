@@ -491,6 +491,8 @@ extern "C" {
         // [EXPERIMENTAL]
         // backend sampler chain configuration (make sure the caller keeps the sampler chains alive)
         // note: the samplers must be sampler chains (i.e. use llama_sampler_chain_init)
+        // a chain of greedy and top_k samplers only chooses for at most 32 rows of its sequence in a ubatch, further rows
+        // are read back whole. Any other chain chooses for every row
         struct llama_sampler_seq_config * samplers;
         size_t                            n_samplers;
 
@@ -1264,13 +1266,15 @@ extern "C" {
     // in the order they have appeared in the batch.
     // Rows: number of tokens for which llama_batch.logits[i] != 0
     // Cols: n_vocab
+    // When a backend sampler chooses for every output row of a ubatch, the rows are not read back: what is here is
+    // stale, and llama_get_logits_ith() returns NULL for them.
     // TODO: deprecate in favor of llama_get_logits_ith() (ref: https://github.com/ggml-org/llama.cpp/pull/14853#issuecomment-3113143522)
     LLAMA_API float * llama_get_logits(struct llama_context * ctx);
 
     // Logits for the ith token. For positive indices, Equivalent to:
     // llama_get_logits(ctx) + ctx->output_ids[i]*n_vocab
     // Negative indices can be used to access logits in reverse order, -1 is the last logit.
-    // returns NULL for invalid ids.
+    // returns NULL for invalid ids, and for a token chosen by a backend sampler whose logits were not read back.
     LLAMA_API float * llama_get_logits_ith(struct llama_context * ctx, int32_t i);
 
     // Get all output token embeddings.
@@ -1365,7 +1369,8 @@ extern "C" {
     LLAMA_API uint32_t llama_get_sampled_probs_count_ith(struct llama_context * ctx, int32_t i);
 
     // Get the backend sampled logits for the ith token
-    // Returns NULL if no logits were sampled.
+    // Returns NULL if no logits were sampled. The count is then that of llama_get_logits_ith(): n_vocab, or 0 when the
+    // full row was not read back.
     LLAMA_API float *  llama_get_sampled_logits_ith      (struct llama_context * ctx, int32_t i);
     LLAMA_API uint32_t llama_get_sampled_logits_count_ith(struct llama_context * ctx, int32_t i);
 

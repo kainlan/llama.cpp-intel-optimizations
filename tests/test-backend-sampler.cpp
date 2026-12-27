@@ -963,6 +963,28 @@ enum class penalties_position {
     after_filter,
 };
 
+// a greedy backend chain only chooses: the token is read back and the row of logits is not
+static void test_greedy_token_only(const test_params & params) {
+    const llama_seq_id seq_id = 0;
+    const std::string prompt  = "Some";
+
+    llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+    llama_sampler_chain_add(chain.get(), llama_sampler_init_greedy());
+    std::vector<llama_sampler_seq_config> configs = {{ seq_id, chain.get() }};
+
+    test_context test_ctx(params, configs);
+    GGML_ASSERT(test_ctx.decode({{seq_id, prompt}}));
+
+    const int32_t idx = test_ctx.idx_for_seq(seq_id);
+    GGML_ASSERT(llama_get_logits_ith(test_ctx.ctx.get(), idx) == nullptr && "a greedy chain copied the logits");
+
+    const std::vector<float> logits = decode_raw_logits(params, prompt);
+    const llama_token best = std::max_element(logits.begin(), logits.end()) - logits.begin();
+    GGML_ASSERT(llama_get_sampled_token_ith(test_ctx.ctx.get(), idx) == best && "not the highest logit of the row");
+
+    printf("greedy token-only sampling test PASSED\n");
+}
+
 static void add_filter_and_penalties(
         llama_sampler * chain,
         const sampler_init_fn & init_filter,
@@ -2070,6 +2092,7 @@ struct backend_test_case {
 static const backend_test_case BACKEND_TESTS[] = {
     // single sampler
     { "test_greedy",                 test_greedy,                 true },
+    { "test_greedy_token_only",      test_greedy_token_only,      true },
     { "test_greedy_filtered",        test_greedy_filtered,        true },
     { "test_greedy_filtered_common", test_greedy_filtered_common, true },
     { "test_temp",                   test_temp,                   true },
