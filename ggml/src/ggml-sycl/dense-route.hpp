@@ -87,6 +87,7 @@ struct ggml_sycl_dense_route_facts {
     bool has_scale         = false;   // the MUL_MAT carries a scale
     bool recordable_graph  = false;   // the graph holding the product may go into a command graph
     bool one_scale         = false;   // one scale and minimum per 256 columns of the whole weight (read at upload)
+    bool kernel_forced     = false;   // GGML_SYCL_FORCE_KERNEL or GGML_SYCL_FORCE_MMQ: no few-row rule replaces it
 
     int64_t      mmvq_max_rows = 0;   // the few-row bound of the weight's type, 0 for a type with none
     const char * name          = "";  // the weight's
@@ -152,7 +153,8 @@ bool ggml_sycl_dense_route_accepts(ggml_sycl_dense_route               route,
                 woq.default_precision = f.default_precision;
                 woq.dense_mul_mat     = f.dense_mul_mat;
                 woq.recordable_graph  = f.recordable_graph;
-                return ggml_sycl::zone_q8_0_woq_takes_rows(woq, [&] { return probe.serves(route, f.rows); });
+                return !f.kernel_forced &&
+                       ggml_sycl::zone_q8_0_woq_takes_rows(woq, [&] { return probe.serves(route, f.rows); });
             }
         case GGML_SYCL_DENSE_ROUTE_MMVQ_ROWS:
             {
@@ -166,7 +168,7 @@ bool ggml_sycl_dense_route_accepts(ggml_sycl_dense_route               route,
                 rows.dense_mul_mat = f.dense_mul_mat;
                 // Decode and every other weight type stop here, without a look at where the weight is.
                 rows.rows_layout   = true;
-                if (!ggml_sycl::zone_mmvq_takes_rows(rows) || !probe.serves(route, f.rows)) {
+                if (f.kernel_forced || !ggml_sycl::zone_mmvq_takes_rows(rows) || !probe.serves(route, f.rows)) {
                     return false;
                 }
                 return probe.layout() == (f.wtype == GGML_TYPE_Q4_K ? GGML_LAYOUT_AOS : GGML_LAYOUT_SOA);

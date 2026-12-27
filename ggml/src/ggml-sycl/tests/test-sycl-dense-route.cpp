@@ -89,6 +89,8 @@ static ggml_sycl_dense_route today_route(const ggml_sycl_dense_route_facts & f, 
     auto              may     = [&](uint32_t r) {
         return (p.serves_mask & r) && !(f.off & r);
     };
+    // A kernel named by hand (GGML_SYCL_FORCE_KERNEL, GGML_SYCL_FORCE_MMQ) wins over both few-row rules.
+    const bool forced = f.kernel_forced;
 
     // ggml_sycl_q4_int4_claims: Q4_K, 2 to 63 rows, K a multiple of 256, N of 16, one scale, AOS on the device.
     if (may(INT4) && f.wtype == GGML_TYPE_Q4_K && f32 && f.rows >= 2 && f.rows <= 63 && f.k % 256 == 0 &&
@@ -107,12 +109,12 @@ static ggml_sycl_dense_route today_route(const ggml_sycl_dense_route_facts & f, 
         return GGML_SYCL_DENSE_ROUTE_PROMPT_F16;
     }
     // zone_q8_0_woq_takes_rows (zone-sizing.hpp).
-    if (may(WOQ) && f.wtype == GGML_TYPE_Q8_0 && f.rows > 1 && f.contiguous_weight && f.whole_weight &&
+    if (may(WOQ) && !forced && f.wtype == GGML_TYPE_Q8_0 && f.rows > 1 && f.contiguous_weight && f.whole_weight &&
         f.atype == GGML_TYPE_F32 && f.default_precision && f.dense_mul_mat && !f.recordable_graph) {
         return GGML_SYCL_DENSE_ROUTE_WOQ_ROWS;
     }
     // ggml_sycl_mmvq_takes_rows: 2 to 15 rows of a Q4_0 weight stored SOA or a Q4_K weight stored AOS.
-    if (may(MMVQ) &&
+    if (may(MMVQ) && !forced &&
         ((f.wtype == GGML_TYPE_Q4_0 && p.weight == GGML_LAYOUT_SOA) ||
          (f.wtype == GGML_TYPE_Q4_K && p.weight == GGML_LAYOUT_AOS)) &&
         f32 && f.rows >= 2 && f.rows <= f.mmvq_max_rows && f.plain_2d && f.whole_weight && f.dense_mul_mat) {
@@ -214,6 +216,7 @@ static void test_today_with_one_fact_changed() {
         [](facts_t & f) { f.has_scale = true; },
         [](facts_t & f) { f.recordable_graph = true; },
         [](facts_t & f) { f.one_scale = false; },
+        [](facts_t & f) { f.kernel_forced = true; },
         [](facts_t & f) { f.mmvq_max_rows = 4; },
         [](facts_t & f) { f.mmvq_max_rows = 100; },
         [](facts_t & f) { f.off = INT4; },
@@ -245,7 +248,7 @@ static void test_today_with_one_fact_changed() {
             }
         }
     }
-    CHECK(walked == 21l * 12 * 11 * 11 * 2 * 2, "walked %ld", walked);
+    CHECK(walked == 22l * 12 * 11 * 11 * 2 * 2, "walked %ld", walked);
 }
 
 // The record answers a node the router takes without asking where the weight is or what the device serves.

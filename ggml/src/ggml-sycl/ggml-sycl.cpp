@@ -83671,6 +83671,8 @@ static ggml_sycl_dense_route_facts ggml_sycl_dense_facts(const ggml_backend_sycl
     f.recordable_graph  = ctx && ctx->graph_may_be_recorded;
     f.mmvq_max_rows     = f.wtype == GGML_TYPE_Q4_0 || f.wtype == GGML_TYPE_Q4_K ? ggml_sycl_mmvq_max_rows(f.wtype) : 0;
     f.name              = src0->name;
+    // A kernel named by hand wins over the few-row rules; the dispatch tuning file does not.
+    f.kernel_forced     = ggml_sycl_force_kernel_env().has_value() || std::getenv("GGML_SYCL_FORCE_MMQ") != nullptr;
 
     // `extra` is this backend's own only for a weight in one of its buffers (ggml_sycl_weight_model_id).
     if (src0->buffer && ggml_sycl_buft_is_ours(ggml_backend_buffer_get_type(src0->buffer))) {
@@ -83710,8 +83712,7 @@ struct ggml_sycl_dense_probe {
                 return ctx && ggml_sycl_q8_0_woq_serves_node(*ctx, dst, device);
 #endif
             case GGML_SYCL_DENSE_ROUTE_MMVQ_ROWS:
-                // A kernel named by hand wins over the rule; the dispatch tuning file does not.
-                return !ggml_sycl_force_kernel_env().has_value() && std::getenv("GGML_SYCL_FORCE_MMQ") == nullptr;
+                return true;  // the kernels exist wherever the backend does
 #if GGML_SYCL_DEQUANT_F16_ARM
             // The admission the planner asks too (GGML_SYCL_ONEDNN_PP_MMQ_TYPES and the oneDNN PP type admission), a
             // converter for the layout (convert.cpp has none for a pair it cannot decode), and last the oneDNN PP
@@ -83750,13 +83751,17 @@ struct ggml_sycl_dense_probe {
 // fusion all ask it, and the rule is GGML_SYCL_DENSE_ROUTE_WOQ_ROWS. A product the arm does not serve keeps MMVQ: the
 // f16 dequant behind ONEDNN_SOA is no path for few rows. So does a product in a graph that may be recorded, where the
 // arm's oneDNN execute would go into the command graph. A null ctx (a caller that only asks which kernels exist) reads
-// false, as does a build without the f16 dequant arm.
+// false, as does a build without the f16 dequant arm. A forced kernel wins over the rule; `even_if_forced` is for the
+// fusion, whose GEMM is not the forced kernel, so the product has to stay unfused under one too.
 static bool ggml_sycl_q8_0_woq_takes_rows(ggml_backend_sycl_context * ctx,
                                           const ggml_tensor *         src0,
                                           const ggml_tensor *         src1,
                                           const ggml_tensor *         dst,
-                                          int                         device) {
-    return ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_WOQ_ROWS, ggml_sycl_dense_facts(ctx, src0, src1, dst),
+                                          int                         device,
+                                          bool                        even_if_forced = false) {
+    ggml_sycl_dense_route_facts facts = ggml_sycl_dense_facts(ctx, src0, src1, dst);
+    facts.kernel_forced               = facts.kernel_forced && !even_if_forced;
+    return ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_WOQ_ROWS, facts,
                                          ggml_sycl_dense_probe{ ctx, src0, src1, dst, device, nullptr });
 }
 
@@ -113410,7 +113415,7 @@ static bool ggml_sycl_can_fuse_rmsnorm_mulmat(const ggml_tensor * rms_norm,
         return false;
     }
     // llama.cpp-jn7l: a product the WoQ int8 arm takes does not fuse onto mmq_generic.
-    if (ggml_sycl_q8_0_woq_takes_rows(ctx, mulmat->src[0], mulmat->src[1], mulmat, device)) {
+    if (ggml_sycl_q8_0_woq_takes_rows(ctx, mulmat->src[0], mulmat->src[1], mulmat, device, true)) {
         return false;
     }
     // llama.cpp-612r, llama.cpp-ceoz: nor do the few rows that run on MMVQ (Q4_0 SOA, Q4_K AOS).
