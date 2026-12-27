@@ -38,6 +38,7 @@
 #include "moe-storage-change-log.hpp"
 #include "orchestrator.hpp"
 #include "presets.hpp"
+#include "q4-int4-plan.hpp"
 #include "q8-dense-layout-rule.hpp"
 #include "queue-profiling.hpp"
 #include "qwen4-decode-gdn.hpp"
@@ -4743,6 +4744,11 @@ struct ggml_tensor_extra_gpu {
     // below -- they are free functions, not part of this struct's layout,
     // so guarding them cannot cause an ODR mismatch.
     bool debug_is_kv_view_extra = false;
+
+    // Weights only: whether every block of a Q4_K weight has one scale and one minimum for all its sub-blocks, decided
+    // from the host bytes as they are uploaded (q4-int4-plan.hpp). Fed only when GGML_SYCL_Q4_K_INT4_ROWS=1; the int4
+    // few-row route takes a weight only when this says uniform. Unconditional, like the member above.
+    ggml_sycl_q4_int4_scan q4_int4_scan;
 
     // Compatibility shim: resolve data_handle if set, else fall back to raw data_device.
     // Use this instead of data_device[dev] directly for incremental migration.

@@ -54,7 +54,7 @@ THE CONTRACT.  With comments blanked:
   E. The shared helper is called only by the per-op chain, binbcast's two sources, the
      two mmvq weight checks, the split mul_mat weight check, the f16 dequant arm's SOA
      plane (a MUL_MAT weight read, so it shares MUL_MAT_WEIGHT), the oneDNN arm's Q8_0
-     SOA plane (the same site), the batched F32 mul_mat route's three operands (one
+     SOA plane and the fp32 dequant arm's (the same site), the batched F32 mul_mat route's three operands (one
      site, MUL_MAT_F32_BATCHED) and the small-m
      F32 GEMV route's three operands (one site, MUL_MAT_F32_SMALL_GEMV); each call other
      than the per-op chain's passes the identity of the very queue it chains on, and
@@ -374,6 +374,8 @@ HELPER_CALLS = (
     # ggml_sycl_dequant_f16_from_loaded_layout, the plane ggml_sycl_own_soa_plane returned: a MUL_MAT weight read.
     ("ggml-sycl.cpp", SITE + "MUL_MAT_WEIGHT"),
     # ggml_sycl_op_mul_mat_sycl, the Q8_0 SOA plane the oneDNN arm reads: a MUL_MAT weight read.
+    ("ggml-sycl.cpp", SITE + "MUL_MAT_WEIGHT"),
+    # ggml_sycl_dequant_q8_0_soa_to_f32, the Q8_0 SOA plane the fp32 dequant arm reads: a MUL_MAT weight read.
     ("ggml-sycl.cpp", SITE + "MUL_MAT_WEIGHT"),
     # ggml_sycl_mul_mat_f32_batched: src0, src1 and dst, each resolved by the dispatch, before its one gemm().
     # ggml_sycl_mul_mat_small_dot: both F32 GEMV and F16 dot4 chain all three operands before submission.

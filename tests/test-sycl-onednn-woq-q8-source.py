@@ -680,14 +680,35 @@ def test_single_gemm_call_site_consumes_the_soa_plane_and_declines_safely():
 def test_q8_0_soa_bytes_never_reach_an_aos_converter():
     op_body = function_body(backend, OP_SIG)
     assert ws_count(op_body, "ggml_sycl_resolve(src0, ctx.device)") == 1, "one resolve answers for the loaded layout"
-    # The three arms that convert from src0_dd_i: the f16 dequant, the oneMath dequant and the fp32 dequant.
+    # The three arms that convert from src0_dd_i: the f16 dequant, the oneMath dequant and the fp32 dequant. The two
+    # f16 ones have no SOA kernel for what reaches them and refuse; the fp32 one reads the plane (llama.cpp-ppzd).
     aborts = [m.start() for m in ws_pattern("if (q8_0_bytes_are_soa) { abort_on_q8_0_soa(); }").finditer(op_body)]
-    assert len(aborts) == 3, f"each AOS arm must refuse SOA bytes, found {len(aborts)} guards"
+    assert len(aborts) == 2, f"each f16 AOS arm must refuse SOA bytes, found {len(aborts)} guards"
     converters = [m.start() for m in re.finditer(r"ggml_get_to_fp(?:16|32)_sycl(?:_for_layout)?\(src0->type", op_body)]
     assert len(converters) == 3, f"expected the three AOS converter lookups, found {len(converters)}"
     assert 0 < converters[0] - aborts[0] < 600, "the first guard is not beside its converter"
-    assert aborts[1] > converters[1] and aborts[2] < converters[2], "a guard is not beside its converter"
+    assert aborts[1] > converters[1], "the oneMath guard is not beside its converter"
+    soa_reads = [
+        m.start()
+        for m in ws_pattern("} else if (q8_0_bytes_are_soa) { ggml_sycl_dequant_q8_0_soa_to_f32(").finditer(op_body)
+    ]
+    assert len(soa_reads) == 1, f"the fp32 arm must read the SOA plane, found {len(soa_reads)} branches"
+    assert 0 < converters[2] - soa_reads[0] < 600, "the fp32 SOA branch is not beside the AOS converter"
     assert ws_count(op_body, "hold_q8_0_soa_plane();") == 2, "the oneDNN and the dequant reads must both hold the plane"
+
+
+def test_q8_0_soa_fp32_read_holds_the_plane_and_runs_the_header_kernel():
+    body = function_body(backend, "static void ggml_sycl_dequant_q8_0_soa_to_f32(")
+    assert_statements(
+        body,
+        [
+            "ggml_sycl::mem_handle plane_owner = ggml_sycl_own_soa_plane(src0, ctx.device, loaded, &plane);",
+            "ggml_sycl::retain_handles_until_event({ std::move(plane_owner) }, std::move(plane_read_done));",
+        ],
+        "the fp32 SOA read holds the plane's owner until the kernel's reads complete",
+    )
+    assert ws_count(body, "ggml_sycl_q8_0_soa_kbn_rows_to_f32(") == 1, "the kernel the host test runs"
+    assert ws_count(body, "ggml_sycl_chain_ready_event_if_needed(") == 1, "the plane's upload is waited for"
 
 
 def squash(text):
@@ -699,6 +720,74 @@ def squash(text):
 def assert_statements(body, statements, what):
     for statement in statements:
         assert squash(statement) in squash(body), f"{what} must contain the whole statement {statement!r}"
+
+
+GETTER_SIG = ("void * ggml_sycl_get_weight_layout_ptr(const ggml_tensor * tensor, int device, layout_mode target, "
+              "bool prefer_host)")
+
+
+def own_range_record_violations(body):
+    """llama.cpp-ppzd: a weight reordered in its own range records ggml_nbytes, without the row pad a separate copy
+    carries, so the getter must ask such a record for the tensor's bytes, and must name one it finds too short."""
+    code = squash(body)
+    return [
+        what
+        for statement, what in (
+            ("const bool own_range_soa = resolved == GGML_LAYOUT_SOA && extra->layout.data_ptr == tensor->data && "
+             "src_ptr == tensor->data;", "an own-range record is the tensor's bytes, read where they are"),
+            ("const size_t need_size = own_range_soa ? src_size : dst_size;", "an own-range record needs no row pad"),
+            ("if (extra->layout.size >= need_size) {", "the record is measured against the size it needs"),
+            ("ggml_sycl_warn_short_layout_record(tensor, resolved, extra->layout.size, need_size);",
+             "a record too short to use is named"),
+        )
+        if squash(statement) not in code
+    ]
+
+
+def test_q8_0_soa_record_in_the_tensors_own_range_needs_no_row_pad():
+    body = function_body(backend, GETTER_SIG)
+    assert own_range_record_violations(body) == []
+    for old, new in (
+        ("extra->layout.size >= need_size", "extra->layout.size >= dst_size"),
+        ("own_range_soa ? src_size : dst_size", "dst_size"),
+        ("ggml_sycl_warn_short_layout_record(tensor, resolved, extra->layout.size, need_size);", ""),
+    ):
+        assert old in body, f"mutation target missing: {old!r}"
+        assert own_range_record_violations(body.replace(old, new, 1)), f"not caught: {old!r} -> {new!r}"
+
+
+def mmq_batch_violations(text):
+    """llama.cpp-ppzd: a Q8_0 product with an accumulator precision keeps MMQ above the batch limit, since the arm
+    that is faster there is closed to it; the router and the legacy op ask one rule."""
+    code = squash(text)
+    found = [
+        what
+        for statement, what in (
+            ("const bool q8_0_precision = src0->type == GGML_TYPE_Q8_0 && dst && dst->op_params[0] != "
+             "GGML_PREC_UNDEFINED;", "the exception is Q8_0 with a precision"),
+            ("return q8_0_precision || src1->ne[1] <= MMQ_MAX_BATCH_SIZE;", "the limit holds for every other product"),
+            ("use_mmq = use_mmq && ggml_sycl_mmq_batch_admitted(src0, src1, dst);", "the router asks the rule"),
+            ("use_mul_mat_q = use_mul_mat_q && ggml_sycl_mmq_batch_admitted(src0, src1, dst);",
+             "the legacy op asks the rule"),
+        )
+        if squash(statement) not in code
+    ]
+    if code.count(squash("<= MMQ_MAX_BATCH_SIZE")) != 1:
+        found.append("the batch limit is stated in one place")
+    return found
+
+
+def test_q8_0_precision_products_keep_mmq_above_the_batch_limit():
+    assert mmq_batch_violations(backend) == []
+    for old, new in (
+        ("return q8_0_precision || src1->ne[1] <= MMQ_MAX_BATCH_SIZE;", "return src1->ne[1] <= MMQ_MAX_BATCH_SIZE;"),
+        ("use_mmq && ggml_sycl_mmq_batch_admitted(src0, src1, dst)",
+         "use_mmq && (src1->ne[1] <= MMQ_MAX_BATCH_SIZE)"),
+        ("use_mul_mat_q && ggml_sycl_mmq_batch_admitted(src0, src1, dst)",
+         "use_mul_mat_q && (src1->ne[1] <= MMQ_MAX_BATCH_SIZE)"),
+    ):
+        assert backend.count(old) == 1, f"mutation target not unique: {old!r}"
+        assert mmq_batch_violations(backend.replace(old, new, 1)), f"not caught: {old!r} -> {new!r}"
 
 
 def test_planner_walk_and_dispatch_share_one_served_rule():

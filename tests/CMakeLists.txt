@@ -431,6 +431,16 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # log lines, the real context's compute peak. CPU only, tiny synthetic models. `model` as above.
     llama_build_and_test(test-measure-context.cpp LABEL model)
 
+    # The match of the DFlash-2 drafter's grouped convolution (llama.cpp-c0a4), on the graph the model builds for a
+    # drafter as wide as Muse Glimmer's (metadata only: no weight is allocated or read). CPU only. `model` as above.
+    llama_build_and_test(test-sycl-dflash-conv-plan.cpp LABEL "model fusion sycl")
+    target_include_directories(test-sycl-dflash-conv-plan PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
+    if (GGML_SYCL)
+        set_tests_properties(test-sycl-dflash-conv-plan PROPERTIES
+            ENVIRONMENT
+            "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}")
+    endif()
+
     # The k-pool sizes of a per-stream reserve context, on a tiny CPU qwen4exp model. `model` as above.
     llama_build_and_test(test-memory-hybrid-idx-reserve.cpp LABEL model)
 
@@ -1044,6 +1054,27 @@ endif()
 llama_build_and_test(test-sycl-q8-soa-fp16-sg4-eligible.cpp)
 target_include_directories(test-sycl-q8-soa-fp16-sg4-eligible PRIVATE ${CMAKE_SOURCE_DIR}/ggml/src)
 set_tests_properties(test-sycl-q8-soa-fp16-sg4-eligible PROPERTIES LABELS "main;sycl;quant;soa;host")
+
+# llama.cpp-ppzd: the Q8_0 SOA read of MUL_MAT's fp32 dequant arm (ggml-sycl/q8-soa-f32-rows.hpp) against ggml's own
+# Q8_0 dequantisation. It builds the kernel for itself and runs it on the SYCL CPU device: no model, no card and no
+# backend library. The op through the backend is in test-sycl-q8-0-soa-kbn-backend. Do not link ggml here: that
+# brings in libggml-sycl, whose image of this inline kernel has the same name and carries a GPU-only build option
+# that the CPU compiler rejects.
+if (GGML_SYCL)
+    add_executable(test-sycl-q8-soa-f32-rows test-sycl-q8-soa-f32-rows.cpp)
+    target_link_libraries(test-sycl-q8-soa-f32-rows PRIVATE ggml-base)
+    target_include_directories(test-sycl-q8-soa-f32-rows PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_options(test-sycl-q8-soa-f32-rows PRIVATE "-fsycl" "-Wno-narrowing")
+    target_link_options(test-sycl-q8-soa-f32-rows PRIVATE "-fsycl")
+    add_test(NAME test-sycl-q8-soa-f32-rows COMMAND $<TARGET_FILE:test-sycl-q8-soa-f32-rows>)
+    set_tests_properties(test-sycl-q8-soa-f32-rows PROPERTIES
+        LABELS "sycl;quant;soa;hostonly"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 300
+    )
+endif()
 
 # Stored NVFP4 -> stored-order WOQ repack kernel device test (Inkling Task
 # 26b-1, llama.cpp-7mub): the production repack_nvfp4_to_woq_nk_batched
@@ -4726,6 +4757,40 @@ if (GGML_SYCL AND NOT GGML_BACKEND_DL)
             RUN_SERIAL TRUE
             SKIP_RETURN_CODE 77
             TIMEOUT 900
+        )
+    endforeach()
+
+    # llama.cpp-54rz: the Q4_K int4 few-row route (GGML_SYCL_Q4_K_INT4_ROWS=1) on one-scale weights the test makes: each
+    # row of a product of 2 to 63 rows in the bits it has in a two-row product, the two-row products and the outlier case
+    # in a host reference's bits, one activation scale per 256 columns, the refusals, a shared activation and replay. It
+    # loads no model. Battlemage G31 or G21 only (exit 77 elsewhere).
+    add_executable(test-sycl-q4-k-int4-rows-backend test-sycl-q4-k-int4-rows-backend.cpp)
+    target_link_libraries(test-sycl-q4-k-int4-rows-backend PRIVATE ggml-sycl-private-fixtures)
+    target_include_directories(test-sycl-q4-k-int4-rows-backend PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/include ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_compile_definitions(test-sycl-q4-k-int4-rows-backend PRIVATE
+        GGML_SYCL_WARP_SIZE=32
+        GGML_SYCL_PRIVATE_TESTING=1)
+    # Its reference repeats the kernel's float order bit for bit, which icpx's default fast float model would not keep.
+    target_compile_options(test-sycl-q4-k-int4-rows-backend PRIVATE "-fsycl" "-Wno-narrowing" "-fp-model=precise")
+    target_link_options(test-sycl-q4-k-int4-rows-backend PRIVATE "-fsycl")
+    add_test(NAME test-sycl-q4-k-int4-rows-backend COMMAND $<TARGET_FILE:test-sycl-q4-k-int4-rows-backend>)
+    set_tests_properties(test-sycl-q4-k-int4-rows-backend PROPERTIES
+        LABELS "sycl;mmvq;quant;device;gpu-serial"
+        ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:1;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+        RUN_SERIAL TRUE
+        SKIP_RETURN_CODE 77
+        TIMEOUT 900
+    )
+    # Whether the route is on, in the library, for each way a process can be started. The answer asks no device; the
+    # selector keeps the cards out all the same.
+    foreach(mode default on forced-kernel forced-mmq)
+        add_test(NAME test-sycl-q4-int4-route-${mode}
+            COMMAND $<TARGET_FILE:test-sycl-q4-k-int4-rows-backend> --route ${mode})
+        set_tests_properties(test-sycl-q4-int4-route-${mode} PROPERTIES
+            LABELS "sycl;fusion;host"
+            ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=opencl:cpu;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+            TIMEOUT 60
         )
     endforeach()
 

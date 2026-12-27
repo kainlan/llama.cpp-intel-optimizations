@@ -2375,9 +2375,10 @@ llama_context::llama_context(
         // 461 MB buffer, flash attention out of resources at the first graph and a hang). Refuse the context here,
         // by name, with the -ub that fits, instead.
         //
-        // The gap, not covered here: a lazy re-reserve LATER (sched_need_reserve set by an adapter change, a toggled
-        // embeddings or causal mode) makes new compute buffers this check never sees. The hold-induced spill of
-        // those is checked by nobody until the next context-init; tracked separately, not handled here.
+        // The gap, not covered here: a lazy re-reserve LATER (sched_need_reserve set by an adapter change, a changed
+        // backend sampler, a toggled embeddings or causal mode) makes new compute buffers this check never sees. The
+        // hold-induced spill of those is checked by nobody until the next context-init; tracked separately, not handled
+        // here.
         //
         // Skipped when the trial just passed the same check for this very sched (sycl_hold_spill_validated_ub): the
         // two readings of the live free memory can differ at the margin, and the ladder's winner must not be
@@ -5703,6 +5704,9 @@ float * llama_context::get_logits_ith(int32_t i) {
         }
 
         const int64_t j = output_resolve_row(i);
+        if ((size_t) j < sampling.logits_unread.size() && sampling.logits_unread[j]) {
+            return nullptr;
+        }
         return logits.data + j*model.vocab.n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
@@ -5926,7 +5930,11 @@ size_t llama_context::get_sampled_logits_count(int32_t idx) {
         if ((size_t) row >= sampling.logits_count.size()) {
             return 0;
         }
-        return sampling.logits_count[row];
+        if (sampling.logits_count[row] > 0) {
+            return sampling.logits_count[row];
+        }
+        // no backend sampler wrote this row: it has the whole vocabulary, if it was read back
+        return sampling.logits_unread[row] ? 0 : model.vocab.n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid backend sampled logits count id %d, reason: %s\n", __func__, idx, err.what());
         return 0;
@@ -6893,10 +6901,21 @@ static void copy_tensor_async_rows(
     }
 }
 
-static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
+static bool needs_raw_logits(const llama_ubatch &                            ubatch,
+                             const std::map<llama_seq_id, llama_sampler *> & samplers,
+                             uint32_t                                        n_outputs_max_per_seq) {
+    std::map<llama_seq_id, uint32_t> n_rows;
+
     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
         if (!ubatch.output[i]) {
             continue;
+        }
+
+        // a row beyond the chains of its sequence has no choice of a backend sampler
+        const auto first = samplers.find(ubatch.seq_id[i][0]);
+        if (first != samplers.end() &&
+            ++n_rows[first->first] > llama_sampler_chain_n_rows_max(first->second, n_outputs_max_per_seq)) {
+            return true;
         }
 
         // Check if the output token has at least one sequence without a backend sampler.
@@ -6975,7 +6994,10 @@ bool llama_context::check_token_trees(const llama_batch_allocr & balloc) const {
             return false;
         }
 
-        if (sampling.samplers.count(seq_id) > 0) {
+        // a backend sampler may keep a history of the sequence, which the branches of a tree do not share. Greedy
+        // and top_k take from each row on its own and keep nothing
+        const auto sampler = sampling.samplers.find(seq_id);
+        if (sampler != sampling.samplers.end() && !llama_sampler_chain_is_per_row(sampler->second)) {
             LLAMA_LOG_ERROR("%s: a token tree is refused: sequence %d has a backend sampler\n", __func__, seq_id);
             return false;
         }
@@ -7339,7 +7361,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        if (logits.data && t_logits && n_outputs > 0 &&
+            needs_raw_logits(ubatch, sampling.samplers, cparams.n_outputs_max_per_seq)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -7351,6 +7374,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
             }
+        } else if (logits.data && t_logits && !sampling.logits_unread.empty()) {
+            std::fill_n(sampling.logits_unread.begin() + n_outputs_prev, n_outputs, 1);
         }
 
         // extract embeddings
@@ -7697,6 +7722,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         std::fill(sampling.probs_count.begin(),      sampling.probs_count.end(),      0);
         std::fill(sampling.candidates_count.begin(), sampling.candidates_count.end(), 0);
 
+        sampling.logits_unread.assign(n_outputs_max, 0);
+
         std::fill_n(sampling.sampled.data, sampling.sampled.size, LLAMA_TOKEN_NULL);
     } else {
         sampling.logits     = {nullptr, 0};
@@ -7707,6 +7734,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         sampling.logits_count.clear();
         sampling.probs_count.clear();
         sampling.candidates_count.clear();
+        sampling.logits_unread.clear();
     }
 
     // set all ids as invalid (negative)
@@ -7809,6 +7837,7 @@ void llama_context::output_reorder() {
             std::swap(sampling.logits_count[i0],     sampling.logits_count[i1]);
             std::swap(sampling.probs_count[i0],      sampling.probs_count[i1]);
             std::swap(sampling.candidates_count[i0], sampling.candidates_count[i1]);
+            std::swap(sampling.logits_unread[i0],    sampling.logits_unread[i1]);
         }
     }
 
@@ -7861,9 +7890,10 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
-    // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
+    // the chains of every sampler, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
-        res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+        res += llama_sampler_backend_n_nodes(sampler) *
+               llama_sampler_chain_n_rows_max(sampler, cparams.n_outputs_max_per_seq);
     }
 
     if (cparams.training) {

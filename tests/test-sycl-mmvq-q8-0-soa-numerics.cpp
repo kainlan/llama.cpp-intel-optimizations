@@ -46,6 +46,11 @@
 // of the F32 input before the dot product, matching what the production
 // dispatch's activation-quantization kernel does ahead of every MMVQ call.
 //
+// TWO REFERENCES (llama.cpp-5nwf): with 2 or more rows of activations a SOA weight runs the oneDNN route
+// (GGML_SYCL_ONEDNN_WOQ_Q8, on by default), which multiplies in F16: the activations are handed over in F16 and
+// oneDNN expands scale * int8 to F16. There SOA is compared with a reference that rounds both that way, and (c) does
+// not apply: the coalesced kernel still rounds the activations to 8 bits.
+//
 // llama.cpp-6cgq's TWO KERNEL-SIDE FIXES, BOTH REFUTED BY GPU MEASUREMENT
 // (neither shipped; recorded here so a future attempt does not repeat them
 // without new evidence):
@@ -157,29 +162,45 @@ static void quantize_q8_1_ref(const float * x, int n, std::vector<int8_t> & qs_o
     }
 }
 
+// quantize_activations: the activations go through Q8_1 first, as in the MMVQ kernels; otherwise activations and
+// weights are rounded to F16, as in the oneDNN route (see "TWO REFERENCES" in the file header).
 static void compute_reference(const block_q8_0_test * weights,
                               const float *           input,
                               float *                 output,
                               int                     ncols,
                               int                     nrows,
-                              int                     batch) {
+                              int                     batch,
+                              bool                    quantize_activations) {
     const int blocks_per_row = ncols / QK8_0;
 
     std::vector<int8_t> act_qs;
     std::vector<float>  act_d;
+    std::vector<float>  act_f16((size_t) ncols);
     for (int b = 0; b < batch; ++b) {
         const float * input_col = input + (size_t) b * ncols;
         quantize_q8_1_ref(input_col, ncols, act_qs, act_d);
+        for (int i = 0; i < ncols; ++i) {
+            act_f16[(size_t) i] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(input_col[i]));
+        }
 
         float * out_col = output + (size_t) b * nrows;
         for (int row = 0; row < nrows; ++row) {
             double                  sum        = 0.0;
             const block_q8_0_test * row_blocks = weights + (size_t) row * blocks_per_row;
             for (int blk = 0; blk < blocks_per_row; ++blk) {
-                const block_q8_0_test * w   = row_blocks + blk;
-                const float             wd  = ggml_fp16_to_fp32(w->d);
-                const float             ad  = act_d[(size_t) blk];
-                int32_t                 dot = 0;
+                const block_q8_0_test * w  = row_blocks + blk;
+                const float             wd = ggml_fp16_to_fp32(w->d);
+                if (!quantize_activations) {
+                    double dot = 0.0;
+                    for (int j = 0; j < QK8_0; ++j) {
+                        const float w_f16 = ggml_fp16_to_fp32(ggml_fp32_to_fp16(wd * (float) w->qs[j]));
+                        dot += (double) w_f16 * (double) act_f16[(size_t) blk * QK8_0 + j];
+                    }
+                    sum += dot;
+                    continue;
+                }
+                const float ad  = act_d[(size_t) blk];
+                int32_t     dot = 0;
                 for (int j = 0; j < QK8_0; ++j) {
                     dot += (int32_t) w->qs[j] * (int32_t) act_qs[(size_t) blk * QK8_0 + j];
                 }
@@ -362,7 +383,7 @@ static void run_shape(ggml_backend_t backend, const char * label, int ncols, int
     }
 
     std::vector<float> ref((size_t) nrows * batch);
-    compute_reference(weight_data.data(), input_data.data(), ref.data(), ncols, nrows, batch);
+    compute_reference(weight_data.data(), input_data.data(), ref.data(), ncols, nrows, batch, true);
 
     const std::vector<float> soa =
         run_layout(backend, GGML_LAYOUT_SOA, "soa", ncols, nrows, batch, weight_data, input_data);
@@ -376,8 +397,24 @@ static void run_shape(ggml_backend_t backend, const char * label, int ncols, int
     // against actual GPU behaviour, just against the stated precedent.
     const float rel_tol = 1e-3f;
     const float abs_tol = 1e-2f;
-    compare("soa-vs-cpu-reference", soa, ref, rel_tol, abs_tol);
     compare("coalesced-vs-cpu-reference", coalesced, ref, rel_tol, abs_tol);
+    const char * woq = std::getenv("GGML_SYCL_ONEDNN_WOQ_Q8");
+    if (batch > 1 && (!woq || std::atoi(woq) != 0)) {
+        std::vector<float> f16_ref((size_t) nrows * batch);
+        compute_reference(weight_data.data(), input_data.data(), f16_ref.data(), ncols, nrows, batch, false);
+        compare("soa-vs-f16-cpu-reference", soa, f16_ref, rel_tol, abs_tol);
+        // Control: the Q8_1 reference must fail the same tolerance, or the comparison above cannot tell which
+        // activations the kernel used.
+        size_t apart = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            apart += std::fabs(ref[i] - f16_ref[i]) > abs_tol + rel_tol * std::fabs(f16_ref[i]);
+        }
+        std::printf("%s [control]: the references are apart on %zu/%zu outputs\n", apart ? "OK" : "FAIL", apart,
+                    ref.size());
+        g_failures += apart == 0;
+        return;
+    }
+    compare("soa-vs-cpu-reference", soa, ref, rel_tol, abs_tol);
     // Tighter on the RELATIVE axis only (abs_tol is unchanged at 1e-2): both
     // kernels read the SAME bytes, so their outputs should agree closely in
     // proportional terms regardless of either's absolute accuracy against
@@ -409,11 +446,8 @@ int main(int, char ** argv) {
     run_shape(backend, "gemma4-ish N=2048 K=2560 b1", 2560, 2048, 1);
     run_shape(backend, "N=10240 K=2560 b1", 2560, 10240, 1);
     run_shape(backend, "tiny N=37 K=4096 b1", 4096, 37, 1);
-    // Batch 2 and 8 for the shape with the tightest bandwidth deficit. This
-    // test asserts NUMERICS, not which kernel ran for a given batch size --
-    // batch > 1 may route through a different MMVQ/MMQ path than batch 1 in
-    // the production dispatcher, and these arms exercise whichever one that
-    // dispatcher selects.
+    // Batch 2 and 8 for the shape with the tightest bandwidth deficit: SOA
+    // takes the oneDNN route here (see "TWO REFERENCES" above).
     run_shape(backend, "k,v N=1024 K=4096 b2", 4096, 1024, 2);
     run_shape(backend, "k,v N=1024 K=4096 b8", 4096, 1024, 8);
 

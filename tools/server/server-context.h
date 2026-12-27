@@ -81,7 +81,11 @@ struct server_context {
     void start_loop();
 
     // terminate main loop (will unblock start_loop), readers waiting for a result get an error
+    // during the first load_model() it cancels the load, which then returns false
     void terminate();
+
+    // whether terminate() was called
+    bool is_stopping() const;
 
     // get the underlaying llama_context, can return nullptr if sleeping
     // not thread-safe, should only be used from the main thread

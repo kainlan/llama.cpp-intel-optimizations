@@ -110,6 +110,8 @@ inline bool dense_mul_mat_type_supported(ggml_type type) {
 // lists the router's own eligibility terms are built from. The answer is a type-level superset the router can only
 // narrow (an op the oneDNN PP scratch supplies, a batch within the MMVQ limit). A batch above MMQ_MAX_BATCH_SIZE sends
 // an MMQ type to the arm too; that residue is left to the graph-entry walk, which grows the buffer or refuses by name.
+// The exception is a Q8_0 product with an accumulator precision, which keeps MMQ at any batch
+// (ggml_sycl_mmq_batch_admitted in ggml-sycl.cpp).
 inline bool dense_pp_route_is_f16_dequant_arm(ggml_type type) {
     return !coalesced_capable_type(type) && !mmq_capable_type(type);
 }

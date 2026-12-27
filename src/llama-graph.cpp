@@ -5011,13 +5011,15 @@ void llm_graph_context::build_sampling() const {
 
     static const std::vector<uint32_t> no_rows;
 
-    // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
-    // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
     for (const auto & [seq_id, sampler] : samplers) {
+        // the number depends on the sampler alone, like the reserve, so the graph keeps its topology whatever rows the
+        // ubatch outputs: a chain without a row works on the first row and is not selected
+        const uint32_t n_chains = llama_sampler_chain_n_rows_max(sampler, cparams.n_outputs_max_per_seq);
+
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
 
-        for (uint32_t i = 0; i < cparams.n_outputs_max_per_seq; ++i) {
+        for (uint32_t i = 0; i < n_chains; ++i) {
             const bool     active = i < rows.size();
             const uint32_t row    = active ? rows[i] : 0;
             const int      i_out  = active ? 1       : 0;
@@ -5034,6 +5036,12 @@ void llm_graph_context::build_sampling() const {
 
             assert(sampler->iface->backend_apply);
             sampler->iface->backend_apply(sampler, ctx0, gf, &data);
+
+            // a chain that only chooses leaves the row of logits as it was: the token is all that is read back
+            if (data.sampled != nullptr && data.logits == logits_seq && data.probs == nullptr &&
+                data.candidates == nullptr) {
+                data.logits = nullptr;
+            }
 
             if (data.sampled     != nullptr) { res->t_sampling_all.push_back(data.sampled);     }
             if (data.probs       != nullptr) { res->t_sampling_all.push_back(data.probs);       }

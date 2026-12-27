@@ -486,6 +486,7 @@ Old location: `CLAUDE.md`, "Hard-Won Rules", "Safety", the items after the never
 
 - **Always `timeout 60` GPT-OSS 20B test runs.** The historical host-MoE-routing hang (GuC `guc_id=6`, unrecoverable, requires reboot) was closed by commit `ec7f04ac4`, but keep the timeout as a guard. Distinguish the userspace hang (`guc_id=6`, attributed `in <llama-bench>`, unrecoverable) from the benign environmental XE timeout (`guc_id=0`, `in no process [-1]`, auto-recovers).
 - **Benchmark numbers are invalid after any crash or forced stop on that card** (xe GT reset cascades) — check the kernel log first. `SAFE_MODE`/op-timing diagnostics can themselves stall cards.
+- **Ending a process by a signal with no cleanup while the card works can reset the engine**; a SIGTERM to `llama-server` during its model load still ends it that way (`llama.cpp-1ohw`).
 - **`dmesg` is privilege-denied for this user** (`read kernel buffer failed: Operation not permitted`). Every "check dmesg" instruction in this repo's docs must be run as:
   ```bash
   journalctl -k --since "1 hour ago" --no-pager | grep -iE 'GT reset|guc_id|GPU hang|xe.*reset'

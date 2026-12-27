@@ -86,11 +86,11 @@ endif()
 file(GLOB   GGML_SOURCES_SYCL "*.cpp")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_joint_matrix.*\\.cpp$")
 list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "test_tensor_parallel\\.cpp$")
-# q4-prompt.cpp is the Q4_K prompt projection kernels, norm-prompt.cpp the fused norm kernel that feeds them and
-# q4-int8-prompt.cpp the 8-bit FFN product (the default, GGML_SYCL_PP_FFN_INT8=0 turns it off): their
-# own shared library when the AOT large-GRF link is available (ggml-sycl-prompt, below), else compiled into ggml-sycl
-# there.
-list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "/(q4|norm)-prompt\\.cpp$|/q4-int8-prompt\\.cpp$")
+# q4-prompt.cpp is the Q4_K prompt projection kernels, norm-prompt.cpp the fused norm kernel that feeds them,
+# q4-int8-prompt.cpp the 8-bit FFN product (the default, GGML_SYCL_PP_FFN_INT8=0 turns it off) and q4-int4-rows.cpp
+# the few-row int4 product (off unless GGML_SYCL_Q4_K_INT4_ROWS=1): their own shared library when the AOT large-GRF
+# link is available (ggml-sycl-prompt, below), else compiled into ggml-sycl there.
+list(FILTER GGML_SOURCES_SYCL EXCLUDE REGEX "/(q4|norm)-prompt\\.cpp$|/q4-int8-prompt\\.cpp$|/q4-int4-rows\\.cpp$")
 
 if (GGML_SYCL_MMQ_XMX)
     message(STATUS "Compiling with experimental GGML_SYCL_MMQ_XMX kernels.")
@@ -273,6 +273,20 @@ if (BUILD_TESTING)
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_test(NAME test-sycl-q4-int8-plan COMMAND test-sycl-q4-int8-plan)
     set_tests_properties(test-sycl-q4-int8-plan PROPERTIES LABELS "sycl;fusion;host")
+
+    # The Q4_K int4 few-row route (GGML_SYCL_Q4_K_INT4_ROWS, llama.cpp-54rz): its host decisions (q4-int4-plan.hpp)
+    # and the kernel's thread program (q4-int4-tile.hpp) over host operations. ggml-base only, for ggml's Q4_K decoding.
+    add_executable(test-sycl-q4-int4
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-q4-int4.cpp)
+    target_include_directories(test-sycl-q4-int4 PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
+    target_link_libraries(test-sycl-q4-int4 PRIVATE ggml-base)
+    # It checks the kernels' divisions against the host's own, which icpx's default fast float model does not round.
+    target_compile_options(test-sycl-q4-int4 PRIVATE -fp-model=precise)
+    set_target_properties(test-sycl-q4-int4 PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME test-sycl-q4-int4 COMMAND test-sycl-q4-int4)
+    set_tests_properties(test-sycl-q4-int4 PROPERTIES LABELS "sycl;fusion;host")
 
     # The FILE_MAPPED tier's raw file-mapping primitives (llama.cpp-5efe C2). file-mapping.cpp includes no SYCL
     # header, so this target links it alone: no device, no model, no ggml. The test needs POSIX (mmap, /proc/self/maps),
@@ -1267,8 +1281,14 @@ endif()
 
 # The Glimmer Q4_K prompt projections (q4-prompt.cpp) must match the deterministic oneDNN result bit for bit, so the
 # translation unit is compiled with -fp-model=precise (so is norm-prompt.cpp, the fused norm kernel); icpx defaults to fast, which contracts and reassociates.
-# No other file in this target changes its flags.
-set_source_files_properties(q4-prompt.cpp norm-prompt.cpp q4-int8-prompt.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+# The few-row int4 product (q4-int4-rows.cpp) is built the same way. Its two divisions are exact in the code
+# (q4-int4-plan.hpp): a precision option here would not reach them, since the device code of the library is built at its
+# link.
+# dflash-conv.cpp, the drafter's grouped convolution in one launch, must give the bits of the separate MUL and ADD ops
+# it stands for, so it also turns contraction off. No other file in this target changes its flags.
+set_source_files_properties(q4-prompt.cpp norm-prompt.cpp q4-int8-prompt.cpp q4-int4-rows.cpp
+                            PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
+set_source_files_properties(dflash-conv.cpp PROPERTIES COMPILE_OPTIONS "-fp-model=precise;-ffp-contract=off")
 
 if (WIN32)
     # To generate a Visual Studio solution, using Intel C++ Compiler for ggml-sycl is mandatory
@@ -1457,9 +1477,10 @@ target_link_options(ggml-sycl PRIVATE ${_ggml_sycl_device_link_options})
 # -ze-opt-large-grf-kernel does not either: without the auto large-GRF mode those kernels come out at 128 registers
 # with about 10 KiB of scratch spill per thread. The mode lets IGC retry a spilling kernel with 256 registers, so on
 # a device link it recompiles every kernel of that link that spills at 128. It therefore goes on a link of its own:
-# ggml-sycl-prompt holds the prompt kernels and nothing else (further prompt kernels join it), and the device code
-# of ggml-sycl stays as it was. It is always a shared library, whatever BUILD_SHARED_LIBS says, because a static
-# archive has no device link of its own. Only the G31 image gets the mode; G21 is left alone.
+# ggml-sycl-prompt holds the prompt kernels and the few-row int4 kernels (q4-int4-rows.cpp) and nothing else, and
+# the device code of ggml-sycl stays as it was. It is always a shared library, whatever BUILD_SHARED_LIBS says,
+# because a static archive has no device link of its own. The G31 and G21 images both get the mode: the int4 kernels
+# run on both cards, the other kernels of the library are launched on the G31 alone.
 #
 # It needs the BMG AOT targets (the option names a BMG target) and Linux (its entry points are exported by default
 # symbol visibility, with no dllexport). Without them q4-prompt.cpp is compiled into ggml-sycl and the kernels run at
@@ -1467,7 +1488,8 @@ target_link_options(ggml-sycl PRIVATE ${_ggml_sycl_device_link_options})
 if (GGML_SYCL_BMG_AOT_ENABLED AND GGML_SYCL_TARGET STREQUAL "INTEL" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_library(ggml-sycl-prompt SHARED q4-prompt.cpp q4-prompt.hpp q4-prompt-split.hpp xmx-compat.hpp
                                         norm-prompt.cpp norm-prompt.hpp norm-prompt-plan.hpp
-                                        q4-int8-prompt.cpp q4-int8-prompt.hpp q4-int8-plan.hpp)
+                                        q4-int8-prompt.cpp q4-int8-prompt.hpp q4-int8-plan.hpp
+                                        q4-int4-rows.cpp q4-int4-rows.hpp q4-int4-tile.hpp q4-int4-plan.hpp)
     set_target_properties(ggml-sycl-prompt PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         VERSION ${GGML_VERSION}
@@ -1492,7 +1514,8 @@ if (GGML_SYCL_BMG_AOT_ENABLED AND GGML_SYCL_TARGET STREQUAL "INTEL" AND CMAKE_SY
         "SHELL:-Xspirv-translator=intel_gpu_bmg_g21 -spirv-ext=+SPV_INTEL_split_barrier"
         "SHELL:-Xspirv-translator=intel_gpu_bmg_g31 -spirv-ext=+SPV_INTEL_split_barrier"
         ${_ggml_sycl_device_link_options}
-        "SHELL:-Xsycl-target-backend=intel_gpu_bmg_g31 -options -Xsycl-target-backend=intel_gpu_bmg_g31 -ze-opt-enable-auto-large-GRF-mode")
+        "SHELL:-Xsycl-target-backend=intel_gpu_bmg_g31 -options -Xsycl-target-backend=intel_gpu_bmg_g31 -ze-opt-enable-auto-large-GRF-mode"
+        "SHELL:-Xsycl-target-backend=intel_gpu_bmg_g21 -options -Xsycl-target-backend=intel_gpu_bmg_g21 -ze-opt-enable-auto-large-GRF-mode")
     if (GGML_SYCL_CPU_DEVICE)
         target_link_options(ggml-sycl-prompt PRIVATE
             "SHELL:-Xspirv-translator=spir64_x86_64 -spirv-ext=+SPV_INTEL_split_barrier")
@@ -1513,7 +1536,7 @@ if (GGML_SYCL_BMG_AOT_ENABLED AND GGML_SYCL_TARGET STREQUAL "INTEL" AND CMAKE_SY
     endif()
     target_link_libraries(ggml-sycl PRIVATE ggml-sycl-prompt)
 else()
-    target_sources(ggml-sycl PRIVATE q4-prompt.cpp norm-prompt.cpp q4-int8-prompt.cpp)
+    target_sources(ggml-sycl PRIVATE q4-prompt.cpp norm-prompt.cpp q4-int8-prompt.cpp q4-int4-rows.cpp)
 endif()
 
 # Link against oneDNN (primary math backend for Intel targets)
@@ -7173,6 +7196,38 @@ set_tests_properties(test-sycl-norm-prompt-device PROPERTIES
     ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
     TIMEOUT 600
 )
+
+# The DFlash-2 grouped convolution in one launch (dflash-conv.cpp, llama.cpp-c0a4) against the ops it stands for, both
+# through the graph walk on one card: bytes equal over every shape of the chain, and a changed coefficient that must
+# differ. Allocates device buffers and a weight through the unified cache, so it carries the model label, which keeps
+# it out of the unattended ctest sweep. Pinned to the B70; a run with no SYCL device exits 77.
+add_executable(test-sycl-dflash-conv-device
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/test-sycl-dflash-conv-device.cpp
+)
+target_include_directories(test-sycl-dflash-conv-device PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/..
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+    ${SYCL_INCLUDE_DIR}
+)
+target_compile_options(test-sycl-dflash-conv-device PRIVATE "-fsycl" "-Wno-narrowing")
+target_link_options(test-sycl-dflash-conv-device PRIVATE "-fsycl")
+target_link_libraries(test-sycl-dflash-conv-device PRIVATE ggml-base ggml ggml-cpu ggml-sycl)
+if (IntelSYCL_FOUND)
+    target_link_libraries(test-sycl-dflash-conv-device PRIVATE IntelSYCL::SYCL_CXX)
+endif()
+set_target_properties(test-sycl-dflash-conv-device PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_test(NAME test-sycl-dflash-conv-device COMMAND test-sycl-dflash-conv-device)
+# the same cases with the site's mask bit cleared: it must not run, and its totals must not move
+add_test(NAME test-sycl-dflash-conv-device-masked COMMAND test-sycl-dflash-conv-device)
+set_tests_properties(test-sycl-dflash-conv-device test-sycl-dflash-conv-device-masked PROPERTIES
+    LABELS "sycl;fusion;device;B70;model"
+    SKIP_RETURN_CODE 77
+    RUN_SERIAL TRUE
+    ENVIRONMENT "ONEAPI_DEVICE_SELECTOR=level_zero:0;LD_LIBRARY_PATH=/opt/intel/oneapi/redist/lib:$ENV{LD_LIBRARY_PATH}"
+    TIMEOUT 600
+)
+set_property(TEST test-sycl-dflash-conv-device-masked APPEND PROPERTY ENVIRONMENT "GGML_SYCL_FUSION_MASK=0xFFFFF7FF")
 
 # The 8-bit FFN kernels (q4-int8-prompt.cpp, llama.cpp-s9j7) on the B70: the quantiser, the joint gate+up+SwiGLU
 # kernel and the down kernel against the host reference of the trial, over random, extreme and zero-block

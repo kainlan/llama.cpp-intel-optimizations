@@ -56,6 +56,12 @@ FUNCTION_SITES = [
          "ggml_sycl_mmvq_q4_projections("],
     ),
     (
+        "GGML_SYCL_FUSION_SITE_Q4_INT4",
+        "static int ggml_sycl_q4_int4_try(",
+        ["ggml_sycl_planned_scratch_acquire(", "split_merge_drain();", "ggml_sycl_q4_int4_round(",
+         "ggml_sycl_q4_int4_product("],
+    ),
+    (
         "GGML_SYCL_FUSION_SITE_MUL_MAT_ADD",
         "static bool ggml_sycl_try_fuse_tg_mul_mat_add(",
         ["split_merge_drain();", "ggml_sycl_mmvq_set_fused_add("],
@@ -95,6 +101,12 @@ FUNCTION_PINS = {
         "prefix_reads[]={{prefix->x,x,true},{prefix->skip,skip,true},{prefix->post,post,false},{prefix->pre,pre,false}};",
         "if(!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_Q4_PREFIX,first->name,prefix_writes,2,prefix_reads,4)){returnfalse;}",
         "ggml_sycl_q4_norm_pack(*queue,x,post,skip,pre,residual,input,q8,prefix->post_eps,prefix->pre_eps,k,rhs);",
+    ],
+    "GGML_SYCL_FUSION_SITE_Q4_INT4": [
+        "reads[0]={act,x,false};",
+        "writes[bound]={dst,out[bound],false};",
+        "reads[bound+1]={dst->src[0],w[bound],false};",
+        "if(!ggml_sycl_fusion_alias_admit(GGML_SYCL_FUSION_SITE_Q4_INT4,nodes[0]->name,writes,bound,reads,bound+1)){returnreject(",
     ],
     "GGML_SYCL_FUSION_SITE_PROJECTIONS": [
         "reads[0]={act,input,false};",
@@ -573,7 +585,7 @@ def test_an_ignored_decline_is_witnessed() -> None:
         gate = gate_call(site).search(body)
         assert gate is not None
         tail = body[gate.start():gate.start() + 700]
-        mutated_tail = re.sub(r"return (?:false|reject\(\"alias\"\));", "(void) 0;", tail, count=1)
+        mutated_tail = re.sub(r"return (?:false|reject\(\"alias\"[^;]*\));", "(void) 0;", tail, count=1)
         assert mutated_tail != tail, f"could not find the decline return after the {site} gate"
         mutated = source.replace(body, body.replace(tail, mutated_tail, 1), 1)
         violations = gate_violations(mutated)

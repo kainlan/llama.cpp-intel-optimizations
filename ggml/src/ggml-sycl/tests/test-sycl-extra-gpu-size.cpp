@@ -92,6 +92,7 @@ static_assert(std::is_same<decltype(ggml_tensor_extra_gpu::debug_is_kv_view_extr
                              alloc_generation,        // default; init_tensor stamps it
                              runtime_minted,          // default: false
                              debug_is_kv_view_extra,  // asserted false (never set on a compute extra)
+                             q4_int4_scan,            // default: not judged, so the int4 few-row route refuses it
                              resolved_ptr,            // default: the old pointer cache is gone
                              resolved_gen,            // default: 0
                              optimized_feature,       // unregistered from the reorder registry, then default

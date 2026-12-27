@@ -181,6 +181,9 @@ def evaluate(backend, getrows, support, kquant, common, sources, raw_support):
     # BF16 (Inkling's token_embd.weight): get_rows_sycl_float reads it as bfloat16 and widens to float, the same
     # arm F16 takes; declining it put the first node of every decoded token on the CPU.
     results["the predicate admits BF16"] = "BF16" in admitted
+    # I32: a sampler chain maps a candidate index to its token id with GET_ROWS over an I32 table, and llama.cpp
+    # asks supports_op about that node before it lets the device choose a token.
+    results["the predicate admits I32"] = "I32" in admitted
     missing = [t for t in admitted if case_arm(op, t) is None]
     results["every admitted type has an arm in ggml_sycl_op_get_rows"] = bool(admitted) and not missing
 
@@ -315,6 +318,13 @@ if args.self_test:
          "supports_op GET_ROWS asks the (type, layout) predicate with the planned layout",
          with_(backend=mutate(backend, SUPPORTS_OP_SIG, "ggml_sycl_get_planned_weight_layout(",
                               "ggml_sycl_get_planned_weight_layoutX("))),
+        ("I32 dropped from the predicate", "the predicate admits I32",
+         with_(support=mutate(support, SUPPORT_SIG, "case GGML_TYPE_I32:", "case GGML_TYPE_I64:"))),
+        ("I32 slice arm dropped",
+         "slice: every admitted type has a slice arm or an early refusal before the stream path",
+         with_(getrows=mutate(getrows, SLICE_SIG, "case GGML_TYPE_I32:", "case GGML_TYPE_I64:"))),
+        ("I32 op arm dropped", "every admitted type has an arm in ggml_sycl_op_get_rows",
+         with_(getrows=mutate(getrows, OP_SIG, "case GGML_TYPE_I32:", "case GGML_TYPE_I64:"))),
         ("admitted type without an arm", "every admitted type has an arm in ggml_sycl_op_get_rows",
          with_(getrows=mutate(getrows, OP_SIG, "case GGML_TYPE_Q5_1:", "case GGML_TYPE_IQ4_NL:"))),
         ("Q4_K admitted for SoA", "the layout predicate admits Q4_K for AoS only",

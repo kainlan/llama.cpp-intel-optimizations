@@ -205,6 +205,9 @@ FILES = [
     # (ggml-sycl.cpp, fusion site bit 10) on the default route for the chain of the 6656-wide model it names, at the same
     # row counts
     "norm-prompt.cpp",
+    # the Q4_K int4 few-row product: the graph walk calls ggml_sycl_q4_int4_try (ggml-sycl.cpp) for 2 to 63 rows of a
+    # Q4_K weight. Opt-in (GGML_SYCL_Q4_K_INT4_ROWS=1), kept on the list so the route stays censused
+    "q4-int4-rows.cpp",
     # quantized_allreduce, called by ggml_sycl_mul_mat_tp_row_parallel_post (ggml-sycl.cpp), which ggml_sycl_mul_mat
     # calls on every MUL_MAT; it runs for a TP-sharded row-parallel weight, where the quantized all-reduce is on by
     # default (GGML_SYCL_QUANT_ALLREDUCE unset reads as 1). Listed by the rule that already censuses that function's
@@ -257,6 +260,9 @@ EXCLUDED_FILES = {
     "lightning-indexer-kernel.hpp": "the lightning indexer (lightning-indexer.cpp): " + NOT_BUILT,
     "set_rows_paged.hpp": "SET_ROWS_PAGED (included by ggml-sycl.cpp, which dispatches GGML_OP_SET_ROWS_PAGED to "
                           "ggml_sycl_op_set_rows_paged): " + NOT_BUILT,
+    "dflash-conv.cpp": "the DFlash-2 drafter's grouped convolution in one launch: the graph walk (ggml-sycl.cpp, "
+                       "fusion site bit 11) runs it on the chain build_dflash2_conv (src/models/dflash2.cpp) "
+                       "builds, which the qwen4exp graph does not build",
     "dmmv.cpp": "dequantize-mul-mat-vec, the one-row (decode) MUL_MAT route",
     "dmmv-esimd.hpp": "dequantize-mul-mat-vec in ESIMD, the one-row (decode) MUL_MAT route",
     "gpu-sampler.hpp": "sampling (ggml_sycl_sample_token*), after the graph",
@@ -291,6 +297,11 @@ EXCLUDED_FILES = {
                       "opt-in GGML_SYCL_MMID_SCHED, which then declines the op; no launch of the file is reached",
     "fused-gemm-esimd.cpp": "the ESIMD grouped GEMM of upstream's XMX dequant-GEMM: called only from fused-gemm.cpp's "
                             "launch entries, which nothing in ggml-sycl.cpp calls",
+    "q8-soa-f32-rows.hpp": "the Q8_0 SOA dequant to f32: only the fp32 arm of ggml_sycl_op_mul_mat_sycl calls it "
+                           "(through ggml_sycl_dequant_q8_0_soa_to_f32, which hands it to the profiler). A Q8_0 "
+                           "product with a precision request, which tools/mtmd and some graphs under src/ make, "
+                           "keeps MMQ at any batch (ggml_sycl_mmq_batch_admitted), so it reaches this arm only when "
+                           "that route did not serve it",
     "l2-prefetch.hpp": "the L2 prefetch manager (ggml-sycl.cpp makes one only when is_l2_prefetch_enabled(), opt-in "
                        "GGML_SYCL_L2_PREFETCH=1, and calls it only for a one-row src1): decode only",
 }
@@ -532,6 +543,10 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:moe-sort.hpp:moe_sort_tokens_by_expert": (1, MOE_XMX),
     "shortcut:moe-xmx.hpp:extract_q8_0_scales": (1, MOE_XMX),
     "shortcut:pad.cpp:pad_f32_sycl": (1, shortcut("PAD")),
+    "shortcut:q4-int4-rows.cpp:launch":
+        (1, shortcut("the int4 few-row Q4_K product, timed by ggml_sycl_q4_int4_try from the returned event")),
+    "shortcut:q4-int4-rows.cpp:round_rows":
+        (1, shortcut("the int4 rounding to int8 with its sums and scales, timed by ggml_sycl_q4_int4_try")),
     "shortcut:q4-int8-prompt.cpp:launch":
         (1, shortcut("the 8-bit joint gate and up with the SwiGLU, and the 8-bit down")),
     "shortcut:q4-int8-prompt.cpp:quantize": (1, shortcut("the activation rounding to int8")),

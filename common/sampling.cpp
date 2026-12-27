@@ -131,6 +131,9 @@ struct common_sampler {
     bool    coupled = false;
     int32_t pos     = 0;  // generated tokens accepted since the reset
 
+    // the chain starts with a logit bias: the user's or the model's suppressed tokens
+    bool    logit_bias = false;
+
     void reset() {
         prev.clear();
         pos = 0;
@@ -453,6 +456,8 @@ struct common_sampler * common_sampler_init(
         }
     }
 
+    bool has_logit_bias = false;
+
     // logit bias: user biases + model suppress tokens (-INFINITY)
     {
         std::vector<llama_logit_bias> merged = params.logit_bias;
@@ -463,7 +468,9 @@ struct common_sampler * common_sampler_init(
             merged.push_back({ suppress[i], -INFINITY });
         }
 
-        if (!merged.empty()) {
+        has_logit_bias = !merged.empty();
+
+        if (has_logit_bias) {
             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
         }
     }
@@ -571,6 +578,8 @@ struct common_sampler * common_sampler_init(
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
         /* .coupled = */ coupled,
+        /* .pos     = */ 0,
+        /* .logit_bias = */ has_logit_bias,
     };
 
     return result;
@@ -658,6 +667,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .rng     = */ gsmpl->rng,
         /* .coupled = */ gsmpl->coupled,
         /* .pos     = */ gsmpl->pos,
+        /* .logit_bias = */ gsmpl->logit_bias,
     };
 }
 
@@ -681,6 +691,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->rng        = src->rng;
     dst->coupled    = src->coupled;
     dst->pos        = src->pos;
+    dst->logit_bias = src->logit_bias;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -751,18 +762,31 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
     const llama_model * model = llama_get_model(ctx);
     const llama_vocab * vocab = llama_model_get_vocab(model);
     const int logits_trace_sample =
         common_sampler_logits_trace_enabled() ? common_sampler_logits_trace_next_sample() : -1;
+
+    id = llama_get_sampled_token_ith(ctx, idx);
+
+    // a backend chain that only chose read back nothing but the token: the token is the only candidate
+    if (id != LLAMA_TOKEN_NULL && llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
+        GGML_ASSERT(!gsmpl->grmr && "using grammar in combination with backend sampling is not supported");
+        GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
+
+        gsmpl->cur.assign(1, { id, 0.0f, 1.0f });
+        cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), 0, false };
+
+        common_sampler_logits_trace_dump("backend", logits_trace_sample, idx, vocab, cur_p);
+        return id;
+    }
+
+    gsmpl->set_logits(ctx, idx);
     common_sampler_logits_trace_dump("raw", logits_trace_sample, idx, vocab, cur_p);
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
     {
-        id = llama_get_sampled_token_ith(ctx, idx);
-
         if (id != LLAMA_TOKEN_NULL) {
             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
 
@@ -995,6 +1019,117 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     }
 
     return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
+}
+
+// every field is named here, so that a new one does not compile until someone decides what it does to the choice
+[[maybe_unused]] static void common_params_sampling_census(const common_params_sampling & params) {
+    [[maybe_unused]] const auto & [seed, n_prev, n_probs, min_keep, top_k, top_p, min_p, xtc_probability, xtc_threshold,
+                                   typ_p, temp, dynatemp_range, dynatemp_exponent, penalty_last_n, penalty_repeat,
+                                   penalty_freq, penalty_present, dry_multiplier, dry_base, dry_allowed_length,
+                                   dry_penalty_last_n, adaptive_target, adaptive_decay, mirostat, top_n_sigma,
+                                   mirostat_tau, mirostat_eta, ignore_eos, no_perf, timing_per_token,
+                                   user_sampling_config, dry_sequence_breakers, samplers, grammar, grammar_lazy,
+                                   grammar_triggers, json_schema, preserved_tokens, logit_bias, logit_bias_eog,
+                                   generation_prompt, reasoning_budget_tokens, reasoning_budget_start,
+                                   reasoning_budget_end, reasoning_budget_forced, reasoning_budget_message,
+                                   reasoning_control, backend_sampling, coupled] = params;
+}
+
+// a longer list is not chosen in the graph: the whole row of logits is read back
+static const int32_t CARD_TOP_K_MAX = 1024;
+
+int32_t common_sampler_get_card_candidates(const common_params_sampling & params,
+                                           bool                           has_grammar,
+                                           bool                           has_reasoning_budget,
+                                           bool                           has_logit_bias) {
+    // probabilities need the row, mirostat replaces the list of stages and dynatemp reads the whole distribution
+    if (has_grammar || has_reasoning_budget || has_logit_bias || params.n_probs > 0 || params.mirostat != 0 ||
+        params.dynatemp_range > 0.0f) {
+        return 0;
+    }
+
+    bool    one    = false;  // a stage leaves only the highest logit
+    bool    greedy = true;   // no stage changes a logit or drops the highest one
+    bool    whole  = true;   // every candidate is left and ranks as the logits do
+    int32_t top_k  = 0;      // the top_k stage that found the list whole
+
+    for (const auto type : params.samplers) {
+        switch (type) {
+            // these drop candidates from the bottom, never the highest
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                whole &= params.top_n_sigma <= 0.0f;
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+                whole &= params.top_p >= 1.0f;
+                break;
+            case COMMON_SAMPLER_TYPE_MIN_P:
+                whole &= params.min_p <= 0.0f;
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                if (params.top_k > 0) {
+                    one |= params.top_k == 1;
+                    if (whole) {
+                        top_k = params.top_k;
+                    }
+                    whole = false;
+                }
+                break;
+            // a positive temperature keeps the ranking, so a later top_k leaves the same candidates
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                if (params.temp <= 0.0f) {
+                    one   = true;
+                    whole = false;
+                }
+                break;
+            // the rest change logits or drop from the top. After a top_k, the CPU chain does so with its candidates
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (params.penalty_last_n != 0 &&
+                    (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f)) {
+                    greedy = whole = false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (params.dry_multiplier != 0.0f && params.dry_penalty_last_n != 0) {
+                    greedy = whole = false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (params.typ_p < 1.0f) {
+                    greedy = whole = false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (params.xtc_probability > 0.0f) {
+                    greedy = whole = false;
+                }
+                break;
+            default:
+                return 0;
+        }
+    }
+
+    if (greedy && one) {
+        return 1;
+    }
+
+    return top_k <= CARD_TOP_K_MAX ? top_k : 0;
+}
+
+int32_t common_sampler_get_card_candidates(const struct common_sampler * gsmpl) {
+    return common_sampler_get_card_candidates(gsmpl->params, gsmpl->grmr != nullptr, gsmpl->rbudget != nullptr,
+                                              gsmpl->logit_bias);
+}
+
+struct llama_sampler * common_sampler_init_card_chain(int32_t candidates) {
+    if (candidates <= 0) {
+        return nullptr;
+    }
+
+    llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(chain,
+                            candidates == 1 ? llama_sampler_init_greedy() : llama_sampler_init_top_k(candidates));
+
+    return chain;
 }
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl) {

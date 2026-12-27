@@ -640,6 +640,7 @@ struct common_params {
     bool display_prompt    = true;  // print prompt before generation
     bool no_kv_offload     = false; // disable KV offloading
     bool warmup            = true;  // warmup run
+    bool card_sampling     = false;  // install the card chain of these settings, see card_candidates()
     bool check_tensors     = false; // validate tensor data
     bool no_op_offload     = false; // globally disable offload host tensor operations to device
     bool no_extra_bufts    = false; // disable extra buffer types (used for weight repacking)
@@ -1088,6 +1089,10 @@ struct common_init_result {
 
     common_sampler * sampler(llama_seq_id seq_id);
     void reset_samplers();
+
+    // what the card chains keep that common_params::card_sampling installed at context creation, one for each
+    // sequence below n_parallel; 0: none was installed
+    int32_t card_candidates() const;
 
     std::vector<llama_adapter_lora_ptr> & lora();
 
