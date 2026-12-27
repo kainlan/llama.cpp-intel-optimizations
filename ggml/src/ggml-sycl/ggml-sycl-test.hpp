@@ -72,7 +72,7 @@ bool               test_backend_graphs_disabled(ggml_backend_t backend);
 bool               test_backend_has_exec_graph(ggml_backend_t backend);
 size_t             test_graph_pinned_entry_count(ggml_backend_t backend);
 uint64_t           test_backend_graph_replay_count(ggml_backend_t backend);
-// Products the Q4_K int4 few-row route (GGML_SYCL_Q4_K_INT4_ROWS=1) submitted, in this process.
+// Products the Q4_K int4 few-row route (GGML_SYCL_Q4_K_INT4_ROWS) submitted, in this process.
 uint64_t           test_get_q4_int4_products();
 // Whether that route may run in this process: the variable, and no kernel forced by name. Read once; needs no device.
 bool               test_q4_int4_route_enabled();

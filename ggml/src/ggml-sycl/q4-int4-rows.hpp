@@ -1,6 +1,6 @@
 #pragma once
 
-// The Q4_K int4 few-row product (GGML_SYCL_Q4_K_INT4_ROWS=1, llama.cpp-54rz): 1 to 63 rows of F32 activations (the
+// The Q4_K int4 few-row product (GGML_SYCL_Q4_K_INT4_ROWS, llama.cpp-54rz): 1 to 63 rows of F32 activations (the
 // route asks for 2 or more, ggml_sycl_q4_int4_rows_min) times a stored AOS Q4_K weight that has one scale and one
 // minimum per 256 columns (q4-int4-plan.hpp states the arithmetic, q4-int4-tile.hpp the thread program). For
 // Battlemage (G31 and G21) with XMX. Kernels: q4-int4-rows.cpp.

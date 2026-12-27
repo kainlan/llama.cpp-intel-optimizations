@@ -86,9 +86,9 @@ inline __attribute__((always_inline)) float ggml_sycl_q4_int4_scale(float iscale
     return iscale > 0.f ? ggml_sycl_q4_int4_recip(iscale, 1.f / iscale) : 0.f;
 }
 
-// Whether the route runs when GGML_SYCL_Q4_K_INT4_ROWS is not set. It stays off until the quality of int8 activations
-// is measured on a model. Making the route the default is this one line; the variable then only switches it off.
-constexpr bool ggml_sycl_q4_int4_default_on = false;
+// Whether the route runs when GGML_SYCL_Q4_K_INT4_ROWS is not set. On since its int8 activations measured level with
+// the CPU backend's on Glimmer 30B (llama.cpp-mshx); the variable then only switches it off.
+constexpr bool ggml_sycl_q4_int4_default_on = true;
 
 enum ggml_sycl_q4_int4_switch {
     GGML_SYCL_Q4_INT4_SWITCH_UNSET,

@@ -1850,7 +1850,7 @@ All five are known non-conformances, not exemptions.
   and plan mutexes but still under L1. The final `mem_handle` destructors then
   take the free path's L5 locks under L1. Moving the release past L1 would put
   it after the plan claims that the transaction makes under the same hold
-  (`ggml_sycl_mmq_src1_claim_plan`, `ggml_sycl_moe_host_scatter_claim_plan`,
+  (`ggml_sycl_dense_scratch_claim_plan`, `ggml_sycl_moe_host_scatter_claim_plan`,
   `ggml_sycl_qwen4_gdn_claim_plan`).
   Those claims allocate, and they now run after the old pools are freed. The
   order is therefore kept.

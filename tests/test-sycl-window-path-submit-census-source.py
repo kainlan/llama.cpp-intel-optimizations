@@ -206,7 +206,7 @@ FILES = [
     # row counts
     "norm-prompt.cpp",
     # the Q4_K int4 few-row product: the graph walk calls ggml_sycl_q4_int4_try (ggml-sycl.cpp) for 2 to 63 rows of a
-    # Q4_K weight. Opt-in (GGML_SYCL_Q4_K_INT4_ROWS=1), kept on the list so the route stays censused
+    # Q4_K weight, on the default route (GGML_SYCL_Q4_K_INT4_ROWS=0 turns it off)
     "q4-int4-rows.cpp",
     # quantized_allreduce, called by ggml_sycl_mul_mat_tp_row_parallel_post (ggml-sycl.cpp), which ggml_sycl_mul_mat
     # calls on every MUL_MAT; it runs for a TP-sharded row-parallel weight, where the quantized all-reduce is on by

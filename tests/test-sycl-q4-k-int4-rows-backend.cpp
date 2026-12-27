@@ -18,7 +18,7 @@
 // Which weight the ordinary kernels then read is printed, not asserted (llama.cpp-ogkl).
 //
 // With `--route <mode>` the binary only asks the library whether the route is on in a process started that way (without
-// the variable as ggml_sycl_q4_int4_default_on says, on with it, off when a kernel is forced by name). No device:
+// the variable as ggml_sycl_q4_int4_default_on says, on with 1, off with 0 or when a kernel is forced). No device:
 // registered as host tests.
 //
 // GPU work runs only from the lead session, one binary at a time:
@@ -913,18 +913,18 @@ bool battlemage_present() {
     return false;
 }
 
-// `--route <default|on|forced-kernel|forced-mmq>`: what the library says about the route in a process started that way.
-// The answer is read once a process, so each way is a run of its own. It asks no device.
+// `--route <default|on|off|forced-kernel|forced-mmq>`: what the library says about the route in a process started that
+// way. The answer is read once a process, so each way is a run of its own. It asks no device.
 int run_route_mode(const std::string & mode) {
     unsetenv("GGML_SYCL_Q4_K_INT4_ROWS");
     unsetenv("GGML_SYCL_FORCE_KERNEL");
     unsetenv("GGML_SYCL_FORCE_MMQ");
-    if (mode != "default" && mode != "on" && mode != "forced-kernel" && mode != "forced-mmq") {
+    if (mode != "default" && mode != "on" && mode != "off" && mode != "forced-kernel" && mode != "forced-mmq") {
         std::printf("FAILED: unknown --route mode %s\n", mode.c_str());
         return 1;
     }
     if (mode != "default") {
-        setenv("GGML_SYCL_Q4_K_INT4_ROWS", "1", 1);
+        setenv("GGML_SYCL_Q4_K_INT4_ROWS", mode == "off" ? "0" : "1", 1);
     }
     if (mode == "forced-kernel") {
         setenv("GGML_SYCL_FORCE_KERNEL", "MMVQ_AOS", 1);
