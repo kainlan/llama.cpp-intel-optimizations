@@ -2507,9 +2507,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format(
             "KV cache data type for K\n"
             "allowed values: %s\n"
-            "(default: %s)",
-            get_all_kv_cache_types().c_str(),
-            ggml_type_name(params.cache_type_k)
+            "(default: f16; nvfp4 for K and V of a Qwen4 model on SYCL when neither is named)",
+            get_all_kv_cache_types().c_str()
         ),
         [](common_params & params, const std::string & value) {
             params.cache_type_k = kv_cache_type_from_str(value);
@@ -2520,9 +2519,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format(
             "KV cache data type for V\n"
             "allowed values: %s\n"
-            "(default: %s)",
-            get_all_kv_cache_types().c_str(),
-            ggml_type_name(params.cache_type_v)
+            "(default: f16; nvfp4 for K and V of a Qwen4 model on SYCL when neither is named)",
+            get_all_kv_cache_types().c_str()
         ),
         [](common_params & params, const std::string & value) {
             params.cache_type_v = kv_cache_type_from_str(value);

@@ -299,6 +299,9 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
 # llama_context pads it. Header-only (src/llama-n-ctx-hint.h), so it needs no internal export. No model, no device.
 llama_build_and_test(test-n-ctx-hint-resolve.cpp)
 
+# llama.cpp-9bww: the KV cache types of a context given none, and the planner hint beside them. No model, no device.
+llama_build_and_test(test-kv-type-default.cpp LABEL behavior)
+
 # llama.cpp-d9ds: the tree of drafted candidates and the walk over it (common/draft-tree.h). No model, no device.
 llama_build_and_test(test-draft-tree.cpp LABEL behavior)
 

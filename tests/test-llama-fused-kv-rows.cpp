@@ -24,10 +24,13 @@
 //   - a k-pool model (Qwen4): unchanged, its row lists stay;
 //   - LLAMA_KV_ROWS_DISABLE: nothing probed;
 //   - NVFP4 K and V in host memory with the layers on the device: every rotation by a K or V matrix runs on the
-//     device, and on the CPU in a CPU-only context.
+//     device, and on the CPU in a CPU-only context;
+//   - NVFP4 K and V in a device's own KV buffer type: the rotation matrices are not allocated in that type.
 
 #include "../ggml/src/ggml-backend-impl.h"
 #include "../src/llama-context.h"
+#include "../src/llama-kv-cache.h"
+#include "../src/llama-model.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-cpu.h"
@@ -72,8 +75,15 @@ static ggml_backend_device      g_dev  = {};
 static ggml_backend_reg         g_reg  = {};
 static ggml_backend_buffer_type g_buft = {};
 
-static const char * fake_buft_name(ggml_backend_buffer_type_t) {
-    return "FAKE";
+// a second registry entry, named as the SYCL one, that offers a buffer type of its own for KV cells. The device belongs
+// to it while case_quantized_device_kv builds its cache. The registry keeps the name an entry was registered with, so
+// g_reg cannot change its own.
+static ggml_backend_reg         g_sycl_reg  = {};
+static ggml_backend_buffer_type g_kv_buft   = {};
+static int                      g_kv_allocs = 0;
+
+static const char * fake_buft_name(ggml_backend_buffer_type_t buft) {
+    return buft == &g_kv_buft ? "FAKE_KV" : "FAKE";
 }
 
 static void (*g_cpu_free_buffer)(ggml_backend_buffer_t) = nullptr;
@@ -91,6 +101,7 @@ static ggml_backend_buffer_t fake_alloc_buffer(ggml_backend_buffer_type_t buft, 
         g_cpu_free_buffer         = buffer->iface.free_buffer;
         buffer->iface.free_buffer = fake_free_buffer;
         g_live_bytes += buffer->size;
+        g_kv_allocs += buft == &g_kv_buft;
     }
     return buffer;
 }
@@ -182,7 +193,7 @@ static bool fake_dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
 }
 
 static bool fake_dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) {
-    return buft == &g_buft;
+    return buft == &g_buft || buft == &g_kv_buft;
 }
 
 // op offload as CUDA does it: a MUL_MAT of a batch with its weights in host memory goes to the device, and the nodes
@@ -203,7 +214,26 @@ static ggml_backend_dev_t fake_reg_dev(ggml_backend_reg_t, size_t) {
     return &g_dev;
 }
 
+static ggml_backend_buffer_type_t fake_kv_buft_from_dev(ggml_backend_dev_t) {
+    return &g_kv_buft;
+}
+
 static void * fake_reg_proc(ggml_backend_reg_t, const char *) {
+    return nullptr;
+}
+
+static const char * fake_sycl_reg_name(ggml_backend_reg_t) {
+    return "SYCL";
+}
+
+static size_t fake_sycl_reg_dev_count(ggml_backend_reg_t) {
+    return 0;
+}
+
+static void * fake_sycl_reg_proc(ggml_backend_reg_t, const char * name) {
+    if (strcmp(name, "ggml_backend_sycl_kv_buffer_type_from_dev") == 0) {
+        return reinterpret_cast<void *>(fake_kv_buft_from_dev);
+    }
     return nullptr;
 }
 
@@ -220,6 +250,7 @@ static void init_fake_device() {
     g_buft.iface.get_max_size  = fake_buft_max_size;
     g_buft.iface.is_host       = fake_buft_is_host;
     g_buft.device              = &g_dev;
+    g_kv_buft                  = g_buft;
 
     g_dev.iface.get_name        = fake_dev_name;
     g_dev.iface.get_description = fake_dev_description;
@@ -235,6 +266,12 @@ static void init_fake_device() {
 
     // the registry admits allocations only on a device it knows (or one with no reg, which llama_context needs)
     ggml_backend_register(&g_reg);
+
+    g_sycl_reg                        = g_reg;
+    g_sycl_reg.iface.get_name         = fake_sycl_reg_name;
+    g_sycl_reg.iface.get_device_count = fake_sycl_reg_dev_count;
+    g_sycl_reg.iface.get_proc_address = fake_sycl_reg_proc;
+    ggml_backend_register(&g_sycl_reg);
 }
 
 // ---- models and contexts --------------------------------------------------------------------------------------------
@@ -769,6 +806,33 @@ static void case_quantized_host_kv() {
     }
 }
 
+#if defined(GGML_USE_SYCL) || defined(GGML_BACKEND_DL)
+// The SYCL backend sizes a buffer of its KV type by the layers' cells, so nothing else may be allocated in it: the
+// rotation matrices go to the device's ordinary type. Only the cache is built: a context whose device says it is SYCL
+// calls the real backend.
+static void case_quantized_device_kv() {
+    llama_model_ptr model = build_model(LLM_ARCH_LLAMA, 99);
+    if (!model) {
+        return;
+    }
+    g_log.clear();
+    g_kv_allocs = 0;
+    g_dev.reg   = &g_sycl_reg;
+    try {
+        llama_kv_cache kv(*model, /*no_alloc =*/false, model->hparams, GGML_TYPE_NVFP4, GGML_TYPE_NVFP4,
+                          /*v_trans =*/false, /*offload =*/true, /*unified =*/true, /*kv_size =*/256,
+                          /*n_seq_max =*/1, /*n_swa =*/0, LLAMA_SWA_TYPE_NONE, /*mem_other =*/nullptr, nullptr, nullptr,
+                          nullptr);
+    } catch (const std::exception & e) {
+        CHECK(false, "quantized device K/V: the cache did not build: %s", e.what());
+    }
+    g_dev.reg = &g_reg;
+    CHECK(log_has("rotation buffer size"), "quantized device K/V: no rotation matrices");
+    CHECK(g_kv_allocs == 1, "quantized device K/V: %d allocations in the KV buffer type, want the cells' one",
+          g_kv_allocs);
+}
+#endif
+
 int main() {
     ggml_time_init();
     init_fake_device();
@@ -785,6 +849,9 @@ int main() {
     case_no_sharing();
     case_kpool();
     case_quantized_host_kv();
+#if defined(GGML_USE_SYCL) || defined(GGML_BACKEND_DL)
+    case_quantized_device_kv();
+#endif
 
     if (n_failed != 0) {
         fprintf(stderr, "%d check(s) failed\n", n_failed);

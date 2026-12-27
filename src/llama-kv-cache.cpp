@@ -1107,7 +1107,15 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 return rot;
             };
 
-            (is_k ? layer.k_rot : layer.v_rot) = new_rot(ggml_backend_buffer_get_type(cache->buffer), "");
+            // A device can have a buffer type of its own for KV cells, sized by the layers it holds (SYCL). The matrices
+            // are constants, so on a device they go to its ordinary type.
+            ggml_backend_buffer_type_t rot_buft = ggml_backend_buffer_get_type(cache->buffer);
+            if (!ggml_backend_buft_is_host(rot_buft)) {
+                if (const ggml_backend_dev_t buft_dev = ggml_backend_buft_get_device(rot_buft)) {
+                    rot_buft = ggml_backend_dev_buffer_type(buft_dev);
+                }
+            }
+            (is_k ? layer.k_rot : layer.v_rot) = new_rot(rot_buft, "");
 
             // A matrix in host memory holds its multiplication on the CPU. For quantized K and V of a layer on a device
             // that would be a CPU step between device steps, for each of q, k, v and the output.
