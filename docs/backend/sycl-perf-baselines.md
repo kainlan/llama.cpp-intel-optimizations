@@ -533,6 +533,53 @@ These come from the interleaved A/B of llama.cpp-2zsc against its merge base `21
 
 ---
 
+## Qwen4-35B-A3B-Unbound v1.2 Q8_0, FA-on — 2026-12-26, `0970011dac`, driver 26.44
+
+These come from package 12 of the Qwen4 plan (llama.cpp-rhns): one build, one load an arm, `llama-completion` at the
+model's default context (1,048,576), 255 decode steps, micro-batch 512, 4 decode threads, `--temp 0`. The runs did not go
+through `bench-guard.sh`; the runner held `GPU.lock`, ran the preflight and found the kernel log clean after every arm. Each arm
+changes one thing against "on". "Off" turns the fused MoE blocks and the KV room off and uses an F16 cache.
+
+| Arc Pro B70 (`level_zero:0`), ms a token | code prompt, 1,766 tokens | source text, 4,435 tokens |
+|---|---:|---:|
+| on, first and last arm | **23.28, 22.87** | **23.28, 23.18** |
+| off, second and seventh arm | 33.17, 33.26 | 34.88, 34.87 |
+| fused MoE blocks off (`GGML_SYCL_QWEN4_FUSED_DECODE=0`) | 24.44 (on beside it: 22.69) | 24.79 |
+| KV room off (`GGML_SYCL_KV_DECODE_ROOM=0`) | 33.08 | 34.23 |
+| K/V row lists off (`LLAMA_KV_ROWS_DISABLE=1`) | 31.59 | 34.04 |
+| F16 cache (`-ctk f16 -ctv f16`) | 22.21 | 22.53 |
+
+- On against off, decode takes 31% less time on the code prompt and 33% less on the long text: 43 to 44 t/s against 29 to 30.
+  The gains overlap, so do not add up the rows.
+- The prompt takes 2.33 to 2.53 ms a token in every arm (395 to 428 t/s), and no switch moves it by more than the arms of one
+  switch differ from each other.
+- The NVFP4 cache is not faster than F16 in decode: F16 is about 3% faster here. NVFP4 saves host memory: 5.6 GiB for K and V
+  at the default context against 20 GiB.
+- The arms do not place the same experts on the card, because the room and the cache type change what is left for them: 7,510
+  groups with everything on, 7,537 with everything off, 7,183 without row lists and 7,475 with the F16 cache.
+- "Off" is the old path bit for bit when the experts are placed the same. It was compared with the logits stored at
+  `2a9fe92ff0`, before the first kernel of the plan (both with `LLAMA_QWEN4_PLE_IM2COL=1`). At today's placement 1 of 128
+  top choices differs (mean KL 0.0004), because the card now holds 7,537 expert groups instead of 7,465: 72 groups of layer 29
+  moved from the CPU to the card. With `GGML_SYCL_VRAM_ARENA_EXTERNAL_HEADROOM_MB=2278` the card holds 7,465 again, and all 128
+  rows of logits are identical.
+- Quality, on against off, 5,800 tokens fed one at a time: the loss rises by 0.0025 nats a token, 90% interval -0.0050 to
+  +0.0108. The limit is 0.01, so this sample does not show that the limit holds. A larger run is planned (llama.cpp-rhns).
+- The first fused-off arm of the code prompt ended after 36 tokens and is not used; the figure above is a repeat beside its own
+  "on" arm.
+
+The same build on the two gate models (`llama-bench -p 512 -n 128 -fa on`, one run each; not new baselines):
+
+| Device (selector) | Model | PP512 t/s | TG128 t/s |
+|---|---|---:|---:|
+| Arc Pro B70 (`level_zero:0`) | Mistral 7B Q4_0 | 3468.5 | 111.4 |
+| Arc Pro B70 (`level_zero:0`) | GPT-OSS 20B MXFP4 | 2002.7 | 69.1 |
+| Arc Pro B50 (`level_zero:1`) | Mistral 7B Q4_0 | 1403.3 | 46.4 |
+| Arc Pro B50 (`level_zero:1`) | GPT-OSS 20B MXFP4 | 922.7 | 40.9 |
+
+Raw logs, not in git: `.codescout/measurements/q4i-rhns-0970011dac` in the main checkout.
+
+---
+
 ## MoE executor: Qwen3.8 B70 prefill and the GPT-OSS B50 control (2026-10, llama.cpp-36j0)
 
 The executor cost model and the prefill expert ring (epic `llama.cpp-36j0`) exist to move prompt

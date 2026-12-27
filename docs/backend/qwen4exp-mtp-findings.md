@@ -507,6 +507,13 @@ Memory of the draft context at the default context: 934 MiB of compute buffer on
 Raw logs, not in git: `.codescout/measurements/q4i-1cvc-cpu`, `.codescout/measurements/q4i-1cvc-b70-kpool-9fa93ad48f` and
 `.codescout/measurements/q4i-1yvn-a-arms5-fae10baf3e` in the main checkout.
 
+Check batches with every other default on (`0970011dac`: fused MoE blocks, KV room, NVFP4 cache; `test-kv-room-check-arms`,
+batches of 2 to 4 tokens whose wrong tokens are taken back, 785 kept rows of real text): the loss is 2.4456 nats a token in
+check batches and 2.4545 one token at a time, with 725 of 785 top choices equal. No interval was computed. Repeating the work,
+offering other wrong tokens, and moving the room to the host and back before every step each give the same logits and state bit
+for bit. Both controls differ as they must: the recurrent state not rolled back, and one cell left out of the copy to the host.
+Raw logs, not in git: `.codescout/measurements/q4i-rhns-0970011dac/mtp` in the main checkout.
+
 ## Why drafting is opt-in
 
 Decision of 2026-12-26 (llama.cpp-17ri): without `--spec-type`, a Qwen4 file with an MTP head decodes plainly.
