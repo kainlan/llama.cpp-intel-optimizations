@@ -73,7 +73,9 @@ static ggml_sycl_dense_route_facts facts_of(ggml_type wtype, int64_t k, int64_t 
     f.resident          = true;
     f.default_precision = true;
     f.one_scale         = true;
-    f.mmvq_max_rows     = wtype == GGML_TYPE_Q4_0 || wtype == GGML_TYPE_Q4_K ? 15 : 0;
+    f.mmvq_max_rows     = wtype == GGML_TYPE_Q4_0 ? ggml_sycl::k_zone_q4_0_mmvq_max_rows :
+                          wtype == GGML_TYPE_Q4_K ? ggml_sycl::k_zone_q4_k_mmvq_max_rows :
+                                                    0;
     return f;
 }
 
@@ -122,7 +124,7 @@ static ggml_sycl_dense_route today_route(const ggml_sycl_dense_route_facts & f, 
         f.atype == GGML_TYPE_F32 && f.default_precision && f.dense_mul_mat && !f.recordable_graph) {
         return GGML_SYCL_DENSE_ROUTE_WOQ_ROWS;
     }
-    // ggml_sycl_mmvq_takes_rows: 2 to 15 rows of a Q4_0 weight stored SOA or a Q4_K weight stored AOS.
+    // ggml_sycl_mmvq_takes_rows: from 2 rows to the type's bound, a Q4_0 weight stored SOA or a Q4_K weight stored AOS.
     if (may(MMVQ) && !forced &&
         ((f.wtype == GGML_TYPE_Q4_0 && p.weight == GGML_LAYOUT_SOA) ||
          (f.wtype == GGML_TYPE_Q4_K && p.weight == GGML_LAYOUT_AOS)) &&
@@ -309,8 +311,10 @@ static void test_f16_from_rows() {
     const shape_t & up = shapes[1];
     CHECK(from(GGML_TYPE_Q4_K, up, F16ARM, GGML_LAYOUT_AOS, true, false) == 1, "arm alone");
     CHECK(from(GGML_TYPE_Q4_K, up, MMVQ | F16ARM, GGML_LAYOUT_AOS, true, false) == 1, "one row is not MMVQ's");
-    // int4 may decline, so what is behind it counts: MMVQ at 2 to 15 rows, which cannot decline, then the router.
-    CHECK(from(GGML_TYPE_Q4_K, up, INT4 | MMVQ, GGML_LAYOUT_AOS, true, true) == 16, "behind int4 and MMVQ");
+    // int4 may decline, so what is behind it counts: MMVQ up to its bound, which cannot decline, then the router.
+    CHECK(from(GGML_TYPE_Q4_K, up, INT4 | MMVQ, GGML_LAYOUT_AOS, true, true) ==
+              ggml_sycl::k_zone_q4_k_mmvq_max_rows + 1,
+          "behind int4 and MMVQ");
     CHECK(from(GGML_TYPE_Q4_K, up, INT4, GGML_LAYOUT_AOS, true, true) == 2, "behind int4 alone");
     // Without the f16 arm, the prompt kernels are what reads the slots, from 64 rows.
     CHECK(from(GGML_TYPE_Q4_K, up, PF16 | MMVQ, GGML_LAYOUT_AOS, true, false) == 64, "prompt floor");
@@ -325,7 +329,8 @@ static void test_f16_from_rows() {
     CHECK(from(GGML_TYPE_Q8_0, up, WOQ, GGML_LAYOUT_AOS, true, false) == 2, "WOQ reads the slot for its activations");
     // The router's own f16 copy (Q4_0, MXFP4 oneDNN PP) counts.
     CHECK(from(GGML_TYPE_Q4_0, up, 0, GGML_LAYOUT_SOA, false, true) == 2, "ordinary f16");
-    CHECK(from(GGML_TYPE_Q4_0, up, MMVQ, GGML_LAYOUT_SOA, false, true) == 16, "MMVQ takes 2 to 15");
+    CHECK(from(GGML_TYPE_Q4_0, up, MMVQ, GGML_LAYOUT_SOA, false, true) == ggml_sycl::k_zone_q4_0_mmvq_max_rows + 1,
+          "MMVQ takes up to its bound");
 }
 
 // A route that may decline when it runs leaves the product to the pick without it, so that pick's scratch is planned

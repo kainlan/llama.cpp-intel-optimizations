@@ -18702,7 +18702,8 @@ static void ggml_sycl_log_dense_route_groups(int device) {
     }
     for (const auto & [key, group] : groups) {
         const auto & [type, k, n, max_rows, planned] = key;
-        const char * slots = type == GGML_TYPE_Q8_0 ? "f16 activation slot planned (the Q8_0 rule)" :
+        const char * slots = type == GGML_TYPE_Q8_0 ? "f16 activation slot planned, and the weight's where the WoQ arm "
+                                                      "declines (the Q8_0 rule)" :
                              planned                ? "f16 slots planned" :
                                                       "no route reads the f16 slots";
         GGML_LOG_INFO("[SYCL] dense route: device %d, %s %lldx%lld, %zu weights (first %s), micro-batch %lld: %s\n",
@@ -131380,6 +131381,11 @@ static void ggml_sycl_mmvq_soa_pre_allocate_buffers(ggml_backend_sycl_context & 
         if (!ggml_is_quantized(src0->type)) {
             continue;
         }
+        // Only a reordered weight takes one of these buffers (use_reordered_prealloc in ggml_sycl_op_mul_mat).
+        const layout_mode layout = ggml_sycl_dense_weight_layout(src0, ctx.device, nullptr);
+        if (layout != GGML_LAYOUT_SOA && layout != GGML_LAYOUT_COALESCED) {
+            continue;
+        }
 #    if GGML_SYCL_DNNL
         // Skip PP-sized MUL_MATs when oneDNN handles them — they use FP16 dequant,
         // not Q8_1, so pre-allocating Q8_1 buffers wastes VRAM.
@@ -131398,8 +131404,7 @@ static void ggml_sycl_mmvq_soa_pre_allocate_buffers(ggml_backend_sycl_context & 
         if (!precision_closes_onednn && !ggml_sycl_mmvq_takes_rows(src0, src1, node, ctx.device) &&
             ggml_sycl_onednn_pp_candidate(src0, src1, node, ctx.device) &&
             (!ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(src0->type) ||
-             ggml_sycl_dense_f16_arm_serves_pp(src0, src1, node, ctx.device,
-                                               ggml_sycl_dense_weight_layout(src0, ctx.device, nullptr)))) {
+             ggml_sycl_dense_f16_arm_serves_pp(src0, src1, node, ctx.device, layout))) {
             continue;
         }
 #    endif

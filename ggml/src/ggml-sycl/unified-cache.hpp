@@ -512,12 +512,15 @@ struct placement_tensor_info {
     size_t      size              = 0;
     ggml_type   type              = GGML_TYPE_COUNT;
     int64_t     ne[GGML_MAX_DIMS] = {};
-    // Declared capacities copied into the immutable inventory; never live values.
+    // Declared capacities copied into the immutable inventory; never live values. The loader fills neither (a test
+    // may): plan_moe_mmid_workspaces then takes the plan's own figure.
     uint32_t    planner_n_ubatch  = 0;
     uint32_t    planner_n_seq_max = 0;
     // The largest micro-batch the load names, for the dense route record alone
     // (ggml_sycl_dense_planned_f16_from_rows). Not planner_n_ubatch: plan_moe_mmid_workspaces takes that one before the
     // plan's own, which each runtime context transaction rewrites, so a load's value there would freeze the MMID pool.
+    // A later context with a larger micro-batch is not in this figure: the load plans no slots for a route that only
+    // such a context reaches, and the graph-entry walk sizes the buffers from the graph itself.
     uint32_t    dense_route_n_ubatch = 0;
     // The model loader's role for the tensor: consumed only by a row gather (GET_ROWS), so no MUL_MAT scratch is
     // planned for it (ggml_sycl_tensor_info::get_rows_only).
