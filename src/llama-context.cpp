@@ -1861,6 +1861,12 @@ llama_context::llama_context(
                 continue;
             }
             sycl_exec_scope.dev = dev;
+            // the SYCL KV planner counts this context's K and V types from its first publish on
+            auto set_kv_types   = reinterpret_cast<void (*)(ggml_backend_t, ggml_type, ggml_type)>(
+                llama_context_sycl_proc_addr(dev, "ggml_backend_sycl_set_context_kv_types"));
+            if (set_kv_types) {
+                set_kv_types(backend.get(), params.type_k, params.type_v);
+            }
             auto exec_hooks = llama_context_sycl_exec_procs(dev);
             if (!exec_hooks.create || !exec_hooks.bind || !exec_hooks.close_if_idle) {
                 throw std::runtime_error(format("missing SYCL execution lifecycle procedures for %s backend", ggml_backend_dev_name(dev)));

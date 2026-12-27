@@ -494,35 +494,51 @@ Old location: `CLAUDE.md`, "Hard-Won Rules", "Safety", the items after the never
 - **Check for competing load before any throughput measurement.** `uptime` plus `pgrep -af 'codescout|ninja|icpx|ffmpeg'`. A codescout re-index has been observed holding 600–1430% CPU for hours; Frigate ffmpeg adds ~250%. Interleaved paired A/Bs survive sustained load, but **absolute** numbers taken under it are depressed and must not become baselines.
   ⚠️ **Owner ruling 2026-08-07: this host's ambient load (~60 — Emby, the ws2022ci qemu VM, Frigate ffmpeg) is permanent. Never defer or block a measurement waiting for a quiet host** — "re-run when quiet" is not an available disposition. The check above still runs (so you know what you measured under), verdicts come from interleaved paired A/Bs on the same host state, and absolute numbers taken under load still must not become baselines. Note the floors in `docs/backend/sycl-perf-baselines.md` were themselves validated under load (2026-07-25), so a floor miss is not automatically excused by load — discriminate with a pairing against a known-good build before blaming either.
 
-### B70 recovery after a process crash (lead only)
+### B70 recovery after a teardown reset (lead only)
 
-A per-engine reset is not a whole-GT reset. A nearby userspace crash is not proof of recovery either.
-Normal preflight still refuses a faulted boot. On this workstation only, an operator may qualify the single
-B70 (`level_zero:0`) for diagnostics on the same boot. Do not use this for clean-boot comparisons, other
-selectors, tracing, or to retry the crashing program. Never clear logs or reset/unbind the PCI device.
+A per-engine reset is not a whole-GT reset. When a process ends while the card still works for it, the
+driver closes the address space first, and the work that is left faults: Xe logs the address fault, a
+`-ENOENT` response and an `Engine reset ... state=0x289`. In the driver source (v7.1,
+`xe_pagefault_service`), `-ENOENT` is the answer when `xe_vm_is_closed()` holds for the faulting address
+space; a bad address in a live process gives `-EINVAL`. So these three lines are a teardown. A crash,
+a SIGKILL and a SIGTERM before the server's signal handler (llama.cpp-1ohw) all end this way, and only the
+crash leaves a segfault line. Until 2026-12-26 the rule asked for that line and thus for a reboot after
+every ended server; the human asked for a rule without that reboot (llama.cpp-qfal).
+
+The preflight still refuses the faulted card until it passes a small test. A fault of one discrete card does
+not refuse a run on the other one alone. A fault line that names no card, or the iGPU, refuses both.
 
 ```bash
 python3 -B scripts/sycl-gpu-recover.py status     # passive; never authorizes work
 # After reviewing the incidents, only when status reports a candidate:
 source /opt/intel/oneapi/setvars.sh --force
 # Set TMPDIR to a private codescout scratch directory. Do not already hold BUILD.lock or GPU.lock.
-export ONEAPI_DEVICE_SELECTOR=level_zero:0  # required for both the check and the workload
+export ONEAPI_DEVICE_SELECTOR=level_zero:0
 python3 -B scripts/sycl-gpu-recover.py qualify
-# Before each subsequent diagnostic, under GPU.lock, with the usual backing and bench-guard checks:
-SYCL_PREFLIGHT_USE_RECOVERY=1 bash scripts/sycl-gpu-preflight.sh level_zero:0 || exit 4
+# From then on the ordinary preflight passes for level_zero:0 and level_zero:0,1:
+bash scripts/sycl-gpu-preflight.sh level_zero:0 || exit 4
 ```
 
-The exception requires a readable boot history beginning with the kernel banner. Only the observed Xe
-address fault, `-ENOENT` response and state `0x289` CCS/BCS reset sequence within two seconds of a crash
-qualifies for a probe. A quiet hour on the monotonic clock is necessary, never sufficient. A GT reset,
-CAT error, hang, timeout, unexplained reset, incomplete evidence, stuck thread or active consumer blocks it.
+The exception requires a readable boot history beginning with the kernel banner. Every selected line must
+belong to a complete sequence on the B70: fault at level 4, `-ENOENT`, reset of the same CCS or BCS engine
+within two seconds. The two engines of one address space may interleave. A quiet hour on the monotonic clock
+is necessary, never sufficient. A GT reset, CAT error, hang, timeout, OOM kill, any other response or state,
+an incomplete sequence, a thread stuck in a GPU wait or an active consumer blocks it.
 The helper locks the build and device separately. It runs one time-limited 256 KiB copy/compute/copy test,
 checks all 65,536 words, requires a VALID guard log, then checks backing and journal after teardown.
-A failed or interrupted attempt is not permission to retry. If guard descendants cannot be confirmed gone,
-the helper retains `GPU.lock` for manual inspection. The boot-keyed receipt in the account's private
-`~/.local/state/llama-sycl-recovery/` directory survives logout. It is local operator state, not a security
-boundary. Verification rechecks boot, PCI mapping, reset records and live
-conditions. Stop on any failure or new fault. Do not delete or edit the receipt to force another attempt.
+A failed or interrupted attempt is not permission to retry: that boot stays refused. After a passed attempt,
+a later teardown reset makes the receipt stale, and the card can be qualified again after a new quiet hour.
+If guard descendants cannot be confirmed gone, the helper retains `GPU.lock` for manual inspection. The
+boot-keyed receipt in the account's private `~/.local/state/llama-sycl-recovery/` directory survives logout.
+It is local operator state, not a security boundary. Every preflight compares the receipt with the boot, the
+PCI mapping and the reset records. Stop on any failure or new fault. Do not delete or edit the receipt to
+force another attempt, do not clear logs, and do not reset or unbind the PCI device.
+
+A qualified card counts as a card on a clean boot (ruling 2026-12-26: the human allowed all work, timed runs
+included, without a reboot). Gates, `llama-bench`, A/B runs and new baselines are valid on it. The quiet hour
+that the qualification asks for is the same hour that a benchmark needs after a reset. Do not plan a reboot
+and do not ask other sessions to wait for one. What the qualification does not accept stays refused, and
+whether to reboot for that is the human's decision.
 
 ## 8. The integrated GPU and the VRAM budget
 
@@ -637,8 +653,8 @@ Rules:
   old comparison binaries (e.g. the `60a8c042` build) with `--help`/`--version`/
   `lsof /dev/dri/*` on the discrete render nodes — SYCL init alone left a process
   stuck in `xe_vm_destroy_ioctl` that FLR/GT reset could not clear. Use the
-  canonical gated inference command for cross-build comparisons after a fresh
-  reboot, and avoid DRM fdinfo checks while a SYCL process is hung.
+  canonical gated inference command for cross-build comparisons on a card
+  that passes the preflight, and avoid DRM fdinfo checks while a SYCL process is hung.
 
 Current-boot B70/B50 P2P topology warnings are diagnostic only. Frigate
 QSV/OpenVINO jobs on the iGPU render node are not B70/B50 consumers — **re-verified

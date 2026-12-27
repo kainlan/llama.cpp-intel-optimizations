@@ -415,6 +415,36 @@ static bool check_unsupported_arch(llm_arch arch, bool by_memory_kind) {
     return true;
 }
 
+static ggml_sycl_measure_kv_shape g_installed_kv_shape;
+
+static bool fake_install_keeps_shape(uint64_t,
+                                     enum ggml_sycl_measure_stage,
+                                     const ggml_sycl_measure_kv_shape * kv_shape) {
+    g_installed_kv_shape = *kv_shape;
+    return true;
+}
+
+// A load that hinted an NVFP4 KV is measured with one: the plan override's KV re-fit gets NVFP4, and the context the
+// graphs are reserved on builds and reserves with it.
+static void check_nvfp4_kv_measure() {
+    fixture fx;
+    if (!build_model(fx, LLM_ARCH_QWEN4EXP)) {
+        CHECK(false, "the qwen4exp fixture did not build");
+        return;
+    }
+    const llama_model &            model = *fx.model;
+    const llama_load_measure_shape shape = llama_load_measure_shape_resolve(
+        512, 0, model.hparams.n_ctx_train, 0, LLAMA_CONTEXT_TYPE_DEFAULT, LLAMA_KV_HINT_NOT_F16 | LLAMA_KV_HINT_NVFP4);
+    llama_measure_context_args         args  = cpu_args();
+    const llama_measure_override_procs procs = { &fake_install_keeps_shape, &fake_clear_counted };
+    g_installed_kv_shape                     = {};
+    const llama_load_measure_result r =
+        llama_load_measure_run(model, args, procs, shape, 7, GGML_SYCL_MEASURE_STAGE_PROBE, 0);
+    CHECK(r.ok && !r.unsupported, "the NVFP4 measure refused: %s", r.refusal.c_str());
+    CHECK(g_installed_kv_shape.type_k == GGML_TYPE_NVFP4 && g_installed_kv_shape.type_v == GGML_TYPE_NVFP4,
+          "the KV re-fit got %d/%d", (int) g_installed_kv_shape.type_k, (int) g_installed_kv_shape.type_v);
+}
+
 // M1: a measure that fails after the override went in unwinds it. The model builds, the override is
 // installed and cleared exactly once on a good run, a refused install is a named refusal with no clear, and a
 // missing proc is a named refusal that never builds the context.
@@ -692,6 +722,58 @@ static void check_qwen4exp_head_only_load() {
     std::remove(path.c_str());
 }
 
+// An MTP head's draft context: the graph it builds has no embeddings output, while the measured graph set holds
+// both embeddings values (llama.cpp-85z9). The load-time measure of the draft shape, and a real draft context with
+// embeddings on, must build it instead of aborting, and the measured plan must be the real context's.
+static void check_mtp_draft(llm_arch arch) {
+    const char * name = llm_arch_name(arch);
+
+    gguf_context_ptr  gguf = get_gguf_ctx(arch, moe_mandatory(arch));
+    const std::string key  = std::string(name) + ".nextn_predict_layers";
+    gguf_set_val_u32(gguf.get(), key.c_str(), 1);
+
+    llama_model_params mp                   = llama_model_default_params();
+    mp.progress_callback                    = silent_model_load_progress;
+    static ggml_backend_dev_t no_devices[1] = { nullptr };
+    mp.devices                              = no_devices;
+    mp.n_gpu_layers                         = 0;
+    mp.load_mtp                             = true;
+
+    tensor_data_params tp = { 1234, 0.1f };
+    llama_model_ptr    model(llama_model_init_from_user(gguf.get(), set_tensor_data, &tp, mp));
+    CHECK(model != nullptr && model->hparams.n_layer_nextn == 1, "%s: the model with an MTP head did not build", name);
+    if (model == nullptr) {
+        return;
+    }
+
+    for (const bool embeddings : { false, true }) {
+        llama_context_params cp = make_params(true);
+        cp.ctx_type             = LLAMA_CONTEXT_TYPE_MTP;
+        cp.embeddings           = embeddings;
+        llama_context_ptr real(llama_init_from_model(model.get(), cp));
+        CHECK(real != nullptr, "%s: no real draft context (embeddings %d)", name, (int) embeddings);
+        if (!real) {
+            continue;
+        }
+
+        llama_measure_context_args args = cpu_args();
+        llama_context              measure(*model, cp, &args);
+        const sched_reserve_result status = measure.get_measure_status();
+        CHECK(status.status == sched_reserve_status::OK, "%s: the draft measure ended %d: %s", name,
+              (int) status.status, status.reason.c_str());
+
+        const size_t real_size =
+            ggml_backend_sched_get_buffer_size(real->get_sched(), ggml_backend_sched_get_backend(real->get_sched(), 0));
+        size_t measured = 0;
+        for (const auto & entry : measure.get_measure_plan().bufts) {
+            measured = std::max(measured, chunk_peak_total(entry));
+        }
+        CHECK(measured > 0 && real_size <= measured + 1024 * 1024,
+              "%s: the draft measure planned %zu B, the real draft context holds %zu B (embeddings %d)", name, measured,
+              real_size, (int) embeddings);
+    }
+}
+
 int main() {
     // qwen4exp: llama_memory_hybrid_idx, whose indexer cache the measure builds on dummies like the others
     static const llm_arch archs[] = { LLM_ARCH_LLAMA, LLM_ARCH_GEMMA3, LLM_ARCH_MAMBA, LLM_ARCH_QWEN35,
@@ -710,6 +792,10 @@ int main() {
     check_run_paths();
     check_rs_seq_state(LLM_ARCH_QWEN4EXP);
     check_qwen4exp_head_only_load();
+    check_nvfp4_kv_measure();
+    check_mtp_draft(LLM_ARCH_QWEN35);
+    check_mtp_draft(LLM_ARCH_QWEN35MOE);
+    check_mtp_draft(LLM_ARCH_QWEN4EXP);
 
     // every memory kind without a no_alloc form: the architectures that reach one. A kind no fixture
     // reaches is covered by test-layer-shapes' by-kind table; this arm shows the measure's own mapping.

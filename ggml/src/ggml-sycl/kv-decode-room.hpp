@@ -27,6 +27,7 @@ static_assert(KV_DECODE_ROOM_CELL_STEP % KV_DECODE_ROOM_ALIGNMENT == 0, "a room 
 static constexpr uint8_t KV_DECODE_ROOM_HINT_SPLIT_STREAMS = 1;  // more than one KV stream
 static constexpr uint8_t KV_DECODE_ROOM_HINT_NO_FLASH_ATTN = 2;  // the V cache is transposed
 static constexpr uint8_t KV_DECODE_ROOM_HINT_NOT_F16       = 4;  // K or V is not F16
+static constexpr uint8_t KV_DECODE_ROOM_HINT_NVFP4         = 8;  // K and V are both NVFP4
 
 enum class kv_decode_room_refusal {
     NONE,           // held
@@ -38,7 +39,7 @@ enum class kv_decode_room_refusal {
     DOES_NOT_FIT,   // the bytes are not reservable before the experts
     SPLIT_STREAMS,  // the context will have more than one KV stream
     NO_FLASH_ATTN,  // the context runs without flash attention
-    NOT_F16,        // the context's K or V type is not F16
+    KV_TYPE,        // the context's K and V are neither both F16 nor both NVFP4
 };
 
 inline const char * kv_decode_room_refusal_name(kv_decode_room_refusal r) {
@@ -61,8 +62,8 @@ inline const char * kv_decode_room_refusal_name(kv_decode_room_refusal r) {
             return "the context will have more than one KV stream";
         case kv_decode_room_refusal::NO_FLASH_ATTN:
             return "the context runs without flash attention";
-        case kv_decode_room_refusal::NOT_F16:
-            return "the context's KV type is not F16";
+        case kv_decode_room_refusal::KV_TYPE:
+            return "the context's K and V are neither both F16 nor both NVFP4";
     }
     return "unknown";
 }
@@ -192,8 +193,8 @@ inline kv_decode_room kv_decode_room_plan(const kv_decode_room_input & in) {
     if (in.hints & KV_DECODE_ROOM_HINT_NO_FLASH_ATTN) {
         return refuse(kv_decode_room_refusal::NO_FLASH_ATTN);
     }
-    if (in.hints & KV_DECODE_ROOM_HINT_NOT_F16) {
-        return refuse(kv_decode_room_refusal::NOT_F16);
+    if ((in.hints & KV_DECODE_ROOM_HINT_NOT_F16) != 0 && (in.hints & KV_DECODE_ROOM_HINT_NVFP4) == 0) {
+        return refuse(kv_decode_room_refusal::KV_TYPE);
     }
     const uint32_t cells = kv_decode_room_cells(in.n_ctx_context, in.wanted_cells);
     if (cells == 0) {

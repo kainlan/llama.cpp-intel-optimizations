@@ -2,6 +2,8 @@
 #define GGML_SYCL_CPY_HPP
 
 #include "common.hpp"
+#include "nvfp4-row.hpp"
+
 #include <float.h>
 
 typedef void (*cpy_kernel_t)(const char * cx, char * cdst);
@@ -310,31 +312,11 @@ inline void cpy_blck_f32_mxfp4(const char * cxi, char * cdsti) {
     }
 }
 
+// the codec of nvfp4-row.hpp, so the card writes the bytes the host writes
 inline void cpy_blck_f32_nvfp4(const char * cxi, char * cdsti) {
-    const float *   xi   = (const float *) cxi;
-    block_nvfp4 *   dsti = (block_nvfp4 *) cdsti;
-
-    constexpr int n_sub = QK_NVFP4 / QK_NVFP4_SUB;
-
-    for (int s = 0; s < n_sub; ++s) {
-        const float * xb = xi + s * QK_NVFP4_SUB;
-
-        float amax = 0.0f;
-        for (int j = 0; j < QK_NVFP4_SUB; ++j) {
-            amax = sycl::fmax(amax, sycl::fabs((float) xb[j]));
-        }
-
-        const uint8_t ue = ggml_fp32_to_ue4m3(amax / 6.0f);
-        dsti->d[s] = ue;
-        const float d = ggml_sycl_ue4m3_to_fp32(ue);
-
-        for (int j = 0; j < QK_NVFP4_SUB / 2; ++j) {
-            const uint8_t x0 = best_index_mxfp4(xb[0 + j], d);
-            const uint8_t x1 = best_index_mxfp4(xb[QK_NVFP4_SUB / 2 + j], d);
-
-            dsti->qs[s * (QK_NVFP4_SUB / 2) + j] = x0 | (x1 << 4);
-        }
-    }
+    static_assert(QK_NVFP4 == ggml_sycl::nvfp4::BLOCK_VALUES && sizeof(block_nvfp4) == ggml_sycl::nvfp4::BLOCK_BYTES,
+                  "nvfp4-row.hpp codes one block_nvfp4");
+    ggml_sycl::nvfp4::encode_block((const float *) cxi, (uint8_t *) cdsti);
 }
 
 

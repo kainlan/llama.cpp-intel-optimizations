@@ -336,6 +336,7 @@ extern "C" {
     // llama_model_params::kv_hint. Bit 2 is not used: flash attention has a hint of its own (flash_attn_type_hint).
 #define LLAMA_KV_HINT_SPLIT_STREAMS 1  // the context will have more than one KV stream (not kv_unified)
 #define LLAMA_KV_HINT_NOT_F16       4  // the K or the V cache type is not F16
+#define LLAMA_KV_HINT_NVFP4         8  // the K and the V cache types are both NVFP4; set beside NOT_F16
 
     struct llama_model_params {
         // NULL-terminated list of devices to use for offloading (if NULL, all available devices are used)

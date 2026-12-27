@@ -3702,7 +3702,7 @@ static int case_decode_room_hints() {
     } refused[] = {
         { ggml_sycl::KV_DECODE_ROOM_HINT_SPLIT_STREAMS, kv_decode_room_refusal::SPLIT_STREAMS },
         { ggml_sycl::KV_DECODE_ROOM_HINT_NO_FLASH_ATTN, kv_decode_room_refusal::NO_FLASH_ATTN },
-        { ggml_sycl::KV_DECODE_ROOM_HINT_NOT_F16,       kv_decode_room_refusal::NOT_F16       },
+        { ggml_sycl::KV_DECODE_ROOM_HINT_NOT_F16,       kv_decode_room_refusal::KV_TYPE       },
     };
 
     for (const auto & r : refused) {

@@ -157,8 +157,9 @@ KV_SIZE_SIG = "size_t kv_size_for_layer(uint32_t slot) const"
 AT_ADDS = "+ kv_idx_bytes_for_layer_at(slot, ctx, ubatch);"
 SIZE_ADDS = "+ kv_idx_size_for_layer(slot);"
 PLAN_COPY = "plan.layer_idx_k_width = kv_info.layer_idx_k_width;"
-HINT = ("const uint32_t widths = kv_info.layer_k_width[layer] + kv_info.layer_v_width[layer] + "
-        "kv_info.idx_k_width(layer);")
+HINT_KV = ("full_bytes_per_cell += ggml_sycl::kv_row_bytes(kv_info.type_k, kv_info.layer_k_width[layer]) + "
+           "ggml_sycl::kv_row_bytes(kv_info.type_v, kv_info.layer_v_width[layer])")
+HINT = HINT_KV + " + ggml_sycl::kv_row_bytes(GGML_TYPE_F16, kv_info.idx_k_width(layer));"
 CONFIGURE_SIG = "void kv_tier_manager::configure_from_plan("
 MAIN_SUM = "main_sum += plan.kv_main_size_for_layer(l);"
 IDX_SUM = "idx_sum += plan.kv_idx_size_for_layer(l);"
@@ -301,7 +302,7 @@ def test_mutant_one_plan_drops_the_indexer_fails():
 def test_mutant_hint_without_the_indexer_fails():
     assert not claim_budgets_add_the_indexer(
         CACHE_HPP, CACHE_CPP,
-        _once(SYCL_CPP, HINT, "const uint32_t widths = kv_info.layer_k_width[layer] + kv_info.layer_v_width[layer];"))
+        _once(SYCL_CPP, HINT, HINT_KV + ";"))
 
 
 def test_mutant_tier_manager_measures_the_total_fails():

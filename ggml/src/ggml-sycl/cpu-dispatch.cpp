@@ -6295,6 +6295,7 @@ static bool cpu_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int n_dims     = ((int32_t *) dst->op_params)[1];
     const int mode       = ((int32_t *) dst->op_params)[2];
     const int n_ctx_orig = ((int32_t *) dst->op_params)[4];
+    const int n_offs     = ((int32_t *) dst->op_params)[15];  // first rotated dim (ggml_rope_set_offset)
 
     float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
     memcpy(&freq_base, (int32_t *) dst->op_params + 5, sizeof(float));
@@ -6364,8 +6365,8 @@ static bool cpu_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 
     // RoPE row kernel — shared between host_task and parallel_for paths.
     // Uses generic math functions passed as arguments.
-    auto rope_row = [](const float * src_row, float * dst_row, int32_t p, int n_dims, int64_t ne0, bool is_normal,
-                       float freq_scale, float ext_factor, float attn_factor, float theta_scale,
+    auto rope_row = [](const float * src_row, float * dst_row, int32_t p, int n_dims, int n_offs, int64_t ne0,
+                       bool is_normal, float freq_scale, float ext_factor, float attn_factor, float theta_scale,
                        const float * freq_factors_data, float cd0, float cd1, auto cos_fn, auto sin_fn, auto fmax_fn,
                        auto fmin_fn, auto log_fn) {
         float theta = static_cast<float>(p);
@@ -6387,12 +6388,13 @@ static bool cpu_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
             const float sin_theta = sin_fn(theta_val) * mscale;
 
             if (is_normal) {
-                const float x0  = src_row[i0];
-                const float x1  = src_row[i0 + 1];
-                dst_row[i0]     = x0 * cos_theta - x1 * sin_theta;
-                dst_row[i0 + 1] = x0 * sin_theta + x1 * cos_theta;
+                const int64_t ic = n_offs + i0;
+                const float   x0 = src_row[ic];
+                const float   x1 = src_row[ic + 1];
+                dst_row[ic]      = x0 * cos_theta - x1 * sin_theta;
+                dst_row[ic + 1]  = x0 * sin_theta + x1 * cos_theta;
             } else {
-                const int64_t ic         = i0 / 2;
+                const int64_t ic         = n_offs + i0 / 2;
                 const float   x0         = src_row[ic];
                 const float   x1         = src_row[ic + n_dims / 2];
                 dst_row[ic]              = x0 * cos_theta - x1 * sin_theta;
@@ -6402,7 +6404,10 @@ static bool cpu_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
             theta *= theta_scale;
         }
 
-        for (int64_t i0 = n_dims; i0 < ne0; i0++) {
+        for (int64_t i0 = 0; i0 < n_offs; i0++) {
+            dst_row[i0] = src_row[i0];
+        }
+        for (int64_t i0 = n_offs + n_dims; i0 < ne0; i0++) {
             dst_row[i0] = src_row[i0];
         }
     };
@@ -6418,7 +6423,7 @@ static bool cpu_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
             float *       dst_row = dst_data + i3 * d03 + i2 * d02 + i1 * d01;
 
             rope_row(
-                src_row, dst_row, pos_data[i2], n_dims, ne0, is_normal, freq_scale, ext_factor, attn_factor,
+                src_row, dst_row, pos_data[i2], n_dims, n_offs, ne0, is_normal, freq_scale, ext_factor, attn_factor,
                 theta_scale, freq_factors_data, cd0, cd1, [](float x) { return std::cos(x); },
                 [](float x) { return std::sin(x); }, [](float a, float b) { return std::fmax(a, b); },
                 [](float a, float b) { return std::fmin(a, b); }, [](float x) { return std::log(x); });
@@ -6435,8 +6440,8 @@ static bool cpu_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                     float *       dst_row = dst_data + i3 * d03 + i2 * d02 + i1 * d01;
 
                     rope_row(
-                        src_row, dst_row, pos_data[i2], n_dims, ne0, is_normal, freq_scale, ext_factor, attn_factor,
-                        theta_scale, freq_factors_data, cd0, cd1, [](float x) { return std::cos(x); },
+                        src_row, dst_row, pos_data[i2], n_dims, n_offs, ne0, is_normal, freq_scale, ext_factor,
+                        attn_factor, theta_scale, freq_factors_data, cd0, cd1, [](float x) { return std::cos(x); },
                         [](float x) { return std::sin(x); }, [](float a, float b) { return std::fmax(a, b); },
                         [](float a, float b) { return std::fmin(a, b); }, [](float x) { return std::log(x); });
                 }
@@ -6456,7 +6461,7 @@ static bool cpu_rope(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
                 float *       dst_row = dst_data + i3 * d03 + i2 * d02 + i1 * d01;
 
                 rope_row(
-                    src_row, dst_row, pos_data[i2], n_dims, ne0, is_normal, freq_scale, ext_factor, attn_factor,
+                    src_row, dst_row, pos_data[i2], n_dims, n_offs, ne0, is_normal, freq_scale, ext_factor, attn_factor,
                     theta_scale, freq_factors_data, cd0, cd1, [](float x) { return sycl::cos(x); },
                     [](float x) { return sycl::sin(x); }, [](float a, float b) { return sycl::fmax(a, b); },
                     [](float a, float b) { return sycl::fmin(a, b); }, [](float x) { return sycl::log(x); });

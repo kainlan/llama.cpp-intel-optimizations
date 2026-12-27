@@ -211,8 +211,12 @@ def kv_layer_bytes_for_kind_violations(source: str) -> list[str]:
                 found.append(f"does not forward {arg} to {KV_LAYER_CELLS}")
     # The two flags are consumed positionally by kv_layer_cells and by every
     # caller, so their order is part of the contract, not just their presence.
-    if not re.search(r"bool\s+kv_unified\s*,\s*bool\s+swa_full\s*\)", params):
+    if not re.search(r"bool\s+kv_unified\s*,\s*bool\s+swa_full\s*,", params):
         found.append("does not take kv_unified then swa_full, in that order")
+    for name in ("type_k", "type_v"):
+        # llama.cpp-o6kh: a caller that names no type plans f16, as every caller did before the two were added.
+        if not re.search(r"int32_t\s+" + name + r"\s*=\s*GGML_TYPE_F16\b", params):
+            found.append(f"does not default {name} to f16")
     if call is not None and not re.search(
             r"\(\s*kind\s*,\s*n_ctx\s*,\s*n_ubatch\s*,\s*n_seq_max\s*,\s*kv_unified\s*,\s*swa_full\s*,\s*n_swa\s*\)",
             call.group(0)):
@@ -220,8 +224,9 @@ def kv_layer_bytes_for_kind_violations(source: str) -> list[str]:
     if KV_LAYER_TENSOR_BYTES + "(" not in body:
         found.append(f"does not size through {KV_LAYER_TENSOR_BYTES}")
     else:
-        # The load-time estimate is the f16, unpadded shape over exactly the
-        # cells kv_layer_cells returned: pin each argument of the byte call.
+        # The load-time estimate is the unpadded shape of the context's K/V types
+        # (llama.cpp-o6kh) over exactly the cells kv_layer_cells returned: pin
+        # each argument of the byte call.
         sized = re.search(re.escape(KV_LAYER_TENSOR_BYTES) + r"\(([^\[]*)", body)
         args = [re.sub(r"/\*.*?\*/", "", a).strip() for a in sized.group(1).split(",")] if sized else []
         if len(args) < 5:
@@ -229,8 +234,8 @@ def kv_layer_bytes_for_kind_violations(source: str) -> list[str]:
         else:
             if args[0] != "layer":
                 found.append(f"does not size the layer descriptor through {KV_LAYER_TENSOR_BYTES}")
-            if args[1] != "GGML_TYPE_F16" or args[2] != "GGML_TYPE_F16":
-                found.append(f"does not size an f16 K and V through {KV_LAYER_TENSOR_BYTES}")
+            if args[1] != "type_k" or args[2] != "type_v":
+                found.append(f"does not size the caller's K and V types through {KV_LAYER_TENSOR_BYTES}")
             if args[3] != "cells":
                 found.append(f"does not pass kv_layer_cells' cells to {KV_LAYER_TENSOR_BYTES}")
             if args[4] != "1":
@@ -276,10 +281,12 @@ def kv_bytes_for_layer_violations(source: str) -> list[str]:
         found.append("does not call kv_layer_bytes_for_kind with the per-layer arrays")
     elif "kv_unified" not in call.group(0):
         found.append("calls kv_layer_bytes_for_kind without forwarding kv_unified")
-    elif not re.search(r"\bswa_full\s*\)", call.group(0)):
-        # llama.cpp-uajm: and swa_full, as the LAST argument (a literal
-        # false there is exactly the "size by the window regardless" defect).
+    elif not re.search(r"\bswa_full\s*,", call.group(0)):
+        # llama.cpp-uajm: and swa_full (a literal false there is exactly the
+        # "size by the window regardless" defect).
         found.append("calls kv_layer_bytes_for_kind without forwarding swa_full")
+    elif not re.search(r",\s*type_k\s*,\s*type_v\s*\)", call.group(0)):
+        found.append("calls kv_layer_bytes_for_kind without forwarding the K and V types")
     if "has_per_layer_kv_truth" not in body:
         found.append("does not check has_per_layer_kv_truth before using per-layer arrays")
     return found
@@ -303,9 +310,11 @@ def kv_size_for_layer_violations(source: str) -> list[str]:
         found.append("does not call kv_layer_bytes_for_kind with the per-layer arrays")
     elif "planner_kv_unified" not in call.group(0):
         found.append("calls kv_layer_bytes_for_kind without forwarding planner_kv_unified")
-    elif not re.search(r"\bplanner_swa_full\s*\)", call.group(0)):
-        # llama.cpp-uajm: the plan's own copy of swa_full, last argument.
+    elif not re.search(r"\bplanner_swa_full\s*,", call.group(0)):
+        # llama.cpp-uajm: the plan's own copy of swa_full.
         found.append("calls kv_layer_bytes_for_kind without forwarding planner_swa_full")
+    elif not re.search(r",\s*planner_type_k\s*,\s*planner_type_v\s*\)", call.group(0)):
+        found.append("calls kv_layer_bytes_for_kind without forwarding the plan's K and V types")
     if "layer_kind" not in body or "layer_k_width" not in body or "layer_v_width" not in body:
         found.append("does not consult the plan's per-layer kind/width arrays")
     return found
@@ -334,6 +343,11 @@ def transaction_body_violations(source: str) -> list[str]:
         # llama.cpp-uajm: swa_full, same treatment as kv_unified.
         "next_kv_info.swa_full":         r"next_kv_info\.swa_full\s*=\s*swa_full;",
         "next_plan.planner_swa_full":    r"next_plan\.planner_swa_full\s*=\s*swa_full;",
+        # llama.cpp-o6kh: the K and V types price every cell.
+        "next_kv_info.type_k":           r"next_kv_info\.type_k\s*=",
+        "next_kv_info.type_v":           r"next_kv_info\.type_v\s*=",
+        "next_plan.planner_type_k":      r"next_plan\.planner_type_k\s*=\s*next_kv_info\.type_k;",
+        "next_plan.planner_type_v":      r"next_plan\.planner_type_v\s*=\s*next_kv_info\.type_v;",
     }
     positions: dict[str, int] = {}
     found: list[str] = []
@@ -344,7 +358,7 @@ def transaction_body_violations(source: str) -> list[str]:
         else:
             positions[name] = m.start()
 
-    # Ordering: all six must be set before next_plan.update_runtime_kv_sizes()
+    # Ordering: all of them must be set before next_plan.update_runtime_kv_sizes()
     # -- that call's refresh_kv_byte_totals() walks kv_size_for_layer() per
     # layer, which reads next_plan.planner_n_seq_max/n_ubatch/n_ctx/
     # kv_unified directly, and the call also computes
@@ -505,7 +519,7 @@ def test_mutation_kv_unified_param_renamed_is_witnessed() -> None:
 
 def test_mutation_swa_full_param_renamed_is_witnessed() -> None:
     hpp = UNIFIED_CACHE_HPP.read_text()
-    mutated, n = re.subn(r"(bool\s+)swa_full\)", r"\1swa_full_flag)", hpp, count=1)
+    mutated, n = re.subn(r"(bool\s+)swa_full,", r"\1swa_full_flag,", hpp, count=1)
     assert n == 1, "swa_full parameter pattern did not match the current source"
     _assert_witnessed(hpp, mutated, kv_layer_bytes_for_kind_violations, "has no bool swa_full parameter",
                       "swa_full parameter renamed away")
@@ -576,20 +590,20 @@ def test_mutation_kv_layer_bytes_for_kind_stops_sizing_through_the_one_function_
 
 def test_mutation_kv_layer_bytes_for_kind_swaps_cells_and_pad_is_witnessed() -> None:
     hpp = UNIFIED_CACHE_HPP.read_text()
-    mutated = hpp.replace("GGML_TYPE_F16, cells, /*pad_to=*/1", "GGML_TYPE_F16, n_ctx, /*pad_to=*/1", 1)
+    mutated = hpp.replace("type_v, cells, /*pad_to=*/1", "type_v, n_ctx, /*pad_to=*/1", 1)
     _assert_witnessed(hpp, mutated, kv_layer_bytes_for_kind_violations, "does not pass kv_layer_cells' cells to",
                       "the byte call no longer gets kv_layer_cells' cells")
     mutated = hpp.replace("cells, /*pad_to=*/1", "cells, /*pad_to=*/256", 1)
     _assert_witnessed(hpp, mutated, kv_layer_bytes_for_kind_violations, "pad_to is not 1",
                       "the load-time estimate padded")
-    mutated = hpp.replace("layer, GGML_TYPE_F16, GGML_TYPE_F16, cells", "layer, GGML_TYPE_Q8_0, GGML_TYPE_F16, cells", 1)
-    _assert_witnessed(hpp, mutated, kv_layer_bytes_for_kind_violations, "does not size an f16 K and V",
-                      "the load-time estimate no longer f16")
+    mutated = hpp.replace("layer, type_k, type_v, cells", "layer, GGML_TYPE_F16, type_v, cells", 1)
+    _assert_witnessed(hpp, mutated, kv_layer_bytes_for_kind_violations, "does not size the caller's K and V types",
+                      "the load-time estimate forces an f16 K")
 
 
 def test_mutation_kv_layer_bytes_for_kind_swaps_the_two_flags_is_witnessed() -> None:
     hpp = UNIFIED_CACHE_HPP.read_text()
-    mutated, n = re.subn(r"bool(\s+)kv_unified,(\s*)bool(\s+)swa_full\)", r"bool\1swa_full,\2bool\3kv_unified)", hpp, count=1)
+    mutated, n = re.subn(r"bool(\s+)kv_unified,(\s*)bool(\s+)swa_full,", r"bool\1swa_full,\2bool\3kv_unified,", hpp, count=1)
     assert n == 1, "flag parameter pair pattern did not match the current source"
     _assert_witnessed(hpp, mutated, kv_layer_bytes_for_kind_violations, "in that order", "parameter flags swapped")
     mutated = hpp.replace("kv_unified, swa_full, n_swa)", "swa_full, kv_unified, n_swa)", 1)
@@ -614,9 +628,11 @@ def test_mutation_kv_bytes_for_layer_stops_forwarding_kv_unified_is_witnessed() 
     hpp = UNIFIED_CACHE_HPP.read_text()
     mutated = hpp.replace(
         "return kv_layer_bytes_for_kind(layer_kind[slot], layer_k_width[slot], layer_v_width[slot], ctx, n_swa,\n"
-        "                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, swa_full) +",
+        "                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, swa_full, type_k,\n"
+        "                                           type_v) +",
         "return kv_layer_bytes_for_kind(layer_kind[slot], layer_k_width[slot], layer_v_width[slot], ctx, n_swa,\n"
-        "                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, false, swa_full) +", 1)
+        "                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, false, swa_full, type_k,\n"
+        "                                           type_v) +", 1)
     _assert_witnessed(hpp, mutated, kv_bytes_for_layer_violations, "without forwarding kv_unified",
                       "kv_bytes_for_layer stops forwarding kv_unified")
 
@@ -625,11 +641,21 @@ def test_mutation_kv_bytes_for_layer_stops_forwarding_swa_full_is_witnessed() ->
     hpp = UNIFIED_CACHE_HPP.read_text()
     mutated = hpp.replace(
         "return kv_layer_bytes_for_kind(layer_kind[slot], layer_k_width[slot], layer_v_width[slot], ctx, n_swa,\n"
-        "                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, swa_full) +",
+        "                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, swa_full, type_k,\n"
+        "                                           type_v) +",
         "return kv_layer_bytes_for_kind(layer_kind[slot], layer_k_width[slot], layer_v_width[slot], ctx, n_swa,\n"
-        "                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, false);", 1)
+        "                                           ubatch != 0 ? ubatch : n_ubatch, n_seq_max, kv_unified, false, type_k,\n"
+        "                                           type_v) +", 1)
     _assert_witnessed(hpp, mutated, kv_bytes_for_layer_violations, "without forwarding swa_full",
                       "kv_bytes_for_layer stops forwarding swa_full")
+
+
+def test_mutation_kv_bytes_for_layer_stops_forwarding_the_types_is_witnessed() -> None:
+    hpp = UNIFIED_CACHE_HPP.read_text()
+    mutated = hpp.replace("kv_unified, swa_full, type_k,\n                                           type_v) +",
+                          "kv_unified, swa_full, GGML_TYPE_F16,\n                                           GGML_TYPE_F16) +", 1)
+    _assert_witnessed(hpp, mutated, kv_bytes_for_layer_violations, "without forwarding the K and V types",
+                      "kv_bytes_for_layer stops forwarding the K and V types")
 
 
 def test_mutation_kv_bytes_for_layer_charges_the_opening_context_is_witnessed() -> None:
@@ -645,13 +671,14 @@ def test_mutation_kv_bytes_for_layer_charges_the_opening_context_is_witnessed() 
 KV_PAD = " " * 43
 KV_SIZE_CALL_HEAD = ("return kv_layer_bytes_for_kind(layer_kind[slot], layer_k_width[slot], layer_v_width[slot], "
                      "planner_n_ctx,\n" + KV_PAD + "planner_n_swa, planner_n_ubatch, planner_n_seq_max, ")
+KV_SIZE_CALL_TAIL = "planner_swa_full, planner_type_k, planner_type_v) +"
 
 
 def test_mutation_kv_size_for_layer_stops_forwarding_kv_unified_is_witnessed() -> None:
     hpp = UNIFIED_CACHE_HPP.read_text()
     mutated = hpp.replace(
-        KV_SIZE_CALL_HEAD + "planner_kv_unified,\n" + KV_PAD + "planner_swa_full) +",
-        KV_SIZE_CALL_HEAD + "false,\n" + KV_PAD + "planner_swa_full) +", 1)
+        KV_SIZE_CALL_HEAD + "planner_kv_unified,\n" + KV_PAD + KV_SIZE_CALL_TAIL,
+        KV_SIZE_CALL_HEAD + "false,\n" + KV_PAD + KV_SIZE_CALL_TAIL, 1)
     _assert_witnessed(hpp, mutated, kv_size_for_layer_violations, "without forwarding planner_kv_unified",
                       "kv_size_for_layer stops forwarding planner_kv_unified")
 
@@ -659,10 +686,17 @@ def test_mutation_kv_size_for_layer_stops_forwarding_kv_unified_is_witnessed() -
 def test_mutation_kv_size_for_layer_stops_forwarding_planner_swa_full_is_witnessed() -> None:
     hpp = UNIFIED_CACHE_HPP.read_text()
     mutated = hpp.replace(
-        KV_SIZE_CALL_HEAD + "planner_kv_unified,\n" + KV_PAD + "planner_swa_full) +",
-        KV_SIZE_CALL_HEAD + "planner_kv_unified,\n" + KV_PAD + "false);", 1)
+        KV_SIZE_CALL_HEAD + "planner_kv_unified,\n" + KV_PAD + KV_SIZE_CALL_TAIL,
+        KV_SIZE_CALL_HEAD + "planner_kv_unified,\n" + KV_PAD + "false, planner_type_k, planner_type_v) +", 1)
     _assert_witnessed(hpp, mutated, kv_size_for_layer_violations, "without forwarding planner_swa_full",
                       "kv_size_for_layer stops forwarding planner_swa_full")
+
+
+def test_mutation_kv_size_for_layer_stops_forwarding_the_types_is_witnessed() -> None:
+    hpp = UNIFIED_CACHE_HPP.read_text()
+    mutated = hpp.replace(KV_SIZE_CALL_TAIL, "planner_swa_full, GGML_TYPE_F16, GGML_TYPE_F16) +", 1)
+    _assert_witnessed(hpp, mutated, kv_size_for_layer_violations, "without forwarding the plan's K and V types",
+                      "kv_size_for_layer stops forwarding the plan's types")
 
 
 def test_mutation_stale_comment_reappears_is_witnessed() -> None:

@@ -1168,6 +1168,8 @@ struct llm_graph_context {
 
     const llama_prec_policy & prec_policy;
 
+    const llm_graph_type gtype;
+
     const int64_t n_embd;
     const int64_t n_layer;
     const int64_t n_layer_nextn;

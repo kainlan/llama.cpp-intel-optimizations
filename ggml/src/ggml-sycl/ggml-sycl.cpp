@@ -15234,6 +15234,8 @@ static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_measu
     kv_info.n_seq_max        = shape.n_seq_max;
     kv_info.kv_unified       = shape.kv_unified;
     kv_info.swa_full         = shape.swa_full;
+    kv_info.type_k           = (ggml_type) shape.type_k;
+    kv_info.type_v           = (ggml_type) shape.type_v;
 
     ggml_sycl::placement_plan plan(load_plan);
     plan.planner_n_ctx      = shape.n_ctx;
@@ -15241,6 +15243,8 @@ static std::shared_ptr<const ggml_sycl::lifecycle_plan_snapshot> ggml_sycl_measu
     plan.planner_n_seq_max  = shape.n_seq_max;
     plan.planner_kv_unified = shape.kv_unified;
     plan.planner_swa_full   = shape.swa_full;
+    plan.planner_type_k     = kv_info.type_k;
+    plan.planner_type_v     = kv_info.type_v;
     plan.update_runtime_kv_sizes(shape.n_ctx, kv_info.kv_bytes_per_layer(), kv_info.kv_bytes_per_swa_layer());
     // Keeps the measured plan's context shape equal to the measured context's own (kv_info.n_ctx_is_runtime is set
     // above), as the transaction keeps the published plan's; no reader reads it from this plan yet.
@@ -16678,7 +16682,8 @@ static_assert(offsetof(ggml_sycl_tensor_inventory, kv_decode_room_hints) == 221,
               "kv_decode_room_hints left the padding");
 static_assert(ggml_sycl::KV_DECODE_ROOM_HINT_SPLIT_STREAMS == GGML_SYCL_KV_HINT_SPLIT_STREAMS &&
                   ggml_sycl::KV_DECODE_ROOM_HINT_NO_FLASH_ATTN == GGML_SYCL_KV_HINT_NO_FLASH_ATTN &&
-                  ggml_sycl::KV_DECODE_ROOM_HINT_NOT_F16 == GGML_SYCL_KV_HINT_NOT_F16,
+                  ggml_sycl::KV_DECODE_ROOM_HINT_NOT_F16 == GGML_SYCL_KV_HINT_NOT_F16 &&
+                  ggml_sycl::KV_DECODE_ROOM_HINT_NVFP4 == GGML_SYCL_KV_HINT_NVFP4,
               "the planner's KV hint bits are the inventory's");
 static_assert(sizeof(ggml_sycl_lazy_table_info) == 88, "ggml_sycl_lazy_table_info layout changed");
 static_assert(offsetof(ggml_sycl_lazy_table_info, name) == 0, "lazy table name moved");
@@ -17167,7 +17172,7 @@ static void ggml_sycl_inventory_fill_kv_info(ggml_sycl::placement_kv_info &     
     // read here, the one intake, and only for a model whose architecture builds one; any other plan is unchanged.
     kv.decode_room_cells =
         ggml_sycl::kv_decode_room_wanted_cells(std::getenv("GGML_SYCL_KV_DECODE_ROOM"), inventory->kv_decode_room_arch);
-    kv.decode_room_hints = inventory->kv_decode_room_hints;
+    ggml_sycl::placement_kv_apply_hints(kv, inventory->kv_decode_room_hints);
     // The lazy tables (th32 §4.1), an inventory class of their own: copied here, the one intake, and never into the
     // tensor rows, so no table enters g_tensor_inventory_detail and no zone maximum the rows size ever counts it. Every
     // entry point refuses a count with no array (ggml_sycl_inventory_malformed), so the copy reads what the count
@@ -19909,7 +19914,7 @@ static uint32_t ggml_sycl_largest_fitting_n_ctx(const ggml_sycl::placement_plan 
                                                 int                                  device,
                                                 size_t                               capacity,
                                                 size_t                               non_kv_bytes) {
-    // Sum of (k_width + v_width) * sizeof(fp16) over device-resident FULL
+    // Sum of one K row plus one V row, in the context's types, over device-resident FULL
     // layers -- NOT count * one global width, so full-attention layers of
     // differing width (not exhibited by any model in this tree today, but
     // not assumed away either) are still summed correctly.
@@ -19932,17 +19937,17 @@ static uint32_t ggml_sycl_largest_fitting_n_ctx(const ggml_sycl::placement_plan 
                 continue;
             }
             // the indexer keys (llama.cpp-8ecj) grow with n_ctx exactly like the layer's K/V
-            const uint32_t widths =
-                kv_info.layer_k_width[layer] + kv_info.layer_v_width[layer] + kv_info.idx_k_width(layer);
-            full_bytes_per_cell += static_cast<size_t>(widths) * sizeof(ggml_fp16_t);
+            full_bytes_per_cell += ggml_sycl::kv_row_bytes(kv_info.type_k, kv_info.layer_k_width[layer]) +
+                                   ggml_sycl::kv_row_bytes(kv_info.type_v, kv_info.layer_v_width[layer]) +
+                                   ggml_sycl::kv_row_bytes(GGML_TYPE_F16, kv_info.idx_k_width(layer));
         } else {
             // Fallback: legacy uniform-width, global SWA/full split (an
             // inventory built before this ticket, or a homogeneous model).
             if (plan.kv_per_swa_layer > 0 && layer < plan.swa_layer_mask.size() && plan.swa_layer_mask[layer]) {
                 swa_bytes += plan.kv_per_swa_layer;
             } else {
-                full_bytes_per_cell +=
-                    static_cast<size_t>(kv_info.n_embd_k_gqa + kv_info.n_embd_v_gqa) * sizeof(ggml_fp16_t);
+                full_bytes_per_cell += ggml_sycl::kv_row_bytes(kv_info.type_k, kv_info.n_embd_k_gqa) +
+                                       ggml_sycl::kv_row_bytes(kv_info.type_v, kv_info.n_embd_v_gqa);
             }
         }
     }
@@ -22169,6 +22174,8 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // (kv_layer_bytes_for_kind(), unified-cache.hpp) -- same unconditional
     // treatment again.
     next_kv_info.swa_full         = swa_full;
+    next_kv_info.type_k           = static_cast<ggml_type>(ctx->kv_type_k);
+    next_kv_info.type_v           = static_cast<ggml_type>(ctx->kv_type_v);
 
     auto next_plan = ggml_sycl::placement_plan(*current->plan);
     // llama.cpp-3aos: these five must be current on next_plan BEFORE
@@ -22179,6 +22186,8 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // after those calls (as this used to for the first three) sizes every
     // SWA/full layer's zone from the PREVIOUS runtime context instead of
     // this one whenever a model carries per-layer KV truth.
+    next_plan.planner_type_k     = next_kv_info.type_k;
+    next_plan.planner_type_v     = next_kv_info.type_v;
     next_plan.planner_n_ctx      = n_ctx;
     next_plan.planner_n_ubatch   = next_kv_info.n_ubatch;
     next_plan.planner_n_seq_max  = n_seq_max;
@@ -132226,6 +132235,17 @@ static void ggml_backend_sycl_set_check_batch(ggml_backend_t backend, bool check
         ->check_batch.store(check_batch, std::memory_order_relaxed);
 }
 
+// The context's K and V types, which llama names before its first runtime-context publish, so that publish's KV
+// plan counts them (llama.cpp-o6kh). Backend-private: llama finds it by name.
+static void ggml_backend_sycl_set_context_kv_types(ggml_backend_t backend, ggml_type type_k, ggml_type type_v) {
+    if (!backend || !ggml_backend_is_sycl(backend)) {
+        return;
+    }
+    auto * ctx     = static_cast<ggml_backend_sycl_context *>(backend->context);
+    ctx->kv_type_k = type_k;
+    ctx->kv_type_v = type_v;
+}
+
 // A re-plan's invalidation of ONE context's own recorded graph state.  Runs on the
 // owner thread, outside graph_compute.  With nothing recorded
 // it does nothing; otherwise it runs the context-scoped clear body, which reaches none
@@ -142832,7 +142852,7 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
                         (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16 ||
                          ggml_sycl_type_is_fp8_e4m3(op->type) || op->type == GGML_TYPE_Q8_0 ||
                          op->type == GGML_TYPE_Q5_1 || op->type == GGML_TYPE_Q5_0 || op->type == GGML_TYPE_Q4_1 ||
-                         op->type == GGML_TYPE_Q4_0 || op->type == GGML_TYPE_IQ4_NL) &&
+                         op->type == GGML_TYPE_Q4_0 || op->type == GGML_TYPE_IQ4_NL || op->type == GGML_TYPE_NVFP4) &&
                         (op->src[1]->type == GGML_TYPE_I64 || op->src[1]->type == GGML_TYPE_I32));
             }
             break;
@@ -143081,13 +143101,6 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
                 return max_bias == 0.0f;
             }
         case GGML_OP_ROPE:
-            // The kernels predate upstream b10630's ggml_rope_set_offset
-            // (n_offs, op_params[15]) and would silently compute the
-            // unshifted rotation, so refuse any nonzero offset until the
-            // offset-aware kernel is ported.
-            if (((const int32_t *) op->op_params)[15] != 0) {
-                return false;
-            }
             // ROPE kernels consume src0 row/channel strides, but every variant
             // writes dst with packed offsets. An in-place result is a view and
             // inherits src0's strides, so only the non-contiguous in-place case
@@ -143097,8 +143110,8 @@ static bool ggml_sycl_device_supports_op_impl(ggml_backend_dev_t dev, const ggml
         case GGML_OP_IM2COL:
             return true;
         case GGML_OP_UPSCALE:
-            return op->src[0]->type == GGML_TYPE_F32 && op->op_params[0] == GGML_SCALE_MODE_NEAREST &&
-                   !(op->op_params[0] & GGML_SCALE_FLAG_ANTIALIAS);
+            // upscale.cpp has a kernel for every scale mode and flag of ggml_interpolate
+            return op->src[0]->type == GGML_TYPE_F32;
         case GGML_OP_SUM:
         case GGML_OP_SUM_ROWS:
 
@@ -144944,6 +144957,9 @@ static void * ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_sycl_set_check_batch") == 0) {
         return (void *) ggml_backend_sycl_set_check_batch;
+    }
+    if (strcmp(name, "ggml_backend_sycl_set_context_kv_types") == 0) {
+        return (void *) ggml_backend_sycl_set_context_kv_types;
     }
     if (strcmp(name, "ggml_backend_sycl_graph_invalidate") == 0) {
         return (void *) ggml_backend_sycl_graph_invalidate;

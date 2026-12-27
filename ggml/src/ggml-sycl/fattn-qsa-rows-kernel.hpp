@@ -14,7 +14,8 @@
 namespace ggml_sycl {
 namespace qsa_rows {
 
-// Device pointers and byte strides of an accepted op. K and V are F16, Q is F32 or F16.
+// Device pointers and byte strides of an accepted op. K and V are both F16 or both NVFP4 (plan::kv_nvfp4), Q is F32 or
+// F16. A K or V stride is that of a row, in bytes, whatever the form.
 struct args {
     const char * q;
     size_t       qnb1, qnb2, qnb3;

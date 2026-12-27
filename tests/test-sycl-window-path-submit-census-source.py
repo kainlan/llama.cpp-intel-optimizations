@@ -474,7 +474,6 @@ ALLOW: dict[str, tuple[int, str]] = {
     "shortcut:element_wise.cpp:ggml_sycl_op_swiglu": (1, shortcut("SWIGLU")),
     "shortcut:element_wise.cpp:ggml_sycl_op_trunc": (1, shortcut("TRUNC")),
     "shortcut:element_wise.cpp:swiglu_oai_sycl": (1, shortcut("SWIGLU_OAI")),
-    "shortcut:element_wise.cpp:upscale_sycl": (1, shortcut("UPSCALE")),
     "shortcut:fattn-onednn.cpp:ggml_sycl_flash_attn_ext_onednn_materialize_q_f32":
         (1, shortcut("materializes Q as dense f16 for the oneDNN SDPA")),
     "shortcut:fattn-onednn.cpp:ggml_sycl_onednn_fa_materialize_one":

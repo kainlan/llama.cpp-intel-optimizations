@@ -429,10 +429,13 @@ static void check_shapes(const char * arch_name, const config & cfg, llama_conte
             n_idx++;
             CHECK((int64_t) sh.n_embd_k_gqa == k->ne[0], "%s/%s: layer %d indexer n_embd_k_gqa %u vs tensor %lld",
                   arch_name, cfg.name, il, sh.n_embd_k_gqa, (long long) k->ne[0]);
-            CHECK(k->ne[1] == (int64_t) cells && k->ne[2] == (int64_t) kv.n_stream && k->type == kv.type_k,
-                  "%s/%s: layer %d indexer K extent or type (%d, want %d)", arch_name, cfg.name, il, (int) k->type,
-                  (int) kv.type_k);
-            CHECK(ggml_nbytes(k) == ggml_row_size(kv.type_k, sh.n_embd_k_gqa) * cells * kv.n_stream,
+            // qwen4exp's indexer keys are f16 whatever the K type is; the other indexers follow -ctk
+            const ggml_type want_type = model.arch == LLM_ARCH_QWEN4EXP ? GGML_TYPE_F16 : cfg.type_kv;
+            CHECK(k->ne[1] == (int64_t) cells && k->ne[2] == (int64_t) kv.n_stream && k->type == want_type &&
+                      kv.type_idx == want_type,
+                  "%s/%s: layer %d indexer K extent or type (%d and %d, want %d)", arch_name, cfg.name, il,
+                  (int) k->type, (int) kv.type_idx, (int) want_type);
+            CHECK(ggml_nbytes(k) == ggml_row_size(kv.type_idx, sh.n_embd_k_gqa) * cells * kv.n_stream,
                   "%s/%s: layer %d indexer K bytes", arch_name, cfg.name, il);
             CHECK(v == nullptr && sh.n_embd_v_gqa == 0, "%s/%s: layer %d: the indexer holds a V (n_embd_v_gqa=%u)",
                   arch_name, cfg.name, il, sh.n_embd_v_gqa);

@@ -490,34 +490,54 @@ static const rel_case CASES[] = {
     { "softcap-alibi-decode n_kv 1536 n_q 1",    1536, 1,   1, true,  1535, 2.0f, 8.0f },
 };
 
-// The F16 prompt kernel must match one_chunk bit for bit, including the partial query group
-// at each head boundary. Relative bias, sinks and softcap must still take the general path.
-static void test_f16_prompt() {
-    const rel_shape          s = { 256, 131, 8, 2, 256, 1, 33 };
-    const rel_case           c = { "F16 prompt", s.n_kv, s.n_q, 1, false, 100, 0.0f, 0.0f };
+// K or V rows as kv_type stores them: the F16 values as they are, or NVFP4 blocks of them. The sub-blocks of the
+// NVFP4 rows are scaled apart so that their scale bytes differ, and one row is zero.
+static std::vector<uint8_t> kv_data(ggml_type kv_type, const std::vector<ggml_fp16_t> & src) {
+    std::vector<uint8_t> out(ggml_row_size(kv_type, (int64_t) src.size()));
+    if (kv_type == GGML_TYPE_F16) {
+        std::memcpy(out.data(), src.data(), out.size());
+        return out;
+    }
+    std::vector<float> f(src.size());
+    ggml_fp16_to_fp32_row(src.data(), f.data(), (int64_t) src.size());
+    for (size_t i = 0; i < f.size(); ++i) {
+        f[i] = i / 256 == 3 ? 0.0f : std::ldexp(f[i], (int) ((i / 16 + i / 256) % 5) - 2);
+    }
+    ggml_get_type_traits(kv_type)->from_float_ref(f.data(), out.data(), (int64_t) f.size());
+    return out;
+}
+
+// The row kernel must match one_chunk bit for bit, including the partial query group at each head boundary.
+// Relative bias, sinks and softcap must still take the general path, as must one query.
+static void test_prompt(ggml_type kv_type, int64_t n_q) {
+    const rel_shape          s = { 256, n_q, 8, 2, 256, 1, 33 };
+    const rel_case           c = { "prompt", s.n_kv, s.n_q, 1, false, 100, 0.0f, 0.0f };
     host_data                h = make_data(s, c, false, 218);
     std::vector<ggml_fp16_t> q(h.q.size());
     ggml_fp32_to_fp16_row(h.q.data(), q.data(), q.size());
     for (int i = 0; i < s.n_kv; ++i) {
         h.mask[i] = ggml_fp32_to_fp16(-INFINITY);
     }
-    h.mask[s.n_kv + 1] = ggml_fp32_to_fp16(-0.125f);
+    if (s.n_q > 1) {
+        h.mask[s.n_kv + 1] = ggml_fp32_to_fp16(-0.125f);
+    }
+    const std::vector<uint8_t> k_rows = kv_data(kv_type, h.k), v_rows = kv_data(kv_type, h.v);
 
     for (int variant = 0; variant < 4; ++variant) {
         auto compute = [&](bool ref) {
             ggml_backend_cpu_set_use_ref(g_cpu, ref);
             return run(
                 [&](ggml_context * cin, ggml_context * cg) {
-                    auto input = [&](const char * name, int64_t n, int64_t heads) {
-                        auto * x = ggml_new_tensor_3d(cin, GGML_TYPE_F16, s.D, heads, n);
+                    auto input = [&](const char * name, ggml_type type, int64_t n, int64_t heads) {
+                        auto * x = ggml_new_tensor_3d(cin, type, s.D, heads, n);
                         ggml_set_name(x, name);
                         return ggml_permute(cg, x, 0, 2, 1, 3);
                     };
                     auto * m = ggml_new_tensor_2d(cin, GGML_TYPE_F16, s.n_kv, s.n_q);
                     ggml_set_name(m, "m");
-                    auto * out = ggml_flash_attn_ext(cg, input("q16", s.n_q, s.n_head), input("k", s.n_kv, s.n_head_kv),
-                                                     input("v", s.n_kv, s.n_head_kv), m, 0.0625f, 0.0f,
-                                                     variant == 3 ? 2.0f : 0.0f);
+                    auto * out = ggml_flash_attn_ext(
+                        cg, input("q16", GGML_TYPE_F16, s.n_q, s.n_head), input("k", kv_type, s.n_kv, s.n_head_kv),
+                        input("v", kv_type, s.n_kv, s.n_head_kv), m, 0.0625f, 0.0f, variant == 3 ? 2.0f : 0.0f);
                     if (variant == 1) {
                         auto * table = ggml_new_tensor_3d(cin, GGML_TYPE_F32, s.n_bucket, s.n_head, s.n_q);
                         auto * qp    = ggml_new_tensor_2d(cin, GGML_TYPE_I32, s.n_q, 1);
@@ -533,6 +553,8 @@ static void test_f16_prompt() {
                 [&](ggml_context * cin) {
                     upload_all(cin, h);
                     set_named(cin, "q16", q.data());
+                    set_named(cin, "k", k_rows.data());
+                    set_named(cin, "v", v_rows.data());
                 });
         };
         const auto ref = compute(true);
@@ -544,16 +566,17 @@ static void test_f16_prompt() {
 
 // The same kernel over K/V row lists (ggml_flash_attn_ext_rows), one list per slice of n_q queries: 8 as a prompt builds
 // them, 1 as a wide step of many sequences does. A list holds cells in no order, one of them twice, and padding (-1).
-static void test_f16_prompt_rows() {
+static void test_prompt_rows(ggml_type kv_type) {
     for (const int64_t n_q : { 8, 1 }) {
         const int64_t   n_slice = 128 / n_q;
         const int64_t   n_res   = 90;
         const int64_t   n_pad   = 7;
         const rel_shape s       = { 256, n_q, 8, 2, 256, n_slice, 1 };
-        const rel_case  c       = { "F16 prompt rows", s.n_kv, n_q, 1, false, 100, 0.0f, 0.0f };
+        const rel_case           c       = { "prompt rows", s.n_kv, n_q, 1, false, 100, 0.0f, 0.0f };
         const host_data h       = make_data({ s.D, n_q * n_slice, s.n_head, s.n_head_kv, s.n_kv, 1, 1 }, c, false, 219);
         std::vector<ggml_fp16_t> q(h.q.size());
         ggml_fp32_to_fp16_row(h.q.data(), q.data(), q.size());
+        const std::vector<uint8_t> k_rows = kv_data(kv_type, h.k), v_rows = kv_data(kv_type, h.v);
 
         std::mt19937             rng(220);
         std::vector<int32_t>     cells(n_res * n_slice, -1);
@@ -578,21 +601,23 @@ static void test_f16_prompt_rows() {
             ggml_backend_cpu_set_use_ref(g_cpu, ref);
             return run(
                 [&](ggml_context * cin, ggml_context * cg) {
-                    auto input = [&](const char * name, int64_t n, int64_t heads, int64_t slices) {
-                        auto * x = ggml_new_tensor_4d(cin, GGML_TYPE_F16, s.D, heads, n, slices);
+                    auto input = [&](const char * name, ggml_type type, int64_t n, int64_t heads, int64_t slices) {
+                        auto * x = ggml_new_tensor_4d(cin, type, s.D, heads, n, slices);
                         ggml_set_name(x, name);
                         return ggml_permute(cg, x, 0, 2, 1, 3);
                     };
                     auto * m = ggml_new_tensor_4d(cin, GGML_TYPE_F16, n_res, n_q, 1, n_slice);
                     auto * r = ggml_new_tensor_2d(cin, GGML_TYPE_I32, n_res, n_slice);
-                    return ggml_flash_attn_ext_rows(cg, input("q16", n_q, s.n_head, n_slice),
-                                                    input("k", s.n_kv, s.n_head_kv, 1),
-                                                    input("v", s.n_kv, s.n_head_kv, 1), ggml_set_name(m, "rows-mask"),
-                                                    ggml_set_name(r, "rows"), 0.0625f, 0.0f, 0.0f);
+                    return ggml_flash_attn_ext_rows(
+                        cg, input("q16", GGML_TYPE_F16, n_q, s.n_head, n_slice),
+                        input("k", kv_type, s.n_kv, s.n_head_kv, 1), input("v", kv_type, s.n_kv, s.n_head_kv, 1),
+                        ggml_set_name(m, "rows-mask"), ggml_set_name(r, "rows"), 0.0625f, 0.0f, 0.0f);
                 },
                 [&](ggml_context * cin) {
                     upload_all(cin, h);
                     set_named(cin, "q16", q.data());
+                    set_named(cin, "k", k_rows.data());
+                    set_named(cin, "v", v_rows.data());
                     set_named(cin, "rows", cells.data());
                     set_named(cin, "rows-mask", mask.data());
                 });
@@ -607,8 +632,11 @@ static void test_f16_prompt_rows() {
 static void test_cpu_kernel() {
     g_cpu = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(g_cpu, 4);
-    test_f16_prompt();
-    test_f16_prompt_rows();
+    for (const ggml_type kv_type : { GGML_TYPE_F16, GGML_TYPE_NVFP4 }) {
+        test_prompt(kv_type, 131);
+        test_prompt(kv_type, 1);
+        test_prompt_rows(kv_type);
+    }
     for (const rel_case & c : CASES) {
         const rel_shape s = { 128, c.n_q, 24, 8, c.n_kv, c.ne3, 1025 };
         const host_data h = make_data(s, c, false, 1234);

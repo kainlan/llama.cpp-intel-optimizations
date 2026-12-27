@@ -1,5 +1,7 @@
 #include "upscale.hpp"
 
+#include "sycl-kernel-profiler.hpp"
+
 static void upscale_f32(const float * x, float * dst,
         const int nb00, const int nb01, const int nb02, const int nb03,
         const int ne10, const int ne11, const int ne12, const int ne13,
@@ -268,13 +270,15 @@ static void upscale_f32_sycl(const float *   x,
     const int64_t dst_size   = ne10 * ne11 * ne12 * ne13;
     const int64_t num_blocks = (dst_size + SYCL_UPSCALE_BLOCK_SIZE - 1) / SYCL_UPSCALE_BLOCK_SIZE;
 
-    stream->parallel_for(
-        sycl::nd_range<3>(
-            sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE),
-             sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE)),
-        [=](sycl::nd_item<3> /*item_ct1*/) {
-            upscale_f32(x, dst, nb00, nb01, nb02, nb03, ne10, ne11, ne12, ne13, sf0, sf1, sf2, sf3);
-        });
+    ggml_sycl_profile_op(*stream, "upscale", [&] {
+        return stream->parallel_for(
+            sycl::nd_range<3>(
+                sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE),
+                 sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> /*item_ct1*/) {
+                upscale_f32(x, dst, nb00, nb01, nb02, nb03, ne10, ne11, ne12, ne13, sf0, sf1, sf2, sf3);
+            });
+    });
 }
 
 static void upscale_f32_bilinear_sycl(const float *   x,
@@ -300,25 +304,29 @@ static void upscale_f32_bilinear_sycl(const float *   x,
     const int64_t num_blocks = (dst_size + SYCL_UPSCALE_BLOCK_SIZE - 1) / SYCL_UPSCALE_BLOCK_SIZE;
 
     if (antialias) {
-        stream->parallel_for(
-            sycl::nd_range<3>(
-                sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE),
-                sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> /*item_ct1*/) {
-                upscale_f32_bilinear_antialias(
-                    x, dst, nb00, nb01, nb02, nb03, ne00_src, ne01_src, ne10_dst, ne11_dst,
-                    ne12_dst, ne13_dst, sf0, sf1, sf2, sf3, pixel_offset);
-            });
+        ggml_sycl_profile_op(*stream, "upscale", [&] {
+            return stream->parallel_for(
+                sycl::nd_range<3>(
+                    sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE),
+                    sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE)),
+                [=](sycl::nd_item<3> /*item_ct1*/) {
+                    upscale_f32_bilinear_antialias(
+                        x, dst, nb00, nb01, nb02, nb03, ne00_src, ne01_src, ne10_dst, ne11_dst,
+                        ne12_dst, ne13_dst, sf0, sf1, sf2, sf3, pixel_offset);
+                });
+        });
     } else {
-        stream->parallel_for(
-            sycl::nd_range<3>(
-                sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE),
-                sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE)),
-            [=](sycl::nd_item<3> /*item_ct1*/) {
-                upscale_f32_bilinear(
-                    x, dst, nb00, nb01, nb02, nb03, ne00_src, ne01_src, ne10_dst, ne11_dst, ne12_dst,
-                    ne13_dst, sf0, sf1, sf2, sf3, pixel_offset);
-            });
+        ggml_sycl_profile_op(*stream, "upscale", [&] {
+            return stream->parallel_for(
+                sycl::nd_range<3>(
+                    sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE),
+                    sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE)),
+                [=](sycl::nd_item<3> /*item_ct1*/) {
+                    upscale_f32_bilinear(
+                        x, dst, nb00, nb01, nb02, nb03, ne00_src, ne01_src, ne10_dst, ne11_dst, ne12_dst,
+                        ne13_dst, sf0, sf1, sf2, sf3, pixel_offset);
+                });
+        });
     }
 }
 
@@ -343,25 +351,24 @@ static void upscale_f32_bicubic_sycl(const float *   x,
     const int64_t dst_size   = ne10_dst * ne11_dst * ne12_dst * ne13_dst;
     const int64_t num_blocks = (dst_size + SYCL_UPSCALE_BLOCK_SIZE - 1) / SYCL_UPSCALE_BLOCK_SIZE;
 
-    {
-        stream->submit([&](sycl::handler & cgh) {
-            cgh.parallel_for(
-                sycl::nd_range<3>(
-                    sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE),
-                    sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE)),
-                [=](sycl::nd_item<3> /*item_ct1*/) {
-                    upscale_f32_bicubic(
-                        x, dst, nb00, nb01, nb02, nb03, ne00_src, ne01_src, ne10_dst, ne11_dst,
-                        ne12_dst, ne13_dst, sf0, sf1, sf2, sf3, pixel_offset);
-                });
-        });
-    }
+    ggml_sycl_profile_op(*stream, "upscale", [&] {
+        return stream->parallel_for(
+            sycl::nd_range<3>(
+                sycl::range<3>(1, 1, num_blocks) * sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE),
+                sycl::range<3>(1, 1, SYCL_UPSCALE_BLOCK_SIZE)),
+            [=](sycl::nd_item<3> /*item_ct1*/) {
+                upscale_f32_bicubic(
+                    x, dst, nb00, nb01, nb02, nb03, ne00_src, ne01_src, ne10_dst, ne11_dst,
+                    ne12_dst, ne13_dst, sf0, sf1, sf2, sf3, pixel_offset);
+            });
+    });
 }
 
-static void ggml_sycl_op_upscale(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * src0 = dst->src[0];
-    const float * src0_d = (const float *)src0->data;
-    float * dst_d = (float *)dst->data;
+static void ggml_sycl_op_upscale(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor dst_tensor) {
+    const ggml_tensor * dst    = dst_tensor.raw();
+    const ggml_tensor * src0   = dst->src[0];
+    const float *       src0_d = dst_tensor.src(0).resolve_as<const float>();
+    float *             dst_d  = dst_tensor.resolve_as<float>();
     dpct::queue_ptr     stream = ctx.stream();
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32);
@@ -404,7 +411,7 @@ static void ggml_sycl_op_upscale(ggml_backend_sycl_context & ctx, ggml_tensor * 
     }
 }
 
-void ggml_sycl_upscale(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
+void ggml_sycl_upscale(ggml_backend_sycl_context & ctx, ggml_sycl::sycl_tensor dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst.raw(), /*num_src=*/1);
     ggml_sycl_op_upscale(ctx, dst);
 }
