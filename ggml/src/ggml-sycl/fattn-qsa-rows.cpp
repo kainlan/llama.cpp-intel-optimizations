@@ -50,12 +50,14 @@ static inline void qsa_load_window(esimd::simd<int, 2 * WINDOW> &   cw,
     cw.template select<WINDOW, 1>(at) = cell;
 }
 
-// One row of K or V in registers, in the form the cache has it: load() reads it, chunk() gives CHUNK of its values from
-// offset o as floats. T is sycl::half, or nvfp4_block.
+// One row of K or V in registers, in the form the cache has it: load() reads it, begin() comes once before the first
+// chunk(), and chunk() gives CHUNK of its values from offset o as floats. T is sycl::half, or nvfp4_block.
 template <typename T, int HeadDim> struct qsa_row {
     esimd::simd<T, HeadDim> data;
 
     void load(const char * src) { data = esimd::block_load<T, HeadDim>((const T *) src); }
+
+    void begin() {}
 
     esimd::simd<float, CHUNK> chunk(int o) {
         return esimd::convert<float>(esimd::simd<T, CHUNK>(data.template select<CHUNK, 1>(o)));
@@ -64,67 +66,82 @@ template <typename T, int HeadDim> struct qsa_row {
 
 struct nvfp4_block {};  // names the NVFP4 form of qsa_row
 
+// Loads N dwords in as few block messages as the hardware has sizes for. src is dword-aligned.
+template <int N> static inline esimd::simd<uint32_t, N> qsa_load_dwords(const uint32_t * src) {
+    constexpr int PART = N >= 64 ? 64 : N >= 32 ? 32 : N >= 16 ? 16 : N >= 8 ? 8 : N >= 4 ? 4 : N;
+    if constexpr (PART == N) {
+        return esimd::block_load<uint32_t, N>(src, esimd::overaligned_tag<4>{});
+    } else {
+        esimd::simd<uint32_t, N> out;
+        out.template select<PART, 1>(0)        = qsa_load_dwords<PART>(src);
+        out.template select<N - PART, 1>(PART) = qsa_load_dwords<N - PART>(src + PART);
+        return out;
+    }
+}
+
 // A row of NVFP4 blocks (nvfp4-row.hpp): per block, the four scale codes in one dword and the 4-bit values in eight.
 // Decoding is exact, so a kernel over NVFP4 computes what the F16 one computes over the decoded values.
+//
+// The kernel leaves most hardware threads idle, so a row costs the length of its dependent instructions and not their
+// number of lanes: the values are decoded in 16-bit lanes without flags, the scales of the whole row at once.
 template <int HeadDim> struct qsa_row<nvfp4_block, HeadDim> {
     static_assert(CHUNK == nvfp4::BLOCK_VALUES, "a chunk is one block");
     static constexpr int BLOCKS = HeadDim / nvfp4::BLOCK_VALUES;
-    static constexpr int WORDS  = (nvfp4::BLOCK_BYTES - nvfp4::N_SUB) / sizeof(uint32_t);  // value dwords of a block
+    static constexpr int STRIDE = nvfp4::BLOCK_BYTES / sizeof(uint32_t);  // dwords of a block, the scale codes first
+    static constexpr int SCALES = BLOCKS * nvfp4::N_SUB;
 
-    esimd::simd<uint32_t, BLOCKS>         scales;
-    esimd::simd<uint32_t, BLOCKS * WORDS> words;
+    esimd::simd<uint32_t, BLOCKS * STRIDE> data;
+    esimd::simd<float, SCALES>             scales;
 
-    void load(const char * src) {
-#pragma unroll
-        for (int b = 0; b < BLOCKS; ++b) {
-            const uint32_t * block = (const uint32_t *) (src + b * nvfp4::BLOCK_BYTES);
-            scales[b]              = esimd::block_load<uint32_t, 1>(block)[0];
-            words.template select<WORDS, 1>(b * WORDS) =
-                esimd::block_load<uint32_t, WORDS>(block + 1, esimd::overaligned_tag<4>{});
-        }
+    void load(const char * src) { data = qsa_load_dwords<BLOCKS * STRIDE>((const uint32_t *) src); }
+
+    // Not in load(): using the loaded data there would wait for it, and the row is loaded one step ahead.
+    void begin() {
+        // nvfp4::scale_value() of the codes, as vectors: the vector backend cannot compile the switch LLVM makes of
+        // its branches
+        esimd::simd<uint32_t, BLOCKS> packed = data.template select<BLOCKS, STRIDE>(0);
+        esimd::simd<uint32_t, SCALES> code   = packed.template bit_cast_view<uint8_t>();
+
+        const esimd::simd<uint32_t, SCALES> exp = (code >> 3) & 0xF;
+        const esimd::simd<uint32_t, SCALES> man = code & 0x7;
+
+        esimd::simd<uint32_t, SCALES> pow2((exp + (127 - 11)) << 23);  // not const: it is viewed as float
+        scales = esimd::convert<float>(esimd::simd<uint32_t, SCALES>(man + 8)) * pow2.template bit_cast_view<float>();
+        scales.merge(esimd::simd<float, SCALES>(esimd::convert<float>(man) * (1.0f / 1024.0f)), exp == 0);
+        scales.merge(esimd::simd<float, SCALES>(0.0f), code == 0x7F);
     }
 
     esimd::simd<float, CHUNK> chunk(int o) {
-        constexpr int HALF = nvfp4::SUB_VALUES / 2;  // value bytes of a sub-block
+        constexpr int HALF  = nvfp4::SUB_VALUES / 2;  // value bytes of a sub-block
+        constexpr int BYTES = CHUNK / 2;
 
-        const int                    b     = o / CHUNK;
-        esimd::simd<uint32_t, WORDS> block = words.template select<WORDS, 1>(b * WORDS);
-        auto                         bytes = block.template bit_cast_view<uint8_t>();
+        const int                         b     = o / CHUNK;
+        esimd::simd<uint32_t, STRIDE - 1> block = data.template select<STRIDE - 1, 1>(b * STRIDE + 1);
+        const esimd::simd<int16_t, BYTES> pair  = block.template bit_cast_view<uint8_t>();
 
         // byte j of a sub-block holds its values j (low nibble) and j + 8 (high)
-        esimd::simd<int, CHUNK> nibble;
+        const esimd::simd<int16_t, BYTES> low  = pair & 0xF;
+        const esimd::simd<int16_t, BYTES> high = pair >> 4;
+        esimd::simd<int16_t, CHUNK>       nibble;
 #pragma unroll
         for (int s = 0; s < nvfp4::N_SUB; ++s) {
-            const esimd::simd<uint8_t, HALF> pair(bytes.template select<HALF, 1>(s * HALF));
-            nibble.template select<HALF, 1>(s * nvfp4::SUB_VALUES)        = pair & 0xF;
-            nibble.template select<HALF, 1>(s * nvfp4::SUB_VALUES + HALF) = pair >> 4;
+            nibble.template select<HALF, 1>(s * nvfp4::SUB_VALUES)        = low.template select<HALF, 1>(s * HALF);
+            nibble.template select<HALF, 1>(s * nvfp4::SUB_VALUES + HALF) = high.template select<HALF, 1>(s * HALF);
         }
 
-        // nvfp4::table_value(): 0 1 2 3 4 6 8 12 by the low three bits, negated by the fourth
-        const esimd::simd<int, CHUNK> index = nibble & 0x7;
-        esimd::simd<int, CHUNK>       value = index;
-        value.merge(esimd::simd<int, CHUNK>(index * 2 - 4), index >= 5);
-        value.merge(esimd::simd<int, CHUNK>(12), index == 7);
-        value.merge(esimd::simd<int, CHUNK>(-value), (nibble & 0x8) != 0);
-
-        // nvfp4::scale_value() of the four codes, as vectors: the vector backend cannot compile the switch LLVM
-        // makes of its branches
-        esimd::simd<uint32_t, nvfp4::N_SUB> code(scales[b]);
-        code = (code >> esimd::simd<uint32_t, nvfp4::N_SUB>(0, 8)) & 0xFF;
-
-        const esimd::simd<uint32_t, nvfp4::N_SUB> exp = (code >> 3) & 0xF;
-        const esimd::simd<uint32_t, nvfp4::N_SUB> man = code & 0x7;
-
-        esimd::simd<uint32_t, nvfp4::N_SUB> pow2((exp + (127 - 11)) << 23);  // not const: it is viewed as float
-        esimd::simd<float, nvfp4::N_SUB>    scale =
-            esimd::convert<float>(esimd::simd<uint32_t, nvfp4::N_SUB>(man + 8)) * pow2.template bit_cast_view<float>();
-        scale.merge(esimd::simd<float, nvfp4::N_SUB>(esimd::convert<float>(man) * (1.0f / 1024.0f)), exp == 0);
-        scale.merge(esimd::simd<float, nvfp4::N_SUB>(0.0f), code == 0x7F);
+        // nvfp4::table_value(): 0 1 2 3 4 6 8 12 by the low three bits is the largest of three lines; the fourth bit
+        // negates
+        const esimd::simd<int16_t, CHUNK> i     = nibble & 0x7;
+        const esimd::simd<int16_t, CHUNK> to8   = i * 2 - 4;
+        const esimd::simd<int16_t, CHUNK> to12  = i * 5 - 23;
+        const esimd::simd<int16_t, CHUNK> mag   = esimd::max(esimd::max(i, to8), to12);
+        const esimd::simd<int16_t, CHUNK> value = mag * (1 - ((nibble & 0x8) >> 2));
 
         esimd::simd<float, CHUNK> out = esimd::convert<float>(value);
 #pragma unroll
         for (int s = 0; s < nvfp4::N_SUB; ++s) {
-            out.template select<nvfp4::SUB_VALUES, 1>(s * nvfp4::SUB_VALUES) *= static_cast<float>(scale[s]);
+            out.template select<nvfp4::SUB_VALUES, 1>(s * nvfp4::SUB_VALUES) *=
+                static_cast<float>(scales[b * nvfp4::N_SUB + s]);
         }
         return out;
     }
@@ -226,6 +243,8 @@ template <typename T, int HeadDim> static sycl::event launch_rows(sycl::queue & 
                             if (cell < 0) {
                                 continue;
                             }
+                            k_row.begin();
+                            v_row.begin();
                             const float        m    = mw[rel];
                             simd<float, CHUNK> prod = 0.0f;
 #pragma unroll

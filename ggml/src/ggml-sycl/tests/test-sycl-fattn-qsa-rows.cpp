@@ -19,7 +19,8 @@
 // reusing its allocation, with another row list and mask the second time.
 //
 // --time runs the timed cases through qsa_rows::launch on a queue of its own and prints the median device time of the
-// kernel (event profiling), with the same accuracy rule.
+// kernel (event profiling), with the same accuracy rule. Each case runs with F16 K and V, then with NVFP4 K and V whose
+// result has to be, bit for bit, the one of F16 K and V that hold the decoded values.
 //
 // Needs a SYCL device and no model. Exits 77 without a device.
 
@@ -30,6 +31,7 @@
 #include "ggml-cpu.h"
 #include "ggml-sycl.h"
 #include "ggml.h"
+#include "nvfp4-row.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -241,11 +243,11 @@ struct op_tensors {
     ggml_tensor * out;
 };
 
-op_tensors build(ggml_context * ctx, const spec & s, const inputs & in, bool masked) {
+op_tensors build(ggml_context * ctx, const spec & s, const inputs & in, bool masked, ggml_type kv = GGML_TYPE_F16) {
     op_tensors t;
     t.q = ggml_new_tensor_4d(ctx, s.q_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, s.head_dim, s.n_batch, s.n_head, s.n_stream);
-    t.kc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, s.head_dim, s.n_head_kv, in.n_kv);
-    t.vc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, s.head_dim, s.n_head_kv, in.n_kv);
+    t.kc   = ggml_new_tensor_3d(ctx, kv, s.head_dim, s.n_head_kv, in.n_kv);
+    t.vc   = ggml_new_tensor_3d(ctx, kv, s.head_dim, s.n_head_kv, in.n_kv);
     t.mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, masked ? in.n_kv : s.n_rows, s.n_batch, 1, s.n_stream);
     t.rows = masked ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_I32, s.n_rows, s.n_stream);
 
@@ -556,25 +558,38 @@ std::vector<sycl::half> to_half(const std::vector<float> & x) {
 constexpr auto TIME_WARMUP = std::chrono::milliseconds(200);
 constexpr int  TIME_RUNS   = 50;
 
-// The kernel on one case, launched directly: its error and its median device time. Returns true when it passes the
-// accuracy rule.
-bool time_kernel(sycl::queue & queue, const spec & s, const inputs & in, const bounds & b) {
+// The device operands the kernel reads in every form of K and V.
+struct common_operands {
+    device_array<sycl::half> q16;
+    device_array<float>      q32;
+    device_array<sycl::half> mask;
+    device_array<int32_t>    rows;
+
+    common_operands(sycl::queue & queue, const spec & s, const inputs & in) :
+        q16(queue, s.q_f16 ? to_half(in.q) : std::vector<sycl::half>()),
+        q32(queue, s.q_f16 ? std::vector<float>() : in.q),
+        mask(queue, to_half(in.mask)),
+        rows(queue, in.rows) {}
+};
+
+// Launches the kernel on K and V of the given type and returns its result. With us, runs it TIME_RUNS times after a
+// warm-up and leaves the sorted device times there.
+std::vector<float> launch_case(sycl::queue &           queue,
+                               const spec &            s,
+                               const inputs &          in,
+                               const common_operands & ops,
+                               ggml_type               kv,
+                               const void *            k,
+                               const void *            v,
+                               std::vector<double> *   us) {
     namespace qsa = ggml_sycl::qsa_rows;
 
     ggml_init_params ip  = { 16 * ggml_tensor_overhead(), nullptr, true };
     ggml_context *   ctx = ggml_init(ip);
     GGML_ASSERT(ctx);
-    const op_tensors t    = build(ctx, s, in, false);
+    const op_tensors t    = build(ctx, s, in, false, kv);
     const qsa::plan  plan = qsa::make_plan(t.out);
-    GGML_ASSERT(plan.accepted);
-
-    device_array<sycl::half> q16(queue, s.q_f16 ? to_half(in.q) : std::vector<sycl::half>());
-    device_array<float>      q32(queue, s.q_f16 ? std::vector<float>() : in.q);
-    device_array<sycl::half> k(queue, to_half(to_cache_layout(in.k, s.head_dim, in.n_kv, s.n_head_kv)));
-    device_array<sycl::half> v(queue, to_half(to_cache_layout(in.v, s.head_dim, in.n_kv, s.n_head_kv)));
-    device_array<sycl::half> mask(queue, to_half(in.mask));
-    device_array<int32_t>    rows(queue, in.rows);
-    device_array<float>      dst(queue, b.ref.size());
+    GGML_ASSERT(plan.accepted && plan.kv_nvfp4 == (kv == GGML_TYPE_NVFP4));
 
     // byte strides as the dispatcher reads them from the tensors
     const ggml_tensor * q      = t.out->src[0];
@@ -583,61 +598,111 @@ bool time_kernel(sycl::queue & queue, const spec & s, const inputs & in, const b
     const ggml_tensor * mview  = t.out->src[3];
     const ggml_tensor * kvrows = t.out->src[5];
 
+    device_array<float> dst(queue, (size_t) ggml_nelements(t.out));
+
     qsa::args a;
-    a.q     = s.q_f16 ? (const char *) q16.ptr : (const char *) q32.ptr;
+    a.q     = s.q_f16 ? (const char *) ops.q16.ptr : (const char *) ops.q32.ptr;
     a.qnb1  = q->nb[1];
     a.qnb2  = q->nb[2];
     a.qnb3  = q->nb[3];
     a.q_f16 = s.q_f16;
-    a.k     = (const char *) k.ptr;
+    a.k     = (const char *) k;
     a.knb1  = kview->nb[1];
     a.knb2  = kview->nb[2];
-    a.v     = (const char *) v.ptr;
+    a.v     = (const char *) v;
     a.vnb1  = vview->nb[1];
     a.vnb2  = vview->nb[2];
-    a.mask  = (const char *) mask.ptr;
+    a.mask  = (const char *) ops.mask.ptr;
     a.mnb1  = mview->nb[1];
     a.mnb2  = mview->nb[2];
     a.mnb3  = mview->nb[3];
     a.mne2  = mview->ne[2];
     a.mne3  = mview->ne[3];
-    a.rows  = (const char *) rows.ptr;
+    a.rows  = (const char *) ops.rows.ptr;
     a.rnb1  = kvrows->nb[1];
     a.n_kv  = in.n_kv;
     a.scale = SCALE;
     a.dst   = dst.ptr;
 
     queue.fill(dst.ptr, std::numeric_limits<float>::quiet_NaN(), dst.n).wait_and_throw();
-
-    std::vector<double> us;
-    const auto          warm = std::chrono::steady_clock::now() + TIME_WARMUP;
-    while (std::chrono::steady_clock::now() < warm) {
+    if (us) {
+        const auto warm = std::chrono::steady_clock::now() + TIME_WARMUP;
+        while (std::chrono::steady_clock::now() < warm) {
+            qsa::launch(queue, plan, a).wait_and_throw();
+        }
+        for (int l = 0; l < TIME_RUNS; ++l) {
+            sycl::event done = qsa::launch(queue, plan, a);
+            done.wait_and_throw();
+            const uint64_t t0 = done.get_profiling_info<sycl::info::event_profiling::command_start>();
+            const uint64_t t1 = done.get_profiling_info<sycl::info::event_profiling::command_end>();
+            us->push_back((t1 - t0) / 1000.0);
+        }
+        std::sort(us->begin(), us->end());
+    } else {
         qsa::launch(queue, plan, a).wait_and_throw();
     }
-    for (int l = 0; l < TIME_RUNS; ++l) {
-        sycl::event done = qsa::launch(queue, plan, a);
-        done.wait_and_throw();
-        const uint64_t t0 = done.get_profiling_info<sycl::info::event_profiling::command_start>();
-        const uint64_t t1 = done.get_profiling_info<sycl::info::event_profiling::command_end>();
-        us.push_back((t1 - t0) / 1000.0);
-    }
-    std::sort(us.begin(), us.end());
 
-    std::vector<float> got(b.ref.size());
+    std::vector<float> got(dst.n);
     queue.memcpy(got.data(), dst.ptr, got.size() * sizeof(float)).wait_and_throw();
-    const error e  = compare(got, b.ref);
-    const bool  ok = passes(e, b);
-
-    // the time goes first: a reader of a cut line still has it
-    printf("TIME device %-18s n_kv=%d | us median %.1f min %.1f", s.name, in.n_kv,
-           0.5 * (us[(us.size() - 1) / 2] + us[us.size() / 2]), us[0]);
-    printf(" | %s | max %.3g rms %.3g", ok ? "ok" : "FAIL", e.max, e.rms);
-    print_bounds(b);
-    printf("%s\n", ok ? " ok" : " FAIL");
-    fflush(stdout);
-
     ggml_free(ctx);
-    return ok;
+    return got;
+}
+
+// x as NVFP4 blocks, and in x what they decode to.
+std::vector<uint8_t> to_nvfp4(std::vector<float> & x) {
+    namespace nvfp4 = ggml_sycl::nvfp4;
+    std::vector<uint8_t> blocks(x.size() / nvfp4::BLOCK_VALUES * nvfp4::BLOCK_BYTES);
+    for (size_t b = 0; b * nvfp4::BLOCK_VALUES < x.size(); ++b) {
+        uint8_t * block = blocks.data() + b * nvfp4::BLOCK_BYTES;
+        nvfp4::encode_block(x.data() + b * nvfp4::BLOCK_VALUES, block);
+        nvfp4::decode_block(block, x.data() + b * nvfp4::BLOCK_VALUES);
+    }
+    return blocks;
+}
+
+void print_time(const spec & s, const inputs & in, const char * kv, const std::vector<double> & us) {
+    // the time goes first: a reader of a cut line still has it
+    printf("TIME device %-18s n_kv=%d kv=%s | us median %.1f min %.1f", s.name, in.n_kv, kv,
+           0.5 * (us[(us.size() - 1) / 2] + us[us.size() / 2]), us[0]);
+}
+
+// The kernel on one case, launched directly, with its median device time: F16 K and V under the accuracy rule, then
+// NVFP4 K and V against F16 ones that hold the decoded values, in bits. Returns true when both pass.
+bool time_kernel(sycl::queue & queue, const spec & s, const inputs & in, const bounds & b) {
+    const common_operands ops(queue, s, in);
+    std::vector<float>    k = to_cache_layout(in.k, s.head_dim, in.n_kv, s.n_head_kv);
+    std::vector<float>    v = to_cache_layout(in.v, s.head_dim, in.n_kv, s.n_head_kv);
+
+    bool ok_f16;
+    {
+        device_array<sycl::half> dk(queue, to_half(k));
+        device_array<sycl::half> dv(queue, to_half(v));
+        std::vector<double>      us;
+        const error              e = compare(launch_case(queue, s, in, ops, GGML_TYPE_F16, dk.ptr, dv.ptr, &us), b.ref);
+        ok_f16                     = passes(e, b);
+        print_time(s, in, "f16  ", us);
+        printf(" | %s | max %.3g rms %.3g", ok_f16 ? "ok" : "FAIL", e.max, e.rms);
+        print_bounds(b);
+        printf("%s\n", ok_f16 ? " ok" : " FAIL");
+    }
+
+    size_t n_diff = 0;
+    {
+        device_array<uint8_t>    qk(queue, to_nvfp4(k));  // k and v hold the decoded values from here on
+        device_array<uint8_t>    qv(queue, to_nvfp4(v));
+        device_array<sycl::half> dk(queue, to_half(k));
+        device_array<sycl::half> dv(queue, to_half(v));
+        std::vector<double>      us;
+        const std::vector<float> want = launch_case(queue, s, in, ops, GGML_TYPE_F16, dk.ptr, dv.ptr, nullptr);
+        const std::vector<float> got  = launch_case(queue, s, in, ops, GGML_TYPE_NVFP4, qk.ptr, qv.ptr, &us);
+        for (size_t i = 0; i < want.size(); ++i) {
+            n_diff += std::memcmp(&want[i], &got[i], sizeof(float)) != 0;
+        }
+        print_time(s, in, "nvfp4", us);
+        printf(" | %s | %zu of %zu values differ from f16\n", n_diff == 0 ? "ok" : "FAIL", n_diff, want.size());
+    }
+    fflush(stdout);
+    return ok_f16 && n_diff == 0;
 }
 
 }  // namespace
