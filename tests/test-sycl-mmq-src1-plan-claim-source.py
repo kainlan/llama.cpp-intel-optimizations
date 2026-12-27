@@ -106,6 +106,7 @@ TXN_SIG = "static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction
 CLAIM_SIG = "static void ggml_sycl_dense_scratch_claim_plan(ggml_backend_sycl_context & ctx)"
 ONE_SIG = "inline bool ggml_sycl_planned_scratch_claim("
 THREE_SIG = "inline ggml_sycl_dense_scratch_claim ggml_sycl_claim_planned_dense_scratch("
+REPLACE_SIG = "inline bool ggml_sycl_planned_scratch_replace("
 RING_SIG = "static ggml_sycl_ring_replan_result ggml_sycl_replan_pp_moe_onednn_ring("
 ENSURE_SIG = "inline void * ggml_sycl_runtime_scratch_ensure("
 REQ_SIG = "bool unified_cache_get_planned_runtime_zone_requirement(int device_id, size_t * out)"
@@ -169,29 +170,46 @@ def claim_helper_claims_the_whole_plan(sycl: str) -> bool:
 
 
 def claim_covers_every_buffer_at_its_own_plan(common: str) -> bool:
-    """One claim per buffer of the dense plan, each with that buffer's own figure; a buffer's claim gives back what a
-    larger plan took, ensures the plan and records it."""
+    """One claim per buffer of the dense plan, each with that buffer's own figure; a buffer's claim takes a smaller
+    plan's block in the larger one's place, ensures the plan and records it. Neither body has a return beside the ones
+    named here, so no early exit can leave a buffer unclaimed or a short claim reported as met."""
     text = norm(common)
     one = body(text, ONE_SIG)
     three = body(text, THREE_SIG)
     return (bool(one) and bool(three)
-            and "if (buffer.slot(device).claimed > planned) { buffer.retire(device, queue); }" in one
+            and "if (buffer.slot(device).claimed > planned && !ggml_sycl_planned_scratch_replace(buffer, planned, "
+                "device, queue)) { return true; }" in one
             and "if (planned > buffer.capacity(device) && buffer.ensure_buffer(planned, device, queue) == nullptr) "
                 "{ return false; }" in one
-            and "buffer.slot(device).claimed = planned;" in one and one.count("return false;") == 1
+            and "buffer.slot(device).claimed = planned;" in one
+            and one.count("return true;") == 2 and one.count("return false;") == 1
+            and len(re.findall(r"\breturn\b", one)) == 3 and len(re.findall(r"\breturn\b", three)) == 1
             and "held.src0 = ggml_sycl_planned_scratch_claim(src0, plan.f16_src0_bytes, device, queue);" in three
             and "held.src1 = ggml_sycl_planned_scratch_claim(src1, plan.f16_src1_bytes, device, queue);" in three
             and "held.q8 = ggml_sycl_planned_scratch_claim(q8, plan.q8_bytes, device, queue);" in three)
 
 
+def claim_smaller_plan_takes_its_block_first(common: str) -> bool:
+    """A smaller plan's block is taken while the larger one is live, so a claim never waits for the larger one's marker
+    to pass; without a piece for it the larger block is put back. A plan of 0 alone gives the block back first."""
+    replace = body(norm(common), REPLACE_SIG)
+    taken = replace.find("if (buffer.ensure_buffer(planned, device, queue) == nullptr) {")
+    restored = replace.find("slot.backing_handle = std::move(kept);", taken)
+    retired = replace.find("ggml_sycl::retain_handles_until_event({ std::move(kept) },", restored)
+    return (0 <= taken < restored < retired
+            and "if (planned == 0) { buffer.retire(device, queue); return true; }" in replace
+            and replace.count("buffer.retire(") == 1 and "drain_retained_handles" not in replace)
+
+
 def claim_ring_demand_leaves_out_the_own_claims(sycl: str) -> bool:
     """What this context claimed of its own model's set at an earlier publish is out of the zone's free bytes already,
-    so the ring's pending demand does not count it again."""
+    so the ring's pending demand does not count it again. A buffer short of its plan is pending WHOLE, as the hold counts
+    it: growth takes the new block while the old one is live."""
     txn = body(norm(sycl), TXN_SIG)
-    held = ("const size_t own_dense_held = ggml_sycl::zone_saturating_add(std::min(own.mmq_src1, "
-            "ctx->mmvq_q8_activation_cache.capacity(ctx->device)), ggml_sycl::zone_saturating_add("
-            "std::min(own.dequant_f16_src0, ctx->dequant_f16_src0_scratch.capacity(ctx->device)), "
-            "std::min(own.dequant_f16_src1, ctx->dequant_f16_src1_scratch.capacity(ctx->device))));")
+    held = ("ggml_sycl::zone_scratch_set own_held; own_held.mmq_src1 = ctx->mmvq_q8_activation_cache.capacity("
+            "ctx->device); own_held.dequant_f16_src0 = ctx->dequant_f16_src0_scratch.capacity(ctx->device); "
+            "own_held.dequant_f16_src1 = ctx->dequant_f16_src1_scratch.capacity(ctx->device); const size_t "
+            "own_dense_held = ggml_sycl::zone_model_scratch_drawn(own, &own_held, 1, 1).dense;")
     less = "dense_scratch_runtime_bytes -= std::min(dense_scratch_runtime_bytes, own_dense_held);"
     at = txn.find(held)
     less_at = txn.find(less, at) if at >= 0 else -1
@@ -266,6 +284,10 @@ def test_the_claim_is_the_whole_plan_and_a_short_claim_is_reported():
 
 def test_every_buffer_of_the_dense_plan_is_claimed_at_its_own_figure():
     assert claim_covers_every_buffer_at_its_own_plan(COMMON)
+
+
+def test_a_smaller_plans_block_is_taken_before_the_larger_one_is_given_back():
+    assert claim_smaller_plan_takes_its_block_first(COMMON)
 
 
 def test_the_ring_demand_leaves_out_what_the_context_claimed():
@@ -371,7 +393,35 @@ def test_mutant_claim_sized_by_another_buffers_plan_fails():
 
 def test_mutant_claim_that_keeps_a_larger_rungs_block_fails():
     assert not claim_covers_every_buffer_at_its_own_plan(
-        _once(COMMON, "buffer.retire(device, queue);", ";"))
+        _once(COMMON, "!ggml_sycl_planned_scratch_replace(buffer, planned, device, queue)", "false"))
+
+
+def test_mutant_claim_helper_of_one_buffer_returning_first_fails():
+    assert not claim_covers_every_buffer_at_its_own_plan(
+        _once(COMMON, "    if (buffer.slot(device).claimed > planned &&", "    return true;\n    if (buffer.slot(device).claimed > planned &&"))
+
+
+def test_mutant_claim_of_the_three_returning_first_fails():
+    assert not claim_covers_every_buffer_at_its_own_plan(
+        _once(COMMON, "    held.src0 = ggml_sycl_planned_scratch_claim(",
+              "    if (true) {\n        return held;\n    }\n    held.src0 = ggml_sycl_planned_scratch_claim("))
+
+
+def test_mutant_smaller_claim_that_gives_the_block_back_first_fails():
+    assert not claim_smaller_plan_takes_its_block_first(
+        _once(COMMON, "    if (buffer.ensure_buffer(planned, device, queue) == nullptr) {",
+              "    buffer.retire(device, queue);\n    if (buffer.ensure_buffer(planned, device, queue) == nullptr) {"))
+
+
+def test_mutant_smaller_claim_that_drops_the_larger_block_fails():
+    assert not claim_smaller_plan_takes_its_block_first(
+        _once(COMMON, "        slot.backing_handle   = std::move(kept);\n", ""))
+
+
+def test_mutant_ring_counting_a_short_buffer_in_part_fails():
+    assert not claim_ring_demand_leaves_out_the_own_claims(
+        _once(SYCL, "ggml_sycl::zone_model_scratch_drawn(own, &own_held, 1, 1).dense",
+              "std::min(own.mmq_src1, own_held.mmq_src1)"))
 
 
 def test_mutant_ring_counting_the_own_claims_as_pending_fails():

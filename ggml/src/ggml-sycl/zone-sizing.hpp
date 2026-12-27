@@ -1954,8 +1954,8 @@ size_t zone_hold_nonfa_demand(size_t nonfa_scratch, size_t hold_spill);
 
 // Whether a RUNTIME-zone request goes to the KV zone instead of the zone / raw device memory: only a request the
 // caller marked as a compute buffer (`compute_spill_flag`), spill-capable (not `forbid_spill`), that the RUNTIME zone
-// will not serve (`zone_misses`: held back by the hold, or larger than the zone's free bytes), and only when the KV
-// zone can hold it whole. Any other request class keeps the pre-existing path unchanged.
+// will not serve (`zone_misses`: held back by the hold, or larger than every free piece of the zone), and only when the
+// KV zone can hold it whole. Any other request class keeps the pre-existing path unchanged.
 bool zone_runtime_spill_prefers_kv_zone(bool   compute_spill_flag,
                                         bool   runtime_zone,
                                         bool   forbid_spill,

@@ -6716,15 +6716,43 @@ inline void * ggml_sycl_runtime_scratch_ensure(ggml_sycl::mem_handle & backing,
     return resolved.ptr;
 }
 
+// Moves a planned scratch buffer to a new block of `planned` bytes, fewer than it holds, and gives the old one back
+// behind the queue's marker. The new block is taken first, so nothing waits for that marker: a retired block is free only
+// once its marker has passed and the drain has run. False, with the old block kept, when no piece of the zone holds the
+// new one beside it. A plan of 0 gives the block back and takes none.
+template <typename Scratch>
+inline bool ggml_sycl_planned_scratch_replace(Scratch & buffer, size_t planned, int device, sycl::queue & queue) {
+    if (planned == 0) {
+        buffer.retire(device, queue);
+        return true;
+    }
+    auto &                slot          = buffer.slot(device);
+    const size_t          kept_capacity = slot.backing_capacity;
+    ggml_sycl::mem_handle kept          = std::move(slot.backing_handle);
+    slot.backing_handle                 = {};
+    slot.backing_capacity               = 0;
+    if (buffer.ensure_buffer(planned, device, queue) == nullptr) {
+        slot.backing_handle   = std::move(kept);
+        slot.backing_capacity = kept_capacity;
+        return false;
+    }
+    if (kept.valid()) {
+        ggml_sycl::retain_handles_until_event({ std::move(kept) },
+                                              ggml_sycl_submit_marker<typename Scratch::retire_marker>(queue));
+    }
+    return true;
+}
+
 // llama.cpp-g6yk, llama.cpp-8vq2: a planned RUNTIME-zone scratch buffer is CLAIMED when its plan is published, before
 // any graph and before the compute buffers are placed. A buffer that exists only once an op asks for it is counted and
 // not reserved: the zone's free bytes can be in pieces by then (B70, Glimmer Q4_K with its drafter: 301.8 MB free and
 // no piece of the planned 253.5 MB). After a claim the buffer holds its plan. A claim a larger plan made (a rung of the
-// micro-batch ladder that lost) is given back first; a buffer an in-op growth took past an unchanged plan stays.
+// micro-batch ladder that lost) gives way to a block of the smaller plan, or stays where the zone has no piece for that
+// block beside it; a buffer an in-op growth took past an unchanged plan stays.
 template <typename Scratch>
 inline bool ggml_sycl_planned_scratch_claim(Scratch & buffer, size_t planned, int device, sycl::queue & queue) {
-    if (buffer.slot(device).claimed > planned) {
-        buffer.retire(device, queue);
+    if (buffer.slot(device).claimed > planned && !ggml_sycl_planned_scratch_replace(buffer, planned, device, queue)) {
+        return true;  // the larger block serves the smaller plan; `claimed` stays, so a later publish tries again
     }
     if (planned > buffer.capacity(device) && buffer.ensure_buffer(planned, device, queue) == nullptr) {
         return false;
@@ -8027,10 +8055,12 @@ struct ggml_backend_sycl_context {
     // several devices in one graph (llama.cpp-tf8m), and a single backing was
     // reallocated at every device switch, so its pointer never stayed put.
     struct mmvq_q8_activation_cache_t {
+        using retire_marker = ggml_sycl_mmvq_q8_retire_marker_kernel;
+
         struct slot_t {
             ggml_sycl::mem_handle backing_handle;
             size_t                backing_capacity = 0;
-            size_t                claimed = 0;  // the plan the last claim took (ggml_sycl_planned_scratch_claim)
+            size_t claimed = 0;  // the plan the last claim brought it to (ggml_sycl_planned_scratch_claim)
             planned_scratch_stats stats;
 
             // The source is named by a non-owning identity, never held: this cache
@@ -8182,6 +8212,8 @@ struct ggml_backend_sycl_context {
     // ggml_sycl_runtime_scratch_ensure). The marker kernel names the work that retires a grown backing. It serves
     // the two dense f16 dequant buffers and the host-expert MoE scatter scratch below.
     template <typename RetireMarkerKernel> struct planned_runtime_scratch_t {
+        using retire_marker = RetireMarkerKernel;
+
         explicit planned_runtime_scratch_t(const char * cohort) : cohort_id(cohort) {}
 
         const char * cohort_id;
@@ -8189,7 +8221,7 @@ struct ggml_backend_sycl_context {
         struct slot_t {
             ggml_sycl::mem_handle backing_handle;
             size_t                backing_capacity = 0;
-            size_t                claimed = 0;  // the plan the last claim took (ggml_sycl_planned_scratch_claim)
+            size_t claimed = 0;  // the plan the last claim brought it to (ggml_sycl_planned_scratch_claim)
             planned_scratch_stats stats;
         };
 

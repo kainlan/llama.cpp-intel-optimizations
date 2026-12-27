@@ -19,8 +19,16 @@
 //
 // And
 //
-//   the claim   follows a smaller plan down (a rung of the micro-batch ladder that lost), leaves a buffer an in-op growth
-//               took past an unchanged plan, and reports a plan the zone cannot meet.
+//   the claim   follows a smaller plan down (a rung of the micro-batch ladder that lost), keeps the larger block where
+//               the zone has no piece for the smaller one beside it and takes the smaller one at a later publish, leaves a
+//               buffer an in-op growth took past an unchanged plan, and reports a plan the zone cannot meet.
+//   the growth  of a claimed buffer needs its WHOLE new plan in one piece beside the old block, so a ring that is sized
+//               before the claim leaves the whole plan pending, not the shortfall.
+//   raw memory  a compute buffer neither zone holds is counted, with the hold's part told apart from a zone that was full.
+//
+// The claim helper is called here directly; only the source gates (test-sycl-mmq-src1-plan-claim-source.py) tie it to the
+// transaction. On the base tree of the change this file does not compile, so it was never seen red as a whole: the control
+// arms are what show the defect.
 //
 // The cache is a real unified_cache on the OpenCL CPU device, registered through unified_cache_register_for_queue(): no
 // GPU. No allocation's bytes are written.
@@ -31,9 +39,13 @@
 #include "common.hpp"
 #include "sycl-selector-fallback.hpp"
 #include "test-skip.h"
+#include "zone-sizing.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 // The retire marker of the claim cases, a kernel name of this binary's own. The library has kernels of the context's
 // marker names too, and the runtime may build its image for one, which records a build option the CPU compiler rejects.
@@ -161,6 +173,38 @@ alloc_handle runtime_buffer(sycl::queue & q, size_t size, bool compute) {
     return handle;
 }
 
+// The raw-placement WARNs of the counter cases, one per landing site and context.
+int g_warn_raw_full = 0;
+int g_warn_raw_hold = 0;
+
+void count_warnings(enum ggml_log_level level, const char * text, void *) {
+    if (level == GGML_LOG_LEVEL_WARN && text != nullptr) {
+        g_warn_raw_full += std::strstr(text, "found no room in the RUNTIME zone") != nullptr ? 1 : 0;
+        g_warn_raw_hold += std::strstr(text, "spills outside the arena (raw device memory)") != nullptr ? 1 : 0;
+    }
+    if (text != nullptr) {
+        fputs(text, stderr);
+    }
+}
+
+// Takes `bytes` of the named zone, or everything its largest free piece holds when that is less.
+alloc_handle zone_filler(unified_cache * cache, sycl::queue & q, vram_zone_id zid, size_t bytes) {
+    alloc_request req{};
+    req.queue                               = &q;
+    req.device                              = MOCK_DEVICE;
+    req.size                                = std::min(bytes, cache->zone_largest_free(zid));
+    req.alignment                           = 64;
+    req.intent.role                         = ggml_sycl::alloc_role::COMPUTE;
+    req.intent.category                     = ggml_sycl::runtime_category::COMPUTE;
+    req.intent.cohort_id                    = "8vq2_filler";
+    req.intent.constraints.must_device      = true;
+    req.intent.constraints.prefer_vram_zone = zid;
+    alloc_handle handle;
+    check(ggml_sycl::unified_alloc(req, &handle) && handle.vram_zone == zid && handle.zone_managed,
+          "the filler took its place in the zone");
+    return handle;
+}
+
 const char * arm_name(bool claim_all) {
     return claim_all ? "publish claims the whole plan" : "control: publish claims the Q8_1 buffer alone";
 }
@@ -280,6 +324,124 @@ void run_the_claim_cases(unified_cache * cache, sycl::queue & q) {
     claimed           = claim((RUNTIME_MB + 1) * MiB);
     check(!claimed, "a plan the zone cannot meet is reported");
     check(capacity() == held, "and the buffer keeps what it held");
+
+    const auto give_back = [&]() {
+        buffer.release();
+        q.wait();
+        (void) ggml_sycl::drain_retained_handles(true);
+    };
+
+    // A smaller plan with less room in one piece than it needs beside the block it replaces (llama.cpp-8vq2 review S3).
+    give_back();
+    claimed = claim(500 * MiB);
+    check(claimed, "a 500 MiB claim");
+    claimed = claim(400 * MiB);
+    check(claimed && capacity() >= 500 * MiB, "no piece for 400 MiB beside it: the 500 MiB block stays and serves");
+
+    give_back();
+    claimed = claim(300 * MiB);
+    check(claimed, "a 300 MiB claim");
+    {
+        alloc_handle filler =
+            zone_filler(cache, q, vram_zone_id::RUNTIME, cache->zone_available(vram_zone_id::RUNTIME) - 100 * MiB);
+        claimed = claim(200 * MiB);
+        check(claimed && capacity() >= 300 * MiB, "a full zone: the 300 MiB block stays and serves the 200 MiB plan");
+        check(ggml_sycl::unified_free(filler), "the filler went back");
+    }
+    claimed = claim(200 * MiB);
+    check(claimed && capacity() >= 200 * MiB && capacity() < 300 * MiB, "a later publish takes the smaller block");
+    give_back();
+    check(cache->zone_used(vram_zone_id::RUNTIME) == base, "and the zone is as it was");
+}
+
+// The ring is sized before a publish's claims, from what is still pending in the zone (llama.cpp-8vq2 review S1). A
+// buffer short of its plan needs the whole plan: the new block is taken while the old one is live.
+void run_the_growth_case(unified_cache * cache, sycl::queue & q) {
+    printf("the growth of a claimed buffer:\n");
+    for (const bool whole : { true, false }) {
+        ggml_backend_sycl_context::planned_runtime_scratch_t<claim_case_retire_marker> buffer{ "8vq2_growth_case" };
+        check(ggml_sycl_planned_scratch_claim(buffer, 20 * MiB, MOCK_DEVICE, q), "a 20 MiB claim");
+
+        ggml_sycl::zone_scratch_set plan;
+        ggml_sycl::zone_scratch_set holds;
+        plan.dequant_f16_src0  = 40 * MiB;
+        holds.dequant_f16_src0 = buffer.capacity(MOCK_DEVICE);
+        const size_t drawn     = ggml_sycl::zone_model_scratch_drawn(plan, &holds, 1, 1).dense;
+        const size_t pending   = 40 * MiB - (whole ? drawn : std::min<size_t>(40 * MiB, holds.dequant_f16_src0));
+
+        // The ring: everything but what was said to be pending.
+        alloc_handle ring =
+            zone_filler(cache, q, vram_zone_id::RUNTIME, cache->zone_available(vram_zone_id::RUNTIME) - pending);
+        const bool met = ggml_sycl_planned_scratch_claim(buffer, 40 * MiB, MOCK_DEVICE, q);
+        if (whole) {
+            check(met && buffer.capacity(MOCK_DEVICE) >= 40 * MiB, "whole or nothing pending: the grown plan is met");
+        } else {
+            check(!met, "control: the shortfall alone pending, and the grown plan is refused");
+        }
+        check(ggml_sycl::unified_free(ring), "the ring went back");
+        buffer.release();
+        q.wait();
+        (void) ggml_sycl::drain_retained_handles(true);
+    }
+}
+
+// A compute buffer neither zone holds lands in raw device memory, with or without the hold's doing, and both are counted
+// so the realized check charges the rung for them (llama.cpp-8vq2 review S2).
+void run_the_raw_placement_cases(unified_cache * cache, sycl::queue & q) {
+    printf("a compute buffer no zone holds:\n");
+    ggml_log_set(count_warnings, nullptr);
+    const size_t kv_base      = cache->zone_used(vram_zone_id::KV);
+    const size_t runtime_base = cache->zone_used(vram_zone_id::RUNTIME);
+    for (const bool claim_all : { true, false }) {
+        printf(" %s:\n", arm_name(claim_all));
+        g_warn_raw_full = 0;
+        g_warn_raw_hold = 0;
+        dense_scratch                    target;
+        const planned_dense_scratch_plan plan = target_plan();
+        // As the run's publish: the claims, then the hold, then the epoch.
+        target.publish(plan, claim_all, q);
+        ggml_sycl::unified_cache_begin_planned_hold_epoch(MOCK_DEVICE, target.owner, 512, 0);
+        alloc_handle kv   = zone_filler(cache, q, vram_zone_id::KV, SIZE_MAX);
+        // With the claims: 100 MiB of the RUNTIME zone free, so a 150 MiB buffer is over every free piece. Without them
+        // the hold is what keeps a buffer out that the free bytes would serve.
+        const size_t left = claim_all ? 100 * MiB : 300 * MiB;
+        alloc_handle rest =
+            zone_filler(cache, q, vram_zone_id::RUNTIME, cache->zone_available(vram_zone_id::RUNTIME) - left);
+
+        alloc_handle first  = runtime_buffer(q, 150 * MiB, true);
+        alloc_handle second = runtime_buffer(q, 150 * MiB, true);
+        check(!first.zone_managed && !second.zone_managed, "both buffers are in raw device memory");
+
+        ggml_sycl::planned_hold_spill_totals totals;
+        ggml_sycl::unified_cache_get_recent_planned_hold_spills(MOCK_DEVICE, target.owner, &totals);
+        if (claim_all) {
+            check(totals.raw_full_count == 2 && totals.raw_full_bytes >= 300 * MiB,
+                  "counted as two raw placements of a full zone");
+            check(totals.raw_count == 0 && totals.arena_count == 0 && totals.zone_full_count == 0,
+                  "and as nothing else");
+            check(g_warn_raw_full == 1 && g_warn_raw_hold == 0, "warned once, as a full zone");
+        } else {
+            check(totals.raw_count == 2 && totals.raw_full_count == 0, "control: counted as the hold's raw spills");
+            check(g_warn_raw_hold == 1 && g_warn_raw_full == 0, "warned once, as the hold's spill");
+        }
+        ggml_sycl::planned_hold_spill_totals taken;
+        ggml_sycl::unified_cache_take_planned_hold_spills(MOCK_DEVICE, target.owner, &taken);
+        check(taken.raw_full_count == totals.raw_full_count && taken.raw_count == totals.raw_count,
+              "the owner's take hands them over");
+        ggml_sycl::unified_cache_get_recent_planned_hold_spills(MOCK_DEVICE, target.owner, &totals);
+        check(totals.raw_full_count == 0 && totals.raw_count == 0, "and clears them");
+
+        check(ggml_sycl::unified_free(first) && ggml_sycl::unified_free(second) && ggml_sycl::unified_free(rest) &&
+                  ggml_sycl::unified_free(kv),
+              "the buffers went back");
+        // A publish restarts the counts.
+        ggml_sycl::unified_cache_begin_planned_hold_epoch(MOCK_DEVICE, target.owner, 1024, 0);
+    }
+    ggml_log_set(nullptr, nullptr);
+    q.wait();
+    (void) ggml_sycl::drain_retained_handles(true);
+    check(cache->zone_used(vram_zone_id::KV) == kv_base && cache->zone_used(vram_zone_id::RUNTIME) == runtime_base,
+          "both zones are as they were");
 }
 
 }  // namespace
@@ -324,6 +486,8 @@ int main(int, char ** argv) {
             }
         }
         run_the_claim_cases(cache, q);
+        run_the_growth_case(cache, q);
+        run_the_raw_placement_cases(cache, q);
         q.wait();
         (void) ggml_sycl::drain_retained_handles(true);
     }

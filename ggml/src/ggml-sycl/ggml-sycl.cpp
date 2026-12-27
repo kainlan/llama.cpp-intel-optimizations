@@ -20464,7 +20464,7 @@ static bool ggml_sycl_hold_spill_fit(const ggml_sycl_hold_fit_query & q, ggml_sy
         if (q.rung_live) {
             ggml_sycl::planned_hold_spill_totals totals;
             ggml_sycl::unified_cache_get_recent_planned_hold_spills(q.device, q.owner, &totals);
-            held_out = totals.raw_count != 0;
+            held_out = totals.raw_count != 0 || totals.raw_full_count != 0;
         }
         // The micro-batch the load measured the term at: it places the room of a plan that named none, and bounds the
         // credit of a rung without a record of its own, which a placed micro-batch above it does not. The rung and
@@ -20585,14 +20585,16 @@ static bool ggml_sycl_check_hold_spill_realized(int        device,
         probe_mode,
         "[SYCL-PLAN] runtime context update rejected: at n_ubatch=%u the compute buffers the planned dense scratch "
         "keeps out of the RUNTIME zone (worst case %.1f MB, with any prefill-ring bytes neither the planned room nor "
-        "a loan covers; %llu request(s) totalling %.1f MB were held out and now live outside the arena) leave device "
-        "%d %.1f MB free (of %.1f MB free before them), under the %.1f MB driver headroom the arena expects; "
+        "a loan covers; %llu request(s) totalling %.1f MB were held out or found the zones full and now live outside "
+        "the arena) leave device %d %.1f MB free (of %.1f MB free before them), under the %.1f MB driver headroom the "
+        "arena expects; "
         "a smaller -ub keeps those buffers in the zone; terms: plan=%.1f MB request=%.1f MB request_credited=%d "
         "kv_room=%.1f MB ring_uncovered=%.1f MB compute_room=%.1f MB@%u (measured@%u)\n",
-        n_ubatch, a.demand / mb, (unsigned long long) spill_totals.raw_count, spill_totals.raw_bytes / mb, device,
-        free_after / mb, a.free_before / mb, kSyclArenaMinExternalHeadroomBytes / mb, a.terms.plan / mb,
-        a.terms.request / mb, a.terms.request_credited ? 1 : 0, a.terms.kv_room / mb, a.terms.ring_uncovered / mb,
-        a.compute_room_bytes / mb, a.compute_room_n_ubatch, a.compute_room_measured_n_ubatch);
+        n_ubatch, a.demand / mb, (unsigned long long) (spill_totals.raw_count + spill_totals.raw_full_count),
+        (spill_totals.raw_bytes + spill_totals.raw_full_bytes) / mb, device, free_after / mb, a.free_before / mb,
+        kSyclArenaMinExternalHeadroomBytes / mb, a.terms.plan / mb, a.terms.request / mb,
+        a.terms.request_credited ? 1 : 0, a.terms.kv_room / mb, a.terms.ring_uncovered / mb, a.compute_room_bytes / mb,
+        a.compute_room_n_ubatch, a.compute_room_measured_n_ubatch);
     return false;
 }
 
@@ -21806,7 +21808,8 @@ static ggml_sycl::zone_scratch_totals ggml_sycl_scratch_drawn_by_others(int     
 // The recorded owner is the context that set its part last: the spill counters, the rung records and the WARN latches
 // are its, and a change of owner restarts them. A draft that is announced and not loaded holds a part no context owns
 // (unified_cache_hold_announced_draft_scratch): it has no context to claim from, so this hold is all that keeps its
-// room.
+// room. A backend context that publishes no plan (an image projector's) claims nothing either, and its graph-entry walks
+// hold the device's plan as a part of its own (llama.cpp-i46n).
 //
 // A model whose file has an MTP head runs two contexts on one device, one after the other in one thread, and each holds
 // its own buffers. The load says so (planned_load_term::DENSE_SCRATCH_CONTEXTS). Until the draft's context is opened its
@@ -22955,13 +22958,15 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     }
     dense_scratch_runtime_bytes -= std::min(dense_scratch_runtime_bytes, scratch_drawn.dense);
     // llama.cpp-8vq2: and what this context claimed of its own model's set at an earlier publish is out of it too.
+    // Whole or nothing per buffer, as the hold counts them: growth takes the new block while the old one is live, so a
+    // buffer short of its plan still needs the whole plan.
     const ggml_sycl::zone_scratch_set own =
         ggml_sycl::unified_cache_get_planned_model_scratch(ctx->device, current_token.owner).set;
-    const size_t own_dense_held = ggml_sycl::zone_saturating_add(
-        std::min(own.mmq_src1, ctx->mmvq_q8_activation_cache.capacity(ctx->device)),
-        ggml_sycl::zone_saturating_add(
-            std::min(own.dequant_f16_src0, ctx->dequant_f16_src0_scratch.capacity(ctx->device)),
-            std::min(own.dequant_f16_src1, ctx->dequant_f16_src1_scratch.capacity(ctx->device))));
+    ggml_sycl::zone_scratch_set own_held;
+    own_held.mmq_src1           = ctx->mmvq_q8_activation_cache.capacity(ctx->device);
+    own_held.dequant_f16_src0   = ctx->dequant_f16_src0_scratch.capacity(ctx->device);
+    own_held.dequant_f16_src1   = ctx->dequant_f16_src1_scratch.capacity(ctx->device);
+    const size_t own_dense_held = ggml_sycl::zone_model_scratch_drawn(own, &own_held, 1, 1).dense;
     dense_scratch_runtime_bytes -= std::min(dense_scratch_runtime_bytes, own_dense_held);
 
     // llama.cpp-ibj0: the PP MoE oneDNN scratch ring was sized at model load
@@ -23005,16 +23010,16 @@ static ggml_sycl_txn_result ggml_sycl_run_runtime_context_transaction(ggml_backe
     // below, so the ring's KV-zone part is admitted against the budget it is
     // charged to.
     ring_kv_zone.budget_room_bytes = ggml_sycl_device_vram_budget_room(next_plan, ctx->device);
-    // The dense scratch planned above lives in the RUNTIME zone too (the other models' sets are in the figure too; a
-    // set already materialized is counted twice, like the pools below: conservative), so the ring leaves it that room.
+    // The dense scratch planned above lives in the RUNTIME zone too (the other models' sets are in the figure too; what
+    // the other contexts and this one hold already is taken off above), so the ring leaves it that room.
     ring_kv_zone.runtime_pending_bytes += dense_scratch_runtime_bytes;
     ring_kv_zone.pending_terms.dense_scratch_bytes = dense_scratch_runtime_bytes;
     ring_kv_zone.dense_at_txn_start_bytes          = dense_at_txn_start_bytes;
     // Each summand below is recorded by name for the ring refusal's term line. A summand read from a getter is taken
     // back out of the sum, so the record is the bytes that were added, not a second read of a value that may move.
     // The load's planned compute term (llama.cpp-p6i0) is the room the scheduler's compute buffer takes in the RUNTIME
-    // zone after this transaction, so the ring leaves it too. A re-publish while the buffer is live counts it twice,
-    // like the dense scratch above: conservative.
+    // zone after this transaction, so the ring leaves it too. A re-publish while the buffer is live counts it twice:
+    // conservative.
     ring_kv_zone.runtime_pending_bytes += ggml_sycl::unified_cache_get_planned_compute_term_bytes(ctx->device);
     ring_kv_zone.pending_terms.compute_term_bytes =
         ring_kv_zone.runtime_pending_bytes - ring_kv_zone.pending_terms.sum();
@@ -63665,15 +63670,19 @@ void ggml_backend_sycl_context::log_planned_scratch_stats() {
         // so the planned scratch could still be materialized). Taken here, so the count is per context.
         ggml_sycl::planned_hold_spill_totals hold_spills;
         ggml_sycl::unified_cache_take_planned_hold_spills(dev, planned_scratch_owner, &hold_spills);
-        if (hold_spills.raw_count != 0 || hold_spills.arena_count != 0 || hold_spills.zone_full_count != 0) {
-            // Split by where the buffer landed: RAW is outside the arena (eats the driver headroom), the KV zone is
-            // inside it, either because the hold kept the buffer out of the RUNTIME zone (kv_zone) or because that zone
-            // was full (kv_zone_full). These are the finished context's own counts: a publish restarts them.
+        if (hold_spills.raw_count != 0 || hold_spills.raw_full_count != 0 || hold_spills.arena_count != 0 ||
+            hold_spills.zone_full_count != 0) {
+            // Split by where the buffer landed: RAW is outside the arena (eats the driver headroom), there because the
+            // hold kept it out (raw) or because neither zone had room (raw_zone_full); the KV zone is inside it, either
+            // because the hold kept the buffer out of the RUNTIME zone (kv_zone) or because that zone was full
+            // (kv_zone_full). These are the finished context's own counts: a publish restarts them.
             GGML_LOG_WARN(
-                "[SCRATCH-STATS] device=%d hold_spills_raw=%llu hold_spills_raw_bytes=%.1f KB hold_spills_kv_zone=%llu "
+                "[SCRATCH-STATS] device=%d hold_spills_raw=%llu hold_spills_raw_bytes=%.1f KB "
+                "hold_spills_raw_zone_full=%llu hold_spills_raw_zone_full_bytes=%.1f KB hold_spills_kv_zone=%llu "
                 "hold_spills_kv_zone_bytes=%.1f KB hold_spills_kv_zone_full=%llu hold_spills_kv_zone_full_bytes=%.1f "
                 "KB\n",
                 dev, (unsigned long long) hold_spills.raw_count, hold_spills.raw_bytes / 1024.0,
+                (unsigned long long) hold_spills.raw_full_count, hold_spills.raw_full_bytes / 1024.0,
                 (unsigned long long) hold_spills.arena_count, hold_spills.arena_bytes / 1024.0,
                 (unsigned long long) hold_spills.zone_full_count, hold_spills.zone_full_bytes / 1024.0);
         }

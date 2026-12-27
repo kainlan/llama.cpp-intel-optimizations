@@ -5579,14 +5579,20 @@ three dense buffers at their whole plan when it publishes (`ggml_sycl_dense_scra
 `ggml_sycl_claim_planned_dense_scratch`), before any graph records and before the compute buffers are placed, as it has
 claimed the Q8_1 buffer since `llama.cpp-g6yk`. A compute buffer that no free piece of the zone then holds takes the KV
 zone (below). The same failure without a drafter: Qwen3.8-27B Q4_K_M with its image projector, 267.7 MB free in a
-851.2 MB zone and no piece of the 170.0 MB weight copy. A claim made by a larger micro-batch rung that lost is given back by the next publish, and the context's teardown releases the
-claims. A claim the zone cannot meet is a WARN, and the hold covers it: the hold's figure is the plan of every buffer
-still short of it, so it remains for a failed claim and for a draft that is announced and not yet loaded, which has no
-context to claim from. The ring re-plan's pending demand leaves out what the context itself claimed at an earlier
-publish, as it leaves out the other contexts' claims. One accounting follows: claimed bytes are occupied, not held, so a
-compute buffer they push out counts as a zone-full placement (`hold_spills_kv_zone_full`) and not as a hold spill. A raw
-one (the KV zone full too) is counted by neither, so the realized check credits that rung's planned compute room as it
-does for any other zone-full spill.
+851.2 MB zone and no piece of the 170.0 MB weight copy. A claim made by a larger micro-batch rung that lost is given
+back by the next publish, which takes the smaller block BEFORE it gives the larger one back
+(`ggml_sycl_planned_scratch_replace`): a retired block is free only once its marker has passed and the drain has run.
+Where no piece of the zone holds the smaller block beside the larger one, the larger one stays and serves, and a later
+publish tries again. The context's teardown releases the claims. A claim the zone cannot meet is a WARN, and the hold
+covers it: the hold's figure is the plan of every buffer still short of it, so it remains for a failed claim and for a
+draft that is announced and not yet loaded, which has no context to claim from. It also remains for a backend context
+that publishes no plan (an image projector's): its graph-entry walks hold the device's plan, which that context does not
+claim (`llama.cpp-i46n`). The ring re-plan's pending demand leaves out what the context itself claimed at an earlier
+publish, as it leaves out the other contexts' claims; a buffer short of its plan is pending whole, because growth takes
+the new block while the old one is live. One accounting follows: claimed bytes are occupied, not held, so a compute
+buffer they push out counts as a zone-full placement (`hold_spills_kv_zone_full`) and not as a hold spill. A raw one
+(the KV zone full too) has a count of its own (`hold_spills_raw_zone_full`), and the realized check charges the rung for
+it as for a hold spill.
 
 A compute buffer that the RUNTIME zone will not serve lands in the arena's KV zone, not in raw device memory. The
 zone is a fixed 512 MB by default (`GGML_SYCL_RUNTIME_ARENA_MB`, raised only to the planned PP/MoE/dense requirement),
@@ -5613,14 +5619,15 @@ step must stay unreachable for this class). Only the unflagged class (a model lo
 
 A compute buffer the RUNTIME zone did not serve is not silent, and is counted by where it landed: in the KV zone because
 the hold kept it out (`unified_cache_note_planned_hold_spill`, in-arena), in the KV zone because the zone was simply full
-(`unified_cache_note_zone_full_kv_placement`), or RAW (outside the arena, which is what eats the headroom; counted at
-the raw exit once the raw allocation is made, so a spill the raw gate refuses is not one). The first
-one of each kind per context is a WARN naming the requester tag and the bytes; the counts are taken at teardown and
-printed as `hold_spills_raw` / `hold_spills_kv_zone` / `hold_spills_kv_zone_full` (with bytes) in the `[SCRATCH-STATS]`
-line, whichever of the three is non-zero. The counters restart at every publish, so the figures a finished context
-prints are its own and not the auto-ubatch ladder's (the once-only WARN latches do not restart). Each flagged scheduler
-compute buffer also prints one line as it is allocated, `[SCRATCH-STATS] device=D compute_buffer=<buffer type name>
-size=<MB> zone=<kv|runtime|...|raw|host-pinned> planned_compute_term=<MiB>` (`ggml_sycl_log_compute_buffer_landing`), so
+(`unified_cache_note_zone_full_kv_placement`), or RAW (outside the arena, which is what eats the headroom), there
+because the hold kept it out or because neither zone had room (`unified_cache_note_zone_full_raw_placement`). A raw
+placement is counted at the raw exit once the allocation is made, so a spill the raw gate refuses is not one, and only
+with an active arena. The first one of each kind per context is a WARN naming the requester tag and the bytes; the
+counts are taken at teardown and printed as `hold_spills_raw` / `hold_spills_raw_zone_full` / `hold_spills_kv_zone` /
+`hold_spills_kv_zone_full` (with bytes) in the `[SCRATCH-STATS]` line, whichever of the four is non-zero. The counters
+restart at every publish, so the figures a finished context prints are its own and not the auto-ubatch ladder's (the
+once-only WARN latches do not restart). Each flagged scheduler compute buffer also prints one line as it is allocated,
+`[SCRATCH-STATS] device=D compute_buffer=<buffer type name> size=<MB> zone=<kv|runtime|...|raw|host-pinned> planned_compute_term=<MiB>` (`ggml_sycl_log_compute_buffer_landing`), so
 a throughput difference between two builds can be attributed to where
 a buffer physically sits. A buffer the arena placed is logged where it is placed; one nothing in the arena placed is
 placed by the legacy path in the allocator, which logs the buffer it makes, so the line names the FINAL landing (raw
