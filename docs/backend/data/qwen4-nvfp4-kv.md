@@ -131,7 +131,8 @@ pooled. Archive `measurements/q4i-9bww-c3f7ce8f4b/recall2`.
 Default for Qwen4 (llama.cpp-9bww): with neither `-ctk` nor `-ctv`, the common tools give a `qwen4exp` model NVFP4
 for K and V when the KV is on a SYCL device, flash attention is not disabled and the split is not `-sm tensor`, and
 say so at WARN. Naming either flag turns the default off, and the one not named is F16, so `-ctk f16` alone gives an
-F16 cache. A draft or MTP context is F16 unless `-ctkd`/`-ctvd` say otherwise. `llama-bench`, which has its own
+F16 cache. A draft or MTP context is F16 unless `-ctkd`/`-ctvd` say otherwise;
+`examples/speculative` alone chooses the draft's types as it does the target's. `llama-bench`, which has its own
 `-ctk`, and the library API stay F16. `common_params_kv_cache_types` (`common/common.cpp`) is the one place that
 decides, and `tests/test-kv-type-default.cpp` pins it. A session saved with an F16 cache is restored with `-ctk f16`.
 
