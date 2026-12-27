@@ -1349,6 +1349,12 @@ if (Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-moe-expert-scale-usage-source.py --self-test)
     set_tests_properties(test-sycl-moe-expert-scale-usage-source PROPERTIES
         LABELS "sycl;moe;registry;source;source-contract;hostonly;python" TIMEOUT 30)
+    # The dispatcher, the fusion, the buffer walks and the planner ask the dense route record, and nothing applies a
+    # route rule beside it (llama.cpp-17wy). WITH --self-test so each pin is proven to catch its mutant.
+    add_test(NAME test-sycl-dense-route-readers-source
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test-sycl-dense-route-readers-source.py --self-test)
+    set_tests_properties(test-sycl-dense-route-readers-source PROPERTIES
+        LABELS "sycl;source;source-contract;hostonly;python" TIMEOUT 30)
     # llama.cpp-qeld: this gate sat unregistered, so nothing noticed when the h9uv
     # weight_ext split (ed8ef61b3) moved the fields it pins. Text-only, no device.
     add_test(NAME test-sycl-moe-ptr-table-retention-source
