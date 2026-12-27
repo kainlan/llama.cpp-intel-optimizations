@@ -791,6 +791,9 @@ def stub_sources(tree):
 
 # Sources with a GGML_USE_SYCL guard inside main, each with the reason the part outside the guard is a test of its own.
 GUARDS_IN_MAIN_ALLOWED = {
+    "tests/test-llama-fused-kv-rows.cpp":
+        "every case but one runs on a fake device in any build; case_quantized_device_kv tests the KV buffer type that "
+        "llama-kv-cache.cpp picks only under the same guard",
     "tests/test-mmq-soa.cpp":
         "the guard's #else is the skip stub, returning LLAMA_TEST_EXIT_SKIP; nothing else in main but a banner runs "
         "without the define (and no target builds the file today)",
