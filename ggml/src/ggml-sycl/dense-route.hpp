@@ -227,6 +227,60 @@ int64_t ggml_sycl_dense_route_f16_from_rows(ggml_sycl_dense_route_facts f, probe
     return 0;
 }
 
+// What the zone plan knows of a weight. It has no graph node, so the facts a node answers are taken as those of the
+// common product: F32 in and out, dense operands, the default precision, the weight whole on the device.
+struct ggml_sycl_dense_planned_weight {
+    ggml_type    wtype = GGML_TYPE_COUNT;
+    int64_t      k     = 0;
+    int64_t      n     = 0;
+    const char * name  = "";
+
+    bool     plain_2d     = false;
+    bool     mmq_admitted = false;  // the oneDNN PP admission for the MMQ types
+    bool     f16_claim    = false;  // mmq_dequant_f16_plan_claims
+    bool     ordinary_f16 = false;  // the router's own f16 arm reads it: the unified kernel's and the AOS claim
+    uint32_t off          = 0;      // as in ggml_sycl_dense_route_facts
+};
+
+// Only the routes that read the f16 slots answer yes: any other may turn out not to serve on this device or in this
+// graph, and then the slots are read after all.
+struct ggml_sycl_dense_planned_probe {
+    const ggml_sycl_dense_planned_weight & w;
+    int64_t                                min_rows;  // the oneDNN PP batch floor, or 1 to leave it out
+
+    bool serves(ggml_sycl_dense_route route, int64_t rows) const {
+        const bool f16_route = route == GGML_SYCL_DENSE_ROUTE_PROMPT_INT8 ||
+                               route == GGML_SYCL_DENSE_ROUTE_PROMPT_F16 || route == GGML_SYCL_DENSE_ROUTE_F16_ARM;
+        return f16_route && w.mmq_admitted && rows >= min_rows;
+    }
+
+    ggml_layout_mode layout() const { return GGML_LAYOUT_AOS; }
+
+    bool f16_claim() const { return w.f16_claim; }
+
+    bool ordinary_f16(int64_t /*rows*/) const { return w.ordinary_f16; }
+};
+
+// The fewest rows at which a product of the weight may read the f16 dequant slots, of 1 to max_rows, or 0 if none does.
+inline int64_t ggml_sycl_dense_planned_f16_from_rows(const ggml_sycl_dense_planned_weight & w,
+                                                     int64_t                                max_rows,
+                                                     int64_t                                min_rows) {
+    ggml_sycl_dense_route_facts f;
+    f.wtype             = w.wtype;
+    f.k                 = w.k;
+    f.n                 = w.n;
+    f.name              = w.name;
+    f.plain_2d          = w.plain_2d;
+    f.dense_mul_mat     = true;
+    f.contiguous_weight = true;
+    f.dense_operands    = true;
+    f.whole_weight      = true;
+    f.resident          = true;
+    f.default_precision = true;
+    f.off               = w.off;
+    return ggml_sycl_dense_route_f16_from_rows(f, ggml_sycl_dense_planned_probe{ w, min_rows }, max_rows);
+}
+
 // The route picked at each row count of 1 to max_rows, as "1 ordinary, 2-15 mmvq-rows, 16-512 f16-arm".
 template <typename probe_t>
 std::string ggml_sycl_dense_route_describe(ggml_sycl_dense_route_facts f, probe_t && probe, int64_t max_rows) {

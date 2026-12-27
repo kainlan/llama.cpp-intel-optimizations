@@ -67,6 +67,8 @@
 #    include <unistd.h>
 #endif
 
+struct ggml_sycl_dense_planned_weight;
+
 namespace ggml_sycl {
 
 struct onednn_scratch_token;
@@ -564,6 +566,10 @@ struct placement_lazy_table_info {
 // which is indistinguishable from the reclaim genuinely being zero. Shared so
 // there is one place for that to be right.
 std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vector<placement_tensor_info> & inventory);
+
+// What the dense route record (dense-route.hpp) is asked about a weight when its scratch is planned. False for a weight
+// with no shape and for an expert stack, whose workspace is its own.
+bool unified_cache_dense_planned_weight(const placement_tensor_info & item, ggml_sycl_dense_planned_weight & w);
 
 // Per-device VRAM budget for multi-GPU placement planning.
 struct device_budget {

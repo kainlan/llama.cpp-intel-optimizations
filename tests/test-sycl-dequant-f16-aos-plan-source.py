@@ -253,6 +253,8 @@ def check(srcs):
     backend_code = strip_comments(srcs["backend"])
     convert_code = strip_comments(srcs["convert"])
     adapter = squash(function_body(strip_comments(srcs["cache"]), "unified_cache_adapt_zone_inventory("))
+    # The claim the adapter's mark is made on: the helper that states a weight to the dense route record.
+    planned = squash(function_body(strip_comments(srcs["cache"]), "bool unified_cache_dense_planned_weight("))
     predicate = squash(function_body(types_code, "inline bool dense_pp_route_is_f16_dequant_arm("))
     claims = squash(function_body(types_code, "inline bool aos_dequant_f16_plan_claims("))
     mmq_list = function_body(types_code, "inline bool dense_pp_route_prefers_f16_dequant_arm(ggml_type type) {")
@@ -297,22 +299,22 @@ def check(srcs):
         term in claims for term in (
             "quantized", "!is_head", "!is_expert", "dequant_supported",
             "dense_mul_mat_type_supported(type)", "dense_pp_route_is_f16_dequant_arm(type)"))
-    results["the adapter asks the shared claim"] = "aos_dequant_f16_plan_claims(" in adapter
+    results["the adapter asks the shared claim"] = "aos_dequant_f16_plan_claims(" in planned
     results["the adapter asks the router's dequant-support function"] = (
-        "onednn_woq::supports_dequant_fp16(item.type)" in adapter)
+        "onednn_woq::supports_dequant_fp16(item.type)" in planned)
     # The head is classified ONCE, in common.hpp, and both the adapter and the router helper call it, so the head the
     # plan leaves out is the head the router keeps on MMQ.
     results["the adapter classifies the head by usage and the tied-embedding classifier, and passes it"] = (
         nows("infer_tensor_usage(name) == tensor_usage::OUTPUT_WEIGHT") in head_fn
         and nows("ggml_sycl_is_canonical_tied_embedding_name(name)") in head_fn
-        and nows("const bool lm_head = ggml_sycl_weight_is_output_head(item.name.c_str());") in nows(adapter)
-        and re.search(r"aos_dequant_f16_plan_claims\([^;]*lm_head[^;]*\)", adapter) is not None)
+        and nows("const bool lm_head = ggml_sycl_weight_is_output_head(item.name.c_str());") in nows(planned)
+        and re.search(r"aos_dequant_f16_plan_claims\([^;]*lm_head[^;]*\)", planned) is not None)
     results["the adapter passes the expert flag to the claim"] = (
-        re.search(r"aos_dequant_f16_plan_claims\([^;]*is_expert[^;]*\)", adapter) is not None)
+        re.search(r"aos_dequant_f16_plan_claims\([^;]*is_expert[^;]*\)", planned) is not None)
     results["the unified kernel's mark excludes expert stacks"] = (
-        "shaped && !is_expert && unified_kernel_serves_type(item.type)" in adapter
+        "!is_expert && unified_kernel_serves_type(item.type)" in planned
         and "is_expert = expert_tensor_role_from_tensor_name(item.name.c_str()) != expert_tensor_role::UNKNOWN"
-        in adapter)
+        in planned)
     results["the mark honours the oneDNN PP scratch (type enablement AND admission)"] = (
         "pp_scratch_type_enabled = onednn_pp_unified_scratch_enabled(item.type) &&"
         " ggml_sycl_onednn_pp_type_admitted(item.type)" in adapter)
@@ -330,13 +332,13 @@ def check(srcs):
             "dense_pp_route_prefers_f16_dequant_arm(type)"))
     results["the adapter asks the MMQ claim with the head, expert, matrix and dequant flags"] = nows(
         "mmq_dequant_f16_plan_claims(item.type, quantized, lm_head, is_expert, is_matrix, dequant_supported)"
-    ) in nows(adapter)
+    ) in nows(planned)
     results["the adapter's matrix flag is a 2-D weight"] = (
-        nows("const bool is_matrix = item.ne[2] <= 1 && item.ne[3] <= 1;") in nows(adapter))
+        nows("const bool is_matrix = item.ne[2] <= 1 && item.ne[3] <= 1;") in nows(planned))
     results["the MMQ claim is gated on its own PP admission and feeds the if-unsupplied block"] = (
-        re.search(r"constboolmmq_dequant_type=mmq_dequant_f16_plan_claims\([^;]*\)&&"
-                  r"ggml_sycl_onednn_pp_mmq_types_admitted\(item\.type\);", nows(adapter)) is not None
-        and nows("if (unified_dequant_type || aos_dequant_type || mmq_dequant_type) {") in nows(adapter))
+        nows("w.mmq_admitted = dense_pp_route_prefers_f16_dequant_arm(item.type) && "
+             "ggml_sycl_onednn_pp_mmq_types_admitted(item.type);") in nows(planned)
+        and nows("ggml_sycl_dense_planned_f16_from_rows(planned,") in nows(adapter))
     results[RECORD_ASKED] = serves == nows(
         "{ return src0 && src1 && ggml_sycl_dense_route_accepts(GGML_SYCL_DENSE_ROUTE_F16_ARM, "
         "ggml_sycl_dense_facts(nullptr, src0, src1, dst), "
@@ -550,8 +552,8 @@ if args.self_test:
         ("the adapter passes the expert flag to the claim", "cache", "lm_head, is_expert, dequant_supported",
          "lm_head, false, dequant_supported"),
         ("the unified kernel's mark excludes expert stacks", "cache",
-         "shaped && !is_expert && unified_kernel_serves_type(item.type)",
-         "shaped && unified_kernel_serves_type(item.type)"),
+         "!is_expert && unified_kernel_serves_type(item.type)",
+         "unified_kernel_serves_type(item.type)"),
         ("the mark honours the oneDNN PP scratch (type enablement AND admission)", "cache",
          "onednn_pp_unified_scratch_enabled(item.type) && ggml_sycl_onednn_pp_type_admitted(item.type);",
          "onednn_pp_unified_scratch_enabled(item.type);"),
@@ -591,12 +593,13 @@ if args.self_test:
         ("the adapter asks the MMQ claim with the head, expert, matrix and dequant flags", "cache",
          "lm_head, is_expert, is_matrix, dequant_supported", "lm_head, is_expert, true, dequant_supported"),
         ("the adapter's matrix flag is a 2-D weight", "cache",
-         "const bool is_matrix = item.ne[2] <= 1 && item.ne[3] <= 1;", "const bool is_matrix = true;"),
+         # The planned-weight helper's line, told from the adapter's own by the statement after it.
+         "const bool is_matrix = item.ne[2] <= 1 && item.ne[3] <= 1; w.wtype = item.type;",
+         "const bool is_matrix = true; w.wtype = item.type;"),
         ("the MMQ claim is gated on its own PP admission and feeds the if-unsupplied block", "cache",
-         "&& ggml_sycl_onednn_pp_mmq_types_admitted(item.type);", ";"),
+         "ggml_sycl_onednn_pp_mmq_types_admitted(item.type);", "true;"),
         ("the MMQ claim is gated on its own PP admission and feeds the if-unsupplied block", "cache",
-         "if (unified_dequant_type || aos_dequant_type || mmq_dequant_type) {",
-         "if (unified_dequant_type || aos_dequant_type) {"),
+         "ggml_sycl_dense_planned_f16_from_rows(planned,", "ggml_sycl_planned_renamed(planned,"),
         (RECORD_ASKED, "backend",
          "ggml_sycl_dense_probe{ nullptr, src0, src1, dst, device, nullptr, layout }",
          "ggml_sycl_dense_probe{ nullptr, src0, src1, dst, device, nullptr }"),

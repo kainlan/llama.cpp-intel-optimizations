@@ -358,6 +358,82 @@ static void test_scratch_covers_a_decline() {
     CHECK(declines > 0, "no route declined");
 }
 
+// The plan reserves the f16 dequant slots of a weight when one of the claims holds or a prompt route can serve it.
+static void test_planned_f16() {
+    for (const shape_t & shape : shapes) {
+        for (const ggml_type wtype : types) {
+            for (int bits = 0; bits < 16; ++bits) {
+                ggml_sycl_dense_planned_weight w;
+                w.wtype        = wtype;
+                w.k            = shape.k;
+                w.n            = shape.n;
+                w.name         = shape.name;
+                w.plain_2d     = (bits & 1) != 0;
+                w.mmq_admitted = (bits & 2) != 0;
+                w.f16_claim    = (bits & 4) != 0 && w.plain_2d;
+                w.ordinary_f16 = (bits & 8) != 0;
+                const bool arm =
+                    w.mmq_admitted && w.f16_claim && ggml_sycl::dense_pp_route_prefers_f16_dequant_arm(wtype);
+                const bool prompt_shape =
+                    ggml_sycl_dense_prompt_shape_of(w.k, w.n, w.name) != GGML_SYCL_DENSE_PROMPT_NONE;
+                const bool q4k  = wtype == GGML_TYPE_Q4_K && w.plain_2d && w.mmq_admitted && prompt_shape;
+                const bool want = arm || q4k || w.ordinary_f16;
+                CHECK((ggml_sycl_dense_planned_f16_from_rows(w, 512, 1) != 0) == want, "%s %lld x %lld bits %d",
+                      ggml_type_name(wtype), (long long) w.k, (long long) w.n, bits);
+            }
+        }
+    }
+
+    ggml_sycl_dense_planned_weight w;
+    w.wtype        = GGML_TYPE_Q4_K;
+    w.k            = 6656;
+    w.n            = 19968;
+    w.name         = "blk.0.ffn_up.weight";
+    w.plain_2d     = true;
+    w.mmq_admitted = true;
+    w.f16_claim    = true;
+    // Rows from the oneDNN PP floor up read the slots, and none of a micro-batch below it does.
+    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 512, 16) == 16, "arm floor");
+    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 8, 16) == 0, "below the floor");
+    // With the arm off only the prompt routes are left, and they start at 64 rows.
+    w.off = F16ARM;
+    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 512, 16) == 64, "prompt routes");
+    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 32, 16) == 0, "prompt routes, small micro-batch");
+    w.off = F16ARM | PF16 | PINT8;
+    CHECK(ggml_sycl_dense_planned_f16_from_rows(w, 512, 16) == 0, "every f16 route off");
+}
+
+// Whatever the device and the switches answer for a product, the plan of its weight has the slots it may read. A route
+// that needs the MMQ admission serves only where the planner was told of it.
+static void test_planned_f16_covers_the_products() {
+    for (const shape_t & shape : shapes) {
+        for (const ggml_type wtype : types) {
+            for (uint32_t mask = 0; mask < (1u << GGML_SYCL_DENSE_ROUTE_ORDINARY); ++mask) {
+                for (int claim = 0; claim < 2; ++claim) {
+                    ggml_sycl_dense_planned_weight w;
+                    w.wtype         = wtype;
+                    w.k             = shape.k;
+                    w.n             = shape.n;
+                    w.name          = shape.name;
+                    w.plain_2d      = true;
+                    w.mmq_admitted  = (mask & (PINT8 | PF16 | F16ARM)) != 0;
+                    w.f16_claim     = claim != 0;
+                    const bool kept = ggml_sycl_dense_planned_f16_from_rows(w, 512, 1) != 0;
+                    probe_t    p;
+                    p.serves_mask = mask;
+                    p.claim       = w.f16_claim;
+                    for (const int64_t rows : { 1, 2, 15, 16, 63, 64, 512 }) {
+                        const ggml_sycl_dense_route_facts f    = facts_of(wtype, w.k, w.n, rows, w.name);
+                        const uint32_t                    used = ggml_sycl_dense_route_scratch_bits(f, p);
+                        CHECK(kept || !(used >> GGML_SYCL_DENSE_SCRATCH_F16 & 1u), "%s mask %u claim %d",
+                              facts_text(f, p).c_str(), mask, claim);
+                    }
+                }
+            }
+        }
+    }
+}
+
 static void test_describe() {
     probe_t p;
     p.serves_mask                         = INT4 | PF16 | MMVQ | F16ARM;
@@ -392,6 +468,8 @@ int main() {
     test_route_table();
     test_f16_from_rows();
     test_scratch_covers_a_decline();
+    test_planned_f16();
+    test_planned_f16_covers_the_products();
     test_describe();
     test_parse_off();
     if (g_failures) {

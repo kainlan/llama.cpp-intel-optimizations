@@ -10,6 +10,7 @@
 #include "allocation-provenance.hpp"
 #include "common.hpp"
 #include "cpu-traits-support.hpp"
+#include "dense-route.hpp"
 #include "e2e-profile.hpp"
 #include "expert-prefetch.hpp"
 #include "expert-slot.hpp"
@@ -38787,6 +38788,50 @@ bool onednn_pp_unified_scratch_enabled(ggml_type type) {
         mode, type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0 || type == GGML_TYPE_MXFP4);
 }
 
+// llama.cpp-gldu: a quantized type no MMQ, coalesced or unified kernel serves takes the f16 slots from the router's own
+// type lists (aos_dequant_f16_plan_claims in unified-types.hpp composes them: !coalesced && !MMQ, a type SYCL executes
+// as a dense MUL_MAT, not an expert stack, not the LM head; ggml_sycl_supports_mmq, is_coalesced_supported and
+// ggml_sycl_mul_mat_type_supported read the same lists). The one term a SYCL-free header cannot compute is whether the
+// router can dequantize the type at all, so it is asked here through the function the router asks
+// (onednn_woq::supports_dequant_fp16). The head is recognised by ggml_sycl_weight_is_output_head (its usage
+// classification and the tied-embedding classifier, the same two the layout planner uses), which the router's helper
+// asks too, not by a name of its own. Unlike the unified kernel's types this claim does not need the PP admission to
+// reach the arm: the legacy oneDNN kernel runs with GGML_SYCL_ONEDNN_PP=0 too. The scratch supplies its copies only
+// when the PP admission holds AND the scratch is enabled for the type, so that is what pp_scratch_type_enabled says.
+// The loader's get_rows_only role excludes a gather-only table (per_layer_token_embd) in the classifier.
+//
+// llama.cpp-h9c8: the claim of the MMQ types is the one the router's helper (ggml_sycl_dense_f16_arm_serves_pp) asks,
+// with the same head, expert, 2-D and dequant terms, so the weight the router sends to the arm is one this plan
+// reserved for. Its admission is GGML_SYCL_ONEDNN_PP_MMQ_TYPES AND the oneDNN PP type admission, the gates the
+// router's helper and the op's candidate take: unlike the IQ family, these types keep MMQ when oneDNN PP is off, so
+// nothing would draw the buffers. By default the oneDNN PP scratch is not enabled for them
+// (onednn_pp_unified_scratch_enabled; GGML_SYCL_ONEDNN_PP_UNIFIED_SCRATCH=1 enables it for every type).
+bool unified_cache_dense_planned_weight(const placement_tensor_info & item, ggml_sycl_dense_planned_weight & w) {
+    const bool is_expert = expert_tensor_role_from_tensor_name(item.name.c_str()) != expert_tensor_role::UNKNOWN;
+    if (!item.has_shape() || is_expert) {
+        return false;
+    }
+    const bool lm_head           = ggml_sycl_weight_is_output_head(item.name.c_str());
+    const bool quantized         = ggml_is_quantized(item.type);
+    const bool dequant_supported = quantized && onednn_woq::supports_dequant_fp16(item.type);
+    // 2-D only for the MMQ arm: a 3-D operand stays on MMQ (ne[2] / ne[3] are 0 when the inventory gave no extent,
+    // hence <= 1).
+    const bool is_matrix         = item.ne[2] <= 1 && item.ne[3] <= 1;
+
+    w.wtype    = item.type;
+    w.k        = item.ne[0];
+    w.n        = item.ne[1];
+    w.name     = item.name.c_str();
+    w.plain_2d = is_matrix;
+    w.mmq_admitted =
+        dense_pp_route_prefers_f16_dequant_arm(item.type) && ggml_sycl_onednn_pp_mmq_types_admitted(item.type);
+    w.f16_claim = mmq_dequant_f16_plan_claims(item.type, quantized, lm_head, is_expert, is_matrix, dequant_supported);
+    w.ordinary_f16 =
+        (!is_expert && unified_kernel_serves_type(item.type) && ggml_sycl_onednn_pp_type_admitted(item.type)) ||
+        aos_dequant_f16_plan_claims(item.type, quantized, lm_head, is_expert, dequant_supported);
+    return true;
+}
+
 std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vector<placement_tensor_info> & inventory) {
     std::vector<zone_tensor_desc> zone_inventory;
     zone_inventory.reserve(inventory.size());
@@ -38874,53 +38919,26 @@ std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory(const std::vect
         // by the same role function as above.
         // Only a type the oneDNN PP admission serves is marked at all (ggml_sycl_onednn_pp_type_admitted, the same two
         // gates the op's candidate takes): with GGML_SYCL_ONEDNN_PP=0 or GGML_SYCL_SKIP_ONEDNN_Q4_0=1 no PP route draws
-        // the buffers, so reserving the head's copy would be a RUNTIME-zone reservation nothing uses. The plan cannot
-        // ask the router: it has no graph node, no batch and no resolved layout. GGML_SYCL_UNIFIED_DISPATCH is left
-        // out on purpose, because the legacy oneDNN arm draws the same buffers when the unified kernel is off.
+        // the buffers, so reserving the head's copy would be a RUNTIME-zone reservation nothing uses. The plan has no
+        // graph node, batch or resolved layout, so it asks the dense route record about the common product.
+        // GGML_SYCL_UNIFIED_DISPATCH is left out on purpose: the legacy oneDNN arm draws the same buffers without it.
         // The head's copy is reserved UNCONDITIONALLY otherwise (owner decision) until llama.cpp-fkpg delivers
         // n_outputs to the planner: whether the head runs on many rows (perplexity, embeddings) or on the last row
         // only (chat, llama-bench) is not known here, and an unused plan is bounded by that one weight's f16 copy.
         // One head is the exception (llama.cpp-wr5u): a Q4_0 head certain to be stored SOA whose copy does not fit the
         // oneDNN PP pair runs in chunks through the pair, so its copy leaves the plan (dequant_f16_chunkable below).
-        //
-        // llama.cpp-gldu: a quantized type no MMQ, coalesced or unified kernel serves takes the same fields, from the
-        // router's own type lists (aos_dequant_f16_plan_claims in unified-types.hpp composes them: !coalesced && !MMQ,
-        // a type SYCL executes as a dense MUL_MAT, not an expert stack, not the LM head; ggml_sycl_supports_mmq,
-        // is_coalesced_supported and ggml_sycl_mul_mat_type_supported read the same lists). The one term a SYCL-free
-        // header cannot compute is whether the router can dequantize the type at all, so it is asked here through the
-        // function the router asks (onednn_woq::supports_dequant_fp16). The head is recognised by
-        // ggml_sycl_weight_is_output_head (its usage classification and the tied-embedding classifier, the same two the
-        // layout planner uses), which the router's helper asks too, not by a name of its own. Unlike the unified
-        // kernel's types this mark does not need the PP admission to reach
-        // the arm: the legacy oneDNN kernel runs with GGML_SYCL_ONEDNN_PP=0 too. The scratch supplies its copies only
-        // when the PP admission holds AND the scratch is enabled for the type, so that is what pp_scratch_type_enabled
-        // says (for the unified kernel's types the admission already held, so their answer is unchanged). The loader's
-        // get_rows_only role excludes a gather-only table (per_layer_token_embd) in the classifier, for every mark.
         const bool shaped    = item.has_shape();
         const bool is_expert = expert_tensor_role_from_tensor_name(item.name.c_str()) != expert_tensor_role::UNKNOWN;
-        // The unified kernel's types carry no expert exclusion of their own (the claim below does), so it is here.
-        const bool unified_dequant_type = shaped && !is_expert && unified_kernel_serves_type(item.type) &&
-                                          ggml_sycl_onednn_pp_type_admitted(item.type);
-        const bool lm_head           = ggml_sycl_weight_is_output_head(item.name.c_str());
-        const bool quantized         = shaped && ggml_is_quantized(item.type);
-        const bool dequant_supported = quantized && onednn_woq::supports_dequant_fp16(item.type);
-        const bool aos_dequant_type =
-            aos_dequant_f16_plan_claims(item.type, quantized, lm_head, is_expert, dequant_supported);
-        // llama.cpp-h9c8: the MMQ types dense_pp_route_prefers_f16_dequant_arm lists take the arm at PP batch too. The
-        // claim is the one the router's helper (ggml_sycl_dense_f16_arm_serves_pp) asks, with the same head, expert,
-        // 2-D and dequant terms, so the weight the router sends to the arm is one this plan reserved for. Its
-        // admission is GGML_SYCL_ONEDNN_PP_MMQ_TYPES AND the oneDNN PP type admission, the gates the router's helper
-        // and the op's candidate take: unlike the IQ family, these types keep MMQ when oneDNN PP is off, so nothing
-        // would draw the buffers. By default the oneDNN PP scratch is not enabled for them
-        // (onednn_pp_unified_scratch_enabled; GGML_SYCL_ONEDNN_PP_UNIFIED_SCRATCH=1 enables it for every type), so
-        // pp_scratch_type_enabled below is false and the classifier plans them; with the scratch enabled they are
-        // planned only where it cannot supply the pair, as for the other marks. 2-D only: a 3-D operand stays on MMQ
-        // (ne[2] / ne[3] are 0 when the inventory gave no extent, hence <= 1).
+        const bool quantized = shaped && ggml_is_quantized(item.type);
+        // Every route that may read the f16 slots (dense-route.hpp): the arm the MMQ types take at PP batch
+        // (llama.cpp-h9c8), the prompt routes, and the router's own f16 arm. The claim asks no more rows than the
+        // load's micro-batch; an inventory that names none is read at llama.cpp's default. The batch floor of oneDNN
+        // PP is left out (the 1), so a micro-batch below it keeps its reservation.
         const bool is_matrix = item.ne[2] <= 1 && item.ne[3] <= 1;
-        const bool mmq_dequant_type =
-            mmq_dequant_f16_plan_claims(item.type, quantized, lm_head, is_expert, is_matrix, dequant_supported) &&
-            ggml_sycl_onednn_pp_mmq_types_admitted(item.type);
-        if (unified_dequant_type || aos_dequant_type || mmq_dequant_type) {
+        ggml_sycl_dense_planned_weight planned;
+        if (unified_cache_dense_planned_weight(item, planned) &&
+            ggml_sycl_dense_planned_f16_from_rows(planned, item.planner_n_ubatch != 0 ? item.planner_n_ubatch : 512,
+                                                  1) != 0) {
             size_t weight_bytes = 0;
             size_t src1_bytes   = 0;
             if (zone_dequant_f16_weight_bytes(item.ne[0], item.ne[1] > 0 ? item.ne[1] : 1, &weight_bytes) &&

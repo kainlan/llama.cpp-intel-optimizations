@@ -138,6 +138,9 @@ def strip_comments(source):
     return "".join(out)
 
 
+PLANNED_SIG = r"bool unified_cache_dense_planned_weight\([^)]*\)\s*\{"
+
+
 def function_body(source, signature_regex):
     """Return the brace-balanced body of the first function matching the regex."""
     m = re.search(signature_regex, source)
@@ -251,9 +254,13 @@ def evaluate(backend, cache, cache_hpp, zone_sizing, model, header, common, disp
     adapter = function_body(
         cache, r"std::vector<zone_tensor_desc> unified_cache_adapt_zone_inventory\([^)]*\)\s*\{")
     results["anchor: the zone-inventory adapter exists"] = adapter is not None
-    if adapter is not None:
+    # The claim the adapter's mark is made on: the helper that states a weight to the dense route record.
+    planned = function_body(cache, PLANNED_SIG)
+    results["anchor: the planned-weight helper exists"] = planned is not None
+    if adapter is not None and planned is not None:
         results["the adapter marks the unified-kernel types for the conditional dequant plan"] = \
-            "unified_kernel_serves_type(" in adapter and "dequant_f16_if_unsupplied_weight_bytes" in adapter and \
+            "unified_kernel_serves_type(" in planned and "unified_cache_dense_planned_weight(" in adapter and \
+            "dequant_f16_if_unsupplied_weight_bytes" in adapter and \
             "dequant_f16_if_unsupplied_src1_bytes_per_token" in adapter
         # The assignment itself: the activations-row mark below asks the same function for its own gate.
         results["the adapter hands the classifier the type/env enablement, not its own copy"] = \
@@ -691,10 +698,10 @@ def evaluate(backend, cache, cache_hpp, zone_sizing, model, header, common, disp
         results["the PP candidate takes its type-level answer from the one type admission"] = \
             "admission.type_admitted = ggml_sycl_onednn_pp_type_admitted(src0->type)" in " ".join(cand.split()) and \
             "ggml_sycl_onednn_pp_enabled()" not in cand and "ggml_sycl_onednn_pp_skip_type(" not in cand
-    if adapter is not None:
+    if planned is not None:
         results["the adapter plans the conditional mark only for a type the PP admission serves"] = \
             "unified_kernel_serves_type(item.type) && ggml_sycl_onednn_pp_type_admitted(item.type)" in \
-            " ".join(adapter.split())
+            " ".join(planned.split())
     return results
 
 
@@ -808,7 +815,7 @@ if args.self_test and not failed:
         ("enablement bypasses the pure predicate", "the enablement function asks the pure predicate",
          (backend, mutate_in_func(cache, enabled_sig, "zone_onednn_pp_scratch_type_enabled(", "zone_XXXX("), cache_hpp)),
         ("adapter forgets the unified types", "the adapter marks the unified-kernel types for the conditional dequant plan",
-         (backend, mutate_in_func(cache, adapter_sig, "unified_kernel_serves_type(", "XXXX("), cache_hpp)),
+         (backend, mutate_in_func(cache, PLANNED_SIG, "unified_kernel_serves_type(", "XXXX("), cache_hpp)),
         ("adapter keeps its own enablement", "the adapter hands the classifier the type/env enablement, not its own copy",
          (backend, mutate_in_func(cache, adapter_sig, "onednn_pp_unified_scratch_enabled(", "XXXX("), cache_hpp)),
         ("adapter marks expert stacks", "the adapter excludes expert stacks from the conditional mark too",
@@ -1093,7 +1100,7 @@ if args.self_test and not failed:
           mutate_in_func(model, r"static void llama_model_sycl_set_late_inventory\(",
                          "llama_model_sycl_mark_get_rows_only(tensors, ml)", "(void) 0"), header)),
         ("adapter ignores the PP gates", "the adapter plans the conditional mark only for a type the PP admission serves",
-         (backend, mutate_in_func(cache, adapter_sig, "ggml_sycl_onednn_pp_type_admitted(", "XXXX("), cache_hpp)),
+         (backend, mutate_in_func(cache, PLANNED_SIG, "ggml_sycl_onednn_pp_type_admitted(", "XXXX("), cache_hpp)),
         ("PP admission drops the env gate", "the PP type admission asks the environment gate and the type skip",
          (mutate_in_func(backend, r"bool ggml_sycl_onednn_pp_type_admitted\(", "ggml_sycl_onednn_pp_enabled()", "true"),
           cache, cache_hpp)),

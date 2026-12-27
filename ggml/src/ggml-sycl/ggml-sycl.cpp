@@ -16816,6 +16816,9 @@ static std::vector<ggml_sycl::placement_tensor_info> ggml_sycl_inventory_planner
         info.get_rows_only     = t.get_rows_only;
         info.rows_per_token    = std::max<uint32_t>(t.rows_per_token, 1);
         info.model_shape_count = t.model_shape_count;
+        // The largest micro-batch the load names: the dense route record is asked about no more rows than that.
+        info.planner_n_ubatch =
+            std::max({ inventory->n_ubatch, inventory->n_ubatch_context, inventory->n_ubatch_measure });
         detail.push_back(std::move(info));
     }
     return detail;
